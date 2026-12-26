@@ -1304,14 +1304,7 @@ impl SymbolicExecutor {
                 );
                 return Ok(StepOutcome::Forked);
             }
-            // With a merged argument, the constructor that `vm.deployCode` runs may exceed the
-            // depth limit on one arm only.
-            if recorded_split.is_none()
-                && matches!(
-                    result,
-                    Err(SymbolicError::Unsupported(_) | SymbolicError::DepthLimit(_))
-                )
-            {
+            if recorded_split.is_none() && matches!(result, Err(SymbolicError::Unsupported(_))) {
                 recorded_split = self.split_call_input_ite_word(
                     pre_state,
                     &fallback_in_offset,

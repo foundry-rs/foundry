@@ -518,6 +518,25 @@ fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
 }
 
 #[forgetest]
+fn equivalence_compares_inputs_beside_an_endless_path(cmd: _) {
+    // For x = calldataload(0), both loop forever if x == 1 and otherwise return x == 7 vs 0.
+    let seven = "0x5f35806001146012576007145f5260205ff35b601256";
+    let zero = "0x5f3580600114601157505f5f5260205ff35b601156";
+    let out = not_equivalent(&mut cmd, seven, zero, &[]);
+    assert!(
+        out.contains(
+            "differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000007"
+        ),
+        "{out}"
+    );
+    // The same code with an unreachable byte: the endless path leaves the check incomplete.
+    equivalence(&mut cmd, zero, &format!("{zero}00"), &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): symbolic depth limit exceeded ([..])
+
+"#]]);
+}
+
+#[forgetest]
 fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
     // mstore(x, mload(x)) for x = calldataload(0) runs out of gas for a large x, where stop
     // doesn't.

@@ -296,7 +296,8 @@ times out or returns `unknown`, a test uses unsupported EVM or cheatcode
 semantics, a backend error occurs, or a solver model does not replay concretely.
 Once the solver leaves a branch undecided, the test can only fail or end
 incomplete, so the rest of its search for counterexamples, including other
-queries of that branch check, is bounded by one more `symbolic.timeout`.
+queries of that branch check, is bounded by one more `symbolic.timeout`. The
+same holds once a path reaches `symbolic.max_depth`: only that path is dropped.
 When a solver candidate does not replay, it can still be shown as a diagnostic
 legacy top-level `counterexample`; treat it as confirmed only when
 `symbolic.status` is `fail_counterexample` and `symbolic.replay.status` is
@@ -1345,6 +1346,11 @@ be modeled safely. The supported surface includes:
   is symbolic too reports incomplete there. So does a call to any other unknown
   symbolic address that an expectation or mock may match
 - snapshots and state/storage helper calls used by symbolic tests
+
+As in Forge, the balances and nonces that `deal`, `setNonce`, `setNonceUnsafe`, and
+`resetNonce` write survive a revert of the call that wrote them. The revert keeps
+the change each write made, or the value it left if the call had restored a state
+snapshot before the write.
 
 If a cheatcode is not modeled, the executor reports an incomplete symbolic run
 with a clear unsupported-feature reason.

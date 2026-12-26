@@ -2032,8 +2032,8 @@ impl PathState {
                 .rposition(|write| matches!(write, PersistentWrite::Restore));
             let guarded = self.world.is_guarded_at_all(&word, account);
             for (index, write) in self.persistent_writes.iter_mut().enumerate() {
-                if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
-                    write
+                if let PersistentWrite::Balance { address, .. }
+                | PersistentWrite::Nonce { address, .. } = write
                     && *address == representative
                 {
                     let restored = last_restore.is_some_and(|restore| index < restore);
@@ -2046,7 +2046,7 @@ impl PathState {
                             ));
                         }
                         None if restored => *address = account,
-                        None => *write = PersistentWrite::Nonce(representative, 0),
+                        None => *write = PersistentWrite::Dropped,
                     }
                 }
             }
@@ -2533,17 +2533,26 @@ impl PathState {
         SymBoolExpr::or(cx, conditions)
     }
 
-    /// Sets a balance as `vm.deal` does, recording the write so it survives reverts.
+    /// Sets a balance as `vm.deal` does where `condition` holds, recording the write so it survives
+    /// reverts.
     pub(crate) fn set_persistent_balance(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
         value: SymExpr,
+        condition: SymBoolExpr,
     ) -> Result<(), SymbolicError> {
         let previous = self.world.balance_word_for_address(cx, executor, address)?;
-        self.world.set_balance_word(address, value.clone());
-        self.persistent_writes.push(PersistentWrite::Balance { address, balance: value, previous });
+        let balance = SymExpr::ite(cx, condition.clone(), value, previous.clone());
+        self.world.set_balance_word(address, balance.clone());
+        self.persistent_writes.push(PersistentWrite::Balance {
+            address,
+            balance,
+            previous,
+            written: condition,
+            absolute: SymBoolExpr::constant(cx, false),
+        });
         Ok(())
     }
 
@@ -2583,8 +2592,13 @@ impl PathState {
     ) -> Result<(), SymbolicError> {
         let previous = self.world.nonce(executor, address)?;
         self.world.set_nonce(address, nonce);
-        let delta = i128::from(nonce) - i128::from(previous);
-        self.persistent_writes.push(PersistentWrite::Nonce(address, delta));
+        self.persistent_writes.push(PersistentWrite::Nonce {
+            address,
+            nonce,
+            previous,
+            created: self.world.was_created_in_current_transaction(address),
+            absolute: false,
+        });
         Ok(())
     }
 
@@ -2593,10 +2607,11 @@ impl PathState {
     ///
     /// Forge's cheatcodes write balances and nonces outside the journal, so a revert only undoes
     /// the journaled changes made on top of them: each account keeps the sum of its writes'
-    /// balance and nonce deltas, saturated once at the bounds, unless the revert undoes the
-    /// account's creation, which resets the nonce. A failed frame that restored a snapshot
-    /// returns to the state from just before the first restore made since it started, so later
-    /// writes are dropped.
+    /// balance and nonce deltas, saturated once at the bounds, except that a revert which undoes
+    /// the account's creation also undoes the nonce writes made since. A failed frame that
+    /// restored a snapshot returns to the state from just before the first restore made since it
+    /// started. The writes made after that restore changed another state, so they are absolute:
+    /// each replaces the sum so far with the value it left.
     pub(crate) fn replay_persistent_writes(
         &mut self,
         cx: &mut SymCx,
@@ -2605,64 +2620,101 @@ impl PathState {
     ) -> Result<(), SymbolicError> {
         // Kept in the order the accounts were first written, so the built expressions do not
         // depend on hash order.
-        let mut balance_writes = Vec::<(Address, Vec<(SymExpr, SymExpr)>)>::new();
-        let mut nonce_deltas = HashMap::<Address, i128>::default();
-        let mut created = HashSet::<Address>::default();
+        let mut balance_writes = Vec::<(Address, Vec<_>)>::new();
+        // The value of the last absolute write, if any, and the delta since.
+        let mut nonce_writes = HashMap::<Address, (Option<u64>, i128)>::default();
+        let mut restored = false;
         for write in self.persistent_writes.split_off(start) {
             match write {
-                PersistentWrite::Balance { address, balance, previous } => {
+                PersistentWrite::Balance { address, balance, previous, written, absolute } => {
+                    let absolute = if restored { written.clone() } else { absolute };
+                    let write = (balance, previous, written, absolute);
                     match balance_writes.iter_mut().find(|(account, _)| *account == address) {
-                        Some((_, writes)) => writes.push((balance, previous)),
-                        None => balance_writes.push((address, vec![(balance, previous)])),
+                        Some((_, writes)) => writes.push(write),
+                        None => balance_writes.push((address, vec![write])),
                     }
                 }
-                PersistentWrite::Nonce(address, delta) => {
-                    *nonce_deltas.entry(address).or_default() += delta;
+                PersistentWrite::Nonce { address, nonce, previous, created, absolute } => {
+                    if created && !self.world.was_created_in_current_transaction(address) {
+                        continue;
+                    }
+                    let (set, delta) = nonce_writes.entry(address).or_default();
+                    if restored || absolute {
+                        (*set, *delta) = (Some(nonce), 0);
+                    } else {
+                        *delta += i128::from(nonce) - i128::from(previous);
+                    }
                 }
-                PersistentWrite::Created(address) => {
-                    created.insert(address);
-                }
-                PersistentWrite::Restore => break,
+                PersistentWrite::Restore => restored = true,
+                PersistentWrite::Dropped => {}
             }
         }
         // Each account's balance and nonce writes are recorded again as one net change, so an
-        // enclosing replay keeps this replay's saturation.
+        // enclosing replay keeps this replay's saturation. A change that leaves the value as it is
+        // matters only if an enclosing replay may set that value, which takes an absolute write or
+        // an earlier restore.
+        let restored_before =
+            self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
         for (address, writes) in balance_writes {
             let reverted = self.world.balance_word_for_address(cx, executor, address)?;
+            let zero = SymExpr::zero(cx);
             // The exact sum of the balance and the deltas, as `high * 2^256 + low` with a signed
             // `high`.
             let mut low = reverted.clone();
-            let mut high = SymExpr::zero(cx);
-            for (balance, previous) in writes {
-                let added = SymExpr::binop(cx, SymBinOp::Add, low.clone(), balance);
-                let carry = SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), low);
-                let carry = SymExpr::bool_word(cx, carry);
-                let borrow = SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), previous.clone());
-                let borrow = SymExpr::bool_word(cx, borrow);
-                high = SymExpr::binop(cx, SymBinOp::Add, high, carry);
-                high = SymExpr::binop(cx, SymBinOp::Sub, high, borrow);
-                low = SymExpr::binop(cx, SymBinOp::Sub, added, previous);
+            let mut high = zero.clone();
+            let mut any_written = SymBoolExpr::constant(cx, false);
+            let mut any_absolute = SymBoolExpr::constant(cx, false);
+            for (balance, previous, written, absolute) in writes {
+                // A write that left the balance as it was, or that is absolute wherever it was
+                // made, adds nothing.
+                if balance != previous && absolute != written {
+                    let added = SymExpr::binop(cx, SymBinOp::Add, low.clone(), balance.clone());
+                    let carry = SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), low);
+                    let carry = SymExpr::bool_word(cx, carry);
+                    let borrow =
+                        SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), previous.clone());
+                    let borrow = SymExpr::bool_word(cx, borrow);
+                    high = SymExpr::binop(cx, SymBinOp::Add, high, carry);
+                    high = SymExpr::binop(cx, SymBinOp::Sub, high, borrow);
+                    low = SymExpr::binop(cx, SymBinOp::Sub, added, previous);
+                }
+                low = SymExpr::ite(cx, absolute.clone(), balance, low);
+                high = SymExpr::ite(cx, absolute.clone(), zero.clone(), high);
+                any_written = SymBoolExpr::or(cx, vec![any_written, written]);
+                any_absolute = SymBoolExpr::or(cx, vec![any_absolute, absolute]);
             }
-            let zero = SymExpr::zero(cx);
             let max = SymExpr::constant(cx, U256::MAX);
             let in_range = SymBoolExpr::eq(cx, high.clone(), zero.clone());
             let saturated = SymExpr::ite(cx, in_range, low, max);
             let negative = SymBoolExpr::cmp(cx, SymCmpOp::Slt, high, zero.clone());
             let balance = SymExpr::ite(cx, negative, zero, saturated);
-            if balance != reverted {
-                self.set_persistent_balance(cx, executor, address, balance)?;
+            if balance == reverted && any_absolute.as_const() == Some(false) && !restored_before {
+                continue;
             }
+            self.world.set_balance_word(address, balance.clone());
+            self.persistent_writes.push(PersistentWrite::Balance {
+                address,
+                balance,
+                previous: reverted,
+                written: any_written,
+                absolute: any_absolute,
+            });
         }
-        for (address, delta) in nonce_deltas {
+        for (address, (set, delta)) in nonce_writes {
             let previous = self.world.nonce(executor, address)?;
-            let nonce = if created.contains(&address) {
-                0
-            } else {
-                u64::try_from((i128::from(previous) + delta).max(0)).unwrap_or(u64::MAX)
-            };
-            if nonce != previous {
-                self.set_persistent_nonce(executor, address, nonce)?;
+            let nonce = (i128::from(set.unwrap_or(previous)) + delta).max(0);
+            let nonce = u64::try_from(nonce).unwrap_or(u64::MAX);
+            if nonce == previous && set.is_none() && !restored_before {
+                continue;
             }
+            self.world.set_nonce(address, nonce);
+            self.persistent_writes.push(PersistentWrite::Nonce {
+                address,
+                nonce,
+                previous,
+                created: self.world.was_created_in_current_transaction(address),
+                absolute: set.is_some(),
+            });
         }
         Ok(())
     }
@@ -5681,9 +5733,18 @@ impl SymbolicWorld {
         }
         state.pranked_symbolic_addresses.extend(other.pranked_symbolic_addresses.iter().cloned());
         for (expr, candidates) in &other.guarded_symbolic_addresses {
-            let guarded = state.guarded_symbolic_addresses.entry(expr.clone()).or_default();
+            let holds_state = self.alias_holds_state(expr);
+            let guarded = Arc::make_mut(&mut self.state)
+                .guarded_symbolic_addresses
+                .entry(expr.clone())
+                .or_default();
+            // If `other` restored a snapshot, an account that only one of the two worlds knows
+            // missed the writes made through the word in the other one.
+            for (address, complete) in guarded.iter_mut() {
+                *complete &= candidates.get(address) == Some(&true);
+            }
             for (address, complete) in candidates {
-                guarded.entry(*address).and_modify(|own| *own &= complete).or_insert(*complete);
+                guarded.entry(*address).or_insert(*complete && !holds_state);
             }
         }
     }
@@ -7071,12 +7132,30 @@ impl SymbolicBlock {
 /// [`PathState::replay_persistent_writes`].
 #[derive(Clone, Debug)]
 pub(crate) enum PersistentWrite {
-    /// Adds `balance - previous` to an account's balance, saturating at its bounds.
-    Balance { address: Address, balance: SymExpr, previous: SymExpr },
-    /// Adds a delta to an account's nonce.
-    Nonce(Address, i128),
-    /// Marks an account created, so a revert that undoes the creation resets its nonce.
-    Created(Address),
+    /// Changes an account's balance from `previous` to `balance`.
+    Balance {
+        address: Address,
+        balance: SymExpr,
+        previous: SymExpr,
+        /// The condition under which the write was made, as a write through a symbolic address
+        /// reaches each known account only where the address names it. `balance` is `previous`
+        /// elsewhere.
+        written: SymBoolExpr,
+        /// The condition under which a replay sets `balance` instead of adding the change.
+        absolute: SymBoolExpr,
+    },
+    /// Changes an account's nonce from `previous` to `nonce`.
+    Nonce {
+        address: Address,
+        nonce: u64,
+        previous: u64,
+        /// Whether the running transaction had created the account.
+        created: bool,
+        /// Whether a replay sets `nonce` instead of adding the change.
+        absolute: bool,
+    },
     /// Marks a snapshot restore.
     Restore,
+    /// Stands in for a write that [`PathState::settle_fixed_addresses`] dropped.
+    Dropped,
 }
