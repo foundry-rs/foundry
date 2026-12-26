@@ -826,7 +826,11 @@ impl CallArgs {
         if response == "0x"
             && !delegate
             && let Some(contract_address) = tx.to()
-            && provider.get_code_at(contract_address).await?.is_empty()
+            && provider
+                .get_code_at(contract_address)
+                .block_id(block.unwrap_or_default())
+                .await
+                .is_ok_and(|code| code.is_empty())
         {
             sh_warn!("Contract code is empty")?;
         }

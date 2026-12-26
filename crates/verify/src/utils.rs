@@ -15,7 +15,9 @@ use foundry_block_explorers::{
 };
 use foundry_cli::utils::LoadConfig;
 use foundry_common::{
-    FoundryTransactionBuilder, abi::encode_args, compile::ProjectCompiler,
+    FoundryTransactionBuilder,
+    abi::encode_args,
+    compile::{ProjectCompiler, dynamic_test_linking_keeps_native},
     find_matching_contract_artifact, ignore_metadata_hash, shell,
 };
 use foundry_compilers::{
@@ -128,7 +130,15 @@ pub fn build_project(
         }),
     };
     if let Some(target_path) = target_path {
-        let mut output = compiler.files([target_path.clone()]).compile(&project)?;
+        // Match the build's dynamic test linking so the build cache stays valid, except for
+        // targets that it rewrites.
+        let mut output = compiler
+            .files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && dynamic_test_linking_keeps_native(&project, &target_path),
+            )
+            .compile(&project)?;
         let artifact =
             find_matching_contract_artifact(&mut output, &target_path, Some(&args.contract.name))?;
         return Ok(artifact.into_contract_bytecode());
@@ -754,6 +764,8 @@ contract Broken {
 
         let mut config = Config::with_root(prj.root()).sanitized();
         config.solc = Some(SOLC_VERSION.into());
+        // Keep the targeted and fallback compiles on one cache so the fallback reuses Counter.sol.
+        config.dynamic_test_linking = false;
         let args = VerifyBytecodeArgs {
             address: Address::ZERO,
             contract: "src/Counter.sol:Counter".parse().unwrap(),
@@ -768,6 +780,7 @@ contract Broken {
             libraries: Vec::new(),
             root: Some(prj.root().to_path_buf()),
             ignore: None,
+            no_dynamic_test_linking: false,
         };
 
         let artifact = build_project(&args, &config).unwrap();

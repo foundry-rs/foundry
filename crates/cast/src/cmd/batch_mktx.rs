@@ -19,6 +19,7 @@ use alloy_provider::Provider;
 use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
+    json::print_scalar,
     opts::{EthereumOpts, TransactionOpts},
     utils::{self, resolve_lane},
 };
@@ -137,9 +138,7 @@ impl BatchMakeTxArgs {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(from)).await?;
-            let raw_tx = hex::encode_prefixed(tx.build_unsigned()?.encoded_for_signing());
-            sh_println!("{raw_tx}")?;
-            return Ok(());
+            return print_scalar(hex::encode_prefixed(tx.build_unsigned()?.encoded_for_signing()));
         }
 
         if ethsign {
@@ -149,9 +148,7 @@ impl BatchMakeTxArgs {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(config.sender)).await?;
-            let signed_tx = provider.sign_transaction(tx).await?;
-            sh_println!("{signed_tx}")?;
-            return Ok(());
+            return print_scalar(provider.sign_transaction(tx).await?);
         }
 
         let signed_tx = if let Some(access_key) = &tempo_access_key {
@@ -181,8 +178,6 @@ impl BatchMakeTxArgs {
             tx.build(&EthereumWallet::new(signer)).await?.encoded_2718()
         };
 
-        sh_println!("{}", hex::encode_prefixed(signed_tx))?;
-
-        Ok(())
+        print_scalar(hex::encode_prefixed(signed_tx))
     }
 }

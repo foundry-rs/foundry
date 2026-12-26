@@ -36,6 +36,7 @@ use std::{
 pub(super) struct ConstructorContext {
     pub abi_coder_v2: bool,
     pub supports_create2: bool,
+    pub supports_free_functions: bool,
 }
 
 impl ConstructorContext {
@@ -1024,6 +1025,7 @@ fn import_alias(identifier: &str, local: &str) -> String {
 /// Checks constraints that disappear when `new` is replaced by a cheatcode call.
 /// The generated argument struct retains type checks, but not source ABI-coder restrictions.
 /// Keep parameterized ABI-coder-v1 calls native rather than duplicating Solc ABI validation.
+/// Also keep them native if the compiler lacks free functions, which encode the arguments.
 fn valid_constructor_call(
     gcx: Gcx<'_>,
     context: ConstructorContext,
@@ -1037,7 +1039,9 @@ fn valid_constructor_call(
     }
     let constructor = contract.ctor.map(|id| gcx.hir.function(id));
     let parameters = constructor.map_or(&[][..], |ctor| ctor.parameters);
-    if args.len() != parameters.len() || (!parameters.is_empty() && !context.abi_coder_v2) {
+    if args.len() != parameters.len()
+        || (!parameters.is_empty() && !(context.abi_coder_v2 && context.supports_free_functions))
+    {
         return false;
     }
     if let CallArgsKind::Named(args) = args.kind {

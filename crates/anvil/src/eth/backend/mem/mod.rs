@@ -138,7 +138,7 @@ use evm2::{
     AccountInfo, PrecompileError, Version,
     ethereum::{
         access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
-        validate_floor_gas, validate_intrinsic_gas,
+        validate_execution_gas_limit_cap, validate_floor_gas, validate_intrinsic_gas,
     },
     evm::{
         BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
@@ -176,7 +176,6 @@ use std::{
     collections::BTreeMap,
     fmt::{self, Debug},
     io::{Read, Write},
-    ops::Mul,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -1524,11 +1523,15 @@ impl<N: Network> Backend<N> {
         &self.evm_env
     }
 
-    /// Impersonation can change while a mined or replayed block is executing.
+    /// Impersonation, the chain ID, the coinbase and the block gas limit can change while a mined
+    /// or replayed block is executing. The published environment keeps their live values.
     fn publish_block_env(&self, mut next: EvmEnv) {
         next.block_env.difficulty = U256::ZERO;
         let mut live = self.evm_env.write();
         next.cfg_env.disable_eip3607 = live.cfg_env.disable_eip3607;
+        next.cfg_env.chain_id = live.cfg_env.chain_id;
+        next.block_env.beneficiary = live.block_env.beneficiary;
+        next.block_env.gas_limit = live.block_env.gas_limit;
         *live = next;
     }
 
@@ -1712,21 +1715,6 @@ impl<N: Network> Backend<N> {
     /// Returns the active execution profile name.
     pub const fn execution_profile_name(&self) -> &'static str {
         self.networks.execution_profile_name()
-    }
-
-    /// Reconstructs a locally mined transaction, using on Monad the authoritative sender that its
-    /// stored record `mined` keeps.
-    #[cfg_attr(not(feature = "monad"), allow(unused_variables))]
-    fn pending_mined_transaction(
-        &self,
-        transaction: MaybeImpersonatedTransaction<FoundryTxEnvelope>,
-        mined: &TransactionInfo,
-    ) -> Result<PendingTransaction<FoundryTxEnvelope>, BlockchainError> {
-        #[cfg(feature = "monad")]
-        if self.is_monad() {
-            return Ok(PendingTransaction::with_sender(transaction, mined.from));
-        }
-        Ok(PendingTransaction::from_maybe_impersonated(transaction)?)
     }
 
     #[cfg(not(feature = "monad"))]
@@ -2212,22 +2200,20 @@ impl<N: Network> Backend<N> {
         }
     }
 
-    /// Returns the cap enforced on a transaction's gas limit, such as EIP-7825's or Tempo's, or
-    /// `None` when it is lifted with `u64::MAX`.
+    /// Returns the cap enforced on a transaction's gas limit, or `None` when there is none.
     ///
-    /// Under EIP-8037 the cap only bounds regular gas, and gas above it becomes the state gas
-    /// reservoir, so the gas limit itself is not capped.
+    /// Before EIP-8037 this is the EIP-7825 cap, or Tempo's or Monad's, and `u64::MAX` lifts it.
+    /// Under EIP-8037 that cap only bounds regular gas, and gas above it becomes the state gas
+    /// reservoir, so the total cap bounds the gas limit instead and the lift does not apply.
     pub(crate) fn enforced_tx_gas_limit_cap(&self, evm_env: &EvmEnv) -> Option<u64> {
-        if evm_env.cfg_env.tx_gas_limit_cap == Some(u64::MAX)
-            || evm_env.cfg_env.spec >= SpecId::AMSTERDAM
-        {
-            return None;
-        }
+        let mut version = Version::new(evm_env.cfg_env.spec);
+        version.tx_gas_limit_cap = evm_env.cfg_env.tx_gas_limit_cap();
+        let (cap, _) = version.tx_gas_caps();
         #[cfg(feature = "monad")]
-        if self.is_monad() {
+        if self.is_monad() && evm_env.cfg_env.tx_gas_limit_cap != Some(u64::MAX) {
             return Some(monad_evm2::MONAD_TX_GAS_LIMIT_CAP);
         }
-        Some(evm_env.cfg_env.tx_gas_limit_cap())
+        (cap != u64::MAX).then_some(cap)
     }
 
     pub(crate) fn fallback_tx_gas_limit(&self, evm_env: &EvmEnv) -> u64 {
@@ -2475,7 +2461,7 @@ impl<N: Network> Backend<N> {
         for (index, (transaction, mined)) in
             block.body.transactions[..end].iter().zip(mined).enumerate()
         {
-            let pending = self.pending_mined_transaction(transaction.clone(), &mined.info)?;
+            let pending = PendingTransaction::with_sender(transaction.clone(), mined.info.from);
             let mut inspector = self.build_replay_inspector(&mined.info);
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(

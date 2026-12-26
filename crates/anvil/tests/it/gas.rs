@@ -934,6 +934,45 @@ async fn test_estimate_gas_create_without_nonce_amsterdam() {
     provider.call(WithOtherFields::new(call)).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_amsterdam_tx_gas_caps() {
+    // EIP-8037 bounds the gas limit of a transaction by a total cap of 2^32 - 1.
+    let total_cap = u64::from(u32::MAX);
+    let (_api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+            .with_gas_limit(Some(5_000_000_000)),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let from = accounts.next().unwrap();
+    let to = accounts.next().unwrap();
+    let tx = TransactionRequest::default().with_from(from).with_to(to);
+
+    // A request without a gas limit gets at most the total cap, not the block gas limit above it.
+    provider.call(WithOtherFields::new(tx.clone())).await.unwrap();
+    assert_eq!(provider.estimate_gas(WithOtherFields::new(tx.clone())).await.unwrap(), 15_000);
+    assert!(send_and_wait(&provider, tx.clone()).await.status());
+
+    // The pool rejects what execution rejects: a gas limit above the total cap, and a gas limit
+    // above the regular gas cap when the floor gas does not fit in that cap.
+    assert!(send_and_wait(&provider, tx.clone().with_gas_limit(total_cap)).await.status());
+    assert_rpc_error!(
+        provider
+            .send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(total_cap + 1)))
+            .await,
+        -32000,
+        "intrinsic gas too high -- tx.gas_limit > resolved tx gas limit cap"
+    );
+    let floor_above_cap = tx.with_input(Bytes::from(vec![0; 262_144])).with_gas_limit(18_000_000);
+    assert_rpc_error!(
+        provider.send_transaction(WithOtherFields::new(floor_above_cap)).await,
+        -32003,
+        "intrinsic gas exceeds cap: required 16792216, cap 16777216"
+    );
+}
+
 // https://github.com/foundry-rs/foundry/issues/17725
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fee_history_respects_genesis_block_number() {
