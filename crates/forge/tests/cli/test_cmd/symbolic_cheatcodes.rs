@@ -2913,9 +2913,6 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// Like Forge, `envOr` only falls back to its default when the variable is not set, so a value
-// that is not valid unicode is not replaced by the default.
-#[cfg(unix)]
 #[forgetest_init]
 fn symbolic_names_unsupported_cheatcode(prj: _, cmd: _) {
     prj.add_test(
@@ -2940,6 +2937,9 @@ contract SymbolicUnsupportedCheatcode is Test {
     ]]);
 }
 
+// Like Forge, `envOr` only falls back to its default when the variable is not set, so a value
+// that is not valid unicode is not replaced by the default.
+#[cfg(unix)]
 #[forgetest_init]
 fn symbolic_vm_env_or_rejects_non_unicode(prj: _, cmd: _) {
     prj.add_test(
