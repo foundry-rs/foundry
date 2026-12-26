@@ -447,6 +447,15 @@ impl SymbolicExecutor {
         }
     }
 
+    /// Returns the keys of `symbolic.dynamic_lengths` that set no length in the last run.
+    pub fn unused_length_keys(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .dynamic_lengths
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !self.cx.is_used_length_key(key))
+    }
+
     /// Searches for invariant-breaking inputs after one symbolic handler call.
     ///
     /// This is a best-effort candidate search from a concrete state. Returned candidates are

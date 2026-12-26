@@ -2748,6 +2748,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         let (status, reason, counterexample, symbolic_result) = match result {
             SymbolicRunResult::Safe { stats, .. } => {
+                self.warn_unused_length_keys(func, &symbolic);
                 (TestStatus::Success, None, None, SymbolicResult::pass(&symbolic_config, stats))
             }
             // Like a concrete test that calls `vm.skip(true)`, the test is skipped, but it is not
@@ -2802,6 +2803,22 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         };
         self.result.symbolic_result(status, reason, counterexample, symbolic_result);
         self.result
+    }
+
+    /// Warns about length keys of a proven test that set no length, such as a misspelled parameter
+    /// name, since the proof then covers other lengths than the ones asked for.
+    ///
+    /// Keys that the contract's configuration also has are shared by tests with other parameters.
+    fn warn_unused_length_keys(&self, func: &Function, symbolic: &SymbolicExecutor) {
+        for key in symbolic.unused_length_keys() {
+            if !self.cr.config.symbolic.dynamic_lengths.contains_key(key) {
+                let _ = sh_warn!(
+                    "`symbolic.dynamic_lengths` key `{key}` of `{}` matches no dynamic input and \
+                     has no effect",
+                    func.signature()
+                );
+            }
+        }
     }
 
     /// Replays a symbolic counterexample concretely, minimizing and persisting it when it
@@ -4825,7 +4842,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             stats,
                             SymbolicReplayMetadata::not_required(),
                         ),
-                        None => SymbolicResult::pass(&symbolic_config, stats),
+                        None => {
+                            self.warn_unused_length_keys(anchor, &symbolic);
+                            SymbolicResult::pass(&symbolic_config, stats)
+                        }
                     });
                 }
                 SymbolicInvariantRunResult::Incomplete { kind, reason, stats } => {

@@ -631,6 +631,8 @@ symbolic calldata shapes. For nested dynamic values, Foundry explores the cross
 product implied by the selected outer lengths. Eager calldata expansion is capped
 by the effective symbolic path width (`symbolic.width` / `symbolic.max_paths`).
 Extra positional `array_lengths` entries are rejected as config errors.
+A passing test warns about each `dynamic_lengths` key of its own annotation that
+set no length, such as a misspelled parameter name.
 
 Pending symbolic paths are explored in breadth-first order by default. Set
 `symbolic.exploration_order = "dfs"` to use depth-first ordering instead. This
