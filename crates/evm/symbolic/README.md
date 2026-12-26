@@ -107,14 +107,16 @@ the replay status, bounds, assumptions, solver metadata, optional trace
 reference, and concrete call data needed by downstream minimizers and exporters.
 
 Symbolic execution can also seed coverage-guided fuzzing by concretizing
-non-failing fuzz-test inputs into the configured `fuzz.corpus_dir`:
+fuzz-test inputs into the configured `fuzz.corpus_dir`:
 
 ```sh
 forge test --symbolic-seed-corpus --fuzz-corpus-dir fuzz_corpus
 ```
 
 Forge symbolically executes matching fuzz tests, reuses their normal corpus
-layout, and writes a successful concrete input as a seed for later fuzz runs.
+layout, and writes a concrete input as a seed for this and later fuzz runs. The
+input is one that fails the test if there is one. The fuzz run then starts with
+it and reports the failure.
 
 Symbolic execution can import the same Foundry fuzz corpus as path-priority
 hints for fuzz tests:
