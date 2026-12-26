@@ -720,7 +720,6 @@ impl<'gcx> Visit<'gcx> for BytecodeDependencyCollector<'gcx, '_> {
                     self.collect_dependency(dependency);
                     // Call options are copied into the replacement expression. Keep their
                     // bytecode references native so edits cannot overlap the outer replacement.
-                    self.visit_expr(call_expr)?;
                     if let Some(call_options) = named_args {
                         for arg in call_options.args {
                             self.collect_native_expr(&arg.value);
@@ -764,6 +763,15 @@ impl<'gcx> Visit<'gcx> for BytecodeDependencyCollector<'gcx, '_> {
                         referenced_contract: contract_id,
                         preserve_native: false,
                     });
+                }
+            }
+            ExprKind::New(ty) => {
+                // Direct calls are handled above. Any other use, such as `(new X).value(1)()`
+                // before Solidity 0.7, is not rewritten and embeds the contract.
+                if let TypeKind::Custom(item_id) = ty.kind
+                    && let Some(contract_id) = item_id.as_contract()
+                {
+                    self.collect_source_dependencies(self.gcx.hir.contract(contract_id).source);
                 }
             }
             _ => {}
