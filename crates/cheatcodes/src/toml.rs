@@ -560,6 +560,46 @@ chain_id = 8453
     }
 
     #[test]
+    fn upsert_toml_quoted_keys() {
+        let toml = "# Prices by feed.\n[feeds]\n\"ETH.USD\" = 1 # mainnet\nlist = [1, 2]\n";
+        for path in [".feeds['ETH.USD']", r#"$.feeds["ETH.USD"]"#, ".feeds.['ETH.USD']"] {
+            assert_eq!(
+                upsert(toml, "2", path).unwrap(),
+                toml.replace("\"ETH.USD\" = 1", "\"ETH.USD\" = 2"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            upsert(toml, "3", ".feeds['BTC.USD']").unwrap(),
+            format!("{toml}\"BTC.USD\" = 3\n")
+        );
+        assert_eq!(upsert("", "4", ".new['a.b'].c").unwrap(), "[new.\"a.b\"]\nc = 4\n");
+    }
+
+    #[test]
+    fn upsert_toml_rejects_unsupported_paths_without_mutation() {
+        for path in [
+            "",
+            "$",
+            ".",
+            "..owner",
+            ".mainnet[0]",
+            ".mainnet[*]",
+            ".mainnet[?(@.token)]",
+            ".mainnet.*",
+            ".mainnet..daily",
+            ".mainnet['unterminated]",
+            ".mainnet['a.b']tail",
+            ".mainnet[token]",
+            ".mainnet.",
+        ] {
+            let mut document = parse_toml_document(CONFIG).unwrap();
+            assert!(upsert_toml_value(&mut document, "2", path).is_err(), "{path}");
+            assert_eq!(document.to_string(), CONFIG, "{path}");
+        }
+    }
+
+    #[test]
     fn upsert_toml_errors() {
         assert_eq!(
             upsert(CONFIG, "1", ".owner.x").unwrap_err().to_string(),
@@ -572,6 +612,10 @@ chain_id = 8453
         assert_eq!(
             upsert(CONFIG, "1", "$.").unwrap_err().to_string(),
             "'valueKey' cannot be empty or just '$'"
+        );
+        assert_eq!(
+            upsert(CONFIG, "1", "..owner").unwrap_err().to_string(),
+            "invalid write path '..owner': expected dot-separated keys or quoted bracket keys"
         );
     }
 }
