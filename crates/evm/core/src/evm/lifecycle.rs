@@ -1009,10 +1009,11 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         // A snapshot an earlier transaction took holds that transaction in flight, which ended
         // since. Its changes are accepted, and the accounts it created are no longer created ones,
         // which EIP-6780 SELFDESTRUCT would delete, here or when the running transaction resumes
-        // their fork. Its warmth stays.
+        // their fork. What it loaded is no longer loaded either. Its warmth stays.
         let earlier = transaction != self.transactions;
         if earlier {
             context.created.values_mut().for_each(|in_tx| *in_tx = false);
+            context.loaded.clear();
         }
         let active = fork.as_ref().map(|(id, _)| *id);
         // A failing frame needs the replaced state with its logs. Move the live logs into
@@ -1554,8 +1555,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     }
 
     /// Adds what the transaction around an isolated call loaded before the call to what the running
-    /// transaction loaded in the active context, so that [`Self::loaded_state`],
-    /// [`Self::loaded_storage`] and fork switches include it.
+    /// transaction loaded in the active context, so that snapshots and fork switches include it.
     pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
         let context = self.active_mut();
         for (address, slots) in loaded {
@@ -2164,7 +2164,7 @@ fn apply_account(
 }
 
 /// Returns the accounts `state` loaded with their loaded slots.
-fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
+pub fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
     state.loaded_accounts().map(|(address, slots)| (*address, slots.copied().collect())).collect()
 }
 

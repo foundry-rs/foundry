@@ -9613,6 +9613,9 @@ contract PreviousCreationForkTest {
 #[forgetest]
 async fn fork_copy_storage_isolated_call(prj: _, cmd: _) {
     let (api, handle) = spawn(NodeConfig::test()).await;
+    let forked = Address::with_last_byte(0xF0);
+    api.anvil_set_code(forked, Bytes::from_static(&[0x00])).await.unwrap();
+    api.anvil_set_storage_at(forked, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
     api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
 
     prj.add_test(
@@ -9639,8 +9642,10 @@ contract Value {
 
 contract IsolatedCopyTest {
     Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    Value constant FORKED = Value(<forked>);
     uint256 first;
     uint256 second;
+    uint256 afterSetUp;
     Value source;
     Value target;
 
@@ -9651,6 +9656,16 @@ contract IsolatedCopyTest {
         source = new Value();
         target = new Value();
         vm.makePersistent(address(target));
+        loadForked();
+        afterSetUp = this.snapshot();
+    }
+
+    function snapshot() external returns (uint256) {
+        return vm.snapshotState();
+    }
+
+    function loadForked() internal view {
+        require(vm.load(address(FORKED), 0) == bytes32(uint256(7)), "not loaded");
     }
 
     function copy() public {
@@ -9709,6 +9724,25 @@ contract IsolatedCopyTest {
         this.rollAndCopy();
     }
 
+    modifier copiesNothing() {
+        source = FORKED;
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(5)), "copied");
+    }
+
+    // The slot was only loaded before the roll.
+    function testRollAndCopyForked() public copiesNothing {
+        loadForked();
+        this.rollAndCopy();
+    }
+
+    // The slot was only loaded in `setUp`.
+    function testRestoreSetUpAndCopy() public copiesNothing {
+        vm.revertToState(afterSetUp);
+        source = FORKED;
+        copy();
+    }
+
     function testRestoreAndCopy() public copies {
         this.restoreAndCopy();
     }
@@ -9747,6 +9781,7 @@ contract IsolatedCopyTest {
     }
 }
 "#
+        .replace("<forked>", &forked.to_checksum(None))
         .replace("<url>", &handle.http_endpoint()),
     );
 
@@ -9755,6 +9790,8 @@ contract IsolatedCopyTest {
 [PASS] testCopyAfterSwitch() ([GAS])
 [PASS] testCopyPersistentOnOtherFork() ([GAS])
 [PASS] testRestoreAndCopy() ([GAS])
+[PASS] testRestoreSetUpAndCopy() ([GAS])
+[PASS] testRollAndCopyForked() ([GAS])
 [PASS] testRollAndCopyPersistent() ([GAS])
 [PASS] testRollKeepsColdAccount() ([GAS])
 [PASS] testRollTwice() ([GAS])

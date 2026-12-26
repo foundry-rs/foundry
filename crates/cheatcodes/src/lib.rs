@@ -210,8 +210,20 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
         (&mut *self.evm, self.backend.backend_mut())
     }
 
+    /// Returns the slots of `address` loaded in the running transaction, or before an isolated call
+    /// in the transaction around it.
+    pub(crate) fn loaded_storage(&self, address: &Address) -> Vec<U256> {
+        let mut slots = self.db().lifecycle().loaded_storage(self.evm.state(), address);
+        for (loaded, keys) in &self.state.isolation_loaded {
+            if loaded == address {
+                slots.extend(keys);
+            }
+        }
+        slots
+    }
+
     /// Records what the transaction around an isolated call loaded before the call as loaded, for
-    /// cheatcodes that go through the loaded accounts or replace the running state.
+    /// cheatcodes that replace the running state.
     pub(crate) fn record_isolation_loaded(&mut self) {
         let loaded = mem::take(&mut self.state.isolation_loaded);
         if !loaded.is_empty() {

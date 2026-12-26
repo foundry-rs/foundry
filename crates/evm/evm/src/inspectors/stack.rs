@@ -31,7 +31,7 @@ use foundry_evm_core::{
         FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork, FoundryExecutionHooks,
         FoundryTxConversion, InterpreterFor, MessageFor, MessageResultFor, PersistentWrite,
         PreparedTx, SnapshotRestores, TransactionRequestFor, TxFor, TxResultFor, TypesFor,
-        destructed_accounts, evm_env, merge_pending_changes,
+        destructed_accounts, evm_env, loaded_slots, merge_pending_changes,
         merge_untracked_pending_changes_with_warmth, put_transient, release_inspector,
         take_transient, warm_accounts, warm_set,
     },
@@ -1549,10 +1549,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let resumed =
             backend.backend().lifecycle().resumed_created().copied().collect::<AddressSet>();
         let state = evm.state_mut();
-        let loaded = state
-            .loaded_accounts()
-            .map(|(address, slots)| (*address, slots.copied().collect::<Vec<_>>()))
-            .collect::<Vec<_>>();
+        let loaded = loaded_slots(state);
         let held = loaded
             .iter()
             .map(|(address, _)| *address)

@@ -466,10 +466,8 @@ fn roll_fork<FEN: FoundryEvmNetwork>(
     roll: impl FnOnce(&mut Backend<FEN>, &mut FoundryEvmFor<'_, FEN>) -> eyre::Result<()>,
 ) -> Result {
     persist_caller(ccx);
-    let result = fork_op(ccx, roll)?;
-    // Only after the roll, which warms the accounts the running transaction loaded. An isolated
-    // call starts with those of the transaction around it cold.
     ccx.record_isolation_loaded();
+    let result = fork_op(ccx, roll)?;
 
     let active_fork_id = ccx.active_fork_id();
     let rolled_fork_id = target_fork_id.or(active_fork_id);
