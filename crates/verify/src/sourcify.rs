@@ -21,7 +21,10 @@ pub static SOURCIFY_URL: &str = "https://sourcify.dev/server/";
 /// The type that can verify a contract on `sourcify`
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
-pub struct SourcifyVerificationProvider;
+pub struct SourcifyVerificationProvider {
+    /// The last accepted submission, resubmitted if its job fails on a server fault.
+    submission: Option<SourcifySubmission>,
+}
 
 #[async_trait]
 impl VerificationProvider for SourcifyVerificationProvider {
@@ -44,7 +47,7 @@ impl VerificationProvider for SourcifyVerificationProvider {
         context: VerificationContext,
     ) -> Result<Option<VerifyCheckArgs>> {
         let body = self.prepare_verify_request(&args, &context).await?;
-        self.submit_verify_request(args, body, &context.target_name).await
+        self.submit_and_record(SourcifySubmission { args, body, target: context.target_name }).await
     }
 
     fn submit_external(
@@ -55,70 +58,36 @@ impl VerificationProvider for SourcifyVerificationProvider {
         Box::pin(async move {
             let target = context.target.clone();
             let body = Self::prepare_external_verify_request(&args, context);
-            self.submit_verify_request(args, body, &target).await
+            self.submit_and_record(SourcifySubmission { args, body, target }).await
         })
     }
 
-    async fn check(&self, args: VerifyCheckArgs) -> Result<()> {
-        let url = Self::get_job_status_url(args.verifier.verifier_url.as_deref(), args.id.clone())?;
+    async fn check(&self, mut args: VerifyCheckArgs) -> Result<()> {
+        let mut resubmissions = args.retry.retries;
+        loop {
+            let Some(error) = self.poll_job(&args).await? else { return Ok(()) };
 
-        args.retry
-            .into_retry()
-            .run_async_until_break(|| async {
-                let response = verification_client()
-                    .map_err(RetryError::Break)?
-                    .get(&url)
-                    .send()
-                    .await
-                    .wrap_err("Failed to request verification status")
-                    .map_err(RetryError::Retry)?;
+            // The job is final, so only a new submission can recover from a server fault.
+            let is_server_fault = error.is_server_fault();
+            let report = error.into_report();
+            let Some(submission) =
+                self.submission.as_ref().filter(|_| is_server_fault && resubmissions > 0)
+            else {
+                return Err(report.wrap_err("Checking verification result failed"));
+            };
+            resubmissions -= 1;
 
-                if response.status() == StatusCode::NOT_FOUND {
-                    return Err(RetryError::Break(eyre!(
-                        "No verification job found for ID {}",
-                        sanitize_remote_message(&args.id)
-                    )));
-                }
+            let delay = args.retry.delay;
+            sh_warn!(
+                "{report}; resubmitting in {delay} seconds ({resubmissions} tries remaining)"
+            )?;
+            tokio::time::sleep(Duration::from_secs(delay.into())).await;
 
-                if !response.status().is_success() {
-                    return Err(RetryError::Retry(eyre!(
-                        "Failed to request verification status with status code {}",
-                        response.status()
-                    )));
-                }
-
-                let job_response: SourcifyJobResponse = serde_json::from_slice(
-                    &read_capped_body(response).await.map_err(RetryError::Retry)?,
-                )
-                .wrap_err("Failed to parse job response")
-                .map_err(RetryError::Retry)?;
-
-                match job_response.into_status() {
-                    SourcifyJobStatus::Pending => {
-                        Err(RetryError::Retry(eyre!("Verification is still pending...")))
-                    }
-                    SourcifyJobStatus::AlreadyVerified => {
-                        let _ = sh_status!("Contract source code already verified");
-                        Ok(())
-                    }
-                    SourcifyJobStatus::Failed(error) => Err(RetryError::Break(eyre!(
-                        "Verification job failed:\nError Code: `{}`\nMessage: `{}`",
-                        sanitize_remote_message(&error.custom_code),
-                        sanitize_remote_message(&error.message)
-                    ))),
-                    SourcifyJobStatus::Verified { match_status } => {
-                        if let Some(contract_status) = match_status {
-                            let _ = sh_status!(
-                                "Contract successfully verified:\nStatus: `{}`",
-                                sanitize_remote_message(&contract_status),
-                            );
-                        }
-                        Ok(())
-                    }
-                }
-            })
-            .await
-            .wrap_err("Checking verification result failed")
+            match self.submit_verify_request(submission).await? {
+                Some(check_args) => args = check_args,
+                None => return Ok(()),
+            }
+        }
     }
 }
 
@@ -164,13 +133,22 @@ impl SourcifyVerificationProvider {
         }
     }
 
+    /// Submits the request and keeps it, so that [`VerificationProvider::check`] can resubmit it.
+    async fn submit_and_record(
+        &mut self,
+        submission: SourcifySubmission,
+    ) -> Result<Option<VerifyCheckArgs>> {
+        let check_args = self.submit_verify_request(&submission).await?;
+        self.submission = Some(submission);
+        Ok(check_args)
+    }
+
     async fn submit_verify_request(
         &self,
-        args: VerifyArgs,
-        body: SourcifyVerifyRequest,
-        target: &str,
+        submission: &SourcifySubmission,
     ) -> Result<Option<VerifyCheckArgs>> {
-        if !args.skip_is_verified_check && self.is_contract_verified(&args).await? {
+        let SourcifySubmission { args, body, target } = submission;
+        if !args.skip_is_verified_check && self.is_contract_verified(args).await? {
             sh_status!(
                 "Contract [{}] {:?} is already verified. Skipping verification.",
                 target,
@@ -196,7 +174,7 @@ impl SourcifyVerificationProvider {
                     let response = client
                         .post(&url)
                         .header("Content-Type", "application/json")
-                        .body(serde_json::to_string(&body)?)
+                        .body(serde_json::to_string(body)?)
                         .send()
                         .await?;
 
@@ -247,13 +225,72 @@ impl SourcifyVerificationProvider {
             }
             Ok(Some(VerifyCheckArgs {
                 id: resp.verification_id,
-                etherscan: args.etherscan,
+                etherscan: args.etherscan.clone(),
                 retry: args.retry,
-                verifier: args.verifier,
+                verifier: args.verifier.clone(),
             }))
         } else {
             Ok(None)
         }
+    }
+
+    /// Polls the job until it completes, and returns the error it completed with, if any.
+    async fn poll_job(&self, args: &VerifyCheckArgs) -> Result<Option<SourcifyErrorResponse>> {
+        let url = Self::get_job_status_url(args.verifier.verifier_url.as_deref(), args.id.clone())?;
+
+        args.retry
+            .into_retry()
+            .run_async_until_break(|| async {
+                let response = verification_client()
+                    .map_err(RetryError::Break)?
+                    .get(&url)
+                    .send()
+                    .await
+                    .wrap_err("Failed to request verification status")
+                    .map_err(RetryError::Retry)?;
+
+                if response.status() == StatusCode::NOT_FOUND {
+                    return Err(RetryError::Break(eyre!(
+                        "No verification job found for ID {}",
+                        sanitize_remote_message(&args.id)
+                    )));
+                }
+
+                if !response.status().is_success() {
+                    return Err(RetryError::Retry(eyre!(
+                        "Failed to request verification status with status code {}",
+                        response.status()
+                    )));
+                }
+
+                let job_response: SourcifyJobResponse = serde_json::from_slice(
+                    &read_capped_body(response).await.map_err(RetryError::Retry)?,
+                )
+                .wrap_err("Failed to parse job response")
+                .map_err(RetryError::Retry)?;
+
+                match job_response.into_status() {
+                    SourcifyJobStatus::Pending => {
+                        Err(RetryError::Retry(eyre!("Verification is still pending...")))
+                    }
+                    SourcifyJobStatus::AlreadyVerified => {
+                        let _ = sh_status!("Contract source code already verified");
+                        Ok(None)
+                    }
+                    SourcifyJobStatus::Failed(error) => Ok(Some(error)),
+                    SourcifyJobStatus::Verified { match_status } => {
+                        if let Some(contract_status) = match_status {
+                            let _ = sh_status!(
+                                "Contract successfully verified:\nStatus: `{}`",
+                                sanitize_remote_message(&contract_status),
+                            );
+                        }
+                        Ok(None)
+                    }
+                }
+            })
+            .await
+            .wrap_err("Checking verification result failed")
     }
 
     /// Returns the Sourcify base URL, failing on an invalid explicit URL instead of falling back
@@ -402,7 +439,15 @@ fn encode_path_segment(value: &str) -> String {
     encoded
 }
 
-#[derive(Debug, Serialize)]
+/// A verification request with the arguments needed to submit it again.
+#[derive(Clone, Debug)]
+struct SourcifySubmission {
+    args: VerifyArgs,
+    body: SourcifyVerifyRequest,
+    target: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcifyVerifyRequest {
     std_json_input: serde_json::Value,
@@ -473,6 +518,23 @@ pub struct SourcifyErrorResponse {
     message: String,
 }
 
+impl SourcifyErrorResponse {
+    /// Returns `true` if the server failed to run the job, rather than rejecting the contract.
+    ///
+    /// `container_error` is reported by Tempo's verifier when no compiler container is reachable.
+    fn is_server_fault(&self) -> bool {
+        matches!(self.custom_code.as_str(), "internal_error" | "container_error")
+    }
+
+    fn into_report(self) -> eyre::Report {
+        eyre!(
+            "Verification job failed:\nError Code: `{}`\nMessage: `{}`",
+            sanitize_remote_message(&self.custom_code),
+            sanitize_remote_message(&self.message)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,8 +545,9 @@ mod tests {
     use foundry_test_utils::{forgetest, util::SOLC_VERSION};
     use serde_json::json;
     use std::{
-        io::{Read, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
+        sync::mpsc,
         thread,
     };
 
@@ -608,6 +671,139 @@ mod tests {
         let error = format!("{error:?}");
         assert!(error.contains("Error Code: `internal_error`"), "{error}");
         assert!(error.contains("Message: `too many connections from this IP`"), "{error}");
+    }
+
+    /// Submits a contract and checks it against a server that answers with `responses` in order.
+    ///
+    /// Returns the check result and the request lines that the server received.
+    async fn submit_and_check(
+        responses: Vec<(&'static str, serde_json::Value)>,
+    ) -> (Result<()>, Vec<String>) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_url = format!("http://{}/server", server.local_addr().unwrap());
+        let (requests_tx, requests_rx) = mpsc::channel();
+        // Not joined, so that a missing request fails the test instead of blocking it.
+        thread::spawn(move || {
+            for (status, body) in responses {
+                let (socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut content_length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(len) = header.to_lowercase().strip_prefix("content-length:") {
+                        content_length = len.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                requests_tx.send(request_line.trim().to_string()).unwrap();
+
+                let body = body.to_string();
+                reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+        });
+
+        let args = VerifyArgs::parse_from([
+            "foundry-cli",
+            "0xd8509bee9c9bf012282ad33aba0d87241baf5064",
+            "--skip-is-verified-check",
+            "--chain",
+            "1",
+            "--verifier-url",
+            &server_url,
+            "--retries",
+            "1",
+            "--delay",
+            "0",
+        ]);
+        let context = ExternalVerificationContext {
+            config: Config::default(),
+            compiler_version: "0.8.30+commit.73712a01".parse().unwrap(),
+            standard_json_input: std::sync::Arc::new(json!({})),
+            target: "src/Counter.sol:Counter".to_string(),
+        };
+        let mut provider = SourcifyVerificationProvider::default();
+        let check_args = provider.submit_external(args, context).await.unwrap().unwrap();
+        let result = provider.check(check_args).await;
+        (result, requests_rx.try_iter().collect())
+    }
+
+    fn failed_job(code: &str) -> serde_json::Value {
+        json!({
+            "isJobCompleted": true,
+            "contract": null,
+            "error": { "customCode": code, "message": "failed" }
+        })
+    }
+
+    const SUBMIT_REQUEST: &str =
+        "POST /server/v2/verify/1/0xd8509bEE9C9BF012282ad33ABa0d87241bAf5064 HTTP/1.1";
+
+    #[tokio::test]
+    async fn check_resubmits_after_server_fault() {
+        for code in ["container_error", "internal_error"] {
+            let (result, requests) = submit_and_check(vec![
+                ("202 Accepted", json!({ "verificationId": "job-1" })),
+                ("200 OK", failed_job(code)),
+                ("202 Accepted", json!({ "verificationId": "job-2" })),
+                ("200 OK", json!({ "isJobCompleted": true, "contract": { "match": "match" } })),
+            ])
+            .await;
+            result.unwrap();
+            assert_eq!(
+                requests,
+                [
+                    SUBMIT_REQUEST,
+                    "GET /server/v2/verify/job-1 HTTP/1.1",
+                    SUBMIT_REQUEST,
+                    "GET /server/v2/verify/job-2 HTTP/1.1",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_stops_resubmitting_when_retries_run_out() {
+        let (result, requests) = submit_and_check(vec![
+            ("202 Accepted", json!({ "verificationId": "job-1" })),
+            ("200 OK", failed_job("container_error")),
+            ("202 Accepted", json!({ "verificationId": "job-2" })),
+            ("200 OK", failed_job("container_error")),
+        ])
+        .await;
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "Checking verification result failed: Verification job failed:\nError Code: `container_error`\nMessage: `failed`"
+        );
+        assert_eq!(requests.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn check_does_not_resubmit_rejected_contract() {
+        let (result, requests) = submit_and_check(vec![
+            ("202 Accepted", json!({ "verificationId": "job-1" })),
+            ("200 OK", failed_job("no_match")),
+        ])
+        .await;
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "Checking verification result failed: Verification job failed:\nError Code: `no_match`\nMessage: `failed`"
+        );
+        assert_eq!(requests.len(), 2);
     }
 
     #[tokio::test]
