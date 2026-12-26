@@ -2199,7 +2199,7 @@ fn format_solver_portfolio_summaries(summaries: &[SolverRunSummary]) -> String {
 
 struct Z3Session {
     child: SolverChild,
-    stdin: ChildStdin,
+    stdin: SolverInput,
     stdout: Receiver<Result<String, String>>,
     stderr: Receiver<String>,
     stdout_thread: Option<JoinHandle<()>>,
@@ -2233,7 +2233,7 @@ impl Z3Session {
 
         Ok(Self {
             child,
-            stdin,
+            stdin: SolverInput::Open(stdin),
             stdout: stdout_rx,
             stderr: stderr_rx,
             stdout_thread: Some(stdout_thread),
@@ -2247,18 +2247,12 @@ impl Z3Session {
         smt: &str,
         timeout: Option<u32>,
     ) -> SolverProcessOutcome {
-        if let Err(err) = self
-            .stdin
-            // `(reset)` keeps options, so clear a timeout an earlier query set.
-            .write_all(b"(reset)\n(set-option :timeout 0)\n")
-            .and_then(|_| self.stdin.write_all(smt.as_bytes()))
-            .and_then(|_| writeln!(self.stdin, "(echo \"{Z3_QUERY_END}\")"))
-            .and_then(|_| self.stdin.flush())
-        {
+        let started_at = Instant::now();
+        // `(reset)` keeps options, so clear a timeout an earlier query set.
+        let smt = format!("(reset)\n(set-option :timeout 0)\n{smt}(echo \"{Z3_QUERY_END}\")\n");
+        if let Err(err) = self.stdin.write(&smt, true) {
             return SolverProcessOutcome::Error(format!("failed to write solver query: {err}"));
         }
-
-        let started_at = Instant::now();
         let timeout = timeout
             .filter(|seconds| *seconds > 0)
             .map(|seconds| Duration::from_secs(seconds.into()));
@@ -2276,7 +2270,13 @@ impl Z3Session {
                     output.push('\n');
                 }
                 Ok(Err(err)) => return SolverProcessOutcome::Error(err),
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(err) = self.stdin.written(Duration::ZERO) {
+                        return SolverProcessOutcome::Error(format!(
+                            "failed to write solver query: {err}"
+                        ));
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     let stderr =
                         self.stderr.recv_timeout(SOLVER_CANCEL_CHECK_INTERVAL).unwrap_or_default();
@@ -2344,18 +2344,24 @@ fn run_solver_process(
         Err(err) => return (SolverProcessOutcome::Error(err), false),
     };
     let mut output = SolverOutput::new(child.child_mut());
-
-    if let Some(mut stdin) = child.child_mut().stdin.take()
-        && let Err(err) = stdin.write_all(smt.as_bytes())
-    {
+    let write_error = |err| {
         let err = format!("failed to write solver query: {err}");
-        return (SolverProcessOutcome::Error(err), false);
-    }
+        (SolverProcessOutcome::Error(err), false)
+    };
 
     let started_at = Instant::now();
+    let stdin = child.child_mut().stdin.take().expect("piped solver stdin is available");
+    let mut input = SolverInput::Open(stdin);
+    if let Err(err) = input.write(smt, false) {
+        return write_error(err);
+    }
     let status = loop {
+        let delivered = match input.written(Duration::ZERO) {
+            Ok(delivered) => delivered,
+            Err(err) => return write_error(err),
+        };
         if cancel.load(Ordering::SeqCst) {
-            return (SolverProcessOutcome::Cancelled, true);
+            return (SolverProcessOutcome::Cancelled, delivered);
         }
 
         // A solver that finished during the last wait counts even if the timeout just passed.
@@ -2365,13 +2371,13 @@ fn run_solver_process(
                 Ok(None) => {}
                 Err(err) => {
                     let err = format!("failed to wait for solver process: {err}");
-                    return (SolverProcessOutcome::Error(err), true);
+                    return (SolverProcessOutcome::Error(err), delivered);
                 }
             }
         }
 
         let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
-            return (SolverProcessOutcome::Unknown, true);
+            return (SolverProcessOutcome::Unknown, delivered);
         };
 
         // Read the output until every writer closes it, since a wrapper may hand it to a solver
@@ -2386,10 +2392,16 @@ fn run_solver_process(
             Ok(None) => {}
             Err(err) => {
                 let err = format!("failed to wait for solver process: {err}");
-                return (SolverProcessOutcome::Error(err), true);
+                return (SolverProcessOutcome::Error(err), delivered);
             }
         }
     };
+    // The solver is gone, so the write ends now unless a descendant keeps the pipe open.
+    match input.written(SOLVER_WRITE_GRACE) {
+        Ok(true) => {}
+        Ok(false) => return write_error(std::io::ErrorKind::TimedOut.into()),
+        Err(err) => return write_error(err),
+    }
     let (stdout, stderr) = match output.finish() {
         Ok(output) => output,
         Err(err) => {
@@ -2424,6 +2436,54 @@ fn is_z3_model_unavailable(
             line.starts_with("(error ") && line.contains("model is not available")
         })
         && lines.next().is_none()
+}
+
+/// Standard input of a running solver process.
+enum SolverInput {
+    Open(ChildStdin),
+    /// A thread still writes the query and then sends the pipe back if it stays open. Nobody joins
+    /// it, since a solver that does not read its input blocks it.
+    Writing(Receiver<std::io::Result<Option<ChildStdin>>>),
+    Closed,
+}
+
+impl SolverInput {
+    /// Sends `query` to the solver without waiting for the solver to read it, and then closes the
+    /// input unless `keep_open` is set. The solver must have read the previous query.
+    fn write(&mut self, query: &str, keep_open: bool) -> std::io::Result<()> {
+        self.written(SOLVER_WRITE_GRACE)?;
+        let Self::Open(mut stdin) = std::mem::replace(self, Self::Closed) else {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        };
+        let (head, tail) = query.as_bytes().split_at(query.len().min(SOLVER_PIPE_CAPACITY));
+        stdin.write_all(head)?;
+        if !tail.is_empty() {
+            let tail = tail.to_vec();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(stdin.write_all(&tail).map(|()| keep_open.then_some(stdin)));
+            });
+            *self = Self::Writing(rx);
+        } else if keep_open {
+            *self = Self::Open(stdin);
+        }
+        Ok(())
+    }
+
+    /// Waits up to `wait` for the end of the last write, and returns whether it ended.
+    fn written(&mut self, wait: Duration) -> std::io::Result<bool> {
+        let Self::Writing(writer) = self else { return Ok(true) };
+        let result = match writer.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => return Ok(false),
+            Err(RecvTimeoutError::Disconnected) => Err(std::io::ErrorKind::BrokenPipe.into()),
+        };
+        *self = Self::Closed;
+        if let Some(stdin) = result? {
+            *self = Self::Open(stdin);
+        }
+        Ok(true)
+    }
 }
 
 /// Standard output and error of a running solver process, read on the waiting thread while it
