@@ -17,7 +17,10 @@ pub use call_override::RandomCallGenerator;
 
 mod filters;
 use crate::BasicTxDetails;
-use evm2::evm::AccountChanges;
+use evm2::{
+    bytecode::Bytecode,
+    evm::{AccountChanges, DbResult},
+};
 pub use filters::{ArtifactFilters, SenderFilters};
 use foundry_common::{ContractsByAddress, ContractsByArtifact};
 
@@ -84,14 +87,16 @@ impl FuzzRunIdentifiedContracts {
         targets.fuzzed_functions().map(|(address, function)| (*address, function.clone())).collect()
     }
 
-    /// If targets are updatable, collect all contracts created during an invariant run (which
-    /// haven't been discovered yet).
+    /// If targets are updatable, collect all contracts created or touched during an invariant run
+    /// (which haven't been discovered yet).
     ///
     /// `state_changes` are the call's [`AccountChanges`], as returned by
-    /// `ExecutedTx::account_changes` or `PendingState::account_changes`.
+    /// `ExecutedTx::account_changes` or `PendingState::account_changes`. They hold only new code,
+    /// so `load_code` returns the code that a touched contract had before, by its hash.
     pub fn collect_created_contracts<'a>(
         &self,
         state_changes: impl IntoIterator<Item = AccountChanges<'a>>,
+        load_code: impl Fn(B256) -> DbResult<Bytecode>,
         project_contracts: &ContractsByArtifact,
         setup_contracts: &ContractsByAddress,
         artifact_filters: &ArtifactFilters,
@@ -109,18 +114,21 @@ impl FuzzRunIdentifiedContracts {
             {
                 continue;
             }
-            let Some((code_hash, code)) = changes.code.or_else(|| {
-                changes.current.and_then(|info| Some((info.code_hash, info.code.as_ref()?)))
-            }) else {
+            let Some(info) = changes.current.filter(|info| !info.is_empty_code_hash()) else {
                 continue;
             };
-            if code.is_empty() {
+            // Later calls touch a target again.
+            if changes.code.is_none() && self.targets.borrow().contains_key(&address) {
                 continue;
             }
+            let load_code = || match changes.code {
+                Some((_, code)) => Ok(code.clone()),
+                None => load_code(info.code_hash),
+            };
             let Some(contract) = self.target_contract_for_code(
                 address,
-                code_hash,
-                code.original_byte_slice(),
+                info.code_hash,
+                load_code,
                 project_contracts,
                 artifact_filters,
             )?
@@ -141,7 +149,7 @@ impl FuzzRunIdentifiedContracts {
         &self,
         address: Address,
         code_hash: B256,
-        code: &[u8],
+        load_code: impl FnOnce() -> DbResult<Bytecode>,
         project_contracts: &ContractsByArtifact,
         artifact_filters: &ArtifactFilters,
     ) -> eyre::Result<Option<CachedTargetContract>> {
@@ -151,7 +159,7 @@ impl FuzzRunIdentifiedContracts {
         }
 
         let cached_match = if let Some((artifact, contract_data)) =
-            project_contracts.find_by_deployed_code(code)
+            project_contracts.find_by_deployed_code(load_code()?.original_byte_slice())
         {
             artifact_filters.get_targeted_functions(artifact, &contract_data.abi)?.map(
                 |targeted_functions| CachedTargetContract {
@@ -398,20 +406,8 @@ impl TargetedContract {
     }
 
     pub fn rebuild_function_lookups(&mut self) {
-        let functions_by_selector =
-            self.abi.functions().fold(FunctionLookup::default(), |mut functions, function| {
-                functions.entry(function.selector()).or_insert_with(|| function.clone());
-                functions
-            });
-        let fuzzed_functions_by_selector = self.abi_fuzzed_functions().fold(
-            FunctionLookup::default(),
-            |mut functions, function| {
-                functions.entry(function.selector()).or_insert_with(|| function.clone());
-                functions
-            },
-        );
-        self.functions_by_selector = functions_by_selector;
-        self.fuzzed_functions_by_selector = fuzzed_functions_by_selector;
+        self.functions_by_selector = function_lookup(self.abi.functions());
+        self.fuzzed_functions_by_selector = function_lookup(self.abi_fuzzed_functions());
     }
 
     /// Returns any ABI function for the given selector.
@@ -692,15 +688,20 @@ pub fn is_optimization_invariant(func: &Function) -> bool {
     func.outputs.len() == 1 && func.outputs[0].ty == "int256"
 }
 
+/// Indexes `functions` by selector, keeping the first function of each selector.
+fn function_lookup<'a>(functions: impl Iterator<Item = &'a Function>) -> FunctionLookup {
+    functions.fold(FunctionLookup::default(), |mut functions, function| {
+        functions.entry(function.selector()).or_insert_with(|| function.clone());
+        functions
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::CallDetails;
     use alloy_primitives::U256;
-    use evm2::{
-        bytecode::Bytecode,
-        evm::{AccountInfo, PendingState, StorageOverlay},
-    };
+    use evm2::evm::{AccountInfo, PendingState, StorageOverlay};
     use foundry_compilers::{
         ArtifactId,
         artifacts::{
@@ -911,7 +912,7 @@ mod tests {
             JsonAbi::new(),
         );
         let mut targets = TargetedContracts::new();
-        for address in [existing, setup, untouched, touched] {
+        for address in [existing, setup, untouched] {
             targets.inner.insert(
                 address,
                 TargetedContract::new("AlreadyTargeted".to_string(), JsonAbi::new()),
@@ -922,7 +923,9 @@ mod tests {
         let mut state = PendingState::default();
         insert_created_account(&mut state, existing, runtime_code.clone());
         insert_created_account(&mut state, setup, runtime_code.clone());
-        let loaded = AccountInfo::default().with_code(Bytecode::new_raw(runtime_code.clone()));
+        let code = Bytecode::new_raw(runtime_code.clone());
+        // The state of a call has no code for an account whose code did not change.
+        let loaded = AccountInfo { code: None, ..AccountInfo::default().with_code(code.clone()) };
         state.insert_account(untouched, Some(loaded.clone()), Some(loaded.clone()));
         insert_created_account(&mut state, created, runtime_code);
         let storage = StorageOverlay::default();
@@ -943,6 +946,10 @@ mod tests {
         identified
             .collect_created_contracts(
                 state.account_changes().chain([touched_only]),
+                |code_hash| {
+                    assert_eq!(code_hash, loaded.code_hash);
+                    Ok(code.clone())
+                },
                 &project_contracts,
                 &setup_contracts,
                 &ArtifactFilters::default(),
@@ -962,7 +969,8 @@ mod tests {
 
         identified
             .collect_created_contracts(
-                state.account_changes(),
+                state.account_changes().chain([touched_only]),
+                |_| unreachable!(),
                 &Default::default(),
                 &setup_contracts,
                 &ArtifactFilters::default(),
@@ -1004,6 +1012,7 @@ mod tests {
         identified
             .collect_created_contracts(
                 state.account_changes(),
+                |_| unreachable!(),
                 &project_contracts,
                 &ContractsByAddress::default(),
                 &ArtifactFilters::default(),

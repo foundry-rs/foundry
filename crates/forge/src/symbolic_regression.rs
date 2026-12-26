@@ -157,8 +157,8 @@ pub(crate) fn attach_symbolic_regressions_to_suites<'a>(
     }
 }
 
-fn load_artifact(path: &Path) -> Result<SymbolicCounterexampleArtifact> {
-    let value = fs::read_json_file::<serde_json::Value>(path)?;
+/// Checks that a symbolic counterexample artifact has the supported schema version and name.
+pub(crate) fn check_artifact_schema(value: &serde_json::Value, path: &Path) -> Result<()> {
     let schema_version =
         value.get("schema_version").and_then(serde_json::Value::as_u64).ok_or_else(|| {
             eyre::eyre!(
@@ -183,6 +183,12 @@ fn load_artifact(path: &Path) -> Result<SymbolicCounterexampleArtifact> {
             path.display()
         );
     }
+    Ok(())
+}
+
+fn load_artifact(path: &Path) -> Result<SymbolicCounterexampleArtifact> {
+    let value = fs::read_json_file::<serde_json::Value>(path)?;
+    check_artifact_schema(&value, path)?;
     let artifact = serde_json::from_value::<SymbolicCounterexampleArtifact>(value)?;
     if artifact.replay.status != SymbolicReplayStatus::Confirmed {
         bail!(
@@ -250,7 +256,7 @@ fn plan_symbolic_regression(
     if artifact.calls.iter().any(|call| call.gas_price.is_some()) {
         writeln!(contents, "    function nextCallGasPrice(uint256 newGasPrice) external;")?;
     }
-    writeln!(contents, "    function prank(address msgSender) external;")?;
+    writeln!(contents, "    function prank(address msgSender, address txOrigin) external;")?;
     writeln!(contents, "    function roll(uint256 newHeight) external;")?;
     writeln!(contents, "    function warp(uint256 newTimestamp) external;")?;
     if !artifact.storage.is_empty() {
@@ -300,14 +306,14 @@ fn plan_symbolic_regression(
                     Some(index),
                 )?;
             }
-            writeln!(contents, "        __foundrySymbolicVm.prank({CALLER});")?;
+            writeln!(contents, "        __foundrySymbolicVm.prank({CALLER}, {CALLER});")?;
             writeln!(
                 contents,
                 "        __foundrySymbolicRegressionCall(address(this), hex\"{}\", 0, true);",
                 hex::encode(selector_from_signature(&artifact.test.test))
             )?;
             if call_after_invariant {
-                writeln!(contents, "        __foundrySymbolicVm.prank({CALLER});")?;
+                writeln!(contents, "        __foundrySymbolicVm.prank({CALLER}, {CALLER});")?;
                 writeln!(
                     contents,
                     "        __foundrySymbolicRegressionCall(address(this), hex\"{}\", 0, true);",
@@ -462,7 +468,7 @@ fn write_call(
     if let Some(gas_price) = call.gas_price {
         writeln!(out, "        __foundrySymbolicVm.nextCallGasPrice({gas_price});")?;
     }
-    writeln!(out, "        __foundrySymbolicVm.prank({});", call.sender)?;
+    writeln!(out, "        __foundrySymbolicVm.prank({0}, {0});", call.sender)?;
     let value = sequence_call_index
         .filter(|_| call.value.is_some_and(|value| !value.is_zero()))
         .map_or_else(
@@ -730,7 +736,7 @@ mod tests {
         assert!(contents.contains("function nextCallGasPrice(uint256 newGasPrice) external;"));
         assert!(contents.to_lowercase().contains(
             "__foundrysymbolicvm.nextcallgasprice(56);
-        __foundrysymbolicvm.prank(0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0);
+        __foundrysymbolicvm.prank(0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0, 0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0);
         bool __foundrysymbolicok0 = __foundrysymbolicregressioncall(address(0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f), hex\"12345678\", 0, false);"
         ));
         assert!(!contents.contains("tx.gasprice"));

@@ -395,14 +395,37 @@ impl SymbolicExecutor {
         min_gas: Option<u64>,
         data: SymBytes,
         count: Option<u64>,
-    ) -> CheatcodeOutcome {
+    ) -> Result<CheatcodeOutcome, SymbolicError> {
         let expected = ExpectedCall::new(callee, value, gas, min_gas, data, count);
-        match register_expected_call(&mut state.expected_calls, &mut self.cx, expected) {
-            Ok(()) => CheatcodeOutcome::Continue(Vec::new()),
-            Err(message) => {
-                CheatcodeOutcome::Revert(error_string_return_data(&mut self.cx, message))
-            }
+        let conflicts = state
+            .expected_calls
+            .iter()
+            .filter_map(|call| call.conflict_condition(&mut self.cx, &expected))
+            .collect();
+        let conflict = SymBoolExpr::or(&mut self.cx, conflicts);
+        let (constraints, may_conflict) =
+            self.constraints_with_condition(state, conflict.clone())?;
+        if !may_conflict {
+            register_expected_call(&mut state.expected_calls, &mut self.cx, expected);
+            return Ok(CheatcodeOutcome::Continue(Vec::new()));
         }
+
+        let message = if count.is_some() {
+            "counted expected calls can only bet set once"
+        } else {
+            "cannot overwrite a counted expectCall with a non-counted expectCall"
+        };
+        let revert = error_string_return_data(&mut self.cx, message);
+        if conflict.as_const().is_some() {
+            return Ok(CheatcodeOutcome::Revert(revert));
+        }
+        // Symbolic callees or data conflict only for some values.
+        let mut passing = state.clone();
+        passing.constraints.push(conflict.not(&mut self.cx));
+        passing.defer_feasibility_check();
+        register_expected_call(&mut passing.expected_calls, &mut self.cx, expected);
+        state.constraints = constraints;
+        Ok(CheatcodeOutcome::Fork { passing: Box::new(passing), revert: Some(revert) })
     }
 
     pub(super) fn set_expected_create(
@@ -616,13 +639,13 @@ impl SymbolicExecutor {
         child.call_depth_base = child.call_depth;
         child.world = failure_world.clone();
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
         }
         if let Some((origin, origin_word)) = pranked_origin {
             child.origin = origin;
             child.origin_word = origin_word;
         }
-        child.world.mark_current_transaction_created(created);
+        child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
@@ -736,8 +759,7 @@ impl SymbolicExecutor {
                 joined => joined,
             };
             match joined {
-                JoinedCallOutcome::Failure(parent)
-                | JoinedCallOutcome::Success { parent, unmet_expected_revert: Some(_), .. } => {
+                JoinedCallOutcome::Failure(parent) => {
                     *state = parent;
                     return Ok(StepOutcome::Failure);
                 }
@@ -761,32 +783,51 @@ impl SymbolicExecutor {
                     )?;
                     parents.push_back(parent);
                 }
-                JoinedCallOutcome::Success { mut parent, child, .. } => {
+                JoinedCallOutcome::Success { mut parent, child, mut unmet_expected_revert } => {
+                    // Like Forge's `create_end`, the CREATE settles a `vm.expectRevert` that
+                    // internal mode leaves pending after a successful call.
+                    if parent.expected_revert.take().is_some() {
+                        unmet_expected_revert = Some("next call did not revert as expected");
+                    }
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&failure_world);
+                        parent.world.end_isolated_transaction(&failure_world);
                     }
-                    self.observe_expected_create(
-                        &mut parent,
-                        creator,
-                        CreateKind::Create,
-                        &child.frame.return_data,
-                    )?;
                     if !parent.world.is_destroyed(created) {
                         parent
                             .world
                             .install_code(created, child.frame.return_data.to_code(&mut self.cx)?);
                     }
-                    let return_data =
-                        SymReturnData::from_words(&mut self.cx, vec![created_word.clone()]);
-                    complete_cheatcode_call(
-                        &mut self.cx,
-                        &mut parent,
-                        out_offset.clone(),
-                        out_size,
-                        return_data,
-                    )?;
-                    parents.push_back(parent);
+                    // Like a native CREATE, under an unmet `vm.expectRevert` the code stays
+                    // deployed, but `expectCreate` does not count it and the cheatcode call
+                    // reverts with a `CheatcodeError` the caller can catch.
+                    if let Some(reason) = unmet_expected_revert {
+                        let return_data = error_string_return_data(&mut self.cx, reason);
+                        revert_cheatcode_call(
+                            &mut self.cx,
+                            &mut parent,
+                            out_offset.clone(),
+                            out_size,
+                            return_data,
+                        )?;
+                        parents.push_back(parent);
+                    } else {
+                        let return_data =
+                            SymReturnData::from_words(&mut self.cx, vec![created_word.clone()]);
+                        complete_cheatcode_call(
+                            &mut self.cx,
+                            &mut parent,
+                            out_offset.clone(),
+                            out_size,
+                            return_data,
+                        )?;
+                        parents.extend(self.observe_expected_create(
+                            parent,
+                            creator,
+                            CreateKind::Create,
+                            &child.frame.return_data,
+                        )?);
+                    }
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {
                     if rejected_runtime.is_some() {
@@ -816,15 +857,19 @@ impl SymbolicExecutor {
         Ok(self.resume_parent_paths(state, worklist, parents))
     }
 
+    /// Settles `vm.expectCreate` for a completed create and returns the paths it continues on: one
+    /// for each expectation the create may meet, and one where it meets none.
+    ///
+    /// Like Forge, the first expectation that matches takes the create.
     pub(super) fn observe_expected_create(
         &mut self,
-        state: &mut PathState,
+        mut state: PathState,
         deployer: Address,
         kind: CreateKind,
         runtime: &SymReturnData,
-    ) -> Result<(), SymbolicError> {
+    ) -> Result<Vec<PathState>, SymbolicError> {
         if state.expected_creates.is_empty() {
-            return Ok(());
+            return Ok(vec![state]);
         }
         // An unrelated deployment may have symbolic immutable bytes in its runtime code.
         let conditions = state
@@ -833,12 +878,12 @@ impl SymbolicExecutor {
             .filter_map(|expected| expected.deployer_match_condition(&mut self.cx, deployer, kind))
             .collect::<Vec<_>>();
         let condition = SymBoolExpr::or(&mut self.cx, conditions);
-        let (_, match_sat) = self.constraints_with_condition(state, condition)?;
+        let (_, match_sat) = self.constraints_with_condition(&state, condition)?;
         if !match_sat {
-            return Ok(());
+            return Ok(vec![state]);
         }
         let bytecode = runtime.read_concrete(&mut self.cx, "symbolic expected create bytecode")?;
-        let mut mismatch_constraints = None;
+        let mut paths = Vec::new();
         for idx in 0..state.expected_creates.len() {
             let Some(condition) = state.expected_creates[idx].match_condition(
                 &mut self.cx,
@@ -849,26 +894,25 @@ impl SymbolicExecutor {
                 continue;
             };
             let (match_constraints, match_sat) =
-                self.constraints_with_condition(state, condition.clone())?;
+                self.constraints_with_condition(&state, condition.clone())?;
             let mismatch_condition = condition.not(&mut self.cx);
-            let (candidate_mismatch_constraints, mismatch_sat) =
-                self.constraints_with_condition(state, mismatch_condition)?;
+            let (mismatch_constraints, mismatch_sat) =
+                self.constraints_with_condition(&state, mismatch_condition)?;
 
-            if match_sat && !mismatch_sat {
-                state.constraints = match_constraints;
-                state.expected_creates.swap_remove(idx);
-                return Ok(());
+            if match_sat {
+                let mut matched = state.clone();
+                matched.constraints = match_constraints;
+                matched.expected_creates.swap_remove(idx);
+                paths.push(matched);
             }
-
-            if mismatch_sat {
-                mismatch_constraints.get_or_insert(candidate_mismatch_constraints);
+            if !mismatch_sat {
+                return Ok(paths);
             }
+            state.constraints = mismatch_constraints;
         }
 
-        if let Some(constraints) = mismatch_constraints {
-            state.constraints = constraints;
-        }
-        Ok(())
+        paths.push(state);
+        Ok(paths)
     }
 
     /// Returns the address words the CALL on top of the stack must decide before it runs, each
@@ -1905,7 +1949,7 @@ impl SymbolicExecutor {
                 } else {
                     (gas, None)
                 };
-                Ok(self.set_expected_call(state, callee, value, gas, min_gas, data, count))
+                self.set_expected_call(state, callee, value, gas, min_gas, data, count)
             }
             expectCreateCall::SELECTOR | expectCreate2Call::SELECTOR => {
                 let bytecode =
@@ -2073,7 +2117,11 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             readCallersCall::SELECTOR => {
-                Ok(CheatcodeOutcome::Continue(state.read_callers_words(&mut self.cx)))
+                let words = state.read_callers_words(&mut self.cx);
+                for word in &words {
+                    self.observe_sender(word);
+                }
+                Ok(CheatcodeOutcome::Continue(words))
             }
             addrCall::SELECTOR => {
                 let private_key = read_constrained_word(&mut self.cx, 0, "symbolic vm.addr")?;
@@ -2085,13 +2133,16 @@ impl SymbolicExecutor {
                 let compact = selector == signCompact_1Call::SELECTOR;
                 let message = if compact { "symbolic vm.signCompact" } else { "symbolic vm.sign" };
                 let private_key = read_constrained_word(&mut self.cx, 0, message)?;
-                let digest = read_constrained_word(&mut self.cx, 1, message)?;
-                Ok(CheatcodeOutcome::Continue(sign_hash_words(
-                    &mut self.cx,
-                    private_key,
-                    digest,
-                    compact,
-                )?))
+                let digest = read_word(&mut self.cx, 1)?;
+                let words = if let Some(digest) = state.constrained_word(&mut self.cx, &digest) {
+                    sign_hash_words(&mut self.cx, private_key, digest, compact)?
+                } else {
+                    let (words, constraints) =
+                        sign_symbolic_hash_words(&mut self.cx, private_key, &digest, compact)?;
+                    state.constraints.extend(constraints);
+                    words
+                };
+                Ok(CheatcodeOutcome::Continue(words))
             }
             deriveKey_0Call::SELECTOR
             | deriveKey_1Call::SELECTOR
@@ -2215,6 +2266,7 @@ impl SymbolicExecutor {
             }
             loadCall::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
+                self.observe_account_storage(executor, state, target.clone())?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 self.resolve_folded_slot(&state.world, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
@@ -2260,7 +2312,7 @@ impl SymbolicExecutor {
                         &format!("vm.etch: cannot use precompile {target} as an argument"),
                     )));
                 }
-                // Constant code of any length is read whole; only symbolic code is bounded.
+                // Constant code is read whole. Other code is never longer than the input.
                 let code = if let Ok(code) = read_abi_dynamic_bytes_arg(
                     &mut self.cx,
                     &state.memory,
@@ -2276,7 +2328,7 @@ impl SymbolicExecutor {
                         state,
                         args_offset,
                         1,
-                        self.config.max_dynamic_length as usize,
+                        in_size,
                         "symbolic vm.etch",
                     )?;
                     SymCode::from_byte_exprs(&mut self.cx, code)
@@ -2311,6 +2363,8 @@ impl SymbolicExecutor {
                         state.world.mark_eip2935_history_unknown();
                     }
                 }
+                let account = SymExpr::constant(&mut self.cx, address_word(target));
+                self.observe_account_storage(executor, state, account)?;
                 state.world.install_code(target, code);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -2363,10 +2417,17 @@ impl SymbolicExecutor {
                 let Ok(nonce) = u64::try_from(nonce) else {
                     return Err(SymbolicError::Unsupported("symbolic vm.setNonce nonce"));
                 };
-                if selector == setNonceCall::SELECTOR
-                    && nonce < state.world.nonce(executor, target)?
-                {
-                    return Ok(CheatcodeOutcome::Failure);
+                if selector == setNonceCall::SELECTOR {
+                    let current = state.world.nonce(executor, target)?;
+                    if nonce < current {
+                        return Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                            &mut self.cx,
+                            &format!(
+                                "vm.setNonce: new nonce ({nonce}) must be strictly equal to or \
+                                 higher than the account's current nonce ({current})"
+                            ),
+                        )));
+                    }
                 }
                 state.set_persistent_nonce(executor, target, nonce)?;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
@@ -2465,9 +2526,12 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![exists]))
             }
             activeForkCall::SELECTOR => {
-                let id = executor.active_fork_id.ok_or(SymbolicError::Unsupported(
-                    "symbolic vm.activeFork requires an active forked executor",
-                ))?;
+                let Some(id) = executor.active_fork_id else {
+                    return Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                        &mut self.cx,
+                        "vm.activeFork: no active fork",
+                    )));
+                };
                 let id = SymExpr::constant(&mut self.cx, id);
                 Ok(CheatcodeOutcome::Continue(vec![id]))
             }
@@ -2479,6 +2543,12 @@ impl SymbolicExecutor {
                 Err(SymbolicError::Unsupported(
                     "symbolic vm.selectFork can only select the already active fork",
                 ))
+            }
+            rollFork_0Call::SELECTOR if executor.active_fork_id.is_none() => {
+                Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                    &mut self.cx,
+                    "vm.rollFork: No fork active",
+                )))
             }
             rollFork_0Call::SELECTOR | rollFork_2Call::SELECTOR => {
                 let with_id = selector == rollFork_2Call::SELECTOR;
@@ -2664,6 +2734,18 @@ impl SymbolicExecutor {
                 }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
+            blobhashesCall::SELECTOR | getBlobhashesCall::SELECTOR
+                if executor.spec_id < SpecId::CANCUN =>
+            {
+                let message = if selector == blobhashesCall::SELECTOR {
+                    "vm.blobhashes: `blobhashes` is not supported before the Cancun hard fork; \
+                     see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+                } else {
+                    "vm.getBlobhashes: `getBlobhashes` is not supported before the Cancun hard \
+                     fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+                };
+                Ok(CheatcodeOutcome::Revert(error_string_return_data(&mut self.cx, message)))
+            }
             blobhashesCall::SELECTOR => {
                 let values =
                     decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
@@ -2694,6 +2776,15 @@ impl SymbolicExecutor {
                     &mut self.cx,
                     "vm.difficulty: `difficulty` is not supported after the Paris hard fork, use \
                      `prevrandao` instead; see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399",
+                )))
+            }
+            prevrandao_0Call::SELECTOR | prevrandao_1Call::SELECTOR
+                if executor.spec_id < SpecId::MERGE =>
+            {
+                Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                    &mut self.cx,
+                    "vm.prevrandao: `prevrandao` is not supported before the Paris hard fork, use \
+                     `difficulty` instead; see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399",
                 )))
             }
             coinbaseCall::SELECTOR => {

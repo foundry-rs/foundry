@@ -6130,3 +6130,51 @@ Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
     });
     cmd.forge_fuse().args(["test"]).assert_failure().stdout_eq(expected);
 }
+
+// Old compilers reject the generated code, so their tests embed the contracts that they deploy and
+// must compile again when one changes, even if the analysis does not recognize the deployment.
+#[forgetest]
+fn preprocess_unsupported_solc_stays_native(prj: _, cmd: _) {
+    for (version, parameters, deployment) in [
+        ("0.5.17", "", "new Counter()"),
+        ("0.5.17", "", "(new Counter).value(0)()"),
+        ("0.6.12", "uint256", "new Counter(7)"),
+    ] {
+        prj.update_config(|config| {
+            config.solc = Some(foundry_config::SolcReq::Version(version.parse().unwrap()));
+        });
+        let source = format!(
+            r#"
+pragma solidity {version};
+contract Counter {{
+    constructor({parameters}) public payable {{}}
+    function number() external pure returns (uint256) {{ return 111; }}
+}}
+"#
+        );
+        prj.add_raw_source("Counter.sol", &source);
+        prj.add_raw_test(
+            "Counter.t.sol",
+            &format!(
+                r#"
+pragma solidity {version};
+pragma experimental ABIEncoderV2;
+import "../src/Counter.sol";
+contract CounterTest {{
+    function test_deploy() external {{
+        require({deployment}.number() == 111, "number changed");
+    }}
+}}
+"#
+            ),
+        );
+        cmd.forge_fuse().arg("test").assert_success();
+
+        prj.add_raw_source("Counter.sol", &source.replace("return 111", "return 222"));
+        cmd.forge_fuse().arg("test").assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: number changed] test_deploy() ([GAS])
+...
+"#]]);
+    }
+}

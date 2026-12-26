@@ -9,7 +9,7 @@ use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
     core::{
         backend::Backend,
-        evm::{EvmEnv, FoundryEvmFactory, bsc_p256},
+        evm::{EvmEnv, EvmFactoryFor, FoundryEvmFactory, bsc_p256},
     },
     fuzz::strategies::LiteralsDictionary,
     inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
@@ -110,6 +110,8 @@ pub struct ExecutorView<'a> {
     pub(crate) precompiles: Box<dyn NetworkPrecompiles + 'a>,
     /// Those the network lists, in address order. Like Forge's, cheatcodes only reject these.
     pub(crate) precompile_addresses: Vec<Address>,
+    /// Precompiles the configured network adds to those of `spec_id`, listed or not.
+    pub(crate) network_precompiles: Vec<Address>,
     /// Whether the network has others, such as the tokens of Tempo and Base.
     pub(crate) unlisted_precompiles: bool,
     /// BSC's `P256VERIFY` in `precompiles`, as [`bsc_p256`] describes it. No other precompile that
@@ -192,8 +194,16 @@ impl<'a> ExecutorView<'a> {
     /// Snapshots the environment, backend, and cheatcode configuration of `executor`.
     pub fn new<FEN: FoundryEvmNetwork>(executor: &'a Executor<FEN>) -> Self {
         let backend = executor.backend();
-        let evm_env = executor.evm_env();
+        let mut evm_env = *executor.evm_env();
         let cheats = executor.inspector().cheatcodes.as_deref();
+        // Concrete calls use the version last requested with `vm.setEvmVersion`. The executor's
+        // environment only takes it over when `setUp` returns, and loses it again when the test
+        // function has inline configuration.
+        if let Some(spec) = cheats.and_then(|cheats| cheats.execution_evm_version)
+            && spec != evm_env.spec
+        {
+            evm_env = EvmFactoryFor::<FEN>::default().env_with_spec(evm_env, spec);
+        }
         let block = cheats.and_then(|cheats| cheats.block.as_ref()).unwrap_or(&evm_env.block);
         let difficulty = if evm_env.version.feature(EvmFeatures::EIP4399) {
             block.prevrandao
@@ -215,19 +225,22 @@ impl<'a> ExecutorView<'a> {
             .unwrap_or_default();
 
         let evm =
-            backend.factory().new_evm(EmptyDB::default(), EvmEnv { block: *block, ..*evm_env });
+            backend.factory().new_evm(EmptyDB::default(), EvmEnv { block: *block, ..evm_env });
         let mut precompile_addresses = evm.precompiles().addresses();
         precompile_addresses.sort_unstable();
-        let network_precompiles = backend.networks().precompiles(None).into_values();
-        let unlisted_precompiles = network_precompiles.chain([BASE_TOKEN_ADDRESS]).any(|address| {
-            evm.precompiles().contains(&address) && !precompile_addresses.contains(&address)
-        });
+        let network_precompiles =
+            backend.networks().precompiles(None).into_values().collect::<Vec<_>>();
+        let unlisted_precompiles =
+            network_precompiles.iter().chain([&BASE_TOKEN_ADDRESS]).any(|address| {
+                evm.precompiles().contains(address) && !precompile_addresses.contains(address)
+            });
 
         Self {
             backend,
-            spec_id: executor.spec_id().into(),
+            spec_id: evm_env.spec.into(),
             precompiles: Box::new(RefCell::new(evm)),
             precompile_addresses,
+            network_precompiles,
             unlisted_precompiles,
             bsc_p256: bsc_p256(evm_env.chain_id(), block.timestamp.saturating_to()),
             chain_id: overrides

@@ -51,6 +51,7 @@ use std::{
     str::FromStr,
     sync::Arc,
 };
+use tempo_precompiles::tip20;
 
 mod record_debug_step;
 use foundry_common::fmt::format_token_raw;
@@ -214,34 +215,15 @@ impl Display for AccountStateDiffs {
             writeln!(f, "- state diff:")?;
             for (slot, slot_changes) in &self.state_diff {
                 match &slot_changes.slot_info {
-                    Some(slot_info)
-                        if slot_info.members.as_ref().is_some_and(|members| {
-                            members.iter().any(|member| member.decoded.is_some())
-                        }) =>
-                    {
-                        // Keep raw values because decoded members may omit unsupported fields.
-                        writeln!(
-                            f,
-                            "@ {slot} ({}, {}): {} → {}",
-                            slot_info.label,
-                            slot_info.slot_type,
-                            slot_changes.previous_value,
-                            slot_changes.new_value
-                        )?;
-                        for member in slot_info.members.iter().flatten() {
-                            let Some(decoded) = &member.decoded else { continue };
-                            writeln!(
-                                f,
-                                "    {} ({}): {} → {}",
-                                member.label,
-                                member.slot_type,
-                                format_token_raw(&decoded.previous_value),
-                                format_token_raw(&decoded.new_value)
-                            )?;
-                        }
-                    }
                     Some(slot_info) => {
-                        if let Some(decoded) = &slot_info.decoded {
+                        let has_decoded_members = slot_info
+                            .members
+                            .iter()
+                            .flatten()
+                            .any(|member| member.decoded.is_some());
+                        if let Some(decoded) = &slot_info.decoded
+                            && !has_decoded_members
+                        {
                             // Have slot info with decoded values - show decoded values
                             writeln!(
                                 f,
@@ -252,7 +234,7 @@ impl Display for AccountStateDiffs {
                                 format_token_raw(&decoded.new_value)
                             )?;
                         } else {
-                            // Have slot info but no decoded values - show raw hex values
+                            // Show raw hex values: decoded members may omit unsupported fields.
                             writeln!(
                                 f,
                                 "@ {slot} ({}, {}): {} → {}",
@@ -260,6 +242,17 @@ impl Display for AccountStateDiffs {
                                 slot_info.slot_type,
                                 slot_changes.previous_value,
                                 slot_changes.new_value
+                            )?;
+                        }
+                        for member in slot_info.members.iter().flatten() {
+                            let Some(decoded) = &member.decoded else { continue };
+                            writeln!(
+                                f,
+                                "    {} ({}): {} → {}",
+                                member.label,
+                                member.slot_type,
+                                format_token_raw(&decoded.previous_value),
+                                format_token_raw(&decoded.new_value)
                             )?;
                         }
                     }
@@ -678,26 +671,14 @@ impl Cheatcode for feeCall {
 impl Cheatcode for prevrandao_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { newPrevrandao } = self;
-        ensure!(
-            ccx.spec().into() >= SpecId::MERGE,
-            "`prevrandao` is not supported before the Paris hard fork, use `difficulty` instead; \
-             see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399"
-        );
-        ccx.update_block(|block| block.prevrandao = (*newPrevrandao).into());
-        Ok(Default::default())
+        set_prevrandao(ccx, (*newPrevrandao).into())
     }
 }
 
 impl Cheatcode for prevrandao_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { newPrevrandao } = self;
-        ensure!(
-            ccx.spec().into() >= SpecId::MERGE,
-            "`prevrandao` is not supported before the Paris hard fork, use `difficulty` instead; \
-             see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399"
-        );
-        ccx.update_block(|block| block.prevrandao = *newPrevrandao);
-        Ok(Default::default())
+        set_prevrandao(ccx, *newPrevrandao)
     }
 }
 
@@ -1064,72 +1045,56 @@ impl Cheatcode for readCallersCall {
 impl Cheatcode for snapshotValue_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name, value } = self;
-        inner_value_snapshot(ccx, None, Some(name.clone()), value.to_string())
+        inner_value_snapshot(ccx, None, Some(name), value.to_string())
     }
 }
 
 impl Cheatcode for snapshotValue_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { group, name, value } = self;
-        inner_value_snapshot(ccx, Some(group.clone()), Some(name.clone()), value.to_string())
+        inner_value_snapshot(ccx, Some(group), Some(name), value.to_string())
     }
 }
 
 impl Cheatcode for snapshotGasLastCall_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name } = self;
-        if ccx.state.gas_metering.last_call_gas.is_none() {
-            bail!("no external call was made yet");
-        }
-        let gas_used = ccx.state.gas_metering.last_call_snapshot_gas_used;
-        inner_last_gas_snapshot(ccx, None, Some(name.clone()), gas_used)
+        inner_last_gas_snapshot(ccx, None, name, false)
     }
 }
 
 impl Cheatcode for snapshotGasLastCall_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name, group } = self;
-        if ccx.state.gas_metering.last_call_gas.is_none() {
-            bail!("no external call was made yet");
-        }
-        let gas_used = ccx.state.gas_metering.last_call_snapshot_gas_used;
-        inner_last_gas_snapshot(ccx, Some(group.clone()), Some(name.clone()), gas_used)
+        inner_last_gas_snapshot(ccx, Some(group), name, false)
     }
 }
 
 impl Cheatcode for snapshotGasLastFrame_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name } = self;
-        if ccx.state.gas_metering.last_frame_gas.is_none() {
-            bail!("no external call or create was made yet");
-        }
-        let gas_used = ccx.state.gas_metering.last_frame_snapshot_gas_used;
-        inner_last_gas_snapshot(ccx, None, Some(name.clone()), gas_used)
+        inner_last_gas_snapshot(ccx, None, name, true)
     }
 }
 
 impl Cheatcode for snapshotGasLastFrame_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name, group } = self;
-        if ccx.state.gas_metering.last_frame_gas.is_none() {
-            bail!("no external call or create was made yet");
-        }
-        let gas_used = ccx.state.gas_metering.last_frame_snapshot_gas_used;
-        inner_last_gas_snapshot(ccx, Some(group.clone()), Some(name.clone()), gas_used)
+        inner_last_gas_snapshot(ccx, Some(group), name, true)
     }
 }
 
 impl Cheatcode for startSnapshotGas_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name } = self;
-        inner_start_gas_snapshot(ccx, None, Some(name.clone()))
+        inner_start_gas_snapshot(ccx, None, Some(name))
     }
 }
 
 impl Cheatcode for startSnapshotGas_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { group, name } = self;
-        inner_start_gas_snapshot(ccx, Some(group.clone()), Some(name.clone()))
+        inner_start_gas_snapshot(ccx, Some(group), Some(name))
     }
 }
 
@@ -1143,14 +1108,14 @@ impl Cheatcode for stopSnapshotGas_0Call {
 impl Cheatcode for stopSnapshotGas_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name } = self;
-        inner_stop_gas_snapshot(ccx, None, Some(name.clone()))
+        inner_stop_gas_snapshot(ccx, None, Some(name))
     }
 }
 
 impl Cheatcode for stopSnapshotGas_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { group, name } = self;
-        inner_stop_gas_snapshot(ccx, Some(group.clone()), Some(name.clone()))
+        inner_stop_gas_snapshot(ccx, Some(group), Some(name))
     }
 }
 
@@ -1173,14 +1138,14 @@ impl Cheatcode for snapshotStateCall {
 impl Cheatcode for revertToCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { snapshotId } = self;
-        inner_revert_to_state(ccx, *snapshotId)
+        inner_revert_to_state(ccx, *snapshotId, false)
     }
 }
 
 impl Cheatcode for revertToStateCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { snapshotId } = self;
-        inner_revert_to_state(ccx, *snapshotId)
+        inner_revert_to_state(ccx, *snapshotId, false)
     }
 }
 
@@ -1188,14 +1153,14 @@ impl Cheatcode for revertToStateCall {
 impl Cheatcode for revertToAndDeleteCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { snapshotId } = self;
-        inner_revert_to_state_and_delete(ccx, *snapshotId)
+        inner_revert_to_state(ccx, *snapshotId, true)
     }
 }
 
 impl Cheatcode for revertToStateAndDeleteCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { snapshotId } = self;
-        inner_revert_to_state_and_delete(ccx, *snapshotId)
+        inner_revert_to_state(ccx, *snapshotId, true)
     }
 }
 
@@ -1248,12 +1213,10 @@ impl Cheatcode for stopAndReturnStateDiffCall {
 
 impl Cheatcode for getStateDiffCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
-        let mut diffs = String::new();
-        let state_diffs = get_recorded_state_diffs(ccx);
-        for (address, state_diffs) in state_diffs {
-            diffs.push_str(&format!("{address}\n"));
-            diffs.push_str(&format!("{state_diffs}\n"));
-        }
+        let diffs = get_recorded_state_diffs(ccx)
+            .into_iter()
+            .map(|(address, state_diffs)| format!("{address}\n{state_diffs}\n"))
+            .collect::<String>();
         Ok(diffs.abi_encode())
     }
 }
@@ -1361,12 +1324,11 @@ impl Cheatcode for getStorageSlotCall {
 
 impl Cheatcode for getStorageAccessesCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
-        let mut storage_accesses = Vec::new();
-
-        for account_access in ccx.state.recorded_account_diffs() {
-            storage_accesses.extend(account_access.storageAccesses.clone());
-        }
-
+        let storage_accesses = ccx
+            .state
+            .recorded_account_diffs()
+            .flat_map(|account_access| account_access.storageAccesses.iter().cloned())
+            .collect::<Vec<_>>();
         Ok(storage_accesses.abi_encode())
     }
 }
@@ -1454,6 +1416,7 @@ impl Cheatcode for setBlockhashCall {
 
         let (evm, db) = ccx.evm_db_mut();
         db.set_blockhash(blockNumber, blockHash, evm);
+        ccx.state.block_hashes_set = true;
         let current_block = ccx.block_number();
         if ccx.spec().into() >= SpecId::PRAGUE
             && blockNumber < current_block
@@ -1664,6 +1627,19 @@ pub(super) fn get_nonce<FEN: FoundryEvmNetwork>(
     Ok(nonce.abi_encode())
 }
 
+fn set_prevrandao<FEN: FoundryEvmNetwork>(
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
+    prevrandao: U256,
+) -> Result {
+    ensure!(
+        ccx.spec().into() >= SpecId::MERGE,
+        "`prevrandao` is not supported before the Paris hard fork, use `difficulty` instead; \
+         see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399"
+    );
+    ccx.update_block(|block| block.prevrandao = prevrandao);
+    Ok(Default::default())
+}
+
 fn inner_snapshot_state<FEN: FoundryEvmNetwork>(ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
     let (evm, db) = ccx.evm_db_mut();
     let id = db.snapshot_state(evm);
@@ -1692,70 +1668,41 @@ fn restore_isolation_fee_accounting<FEN: FoundryEvmNetwork>(ccx: &mut CheatsCtxt
     }
 }
 
+/// Reverts to the state snapshot `snapshot_id`, deleting it if `delete`.
 fn inner_revert_to_state<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     snapshot_id: U256,
+    delete: bool,
 ) -> Result {
     let fork_id = ccx.active_fork_id();
-    let (evm, db) = ccx.evm_db_mut();
-    if let Some(replaced) = db.revert_state(
-        snapshot_id,
-        evm,
-        RevertStateSnapshotAction::RevertKeep,
-        ExecutionPhase::InFlight,
-    ) {
-        let switched = ccx.active_fork_id() != fork_id;
-        ccx.state.restore_persistent_writes(snapshot_id, replaced, false, switched);
-        // A restore can make a different path look like the recorded one, so its identity is
-        // unknown.
-        if let Some(trace) = &mut ccx.state.failure_trace {
-            trace.unidentified = true;
-        }
-        // `RevertKeep` keeps the backend snapshot alive for further
-        // reverts, so keep our matching env-overrides copy too.
-        ccx.state.env_overrides.restore_snapshot(snapshot_id, false);
-        if let Some(&fork_block_number) =
-            ccx.state.fork_block_number_override_snapshots.get(&snapshot_id)
-        {
-            ccx.state.fork_block_number_override = fork_block_number;
-        }
-        ccx.state.revert_created_accounts(snapshot_id, false);
-        restore_isolation_fee_accounting(ccx);
-        Ok(true.abi_encode())
+    let action = if delete {
+        RevertStateSnapshotAction::RevertRemove
     } else {
-        Ok(false.abi_encode())
-    }
-}
-
-fn inner_revert_to_state_and_delete<FEN: FoundryEvmNetwork>(
-    ccx: &mut CheatsCtxt<'_, '_, FEN>,
-    snapshot_id: U256,
-) -> Result {
-    let fork_id = ccx.active_fork_id();
+        RevertStateSnapshotAction::RevertKeep
+    };
     let (evm, db) = ccx.evm_db_mut();
-    if let Some(replaced) = db.revert_state(
-        snapshot_id,
-        evm,
-        RevertStateSnapshotAction::RevertRemove,
-        ExecutionPhase::InFlight,
-    ) {
-        let switched = ccx.active_fork_id() != fork_id;
-        ccx.state.restore_persistent_writes(snapshot_id, replaced, true, switched);
-        if let Some(trace) = &mut ccx.state.failure_trace {
-            trace.unidentified = true;
-        }
-        ccx.state.env_overrides.restore_snapshot(snapshot_id, true);
-        if let Some(fork_block_number) =
-            ccx.state.fork_block_number_override_snapshots.remove(&snapshot_id)
-        {
-            ccx.state.fork_block_number_override = fork_block_number;
-        }
-        ccx.state.revert_created_accounts(snapshot_id, true);
-        restore_isolation_fee_accounting(ccx);
-        Ok(true.abi_encode())
-    } else {
-        Ok(false.abi_encode())
+    let Some(replaced) = db.revert_state(snapshot_id, evm, action, ExecutionPhase::InFlight) else {
+        return Ok(false.abi_encode());
+    };
+    let switched = ccx.active_fork_id() != fork_id;
+    ccx.state.restore_persistent_writes(snapshot_id, replaced, delete, switched);
+    // A restore can make a different path look like the recorded one, so its identity is
+    // unknown.
+    if let Some(trace) = &mut ccx.state.failure_trace {
+        trace.unidentified = true;
     }
+    // `RevertKeep` keeps the backend snapshot alive for further reverts, so keep our matching
+    // copies too; `RevertRemove` deletes them with it.
+    ccx.state.env_overrides.restore_snapshot(snapshot_id, delete);
+    let snapshots = &mut ccx.state.fork_block_number_override_snapshots;
+    let fork_block_number =
+        if delete { snapshots.remove(&snapshot_id) } else { snapshots.get(&snapshot_id).copied() };
+    if let Some(fork_block_number) = fork_block_number {
+        ccx.state.fork_block_number_override = fork_block_number;
+    }
+    ccx.state.revert_created_accounts(snapshot_id, delete);
+    restore_isolation_fee_accounting(ccx);
+    Ok(true.abi_encode())
 }
 
 fn inner_delete_state_snapshot<FEN: FoundryEvmNetwork>(
@@ -1781,8 +1728,8 @@ fn inner_delete_state_snapshots<FEN: FoundryEvmNetwork>(
 
 fn inner_value_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
-    group: Option<String>,
-    name: Option<String>,
+    group: Option<&str>,
+    name: Option<&str>,
     value: String,
 ) -> Result {
     let (group, name) = derive_snapshot_name(ccx, group, name)?;
@@ -1792,23 +1739,29 @@ fn inner_value_snapshot<FEN: FoundryEvmNetwork>(
     Ok(Default::default())
 }
 
+/// Snapshots the gas used by the last call, or by the last call or create frame if `frame`.
 fn inner_last_gas_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
-    group: Option<String>,
-    name: Option<String>,
-    value: u64,
+    group: Option<&str>,
+    name: &str,
+    frame: bool,
 ) -> Result {
-    let (group, name) = derive_snapshot_name(ccx, group, name)?;
-
-    ccx.state.gas_snapshots.entry(group).or_default().insert(name, value.to_string());
-
+    let metering = &ccx.state.gas_metering;
+    let value = if frame {
+        ensure!(metering.last_frame_gas.is_some(), "no external call or create was made yet");
+        metering.last_frame_snapshot_gas_used
+    } else {
+        ensure!(metering.last_call_gas.is_some(), "no external call was made yet");
+        metering.last_call_snapshot_gas_used
+    };
+    inner_value_snapshot(ccx, group, Some(name), value.to_string())?;
     Ok(value.abi_encode())
 }
 
 fn inner_start_gas_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
-    group: Option<String>,
-    name: Option<String>,
+    group: Option<&str>,
+    name: Option<&str>,
 ) -> Result {
     // Revert if there is an active gas snapshot as we can only have one active snapshot at a time.
     if let Some((group, name)) = &ccx.state.gas_metering.active_gas_snapshot {
@@ -1833,12 +1786,13 @@ fn inner_start_gas_snapshot<FEN: FoundryEvmNetwork>(
 
 fn inner_stop_gas_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
-    group: Option<String>,
-    name: Option<String>,
+    group: Option<&str>,
+    name: Option<&str>,
 ) -> Result {
     // If group and name are not provided, use the last snapshot group and name.
     let (group, name) = group
         .zip(name)
+        .map(|(group, name)| (group.to_owned(), name.to_owned()))
         .or_else(|| ccx.state.gas_metering.active_gas_snapshot.clone())
         .ok_or_else(|| fmt_err!("no active gas snapshot; call `startGasSnapshot` first"))?;
 
@@ -1885,22 +1839,28 @@ fn inner_stop_gas_snapshot<FEN: FoundryEvmNetwork>(
 // Derives the snapshot group and name from the provided group and name or the running contract.
 fn derive_snapshot_name<FEN: FoundryEvmNetwork>(
     ccx: &CheatsCtxt<'_, '_, FEN>,
-    group: Option<String>,
-    name: Option<String>,
+    group: Option<&str>,
+    name: Option<&str>,
 ) -> Result<(String, String)> {
     let group = match group {
         Some(group) => {
             ensure!(
-                is_valid_snapshot_group(&group),
+                is_valid_snapshot_group(group),
                 "invalid snapshot group name `{group}`: expected a relative path without empty, `.` or `..` components"
             );
-            group
+            group.to_owned()
         }
-        None => {
-            ccx.state.core.config.running_artifact.clone().expect("expected running contract").name
-        }
+        None => ccx
+            .state
+            .core
+            .config
+            .running_artifact
+            .as_ref()
+            .expect("expected running contract")
+            .name
+            .clone(),
     };
-    let name = name.unwrap_or_else(|| "default".to_string());
+    let name = name.unwrap_or("default").to_owned();
     Ok((group, name))
 }
 
@@ -2069,12 +2029,6 @@ fn clear_eip2935_history_storage(state: &mut State<'_>, features: EvmFeatures) -
     Ok(())
 }
 
-// Tempo TIP-1026 stores logoURI in TIP-20 storage slot 5, reusing the
-// previously-unused domainSeparator slot. This mirrors Tempo's
-// crates/precompiles/tests/storage_tests/solidity/testdata/tip20.layout.json
-// fixture, where `logoUri` has slot "5".
-const TIP20_LOGO_URI_SLOT_INDEX: u64 = 5;
-
 fn set_tip20_logo_uri<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     token: &Address,
@@ -2087,12 +2041,7 @@ fn set_tip20_logo_uri<FEN: FoundryEvmNetwork>(
     ccx.ensure_not_precompile(token)?;
     let state = ccx.evm.state_mut();
     touch_account(state, *token)?;
-    store_solidity_string(
-        state,
-        *token,
-        U256::from(TIP20_LOGO_URI_SLOT_INDEX),
-        new_logo_uri.as_bytes(),
-    )
+    store_solidity_string(state, *token, tip20::slots::LOGO_URI, new_logo_uri.as_bytes())
 }
 
 fn store_solidity_string(
@@ -2424,19 +2373,15 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
     let mut external_requests = BTreeMap::<u64, AddressSet>::new();
     let mut external_targets = Vec::new();
     for (&storage_address, writers) in &writers {
-        let Some(context) = writers.context() else {
-            // The state-diff output has no chain dimension. If writes to one address came from
-            // different chains, decoding it with any layout would be misleading.
-            contract_names.remove(&storage_address);
-            storage_layouts.remove(&storage_address);
-            continue;
-        };
-        let (chain_id, _) = context;
-        let recorded_context_is_current = context == current_context;
+        let context = writers.context();
+        let recorded_context_is_current = context == Some(current_context);
         if !recorded_context_is_current {
             contract_names.remove(&storage_address);
             storage_layouts.remove(&storage_address);
         }
+        // The state-diff output has no chain dimension. If writes to one address came from
+        // different chains, decoding it with any layout would be misleading.
+        let Some((chain_id, _)) = context else { continue };
 
         for writer in writers.slots.values().flatten().copied().collect::<AddressSet>() {
             if writer == storage_address {
@@ -2498,14 +2443,13 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
                     .entry(account_access.account)
                     .or_insert_with(|| new_account_diff(&account_access.account));
                 // Update balance diff. Do not overwrite the initial balance if already set.
-                if let Some(diff) = &mut account_diff.balance_diff {
-                    diff.new_value = account_access.newBalance;
-                } else {
-                    account_diff.balance_diff = Some(BalanceDiff {
+                account_diff
+                    .balance_diff
+                    .get_or_insert(BalanceDiff {
                         previous_value: account_access.oldBalance,
                         new_value: account_access.newBalance,
-                    });
-                }
+                    })
+                    .new_value = account_access.newBalance;
             }
 
             // Record account nonce diffs.
@@ -2514,14 +2458,13 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
                     .entry(account_access.account)
                     .or_insert_with(|| new_account_diff(&account_access.account));
                 // Update nonce diff. Do not overwrite the initial nonce if already set.
-                if let Some(diff) = &mut account_diff.nonce_diff {
-                    diff.new_value = account_access.newNonce;
-                } else {
-                    account_diff.nonce_diff = Some(NonceDiff {
+                account_diff
+                    .nonce_diff
+                    .get_or_insert(NonceDiff {
                         previous_value: account_access.oldNonce,
                         new_value: account_access.newNonce,
-                    });
-                }
+                    })
+                    .new_value = account_access.newNonce;
             }
 
             // Collect all storage accesses for this account
