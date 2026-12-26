@@ -3073,7 +3073,8 @@ fn selected_optimization_runs_separately(prj: _, cmd: _) {
         r#"
 contract OptHandler {
     uint256 public x;
-    function bump(uint256 v) public { x += v % 100; }
+    // Every call improves the optimum, so that a best sequence always exists.
+    function bump(uint256 v) public { x += v % 100 + 1; }
 }
    "#,
     );
@@ -4245,7 +4246,8 @@ contract InvariantMetricsTest is Test {
    "#,
     );
 
-    let output = cmd.args(["test", "--json"]).assert_success();
+    // The campaign keeps every worker busy until its timeout, so do not start one per core.
+    let output = cmd.args(["test", "--json", "-j2"]).assert_success();
     serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap();
     output.stderr_eq(str![[r#"
 ...

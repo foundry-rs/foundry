@@ -1489,6 +1489,19 @@ contract SymbolicSetupAccounts is Test {
         assert(data.length == 0);
     }
 
+    // The decoder fails an input shorter than a selector with a different error.
+    function checkCheatcodeCallInputSize(address target, uint256 size) public {
+        vm.assume(target == address(vm) || target == address(a));
+        vm.assume(size <= 4);
+        bytes memory input = new bytes(4);
+        assembly {
+            mstore(input, size)
+        }
+        (, bytes memory data) = target.call(input);
+        (, bytes memory unknown) = address(vm).call(new bytes(4));
+        assert(target != address(vm) || data.length == unknown.length);
+    }
+
     // A cheatcode call leaves `vm.expectRevert` pending, so the later successful call fails.
     function checkCheatcodeCallKeepsExpectRevert(address target) public {
         vm.assume(target == address(vm) || target == address(reverter));
@@ -1595,6 +1608,12 @@ contract CheatHelper {
         revert();
     }
 
+    function writeZerosAndRevert(address who) external {
+        VM.deal(who, 0);
+        VM.setNonceUnsafe(who, 0);
+        revert();
+    }
+
     function deployAndRevert() external {
         address deployed = VM.deployCode("SymbolicCheatWritesSurviveRevert.t.sol:Probe");
         VM.setNonce(deployed, 10);
@@ -1605,10 +1624,73 @@ contract CheatHelper {
         uint256 snapshot = VM.snapshotState();
         VM.deal(address(0x2005), 10);
         VM.setNonce(address(0x2005), 7);
+        VM.deal(address(0x2009), 10);
         VM.revertToState(snapshot);
         VM.deal(address(0x2005), 20);
         VM.setNonce(address(0x2005), 11);
         revert();
+    }
+
+    function restoreDeal(uint256 snapshot, address who, uint256 amount) public {
+        require(VM.revertToState(snapshot));
+        VM.deal(who, amount);
+    }
+
+    function restoreDealAndRevert(uint256 snapshot, address who, uint256 amount) external {
+        restoreDeal(snapshot, who, amount);
+        revert();
+    }
+
+    function restoreTwiceAndRevert(uint256 first, address a, uint256 second, address b) external {
+        this.restoreDeal(first, a, 50);
+        this.restoreDeal(second, b, 100);
+        revert();
+    }
+
+    function restoreAroundZerosAndRevert(uint256 snapshot, address who) external {
+        require(VM.revertToState(snapshot));
+        try this.writeZerosAndRevert(who) {} catch {}
+        revert();
+    }
+
+    function restoreDealFixAndRevert(uint256 snapshot, address who) external {
+        require(VM.revertToState(snapshot));
+        try this.restoreDealAndRevert(snapshot, who, 0) {} catch {}
+        require(who == address(0x2017));
+        address(4).staticcall("");
+        revert();
+    }
+
+    function sendAroundRestoreAndRevert(uint256 snapshot, address payable to) external {
+        send(to, 10);
+        try this.restoreDealAndRevert(snapshot, to, 10) {} catch {}
+        revert();
+    }
+
+    function sendDealZeroRestoreDealAndRevert(uint256 snapshot, address payable to) external {
+        send(to, 10);
+        VM.deal(to, 0);
+        restoreDeal(snapshot, to, 20);
+        revert();
+    }
+
+    function createAroundRestoreAndRevert(uint256 snapshot) external {
+        new Probe();
+        try this.restoreSetNonceAndRevert(snapshot, address(this)) {} catch {}
+        revert();
+    }
+
+    function restoreSetNonceAndRevert(uint256 snapshot, address who) public {
+        require(VM.revertToState(snapshot));
+        VM.setNonceUnsafe(who, 20);
+        revert();
+    }
+
+    function createThenRestoreAndRevert(bool keepCreated) external {
+        uint256 snapshot = VM.snapshotState();
+        address created = address(new Probe());
+        if (keepCreated) snapshot = VM.snapshotState();
+        restoreSetNonceAndRevert(snapshot, created);
     }
 
     function dealSelfAndRevert() external payable {
@@ -1757,12 +1839,127 @@ contract SymbolicCheatWritesSurviveRevert is Test {
         assertEq(vm.getNonce(killable), 0);
     }
 
-    function checkWritesBeforeSnapshotRestoreSurvive() public {
-        // A failed frame returns to the state from just before its first snapshot restore.
-        (bool ok,) = address(helper).call(abi.encodeCall(CheatHelper.restoreAndRevert, ()));
+    function callAndFail(bytes memory data) internal {
+        (bool ok,) = address(helper).call(data);
         assertFalse(ok);
-        assertEq(address(0x2005).balance, 10);
-        assertEq(vm.getNonce(address(0x2005)), 7);
+    }
+
+    function checkWritesAroundSnapshotRestoreSurvive() public {
+        callAndFail(abi.encodeCall(CheatHelper.restoreAndRevert, ()));
+        assertEq(address(0x2005).balance, 20);
+        assertEq(vm.getNonce(address(0x2005)), 11);
+        // The failed frame also returns to the state from just before the restore.
+        assertEq(address(0x2009).balance, 10);
+    }
+
+    // Fails: the revert does not bring back the values from before the restore.
+    function checkWritesAfterSnapshotRestoreDropped() public {
+        callAndFail(abi.encodeCall(CheatHelper.restoreAndRevert, ()));
+        assertTrue(address(0x2005).balance == 10 || vm.getNonce(address(0x2005)) == 7);
+    }
+
+    // The revert undoes every restore, but keeps the writes that a later one dropped.
+    function checkWritesBetweenSnapshotRestoresSurvive() public {
+        vm.deal(TARGET, 1);
+        uint256 older = vm.snapshotState();
+        vm.deal(TARGET, 2);
+        uint256 newer = vm.snapshotState();
+        vm.deal(TARGET, 3);
+        callAndFail(
+            abi.encodeCall(CheatHelper.restoreTwiceAndRevert, (newer, address(0x2010), older, address(0x2011)))
+        );
+        callAndFail(
+            abi.encodeCall(CheatHelper.restoreTwiceAndRevert, (older, address(0x2012), newer, address(0x2013)))
+        );
+        callAndFail(
+            abi.encodeCall(CheatHelper.restoreTwiceAndRevert, (newer, address(0x2014), newer, address(0x2014)))
+        );
+        assertEq(TARGET.balance, 3);
+        assertEq(address(0x2010).balance, 50);
+        assertEq(address(0x2011).balance, 100);
+        assertEq(address(0x2012).balance, 50);
+        assertEq(address(0x2013).balance, 100);
+        assertEq(address(0x2014).balance, 100);
+    }
+
+    // A write after a restore keeps the value it left when an enclosing call reverts too, instead
+    // of the change it made, which may be none.
+    function checkWritesAfterSnapshotRestoreSetValues() public {
+        vm.deal(address(helper), 1000);
+        uint256 snapshot = vm.snapshotState();
+        vm.deal(TARGET, 5);
+        vm.setNonce(TARGET, 5);
+        callAndFail(abi.encodeCall(CheatHelper.restoreAroundZerosAndRevert, (snapshot, TARGET)));
+        assertEq(TARGET.balance, 0);
+        assertEq(vm.getNonce(TARGET), 0);
+        address payable to = payable(address(0x2015));
+        callAndFail(abi.encodeCall(CheatHelper.sendAroundRestoreAndRevert, (snapshot, to)));
+        assertEq(to.balance, 10);
+        // The change made before the restore would take the balance below zero.
+        to = payable(address(0x2016));
+        callAndFail(abi.encodeCall(CheatHelper.sendDealZeroRestoreDealAndRevert, (snapshot, to)));
+        assertEq(to.balance, 20);
+        vm.setNonce(address(helper), 19);
+        callAndFail(abi.encodeCall(CheatHelper.createAroundRestoreAndRevert, (snapshot)));
+        assertEq(vm.getNonce(address(helper)), 20);
+    }
+
+    // Undoing a creation undoes a nonce write only if the restored state still held the account.
+    function checkNonceAfterSnapshotRestoreOfCreation() public {
+        address created = vm.computeCreateAddress(address(helper), vm.getNonce(address(helper)));
+        callAndFail(abi.encodeCall(CheatHelper.createThenRestoreAndRevert, (true)));
+        assertEq(vm.getNonce(created), 0);
+        callAndFail(abi.encodeCall(CheatHelper.createThenRestoreAndRevert, (false)));
+        assertEq(vm.getNonce(created), 20);
+    }
+
+    function checkSymbolicTargetWriteSurvivesRestore(address who, uint256 amount) public {
+        vm.deal(TARGET, 5);
+        uint256 snapshot = vm.snapshotState();
+        vm.deal(TARGET, 3);
+        callAndFail(abi.encodeCall(CheatHelper.restoreAroundZerosAndRevert, (snapshot, who)));
+        assertEq(who.balance, 0);
+        callAndFail(abi.encodeCall(CheatHelper.restoreDealAndRevert, (snapshot, who, amount)));
+        assertEq(who.balance, amount);
+        // An account that `who` does not name keeps its balance from before the restore.
+        if (who != TARGET) assertEq(TARGET.balance, 3);
+    }
+
+    // Must not pass: the deal of zero changes nothing in the restored state, but sets the balance
+    // again once the failed call returns to the state that holds 5.
+    function checkUnchangedWriteAfterSnapshotRestoreDropped(address who) public {
+        uint256 snapshot = vm.snapshotState();
+        vm.deal(who, 5);
+        callAndFail(abi.encodeCall(CheatHelper.restoreDealFixAndRevert, (snapshot, who)));
+        if (who == address(0x2017)) assertEq(who.balance, 5);
+    }
+
+    // Writes that change nothing leave no state on `who`, so it may name an account learned later.
+    function checkUnchangedWritesSurviveRevert(address who) public {
+        callAndFail(abi.encodeCall(CheatHelper.writeZerosAndRevert, (who)));
+        vm.deal(TARGET, 3);
+        if (who == TARGET) assertEq(who.balance, 3);
+    }
+
+    // Must not pass: the restored state does not know `TARGET`, so the deal of 7 misses it.
+    function checkWriteAfterSnapshotRestoreMissesTarget(address who) public {
+        uint256 snapshot = vm.snapshotState();
+        vm.deal(TARGET, 3);
+        vm.deal(who, 5);
+        callAndFail(abi.encodeCall(CheatHelper.restoreDealAndRevert, (snapshot, who, 7)));
+        if (who == TARGET) assertEq(who.balance, 5);
+    }
+
+    // Must not pass: only the restored state knows `TARGET`, so the store misses it.
+    function checkWriteBeforeSnapshotRestoreMissesTarget(address who) public {
+        vm.assume(uint160(who) > 0x1000);
+        uint256 older = vm.snapshotState();
+        vm.deal(TARGET, 3);
+        uint256 newer = vm.snapshotState();
+        vm.revertToState(older);
+        vm.store(who, 0, bytes32(uint256(1)));
+        callAndFail(abi.encodeCall(CheatHelper.restoreDealAndRevert, (newer, who, 7)));
+        if (who == TARGET) assertEq(vm.load(who, 0), 0);
     }
 
     function checkReplayedBalanceSaturates() public {
@@ -1920,9 +2117,10 @@ Ran 14 tests for test/SymbolicPrankSender.t.sol:SymbolicPrankSender
 [PASS] checkSymbolicStartPrankOrigin(address,address) ([METRICS])
 Suite result: FAILED. 10 passed; 4 failed; 0 skipped; [ELAPSED]
 
-Ran 21 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
+Ran 22 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBalance(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeBalance(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input size] checkCheatcodeCallInputSize(address,uint256) ([METRICS])
 [FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeCallKeepsExpectRevert(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeCallRevertData(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeCallcode(address) ([METRICS])
@@ -1942,19 +2140,28 @@ Ran 21 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupRecordedLogs() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupUsedPrankCanBeReplaced() ([METRICS])
 [FAIL: unknown cheatcode with selector 0x5c36b186; you may have a mismatch between the `Vm` interface (likely in `forge-std`) and the `forge` version; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnconstrainedHighLevelCall(address) ([METRICS])
-Suite result: FAILED. 0 passed; 21 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 22 failed; 0 skipped; [ELAPSED]
 
-Ran 9 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWritesSurviveRevert
+Ran 18 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWritesSurviveRevert
+[PASS] checkNonceAfterSnapshotRestoreOfCreation() ([METRICS])
 [FAIL: assertion failed: 0 != [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReplayedBalanceDoesNotWrap() ([METRICS])
 [PASS] checkReplayedBalanceSaturates() ([METRICS])
 [PASS] checkReplayedSymbolicBalanceSaturates(uint256) ([METRICS])
 [FAIL: assertion failed: [..] != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRolledBackDealFails(uint256) ([METRICS])
+[PASS] checkSymbolicTargetWriteSurvivesRestore(address,uint256) ([METRICS])
 [PASS] checkSymbolicTargetWriteSurvivesRevert(address) ([METRICS])
-[PASS] checkWritesBeforeSnapshotRestoreSurvive() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkUnchangedWriteAfterSnapshotRestoreDropped(address) ([METRICS])
+[PASS] checkUnchangedWritesSurviveRevert(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkWriteAfterSnapshotRestoreMissesTarget(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkWriteBeforeSnapshotRestoreMissesTarget(address) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWritesAfterSnapshotRestoreDropped() ([METRICS])
+[PASS] checkWritesAfterSnapshotRestoreSetValues() ([METRICS])
+[PASS] checkWritesAroundSnapshotRestoreSurvive() ([METRICS])
+[PASS] checkWritesBetweenSnapshotRestoresSurvive() ([METRICS])
 [PASS] checkWritesSurviveAsDeltas() ([METRICS])
 [PASS] checkWritesSurviveFailedFrames() ([METRICS])
 [PASS] checkWritesSurviveNestedRevert(uint256) ([METRICS])
-Suite result: FAILED. 7 passed; 2 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 12 passed; 6 failed; 0 skipped; [ELAPSED]
 
 Ran 5 tests for test/SymbolicLabel.t.sol:SymbolicLabel
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
@@ -2472,6 +2679,27 @@ contract SymbolicBlockEnvironment is Test {
         assertEq(got[1], hashes[1]);
     }
 
+    function activeFork() external view returns (uint256) {
+        return vm.activeFork();
+    }
+
+    function rollFork(uint256 blockNumber) external {
+        vm.rollFork(blockNumber);
+    }
+
+    // The concrete twin pins the messages.
+    function checkNoActiveFork() public {
+        assertFalse(isFork());
+        vm.expectRevert("vm.activeFork: no active fork");
+        this.activeFork();
+        vm.expectRevert("vm.rollFork: No fork active");
+        this.rollFork(block.number);
+    }
+
+    function testNoActiveFork() public {
+        checkNoActiveFork();
+    }
+
     // Concretely `revertToState` restores the block environment and gas price with the state.
     function checkSnapshotRestoresEnvironment(uint256) public {
         vm.chainId(5);
@@ -2698,10 +2926,12 @@ Ran 3 tests for test/SymbolicEtchEip7702.t.sol:SymbolicEtchEip7702
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.etch EIP-7702 code] checkEtchRejectsMalformedDelegation(bytes2) ([METRICS])
 Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 
-Ran 2 tests for test/SymbolicBlockEnvironment.t.sol:SymbolicBlockEnvironment
+Ran 4 tests for test/SymbolicBlockEnvironment.t.sol:SymbolicBlockEnvironment
 [PASS] checkBlockEnvironment(uint256) ([METRICS])
+[PASS] checkNoActiveFork() ([METRICS])
 [PASS] checkSnapshotRestoresEnvironment(uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] testNoActiveFork() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 9 tests for test/SymbolicEnvironmentArgumentChecks.t.sol:SymbolicEnvironmentArgumentChecks
 [FAIL: vm.blobBaseFee: blob base fee must be less than 2^128; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBlobBaseFeeRejectsLargeValue() ([METRICS])
@@ -3094,6 +3324,101 @@ Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Cheatcodes whose result depends on nothing but their arguments run Forge's own implementation.
+#[forgetest_init]
+fn symbolic_vm_pure_helpers(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPureHelpers.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicPureHelpers is Test {
+    string constant JSON = '{"a": 7, "b": ["0x0000000000000000000000000000000000000001"], "s": "hi"}';
+    string constant TOML = 'a = 7\nb = [true, false]';
+
+    function checkJson(uint256 value) public view {
+        assert(vm.parseJsonUint(JSON, ".a") == 7);
+        assert(vm.parseJsonUint(JSON, ".missing", 9) == 9);
+        assert(vm.parseJsonAddressArray(JSON, ".b")[0] == address(1));
+        assert(keccak256(bytes(vm.parseJsonString(JSON, ".s"))) == keccak256("hi"));
+        assert(vm.parseJsonKeys(JSON, "$").length == 3);
+        assert(vm.parseJsonArrayLength(JSON, ".b") == 1);
+        assert(vm.keyExistsJson(JSON, ".a") && !vm.keyExistsJson(JSON, ".missing"));
+        assert(value != vm.parseJsonUint(JSON, ".a"));
+    }
+
+    function checkToml() public view {
+        assert(vm.parseTomlUint(TOML, ".a") == 7);
+        assert(!vm.parseTomlBoolArray(TOML, ".b")[1]);
+        assert(vm.parseTomlKeys(TOML, "$").length == 2);
+        assert(vm.keyExistsToml(TOML, ".a"));
+    }
+
+    function checkSort() public {
+        uint256[] memory values = new uint256[](3);
+        (values[0], values[1], values[2]) = (3, 1, 2);
+        values = vm.sort(values);
+        assert(values[0] == 1 && values[1] == 2 && values[2] == 3);
+    }
+
+    function checkP256() public view {
+        bytes32 digest = keccak256("digest");
+        (uint256 x, uint256 y) = vm.publicKeyP256(5);
+        (bytes32 r, bytes32 s) = vm.signP256(5, digest);
+        (, bytes memory valid) = address(0x100).staticcall(abi.encode(digest, r, s, x, y));
+        assert(abi.decode(valid, (uint256)) == 1);
+    }
+
+    function checkCaughtError() public pure {
+        try vm.publicKeyP256(0) returns (uint256, uint256) {
+            assert(false);
+        } catch (bytes memory reason) {
+            assert(
+                keccak256(reason)
+                    == keccak256(
+                        abi.encodeWithSignature(
+                            "CheatcodeError(string)", "vm.publicKeyP256: private key cannot be 0"
+                        )
+                    )
+            );
+        }
+    }
+
+    function checkUncaughtError() public pure {
+        vm.parseJsonUint(JSON, ".missing");
+    }
+
+    function checkSymbolicKey(uint256 key) public pure {
+        vm.publicKeyP256(key);
+    }
+
+    // The type of the result depends on the project's structs.
+    function checkUntypedJson() public pure {
+        vm.parseJson(JSON);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPureHelpers"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 8 tests for test/SymbolicPureHelpers.t.sol:SymbolicPureHelpers
+[PASS] checkCaughtError() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkJson(uint256) ([METRICS])
+[PASS] checkP256() ([METRICS])
+[PASS] checkSort() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkSymbolicKey(uint256) ([METRICS])
+[PASS] checkToml() ([METRICS])
+[FAIL: vm.parseJsonUint: path ".missing" must return exactly one JSON value; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUncaughtError() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkUntypedJson() ([METRICS])
+Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
+}
+
 #[forgetest_init]
 fn symbolic_vm_ffi_success_when_enabled(prj: _, cmd: _) {
     prj.add_test(
@@ -3312,7 +3637,8 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]].unordered());
 }
 
-// Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range.
+// Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range, and it rejects the
+// blob hash cheatcodes. Pre-Paris, it rejects `prevrandao`. The concrete twins pin the messages.
 #[forgetest_init]
 fn symbolic_shanghai_selfdestruct_and_blob_base_fee(prj: _, cmd: _) {
     prj.add_test(
@@ -3379,6 +3705,60 @@ contract SymbolicPreCancunBlobBaseFee is Test {
             )
         );
     }
+
+    function setBlobhashes() external {
+        vm.blobhashes(new bytes32[](1));
+    }
+
+    function getBlobhashes() external view {
+        vm.getBlobhashes();
+    }
+
+    function checkPreCancunBlobhashes() public {
+        vm.expectRevert(
+            "vm.blobhashes: `blobhashes` is not supported before the Cancun hard fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+        );
+        this.setBlobhashes();
+        vm.expectRevert(
+            "vm.getBlobhashes: `getBlobhashes` is not supported before the Cancun hard fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+        );
+        this.getBlobhashes();
+    }
+
+    function testPreCancunBlobhashes() public {
+        checkPreCancunBlobhashes();
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicPreParisPrevrandao.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicPreParisPrevrandao is Test {
+    bytes constant REASON =
+        "vm.prevrandao: `prevrandao` is not supported before the Paris hard fork, use `difficulty` instead; see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399";
+
+    function setPrevrandao(bytes32 value) external {
+        vm.prevrandao(value);
+    }
+
+    function setPrevrandao(uint256 value) external {
+        vm.prevrandao(value);
+    }
+
+    function checkPreParisPrevrandao(uint256 value) public {
+        vm.expectRevert(REASON);
+        this.setPrevrandao(bytes32(value));
+        vm.expectRevert(REASON);
+        this.setPrevrandao(value);
+    }
+
+    function testPreParisPrevrandao() public {
+        checkPreParisPrevrandao(1);
+    }
 }
 "#,
     );
@@ -3389,7 +3769,7 @@ contract SymbolicPreCancunBlobBaseFee is Test {
         "--evm-version",
         "shanghai",
         "--match-test",
-        "^(checkSelfdestruct|checkPreCancunBlobBaseFee)\\(",
+        "^(checkSelfdestruct|checkPreCancunBlobBaseFee|(check|test)PreCancunBlobhashes)\\(",
     ]))
     .success()
     .stdout_eq(
@@ -3399,13 +3779,33 @@ Ran 1 test for test/SymbolicSelfdestruct.t.sol:SymbolicSelfdestruct
 [PASS] checkSelfdestruct(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test for test/SymbolicPreCancunBlobBaseFee.t.sol:SymbolicPreCancunBlobBaseFee
+Ran 3 tests for test/SymbolicPreCancunBlobBaseFee.t.sol:SymbolicPreCancunBlobBaseFee
 [PASS] checkPreCancunBlobBaseFee() ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkPreCancunBlobhashes() ([METRICS])
+[PASS] testPreCancunBlobhashes() ([GAS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),
     );
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "london",
+        "--match-test",
+        "^(check|test)PreParisPrevrandao\\(",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicPreParisPrevrandao.t.sol:SymbolicPreParisPrevrandao
+[PASS] checkPreParisPrevrandao(uint256) ([METRICS])
+[PASS] testPreParisPrevrandao() ([GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 // SELFDESTRUCT under Cancun keeps existing accounts and deletes same-transaction ones at the
@@ -5618,6 +6018,63 @@ contract SymbolicCallDataMismatch is Test {
     );
 
     prj.add_test(
+        "SymbolicCallInputSize.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract InputSizeAnswer {
+    uint256 immutable answer;
+
+    constructor(uint256 answer_) {
+        answer = answer_;
+    }
+
+    fallback(bytes calldata) external returns (bytes memory) {
+        return abi.encode(answer);
+    }
+}
+
+// The inputs and the registered data are all zeros, so only their sizes decide a match.
+contract SymbolicCallInputSize is Test {
+    address target;
+    address other;
+
+    function setUp() public {
+        target = address(new InputSizeAnswer(1));
+        other = address(new InputSizeAnswer(1));
+    }
+
+    function callZeros(address callee, uint256 size) internal returns (uint256) {
+        vm.assume(size <= 40);
+        bytes memory input = new bytes(40);
+        assembly {
+            mstore(input, size)
+        }
+        (, bytes memory answer) = callee.call(input);
+        return abi.decode(answer, (uint256));
+    }
+
+    function checkExpectCallComparesInputSize(uint256 size) public {
+        vm.expectCall(target, new bytes(36));
+        callZeros(target, size);
+    }
+
+    function checkMockCallComparesInputSize(address callee, uint256 size) public {
+        vm.assume(callee == target || callee == other);
+        vm.mockCall(target, new bytes(36), abi.encode(2));
+        assertEq(callZeros(callee, size), callee == target && size >= 36 ? 2 : 1);
+    }
+
+    function checkMockFunctionComparesInputSize(uint256 size) public {
+        vm.mockFunction(target, address(new InputSizeAnswer(2)), new bytes(36));
+        vm.mockFunction(target, address(new InputSizeAnswer(3)), new bytes(4));
+        assertEq(callZeros(target, size), size == 36 ? 2 : size >= 4 ? 3 : 1);
+    }
+}
+"#,
+    );
+
+    prj.add_test(
         "SymbolicExpectEmit.t.sol",
         r#"
 import "forge-std/Test.sol";
@@ -6130,7 +6587,7 @@ contract SymbolicPinnedCallValue is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("^(SymbolicExpectCallRedirect|SymbolicCallDataCheatcodes|SymbolicCallDataMismatch|SymbolicExpectEmit|SymbolicExpectEmitMismatch|SymbolicExpectEmitQueue|SymbolicExpectCall|SymbolicPinnedCallValue)$")))
+    assert_symbolic_witness(cmd.args(symbolic_contract("^(SymbolicExpectCallRedirect|SymbolicCallDataCheatcodes|SymbolicCallDataMismatch|SymbolicCallInputSize|SymbolicExpectEmit|SymbolicExpectEmitMismatch|SymbolicExpectEmitQueue|SymbolicExpectCall|SymbolicPinnedCallValue)$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -6156,6 +6613,12 @@ Ran 4 tests for test/SymbolicCallDataMismatch.t.sol:SymbolicCallDataMismatch
 [FAIL: assertion failed: 0 != 32; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockFunctionSymbolicCalleeFindsMismatch(address) ([METRICS])
 [FAIL: assertion failed: 0 != 32; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockFunctionSymbolicDataFindsMismatch(uint256,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+
+Ran 3 tests for test/SymbolicCallInputSize.t.sol:SymbolicCallInputSize
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x000000000000000000000000000000000000000000000000000000000000000000000000 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallComparesInputSize(uint256) ([METRICS])
+[PASS] checkMockCallComparesInputSize(address,uint256) ([METRICS])
+[PASS] checkMockFunctionComparesInputSize(uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 
 Ran 6 tests for test/SymbolicExpectEmit.t.sol:SymbolicExpectEmit
 [PASS] checkExpectEmit(uint256) ([METRICS])
@@ -6705,8 +7168,8 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // Like Forge, an unmet `vm.expectRevert` makes the next call revert with a cheatcode error that
 // the caller may catch, and a call that succeeded keeps its state changes.
 // Like Forge, a matched `vm.expectRevert` compares reasons by raw bytes or by the message of
-// `Error(string)`, matches `bytes4` exactly, and returns Forge's dummy call output and CREATE
-// address.
+// `Error(string)`, whatever follows it, matches `bytes4` exactly, and returns Forge's dummy call
+// output and CREATE address.
 // Like Forge, the reverter of a `vm.expectRevert` is the first call or reverting CREATE that failed
 // below it, even when that failure was caught, or the call itself when a count is expected. A
 // DELEGATECALL reverts as the caller, a halting CREATE leaves no reverter to check, and a halting
@@ -6718,6 +7181,11 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // Like Forge, a pending `vm.expectRevert` settles on a revert of the test frame itself, including
 // a `vm.assume` rejection: it passes in internal expect-revert mode or after a deeper revert
 // matched, and fails otherwise.
+// Like Forge, the revert of a nested frame can meet the `vm.expectRevert` the frame itself set, in
+// internal expect-revert mode or after a deeper revert matched, and the call then succeeds.
+// An expectation that a nested frame leaves pending when it halts, when the caller's
+// `vm.assumeNoRevert` handles its revert, or when its revert leaves some of the count never passes.
+// It ends incomplete unless a counterexample replays.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_like_forge(prj: _, cmd: _) {
     prj.add_test(
@@ -6863,6 +7331,12 @@ contract MatchToken {
     function failEmpty() external pure {
         revert("");
     }
+
+    function failWith(bytes memory data) external pure {
+        assembly {
+            revert(add(data, 32), mload(data))
+        }
+    }
 }
 
 contract MatchBadCtor {
@@ -6896,6 +7370,30 @@ contract SymbolicExpectRevertMatch is Test {
         MatchToken token = new MatchToken();
         vm.expectPartialRevert(MatchToken.Unauthorized.selector);
         token.deny();
+    }
+
+    function checkTrailingData(uint256 data) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(abi.encodeWithSignature("Error(string)", "boom"), data));
+    }
+
+    function checkTrailingDataWrongReason(uint256 data) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(abi.encodeWithSignature("Error(string)", "bang"), data));
+    }
+
+    function checkReasonAtOtherOffset() public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(bytes4(0x08c379a0), uint256(64), uint256(0), uint256(4), bytes32("boom")));
+    }
+
+    function checkUnpaddedReason(bytes4 reason) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(abi.encodePacked(reason));
+        token.failWith(abi.encodePacked(bytes4(0x08c379a0), uint256(32), uint256(4), reason));
     }
 
     function checkMatchedCallOutput() public {
@@ -7354,6 +7852,77 @@ contract TestFrameExpectRevert is Test {
         MulDiv.mulDivDown(x, 1, 0);
     }
 
+    function expectOwnRevert() external {
+        vm.expectRevert();
+        revert("own");
+    }
+
+    function expectCountedRevert(uint64 count) external {
+        vm.expectRevert(count);
+        try boomer.boom() {} catch {}
+        revert("own");
+    }
+
+    function expectRevertThenHalt() external {
+        vm.expectRevert();
+        assembly {
+            invalid()
+        }
+    }
+
+    function boomFails() external view returns (bool failed) {
+        try boomer.boom() {} catch {
+            failed = true;
+        }
+    }
+
+    function checkAssumeNoRevertLeavesExpectation(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        this.expectOwnRevert();
+    }
+
+    function checkAssumeNoRevertLeavesCountedExpectation(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        try this.expectCountedRevert(3) {} catch {}
+    }
+
+    function checkAssumeNoRevertLeavesExpectationThenFails(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        try this.expectOwnRevert() {} catch {}
+        assert(false);
+    }
+
+    function checkCountedRevertEndsInNestedFrame(bool stop) public {
+        if (stop) return;
+        this.expectCountedRevert(2);
+        assert(false);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevertEndsInNestedFrame(bool stop) public {
+        if (stop) return;
+        this.expectOwnRevert();
+        assert(false);
+    }
+
+    function checkLeftoverCountMetByNestedCall(bool stop) public {
+        if (stop) return;
+        this.expectCountedRevert(3);
+        try this.boomFails() returns (bool failed) {
+            assert(failed);
+        } catch {}
+    }
+
+    function checkExpectationSettledAtNestedHalt(bool stop) public {
+        if (stop) return;
+        try this.expectRevertThenHalt() {} catch (bytes memory err) {
+            assert(err.length == 0);
+        }
+    }
+
     /// forge-config: default.allow_internal_expect_revert = true
     function checkUnmetExpectCallEndsWithTest(uint256 x, uint256 y) public {
         vm.expectCall(address(boomer), abi.encodeCall(TestFrameBoomer.boom, ()));
@@ -7382,14 +7951,18 @@ Ran 11 tests for test/SymbolicExpectRevertUnmet.t.sol:SymbolicExpectRevertUnmet
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrongReasonPayload() ([METRICS])
 Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 
-Ran 6 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
+Ran 10 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
 [PASS] checkEmptyReason() ([METRICS])
 [PASS] checkMatchedCallOutput() ([METRICS])
 [PASS] checkMatchedCreateAddress() ([METRICS])
 [PASS] checkPartialSelector() ([METRICS])
+[PASS] checkReasonAtOtherOffset() ([METRICS])
 [FAIL: Error != expected error: Unauthorized(0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496) != custom error 0x8e4a23d6; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelectorWithArgs() ([METRICS])
 [PASS] checkStringReason(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkTrailingData(uint256) ([METRICS])
+[FAIL: Error != expected error: bang != boom; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTrailingDataWrongReason(uint256) ([METRICS])
+[PASS] checkUnpaddedReason(bytes4) ([METRICS])
+Suite result: FAILED. 8 passed; 2 failed; 0 skipped; [ELAPSED]
 
 Ran 17 tests for test/SymbolicExpectRevertReverter.t.sol:SymbolicExpectRevertReverter
 [PASS] checkCaughtInner() ([METRICS])
@@ -7435,19 +8008,26 @@ Ran 6 tests for test/SymbolicExpectRevertCreateFailure.t.sol:SymbolicExpectRever
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicValueUncaught(uint256) ([METRICS])
 Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 
-Ran 11 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+Ran 18 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertLeavesCountedExpectation(bool) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending after vm.assumeNoRevert] checkAssumeNoRevertLeavesExpectation(bool) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertLeavesExpectationThenFails(bool) ([METRICS])
 [PASS] checkAssumeNoRevertOnMockedRevert(uint256) ([METRICS])
 [PASS] checkAssumeNoRevertThenTestFrameRevert(uint256) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedRevertEndsInNestedFrame(bool) ([METRICS])
 [PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending at an exceptional halt] checkExpectationSettledAtNestedHalt(bool) ([METRICS])
 [PASS] checkInternalAssertion(uint256) ([METRICS])
 [PASS] checkInternalAssumeRejection(uint256) ([METRICS])
 [PASS] checkInternalRevert(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertEndsInNestedFrame(bool) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWithoutFlag(uint256,uint256) ([METRICS])
 [FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
 [PASS] checkLeftoverCountEndsWithTest(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending after a nested revert] checkLeftoverCountMetByNestedCall(bool) ([METRICS])
 [PASS] checkUnmetExpectCallEndsWithTest(uint256,uint256) ([METRICS])
-Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 8 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]].unordered());
 }
@@ -7984,6 +8564,10 @@ contract SymbolicAssumeNoRevertFilterTarget {
     function anyExpected(uint256 x) external pure {
         revert Expected(x);
     }
+
+    function message() external pure {
+        revert("message");
+    }
 }
 
 contract SymbolicAssumeNoRevertRevertingCreate {
@@ -8129,6 +8713,32 @@ contract SymbolicAssumeNoRevertFilters is Test {
         assertTrue(ok);
     }
 
+    // Like Forge, a partial match compares only the selector.
+    function checkAssumeNoRevertPartialDataCaughtFails(uint256 x) public {
+        symbolicVm.assume(x != 8);
+        symbolicVm.assumeNoRevert(SymbolicVm.PotentialRevert({
+            reverter: address(target),
+            partialMatch: true,
+            revertData: abi.encodeWithSelector(Expected.selector, uint256(8))
+        }));
+
+        (, bytes memory data) =
+            address(target).call(abi.encodeWithSelector(target.anyExpected.selector, x));
+        assertTrue(keccak256(data) != keccak256("FOUNDRY::ASSUME"));
+    }
+
+    // Like Forge, a partial match also accepts the whole message of a string reason.
+    function checkAssumeNoRevertPartialMessageCaughtFails(uint256) public {
+        symbolicVm.assumeNoRevert(SymbolicVm.PotentialRevert({
+            reverter: address(target),
+            partialMatch: true,
+            revertData: bytes("message")
+        }));
+
+        (, bytes memory data) = address(target).call(abi.encodeCall(target.message, ()));
+        assertTrue(keccak256(data) != keccak256("FOUNDRY::ASSUME"));
+    }
+
     // Like Forge, the filter names the first contract that reverted inside the call, not the callee.
     function filterNestedRevert(address reverter) internal {
         bytes memory reason = abi.encodeWithSelector(Expected.selector, uint256(7));
@@ -8211,18 +8821,20 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|WrongData|WrongReverter)Fails\\(")))
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|PartialDataCaught|PartialMessageCaught|WrongData|WrongReverter)Fails\\(")))
     .failure()
     .stdout_eq(
         str![[r#"
 ...
-Ran 5 tests for test/SymbolicAssumeNoRevertFilters.t.sol:SymbolicAssumeNoRevertFilters
+Ran 7 tests for test/SymbolicAssumeNoRevertFilters.t.sol:SymbolicAssumeNoRevertFilters
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertFilteredCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed: 0x464f554e4452593a3a415353554d45 != 0x080982c60000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertNestedReverterFilterCaughtFails(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertPartialDataCaughtFails(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertPartialMessageCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertWrongDataFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertWrongReverterFails(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),
@@ -10491,7 +11103,8 @@ Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
 
 // Zero-value non-isolated pranked calls keep the symbolic caller and origin lazy without forking
 // over concrete accounts, while stateful follow-up calls or CREATEs under `vm.startPrank` still
-// fork and update the aliased concrete account.
+// fork and update the aliased concrete account. Expected calls and mocks apply to a symbolic
+// sender, origin, or `vm.deal` target, and a call that none of them can match keeps its one path.
 #[forgetest_init]
 fn symbolic_lazy_prank_skips_stateless_caller_fork_and_resolves_stateful_followups(prj: _, cmd: _) {
     prj.add_test(
@@ -10539,6 +11152,17 @@ contract LazyPrankTarget {
         (bool ok, bytes memory data) = msg.sender.call(abi.encodeWithSelector(bytes4(0x12345678)));
         require(ok);
         result = abi.decode(data, (uint256));
+    }
+
+    function pingAfterExpectingNoCall(address callee) external {
+        Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).expectCall(callee, "", 0);
+        (bool ok,) = msg.sender.call("");
+        require(ok);
+    }
+
+    function refundOrigin() external {
+        (bool ok,) = tx.origin.call{value: 1}("");
+        require(ok);
     }
 
     function refundCallerWithHighBit() external payable {
@@ -10612,6 +11236,11 @@ contract SimplePingTarget {
     }
 }
 
+// An address that is neither a precompile nor an account of these tests.
+function isUnknown(address who) pure returns (bool) {
+    return uint160(who) > 0xffff && uint160(who) < 2 ** 64;
+}
+
 contract SymbolicLazyPrankSinglePath is Test {
     LazyPrankTarget target;
     Peer fundedPeer;
@@ -10653,6 +11282,51 @@ contract SymbolicLazyPrankSinglePath is Test {
         assert(originSeen == origin);
         assert(callerCode <= address(this).code.length);
         assert(originCode <= address(this).code.length);
+    }
+}
+
+contract SymbolicHooksSinglePath is Test {
+    LazyPrankTarget target = new LazyPrankTarget();
+
+    function checkPrankedAddressesMeetExpectedCalls(address who, address origin) public {
+        vm.assume(isUnknown(who) && isUnknown(origin) && who != origin);
+        vm.deal(address(target), 1);
+        vm.expectCall(who, "", 2);
+        vm.expectCall(origin, 1, "");
+        vm.startPrank(who, origin);
+        target.pingEmpty();
+        target.pingEmpty();
+        target.refundOrigin();
+    }
+
+    function checkWrittenTargetMeetsExpectedCalls(address to) public {
+        vm.assume(isUnknown(to));
+        vm.deal(to, 1);
+        vm.expectCall(to, hex"01", 1);
+        vm.expectCall(to, "", 1);
+        (bool ok,) = to.call(hex"01");
+        assert(ok);
+    }
+
+    // The sender is not the callee of the first hook, and the call lacks the data of the second.
+    function checkPrankCallbackMissesOtherHooks(address who) public {
+        vm.assume(isUnknown(who) && who != address(0xA11CE));
+        vm.expectCall(address(0xA11CE), "", 0);
+        vm.mockFunction(who, address(this), abi.encodeWithSelector(bytes4(0x12345678)));
+        vm.prank(who);
+        assert(target.pingEmpty());
+    }
+
+    // The created contract is assumed not to be at the target, whose address the run did not hash.
+    function checkCreatedContractMeetsOwnHookOnly(bytes32 salt) public {
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        address created = address(new Peer{salt: salt}());
+        vm.expectCall(address(target), "", 0);
+        (bool ok,) = created.call("");
+        assert(!ok);
+        vm.mockFunction(created, address(mockImpl), "");
+        (ok,) = created.call("");
+        assert(ok);
     }
 }
 
@@ -10778,6 +11452,87 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         } catch {}
     }
 
+    function checkPrankCallbackReachesExpectCallOnUnknownAccount(address who) public {
+        vm.expectCall(address(0xA11CE), "", 0);
+        vm.prank(who);
+        target.pingEmpty();
+    }
+
+    function checkPrankCallbackReachesMockFunctionOnUnknownAccount(address who) public {
+        vm.assume(isUnknown(who));
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.mockFunction(
+            address(0xA11CE), address(mockImpl), abi.encodeWithSelector(bytes4(0x12345678))
+        );
+        vm.prank(who);
+        try target.pingSelector() returns (uint256 result) {
+            assert(result != 77);
+        } catch {}
+    }
+
+    function checkPrankCallbackReachesMockCallOfSender(address who) public {
+        vm.assume(isUnknown(who));
+        vm.mockCall(who, abi.encodeWithSelector(bytes4(0x12345678)), abi.encode(uint256(77)));
+        vm.prank(who);
+        assert(target.pingSelector() != 77);
+    }
+
+    // The mocked function would run at an address that the path does not fix.
+    function checkPrankCallbackReachesMockFunctionOfSender(address who) public {
+        vm.assume(isUnknown(who));
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.mockFunction(who, address(mockImpl), abi.encodeWithSelector(bytes4(0x12345678)));
+        vm.prank(who);
+        assert(target.pingSelector() == 77);
+    }
+
+    // The pranked call is under way when its callee registers the expected call.
+    /// forge-config: default.isolate = false
+    function checkPrankCallbackReachesLaterExpectCall(address who) public {
+        vm.prank(who);
+        target.pingAfterExpectingNoCall(address(0xA11CE));
+    }
+
+    function checkWrittenTargetReachesExpectCallOnUnknownAccount(address to) public {
+        vm.assume(isUnknown(to));
+        vm.deal(to, 1);
+        vm.expectCall(address(0xA11CE), "", 0);
+        (bool ok,) = to.call("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkUnknownTargetReachesMockFunction(address to) public {
+        vm.assume(isUnknown(to));
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.mockFunction(address(0xA11CE), address(mockImpl), "");
+        (, bytes memory data) = to.call("");
+        assert(data.length == 0);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkUnknownTargetBesideExpectCallFindsCounterexample(address to) public {
+        vm.assume(isUnknown(to));
+        vm.expectCall(address(0xA11CE), "", 0);
+        (bool ok,) = to.call("");
+        assert(!ok);
+    }
+
+    function checkExpectCallsOnOneAccountAdd(address who) public {
+        vm.assume(who == address(target));
+        vm.expectCall(address(target), "");
+        vm.expectCall(who, "");
+        vm.expectCall(who, "");
+        (bool ok,) = who.call("");
+        (ok,) = who.call("");
+        assert(!ok);
+    }
+
+    function checkCountedExpectCallsOnOneAccountConflict(address first, address second) public {
+        vm.expectCall(first, "", 0);
+        vm.expectCall(second, "", 0);
+    }
+
     function checkPrankSelfdestructBeneficiaryFindsContractCaller(address who) public {
         Bomb bomb = new Bomb();
         vm.deal(address(bomb), 1);
@@ -10867,7 +11622,7 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     );
 
     let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicLazyPrankSinglePath"])
+        .args(["test", "--symbolic", "--json", "--match-contract", "SinglePath$"])
         .assert_success()
         .get_output()
         .stdout
@@ -10877,6 +11632,10 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         "checkZeroValuePrankCallExploresOnePath(address)",
         "checkZeroValuePrankWithOriginExploresOnePath(address,uint160)",
         "checkPrankStaticCallExploresOnePath(address,uint160)",
+        "checkPrankedAddressesMeetExpectedCalls(address,address)",
+        "checkWrittenTargetMeetsExpectedCalls(address)",
+        "checkPrankCallbackMissesOtherHooks(address)",
+        "checkCreatedContractMeetsOwnHookOnly(bytes32)",
     ] {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
@@ -10895,11 +11654,18 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 18 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+[FAIL: vm.expectCall: counted expected calls can only bet set once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedExpectCallsOnOneAccountConflict(address,address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
+[FAIL: expected call to [..] with data 0x to be called 3 times, but was called 2 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallsOnOneAccountAdd(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnCodelessAccount(address) ([METRICS])
+[FAIL: expected call to 0x00000000000000000000000000000000000A11cE with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnUnknownAccount(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkPrankCallbackReachesLaterExpectCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockCallOfSender(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.mockFunction callee] checkPrankCallbackReachesMockFunctionOfSender(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnCodelessAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnUnknownAccount(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCoinbaseForksContractCaller(address) ([METRICS])
 [PASS] checkPrankCoinbaseTracksSymbolicAndConcreteUpdates(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCreateCalldataForksContractCaller(address) ([METRICS])
@@ -10914,7 +11680,10 @@ Ran 18 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
 [PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
-Suite result: FAILED. 3 passed; 15 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnknownTargetBesideExpectCallFindsCounterexample(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkUnknownTargetReachesMockFunction(address) ([METRICS])
+[FAIL: expected call to 0x00000000000000000000000000000000000A11cE with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrittenTargetReachesExpectCallOnUnknownAccount(address) ([METRICS])
+Suite result: FAILED. 3 passed; 25 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

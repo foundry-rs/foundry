@@ -55,6 +55,12 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = "package(=forge) & binary(=cli) & test(=test_cmd::symbolic_memory::symbolic_memory_returned_bytes_decode_resolves_locally)"
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# Checks past the XOR specialist's limits fall back to the solver, which takes about 30s in debug
+# builds and can exceed the default 90s limit on slower runners.
+[[profile.default.overrides]]
+filter = "package(=forge) & binary(=cli) & test(=test_cmd::symbolic::symbolic_xor_specialist_limits_fall_back)"
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 [[profile.default.overrides]]
 filter = "test(/tempo_canary::/)"
 test-group = "tempo-canary"
@@ -64,9 +70,10 @@ test-group = "tempo-canary"
 filter = "package(=forge) & binary(=cli) & test(/(^|::)tempo_proofs_fork$/)"
 slow-timeout = { period = "5m", terminate-after = 2, grace-period = "0s" }
 
-# Do not re-run so that `cargo cheats` is ran locally.
+# These tests update outdated files before they fail, so a retry would pass. Do not re-run them, so
+# that `cargo cheats` or `cargo config-reference` is run locally.
 [[profile.default.overrides]]
-filter = "package(foundry-cheatcodes-spec)"
+filter = "package(foundry-cheatcodes-spec) | (package(=foundry-config) & test(=reference::reference_up_to_date))"
 retries = 0
 
 # Retry regressions must pass on their first attempt, not be hidden by test-runner retries.
@@ -77,7 +84,7 @@ retries = 0
 # The CI profile inherits the default filters, retries, timeouts, and groups.
 # Start the long tail before the short tests so it does not keep the runner idle at the end.
 [[profile.ci.overrides]]
-filter = "package(=forge) & binary(=cli) & (test(=test_cmd::testdata) | test(=test_cmd::symbolic_parity::halmos::minivat_linear_smoke_parity) | test(=test_cmd::symbolic_parity::openzeppelin::erc721_unique_ownership_passes) | test(=test_cmd::symbolic_invariant::symbolic_transient_storage_clears_between_sequence_steps))"
+filter = "(package(=forge) & binary(=cli) & (test(=test_cmd::testdata) | test(=test_cmd::symbolic_memory::symbolic_memory_returned_bytes_decode_resolves_locally) | test(=verify_bytecode::can_verify_bytecode_tempo_aa_deployments))) | (package(=foundry-evm-symbolic) & test(=runtime::solver::smt::int::tests::int_encoding_matches_bit_vectors_on_boundary_operands))"
 priority = 100
 
 # Let nextest queue these instead of occupying several test slots waiting for the same Cargo lock.

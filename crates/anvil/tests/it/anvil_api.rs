@@ -27,8 +27,8 @@ use alloy_serde::WithOtherFields;
 use anvil::{
     NodeConfig,
     eth::{
-        api::CLIENT_VERSION, error::BlockchainError, fees::INITIAL_BASE_FEE,
-        pool::transactions::PoolTransaction,
+        api::CLIENT_VERSION, backend::time::ClockSource, error::BlockchainError,
+        fees::INITIAL_BASE_FEE, pool::transactions::PoolTransaction,
     },
     spawn,
 };
@@ -56,6 +56,16 @@ use std::{
 /// Hash used for `prevrandao` and parent beacon block root overrides.
 const OVERRIDE_HASH: B256 =
     b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+
+/// Wall clock that stands still, so that block timestamps do not depend on how long a test takes.
+#[derive(Debug)]
+struct StoppedClock;
+
+impl ClockSource for StoppedClock {
+    fn duration_since_unix_epoch(&self) -> Duration {
+        Duration::from_secs(1_800_000_000)
+    }
+}
 
 /// Returns the latest block of `api`.
 macro_rules! latest_block {
@@ -1455,7 +1465,8 @@ enum FinalizationFailure {
 async fn assert_failed_mining_is_atomic(failure: FinalizationFailure) {
     let config = NodeConfig::test()
         .with_hardfork(Some(EthereumHardfork::Prague.into()))
-        .with_base_fee(Some(0));
+        .with_base_fee(Some(0))
+        .with_clock(StoppedClock);
     let clean_config = config.clone();
     let (api, handle) = spawn(config).await;
     let provider = handle.http_provider();
@@ -2288,7 +2299,7 @@ async fn test_mine_blocks_increase_after_time_jump() {
 // <https://github.com/foundry-rs/foundry/issues/8962>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_mine_first_block_with_interval() {
-    let (api, _) = spawn(NodeConfig::test()).await;
+    let (api, _) = spawn(NodeConfig::test().with_clock(StoppedClock)).await;
 
     let init_block = api.block_by_number(0.into()).await.unwrap().unwrap();
     let init_timestamp = init_block.header.timestamp;

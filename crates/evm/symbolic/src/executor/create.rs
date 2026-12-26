@@ -169,7 +169,8 @@ impl SymbolicExecutor {
         } else {
             size.read_from_memory(&mut self.cx, &state.memory, offset)
         };
-        let initcode = SymCode::from_bytes(&mut self.cx, bytes);
+        let size = size.size_word(&mut self.cx);
+        let initcode = SymCode::with_size_word(&mut self.cx, bytes, size);
         let nonce = state.world.nonce(executor, creator)?;
         if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
             return Ok(StepOutcome::Continue);
@@ -193,12 +194,16 @@ impl SymbolicExecutor {
                 creator,
                 salt.expect("CREATE2 salt exists"),
                 &initcode,
-                match &size {
-                    BoundedCopySize::Concrete(_) => None,
-                    BoundedCopySize::Symbolic { size, .. } => Some(size),
-                },
             )?,
         };
+
+        let taken = state.world.has_unknown_code_or_nonce(
+            &mut self.cx,
+            executor,
+            created_word.clone(),
+            created,
+        )?;
+        state.link_account_constraints();
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
@@ -257,6 +262,22 @@ impl SymbolicExecutor {
         worklist.extend(failures);
         state.constraints = success_constraints;
 
+        // In an equivalence check, the address may also have code or a nonce from before the run
+        // or from a call into unknown code.
+        let free = taken.clone().not(&mut self.cx);
+        if let Some(constraints) = self.constraints_for_condition(state, taken)? {
+            let mut failure = state.clone();
+            failure.constraints = constraints;
+            failure.world = failure_world.clone();
+            self.fail_create_before_frame(executor, &mut failure)?;
+            let Some(constraints) = self.constraints_for_condition(state, free)? else {
+                *state = failure;
+                return Ok(StepOutcome::Continue);
+            };
+            worklist.push_back(failure);
+            state.constraints = constraints;
+        }
+
         let calldata = SymBytes::empty(&mut self.cx);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
         let mut frame =
@@ -279,7 +300,6 @@ impl SymbolicExecutor {
             child.origin_word = origin_word;
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
-        child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
 
@@ -346,21 +366,20 @@ impl SymbolicExecutor {
                     if isolated {
                         parent.world.end_isolated_transaction(&failure_world);
                     }
-                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
-                    // code stays deployed and `expectCreate` does not count it.
-                    if unmet_expected_revert.is_none() {
-                        self.observe_expected_create(&mut parent, creator, kind, runtime)?;
-                    }
                     if !parent.world.is_destroyed(created) {
                         parent.world.install_code(created, runtime.to_code(&mut self.cx)?);
                     }
+                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
+                    // code stays deployed and `expectCreate` does not count it.
                     if let Some(reason) = unmet_expected_revert {
                         parent.return_data = error_string_return_data(&mut self.cx, reason);
                         parent.stack.push(SymExpr::zero(&mut self.cx))?;
+                        parents.push_back(parent);
                     } else {
                         parent.stack.push(created_word.clone())?;
+                        parents
+                            .extend(self.observe_expected_create(parent, creator, kind, runtime)?);
                     }
-                    parents.push_back(parent);
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {
                     parent.return_data = child.frame.return_data;
