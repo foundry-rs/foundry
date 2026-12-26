@@ -899,16 +899,37 @@ contract DynamicTargetContract is Test {
 
     function invariant_dynamic_targets() public {}
 }
+
+contract ExcludedTargetContract is Test {
+    Vm constant vm = Vm(HEVM_ADDRESS);
+    Handler handler;
+
+    function setUp() public {
+        vm.etch(address(0x6B175474E89094C44Da98b954EedeAC495271d0F), type(Target).runtimeCode);
+
+        handler = new Handler();
+    }
+
+    function excludeContracts() public pure returns (address[] memory) {
+        address[] memory addrs = new address[](1);
+        addrs[0] = address(0x6B175474E89094C44Da98b954EedeAC495271d0F);
+        return addrs;
+    }
+
+    function invariant_excluded_target() public {}
+}
 "#,
     );
 
     assert_invariant(cmd.args(["test", "-j1"])).failure().stdout_eq(str![[r#"
 ...
-[PASS] invariant_explicit_target() ([RUNS])
-...
 [FAIL: wrong target selector called]
 	[SEQUENCE]
  invariant_dynamic_targets() ([RUNS])
+...
+[PASS] invariant_excluded_target() ([RUNS])
+...
+[PASS] invariant_explicit_target() ([RUNS])
 ...
 
 "#]]);

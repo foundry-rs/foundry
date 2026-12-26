@@ -2139,7 +2139,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 )
             })
             .collect();
-        let mut contracts = TargetedContracts { inner: contracts };
+        let mut contracts = TargetedContracts { inner: contracts, excluded };
 
         self.target_interfaces(to, &mut contracts)?;
 
