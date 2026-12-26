@@ -973,6 +973,31 @@ async fn test_amsterdam_tx_gas_caps() {
     );
 }
 
+// Like geth and reth, calls lower a gas limit above the cap instead of rejecting it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_amsterdam_call_caps_requested_gas() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let provider = handle.http_provider();
+    // The init code is `GAS PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN`, so the call returns the gas
+    // that is left after `GAS`.
+    let call = |gas| {
+        WithOtherFields::new(
+            TransactionRequest::default()
+                .with_deploy_code(bytes!("5a60005260206000f3"))
+                .with_gas_limit(gas),
+        )
+    };
+
+    let total_cap = u64::from(u32::MAX);
+    let expected = provider.call(call(total_cap)).await.unwrap();
+    for gas in [total_cap + 1, u64::MAX] {
+        assert_eq!(provider.call(call(gas)).await.unwrap(), expected);
+        let access_list = api.create_access_list(call(gas), None, None).await.unwrap();
+        assert_eq!(access_list.error, None);
+    }
+}
+
 // https://github.com/foundry-rs/foundry/issues/17725
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fee_history_respects_genesis_block_number() {
