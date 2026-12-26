@@ -1398,8 +1398,9 @@ fn for_normalization_is_stable() {
 
 #[test]
 fn existing_condition_layouts_are_preserved() {
-    for source in [
-        r#"contract C {
+    for (source, expected) in [
+        (
+            r#"contract C {
     function f() external {
         if (_sel == this.superchainConfigProxy.selector) _superchainConfigProxy = _addr;
         else if (_sel == this.delayedWethPermissionlessGameProxy.selector) _delayedWethPermissionlessGameProxy = _addr;
@@ -1407,7 +1408,11 @@ fn existing_condition_layouts_are_preserved() {
     }
 }
 "#,
-        r#"contract C {
+            None,
+        ),
+        // The header ends at column 119, so the body does not fit beside it.
+        (
+            r#"contract C {
     function f() external {
         for (uint256 i; i < logs.length; ++i) {
             Vm.Log memory entry = logs[i];
@@ -1417,9 +1422,25 @@ fn existing_condition_layouts_are_preserved() {
     }
 }
 "#,
+            Some(
+                r#"contract C {
+    function f() external {
+        for (uint256 i; i < logs.length; ++i) {
+            Vm.Log memory entry = logs[i];
+            if (entry.emitter != address(hook) || entry.topics.length == 0 || entry.topics[0] != NATIVE_FEE_PAID_TOPIC)
+            {
+                continue;
+            }
+            ++count;
+        }
+    }
+}
+"#,
+            ),
+        ),
     ] {
         let config = Arc::new(FormatterConfig { line_length: 120, ..Default::default() });
-        assert_eq!(format(source, Path::new("test.sol"), config), source);
+        assert_eq!(format(source, Path::new("test.sol"), config), expected.unwrap_or(source));
     }
 }
 
