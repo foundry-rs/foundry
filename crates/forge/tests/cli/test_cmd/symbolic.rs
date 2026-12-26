@@ -2881,6 +2881,71 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 }
 
 #[forgetest_init]
+fn symbolic_depth_limit_drops_only_the_path(prj: _, cmd: _) {
+    prj.update_config(|config| config.symbolic.max_depth = 2_000);
+    prj.add_test(
+        "SymbolicDepthLimitPaths.t.sol",
+        r#"
+contract LongLoop {
+    uint256 public value;
+
+    function spin() public pure {
+        for (uint256 i; i < 1_000; ++i) {}
+    }
+
+    function set(uint256 x) external {
+        if (x == 1) spin();
+        value = x;
+    }
+}
+
+contract SymbolicDepthLimitPaths {
+    LongLoop internal loop;
+
+    function setUp() public {
+        loop = new LongLoop();
+    }
+
+    function checkLongPath(uint256 x) external pure {
+        if (x == 1) {
+            for (uint256 i; i < 1_000; ++i) {}
+        }
+        assert(x != 7);
+    }
+
+    function checkLongCall(uint256 x) external {
+        loop.set(x);
+        assert(loop.value() != 7);
+    }
+
+    function checkSafeSiblings(uint256 x) external {
+        loop.set(x);
+        assert(loop.value() == x);
+    }
+
+    function checkOnlyLongPaths(uint256 x) external view {
+        loop.spin();
+        assert(x != 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicDepthLimitPaths")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicDepthLimitPaths.t.sol:SymbolicDepthLimitPaths
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLongCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLongPath(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (2000)] checkOnlyLongPaths(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (2000)] checkSafeSiblings(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
 fn symbolic_reports_calldata_variant_width_exhaustion(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicVariantLimit.t.sol",
