@@ -1365,6 +1365,21 @@ impl SymbolicExecutor {
                     state.settle_fixed_addresses(&mut self.cx, executor)?;
                 }
                 let spec_id = executor.spec_id;
+                let deletes = spec_id < SpecId::CANCUN
+                    || state.world.was_created_in_current_transaction(state.address);
+                if self.equivalence.is_some() {
+                    let beneficiary = state.stack.pop()?;
+                    state.world.equivalence_selfdestruct(
+                        &mut self.cx,
+                        executor,
+                        state.address,
+                        &beneficiary,
+                        deletes,
+                    )?;
+                    state.link_account_constraints();
+                    state.return_data = SymReturnData::empty(&mut self.cx);
+                    return Ok(StepOutcome::Halt);
+                }
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
                 let beneficiary_pre_state = state.clone();
@@ -1400,9 +1415,7 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
-                if spec_id < SpecId::CANCUN
-                    || state.world.was_created_in_current_transaction(state.address)
-                {
+                if deletes {
                     state.world.selfdestruct_legacy(
                         &mut self.cx,
                         executor,
@@ -1417,7 +1430,6 @@ impl SymbolicExecutor {
                         beneficiary,
                     )?;
                 }
-                state.link_account_constraints();
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
@@ -1526,12 +1538,10 @@ impl SymbolicExecutor {
                     self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
-                return self.handle_log(
-                    executor,
-                    state,
-                    worklist,
-                    SymbolicLog::new(log_topics, data_len, data, state.address),
-                );
+                let mut log = SymbolicLog::new(log_topics, data_len, data, state.address);
+                log.unknown_world =
+                    self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
+                return self.handle_log(executor, state, worklist, log);
             }
             _ => return Err(SymbolicError::UnsupportedOpcode(op)),
         };

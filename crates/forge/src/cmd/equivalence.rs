@@ -225,8 +225,7 @@ impl EquivalenceArgs {
             ),
         };
 
-        let accounts = AccountMap { address: env.address, sender: env.sender, caller: env.caller };
-        prepare_replay(&mut executor, &env, &storage, &accounts, &calldata)?;
+        prepare_replay(&mut executor, &env, &storage, &calldata)?;
         let run_a = replay(&mut executor, &env, &code_a, &calldata)?;
         let run_b = replay(&mut executor, &env, &code_b, &calldata)?;
         let slots = run_a
@@ -429,25 +428,6 @@ impl EquivalenceArgs {
     }
 }
 
-/// Maps the accounts that stand for the symbolic address and sender to the model's choices.
-struct AccountMap {
-    address: Address,
-    sender: Address,
-    caller: Address,
-}
-
-impl AccountMap {
-    fn map(&self, account: Address) -> Address {
-        if account == TEST_CONTRACT_ADDRESS {
-            self.address
-        } else if account == self.sender {
-            self.caller
-        } else {
-            account
-        }
-    }
-}
-
 /// Reads hex bytecode from a flag or a file.
 fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Result<Bytes> {
     let text = match (hex_code, file) {
@@ -473,11 +453,10 @@ fn prepare_replay(
     executor: &mut Executor<EthEvmNetwork>,
     env: &SymbolicEquivalenceEnv,
     storage: &[SymbolicStorageAssignment],
-    accounts: &AccountMap,
     calldata: &Bytes,
 ) -> Result<()> {
     for (account, balance) in &env.balances {
-        executor.set_balance(accounts.map(*account), *balance)?;
+        executor.set_balance(*account, *balance)?;
     }
     for (account, nonce) in &env.nonces {
         executor.set_account_nonce(*account, *nonce)?;
@@ -499,11 +478,7 @@ fn prepare_replay(
         );
     }
     for assignment in storage {
-        executor.set_storage_slot(
-            accounts.map(assignment.address),
-            assignment.slot,
-            assignment.value,
-        )?;
+        executor.set_storage_slot(assignment.address, assignment.slot, assignment.value)?;
     }
     let evm_env = executor.evm_env_mut();
     evm_env.set_chain_id(env.chain_id.saturating_to());

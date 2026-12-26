@@ -1343,7 +1343,7 @@ contract DirectExecutor {
     }
 
     function checkVmCodeHash(address target) external view returns (bytes32 hash) {
-        require(target == VM);
+        require(target == VM && target.code.length == 0);
         assembly {
             hash := extcodehash(target)
         }
@@ -1437,8 +1437,8 @@ contract DirectRelay {
         }
     }
 
-    function checkVmCodeHash(address target) external pure returns (bytes32) {
-        require(target == VM);
+    function checkVmCodeHash(address target) external view returns (bytes32) {
+        require(target == VM && target.code.length == 0);
         return 0xb0450508e5a2349057c3b4c9c84524d62be4bb17e565dbe2df34725a26872291;
     }
 
@@ -1582,15 +1582,16 @@ Explored [..]
     // without needing `--promise-no-reent`.
     assert_equivalent(&mut cmd, &executor, &relay, &["--sig", "staticVm(bytes)"]);
 
-    // `EXTCODEHASH` on `CHEATCODE_ADDRESS` is symbolic rather than `CHEATCODE_CONTRACT_HASH`, and
-    // replays concretely as zero on the empty account.
+    // `EXTCODEHASH` on `CHEATCODE_ADDRESS` is that of an account without code rather than
+    // `CHEATCODE_CONTRACT_HASH`, also in the concrete replay.
     equivalence(&mut cmd, &executor, &relay, &["--sig", "checkVmCodeHash(address)"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
   args:   (0x7109709ECfa91a80626fF3989D68f67F5b1DD12D)
   sender [..], value 0, block [..], timestamp [..]
-  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+...
+  code-a: returned 0x[..]
   code-b: returned 0xb0450508e5a2349057c3b4c9c84524d62be4bb17e565dbe2df34725a26872291
 Explored [..]
 
@@ -4128,12 +4129,14 @@ contract ReadsAfterCall is Distinct {
 
     function childBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         return child.balance();
     }
 
     function childDestroyed(address target, address factory) external distinct(target, factory) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         child.destroy(payable(address(0x2000)));
     }
@@ -4321,13 +4324,15 @@ contract AssumesUnchanged is Distinct {
     }
 
     function childBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
-        new Child();
+        Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         return 0;
     }
 
     function childDestroyed(address target, address factory) external distinct(target, factory) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         child.destroy(payable(address(0x3000)));
     }
@@ -5085,5 +5090,368 @@ contract LargeOrIntervalBudgetTest {
         let res = super::symbolic_helpers::json_test_result(&output, sig);
         assert_eq!(res["status"], "Success", "{sig}: {res}");
         assert_eq!(res["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{sig}: {res}");
+    }
+}
+
+#[forgetest]
+fn equivalence_compares_effects_of_unknown_calls(prj: _, cmd: _) {
+    prj.add_source(
+        "UnknownCallEffects.sol",
+        r#"
+contract Store {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract Burner {
+    constructor() payable {}
+
+    function run(address target, bool enabled, uint256 word) external {
+        if (enabled) {
+            assembly {
+                mstore(0, word)
+                pop(call(gas(), target, 0, 0, 0x20, 0, 0))
+            }
+        }
+        // Burns the ether that `target` may have sent, which would tell the call apart.
+        selfdestruct(payable(address(this)));
+    }
+
+    function pay(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+abstract contract Calls {
+    event Ping(uint256 value);
+
+    function ask(address target) internal view returns (uint256 answer) {
+        assembly {
+            mstore(0, 0)
+            pop(staticcall(gas(), target, 0, 0, 0, 0x20))
+            answer := mload(0)
+        }
+    }
+
+    function poke(address target, uint256 value) internal returns (bool success) {
+        assembly { success := call(gas(), target, value, 0, 0, 0, 0) }
+    }
+}
+
+contract EffectsA is Calls {
+    function dropped(address target) external {
+        new Burner().run(target, true, 0);
+    }
+
+    function otherInput(address target) external {
+        new Burner().run(target, true, 1);
+    }
+
+    function eventMoved(address target) external {
+        emit Ping(1);
+        poke(target, 0);
+    }
+
+    function transientStorage(address target) external returns (uint256 answer) {
+        assembly { tstore(0, 1) }
+        answer = ask(target);
+        assembly { tstore(0, 0) }
+    }
+
+    function childStorage(address target) external returns (uint256 answer) {
+        Store store = new Store();
+        store.set(1);
+        answer = ask(target);
+        store.set(2);
+    }
+
+    function childCreated() external returns (uint256 answer) {
+        new Store();
+        answer = ask(address(0x2000));
+    }
+
+    function childPayment() external returns (uint256 answer) {
+        Burner burner = new Burner{value: 1}();
+        burner.pay(payable(address(0x2000)));
+        answer = ask(address(0x2000));
+    }
+
+    function sameEffects(address target, uint256 x, uint256 y) external returns (uint256 answer) {
+        emit Ping(1);
+        new Burner().run(target, true, ~(x & y));
+        emit Ping(2);
+        answer = ask(target);
+    }
+
+    function codelessCallee(address target) external {
+        require(target.code.length == 0);
+        emit Ping(1);
+        poke(target, 0);
+    }
+
+    function failedCall(address target) external {
+        emit Ping(1);
+        require(!poke(target, 0));
+    }
+
+    function staticCall(address target) external returns (uint256 answer) {
+        emit Ping(1);
+        answer = ask(target);
+    }
+
+    function payments(address first, address second) external {
+        require(first.code.length == 0 && uint160(first) > 0x1000);
+        require(second.code.length == 0 && uint160(second) > 0x1000);
+        require(poke(first, 1));
+        require(poke(second, 1));
+    }
+}
+
+contract EffectsB is Calls {
+    function dropped(address target) external {
+        new Burner().run(target, false, 0);
+    }
+
+    function otherInput(address target) external {
+        new Burner().run(target, true, 2);
+    }
+
+    function eventMoved(address target) external {
+        poke(target, 0);
+        emit Ping(1);
+    }
+
+    function transientStorage(address target) external returns (uint256 answer) {
+        answer = ask(target);
+        assembly { tstore(0, 0) }
+    }
+
+    function childStorage(address target) external returns (uint256 answer) {
+        Store store = new Store();
+        answer = ask(target);
+        store.set(1);
+        store.set(2);
+    }
+
+    function childCreated() external returns (uint256 answer) {
+        answer = ask(address(0x2000));
+        new Store();
+    }
+
+    function childPayment() external returns (uint256 answer) {
+        Burner burner = new Burner{value: 1}();
+        answer = ask(address(0x2000));
+        burner.pay(payable(address(0x2000)));
+    }
+
+    function sameEffects(address target, uint256 x, uint256 y) external returns (uint256 answer) {
+        emit Ping(1);
+        new Burner().run(target, true, ~x | ~y);
+        emit Ping(2);
+        answer = ask(target);
+    }
+
+    function codelessCallee(address target) external {
+        require(target.code.length == 0);
+        poke(target, 0);
+        emit Ping(1);
+    }
+
+    function failedCall(address target) external {
+        require(!poke(target, 0));
+        emit Ping(1);
+    }
+
+    function staticCall(address target) external returns (uint256 answer) {
+        answer = ask(target);
+        emit Ping(1);
+    }
+
+    function payments(address first, address second) external {
+        require(first.code.length == 0 && uint160(first) > 0x1000);
+        require(second.code.length == 0 && uint160(second) > 0x1000);
+        require(poke(second, 1));
+        require(poke(first, 1));
+    }
+}
+"#,
+    );
+    let [code_a, code_b] = deployed_bytecodes(&mut cmd, ["EffectsA", "EffectsB"]);
+    let args = |sig| ["--sig", sig, "--promise-no-reent", "--value", "0", "--empty-storage"];
+
+    // Unknown code sees whether it is called, with which input, and the state of all accounts at
+    // that point, and may emit events and act on all of it.
+    for sig in [
+        "dropped(address)",
+        "otherInput(address)",
+        "eventMoved(address)",
+        "transientStorage(address)",
+        "childStorage(address)",
+        "childCreated()",
+        "childPayment()",
+    ] {
+        equivalence(&mut cmd, &code_a, &code_b, &args(sig)).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers [..] calls into unknown code[..]
+
+"#]]);
+    }
+
+    // Equal calls have equal effects. A call that fails, a static call, and one to an account
+    // without code have none but the payment, so their order doesn't matter.
+    for sig in [
+        "sameEffects(address,uint256,uint256)",
+        "codelessCallee(address)",
+        "failedCall(address)",
+        "staticCall(address)",
+        "payments(address,address)",
+    ] {
+        assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
+    }
+}
+
+#[forgetest]
+fn equivalence_tracks_balances_by_address(prj: _, cmd: _) {
+    prj.add_source(
+        "Balances.sol",
+        r#"
+contract Empty {}
+
+contract Burner {
+    constructor() payable {}
+
+    function pay(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+abstract contract Payments {
+    address constant PAYEE = address(0x2000);
+    // Foundry's default sender, which is an ordinary account here.
+    address constant DEFAULT_SENDER = 0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38;
+
+    function pay(address payee, uint256 value) internal returns (bool success) {
+        assembly { success := call(gas(), payee, value, 0, 0, 0, 0) }
+    }
+}
+
+contract BalancesA is Payments {
+    function payment(address other) external returns (uint256 balance) {
+        require(pay(other, 1));
+        require(PAYEE.code.length == 0 && pay(PAYEE, 1));
+        balance = other.balance;
+    }
+
+    function selfDestruct(address payable to) external returns (uint256 balance) {
+        Burner burner = new Burner{value: 1}();
+        burner.pay(to);
+        balance = msg.sender.balance;
+    }
+
+    function fundedContract() external returns (uint256 balance) {
+        balance = address(new Empty()).balance;
+    }
+
+    function defaultSender() external view returns (uint256 balance) {
+        balance = DEFAULT_SENDER.balance;
+    }
+
+    function reads(address first, address second) external returns (uint256 a, uint256 b, uint256 size) {
+        require(second != address(this));
+        a = first.balance;
+        require(pay(PAYEE, 0));
+        b = second.balance;
+        size = second.code.length;
+    }
+
+    function forward(address payee, address other, uint256 value) external returns (uint256 balance) {
+        balance = other.balance;
+        bool success = pay(payee, value);
+        if (!success) revert();
+    }
+
+    function selfDestructs(address payable first, address payable second) external {
+        Burner a = new Burner{value: 1}();
+        Burner b = new Burner{value: 2}();
+        require(first != address(a) && first != address(b));
+        require(second != address(a) && second != address(b));
+        a.pay(first);
+        b.pay(second);
+    }
+}
+
+contract BalancesB is Payments {
+    function payment(address other) external returns (uint256 balance) {
+        require(pay(other, 1));
+        balance = other.balance;
+        require(PAYEE.code.length == 0 && pay(PAYEE, 1));
+    }
+
+    function selfDestruct(address payable to) external returns (uint256 balance) {
+        Burner burner = new Burner{value: 1}();
+        balance = msg.sender.balance;
+        burner.pay(to);
+    }
+
+    function fundedContract() external returns (uint256 balance) {
+        new Empty();
+        balance = 0;
+    }
+
+    function defaultSender() external view returns (uint256 balance) {
+        balance = msg.sender.balance;
+    }
+
+    function reads(address first, address second) external returns (uint256 a, uint256 b, uint256 size) {
+        require(second != address(this));
+        a = first.balance;
+        require(pay(PAYEE, 0));
+        size = second.code.length;
+        b = second.balance;
+    }
+
+    function forward(address payee, address other, uint256 value) external returns (uint256 balance) {
+        balance = other.balance;
+        require(pay(payee, value));
+    }
+
+    function selfDestructs(address payable first, address payable second) external {
+        Burner a = new Burner{value: 1}();
+        Burner b = new Burner{value: 2}();
+        require(first != address(a) && first != address(b));
+        require(second != address(a) && second != address(b));
+        b.pay(second);
+        a.pay(first);
+    }
+}
+"#,
+    );
+    let [code_a, code_b] = deployed_bytecodes(&mut cmd, ["BalancesA", "BalancesB"]);
+    let args = |sig| ["--sig", sig, "--promise-no-reent", "--value", "0", "--empty-storage"];
+
+    // Two addresses may name one account, so a payment to either changes the balance of both. A
+    // new contract may already have a balance.
+    for sig in ["payment(address)", "selfDestruct(address)", "fundedContract()", "defaultSender()"]
+    {
+        not_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
+    }
+
+    // The address that stands for the symbolic sender inside the check is no exception.
+    not_equivalent(
+        &mut cmd,
+        "0x73fe6db7c0fa6a7a9ad0290cee096cb3ccb25a3c75315f5260205ff3",
+        "0x33315f5260205ff3",
+        &["--calldata-lengths", "0", "--value", "0"],
+    );
+
+    // Neither the order of reads and payments nor how the addresses overlap matters.
+    for sig in [
+        "reads(address,address)",
+        "forward(address,address,uint256)",
+        "selfDestructs(address,address)",
+    ] {
+        assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
 }

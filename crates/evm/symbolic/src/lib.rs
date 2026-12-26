@@ -474,8 +474,6 @@ pub struct SymbolicEquivalenceEnv {
     pub address: Address,
     /// Sender of the call.
     pub caller: Address,
-    /// Account that stands for the sender in `balances` and `storage`.
-    pub sender: Address,
     /// Origin of the transaction.
     pub origin: Address,
     /// Call value.
@@ -498,8 +496,7 @@ pub struct SymbolicEquivalenceEnv {
     pub coinbase: Address,
     /// Gas price.
     pub gas_price: U256,
-    /// Starting balances of the accounts the counterexample reads, keyed by the account that
-    /// stands for them in the check.
+    /// Starting balances of the accounts the counterexample reads.
     pub balances: Vec<(Address, U256)>,
     /// Starting runtime bytecode of external accounts whose code size the counterexample
     /// constrained to be non-empty, keyed by their concrete address in the counterexample.
