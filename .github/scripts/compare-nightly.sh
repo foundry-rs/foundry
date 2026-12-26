@@ -26,7 +26,7 @@ BASE_LABEL="${BASE_LABEL:-Stable}" CANDIDATE_LABEL="${CANDIDATE_LABEL:-Nightly}"
 REPORT_TITLE="${REPORT_TITLE-## Nightly Benchmark Regression Report}" \
 FAIL_ON_REGRESSION="${FAIL_ON_REGRESSION:-1}" \
 python3 - <<'EOF'
-import json, os, sys
+import json, math, os, sys
 
 warn = float(os.environ["WARN"])
 fail = float(os.environ["FAIL"])
@@ -42,7 +42,12 @@ with open(os.environ["CAND_JSON"]) as f:
 # Each value is either the current summary object ({"mean": ..., "stddev": ...})
 # or, for historical files, a bare mean-seconds float.
 def mean_of(v):
-    return v["mean"] if isinstance(v, dict) else v
+    return v.get("mean") if isinstance(v, dict) else v
+
+# serde_json writes a NaN or infinite mean as null.
+def valid(mean):
+    return (isinstance(mean, (int, float)) and not isinstance(mean, bool)
+            and math.isfinite(mean) and mean > 0)
 
 def fmt_duration(seconds):
     if seconds < 0.001:
@@ -54,6 +59,12 @@ def fmt_duration(seconds):
     minutes = int(seconds // 60)
     return f"{minutes}m {seconds % 60:.1f}s"
 
+def cell(summary, key):
+    if key not in summary:
+        return "N/A"
+    mean = mean_of(summary[key])
+    return fmt_duration(mean) if valid(mean) else json.dumps(mean)
+
 title = os.environ["REPORT_TITLE"]
 if title:
     print(title + "\n")
@@ -62,16 +73,20 @@ print("|-----------|--------:|---------:|--------|")
 
 has_regression = False
 for key in sorted(base.keys() | cand.keys()):
-    b = base.get(key)
-    c = cand.get(key)
-    if c is None:
-        print(f"| `{key}` | {fmt_duration(mean_of(b))} | N/A | ⚠️ Missing |")
+    row = f"| `{key}` | {cell(base, key)} | {cell(cand, key)} |"
+    means = [mean_of(summary[key]) for summary in (base, cand) if key in summary]
+    if not all(map(valid, means)):
+        print(f"{row} ⚠️ Invalid timing |")
         has_regression = True
         continue
-    if b is None:
-        print(f"| `{key}` | N/A | {fmt_duration(mean_of(c))} | 🆕 New |")
+    if key not in cand:
+        print(f"{row} ⚠️ Missing |")
+        has_regression = True
         continue
-    bm, cm = mean_of(b), mean_of(c)
+    if key not in base:
+        print(f"{row} 🆕 New |")
+        continue
+    bm, cm = means
     delta = (cm - bm) / bm * 100
     sign = "+" if delta > 0 else ""
     if delta >= fail:
@@ -83,8 +98,7 @@ for key in sorted(base.keys() | cand.keys()):
         verdict = "✅"
     else:
         verdict = "⚪"
-    change = f"{sign}{delta:.2f}% {verdict}"
-    print(f"| `{key}` | {fmt_duration(bm)} | {fmt_duration(cm)} | {change} |")
+    print(f"{row} {sign}{delta:.2f}% {verdict} |")
 
 sys.exit(1 if has_regression and fail_on_regression else 0)
 EOF
