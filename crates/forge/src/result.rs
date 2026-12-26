@@ -831,7 +831,7 @@ pub struct SymbolicBounds {
     pub default_bytes_lengths: Vec<u32>,
     /// Maximum generated symbolic calldata size in bytes.
     pub max_calldata_bytes: u32,
-    /// Whether symbolic call targets can range over known deployed contracts.
+    /// Whether a symbolic call to an unknown account is always modeled as one to an empty account.
     pub symbolic_call_targets: bool,
     /// Storage modelling mode.
     pub storage_layout: SymbolicStorageLayout,

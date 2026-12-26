@@ -618,6 +618,81 @@ impl SymbolicExecutor {
         Ok(true)
     }
 
+    /// Returns a concrete call input that Forge's console decodes or rejects like `input`, which
+    /// is `size` bytes long.
+    ///
+    /// The console rejects an unknown selector whatever follows it. Symbolic arguments of a known
+    /// function are assumed to be encoded correctly, so zeros stand for their symbolic bytes, which
+    /// decode unless the input is too short for the function.
+    fn concrete_console_input(
+        &mut self,
+        state: &mut PathState,
+        input: &SymBytes,
+        size: &BoundedCopySize,
+    ) -> Result<Vec<u8>, SymbolicError> {
+        let mut concrete = match input.concrete_bytes(&mut self.cx, "symbolic console input") {
+            Ok(input) => input,
+            Err(_) => {
+                // The size decides below how much of the input the console sees.
+                let input = input.without_size();
+                let selector = input.right_aligned_word(&mut self.cx, 0, 4);
+                let selector = match self.constrained_word_with_solver(state, &selector)? {
+                    Some(selector) => selector,
+                    None => {
+                        // Few selectors name a console function, so the path follows the revert.
+                        // Zero names none.
+                        self.defer_incomplete("symbolic console selector");
+                        U256::ZERO
+                    }
+                };
+                let mut concrete = Vec::with_capacity(input.len());
+                for offset in 0..input.len() {
+                    let byte = input.byte(&mut self.cx, offset);
+                    let mut known = byte.as_const();
+                    // Solidity copies the input with its size before the call, so a byte can be
+                    // constant only where the console sees it.
+                    if let BoundedCopySize::Symbolic { size, .. } = size
+                        && known.is_none()
+                    {
+                        let offset = SymExpr::constant(&mut self.cx, U256::from(offset));
+                        let seen =
+                            SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, offset, size.clone());
+                        if let Some(constraints) = self.constraints_for_condition(state, seen)? {
+                            let mut seen = state.clone();
+                            seen.constraints = constraints;
+                            known = self.constrained_word_with_solver(&seen, &byte)?;
+                        }
+                    }
+                    concrete.push(known.map_or(0, |byte| byte.to::<u8>()));
+                }
+                for (byte, selector) in concrete.iter_mut().zip(&selector.to_be_bytes::<32>()[28..])
+                {
+                    *byte = *selector;
+                }
+                concrete
+            }
+        };
+        // `input` is padded up to the bound of a symbolic size. The console accepts it from the
+        // shortest size that it decodes, and the path follows the revert of a shorter one.
+        if let BoundedCopySize::Symbolic { size, .. } = size
+            && let Some(min_size) = (0..=concrete.len())
+                .find(|&size| console::hh::ConsoleCalls::abi_decode(&concrete[..size]).is_ok())
+        {
+            let short = SymBoolExpr::cmp_word_const(
+                &mut self.cx,
+                SymCmpOp::Ult,
+                size,
+                U256::from(min_size),
+            );
+            if let Some(constraints) = self.constraints_for_condition(state, short)? {
+                self.defer_incomplete("symbolic console input size");
+                state.constraints = constraints;
+                concrete.truncate(min_size - 1);
+            }
+        }
+        Ok(concrete)
+    }
+
     /// Finishes a call that runs no callee code, such as a mock, a precompile, an account without
     /// code or a failed value transfer, applying a pending `vm.expectRevert` as Forge's
     /// `call_end` does. Like `join_call_outcome`, a mismatch fails the path.
@@ -1430,16 +1505,12 @@ impl SymbolicExecutor {
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
         {
             // Forge's console inspector reverts a call it cannot decode.
-            let error = in_size
-                .read_from_memory(&mut self.cx, state, in_offset)
-                .concrete_bytes(&mut self.cx, "symbolic console input")
-                .ok()
-                .and_then(|input| console::hh::ConsoleCalls::abi_decode(&input).err());
+            let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
+            let input = self.concrete_console_input(state, &input, &in_size)?;
+            let error = console::hh::ConsoleCalls::abi_decode(&input).err();
             state.return_data = match &error {
                 Some(error) => {
-                    let console =
-                        SymExpr::constant(&mut self.cx, address_word(HARDHAT_CONSOLE_ADDRESS));
-                    state.first_failed_callee.get_or_insert(console);
+                    state.record_cheatcode_revert(&mut self.cx, HARDHAT_CONSOLE_ADDRESS);
                     SymReturnData::from_concrete_bytes(
                         &mut self.cx,
                         error.abi_encode_revert().into(),
@@ -2383,6 +2454,9 @@ impl SymbolicExecutor {
             candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
             if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
                 candidates.push(CHEATCODE_ADDRESS);
+            } else if target.address_keccak().is_none() {
+                // No hash is assumed to name Forge's console.
+                candidates.push(HARDHAT_CONSOLE_ADDRESS);
             }
             candidates.extend(&executor.precompile_addresses);
         }
@@ -2479,11 +2553,14 @@ impl SymbolicExecutor {
         // only because the stateless-prank fast path deferred concrete caller resolution; allow
         // them even when `symbolic_call_targets` is false so callbacks and refunds to a pranked
         // caller keep working (at the cost of candidate fan-out at the callback site rather than
-        // at the outer call).
+        // at the outer call). Any other target needs the option where the codeless call below is
+        // not exact: where an unknown account may answer it, and where the call sends value, which
+        // the balance of an account the run first reads later does not show.
         if !self.config.symbolic_call_targets
             && !pranked_target
             && self.equivalence.is_none()
             && outside_sat
+            && (sends_value || !executor.unknown_accounts_are_empty(&state.block.chain_id))
         {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
@@ -2749,6 +2826,7 @@ impl SymbolicExecutor {
             }
         }
 
+        let path_limit = self.config.path_width() as usize;
         let mut out = Vec::new();
         for mut branch in branches {
             let code_address = match callee {
@@ -2781,8 +2859,8 @@ impl SymbolicExecutor {
                 for condition in conditions {
                     match_branches = self.split_branches_on(match_branches, condition)?;
                 }
-                if out.len() + match_branches.len() > self.config.path_width() as usize {
-                    return Err(SymbolicError::CallPathLimit);
+                if out.len() + match_branches.len() > path_limit {
+                    return Err(SymbolicError::PathLimit(path_limit));
                 }
                 out.extend(match_branches);
             }
@@ -2796,6 +2874,7 @@ impl SymbolicExecutor {
         branches: Vec<PathState>,
         condition: SymBoolExpr,
     ) -> Result<Vec<PathState>, SymbolicError> {
+        let path_limit = self.config.path_width() as usize;
         let mismatch_condition = condition.clone().not(&mut self.cx);
         let mut next = Vec::with_capacity(branches.len());
         for branch in branches {
@@ -2820,8 +2899,8 @@ impl SymbolicExecutor {
                 }
                 (false, false) => {}
             }
-            if next.len() > self.config.path_width() as usize {
-                return Err(SymbolicError::CallPathLimit);
+            if next.len() > path_limit {
+                return Err(SymbolicError::PathLimit(path_limit));
             }
         }
         Ok(next)

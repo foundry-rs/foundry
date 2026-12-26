@@ -1025,7 +1025,7 @@ contract SymbolicCreateSize is Test {
     .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicCreateSize.t.sol:SymbolicCreateSize
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCreateSizeRespectsPathWidth(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (2)] checkCreateSizeRespectsPathWidth(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])

@@ -1927,7 +1927,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_LOOP"
       ],
-      "description": "Halmos-compatible bound on loop iterations per path.\n\nIterations are counted per loop and calling context. Only those in which the path forks\ncount, so a loop with a constant number of iterations is not bounded unless its body\nbranches on symbolic values. Paths that would iterate further are dropped, which makes the\nresult incomplete if no path runs the code behind the loop. Otherwise, a `PASS` covers only\nthe explored iterations. When unset, loops are bounded only by `max_depth`. Setting it\ndisables the merged-loop-exit rerun described under `max_paths`."
+      "description": "Halmos-compatible bound on loop iterations per path.\n\nIterations are counted per loop and calling context, and the count starts over in each\nnested call and in each call of an invariant sequence, including the invariant checks. Only\niterations in which the path forks count, so a loop with a constant number of iterations is\nnot bounded unless its body branches on symbolic values. Paths that would iterate further\nare dropped, which makes the result incomplete if no path runs the code behind the loop.\nOtherwise, a `PASS` covers only the explored iterations. When unset, loops are bounded only\nby `max_depth`. Setting it disables the merged-loop-exit rerun described under `max_paths`."
     },
     {
       "key": "symbolic.depth",
@@ -1971,7 +1971,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_PATHS"
       ],
-      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Reaching it makes\nthe result incomplete, except that a stateless test or `forge equivalence` check that\nreached a symbolic branch of a stack-only loop is rerun once with the paths that leave such\nloops through their exit merged into one path per loop entry; the rerun's result is\nreported only when it proves the property or finds a counterexample candidate. `width`\noverrides it when set."
+      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Exceeding it makes\nthe result incomplete, except that a stateless test or `forge equivalence` check that\nreached a symbolic branch of a stack-only loop is rerun once with the paths that leave such\nloops through their exit merged into one path per loop entry; the rerun's result is\nreported only when it proves the property or finds a counterexample candidate. `width`\noverrides it when set."
     },
     {
       "key": "symbolic.invariant_depth",
@@ -2096,7 +2096,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_SYMBOLIC_CALL_TARGETS"
       ],
-      "description": "Whether a symbolic call target may be an address other than a known contract.\n\nConcrete call targets, and symbolic targets constrained to known deployed contracts or\nactive precompiles, are always supported. By default, a symbolic target that may be any\nother address makes the result incomplete. When enabled, that case is modeled as a\nsuccessful call to an empty account with no code, including the value transfer for `CALL`;\narbitrary unknown code is still not modeled."
+      "description": "Whether a symbolic call target may always be an address other than a known contract.\n\nConcrete call targets, and symbolic targets constrained to known deployed contracts or\nactive precompiles, are always supported. A symbolic target that may be any other address\nis modeled as a successful call to an empty account with no code. By default, it makes the\nresult incomplete if the call sends value, a fork is active, or the chain is an Arbitrum\nchain. When enabled, it is modeled there as well, including the value transfer for `CALL`;\narbitrary unknown code is still not modeled."
     },
     {
       "key": "symbolic.dump_smt",
