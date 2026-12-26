@@ -7,7 +7,26 @@ const MAX_CONSTANT_ITE_EQ_UNFOLDED_NODES: usize = 8 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SymBoolExpr {
-    pub(in crate::runtime::expr) kind: HashConsed<SymBoolExprKind>,
+    pub(in crate::runtime::expr) kind: HashConsed<SymBoolExprKind, SymBoolExprMemo>,
+}
+
+/// Facts computed once per expression node.
+#[derive(Default)]
+pub(in crate::runtime) struct SymBoolExprMemo {
+    /// The result of [`SymBoolExpr::contains_udiv`].
+    contains_udiv: bool,
+}
+
+impl SymBoolExprMemo {
+    pub(in crate::runtime::expr) fn new(kind: &SymBoolExprKind) -> Self {
+        let contains_udiv = match kind {
+            SymBoolExprKind::Const(_) => false,
+            SymBoolExprKind::Not(value) => value.contains_udiv(),
+            SymBoolExprKind::And(values) => values.iter().any(SymBoolExpr::contains_udiv),
+            SymBoolExprKind::Cmp(_, left, right) => left.contains_udiv() || right.contains_udiv(),
+        };
+        Self { contains_udiv }
+    }
 }
 
 impl fmt::Debug for SymBoolExpr {
@@ -582,7 +601,7 @@ impl SymBoolExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+        self.kind.memo().contains_udiv
     }
 
     /// Returns whether a conjunct or negated conjunct equates a variable with a nonzero constant,

@@ -152,8 +152,6 @@ impl SolverCommand {
 pub(crate) struct SmtLibSubprocessSolver {
     commands: Result<Vec<SolverCommand>, SolverConfigError>,
     timeout: Option<u32>,
-    /// When the current run times out. Queries then stop, and the time left caps each one.
-    deadline: Option<Instant>,
     /// One timeout after the first query of the current call that the solver left undecided.
     /// Queries of the same call, such as for other constraint groups or refinement rounds, then
     /// share that time, and past it the call is undecided as well.
@@ -204,7 +202,6 @@ impl SmtLibSubprocessSolver {
         Self {
             commands: solver_commands_for_config(config),
             timeout: config.timeout,
-            deadline: None,
             unknown_deadline: None,
             max_queries: config.max_solver_queries as usize,
             queries: 0,
@@ -266,11 +263,6 @@ impl SmtLibSubprocessSolver {
         self.hard_arith_fallback_misses.clear();
         self.skip_symbolic_len_axioms = false;
         self.broken_hash_pairs.clear();
-    }
-
-    /// Sets when the current run times out, or `None` for no wall-clock limit.
-    pub(crate) const fn set_deadline(&mut self, deadline: Option<Instant>) {
-        self.deadline = deadline;
     }
 
     /// Returns when the time that the last call left to queries after one the solver left
@@ -1076,7 +1068,7 @@ impl SmtLibSubprocessSolver {
         validation_constraints: Option<&[SymBoolExpr]>,
         congruence: Option<&CongruencePlan>,
     ) -> Result<String, SymbolicError> {
-        let mut timeout = self.query_timeout()?;
+        let mut timeout = self.query_timeout(cx)?;
         let build_started = Instant::now();
         let owned_congruence;
         let congruence = match congruence {
@@ -1125,7 +1117,7 @@ impl SmtLibSubprocessSolver {
                 return output;
             }
             self.skip_symbolic_len_axioms = true;
-            timeout = self.query_timeout()?;
+            timeout = self.query_timeout(cx)?;
         }
         let output =
             self.query_portfolio(cx, &smt_constraints, timeout, model, validation_constraints);
@@ -1406,15 +1398,15 @@ impl SmtLibSubprocessSolver {
     /// deadline, the run has timed out. Past the unknown deadline, the query is undecided without
     /// asking the solver, so callers that would otherwise go on querying, such as one per
     /// constraint group, stop.
-    fn query_timeout(&self) -> Result<Option<u32>, SymbolicError> {
+    fn query_timeout(&self, cx: &SymCx) -> Result<Option<u32>, SymbolicError> {
         let now = Instant::now();
-        if self.deadline.is_some_and(|deadline| now >= deadline) {
+        if cx.deadline().is_some_and(|deadline| now >= deadline) {
             return Err(SymbolicError::Timeout(self.timeout.unwrap_or_default()));
         }
         if self.unknown_deadline.is_some_and(|deadline| now >= deadline) {
             return Err(SymbolicError::SolverUnknown);
         }
-        let Some(deadline) = self.deadline.into_iter().chain(self.unknown_deadline).min() else {
+        let Some(deadline) = cx.deadline().into_iter().chain(self.unknown_deadline).min() else {
             return Ok(self.timeout);
         };
         let left = deadline.saturating_duration_since(now);

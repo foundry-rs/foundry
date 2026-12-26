@@ -44,6 +44,8 @@ impl SymbolicExecutor {
     }
 
     pub(super) fn reset_run_state(&mut self, use_wall_clock_deadline: bool) {
+        self.solver.clear_context_caches();
+        self.cx = SymCx::new();
         self.deferred_incomplete = None;
         self.depth_limited_paths = 0;
         self.nested_deferred_mode = DeferredPathMode::Skip;
@@ -52,7 +54,7 @@ impl SymbolicExecutor {
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
-        self.solver.set_deadline(self.deadline);
+        self.cx.set_deadline(self.deadline);
     }
 
     /// Resets the state of a new run against `executor` and checks that the solver is available.
@@ -62,8 +64,6 @@ impl SymbolicExecutor {
         use_wall_clock_deadline: bool,
     ) -> Result<(), SymbolicError> {
         self.reset_run_state(use_wall_clock_deadline);
-        self.solver.clear_context_caches();
-        self.cx = SymCx::new();
         // Record the preimages of the CREATE2 deployments and Keccak hashes setup made, so a
         // later CREATE2 address compares with theirs and a storage slot setup hashed, such as a
         // mapping entry, compares with a symbolic one.
@@ -142,7 +142,7 @@ impl SymbolicExecutor {
         self.defer_over_hard_arithmetic(DeferredIncomplete::SolverUnknown);
         if self.deadline.is_none() {
             self.deadline = self.solver.unknown_deadline().or_else(|| self.timeout_deadline());
-            self.solver.set_deadline(self.deadline);
+            self.cx.set_deadline(self.deadline);
         }
     }
 
@@ -197,7 +197,7 @@ impl SymbolicExecutor {
     pub(super) fn start_timeout_if_unset(&mut self) {
         if self.deadline.is_none() {
             self.deadline = self.timeout_deadline();
-            self.solver.set_deadline(self.deadline);
+            self.cx.set_deadline(self.deadline);
         }
     }
 

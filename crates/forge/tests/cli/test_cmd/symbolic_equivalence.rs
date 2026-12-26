@@ -4,6 +4,7 @@ use foundry_compilers::artifacts::EvmVersion;
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
+use std::time::{Duration, Instant};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
 const ADD_ONE: &str = "0x60043560010160005260206000f3";
@@ -5994,4 +5995,31 @@ contract BalancesB is Payments {
     ] {
         assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
+}
+
+// The programs write to memory at symbolic offsets and call contracts they create, so simplifying
+// a single constraint takes longer than the timeout.
+#[forgetest]
+fn equivalence_timeout_ends_simplification(cmd: _) {
+    let code = |target: &str| {
+        format!(
+            "0x6020361415610040576020355f1061001c5760203560b15261002e565b601f3560005d60046080fd601f35\
+             60c0525b5f5c60015c106020350160055260405ff35b6098610091600039609860005ff061030052603d6101\
+             29600039603d5f5ff0610320526001603b51601f60646080610320513c6040601f6020351660046060600261\
+             03{target}515af16055526101005ff30061008c80600c6000396000f37f8000000000000000000000000000\
+             0000000000000000000000000000000000007fffffffffffffffffffffffffffffffffffffffffffffffffff\
+             ffffffffffffff6005040561005657603c35451860f552610085565b604060c0fd7f80000000000000000000\
+             000000000000000000000000000000000000000000006001526020355f525b60216020f30061003180600c60\
+             00396000f36001354a011561000f576005603b525b5f356101001a603c3560891216600255600460601b4301\
+             6020536101006000f300"
+        )
+    };
+    let (code_a, code_b) = (code("00"), code("01"));
+    let args =
+        ["--promise-no-reent", "--max-calldata", "96", "--max-returndata", "64", "--timeout", "1"];
+    let started = Instant::now();
+    // A replay can still find the difference once the time is up.
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
 }
