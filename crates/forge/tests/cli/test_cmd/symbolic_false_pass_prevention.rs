@@ -145,9 +145,9 @@ contract SymbolicFalsePassPrevention is Test {
 ...
 Ran 18 tests for test/SymbolicFalsePassPrevention.t.sol:SymbolicFalsePassPrevention
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic blake2f precompile final flag not modeled] checkBlake2fFinalFlagFailsClosed(uint8) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bn254 precompile validity not modeled] checkBn254AddPrecompileFailsClosed(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bn254 precompile validity not modeled] checkBn254MulPrecompileFailsClosed(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bn254 precompile validity not modeled] checkBn254PairingPrecompileFailsClosed(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254AddPrecompileFailsClosed(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254MulPrecompileFailsClosed(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254PairingPrecompileFailsClosed(uint256) ([METRICS])
 [PASS] checkConcreteAddmodMulmodUseUnboundedIntermediate() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectSafeMemoryCall not modeled] checkExpectSafeMemoryCallFailsClosed() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectSafeMemory not modeled] checkExpectSafeMemoryFailsClosed() ([METRICS])
@@ -911,4 +911,106 @@ contract SymbolicLegacyForkBlockhash {
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkBlockhash() (block: 1) ([METRICS])
 ...
 "#]]);
+}
+
+// Solidity before 0.8 compiles a failed `assert` to `INVALID`. As in Forge's invariant campaign, a
+// handler call that itself ends in one breaks the invariant whatever `fail_on_revert` says, while
+// an `INVALID` in a callee, or one that leaves an expectation unmet, only reverts the handler call.
+#[forgetest_init]
+fn symbolic_invariant_handler_invalid_opcode(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+    prj.add_test(
+        "SymbolicInvalidHandler.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+abstract contract SelfTarget is Test {
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(this));
+    }
+}
+
+contract DirectInvalid is SelfTarget {
+    function go(uint256 x) external {
+        if (x == 42) assembly { invalid() }
+    }
+
+    function invariant_direct() public pure {}
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_directFailOnRevert() public pure {}
+}
+
+contract NestedInvalid is SelfTarget {
+    DirectInvalid callee = new DirectInvalid();
+
+    function go(uint256 x) external {
+        callee.go(x);
+    }
+
+    // Another exceptional halt of the call itself is no failed assertion either.
+    function outOfBounds() external {
+        assembly { returndatacopy(0, 0, 1) }
+    }
+
+    function invariant_nested() public pure {}
+}
+
+contract UnmetEmitInvalid is SelfTarget {
+    event Ping();
+
+    function go() external {
+        vm.expectEmit();
+        emit Ping();
+        assembly { invalid() }
+    }
+
+    function invariant_unmetEmit() public pure {}
+}
+
+contract StaleExpectRevertInvalid is SelfTarget {
+    // The expectation ends with this call, while the block number survives the revert.
+    function stale() external {
+        vm.roll(42);
+        vm.expectRevert();
+        revert();
+    }
+
+    function go() external {
+        if (block.number == 42) assembly { invalid() }
+    }
+
+    function reverts() external pure { revert(); }
+
+    // The caught revert meets an expectation that is still pending, so this check never fails.
+    function invariant_staleExpectRevert() public view {
+        try this.reverts() {} catch {}
+    }
+}
+"#,
+    );
+
+    let output =
+        cmd.args(symbolic_contract_json("Invalid")).assert_failure().get_output().stdout.clone();
+    for (signature, handler) in [
+        ("invariant_direct()", "DirectInvalid::go"),
+        ("invariant_directFailOnRevert()", "DirectInvalid::go"),
+        ("invariant_staleExpectRevert()", "StaleExpectRevertInvalid::go"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+        let failure = &result["invariant_handler_failures"][0];
+        let handler = format!("test/SymbolicInvalidHandler.t.sol:{handler}");
+        assert_eq!(failure["name"], handler, "{result}");
+        assert_eq!(failure["reason"], "EvmError: InvalidFEOpcode", "{result}");
+    }
+    for signature in ["invariant_nested()", "invariant_unmetEmit()"] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    }
 }

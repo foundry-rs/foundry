@@ -13,6 +13,12 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
+        // Forge applies a prank by the caller of a message, which a DELEGATECALL inherits.
+        if matches!(kind, CallKind::DelegateCall)
+            && (state.prank.has_active() || !state.root_pranks.is_empty())
+        {
+            self.observe_caller(state);
+        }
         let is_cheatcode_call = self.equivalence.is_none()
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
             && state
@@ -48,8 +54,7 @@ impl SymbolicExecutor {
         let pre_call_state = (!state.function_mocks.is_empty()
             || !free_write_targets.is_empty()
             || !state.expected_calls.is_empty()
-            || !state.call_mocks.is_empty()
-            || (state.is_static && matches!(kind, CallKind::Call)))
+            || !state.call_mocks.is_empty())
         .then(|| state.clone());
         let call_pc = state.pc.saturating_sub(1);
         // A word the fork decides in place leaves the remaining words to decide.
@@ -87,6 +92,19 @@ impl SymbolicExecutor {
         let in_size = state.stack.peek(in_offset_idx + 1)?.clone();
         let out_offset = state.stack.peek(in_offset_idx + 2)?.clone();
         let out_size = state.stack.peek(in_offset_idx + 3)?.clone();
+        // evm2 rejects a value in a static frame before memory expands, so the memory guards cannot
+        // drop that halt as out of gas.
+        if state.is_static && matches!(kind, CallKind::Call) {
+            let value = state.stack.peek(2)?.clone();
+            self.ensure_gas_modeled(&value)?;
+            let no_value = match state.constrained_word(&mut self.cx, &value) {
+                Some(value) => SymBoolExpr::constant(&mut self.cx, value.is_zero()),
+                None => SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO),
+            };
+            if let Some(outcome) = self.apply_memory_access_guard(state, worklist, no_value)? {
+                return Ok(outcome);
+            }
+        }
         if let Some(outcome) =
             self.guard_memory_range(executor, state, worklist, &in_offset, &in_size)?
         {
@@ -136,44 +154,6 @@ impl SymbolicExecutor {
 
         in_size.expand_memory(&mut self.cx, &mut state.memory, in_offset.clone());
         out_size.expand_memory(&mut self.cx, &mut state.memory, out_offset.clone());
-
-        if state.is_static && matches!(kind, CallKind::Call) {
-            let halts = match state.constrained_word(&mut self.cx, &value) {
-                Some(value) => !value.is_zero(),
-                None => {
-                    let zero = SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO);
-                    let (zero_constraints, zero_sat) =
-                        self.constraints_with_condition(state, zero.clone())?;
-                    let nonzero = zero.not(&mut self.cx);
-                    let (nonzero_constraints, nonzero_sat) =
-                        self.constraints_with_condition(state, nonzero)?;
-                    match (zero_sat, nonzero_sat) {
-                        (zero_sat, true) => {
-                            if zero_sat {
-                                let mut zero_state = pre_call_state
-                                    .as_ref()
-                                    .expect("static calls preserve pre-call state")
-                                    .clone();
-                                zero_state.pc = call_pc;
-                                zero_state.constraints = zero_constraints;
-                                worklist.push_back(zero_state);
-                            }
-                            state.constraints = nonzero_constraints;
-                            true
-                        }
-                        (true, false) => {
-                            state.constraints = zero_constraints;
-                            false
-                        }
-                        (false, false) => return Ok(StepOutcome::AssumeRejected),
-                    }
-                }
-            };
-            if halts {
-                state.return_data = SymReturnData::empty(&mut self.cx);
-                return Ok(StepOutcome::ExceptionalHalt);
-            }
-        }
 
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         // Gas is not modeled, so calldata derived from `GAS` / `gasleft()` must fail closed instead
@@ -1563,6 +1543,24 @@ impl SymbolicExecutor {
                     constrained_bytes_at(&mut self.cx, state, &bytes, 0, len)
                         .map(|pinned| (pinned, symbolic))
                 });
+            if pinned_input.is_none()
+                && let Some(number @ 6..=8) = number
+            {
+                return self.execute_bn254_precompile_call(
+                    executor,
+                    state,
+                    worklist,
+                    kind,
+                    to,
+                    call_caller,
+                    value,
+                    out_offset,
+                    &out_size,
+                    number,
+                    input,
+                    input_len,
+                );
+            }
             let outcome = match &pinned_input {
                 Some((pinned, _)) => {
                     execute_precompile(&mut self.cx, code_address, pinned, spec_id, gas)?
@@ -1582,7 +1580,10 @@ impl SymbolicExecutor {
                 let sized = SymBytes::sized(&mut self.cx, input.clone(), input_len.clone(), 128);
                 let malformed =
                     ecrecover_signature_well_formed(&mut self.cx, &sized).not(&mut self.cx);
-                if malformed.as_const().is_none() {
+                // The parts of a signature from `vm.sign` are well formed.
+                if malformed.as_const().is_none()
+                    && symbolic_signer(&mut self.cx, &sized)?.is_none()
+                {
                     state.witness_preferences.push(malformed);
                 }
             }
@@ -1647,7 +1648,12 @@ impl SymbolicExecutor {
 
         // Like the concrete inspector, a mock target's own delegation is not resolved.
         let code_address = match function_mock {
-            Some(mock) => mock,
+            Some(mock) => {
+                // The mocked function uses the storage of `to`, which may have no code itself.
+                let account = SymExpr::constant(&mut self.cx, address_word(to));
+                self.observe_account_storage(executor, state, account)?;
+                mock
+            }
             None => self.call_code_account(executor, state, to)?,
         };
         if self.equivalence.is_some()
@@ -1754,7 +1760,7 @@ impl SymbolicExecutor {
         let mut child = state.child(frame);
         child.prank.inherited = inherited_prank;
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
         }
         if let Some((origin, origin_word)) = pranked_origin {
@@ -1806,7 +1812,7 @@ impl SymbolicExecutor {
                 JoinedCallOutcome::Success { mut parent, child, unmet_expected_revert } => {
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&original_world);
+                        parent.world.end_isolated_transaction(&original_world);
                     }
                     let unmet_expected_emit = unmet_expected_revert.is_none()
                         && parent.check_expected_emit_after_call(kind);
@@ -1886,22 +1892,19 @@ impl SymbolicExecutor {
                 if failure_sat {
                     let mut failure = state.clone();
                     failure.constraints = failure_constraints;
-                    match self.apply_precompile_outcome(
+                    if let Some(outcome) = self.queue_failed_precompile_call(
                         executor,
-                        &mut failure,
+                        state,
+                        worklist,
+                        failure,
                         kind,
                         to,
                         call_caller,
                         value.clone(),
                         out_offset.clone(),
                         out_size,
-                        None,
                     )? {
-                        StepOutcome::Continue => worklist.push_back(failure),
-                        outcome => {
-                            *state = failure;
-                            return Ok(outcome);
-                        }
+                        return Ok(outcome);
                     }
                 }
                 state.constraints = success_constraints;
@@ -1924,6 +1927,110 @@ impl SymbolicExecutor {
             out_size,
             outcome,
         )
+    }
+
+    /// Calls the BN254 precompile `number` with symbolic input, which forks into a successful and
+    /// a failed call.
+    #[expect(clippy::too_many_arguments)]
+    fn execute_bn254_precompile_call(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        kind: CallKind,
+        to: Address,
+        call_caller: Address,
+        value: SymExpr,
+        out_offset: SymExpr,
+        out_size: &BoundedCopySize,
+        number: u8,
+        input: SymBytes,
+        input_len: SymExpr,
+    ) -> Result<StepOutcome, SymbolicError> {
+        let mut output = None;
+        if let Some(call) = symbolic_bn254_precompile(&mut self.cx, number, input, input_len)? {
+            let (success_constraints, success_sat) =
+                self.constraints_with_condition(state, call.succeeds.clone())?;
+            let fails = call.succeeds.not(&mut self.cx);
+            let (failure_constraints, failure_sat) =
+                self.constraints_with_condition(state, fails)?;
+
+            let mut failure = state.clone();
+            failure.constraints = failure_constraints;
+            // A point that the solver only assumes to be off its curve may be on it in replay.
+            failure.witness_preferences.push(call.in_field.not(&mut self.cx));
+            if success_sat {
+                if failure_sat
+                    && let Some(outcome) = self.queue_failed_precompile_call(
+                        executor,
+                        state,
+                        worklist,
+                        failure,
+                        kind,
+                        to,
+                        call_caller,
+                        value.clone(),
+                        out_offset.clone(),
+                        out_size,
+                    )?
+                {
+                    return Ok(outcome);
+                }
+                state.constraints = success_constraints;
+                output = Some(call.output);
+            } else {
+                *state = failure;
+            }
+        }
+        self.apply_precompile_outcome(
+            executor,
+            state,
+            kind,
+            to,
+            call_caller,
+            value,
+            out_offset,
+            out_size,
+            output,
+        )
+    }
+
+    /// Queues `failure`, the path on which the precompile call of `state` fails. If that path ends
+    /// at the call, it replaces `state` instead, and this returns its outcome.
+    #[expect(clippy::too_many_arguments)]
+    fn queue_failed_precompile_call(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        mut failure: PathState,
+        kind: CallKind,
+        to: Address,
+        call_caller: Address,
+        value: SymExpr,
+        out_offset: SymExpr,
+        out_size: &BoundedCopySize,
+    ) -> Result<Option<StepOutcome>, SymbolicError> {
+        match self.apply_precompile_outcome(
+            executor,
+            &mut failure,
+            kind,
+            to,
+            call_caller,
+            value,
+            out_offset,
+            out_size,
+            None,
+        )? {
+            StepOutcome::Continue => {
+                worklist.push_back(failure);
+                Ok(None)
+            }
+            outcome => {
+                *state = failure;
+                Ok(Some(outcome))
+            }
+        }
     }
 
     /// Returns the gas a `gasleft()` call gives a precompile, with the value transfer stipend when

@@ -543,13 +543,34 @@ contract SymbolicGasLeftIncomplete {
     prj.add_test(
         "SymbolicKeccakHeuristic.t.sol",
         r#"
+// No hash is assumed to be below 2^64, as the README states next to the other hash assumptions.
 contract SymbolicKeccakHeuristic {
-    // The engine treats keccak as an uninterpreted function whose output
-    // is never zero by construction, so this assertion holds symbolically.
-    // That is a modeling assumption, not a cryptographic proof — the SAFE
-    // verdict must surface as Incomplete or carry a Keccak warning.
     function checkKeccakNeverZero(uint256 x) public pure {
         assert(keccak256(abi.encodePacked(x)) != bytes32(0));
+    }
+
+    function checkKeccakNeverSmall(uint256 x) public pure {
+        uint256 hash = uint256(keccak256(abi.encode(x)));
+        assert(hash > type(uint64).max && !(hash <= 1) && 1 < hash && 2 <= hash);
+    }
+
+    // Vyper hashes the slot of a mapping before the key, so the entries of `slot 2` and of a nested
+    // mapping are equal only if the hash that names the inner mapping is 2.
+    function checkSlotBeforeKey(address owner, address spender, uint256 value) public {
+        bytes32 inner = keccak256(abi.encode(uint256(3), owner));
+        bytes32 nested = keccak256(abi.encode(inner, spender));
+        bytes32 other = keccak256(abi.encode(uint256(2), spender));
+        uint256 loaded;
+        assembly {
+            sstore(other, 1)
+            sstore(nested, value)
+            loaded := sload(other)
+        }
+        assert(loaded == 1);
+    }
+
+    function checkLargerConstantIsIncomplete(uint256 x) public pure {
+        assert(uint256(keccak256(abi.encode(x))) != 1 << 64);
     }
 }
 "#,
@@ -639,9 +660,12 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasGuardedBranch(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#,
-            r#"Ran 1 test for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkKeccakNeverZero(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+            r#"Ran 4 tests for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
+[PASS] checkKeccakNeverSmall(uint256) ([METRICS])
+[PASS] checkKeccakNeverZero(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkLargerConstantIsIncomplete(uint256) ([METRICS])
+[PASS] checkSlotBeforeKey(address,address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 "#,
             r#"Ran 1 test for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOtherPathFails(string,uint256) ([METRICS])
@@ -860,6 +884,9 @@ fn symbolic_keccak_nested_preimage_hash_constraints_stay_coupled(prj: _, cmd: _)
         "SymbolicNestedPreimageCoupling.t.sol",
         r#"
 contract SymbolicNestedPreimageCoupling {
+    // Hashes are assumed never to be smaller.
+    uint256 constant MIN = 1 << 64;
+
     uint256 slot;
 
     function checkNestedPreimageCoupling(uint256 x, uint256 y) external {
@@ -869,9 +896,9 @@ contract SymbolicNestedPreimageCoupling {
         uint256 kh = uint256(keccak256(abi.encode(h))) ^ 1;
         uint256 ky = uint256(keccak256(abi.encode(y))) ^ 1;
         uint256 kz = uint256(keccak256(abi.encode(y ^ 1))) ^ 1;
-        if (h < 2) {
+        if (h >= MIN && h < MIN + 2) {
             slot = 1;
-            if (y < 2) {
+            if (y >= MIN && y < MIN + 2) {
                 slot = 2;
                 if (kh != ky) {
                     slot = 3;
@@ -931,15 +958,15 @@ contract SymbolicNestedPreimageCoupling {
 
     function checkConstPreimageCoupling(uint256 x, uint256 y) external pure {
         uint256 h = uint256(keccak256(abi.encode(x, x)));
-        require(h == 5);
-        require(y == 5);
+        require(h == MIN + 5);
+        require(y == MIN + 5);
         assert((uint256(keccak256(abi.encode(h))) & 1) == (uint256(keccak256(abi.encode(y))) & 1));
     }
 
     function checkConstPreimageSeparateBranches(uint256 x, uint256 y) external pure {
         uint256 h = uint256(keccak256(abi.encode(x, x)));
-        require(h == 5);
-        require(y == 5);
+        require(h == MIN + 5);
+        require(y == MIN + 5);
         if ((uint256(keccak256(abi.encode(h))) & 1) == 0) {
             if ((uint256(keccak256(abi.encode(y))) & 1) == 1) {
                 assert(false);

@@ -2134,7 +2134,7 @@ Encountered 3 failing tests in test/SymbolicSLoadUnwrittenMapping.t.sol:Symbolic
 
 Encountered a total of 3 failing tests, 1 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 3 failed tests
+Tip: Run `forge test --symbolic --rerun` to retry only the 3 failed tests
 
 "#]]);
 }

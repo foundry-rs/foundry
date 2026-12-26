@@ -203,10 +203,13 @@ impl TestOutcome {
         )?;
 
         let test_word = if failures == 1 { "test" } else { "tests" };
-        sh_println!(
-            "\nTip: Run {} to retry only the {failures} failed {test_word}",
-            "`forge test --rerun`".cyan()
-        )?;
+        // Without the flag, `check*` and `prove*` functions are not tests.
+        let rerun = if self.failures().any(|(_, result)| result.symbolic.is_some()) {
+            "`forge test --symbolic --rerun`"
+        } else {
+            "`forge test --rerun`"
+        };
+        sh_println!("\nTip: Run {} to retry only the {failures} failed {test_word}", rerun.cyan())?;
         if self.failed_tests_are_debuggable() {
             sh_println!(
                 "Tip: Run {} to inspect one failing test in the debugger",

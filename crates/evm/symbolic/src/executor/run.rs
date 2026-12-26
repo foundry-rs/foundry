@@ -26,6 +26,7 @@ impl SymbolicExecutor {
             loop_merge: LoopMerge::default(),
             cut_loops: Vec::new(),
             unwritten_storage_counterexample: None,
+            unobserved_sender: None,
         }
     }
 
@@ -409,6 +410,9 @@ impl SymbolicExecutor {
     ///
     /// The configured invariant depth limits the number of target calls explored before the
     /// invariant is checked. A depth of zero checks only the invariant against setup state.
+    ///
+    /// Without target senders, every call comes from the default sender. The run is then safe only
+    /// if no explored call can tell that sender from the random ones Forge draws.
     pub fn run_invariant(
         &mut self,
         input: SymbolicInvariantRunInput<'_>,
@@ -420,6 +424,7 @@ impl SymbolicExecutor {
                 stats: SymbolicStats::default(),
             };
         }
+        self.unobserved_sender = input.senders.is_empty().then_some(input.sender);
 
         // Like a stateless proof, drain the deferred branches when nested hard arithmetic was the
         // only remaining limitation of a deterministic sequence search.
@@ -441,6 +446,16 @@ impl SymbolicExecutor {
         }
 
         match result {
+            Ok(SymbolicInvariantRunResult::Safe(stats))
+                if input.senders.is_empty() && self.unobserved_sender.is_none() =>
+            {
+                SymbolicInvariantRunResult::Incomplete {
+                    kind: SymbolicStopReason::Stuck,
+                    reason: "symbolic invariant execution requires explicit target senders"
+                        .to_string(),
+                    stats,
+                }
+            }
             Ok(result) => result,
             Err(err) => SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -448,6 +463,15 @@ impl SymbolicExecutor {
                 stats: self.solver.stats(),
             },
         }
+    }
+
+    /// Returns the keys of `symbolic.dynamic_lengths` that set no length in the last run.
+    pub fn unused_length_keys(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .dynamic_lengths
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !self.cx.is_used_length_key(key))
     }
 
     /// Searches for invariant-breaking inputs after one symbolic handler call.
