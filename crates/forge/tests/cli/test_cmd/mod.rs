@@ -9609,6 +9609,199 @@ contract PreviousCreationForkTest {
     cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
 }
 
+// What the test loaded stays loaded across an isolated call that switches or rolls forks.
+#[forgetest]
+async fn fork_copy_storage_isolated_call(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let forked = Address::with_last_byte(0xF0);
+    api.anvil_set_code(forked, Bytes::from_static(&[0x00])).await.unwrap();
+    api.anvil_set_storage_at(forked, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+
+    prj.add_test(
+        "IsolatedCopy.t.sol",
+        &r#"
+interface Vm {
+    function createFork(string calldata url) external returns (uint256);
+    function selectFork(uint256 forkId) external;
+    function rollFork(uint256 blockNumber) external;
+    function makePersistent(address account) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 snapshotId) external returns (bool);
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract Value {
+    uint256 value = 5;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract IsolatedCopyTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    Value constant FORKED = Value(<forked>);
+    uint256 first;
+    uint256 second;
+    uint256 afterSetUp;
+    Value source;
+    Value target;
+
+    function setUp() public {
+        first = vm.createFork("<url>");
+        second = vm.createFork("<url>");
+        vm.selectFork(first);
+        source = new Value();
+        target = new Value();
+        vm.makePersistent(address(target));
+        loadForked();
+        afterSetUp = this.snapshot();
+    }
+
+    function snapshot() external returns (uint256) {
+        return vm.snapshotState();
+    }
+
+    function loadForked() internal view {
+        require(vm.load(address(FORKED), 0) == bytes32(uint256(7)), "not loaded");
+    }
+
+    function copy() public {
+        vm.copyStorage(address(source), address(target));
+    }
+
+    function switchForks() public {
+        vm.selectFork(second);
+        vm.selectFork(first);
+    }
+
+    function switchForksAndCopy() external {
+        switchForks();
+        copy();
+    }
+
+    function copyOnOtherFork() external {
+        vm.selectFork(second);
+        copy();
+    }
+
+    function rollAndCopy() external {
+        vm.rollFork(1);
+        copy();
+    }
+
+    function restoreAndCopy() external {
+        uint256 snapshot = vm.snapshotState();
+        source.set(9);
+        vm.revertToState(snapshot);
+        copy();
+    }
+
+    modifier copies() {
+        source.set(7);
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(7)), "not copied");
+    }
+
+    function testCopyAfterSwitch() public copies {
+        this.switchForks();
+        copy();
+    }
+
+    function testSwitchAndCopy() public copies {
+        this.switchForksAndCopy();
+    }
+
+    function testCopyPersistentOnOtherFork() public copies {
+        vm.makePersistent(address(source));
+        this.copyOnOtherFork();
+    }
+
+    function testRollAndCopyPersistent() public copies {
+        vm.makePersistent(address(source));
+        this.rollAndCopy();
+    }
+
+    modifier copiesNothing() {
+        source = FORKED;
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(5)), "copied");
+    }
+
+    // The slot was only loaded before the roll.
+    function testRollAndCopyForked() public copiesNothing {
+        loadForked();
+        this.rollAndCopy();
+    }
+
+    // The slot was only loaded in `setUp`.
+    function testRestoreSetUpAndCopy() public copiesNothing {
+        vm.revertToState(afterSetUp);
+        source = FORKED;
+        copy();
+    }
+
+    function testRestoreAndCopy() public copies {
+        this.restoreAndCopy();
+    }
+
+    function balanceCost(address account) internal view returns (uint256 cost) {
+        assembly {
+            cost := gas()
+            let value := balance(account) // solc removes a popped read
+            cost := sub(cost, gas())
+        }
+    }
+
+    function rollTwice() external {
+        vm.rollFork(1);
+        uint256 cost = balanceCost(address(0xBEEF));
+        vm.rollFork(2);
+        require(balanceCost(address(0xCAFE)) == cost, "warmed by the second roll");
+    }
+
+    // An isolated call pays for what only the test accessed, also after several rolls.
+    function testRollTwice() public {
+        balanceCost(address(0xBEEF));
+        balanceCost(address(0xCAFE));
+        this.rollTwice();
+    }
+
+    function accessAndRevert() external view {
+        balanceCost(address(0xBEEF));
+        revert();
+    }
+
+    function testRollKeepsColdAccount() public {
+        try this.accessAndRevert() {} catch {}
+        vm.rollFork(1);
+        require(balanceCost(address(0xBEEF)) == balanceCost(address(0xCAFE)), "warmed by the roll");
+    }
+}
+"#
+        .replace("<forked>", &forked.to_checksum(None))
+        .replace("<url>", &handle.http_endpoint()),
+    );
+
+    let output = str![[r#"
+...
+[PASS] testCopyAfterSwitch() ([GAS])
+[PASS] testCopyPersistentOnOtherFork() ([GAS])
+[PASS] testRestoreAndCopy() ([GAS])
+[PASS] testRestoreSetUpAndCopy() ([GAS])
+[PASS] testRollAndCopyForked() ([GAS])
+[PASS] testRollAndCopyPersistent() ([GAS])
+[PASS] testRollKeepsColdAccount() ([GAS])
+[PASS] testRollTwice() ([GAS])
+[PASS] testSwitchAndCopy() ([GAS])
+...
+"#]];
+    cmd.args(["test"]).assert_success().stdout_eq(output.clone());
+    cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
+}
+
 // Raw trace data in JSON output applies the same cheatcode redaction as decoded traces.
 #[forgetest]
 fn test_json_redacts_raw_cheatcode_secrets(prj: _, cmd: _) {
