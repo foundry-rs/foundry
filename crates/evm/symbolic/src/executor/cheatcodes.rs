@@ -2115,13 +2115,16 @@ impl SymbolicExecutor {
                 let compact = selector == signCompact_1Call::SELECTOR;
                 let message = if compact { "symbolic vm.signCompact" } else { "symbolic vm.sign" };
                 let private_key = read_constrained_word(&mut self.cx, 0, message)?;
-                let digest = read_constrained_word(&mut self.cx, 1, message)?;
-                Ok(CheatcodeOutcome::Continue(sign_hash_words(
-                    &mut self.cx,
-                    private_key,
-                    digest,
-                    compact,
-                )?))
+                let digest = read_word(&mut self.cx, 1)?;
+                let words = if let Some(digest) = state.constrained_word(&mut self.cx, &digest) {
+                    sign_hash_words(&mut self.cx, private_key, digest, compact)?
+                } else {
+                    let (words, constraints) =
+                        sign_symbolic_hash_words(&mut self.cx, private_key, &digest, compact)?;
+                    state.constraints.extend(constraints);
+                    words
+                };
+                Ok(CheatcodeOutcome::Continue(words))
             }
             deriveKey_0Call::SELECTOR
             | deriveKey_1Call::SELECTOR

@@ -1490,7 +1490,10 @@ impl SymbolicExecutor {
                 let sized = SymBytes::sized(&mut self.cx, input.clone(), input_len.clone(), 128);
                 let malformed =
                     ecrecover_signature_well_formed(&mut self.cx, &sized).not(&mut self.cx);
-                if malformed.as_const().is_none() {
+                // The parts of a signature from `vm.sign` are well formed.
+                if malformed.as_const().is_none()
+                    && symbolic_signer(&mut self.cx, &sized)?.is_none()
+                {
                     state.witness_preferences.push(malformed);
                 }
             }

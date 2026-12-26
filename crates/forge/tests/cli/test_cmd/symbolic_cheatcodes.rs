@@ -2937,6 +2937,105 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+#[forgetest_init]
+fn symbolic_vm_sign_symbolic_digest(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSign.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PermitToken {
+    uint256 constant HALF_ORDER = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+
+    mapping(address => mapping(address => uint256)) public allowance;
+    mapping(address => uint256) public nonces;
+
+    function permitDigest(address owner, address spender, uint256 value) public view returns (bytes32) {
+        bytes32 domain = keccak256(abi.encode("PermitToken", block.chainid, address(this)));
+        bytes32 message = keccak256(abi.encode(owner, spender, value, nonces[owner]));
+        return keccak256(abi.encodePacked("\x19\x01", domain, message));
+    }
+
+    function permit(address owner, address spender, uint256 value, uint8 v, bytes32 r, bytes32 s) external {
+        require(uint256(s) <= HALF_ORDER, "malleable");
+        address signer = ecrecover(permitDigest(owner, spender, value), v, r, s);
+        require(signer != address(0) && signer == owner, "bad signature");
+        nonces[owner]++;
+        allowance[owner][spender] = value;
+    }
+}
+
+contract SymbolicSign is Test {
+    uint256 constant KEY = 0xA11CE;
+    uint256 constant ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+    PermitToken token;
+    address owner;
+
+    function setUp() public {
+        token = new PermitToken();
+        owner = vm.addr(KEY);
+    }
+
+    function permit(address spender, uint256 value) internal {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, token.permitDigest(owner, spender, value));
+        token.permit(owner, spender, value, v, r, s);
+    }
+
+    function checkPermit(address spender, uint256 value) public {
+        permit(spender, value);
+        assertEq(token.allowance(owner, spender), value);
+    }
+
+    function checkPermitFindsAllowance(address spender, uint256 value) public {
+        permit(spender, value);
+        assertTrue(token.allowance(owner, spender) != 12345);
+    }
+
+    function checkCompactSignature(bytes32 digest) public view {
+        (bytes32 r, bytes32 vs) = vm.signCompact(KEY, digest);
+        bytes32 s = vs & bytes32(uint256(type(int256).max));
+        assertEq(ecrecover(digest, uint8(uint256(vs) >> 255) + 27, r, s), owner);
+    }
+
+    function checkEqualDigests(bytes32 a, bytes32 b) public view {
+        vm.assume(uint256(a) ^ uint256(b) == 0);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, a);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(KEY, b);
+        assertTrue(v == v2 && r == r2 && s == s2);
+        assertEq(ecrecover(b, v, r, s), owner);
+    }
+
+    // The digests `a` and `a + ORDER` recover to the same address.
+    function checkOtherDigestIsIncomplete(bytes32 a, bytes32 b) public view {
+        vm.assume(a != b);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, a);
+        assertTrue(ecrecover(b, v, r, s) != owner);
+    }
+
+    // The mirrored signature recovers to the signer as well.
+    function checkMirroredSignature(bytes32 digest) public view {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, digest);
+        assertTrue(ecrecover(digest, 55 - v, r, bytes32(ORDER - uint256(s))) != owner);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicSign")).assert_failure().stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicSign.t.sol:SymbolicSign
+[PASS] checkCompactSignature(bytes32) ([..])
+[PASS] checkEqualDigests(bytes32,bytes32) ([..])
+[FAIL: assertion failed; counterexample: [..]] checkMirroredSignature(bytes32) ([..])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkOtherDigestIsIncomplete(bytes32,bytes32) ([..])
+[PASS] checkPermit(address,uint256) ([..])
+[FAIL: assertion failed; counterexample: [..], 12345 [1.234e4]]] checkPermitFindsAllowance(address,uint256) ([..])
+Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Like Forge, `envOr` only falls back to its default when the variable is not set, so a value
 // that is not valid unicode is not replaced by the default.
 #[cfg(unix)]

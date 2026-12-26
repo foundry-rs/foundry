@@ -1301,7 +1301,9 @@ be modeled safely. The supported surface includes:
 - `deal`, `store`, `load`, `etch`, `getCode`, `getDeployedCode`
 - `deployCode` with optional constructor arguments and value
 - `prank`, `startPrank`, `stopPrank`
-- `addr`, `sign`, `deriveKey`, `rememberKey`, `rememberKeys`
+- `addr`, `sign`, `signCompact`, `deriveKey`, `rememberKey`, `rememberKeys`, with a concrete key.
+  The signature of a symbolic digest is opaque: `ecrecover` returns the signer for exactly that
+  digest and signature, and any other digest or changed signature may recover to any address
 - `env*`, `envOr*`, `envExists`
 - `ffi`, gated by Forge's existing `--ffi` setting
 - console calls as no-ops
