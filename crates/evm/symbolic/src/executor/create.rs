@@ -276,7 +276,6 @@ impl SymbolicExecutor {
             child.origin_word = origin_word;
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
-        child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
 

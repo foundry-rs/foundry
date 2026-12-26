@@ -1327,6 +1327,11 @@ be modeled safely. The supported surface includes:
   symbolic address that an expectation or mock may match
 - snapshots and state/storage helper calls used by symbolic tests
 
+As in Forge, the balances and nonces that `deal`, `setNonce`, `setNonceUnsafe`, and
+`resetNonce` write survive a revert of the call that wrote them. The revert keeps
+the change each write made, or the value it left if the call had restored a state
+snapshot before the write.
+
 If a cheatcode is not modeled, the executor reports an incomplete symbolic run
 with a clear unsupported-feature reason.
 
