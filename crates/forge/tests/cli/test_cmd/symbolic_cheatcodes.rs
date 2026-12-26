@@ -6269,8 +6269,6 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
     );
 }
 
-// Like Forge, a pending `vm.expectRevert` stays pending during the next call, so frames below it
-// cannot set another, while storage hook callbacks run with it set aside.
 // Replay answers `vm.random*` and `svm.*` calls from the counterexample, and neither ends a pending
 // prank or expectation.
 #[forgetest_init]
@@ -6662,6 +6660,8 @@ Suite result: FAILED. 4 passed; 12 failed; 0 skipped; [ELAPSED]
     }
 }
 
+// Like Forge, a pending `vm.expectRevert` stays pending during the next call, so frames below it
+// cannot set another, while storage hook callbacks run with it set aside.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_registration_and_symbolic_data(prj: _, cmd: _) {
     prj.add_test(
