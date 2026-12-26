@@ -727,11 +727,8 @@ pub(crate) struct PathState {
     branch_target: Option<SymbolicBranchTarget>,
     branch_target_reached: bool,
     needs_feasibility_check: bool,
-    /// For each step of this path in its call after which more than one path went on, whether one
-    /// of them completed the call, see [`Self::leave_loops`].
-    pub(crate) forks: Vec<Arc<AtomicBool>>,
-    /// Backward jumps taken per destination and return addresses on the stack.
-    pub(crate) loop_jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
+    /// What `symbolic.loop` needs to know about this path in its call.
+    pub(crate) loops: PathLoops,
     pub(crate) expected_revert: Option<ExpectedRevert>,
     /// Whether a calling frame has a pending `vm.expectRevert`, which Forge tracks globally, so
     /// this frame cannot set another. Storage hook callbacks start without it, as Forge sets the
@@ -844,8 +841,7 @@ impl PathState {
             branch_target: None,
             branch_target_reached: false,
             needs_feasibility_check: false,
-            forks: Vec::new(),
-            loop_jumps: HashMap::default(),
+            loops: PathLoops::default(),
             expected_revert: None,
             outer_expected_revert: false,
             first_failed_callee: None,
@@ -1050,8 +1046,7 @@ impl PathState {
         // A prank changes the call being entered; calls made by the callee use normal EVM caller
         // semantics unless the callee sets its own prank.
         child.prank = SymbolicPrank::default();
-        child.loop_jumps.clear();
-        child.forks.clear();
+        child.loops = PathLoops::default();
         child.outer_expected_revert = self.outer_expected_revert || self.expected_revert.is_some();
         child.expected_revert = None;
         child.first_failed_callee = None;
@@ -1069,6 +1064,24 @@ impl PathState {
     /// Returns whether a CALL or CREATE issued by this frame exceeds the call depth limit.
     pub(crate) const fn at_call_depth_limit(&self) -> bool {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
+    }
+
+    /// Returns the program counter with the return addresses on the stack, so an internal function
+    /// called from different sites does not count as one loop. Each address counts once, so the
+    /// return address a recursive call pushes again keeps the key and recursion stays bounded.
+    pub(crate) fn loop_key(&self, code: &SymCode) -> (usize, Vec<usize>) {
+        let mut return_pcs = Vec::new();
+        for pc in self
+            .stack
+            .iter()
+            .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
+            .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
+        {
+            if !return_pcs.contains(&pc) {
+                return_pcs.push(pc);
+            }
+        }
+        (self.pc, return_pcs)
     }
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
@@ -1382,22 +1395,6 @@ impl PathState {
         self.expected_creates = std::mem::take(&mut other.expected_creates);
         self.call_mocks = std::mem::take(&mut other.call_mocks);
         self.function_mocks = std::mem::take(&mut other.function_mocks);
-    }
-
-    /// Records that this path completed its call, for the paths that parted from it. A loop that it
-    /// ran past `symbolic.loop` shows nothing about the paths that parted from it in that loop.
-    pub(crate) fn leave_loops(&self) {
-        let past_bound = self
-            .loop_jumps
-            .values()
-            .map(|jumps| jumps.first_forks..jumps.forks_past_bound)
-            .filter(|forks| !forks.is_empty())
-            .collect::<Vec<_>>();
-        for (index, fork) in self.forks.iter().enumerate() {
-            if !past_bound.iter().any(|forks| forks.contains(&index)) {
-                fork.store(true, Ordering::Relaxed);
-            }
-        }
     }
 
     /// Drops logs recorded by a failed call that started with `len` logs in `generation`.
@@ -3474,9 +3471,96 @@ impl CallFrame {
     }
 }
 
+/// The loops of a path in its call, recorded only for `symbolic.loop`. Steps are values of
+/// [`PathState::depth`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PathLoops {
+    /// For each step after which more than one path went on, what these paths ran.
+    pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
+    /// Backward jumps taken per [`PathState::loop_key`] of the destination.
+    pub(crate) jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
+    /// The step of the last visit per [`PathState::loop_key`] of a `JUMPDEST` and the number of
+    /// `forks` before it.
+    pub(crate) jumpdests: HashMap<(usize, Vec<usize>), (usize, usize)>,
+    /// The last step at which the path took each arm of a `JUMPI`, by its program counter and
+    /// whether it jumped, and the program counter of the arm. The step is zero for an arm that
+    /// the path did not take.
+    pub(crate) arms: HashMap<(usize, bool), (usize, usize)>,
+}
+
+impl PathLoops {
+    /// Records that the `JUMPI` at `pc` took one of its arms, which start at `dest` and after it.
+    pub(crate) fn take_arm(&mut self, step: usize, pc: usize, dest: usize, jumped: bool) {
+        for (arm, start) in [(true, dest), (false, pc + 1)] {
+            let (last, _) = self.arms.entry((pc, arm)).or_insert((0, start));
+            if arm == jumped {
+                *last = step;
+            }
+        }
+    }
+
+    /// Records for the paths that parted from this one which arms it took and, if it `completed`
+    /// its call, that it did. A loop that it ran past `symbolic.loop` shows nothing about the
+    /// paths that parted from it in that loop.
+    pub(crate) fn leave(&self, completed: bool) {
+        let past_bound = self
+            .jumps
+            .values()
+            .map(|jumps| jumps.first_forks..jumps.forks_past_bound)
+            .filter(|forks| !forks.is_empty())
+            .collect::<Vec<_>>();
+        for (index, fork) in self.forks.iter().enumerate() {
+            if past_bound.iter().any(|forks| forks.contains(&index)) {
+                continue;
+            }
+            let mut fork = fork.lock().unwrap();
+            fork.completed |= completed;
+            for (&arm, &(step, _)) in &self.arms {
+                let last = fork.arms.entry(arm).or_default();
+                *last = step.max(*last);
+            }
+        }
+    }
+}
+
+/// What the paths that went on from a fork ran before their call ended.
+#[derive(Debug, Default)]
+pub(crate) struct ForkCoverage {
+    /// Whether one of them completed the call without reverting.
+    completed: bool,
+    /// The last step at which one of them took each arm of a `JUMPI`.
+    arms: HashMap<(usize, bool), usize>,
+}
+
+/// A path that `symbolic.loop` dropped.
+#[derive(Debug)]
+pub(crate) struct CutLoop {
+    /// Its forks since the first iteration of the loop.
+    pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
+    /// The step at which it entered the loop.
+    pub(crate) first_step: usize,
+    /// The arms of the `JUMPI`s in the loop that it did not take, without those that only revert.
+    pub(crate) untaken_arms: Vec<(usize, bool)>,
+}
+
+impl CutLoop {
+    /// Returns whether paths that parted from the dropped one in the loop completed the call and
+    /// took every arm that it did not, so that all code in and behind the loop ran.
+    pub(crate) fn is_covered(&self) -> bool {
+        self.forks.iter().any(|fork| fork.lock().unwrap().completed)
+            && self.untaken_arms.iter().all(|arm| {
+                self.forks.iter().any(|fork| {
+                    fork.lock().unwrap().arms.get(arm).is_some_and(|&step| step > self.first_step)
+                })
+            })
+    }
+}
+
 /// Backward jumps of a path to one destination.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoopJumps {
+    /// The step at which the path entered the loop.
+    pub(crate) first_step: usize,
     pub(crate) total: u32,
     /// Jumps that count against `symbolic.loop`.
     pub(crate) count: u32,

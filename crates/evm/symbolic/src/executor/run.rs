@@ -263,14 +263,9 @@ impl SymbolicExecutor {
 
     /// Returns any deferred incomplete reason.
     pub(super) fn deferred_incomplete(&self) -> Option<(SymbolicStopReason, String)> {
-        // Nothing behind a loop was checked within the bound unless a path that parted from the
-        // dropped one in the loop completed its call.
         if self.deferred_incomplete.is_none()
             && let Some(bound) = self.config.loop_bound
-            && self
-                .cut_loops
-                .iter()
-                .any(|forks| !forks.iter().any(|completed| completed.load(Ordering::Relaxed)))
+            && !self.cut_loops.iter().all(CutLoop::is_covered)
         {
             return Some((
                 SymbolicStopReason::Stuck,
@@ -707,6 +702,9 @@ impl SymbolicExecutor {
                     }
                     outcome => outcome,
                 };
+                if matches!(outcome, StepOutcome::Halt | StepOutcome::Revert) {
+                    state.loops.leave(matches!(outcome, StepOutcome::Halt));
+                }
                 match outcome {
                     StepOutcome::Continue => {}
                     StepOutcome::AssumeRejected | StepOutcome::Forked => break,
@@ -754,7 +752,6 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::Halt if state.expectations_satisfied() => {
-                        state.leave_loops();
                         let candidate = self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
                             input.function,

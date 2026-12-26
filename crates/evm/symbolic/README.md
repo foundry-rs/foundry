@@ -688,11 +688,13 @@ forked, such as at a `JUMPI` both of whose arms can run or at a call that may
 fail. A loop with a constant number of iterations therefore runs to its end,
 even when it decodes symbolic values or checks additions that cannot overflow,
 unless its body branches. Paths that would iterate further are dropped. Each of
-them makes the run incomplete unless another path that parted from it after the
-loop's first iteration completes its call without reverting. A path that then
-goes past the bound of the same loop in iterations that do not count is not
-enough: a search that branches on every element of a longer fixed array is
-incomplete, although a path that found its element runs through the rest of the
+them makes the run incomplete unless paths that parted from it after the loop's
+first iteration end their call, at least one of them without reverting, and take
+every branch in the loop that it did not take, except those that only revert. A
+search that returns from a loop over a longer fixed array is therefore
+incomplete, because no path reaches the code behind the loop. A path that goes
+past the bound of the same loop in iterations that do not count is not enough
+either, such as one that found its element and runs through the rest of the
 array.
 
 Supported ABI shapes include:

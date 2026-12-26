@@ -768,6 +768,10 @@ impl SymbolicExecutor {
         op: u8,
     ) -> Result<StepOutcome, SymbolicError> {
         let pc = state.pc;
+        if self.config.loop_bound.is_some() && op == opcode::JUMPDEST {
+            let visit = (state.depth, state.loops.forks.len());
+            state.loops.jumpdests.insert(state.loop_key(code), visit);
+        }
         let queued = worklist.len();
         let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
         let Some(bound) = self.config.loop_bound else { return Ok(outcome) };
@@ -797,13 +801,13 @@ impl SymbolicExecutor {
             paths.len() + usize::from(continues && !state.has_deferred_feasibility_check()) > 1;
         let fork = forked.then(Arc::default);
         for mut path in paths {
-            path.forks.extend(fork.clone());
+            path.loops.forks.extend(fork.clone());
             if self.take_loop_jump(&mut path, code, pc, bound) {
                 worklist.push_back(path);
             }
         }
         if continues {
-            state.forks.extend(fork);
+            state.loops.forks.extend(fork);
             if !self.take_loop_jump(state, code, pc, bound) {
                 return Ok(StepOutcome::AssumeRejected);
             }
@@ -821,34 +825,36 @@ impl SymbolicExecutor {
         source_pc: usize,
         bound: u32,
     ) -> bool {
-        let dest = state.pc;
-        if dest >= source_pc {
+        if state.pc >= source_pc {
             return true;
         }
-        // Key the back-edge by the return addresses on the stack, so an internal function called
-        // from different sites does not count as one loop. Each address counts once, so the return
-        // address a recursive call pushes again keeps the key and recursion stays bounded.
-        let mut return_pcs = Vec::new();
-        for pc in state
-            .stack
-            .iter()
-            .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
-            .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
-        {
-            if !return_pcs.contains(&pc) {
-                return_pcs.push(pc);
-            }
-        }
-        let forks = state.forks.len();
-        let jumps = state
-            .loop_jumps
-            .entry((dest, return_pcs))
-            .or_insert_with(|| LoopJumps { first_forks: forks, ..Default::default() });
+        let key = state.loop_key(code);
+        let loops = &mut state.loops;
+        let forks = loops.forks.len();
+        let jumps = loops.jumps.entry(key).or_insert_with_key(|key| {
+            // The first iteration began at the last visit of the destination. The jump ends none if
+            // there was no visit, as when a helper function behind its caller returns.
+            let (first_step, entry_forks) =
+                loops.jumpdests.get(key).copied().unwrap_or((state.depth, forks));
+            LoopJumps { first_step, forks: entry_forks, first_forks: forks, ..Default::default() }
+        });
         // An iteration in which the path did not fork, as in a loop with a constant number of
         // iterations, adds no paths to bound.
         if jumps.forks != forks {
             if jumps.count >= bound {
-                self.cut_loops.push(state.forks[jumps.first_forks..].to_vec());
+                let first_step = jumps.first_step;
+                let untaken_arms = loops
+                    .arms
+                    .iter()
+                    .filter(|&(&(pc, jumped), &(step, start))| {
+                        step <= first_step
+                            && loops.arms[&(pc, !jumped)].0 > first_step
+                            && !code.only_reverts(&mut self.cx, start)
+                    })
+                    .map(|(&arm, _)| arm)
+                    .collect();
+                let forks = loops.forks[jumps.first_forks..].to_vec();
+                self.cut_loops.push(CutLoop { forks, first_step, untaken_arms });
                 return false;
             }
             jumps.count += 1;

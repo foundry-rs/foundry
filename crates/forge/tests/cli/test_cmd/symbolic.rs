@@ -1561,6 +1561,27 @@ contract SymbolicLoopBound is Test {
         assert(n != 5);
     }
 
+    // Paths return from the loop, but none reaches the code behind it.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsCodeBehindSearch(uint256[4] calldata values) public pure {
+        for (uint256 i; i < values.length; ++i) {
+            if (values[i] == 5) return;
+        }
+        assert(false);
+    }
+
+    // The path did not branch in the first iteration, only before the loop.
+    /// forge-config: default.symbolic.loop = 1
+    function checkLoopBoundIgnoresEarlierBranch(uint256 x) public pure {
+        if (x == 7) return;
+        for (uint256 i; i < 3; ++i) {
+            if (i >= 1 && x == i + 10) {
+                if (i == 1) break;
+                assert(i != 2);
+            }
+        }
+    }
+
     // The second loop always runs five times, which says nothing about the first one.
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBoundIgnoresLaterConstantLoop(uint8 n) public pure {
@@ -1586,17 +1607,19 @@ contract SymbolicLoopBound is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 9 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 11 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresEarlierBranch(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
 [PASS] checkLoopBoundIgnoresLaterConstantLoop(uint8) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (500)] checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256) ([METRICS])
 [PASS] checkLoopBoundLimitsRecursion(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsCodeBehindSearch(uint256[4]) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

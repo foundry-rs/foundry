@@ -1,5 +1,8 @@
 use super::*;
-use evm2::constants::{EIP7702_MAGIC_BYTES, EIP7702_VERSION, STACK_LIMIT};
+use evm2::{
+    constants::{EIP7702_MAGIC_BYTES, EIP7702_VERSION, STACK_LIMIT},
+    interpreter::opcode::OpCode,
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SymStack(Vec<SymExpr>);
@@ -1058,6 +1061,60 @@ impl SymCode {
             return None;
         }
         self.is_valid_jumpdest(target).ok()?.then_some(target)
+    }
+
+    /// Returns whether the code at `pc` runs straight into a revert, following jumps to
+    /// destinations pushed on the way. An overflow check that fails, for example, does.
+    pub(crate) fn only_reverts(&self, cx: &mut SymCx, mut pc: usize) -> bool {
+        /// Maximum number of instructions to follow.
+        const MAX_STEPS: usize = 512;
+
+        // The words pushed on the way, known if they are constants.
+        let mut stack = Vec::new();
+        for _ in 0..MAX_STEPS {
+            let Ok(Some(op)) = self.opcode(cx, pc) else { return false };
+            pc += 1;
+            match op {
+                opcode::REVERT | opcode::INVALID => return true,
+                opcode::PUSH0..=opcode::PUSH32 => {
+                    let len = usize::from(op - opcode::PUSH0);
+                    stack.push(self.push_data_word(cx, pc, len).as_const());
+                    pc += len;
+                }
+                opcode::DUP1..=opcode::DUP16 => {
+                    let depth = usize::from(op - opcode::DUP1) + 1;
+                    stack.push(stack.len().checked_sub(depth).and_then(|at| stack[at]));
+                }
+                opcode::SWAP1..=opcode::SWAP16 => {
+                    let depth = usize::from(op - opcode::SWAP1) + 2;
+                    while stack.len() < depth {
+                        stack.insert(0, None);
+                    }
+                    let top = stack.len() - 1;
+                    stack.swap(top, top + 1 - depth);
+                }
+                opcode::JUMP => {
+                    let Some(dest) =
+                        stack.pop().flatten().and_then(|dest| usize::try_from(dest).ok())
+                    else {
+                        return false;
+                    };
+                    if !self.is_valid_jumpdest(dest).is_ok_and(|valid| valid) {
+                        return false;
+                    }
+                    pc = dest;
+                }
+                opcode::JUMPI | opcode::STOP | opcode::RETURN | opcode::SELFDESTRUCT => {
+                    return false;
+                }
+                _ => {
+                    let Some(op) = OpCode::new(op) else { return true };
+                    stack.truncate(stack.len().saturating_sub(op.inputs() as usize));
+                    stack.resize(stack.len() + op.outputs() as usize, None);
+                }
+            }
+        }
+        false
     }
 
     /// Returns the condition under which this code is an EIP-7702 delegation designator,

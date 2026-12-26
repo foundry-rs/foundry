@@ -1193,6 +1193,13 @@ impl SymbolicExecutor {
                     cached_true_cond = Some(true_cond);
                     value
                 });
+                let op_pc = state.pc.saturating_sub(1);
+                if self.config.loop_bound.is_some()
+                    && let Some(jumped) = decided
+                    && let Some(dest) = dest.as_const().and_then(|dest| usize::try_from(dest).ok())
+                {
+                    state.loops.take_arm(state.depth, op_pc, dest, jumped);
+                }
                 match decided {
                     Some(true) => {
                         if let Some(true_cond) = cached_true_cond
@@ -1245,7 +1252,6 @@ impl SymbolicExecutor {
                         ) {
                             return Ok(StepOutcome::Continue);
                         }
-                        let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
                         // A forward branch whose arms only compute stack words continues as one
                         // path. A pending branch target may constrain the comparisons they run.
@@ -1259,6 +1265,10 @@ impl SymbolicExecutor {
                                 executor, code, state, used_paths, &true_cond, dest,
                             )
                         {
+                            if self.config.loop_bound.is_some() {
+                                state.loops.take_arm(state.depth, op_pc, dest, true);
+                                state.loops.take_arm(state.depth, op_pc, dest, false);
+                            }
                             return Ok(StepOutcome::Continue);
                         }
                         let false_cond = true_cond.clone().not(&mut self.cx);
@@ -1271,6 +1281,10 @@ impl SymbolicExecutor {
                         let mut false_state = state.clone();
                         false_state.constraints.push(false_cond);
                         false_state.set_corpus_seed_models(false_seed_models);
+                        if self.config.loop_bound.is_some() {
+                            true_state.loops.take_arm(state.depth, op_pc, dest, true);
+                            false_state.loops.take_arm(state.depth, op_pc, dest, false);
+                        }
 
                         true_state.defer_feasibility_check();
                         false_state.defer_feasibility_check();
