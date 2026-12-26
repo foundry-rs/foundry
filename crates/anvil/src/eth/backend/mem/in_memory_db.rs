@@ -1008,7 +1008,8 @@ mod tests {
 
     #[test]
     fn caches_follow_reverted_states() {
-        let [changed, deleted, created, missing] = [1, 2, 3, 4].map(Address::with_last_byte);
+        let [changed, deleted, created, recreated, missing] =
+            [1, 2, 3, 4, 5].map(Address::with_last_byte);
         let [kept, updated, removed] = [1, 2, 3].map(U256::from);
         let value = B256::with_last_byte(7);
 
@@ -1047,6 +1048,9 @@ mod tests {
                 db.history.get_mut().record_account(address);
             }
             db.insert_account(created, AccountInfo::default().with_balance(U256::ONE));
+            for slot in [kept, removed] {
+                db.set_storage_at(recreated, slot.into(), value).unwrap();
+            }
             db.set_balance(missing, U256::from(2)).unwrap();
             db.insert_block_hash(U256::from(2), value);
             if seen_after {
@@ -1056,6 +1060,9 @@ mod tests {
 
             assert!(db.revert_state(snapshot, RevertStateSnapshotAction::RevertRemove));
             assert_eq!(db.inner.inner.cache.accounts, expected.accounts);
+            // An account that the revert removed can return before the caches are used again.
+            db.set_storage_at(recreated, kept.into(), value).unwrap();
+            let expected = db.inner.inner.cache.clone();
             assert_eq!(db.maybe_state_root(), Some(state_root(&expected.accounts)));
             db.current_state();
             let historical = db.history.get_mut().state.as_ref().unwrap();

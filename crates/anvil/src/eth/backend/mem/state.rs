@@ -56,8 +56,9 @@ pub(crate) fn record_dirty_diff(
     accounts: &AddressMap<DbAccount>,
     previous: &AddressMap<DbAccount>,
 ) {
+    // Removed accounts can return before the caches are used again, without their old storage.
     for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
-        dirty.entry(*address).or_default();
+        dirty.entry(*address).or_default().reset_storage = true;
     }
     for (address, account) in accounts {
         // New and recreated accounts have no storage left to update.
