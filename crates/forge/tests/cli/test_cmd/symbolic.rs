@@ -3831,6 +3831,10 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_seed_corpus_persists_non_failing_fuzz_input(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        // Entries mutated more often than this can be evicted, and there are only 256 runs.
+        config.fuzz.corpus.corpus_min_mutations = 256;
+    });
     prj.add_test(
         "SymbolicFuzzCorpusSeed.t.sol",
         r#"
