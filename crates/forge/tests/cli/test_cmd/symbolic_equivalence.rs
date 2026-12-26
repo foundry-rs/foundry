@@ -3462,6 +3462,13 @@ contract CallsPrecompile {
         assembly { out := extcodesize(0xfd) }
     }
 
+    function tempoFactory() external view returns (uint256 out) {
+        address factory = 0x20Fc000000000000000000000000000000000000;
+        assembly {
+            if iszero(extcodesize(factory)) { out := staticcall(gas(), factory, 0, 0, 0, 0) }
+        }
+    }
+
     function bscP256Verify() external view returns (uint256 out) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
         return p256Verify();
@@ -3497,6 +3504,12 @@ contract AssumesEmptyAccount {
 
     function celoCodeSize() external pure returns (uint256) {
         return 0;
+    }
+
+    function tempoFactory() external view returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0x20Fc000000000000000000000000000000000000)) { out := 1 }
+        }
     }
 
     function bscP256Verify() external view returns (uint256) {
@@ -3545,6 +3558,15 @@ Not equivalent: the contracts differ on calldata 0x[..]
     prj.update_config(|config| config.networks = NetworkConfigs::with_celo());
     assert_equivalent(&mut cmd, &calls, &assumes, &["--sig", "celoCodeSize()", "--value", "0"]);
     not_equivalent(&mut cmd, &calls, &assumes, &celo_args);
+
+    // Neither has Tempo's token factory, but the check does not run it.
+    let args = ["--sig", "tempoFactory()", "--value", "0"];
+    assert_equivalent(&mut cmd, &calls, &assumes, &args);
+    prj.update_config(|config| config.networks = NetworkConfigs::with_tempo());
+    equivalence(&mut cmd, &calls, &assumes, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 1 calls into unknown code[..]
+
+"#]]);
 }
 
 #[forgetest]
