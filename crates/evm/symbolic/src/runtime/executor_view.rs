@@ -3,7 +3,10 @@ use alloy_primitives::map::B256HashMap;
 use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
-    core::backend::Backend,
+    core::{
+        backend::Backend,
+        evm::{EvmFactoryFor, FoundryEvmFactory},
+    },
     fuzz::strategies::LiteralsDictionary,
     inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
 };
@@ -143,8 +146,16 @@ impl<'a> ExecutorView<'a> {
     /// Snapshots the environment, backend, and cheatcode configuration of `executor`.
     pub fn new<FEN: FoundryEvmNetwork>(executor: &'a Executor<FEN>) -> Self {
         let backend = executor.backend();
-        let evm_env = executor.evm_env();
+        let mut evm_env = *executor.evm_env();
         let cheats = executor.inspector().cheatcodes.as_deref();
+        // Concrete calls use the version last requested with `vm.setEvmVersion`. The executor's
+        // environment only takes it over when `setUp` returns, and loses it again when the test
+        // function has inline configuration.
+        if let Some(spec) = cheats.and_then(|cheats| cheats.execution_evm_version)
+            && spec != evm_env.spec
+        {
+            evm_env = EvmFactoryFor::<FEN>::default().env_with_spec(evm_env, spec);
+        }
         let block = cheats.and_then(|cheats| cheats.block.as_ref()).unwrap_or(&evm_env.block);
         let difficulty = if evm_env.version.feature(EvmFeatures::EIP4399) {
             block.prevrandao
@@ -167,7 +178,7 @@ impl<'a> ExecutorView<'a> {
 
         Self {
             backend,
-            spec_id: executor.spec_id().into(),
+            spec_id: evm_env.spec.into(),
             network_precompiles: backend.networks().precompiles(None).into_values().collect(),
             chain_id: overrides
                 .and_then(|overrides| overrides.chain_id)

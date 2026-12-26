@@ -24,5 +24,10 @@ contract NamedFunctionCallExpression {
                     0 // comment7
                     // comment8
         });
+
+        SimpleStruct memory simple4 = SimpleStruct({val: getVal( /* comment9 */ 0)});
+
+        SimpleStruct memory simple5 = SimpleStruct({val: getVal( // comment10
+            0)});
     }
 }
