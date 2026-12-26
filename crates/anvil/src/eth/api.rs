@@ -5571,14 +5571,12 @@ impl EthApi<FoundryNetwork> {
                         tempo_nonce_marker(from, nonce_key, nonce)
                     }
                 };
-                prefix = self
-                    .pool
-                    .ready_transactions()
-                    .filter(|tx| {
-                        let tx_nonce = tx.pending_transaction.nonce();
-                        tx_nonce < nonce && tx.provides == [lane_marker(tx_nonce)]
-                    })
-                    .collect();
+                prefix = self.pool.ready_transactions_by_sender(from);
+                prefix.retain(|tx| {
+                    let tx_nonce = tx.pending_transaction.nonce();
+                    tx_nonce < nonce && tx.provides == [lane_marker(tx_nonce)]
+                });
+                prefix.sort_unstable_by_key(|tx| tx.pending_transaction.nonce());
             }
         }
         self.build_tx_request_with_fee_defaults(request, nonce, None, async |request| {
@@ -5697,7 +5695,12 @@ impl EthApi<FoundryNetwork> {
         address: Address,
         block_number: Option<BlockId>,
     ) -> Result<u64> {
-        let block_request = self.block_request(block_number).await?;
+        let block_request = if block_number == Some(BlockId::pending()) {
+            // Only the account's own transactions move its pending nonce.
+            BlockRequest::Pending(self.pool.ready_transactions_by_sender(address))
+        } else {
+            self.block_request(block_number).await?
+        };
 
         if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_nonce(address, number).await?);
@@ -6080,7 +6083,8 @@ impl EthApi<FoundryNetwork> {
             // latest transaction is always seen in one of them.
             let pool_nonce = self
                 .pool
-                .ready_transactions()
+                .ready_transactions_by_sender(from)
+                .into_iter()
                 .filter_map(|tx| {
                     let nonce = tx.pending_transaction.nonce();
                     (tx.provides == [tempo_nonce_marker(from, nonce_key, nonce)]).then_some(nonce)

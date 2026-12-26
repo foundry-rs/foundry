@@ -1264,12 +1264,18 @@ async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
     let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
+    // The deployment is only valid after all of these.
+    for nonce in 0..8 {
+        let transfer =
+            TransactionRequest::default().with_from(from).with_to(from).with_nonce(nonce);
+        api.send_transaction(WithOtherFields::new(transfer)).await.unwrap();
+    }
     // Deploys code that sets slot 0 to 1.
     let deploy = TransactionRequest::default()
         .with_from(from)
-        .with_nonce(0)
+        .with_nonce(8)
         .with_deploy_code(bytes!("6006600c60003960066000f3600160005500"));
-    let call = TransactionRequest::default().with_from(from).with_to(from.create(0));
+    let call = TransactionRequest::default().with_from(from).with_to(from.create(8));
 
     let deploy = api.send_transaction(WithOtherFields::new(deploy)).await.unwrap();
     let call = api.send_transaction(WithOtherFields::new(call)).await.unwrap();
