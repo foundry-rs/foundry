@@ -52,7 +52,7 @@ use crate::{
         error::{BlockchainError, ErrDetail, InvalidTransactionError},
         fees::{FeeDetails, FeeManager, FeeSnapshot},
         macros::node_info,
-        pool::transactions::PoolTransaction,
+        pool::transactions::{PoolTransaction, to_marker},
         preserve_simulation_request_fields,
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
@@ -3420,8 +3420,9 @@ fn get_pool_transactions_nonce(
     pool_transactions
         .iter()
         .filter(|tx| {
+            // Other nonce lanes provide their own markers and do not advance the account nonce.
             *tx.pending_transaction.sender() == address
-                && !tx.pending_transaction.transaction.as_ref().has_nonzero_tempo_nonce_key()
+                && tx.provides == [to_marker(tx.pending_transaction.nonce(), address)]
         })
         .map(|tx| tx.pending_transaction.nonce())
         .max()

@@ -5150,12 +5150,13 @@ async fn test_tempo_nonzero_lane_pending_tx_does_not_advance_scalar_nonce() {
 
     let tempo_tx = TempoTransaction {
         nonce_key: U256::from(42),
-        nonce: 7,
+        nonce: 0,
         ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
     let _ = provider.send_raw_transaction(&encoded).await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 
     let pending_nonce =
         provider.get_transaction_count(from).block_id(BlockId::pending()).await.unwrap();
