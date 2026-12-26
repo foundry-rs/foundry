@@ -161,6 +161,13 @@ impl CheatcodesCore {
         ));
     }
 
+    /// Returns whether random values differ when a call runs again from the same state: no seed is
+    /// configured, and a cheatcode drew a value or storage with arbitrary values can.
+    pub fn draws_unseeded_values(&self) -> bool {
+        self.config.seed.is_none()
+            && (self.test_runner.is_some() || self.arbitrary_storage.is_some())
+    }
+
     /// Returns struct definitions from the analysis, if available.
     pub fn struct_defs(&self) -> Option<&foundry_common::fmt::StructDefinitions> {
         self.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok())
