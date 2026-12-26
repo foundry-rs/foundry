@@ -712,6 +712,7 @@ enum DeferredIncomplete {
     DepthLimit,
     SolverUnknown,
     HardArithmetic,
+    InvalidKeccakModel,
 }
 
 const fn is_zero(value: &usize) -> bool {
