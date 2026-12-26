@@ -3131,6 +3131,101 @@ Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Cheatcodes whose result depends on nothing but their arguments run Forge's own implementation.
+#[forgetest_init]
+fn symbolic_vm_pure_helpers(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPureHelpers.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicPureHelpers is Test {
+    string constant JSON = '{"a": 7, "b": ["0x0000000000000000000000000000000000000001"], "s": "hi"}';
+    string constant TOML = 'a = 7\nb = [true, false]';
+
+    function checkJson(uint256 value) public view {
+        assert(vm.parseJsonUint(JSON, ".a") == 7);
+        assert(vm.parseJsonUint(JSON, ".missing", 9) == 9);
+        assert(vm.parseJsonAddressArray(JSON, ".b")[0] == address(1));
+        assert(keccak256(bytes(vm.parseJsonString(JSON, ".s"))) == keccak256("hi"));
+        assert(vm.parseJsonKeys(JSON, "$").length == 3);
+        assert(vm.parseJsonArrayLength(JSON, ".b") == 1);
+        assert(vm.keyExistsJson(JSON, ".a") && !vm.keyExistsJson(JSON, ".missing"));
+        assert(value != vm.parseJsonUint(JSON, ".a"));
+    }
+
+    function checkToml() public view {
+        assert(vm.parseTomlUint(TOML, ".a") == 7);
+        assert(!vm.parseTomlBoolArray(TOML, ".b")[1]);
+        assert(vm.parseTomlKeys(TOML, "$").length == 2);
+        assert(vm.keyExistsToml(TOML, ".a"));
+    }
+
+    function checkSort() public {
+        uint256[] memory values = new uint256[](3);
+        (values[0], values[1], values[2]) = (3, 1, 2);
+        values = vm.sort(values);
+        assert(values[0] == 1 && values[1] == 2 && values[2] == 3);
+    }
+
+    function checkP256() public view {
+        bytes32 digest = keccak256("digest");
+        (uint256 x, uint256 y) = vm.publicKeyP256(5);
+        (bytes32 r, bytes32 s) = vm.signP256(5, digest);
+        (, bytes memory valid) = address(0x100).staticcall(abi.encode(digest, r, s, x, y));
+        assert(abi.decode(valid, (uint256)) == 1);
+    }
+
+    function checkCaughtError() public pure {
+        try vm.publicKeyP256(0) returns (uint256, uint256) {
+            assert(false);
+        } catch (bytes memory reason) {
+            assert(
+                keccak256(reason)
+                    == keccak256(
+                        abi.encodeWithSignature(
+                            "CheatcodeError(string)", "vm.publicKeyP256: private key cannot be 0"
+                        )
+                    )
+            );
+        }
+    }
+
+    function checkUncaughtError() public pure {
+        vm.parseJsonUint(JSON, ".missing");
+    }
+
+    function checkSymbolicKey(uint256 key) public pure {
+        vm.publicKeyP256(key);
+    }
+
+    // The type of the result depends on the project's structs.
+    function checkUntypedJson() public pure {
+        vm.parseJson(JSON);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPureHelpers"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 8 tests for test/SymbolicPureHelpers.t.sol:SymbolicPureHelpers
+[PASS] checkCaughtError() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkJson(uint256) ([METRICS])
+[PASS] checkP256() ([METRICS])
+[PASS] checkSort() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkSymbolicKey(uint256) ([METRICS])
+[PASS] checkToml() ([METRICS])
+[FAIL: vm.parseJsonUint: path ".missing" must return exactly one JSON value; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUncaughtError() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkUntypedJson() ([METRICS])
+Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
+}
+
 #[forgetest_init]
 fn symbolic_vm_ffi_success_when_enabled(prj: _, cmd: _) {
     prj.add_test(
