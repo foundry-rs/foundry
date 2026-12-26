@@ -2666,6 +2666,23 @@ contract SymbolicHalmosLengths {
         assert(values.length == 3);
     }
 
+    /// @custom:halmos --loop 5
+    ///                --array-lengths 3
+    function checkContinuedLine(uint256[] memory values) public pure {
+        assert(values.length == 3);
+    }
+
+    /**
+     * @custom:halmos --loop 5
+     * Fixes the length.
+     *     --array-lengths 3
+     * @dev Runs do not use
+     * --array-lengths 2
+     */
+    function checkContinuedLineInBlock(uint256[] memory values) public pure {
+        assert(values.length == 3);
+    }
+
     /// @custom:halmos --array-lengths items=2,items[1]=3
     function checkNamedElement(bytes[] memory items) public pure {
         assert(items.length == 2 && items[1].length == 3);
@@ -2683,13 +2700,131 @@ contract SymbolicHalmosLengths {
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
+Ran 5 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
 [PASS] checkArray(uint256[]) ([METRICS])
+[PASS] checkContinuedLine(uint256[]) ([METRICS])
+[PASS] checkContinuedLineInBlock(uint256[]) ([METRICS])
 [PASS] checkNamedElement(bytes[]) ([METRICS])
 [PASS] checkUnderscoreName(bytes[][],bytes[]) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+#[forgetest_init]
+fn symbolic_warns_about_unknown_inline_config_keys(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnknownKeys.t.sol",
+        r#"
+/// forge-config: default.symbolic.loops = 5
+contract SymbolicUnknownKeys {
+    /// Checks one length only.
+    /// forge-config: default.symbolic.array-length = [3]
+    /// forge-config: default.symbolic.max-paths = 100
+    function checkArray(uint256[] memory values) public pure {
+        assert(values.length <= 2);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUnknownKeys")))
+        .success()
+        .stderr_eq(str![[r#"
+Warning: Found unknown `loops` config key in section `symbolic` defined in test/SymbolicUnknownKeys.t.sol:4:1.
+Warning: Found unknown `array_length` config key in section `symbolic` defined in test/SymbolicUnknownKeys.t.sol:7:5.
+...
+"#]]);
+}
+
+// A length key that sets no length, such as a misspelled name, leaves a proof about the default
+// length.
+#[forgetest_init]
+fn symbolic_warns_about_unused_length_keys(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.symbolic.dynamic_lengths.insert("shared".to_string(), vec![1]);
+    });
+    prj.add_test(
+        "SymbolicUnusedLengths.t.sol",
+        r#"
+interface Svm {
+    function createCalldata(string calldata name) external returns (bytes memory);
+}
+
+contract LengthTarget {
+    uint256 length;
+
+    function push(bytes calldata memo) external {
+        length = memo.length;
+        assert(length == 3);
+    }
+}
+
+contract SymbolicUnusedLengths {
+    LengthTarget target = new LengthTarget();
+
+    /// forge-config: default.symbolic.dynamic_lengths = { dta = [3] }
+    function checkMisspelled(bytes memory data) public pure {
+        assert(data.length == 2);
+    }
+
+    /// @custom:halmos --array-lengths items=1,items[1]=3,amount=4
+    function checkOutOfRange(bytes[] memory items, uint256 amount) public pure {
+        assert(items.length == 1 && amount == amount);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { memo = [3] }
+    function checkCreatedCalldata() public {
+        bytes memory data = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createCalldata("LengthTarget");
+        (bool ok,) = address(target).call(data);
+        assert(ok || data.length < 4 || bytes4(data) != LengthTarget.push.selector);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicUnusedInvariantLengths.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MemoHandler {
+    uint256 public length;
+
+    function set(bytes calldata memo) external {
+        length = memo.length;
+    }
+}
+
+contract SymbolicUnusedInvariantLengths is Test {
+    MemoHandler handler;
+
+    function setUp() public {
+        handler = new MemoHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.symbolic.dynamic_lengths = { memo = [1], mmo = [3] }
+    function invariant_lengthIsBounded() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicUnused.*Lengths")).assert_success().stderr_eq(
+        str![[r#"
+Warning: `symbolic.dynamic_lengths` key `amount` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
+Warning: `symbolic.dynamic_lengths` key `dta` of `checkMisspelled(bytes)` matches no dynamic input and has no effect
+Warning: `symbolic.dynamic_lengths` key `items[1]` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
+Warning: `symbolic.dynamic_lengths` key `mmo` of `invariant_lengthIsBounded()` matches no dynamic input and has no effect
+
+"#]]
+        .unordered(),
+    );
 }
 
 // Dynamic calldata shapes: nested structs and shorter variants with positional inner lengths.
@@ -2963,7 +3098,8 @@ contract SymbolicRegressionSequenceTarget {
     uint256 public value;
 
     function set(uint256 x) external {
-        if (x == 7) {
+        // The origin of each call is its sender.
+        if (x == 7 && tx.origin == msg.sender) {
             value = 11;
         }
     }
@@ -2975,6 +3111,7 @@ contract SymbolicRegressionSequence is Test {
     function setUp() public {
         target = new SymbolicRegressionSequenceTarget();
         targetContract(address(target));
+        targetSender(address(0xBEEF));
     }
 
     function invariant_counterNeverEleven() public view {
@@ -6940,6 +7077,48 @@ contract RoundedProductTest {
         assert(value / 21 == value / 3 / 7);
     }
 
+    function checkThreeLevelNestedQuotient(uint256 value) external pure {
+        assert(value / 10 / 10 / 10 == value / 1000);
+    }
+
+    function checkXorThreeLevelNestedQuotient(uint256 x, uint256 k) external pure {
+        uint256 y = x ^ k;
+        assert(y / 1e6 / 1e6 / 1e6 == y / 1e18);
+    }
+
+    function checkMixedShiftNestedQuotient(uint256 value) external pure {
+        assert((value / 10) >> 1 == value / 20);
+        assert((value >> 1) / 10 == value / 20);
+    }
+
+    function checkRefactoredNestedQuotient(uint256 value) external pure {
+        assert(value / 2 / 15 == value / 3 / 10);
+    }
+
+    function checkSymbolicInnerNestedQuotient(uint256 value, uint256 d) external pure {
+        require(d > 0);
+        assert(((value / d) / 10) / 2 == (value / d) / 20);
+    }
+
+    // Keeping nested quotients un-folded in `SymExpr` preserves quotient-level bounds and
+    // Euclidean/rounding identities on the intermediate quotient.
+    function checkWeekQuotientBounds(uint256 ts, uint256 rate) external pure {
+        uint256 day = (ts ^ rate) / 86400;
+        assert(day / 7 * 7 <= day && day / 7 <= day);
+    }
+
+    function checkXorQuotientEuclidean(uint256 x, uint256 k) external pure {
+        unchecked {
+            uint256 y = (x ^ k) / 10;
+            assert((y / 7) * 7 + y % 7 == y);
+        }
+    }
+
+    function checkHalfUpRoundedQuotient(uint128 a) external pure {
+        uint256 r = (uint256(a) * 1e27 + 5e26) / 1e27;
+        assert(r / 1e9 == uint256(a) / 1e9);
+    }
+
     function checkNestedQuotientIsNotFiner(uint256 value) external pure {
         assert(value / 1e9 / 1e9 == value / 1e17);
     }
@@ -6951,6 +7130,17 @@ contract RoundedProductTest {
     // The divisors' product wraps to `2**129 + 1`, which must not stand in for it.
     function checkWrappedNestedDivisor(uint256 value) external pure {
         assert(value / (2 ** 128 + 1) / (2 ** 128 + 1) == value / (2 ** 129 + 1));
+    }
+
+    // The divisors' product is exactly `2**256 - 1`, so `value == type(uint256).max` yields `1`.
+    function checkNearOverflowNestedQuotient(uint256 value) external pure {
+        assert(
+            value / 3 / 0x5555555555555555555555555555555555555555555555555555555555555555 == 0
+        );
+    }
+
+    function checkMismatchedMixedShiftQuotient(uint256 value) external pure {
+        assert((value / 10) >> 1 == value / 21);
     }
 
     // A fee that is itself a constant division keeps its Euclidean and ceiling relations.
@@ -7128,8 +7318,11 @@ contract RoundedProductTest {
 }
 "#,
     );
-    for optimized in [false, true] {
-        prj.update_config(|config| config.optimizer = Some(optimized));
+    for (optimized, via_ir) in [(false, false), (true, false), (true, true)] {
+        prj.update_config(|config| {
+            config.optimizer = Some(optimized);
+            config.via_ir = via_ir;
+        });
         let output = forge_stdout(
             &mut cmd,
             [
@@ -7139,13 +7332,21 @@ contract RoundedProductTest {
                 "--symbolic-timeout",
                 "30",
                 "--match-test",
-                "check(Exact(TickSpacing|Lot|ConstantLot|Granularity|EarlyReturn|Assembly|Downstream|Guard|CeilingRoundTrip|RemainderSubtractionQuotient|Converse)|FloorError|DividendRelation|WrappingDividendRelation|CeilingError|CeilingRoundTrip|SymbolicDivisorFacts|EuclideanIdentities|SymbolicEuclideanIdentity|NarrowFloorError|NestedConstantQuotient|ReversedNestedConstantQuotient|NestedFeeEuclideanIdentity|NestedFeeCeiling|BasisPointsFee|SlippageMinimum|TransferConservation)",
+                "check(Exact(TickSpacing|Lot|ConstantLot|Granularity|EarlyReturn|Assembly|Downstream|Guard|CeilingRoundTrip|RemainderSubtractionQuotient|Converse)|FloorError|DividendRelation|WrappingDividendRelation|CeilingError|CeilingRoundTrip|SymbolicDivisorFacts|EuclideanIdentities|SymbolicEuclideanIdentity|NarrowFloorError|NestedConstantQuotient|ReversedNestedConstantQuotient|ThreeLevelNestedQuotient|XorThreeLevelNestedQuotient|MixedShiftNestedQuotient|RefactoredNestedQuotient|SymbolicInnerNestedQuotient|WeekQuotientBounds|XorQuotientEuclidean|HalfUpRoundedQuotient|NestedFeeEuclideanIdentity|NestedFeeCeiling|BasisPointsFee|SlippageMinimum|TransferConservation)",
             ],
             true,
         );
         for signature in [
             "checkNestedConstantQuotient(uint256)",
             "checkReversedNestedConstantQuotient(uint256)",
+            "checkThreeLevelNestedQuotient(uint256)",
+            "checkXorThreeLevelNestedQuotient(uint256,uint256)",
+            "checkMixedShiftNestedQuotient(uint256)",
+            "checkRefactoredNestedQuotient(uint256)",
+            "checkSymbolicInnerNestedQuotient(uint256,uint256)",
+            "checkWeekQuotientBounds(uint256,uint256)",
+            "checkXorQuotientEuclidean(uint256,uint256)",
+            "checkHalfUpRoundedQuotient(uint128)",
             "checkNestedFeeEuclideanIdentity(uint128,uint16)",
             "checkNestedFeeCeiling(uint128,uint16)",
             "checkExactTickSpacing(uint24,uint24)",
@@ -7163,7 +7364,7 @@ contract RoundedProductTest {
             let result = json_test_result(&output, signature);
             assert_eq!(
                 result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-                "{signature}, optimized={optimized}: {result}"
+                "{signature}, optimized={optimized}, via_ir={via_ir}: {result}"
             );
         }
         let output = forge_stdout(
@@ -7175,7 +7376,7 @@ contract RoundedProductTest {
                 "--symbolic-timeout",
                 "30",
                 "--match-test",
-                "check(CeilingIsNotExact|WrappingCeiling|ReversedFloorError|NestedQuotientIsNotFiner|NestedQuotientOfOtherValue|WrappedNestedDivisor|MixedEuclideanSum|Exact(WithoutDivisibility|OtherDivisor|ZeroDivisor|ThreeWayCheck|MismatchedDivisor|MismatchedZeroCheck|BoundedConverse))",
+                "check(CeilingIsNotExact|WrappingCeiling|ReversedFloorError|NestedQuotientIsNotFiner|NestedQuotientOfOtherValue|WrappedNestedDivisor|NearOverflowNestedQuotient|MismatchedMixedShiftQuotient|MixedEuclideanSum|Exact(WithoutDivisibility|OtherDivisor|ZeroDivisor|ThreeWayCheck|MismatchedDivisor|MismatchedZeroCheck|BoundedConverse))",
             ],
             false,
         );
@@ -7185,6 +7386,8 @@ contract RoundedProductTest {
             "checkReversedFloorError",
             "checkNestedQuotientIsNotFiner",
             "checkWrappedNestedDivisor",
+            "checkNearOverflowNestedQuotient",
+            "checkMismatchedMixedShiftQuotient",
         ] {
             let signature = format!("{test}(uint256)");
             let result = json_test_result(&output, &signature);
@@ -16231,6 +16434,45 @@ contract SymbolicBranchModel {
     assert_eq!(stats["model_cache_hits"], 1, "{result}");
 }
 
+// A model of the path already satisfies one side of the next branch, so only the other side is
+// solved.
+#[forgetest_init]
+fn symbolic_reuses_path_model_for_branches(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPathModel.t.sol",
+        r#"
+contract SymbolicPathModel {
+    function checkBits(uint16 x) public pure {
+        uint256 sum;
+        for (uint256 i; i < 4; ++i) {
+            if ((x >> i) & 1 == 1) sum += 1 << i;
+        }
+        assert(sum == x & 0xf);
+    }
+
+    function checkSigner(bytes32 a, bytes32 b, uint8 v, bytes32 r, bytes32 s) public pure {
+        address signer = ecrecover(a, v, r, s);
+        if (signer == address(0xBEEF) && a == b) assert(ecrecover(b, v, r, s) == signer);
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicPathModel"), true);
+    // The model leaves the second signer free, but equal inputs recover the same one.
+    let result = json_test_result(&output, "checkSigner(bytes32,bytes32,uint8,bytes32,bytes32)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let result = json_test_result(&output, "checkBits(uint16)");
+    let stats = &result["symbolic"]["solver"]["stats"];
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(stats["paths"], 16, "{result}");
+    // Only the first branch solves both sides, the other 14 branches and 16 assertions solve one.
+    assert!(
+        stats["solver_queries"].as_u64().is_some_and(|queries| queries <= 2 + 14 + 16),
+        "{result}"
+    );
+}
+
 #[forgetest_init]
 fn symbolic_rerun_runs_failed_checks(prj: _, cmd: _) {
     prj.add_test(
@@ -16250,7 +16492,13 @@ contract SymbolicRerun {
 "#,
     );
 
-    cmd.args(["test", "--symbolic"]).assert_failure();
+    cmd.args(["test", "--symbolic"]).assert_failure().stdout_eq(str![[r#"
+...
+Encountered a total of 1 failing tests, 2 tests succeeded
+
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
+
+"#]]);
     assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--rerun"]))
         .failure()
         .stdout_eq(str![[r#"

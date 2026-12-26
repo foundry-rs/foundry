@@ -9870,12 +9870,12 @@ contract Deploy is Script {
     ];
 
     cmd.args(args).assert_success().stderr_eq(str![[r#"
-Error: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
+Warning: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
 
 "#]]);
 
     cmd.forge_fuse().args(args).arg("--broadcast").assert_failure().stderr_eq(str![[r#"
-Error: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
+Warning: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
 Error: transaction above the chain's transaction gas limit requires confirmation; pass --non-interactive to continue without confirmation
 
 "#]]);
@@ -9926,7 +9926,7 @@ contract Burn is Script {
     };
 
     cmd.args(args(mainnet.http_endpoint())).assert_failure().stderr_eq(str![[r#"
-Error: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
+Warning: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
 Error: transaction above the chain's transaction gas limit requires confirmation; pass --non-interactive to continue without confirmation
 
 "#]]);
@@ -9937,7 +9937,7 @@ Error: transaction above the chain's transaction gas limit requires confirmation
         .arg("--non-interactive")
         .assert_success()
         .stderr_eq(str![[r#"
-Error: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
+Warning: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
 
 Deployed contracts (chain 1):
   Burner  0x5FbDB2315678afecb367f032d93F642f64180aa3
