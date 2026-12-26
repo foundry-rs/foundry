@@ -581,7 +581,7 @@ impl SymbolicExecutor {
         &mut self,
         state: &mut PathState,
         expected: &ExpectedRevert,
-        reverter: Option<Address>,
+        reverter: Option<&SymExpr>,
         return_data: &SymReturnData,
     ) -> Result<bool, SymbolicError> {
         let Some(condition) = expected.match_condition(&mut self.cx, reverter, return_data) else {
@@ -632,8 +632,9 @@ impl SymbolicExecutor {
             && state.check_expected_emit_after_call(kind);
         let assumption = state.assume_no_revert_next_call.take();
         let assumed_revert = status == CallStatus::Revert && assumption.is_some();
+        let reverter_word = state.world.word_for_address(&mut self.cx, reverter);
         if status == CallStatus::Revert {
-            state.first_reverted_callee.get_or_insert(reverter);
+            state.first_reverted_callee.get_or_insert_with(|| reverter_word.clone());
             state.reverter.get_or_insert(reverter);
         }
         if let Some(assumption) = &assumption
@@ -641,7 +642,7 @@ impl SymbolicExecutor {
             && self.assume_no_revert_matches(
                 state,
                 assumption,
-                assumption.reverted_by.unwrap_or(reverter),
+                assumption.reverted_by.as_ref().unwrap_or(&reverter_word),
                 &return_data,
             )?
         {
@@ -663,8 +664,10 @@ impl SymbolicExecutor {
             } else {
                 // Like Forge, the reverter is the first call that failed since `vm.expectRevert`,
                 // which is this call unless an earlier one failed.
-                let first_failed_callee = state.first_failed_callee.or(Some(reverter));
-                let reverter = expected.reverted_by(Some(reverter), first_failed_callee);
+                let callee = Some(&reverter_word);
+                let first_failed_callee = state.first_failed_callee.clone();
+                let reverter =
+                    expected.reverted_by(callee, first_failed_callee.as_ref().or(callee));
                 if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                     return Ok(StepOutcome::Failure);
                 }
@@ -677,7 +680,7 @@ impl SymbolicExecutor {
         } else if !success && !assumed_revert {
             // Like Forge, a failure not consumed here can be the reverter of a pending
             // `vm.expectRevert`.
-            state.first_failed_callee.get_or_insert(reverter);
+            state.first_failed_callee.get_or_insert(reverter_word);
         }
         // Like Forge, the failure is a bare string; `classify_revert` reads it from the pending
         // expectation when the revert reaches the top frame.
@@ -698,7 +701,7 @@ impl SymbolicExecutor {
         &mut self,
         state: &PathState,
         assumption: &AssumeNoRevert,
-        reverter: Address,
+        reverter: &SymExpr,
         return_data: &SymReturnData,
     ) -> Result<bool, SymbolicError> {
         let Some(filters) = &assumption.filters else {
@@ -1414,7 +1417,9 @@ impl SymbolicExecutor {
             };
             state.return_data = match &error {
                 Some(error) => {
-                    state.first_failed_callee.get_or_insert(HARDHAT_CONSOLE_ADDRESS);
+                    let console =
+                        SymExpr::constant(&mut self.cx, address_word(HARDHAT_CONSOLE_ADDRESS));
+                    state.first_failed_callee.get_or_insert(console);
                     SymReturnData::from_concrete_bytes(
                         &mut self.cx,
                         error.abi_encode_revert().into(),
@@ -1786,18 +1791,18 @@ impl SymbolicExecutor {
         let assume_no_revert = state.assume_no_revert_next_call.take();
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
-            let failed_callee =
-                (!matches!(outcome.status, CallStatus::Success)).then_some(outcome.state.address);
+            let callee = outcome.state.address_word.clone();
             if matches!(outcome.status, CallStatus::Revert) {
-                outcome.state.first_reverted_callee.get_or_insert(outcome.state.address);
+                outcome.state.first_reverted_callee.get_or_insert_with(|| callee.clone());
                 outcome.state.reverter.get_or_insert(outcome.state.address);
             }
+            let failed_callee = (!matches!(outcome.status, CallStatus::Success)).then_some(callee);
             let (mut parent, success) = match self.join_call_outcome(
                 executor,
                 state,
                 &original_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 assume_no_revert.as_ref(),
             )? {
                 JoinedCallOutcome::Failure(parent) => {

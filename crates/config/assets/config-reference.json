@@ -1758,7 +1758,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_SEED_CORPUS"
       ],
-      "description": "Whether to run fuzz tests symbolically and persist the concrete inputs found to the fuzz\ncorpus.\n\nNon-failing concrete inputs from the symbolic run seed later fuzz campaigns. This requires\n`fuzz.corpus_dir`; without it, seeding is skipped with a warning."
+      "description": "Whether to run fuzz tests symbolically and persist the concrete inputs found to the fuzz\ncorpus.\n\nThe concrete input seeds this and later fuzz campaigns. It is one that fails the test if\nthe symbolic run finds one. This requires `fuzz.corpus_dir`; without it, seeding is skipped\nwith a warning."
     },
     {
       "key": "symbolic.use_fuzz_corpus",

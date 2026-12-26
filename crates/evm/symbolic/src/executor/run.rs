@@ -2,6 +2,9 @@ use super::*;
 use foundry_evm::executors::should_ignore_revert;
 use std::cmp::Reverse;
 
+/// How many nonces of each account the search for the contracts it created in setup tries.
+const MAX_SETUP_CREATE_NONCES: u64 = 1_000;
+
 impl SymbolicExecutor {
     /// Creates a symbolic executor from Foundry's symbolic configuration.
     ///
@@ -77,6 +80,25 @@ impl SymbolicExecutor {
             let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
             let input = input.collect::<Vec<_>>();
             keccak_word(&mut self.cx, input);
+        }
+        // Record also those of the contracts that setup created with CREATE, found by trying the
+        // nonces of each account, and of the default caller, the hash of a name, which created the
+        // test contract. Where the bounded search misses one, a comparison with it can end
+        // incomplete.
+        let caller = b"foundry default caller";
+        let preimage =
+            caller.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte))).collect();
+        self.cx.record_derived_address_preimage(keccak256(caller).into(), preimage);
+        let mut accounts = executor.account_addresses.clone();
+        accounts.sort_unstable();
+        for &creator in &accounts {
+            let nonce = executor.backend.basic(creator)?.map_or(0, |info| info.nonce);
+            for nonce in 0..nonce.min(MAX_SETUP_CREATE_NONCES) {
+                if accounts.binary_search(&creator.create(nonce)).is_ok() {
+                    let creator = SymExpr::constant(&mut self.cx, address_word(creator));
+                    create_hash_address_word(&mut self.cx, &creator, nonce);
+                }
+            }
         }
         self.solver.check_available()
     }
@@ -189,6 +211,15 @@ impl SymbolicExecutor {
             && timed_out
     }
 
+    /// Whether a deterministic run repeats because the models of failing paths broke more hash
+    /// pairs than the `known` ones, and nothing else was left to decide. The feasibility checks of
+    /// the next pass state the new pairs, so it no longer follows a path that they refute.
+    fn retries_broken_hash_pairs(&self, known: usize) -> bool {
+        self.stateless_retry_safe
+            && self.deferred_incomplete == Some(DeferredIncomplete::InvalidKeccakModel)
+            && self.solver.stated_broken_hash_pairs() > known
+    }
+
     /// Checks branch feasibility, recording solver-unknown as an incomplete proof path.
     pub(super) fn branch_is_sat_or_defer(
         &mut self,
@@ -261,6 +292,12 @@ impl SymbolicExecutor {
             DeferredIncomplete::HardArithmetic => (
                 SymbolicStopReason::Timeout,
                 "nested hard arithmetic branch requires deferred SMT solving".to_string(),
+            ),
+            DeferredIncomplete::InvalidKeccakModel => (
+                SymbolicStopReason::Stuck,
+                "unsupported symbolic execution feature: symbolic Keccak counterexample model did \
+                 not validate"
+                    .to_string(),
             ),
         })
     }
@@ -387,12 +424,17 @@ impl SymbolicExecutor {
         // Preserve the cheap-path priority of the first pass, then drain what it deferred. Only a
         // deterministic stateless proof retries after nested hard arithmetic was its remaining
         // limitation.
-        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
-            if !self.retries_nested_deferred(matches!(
-                &result,
-                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
-            )) {
-                return result;
+        let mut modes = [DeferredPathMode::Yield, DeferredPathMode::Drain].into_iter();
+        let mut known_hash_pairs = 0;
+        while let SymbolicRunResult::Incomplete { kind, .. } = &result {
+            if self.retries_broken_hash_pairs(known_hash_pairs) {
+                known_hash_pairs = self.solver.stated_broken_hash_pairs();
+            } else if self.retries_nested_deferred(*kind == SymbolicStopReason::Timeout)
+                && let Some(mode) = modes.next()
+            {
+                self.nested_deferred_mode = mode;
+            } else {
+                break;
             }
 
             if let Err(err) = self.check_timeout() {
@@ -401,7 +443,6 @@ impl SymbolicExecutor {
 
             self.deferred_incomplete = None;
             self.cut_loops.clear();
-            self.nested_deferred_mode = mode;
             result = match self.run_inner(&input, None, &mut completed_paths) {
                 Ok(result) => result,
                 Err(err) => return self.incomplete_with_paths(&err, completed_paths),
@@ -752,8 +793,8 @@ impl SymbolicExecutor {
                                 Ok(materialized) => materialized,
                                 // Other paths may still fail with a model that validates.
                                 Err(SymbolicError::InvalidKeccakModel) => {
-                                    self.defer_incomplete(
-                                        "symbolic Keccak counterexample model did not validate",
+                                    self.defer_over_hard_arithmetic(
+                                        DeferredIncomplete::InvalidKeccakModel,
                                     );
                                     *completed_paths += 1;
                                     break;

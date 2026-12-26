@@ -293,7 +293,8 @@ fn expr_less_or_equal<'a>(
     }
     // A pair still being searched counts as unproven, which only declines.
     facts.less_or_equal_results.borrow_mut().insert(key.clone(), false);
-    let result = expr_less_or_equal_uncached(left, right, facts, bounds);
+    let result =
+        ensure_sufficient_stack(|| expr_less_or_equal_uncached(left, right, facts, bounds));
     facts.less_or_equal_results.borrow_mut().insert(key, result);
     result
 }
