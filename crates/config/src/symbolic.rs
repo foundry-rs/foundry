@@ -328,9 +328,9 @@ pub struct SymbolicConfig {
     /// Concrete call targets, and symbolic targets constrained to known deployed contracts or
     /// active precompiles, are always supported. A symbolic target that may be any other address
     /// is modeled as a successful call to an empty account with no code. By default, it makes the
-    /// result incomplete if the call sends value, a fork is active, or the network or chain has
-    /// precompiles of its own. When enabled, it is modeled there as well, including the value
-    /// transfer for `CALL`; arbitrary unknown code is still not modeled.
+    /// result incomplete if the call sends value, a fork is active, or the chain is an Arbitrum
+    /// chain. When enabled, it is modeled there as well, including the value transfer for `CALL`;
+    /// arbitrary unknown code is still not modeled.
     pub symbolic_call_targets: bool,
     /// Whether to print each SMT-LIB query to standard error before invoking the solver.
     ///

@@ -610,8 +610,8 @@ impl SymbolicExecutor {
     /// is `size` bytes long.
     ///
     /// The console rejects an unknown selector whatever follows it. Symbolic arguments of a known
-    /// function are assumed to be encoded correctly, so zeros stand for the arguments, which decode
-    /// unless the input is too short for the function.
+    /// function are assumed to be encoded correctly, so zeros stand for their symbolic bytes, which
+    /// decode unless the input is too short for the function.
     fn concrete_console_input(
         &mut self,
         state: &mut PathState,
@@ -621,8 +621,9 @@ impl SymbolicExecutor {
         let mut concrete = match input.concrete_bytes(&mut self.cx, "symbolic console input") {
             Ok(input) => input,
             Err(_) => {
-                // The size decides below whether the input holds a selector at all.
-                let selector = input.without_size().right_aligned_word(&mut self.cx, 0, 4);
+                // The size decides below how much of the input the console sees.
+                let input = input.without_size();
+                let selector = input.right_aligned_word(&mut self.cx, 0, 4);
                 let selector = match self.constrained_word_with_solver(state, &selector)? {
                     Some(selector) => selector,
                     None => {
@@ -632,7 +633,12 @@ impl SymbolicExecutor {
                         U256::ZERO
                     }
                 };
-                let mut concrete = vec![0; input.len()];
+                let mut concrete = (0..input.len())
+                    .map(|offset| {
+                        let byte = input.byte(&mut self.cx, offset);
+                        byte.as_const().map_or(0, |byte| byte.to::<u8>())
+                    })
+                    .collect::<Vec<_>>();
                 for (byte, selector) in concrete.iter_mut().zip(&selector.to_be_bytes::<32>()[28..])
                 {
                     *byte = *selector;

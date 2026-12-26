@@ -2539,6 +2539,17 @@ contract SymbolicConsoleTarget is Test {
         assert(ok);
     }
 
+    // `log(string)` needs all 100 bytes of a short string.
+    function checkSymbolicSizeOfString(uint8 size, bytes3 text) public {
+        vm.assume(size >= 36 && size < 100);
+        bytes memory data = abi.encodeWithSignature("log(string)", string(abi.encodePacked(text)));
+        assembly {
+            mstore(data, size)
+        }
+        (bool ok,) = CONSOLE.call(data);
+        assert(ok);
+    }
+
     function assumeEmptyAccount(address account) internal view {
         vm.assume(uint160(account) > 0x1000 && account.code.length == 0);
     }
@@ -2549,7 +2560,7 @@ contract SymbolicConsoleTarget is Test {
     assert_symbolic(cmd.args(symbolic_contract("^SymbolicConsoleTarget$"))).failure().stdout_eq(
         str![[r#"
 ...
-Ran 13 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
+Ran 14 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
 [PASS] checkDelegateTarget(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkEtchedTarget(address) ([METRICS])
 [PASS] checkHashTarget(bytes32) ([METRICS])
@@ -2562,8 +2573,9 @@ Ran 13 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSelector(bytes4) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic console selector] checkSymbolicSelectorReverts(bytes4) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSize(uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSizeOfString(uint8,bytes3) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkUnknownSelector(uint256) ([METRICS])
-Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 11 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),
