@@ -583,8 +583,11 @@ impl SymbolicExecutor {
                 } else {
                     decode_stack_immediate(immediate).map(|n| (0, n))
                 };
-                let Some((n, m)) = decoded else {
-                    return Ok(StepOutcome::ExceptionalHalt);
+                // The immediate gives the depth, so the stack check above does not cover it.
+                let height = state.stack.len();
+                let fits = |m| if op == opcode::DUPN { m <= height } else { m < height };
+                let Some((n, m)) = decoded.filter(|&(_, m)| fits(m)) else {
+                    return Ok(self.exceptional_halt(state));
                 };
                 if op == opcode::DUPN {
                     let value = state.stack.peek(m - 1)?.clone();
@@ -860,8 +863,7 @@ impl SymbolicExecutor {
                 }
             }
             opcode::CODESIZE => {
-                let value = SymExpr::constant(&mut self.cx, U256::from(code.len()));
-                state.stack.push(value)?;
+                state.stack.push(code.size_word())?;
             }
             opcode::CODECOPY => {
                 if let Some(outcome) =
@@ -874,7 +876,7 @@ impl SymbolicExecutor {
                 let size = state.stack.pop()?;
                 let max_limit = self.config.max_calldata_bytes as usize;
                 let code_len = code.len();
-                let code_size = |cx: &mut SymCx| SymExpr::constant(cx, U256::from(code_len));
+                let code_size = |_: &mut SymCx| code.size_word();
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size))
                         if size > max_limit
@@ -1356,6 +1358,21 @@ impl SymbolicExecutor {
                     state.settle_fixed_addresses(&mut self.cx, executor)?;
                 }
                 let spec_id = executor.spec_id;
+                let deletes = spec_id < SpecId::CANCUN
+                    || state.world.was_created_in_current_transaction(state.address);
+                if self.equivalence.is_some() {
+                    let beneficiary = state.stack.pop()?;
+                    state.world.equivalence_selfdestruct(
+                        &mut self.cx,
+                        executor,
+                        state.address,
+                        &beneficiary,
+                        deletes,
+                    )?;
+                    state.link_account_constraints();
+                    state.return_data = SymReturnData::empty(&mut self.cx);
+                    return Ok(StepOutcome::Halt);
+                }
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
                 let beneficiary_pre_state = state.clone();
@@ -1391,9 +1408,7 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
-                if spec_id < SpecId::CANCUN
-                    || state.world.was_created_in_current_transaction(state.address)
-                {
+                if deletes {
                     state.world.selfdestruct_legacy(
                         &mut self.cx,
                         executor,
@@ -1408,7 +1423,6 @@ impl SymbolicExecutor {
                         beneficiary,
                     )?;
                 }
-                state.link_account_constraints();
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
@@ -1517,12 +1531,10 @@ impl SymbolicExecutor {
                     self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
-                return self.handle_log(
-                    executor,
-                    state,
-                    worklist,
-                    SymbolicLog::new(log_topics, data_len, data, state.address),
-                );
+                let mut log = SymbolicLog::new(log_topics, data_len, data, state.address);
+                log.unknown_world =
+                    self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
+                return self.handle_log(executor, state, worklist, log);
             }
             _ => return Err(SymbolicError::UnsupportedOpcode(op)),
         };

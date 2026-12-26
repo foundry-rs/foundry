@@ -325,6 +325,25 @@ contract SymbolicNonceCheatcodes is Test {
         assertEq(vm.getNonce(account), 2);
     }
 
+    function setNonce(address account, uint64 nonce) external {
+        vm.setNonce(account, nonce);
+    }
+
+    // The concrete twin pins the message.
+    function checkSetNonceDecrementReverts() public {
+        address account = address(0xcafe);
+        vm.setNonce(account, 4);
+        vm.expectRevert(
+            "vm.setNonce: new nonce (3) must be strictly equal to or higher than the account's current nonce (4)"
+        );
+        this.setNonce(account, 3);
+        assertEq(vm.getNonce(account), 4);
+    }
+
+    function testSetNonceDecrementReverts() public {
+        checkSetNonceDecrementReverts();
+    }
+
     function checkResetNonceCheatcode(uint256) public {
         address account = address(0xbeef);
         vm.setNonce(account, 3);
@@ -383,11 +402,13 @@ Ran 1 test for test/SymbolicCreateRuntimeLen.t.sol:SymbolicCreateRuntimeLen
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic RETURN size] checkCreateSymbolicRuntimeLen(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
-Ran 3 tests for test/SymbolicNonceCheatcodes.t.sol:SymbolicNonceCheatcodes
+Ran 5 tests for test/SymbolicNonceCheatcodes.t.sol:SymbolicNonceCheatcodes
 [PASS] checkConstructorCreateBumpsNonce(uint256) ([METRICS])
 [PASS] checkResetNonceCheatcode(uint256) ([METRICS])
 [PASS] checkSetNonceCheatcodes(uint256) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkSetNonceDecrementReverts() ([METRICS])
+[PASS] testSetNonceDecrementReverts() ([GAS])
+Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicSetNonceRejectsDecrement.t.sol:SymbolicSetNonceRejectsDecrement
 [FAIL: vm.setNonce: new nonce (3) must be strictly equal to or higher than the account's current nonce (4); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetNonceRejectsDecrement(uint256) ([METRICS])
@@ -862,6 +883,20 @@ contract SymbolicCreateInitcodeSize is Test {
         assert(created != address(0));
         assertEq(created.code.length, size == 13 ? 1 : 0);
     }
+
+    function checkCreateInitcodeCodesize(uint256 size, uint16 value) public {
+        vm.assume(size >= 8 && size <= 12);
+        vm.deal(address(this), value);
+        // `codecopy(0, codesize(), callvalue())`, `sstore(0, codesize())`.
+        bytes memory code = hex"34385f39385f550000000000";
+
+        address created;
+        assembly {
+            created := create(value, add(code, 0x20), size)
+        }
+
+        assertEq(uint256(vm.load(created, 0)), size);
+    }
 }
 "#,
     );
@@ -916,7 +951,7 @@ contract SymbolicCreate2SelfAddress {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkCreateConstructorArg|checkCreateInitcodeOffset|checkCreateInitcodeSize|checkCreate2ConstructorArg|checkCreate2SelfAddress)\\(")))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkCreateConstructorArg|checkCreateInitcodeOffset|checkCreateInitcodeSize|checkCreateInitcodeCodesize|checkCreate2ConstructorArg|checkCreate2SelfAddress)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -928,9 +963,10 @@ Ran 1 test for test/SymbolicCreate2SelfAddress.t.sol:SymbolicCreate2SelfAddress
 [PASS] checkCreate2SelfAddress(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test for test/SymbolicCreateInitcodeSize.t.sol:SymbolicCreateInitcodeSize
+Ran 2 tests for test/SymbolicCreateInitcodeSize.t.sol:SymbolicCreateInitcodeSize
+[PASS] checkCreateInitcodeCodesize(uint256,uint16) ([METRICS])
 [PASS] checkCreateInitcodeSize(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicCreateInitcodeOffset.t.sol:SymbolicCreateInitcodeOffset
 [PASS] checkCreateInitcodeOffset(uint16) ([METRICS])
@@ -1786,6 +1822,42 @@ contract SymbolicExpectCreate is Test {
         new SymbolicExpectedCreateTarget();
     }
 
+    // An unpinned deployer may or may not match the create, and only the match reaches the bug.
+    function checkAmbiguousCreateExpectation(address deployer, bool stop) public {
+        if (stop) return;
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, deployer);
+        new SymbolicExpectedCreateTarget();
+        vm.assume(deployer == address(this));
+        assert(false);
+    }
+
+    function checkAmbiguousCreate2Expectation(address deployer, bool stop) public {
+        if (stop) return;
+        vm.expectCreate2(type(SymbolicExpectedCreateTarget).runtimeCode, deployer);
+        new SymbolicExpectedCreateTarget{salt: bytes32(uint256(99))}();
+        vm.assume(deployer == address(this));
+        assert(false);
+    }
+
+    function checkAmbiguousDeployCodeExpectation(address deployer, bool stop) public {
+        if (stop) return;
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, deployer);
+        vm.deployCode("SymbolicExpectCreate.t.sol:SymbolicExpectedCreateTarget");
+        vm.assume(deployer == address(this));
+        assert(false);
+    }
+
+    // Each create meets one of the two expectations, in either order.
+    function checkAmbiguousCreateExpectations(address first, address second) public {
+        address factory = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, first);
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, second);
+        new SymbolicExpectedCreateTarget();
+        new SymbolicExpectCreateFactory(true);
+        vm.assume(first == address(this) || first == factory);
+        vm.assume(second == (first == factory ? address(this) : factory));
+    }
+
     function checkMissingCreateExpectation(uint256) public {
         vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, address(this));
     }
@@ -1856,7 +1928,11 @@ contract SymbolicImmutableCreateTarget {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 9 tests for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
+Ran 13 tests for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAmbiguousCreate2Expectation(address,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAmbiguousCreateExpectation(address,bool) ([METRICS])
+[PASS] checkAmbiguousCreateExpectations(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAmbiguousDeployCodeExpectation(address,bool) ([METRICS])
 [PASS] checkConstructorCreateExpectation(uint256) ([METRICS])
 [PASS] checkCreate2Expectation(uint256) ([METRICS])
 [PASS] checkCreateExpectation(uint256) ([METRICS])
@@ -1866,7 +1942,7 @@ Ran 9 tests for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
 [PASS] checkSymbolicCreateExpectation(address) ([METRICS])
 [PASS] checkUnrelatedConstructorCreateExpectation(uint256,address) ([METRICS])
 [FAIL: expected CREATE call by address 0x7fa9385be102ac3eac297483dd6233d62b3e1496 for bytecode 0x[..] but not found; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnrelatedConstructorMissingCreateExpectation(uint256) ([METRICS])
-Suite result: FAILED. 6 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 7 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

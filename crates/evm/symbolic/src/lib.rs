@@ -474,8 +474,6 @@ pub struct SymbolicEquivalenceEnv {
     pub address: Address,
     /// Sender of the call.
     pub caller: Address,
-    /// Account that stands for the sender in `balances` and `storage`.
-    pub sender: Address,
     /// Origin of the transaction.
     pub origin: Address,
     /// Call value.
@@ -498,8 +496,7 @@ pub struct SymbolicEquivalenceEnv {
     pub coinbase: Address,
     /// Gas price.
     pub gas_price: U256,
-    /// Starting balances of the accounts the counterexample reads, keyed by the account that
-    /// stands for them in the check.
+    /// Starting balances of the accounts the counterexample reads.
     pub balances: Vec<(Address, U256)>,
     /// Starting runtime bytecode of external accounts whose code size the counterexample
     /// constrained to be non-empty, keyed by their concrete address in the counterexample.
@@ -623,6 +620,8 @@ pub struct SymbolicExecutor {
     cx: runtime::SymCx,
     solver: runtime::SmtLibSubprocessSolver,
     deferred_incomplete: Option<DeferredIncomplete>,
+    /// Number of paths dropped at the depth limit.
+    depth_limited_paths: u32,
     deadline: Option<Instant>,
     nested_deferred_mode: DeferredPathMode,
     stateless_retry_safe: bool,
@@ -682,6 +681,7 @@ enum DeferredPathMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredIncomplete {
     Unsupported(&'static str),
+    DepthLimit,
     SolverUnknown,
     HardArithmetic,
 }
