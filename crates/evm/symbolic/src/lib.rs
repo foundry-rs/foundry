@@ -7,7 +7,7 @@ use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, U256, U512, address, hex, keccak256,
-    map::{HashMap, HashSet, IndexSet},
+    map::{HashMap, HashSet, IndexMap, IndexSet},
 };
 use alloy_signer::SignerSync;
 use alloy_signer_local::{
@@ -385,6 +385,10 @@ pub struct SymbolicStorageAssignment {
     pub slot: U256,
     /// Concrete value extracted from the solver model.
     pub value: U256,
+    /// Whether the test itself makes the storage of the account arbitrary, so the value is only
+    /// what Forge draws for the slot from then on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked_in_test: bool,
 }
 
 /// Outcome of bounded symbolic invariant execution.
@@ -654,6 +658,9 @@ pub struct SymbolicExecutor {
     loop_merge: executor::LoopMerge,
     /// The paths that `symbolic.loop` dropped.
     cut_loops: Vec<runtime::CutLoop>,
+    /// Time spent on asking the solver which iterations that `symbolic.loop` counts really forked.
+    /// All of these checks share one timeout, which bounds none of the other exploration.
+    loop_fork_check_time: Duration,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,
@@ -665,8 +672,7 @@ pub struct SymbolicExecutor {
     ///   counts in predicates and `afterInvariant` too, since a handler call that leaves a prank
     ///   active passes its origin on to them.
     /// - makes a `DELEGATECALL` as the sender while a prank is active, which Forge applies if the
-    ///   sender set it. The engine drops a prank with the nested frame that leaves it active, so
-    ///   leaving one already counts.
+    ///   sender set it.
     /// - uses the storage of an account without code, with `vm.load`, `vm.etch`, or a function
     ///   mocked by `vm.mockFunction`. Forge deletes an empty account that sends a call, together
     ///   with its storage.
@@ -676,6 +682,8 @@ pub struct SymbolicExecutor {
     /// Forge also accepts senders with code. Logs, `vm.accesses`, mocks, and expected calls do not
     /// name the sender. A state diff names it, but the engine does not support state diffs.
     unobserved_sender: Option<Address>,
+    /// The contract of a running fuzz test whose `fail_on_revert` is off.
+    lenient_fuzz_target: Option<Address>,
 }
 
 /// Settings of a running equivalence check.

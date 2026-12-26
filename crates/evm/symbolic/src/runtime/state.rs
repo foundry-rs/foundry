@@ -14,7 +14,10 @@ use foundry_evm::{
     },
     inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 
@@ -695,17 +698,14 @@ pub(crate) struct PathState {
     /// The `call_depth` of the frame that the EVM counts as depth 0 for the call depth limit: the
     /// first frame of the current transaction or of a `vm.deployCode` constructor.
     pub(crate) call_depth_base: usize,
-    pub(crate) origin: Address,
+    /// The origin of the running transaction, which a prank may override.
     pub(crate) origin_word: SymExpr,
     pub(crate) gas_price: SymExpr,
     pub(crate) ffi_enabled: bool,
     pub(crate) block: SymbolicBlock,
     pub(crate) frame: CallFrame,
     pub(crate) world: SymbolicWorld,
-    pub(crate) prank: SymbolicPrank,
-    /// Pranks of other root frames of an invariant sequence, which Forge scopes to the contract
-    /// that set them.
-    pub(crate) root_pranks: HashMap<Address, SymbolicPrank>,
+    pub(crate) pranks: SymbolicPranks,
     pub(crate) constraints: Vec<SymBoolExpr>,
     /// Model of the constraints at the last feasibility check that found one. It satisfies one
     /// side of the next branch, which then needs no solver query.
@@ -749,8 +749,11 @@ pub(crate) struct PathState {
     pub(crate) reverter: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
-    /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
-    /// Forge rolls back before it calls `failed()` under `legacy_assertions`.
+    /// Whether a call reverted without matching its `vm.expectRevert`, even when the caller caught
+    /// the error.
+    pub(crate) expected_revert_failed: bool,
+    /// Whether the root frame ended in a revert that a `vm.expectRevert` settled, whose writes
+    /// Forge rolls back, also before it calls `failed()` under `legacy_assertions`.
     pub(crate) test_revert_expected: bool,
     /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
     /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
@@ -776,6 +779,8 @@ pub(crate) struct PathState {
     pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), StorageHook>,
     pub(crate) mapping_hook_keccak_preimages: HashMap<(Address, SymExpr), Arc<[SymExpr]>>,
     pub(crate) storage_hook_active: bool,
+    /// Whether the storage hook callback of the opcode at `pc` failed, which reverts this frame
+    /// with the callback's data in `return_data`.
     pub(crate) pending_storage_hook_revert: bool,
     /// Cheatcode writes that survive a revert of the frame that made them, as in Forge.
     pub(crate) persistent_writes: Vec<PersistentWrite>,
@@ -821,15 +826,13 @@ impl PathState {
             depth: 0,
             call_depth: 0,
             call_depth_base: 0,
-            origin: caller,
             origin_word,
             gas_price,
             ffi_enabled,
             block,
             frame,
             world: SymbolicWorld::default(),
-            prank: SymbolicPrank::default(),
-            root_pranks: HashMap::default(),
+            pranks: SymbolicPranks::default(),
             constraints: Vec::new(),
             witness: None,
             witness_preferences: Vec::new(),
@@ -852,6 +855,7 @@ impl PathState {
             first_reverted_callee: None,
             reverter: None,
             assertion_failed: false,
+            expected_revert_failed: false,
             test_revert_expected: false,
             state_snapshot_failure: false,
             skip_payloads: Vec::new(),
@@ -917,29 +921,7 @@ impl PathState {
         }
         self.persistent_accounts.extend(executor.persistent_accounts.iter().copied());
 
-        // Forge applies a `setUp` prank from the test frame, which is depth 1 in the inspector.
-        for prank in &executor.pranks {
-            if prank.depth != 1 || prank.delegate_call {
-                return Err(SymbolicError::Unsupported("symbolic prank inherited from setUp"));
-            }
-            let caller = (prank.new_caller, SymExpr::constant(cx, address_word(prank.new_caller)));
-            let origin = prank
-                .new_origin
-                .map(|origin| (origin, SymExpr::constant(cx, address_word(origin))));
-            // A run rooted at a handler parks the test contract's prank for that caller.
-            let slot = if prank.prank_caller == self.address {
-                &mut self.prank
-            } else {
-                self.root_pranks.entry(prank.prank_caller).or_default()
-            };
-            if prank.single_call {
-                slot.set_next(caller, origin);
-            } else {
-                slot.set_persistent(caller, origin);
-                // A `startPrank` that `setUp` already applied can be replaced.
-                slot.persistent_used = prank.used;
-            }
-        }
+        self.pranks = SymbolicPranks::from_executor(cx, executor)?;
         if let Some(accesses) = executor.accesses
             && (executor.recording_accesses || !accesses.reads.is_empty())
         {
@@ -1047,9 +1029,6 @@ impl PathState {
         let mut child = self.clone();
         child.call_depth += 1;
         child.frame = frame;
-        // A prank changes the call being entered; calls made by the callee use normal EVM caller
-        // semantics unless the callee sets its own prank.
-        child.prank = SymbolicPrank::default();
         child.loops = PathLoops::default();
         child.outer_expected_revert = self.outer_expected_revert || self.expected_revert.is_some();
         child.expected_revert = None;
@@ -1070,26 +1049,28 @@ impl PathState {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
     }
 
-    /// Returns the program counter with the return addresses on the stack, so an internal function
-    /// called from different sites does not count as one loop. Each address counts once, so the
-    /// return address a recursive call pushes again keeps the key and recursion stays bounded.
-    pub(crate) fn loop_key(&self, code: &SymCode) -> (usize, Vec<usize>) {
-        let mut return_pcs = Vec::new();
+    /// Returns the program counter and then the return addresses on the stack, so an internal
+    /// function called from different sites does not count as one loop. Each address counts once,
+    /// so the return address a recursive call pushes again keeps the key and recursion stays
+    /// bounded.
+    pub(crate) fn loop_key(&self, code: &SymCode) -> Vec<usize> {
+        let mut key = vec![self.pc];
         for pc in self
             .stack
             .iter()
             .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
             .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
         {
-            if !return_pcs.contains(&pc) {
-                return_pcs.push(pc);
+            if !key[1..].contains(&pc) {
+                key.push(pc);
             }
         }
-        (self.pc, return_pcs)
+        key
     }
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
         let mut child = self.child(frame);
+        child.frame.is_storage_hook = true;
         child.storage_hook_active = true;
         child.outer_expected_revert = false;
         child.recorded_logs = None;
@@ -1101,6 +1082,20 @@ impl PathState {
         child.function_mocks.clear();
         child.set_branch_target(None);
         child
+    }
+
+    /// Puts back the cheatcode state of `state`, the frame a storage hook callback interrupted,
+    /// that [`Self::storage_hook_child`] set aside. Like Forge, this drops what the callback did
+    /// to it.
+    pub(crate) fn restore_storage_hook_state(&mut self, state: &Self) {
+        self.recorded_logs = state.recorded_logs.clone();
+        self.recorded_logs_generation = state.recorded_logs_generation;
+        self.access_record = state.access_record.clone();
+        self.expected_emits = state.expected_emits.clone();
+        self.expected_calls = state.expected_calls.clone();
+        self.expected_creates = state.expected_creates.clone();
+        self.call_mocks = state.call_mocks.clone();
+        self.function_mocks = state.function_mocks.clone();
     }
 
     /// Loads a 32-byte word from memory, peeling top-level byte `Ite` guards already decided by
@@ -1369,13 +1364,6 @@ impl PathState {
         self.svm_returns = std::mem::take(&mut check.svm_returns);
         self.random_returns = std::mem::take(&mut check.random_returns);
         self.world.merge_check_metadata_from(&check.world);
-        self.take_storage_hooks(check);
-    }
-
-    fn take_storage_hooks(&mut self, other: &mut Self) {
-        self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
-        self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
-        self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
@@ -1386,12 +1374,12 @@ impl PathState {
         self.svm_returns = std::mem::take(&mut child.svm_returns);
         self.random_returns = std::mem::take(&mut child.random_returns);
         self.inherit_branch_target_progress(child);
-        self.take_storage_hooks(child);
         self.mapping_hook_keccak_preimages =
             std::mem::take(&mut child.mapping_hook_keccak_preimages);
         self.recorded_logs = child.recorded_logs.take();
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
+        self.expected_revert_failed |= child.expected_revert_failed;
         self.state_snapshot_failure |= child.state_snapshot_failure;
         self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
@@ -1403,6 +1391,7 @@ impl PathState {
     /// Takes the cheatcode state of `other`, which survives reverts and exceptional halts.
     fn take_inspector_state(&mut self, other: &mut Self) {
         self.reads_origin |= other.reads_origin;
+        self.pranks = std::mem::take(&mut other.pranks);
         self.reverter = other.reverter;
         self.access_record = other.access_record.take();
         self.block = other.block.clone();
@@ -1415,6 +1404,9 @@ impl PathState {
         self.expected_creates = std::mem::take(&mut other.expected_creates);
         self.call_mocks = std::mem::take(&mut other.call_mocks);
         self.function_mocks = std::mem::take(&mut other.function_mocks);
+        self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
+        self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
+        self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
     /// Drops logs recorded by a failed call that started with `len` logs in `generation`.
@@ -1439,6 +1431,10 @@ impl PathState {
     }
 
     pub(crate) fn take_reverted_top_level_effects(&mut self, mut reverted: Self) {
+        if reverted.returned_unmet {
+            *self = reverted;
+            return;
+        }
         let recorded_logs_len = self.recorded_logs.as_ref().map_or(0, Vec::len);
         let recorded_logs_generation = self.recorded_logs_generation;
         self.take_noncommitting_check_state(&mut reverted);
@@ -1453,15 +1449,7 @@ impl PathState {
         self.first_reverted_callee = reverted.first_reverted_callee;
         self.assertion_failed = reverted.assertion_failed;
         self.state_snapshot_failure = reverted.state_snapshot_failure;
-        self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
         self.expected_emits = reverted.expected_emits;
-        // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
-        // already parked in `reverted.root_pranks` under this frame's address.
-        self.root_pranks = reverted.root_pranks;
-        if reverted.prank.has_active() {
-            self.root_pranks.insert(reverted.frame.address, reverted.prank);
-        }
-        self.prank = self.root_pranks.remove(&self.frame.address).unwrap_or_default();
     }
 
     /// Returns whether a reverted top-level call that led from `before` to this state left
@@ -1474,14 +1462,14 @@ impl PathState {
             block,
             gas_price,
             world,
-            prank,
-            root_pranks,
+            pranks,
             recorded_logs,
             access_record,
             assertion_failed,
             state_snapshot_failure,
             expected_revert,
             assume_no_revert_next_call,
+            expected_emits,
             expected_calls,
             expected_creates,
             call_mocks,
@@ -1505,11 +1493,10 @@ impl PathState {
             random_returns: _,
             recorded_logs_generation: _,
             // A reverted call does not hand these on, or the next call starts without them.
-            expected_emits: _,
+            expected_revert_failed: _,
             depth: _,
             call_depth: _,
             call_depth_base: _,
-            origin: _,
             origin_word: _,
             ffi_enabled: _,
             frame: _,
@@ -1539,12 +1526,12 @@ impl PathState {
             || before.assume_no_revert_next_call.is_some()
             || block.changed_for_next_call(&before.block)
             || *gas_price != before.gas_price
-            || *prank != before.prank
-            || *root_pranks != before.root_pranks
+            || *pranks != before.pranks
             || *recorded_logs != before.recorded_logs
             || *access_record != before.access_record
             || *assertion_failed != before.assertion_failed
             || *state_snapshot_failure != before.state_snapshot_failure
+            || *expected_emits != before.expected_emits
             || *expected_calls != before.expected_calls
             || *expected_creates != before.expected_creates
             || *call_mocks != before.call_mocks
@@ -2216,12 +2203,8 @@ impl PathState {
             }
             self.world.settle_symbolic_address(&word, representative, to);
             let frame = &mut self.frame;
-            for frame_address in [
-                &mut frame.address,
-                &mut frame.storage_address,
-                &mut frame.caller,
-                &mut self.origin,
-            ] {
+            for frame_address in [&mut frame.address, &mut frame.storage_address, &mut frame.caller]
+            {
                 if *frame_address == representative {
                     *frame_address = account;
                 }
@@ -2444,46 +2427,180 @@ impl PathState {
         value
     }
 
-    /// Takes the caller, its word, and the origin for the next call or CREATE, which a prank
-    /// may set. Callers resolve prank aliases via [`Self::resolve_prank_addresses`] first; this
-    /// only refreshes any slot that path constraints fixed afterwards.
-    pub(crate) fn prank_for_next_call(
+    /// Returns the depth Forge gives the calls and CREATEs of this frame.
+    const fn next_call_depth(&self) -> usize {
+        self.call_depth + 1
+    }
+
+    /// Returns the condition under which a prank changes the next call or CREATE of this frame,
+    /// or `None` if no prank does.
+    ///
+    /// Like Forge, only the nearest prank at or above the depth of the call counts, and only if
+    /// the call's caller set it. A DELEGATECALL (`delegates`) keeps the caller of its frame. Below
+    /// its own depth, a prank sets nothing but the origin.
+    pub(crate) fn next_call_prank_condition(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> Option<SymBoolExpr> {
+        let depth = self.next_call_depth();
+        let prank = self.pranks.nearest(depth)?;
+        let changes_origin =
+            prank.new_origin.as_ref().is_some_and(|origin| !prank.used || origin != self.origin());
+        let caller = if delegates { &self.caller_word } else { &self.address_word };
+        (prank.depth == depth || changes_origin)
+            .then(|| SymBoolExpr::eq(cx, caller.clone(), prank.prank_caller.clone()))
+    }
+
+    /// Returns the prank that changes the next call or CREATE of this frame. Callers decide
+    /// [`Self::next_call_prank_condition`] first for a DELEGATECALL, whose caller can be any
+    /// pranked word. Otherwise the caller is an account with one address word, so a condition that
+    /// is still open compares two different accounts.
+    pub(crate) fn next_call_prank(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> Option<&SymbolicPrank> {
+        let condition = self.next_call_prank_condition(cx, delegates)?;
+        (self.constrained_bool(cx, &condition) == Some(true))
+            .then(|| self.pranks.nearest(self.next_call_depth()))
+            .flatten()
+    }
+
+    /// Returns the caller and origin words that a prank gives the next call or CREATE of this
+    /// frame.
+    pub(crate) fn next_call_prank_words(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> (Option<SymExpr>, Option<SymExpr>) {
+        let Some(prank) = self.next_call_prank(cx, delegates) else { return (None, None) };
+        let at_depth = prank.depth == self.next_call_depth();
+        (at_depth.then(|| prank.new_caller.1.clone()), prank.new_origin.clone())
+    }
+
+    /// Runs the next call or CREATE of this frame through the prank that changes it, and returns
+    /// its caller, the caller's word, and the pranks its callee sees. This frame keeps the pranks
+    /// as they are after a call without a callee. Callers resolve prank aliases via
+    /// [`Self::resolve_prank_addresses`] first; this only refreshes a caller that path constraints
+    /// fixed afterwards.
+    pub(crate) fn prank_next_call(
         &mut self,
         cx: &mut SymCx,
-    ) -> (Address, SymExpr, Option<(Address, SymExpr)>) {
-        self.refresh_fixed_prank_addresses(cx);
-        // Any root call ends an unused single-call prank at this depth, even when it was set by
-        // another handler in the same invariant sequence.
-        if self.call_depth == 0 {
-            self.root_pranks.retain(|_, prank| {
-                prank.next_caller = None;
-                prank.next_origin = None;
-                prank.has_active()
-            });
-        }
-        if let Some((caller, caller_word)) = self.prank.next_caller.take() {
-            (caller, caller_word, self.prank.next_origin.take())
+        delegates: bool,
+    ) -> (Address, SymExpr, SymbolicPranks) {
+        let depth = self.next_call_depth();
+        let (mut caller, mut caller_word) = if delegates {
+            (self.caller, self.caller_word.clone())
         } else {
-            match self.prank.persistent_caller.clone() {
-                Some((caller, caller_word)) => {
-                    self.prank.persistent_used = true;
-                    (caller, caller_word, self.prank.persistent_origin.clone())
-                }
-                None => {
-                    (self.address, self.address_word.clone(), self.prank.persistent_origin.clone())
-                }
+            (self.address, self.address_word.clone())
+        };
+        if let Some(prank) = self.next_call_prank(cx, delegates).cloned() {
+            if prank.depth == depth {
+                (caller, caller_word) = prank.new_caller.clone();
+                caller = self.fixed_prank_address(cx, &caller_word).unwrap_or(caller);
             }
+            if let Some(origin) = &prank.new_origin {
+                self.pranks.set_origin(&self.origin_word, origin.clone());
+            }
+            // Like Forge, a prank first used below its own depth is kept at the depth of that call
+            // too, where nothing but `vm.stopPrank` ends it.
+            if !prank.used {
+                self.pranks.by_depth.insert(depth, SymbolicPrank { used: true, ..prank });
+            }
+        }
+        let callee_pranks = self.pranks.clone();
+        self.end_call_prank();
+        (caller, caller_word, callee_pranks)
+    }
+
+    /// Runs the CREATE of a `vm.deployCode` through the pranks, like [`Self::prank_next_call`].
+    /// Forge applies and ends a prank for the cheatcode call and again for the CREATE, which runs
+    /// one depth below, where an earlier callee may have left another one.
+    pub(crate) fn prank_deploy_code(
+        &mut self,
+        cx: &mut SymCx,
+    ) -> (Address, SymExpr, SymbolicPranks) {
+        let (creator, creator_word, pranks) = self.prank_next_call(cx, false);
+        let address = std::mem::replace(&mut self.address, creator);
+        let address_word = std::mem::replace(&mut self.address_word, creator_word);
+        self.pranks = pranks;
+        self.call_depth += 1;
+        let next_call = self.prank_next_call(cx, false);
+        self.call_depth -= 1;
+        self.address = address;
+        self.address_word = address_word;
+        self.end_call_prank();
+        next_call
+    }
+
+    /// Ends the prank at the depth of the call or CREATE this frame made. Like Forge, it restores
+    /// the origin from when the prank was set, even if another account made the call.
+    pub(crate) fn end_call_prank(&mut self) {
+        let depth = self.next_call_depth();
+        let Some(prank) = self.pranks.nearest(depth).filter(|prank| prank.depth == depth) else {
+            return;
+        };
+        let single_call = prank.single_call;
+        let origin = prank.prank_origin.clone();
+        self.pranks.set_origin(&self.origin_word, origin);
+        if single_call {
+            self.pranks.by_depth.remove(&depth);
         }
     }
 
-    /// Returns Forge's error for a `vm.prank` or `vm.startPrank` (`persistent`) that would replace
-    /// an active prank. Like Forge, root frames share one prank slot, so a prank parked for another
-    /// root frame also blocks an overwrite.
-    pub(crate) fn prank_overwrite_error(&self, persistent: bool) -> Option<&'static str> {
-        let parked = self.root_pranks.values().filter(|_| self.call_depth == 0);
-        std::iter::once(&self.prank)
-            .chain(parked)
-            .find_map(|prank| prank.overwrite_error(persistent))
+    /// Returns Forge's error for a `vm.prank` (`single_call`) or `vm.startPrank` that would
+    /// replace the nearest prank, which can belong to a calling frame.
+    pub(crate) fn prank_overwrite_error(&self, single_call: bool) -> Option<&'static str> {
+        let prank = self.pranks.nearest(self.next_call_depth())?;
+        if !prank.used {
+            Some("cannot overwrite a prank until it is applied at least once")
+        } else if prank.single_call != single_call {
+            Some(
+                "cannot override an ongoing prank with a single vm.prank; use vm.startPrank to \
+                 override the current prank",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Sets a prank for the calls and CREATEs of this frame.
+    pub(crate) fn set_prank(
+        &mut self,
+        new_caller: (Address, SymExpr),
+        new_origin: Option<SymExpr>,
+        single_call: bool,
+    ) {
+        let depth = self.next_call_depth();
+        let prank = SymbolicPrank {
+            prank_caller: self.address_word.clone(),
+            prank_origin: self.origin().clone(),
+            new_caller,
+            new_origin,
+            depth,
+            single_call,
+            used: false,
+        };
+        self.pranks.by_depth.insert(depth, prank);
+    }
+
+    /// Removes the prank at the depth of this frame's calls. Like Forge, a calling frame's prank
+    /// stays.
+    pub(crate) fn stop_prank(&mut self) {
+        self.pranks.by_depth.remove(&self.next_call_depth());
+    }
+
+    /// Returns whether Forge's `always_use_create_2_factory` setting covers a CREATE2 of this
+    /// frame: one at the depth of the nearest prank, or without one, from a root frame.
+    pub(crate) fn uses_create2_factory(&self) -> bool {
+        let depth = self.next_call_depth();
+        self.pranks.nearest(depth).map_or(1, |prank| prank.depth) == depth
+    }
+
+    /// Returns the `tx.origin` that this frame reads.
+    pub(crate) fn origin(&self) -> &SymExpr {
+        self.pranks.origin_override.as_ref().unwrap_or(&self.origin_word)
     }
 
     /// Resolves a pranked address word to its concrete account or representative symbolic slot,
@@ -2528,25 +2645,6 @@ impl PathState {
             .or_else(|| self.world.resolve_address(word))
     }
 
-    /// Points each pranked caller and origin at the account the path fixed its word to since it
-    /// was resolved.
-    fn refresh_fixed_prank_addresses(&mut self, cx: &mut SymCx) {
-        let mut prank = std::mem::take(&mut self.prank);
-        for slot in [
-            &mut prank.next_caller,
-            &mut prank.next_origin,
-            &mut prank.persistent_caller,
-            &mut prank.persistent_origin,
-        ] {
-            if let Some((address, word)) = slot
-                && let Some(fixed) = self.fixed_prank_address(cx, word)
-            {
-                *address = fixed;
-            }
-        }
-        self.prank = prank;
-    }
-
     /// Resolves the pranked caller and origin accounts from their words again, so a word the
     /// path fixed after the prank, such as one the pranked call forked, names its account.
     ///
@@ -2560,51 +2658,54 @@ impl PathState {
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
+        delegates: bool,
         writes_caller: bool,
         writes_origin: bool,
     ) {
-        let mut prank = std::mem::take(&mut self.prank);
-        for (writes_account, slot) in [
-            (writes_caller, &mut prank.next_caller),
-            (writes_origin, &mut prank.next_origin),
-            (writes_caller, &mut prank.persistent_caller),
-            (writes_origin, &mut prank.persistent_origin),
-        ] {
-            let Some((address, word)) = slot else { continue };
-            if writes_account {
-                *address = self.alias_pranked_address(cx, executor, word.clone());
-            } else if let Some(fixed) = self.fixed_prank_address(cx, word) {
-                *address = fixed;
-            } else {
-                self.world.record_pranked_address(word.clone());
-                *address = word.representative_symbolic_address();
+        let (caller, origin) = self.next_call_prank_words(cx, delegates);
+        if let Some(word) = caller {
+            let address = self.resolve_pranked_word(cx, executor, word, writes_caller);
+            let depth = self.next_call_depth();
+            if let Some(prank) = self.pranks.by_depth.get_mut(&depth) {
+                prank.new_caller.0 = address;
             }
         }
-        self.prank = prank;
+        if let Some(word) = origin {
+            self.resolve_pranked_word(cx, executor, word, writes_origin);
+        }
     }
 
-    /// Returns the caller mode, sender, and origin of the nearest prank at or below this frame,
-    /// as Forge's `vm.readCallers` reports it.
-    pub(crate) fn callers(&self) -> Option<(U256, SymExpr, SymExpr)> {
-        let (mode, caller_word, origin) = if let Some((_, caller_word)) = &self.prank.next_caller {
-            (U256::from(3), caller_word, &self.prank.next_origin)
-        } else if let Some((_, caller_word)) = &self.prank.persistent_caller {
-            (U256::from(4), caller_word, &self.prank.persistent_origin)
+    fn resolve_pranked_word(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: SymExpr,
+        writes_account: bool,
+    ) -> Address {
+        if writes_account {
+            self.alias_pranked_address(cx, executor, word)
+        } else if let Some(fixed) = self.fixed_prank_address(cx, &word) {
+            fixed
         } else {
-            return self.prank.inherited.clone();
-        };
-        let origin_word = origin
-            .as_ref()
-            .map(|(_, origin_word)| origin_word.clone())
-            .unwrap_or_else(|| self.origin_word.clone());
-        Some((mode, caller_word.clone(), origin_word))
+            let address = word.representative_symbolic_address();
+            self.world.record_pranked_address(word);
+            address
+        }
     }
 
+    /// Returns the caller mode, sender, and origin of the nearest prank at or above this frame, as
+    /// Forge's `vm.readCallers` reports them.
     pub(crate) fn read_callers_words(&self, cx: &mut SymCx) -> Vec<SymExpr> {
-        let (mode, caller, origin) = self
-            .callers()
-            .unwrap_or_else(|| (U256::ZERO, self.origin_word.clone(), self.origin_word.clone()));
-        vec![SymExpr::constant(cx, mode), caller, origin]
+        let origin = self.origin();
+        let (mode, caller, origin) = match self.pranks.nearest(self.next_call_depth()) {
+            Some(prank) => (
+                if prank.single_call { 3 } else { 4 },
+                &prank.new_caller.1,
+                prank.new_origin.as_ref().unwrap_or(origin),
+            ),
+            None => (0, origin, origin),
+        };
+        vec![SymExpr::constant(cx, U256::from(mode)), caller.clone(), origin.clone()]
     }
 
     pub(crate) fn record_log(&mut self, log: SymbolicLog) {
@@ -2658,9 +2759,10 @@ impl PathState {
         false
     }
 
-    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet.
-    pub(crate) fn expected_emit_failed(&self) -> bool {
-        self.expected_emits.iter().any(|expected| expected.failed)
+    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet, or reverted without
+    /// matching its `vm.expectRevert`.
+    pub(crate) fn expectation_failed(&self) -> bool {
+        self.expected_revert_failed || self.expected_emits.iter().any(|expected| expected.failed)
     }
 
     /// Returns the index of the expectation that Forge's `observe_log` fills or checks with the
@@ -2675,11 +2777,17 @@ impl PathState {
         emits.iter().position(|expected| !expected.found && !expected.is_forbidden())
     }
 
-    pub(crate) fn expectations_satisfied(&self) -> bool {
-        self.expected_revert.is_none()
-            && self.expected_emits.iter().all(|expected| expected.found || expected.is_forbidden())
-            && self.expected_calls.iter().all(ExpectedCall::is_satisfied)
-            && self.expected_creates.is_empty()
+    /// Settles the expectations of a root call that ends without a revert and returns whether all
+    /// are met. Like Forge, unmet expectations fail the call and stay pending for the next one,
+    /// except a `vm.expectRevert`, which ends with the call.
+    pub(crate) fn settle_expectations(&mut self) -> bool {
+        if self.expected_revert.take().is_some()
+            || !self.expected_calls.iter().all(ExpectedCall::is_satisfied)
+        {
+            return false;
+        }
+        self.expected_emits.retain(|expected| !expected.found && !expected.is_forbidden());
+        self.expected_emits.is_empty() && self.expected_creates.is_empty()
     }
 
     /// Returns the condition for an expected call or a mock to apply to a call to `target` with
@@ -2826,9 +2934,9 @@ impl PathState {
         // Each account's balance and nonce writes are recorded again as one net change, so an
         // enclosing replay keeps this replay's saturation. A change that leaves the value as it is
         // matters only if an enclosing replay may set that value, which takes an absolute write or
-        // an earlier restore.
-        let restored_before =
-            self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
+        // an earlier restore. No replay encloses one in the root frame.
+        let restored_before = self.call_depth > 0
+            && self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
         for (address, writes) in balance_writes {
             let reverted = self.world.balance_word_for_address(cx, executor, address)?;
             let zero = SymExpr::zero(cx);
@@ -3070,6 +3178,17 @@ impl ExpectedRevert {
         self.remaining < self.count
     }
 
+    /// Returns whether a failure of the frame that set the expectation can meet it. Outside
+    /// internal `expectRevert` mode, Forge requires a deeper call to have run: "call didn't revert
+    /// at a lower depth than cheatcode call depth".
+    pub(crate) const fn accepts_own_frame(&self, executor: &ExecutorView<'_>) -> bool {
+        executor.internal_expect_revert || self.deeper_frame_ran || self.matched_any()
+    }
+
+    pub(crate) const fn has_reason(&self) -> bool {
+        !matches!(self.data, ExpectedRevertData::Any)
+    }
+
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
@@ -3275,12 +3394,13 @@ impl ExpectedCall {
         gas: &SymExpr,
         calldata: &SymCalldata,
     ) -> Result<Option<SymBoolExpr>, SymbolicError> {
-        if !self.value.is_none_or(|expected| value == Some(expected))
-            || !self.gas_matches(gas, value)?
-        {
+        if !self.value.is_none_or(|expected| value == Some(expected)) {
             return Ok(None);
         }
-        Ok(call_match_condition(cx, world, &self.callee, callee, &self.data, calldata))
+        // Only a call that may match needs its gas.
+        let condition = call_match_condition(cx, world, &self.callee, callee, &self.data, calldata)
+            .filter(|condition| condition.as_const() != Some(false));
+        Ok(if condition.is_some() && self.gas_matches(gas, value)? { condition } else { None })
     }
 
     fn gas_matches(&self, gas: &SymExpr, value: Option<U256>) -> Result<bool, SymbolicError> {
@@ -3295,12 +3415,10 @@ impl ExpectedCall {
             && self.min_gas.is_none_or(|expected| gas >= U256::from(expected)))
     }
 
+    /// Counts a matching call and returns whether an exact count still allows it.
     pub(crate) const fn observe(&mut self) -> bool {
-        if self.exact && self.observed >= self.expected {
-            return false;
-        }
         self.observed = self.observed.saturating_add(1);
-        true
+        !self.exact || self.observed <= self.expected
     }
 
     pub(crate) const fn is_satisfied(&self) -> bool {
@@ -3699,10 +3817,20 @@ pub(crate) struct CallFrame {
     pub(crate) callvalue: SymExpr,
     pub(crate) is_static: bool,
     pub(crate) is_constructor: bool,
+    /// Whether this is the frame of a storage hook callback itself, not of a call that it makes.
+    pub(crate) is_storage_hook: bool,
     pub(crate) calldata: SymCalldata,
     pub(crate) stack: SymStack,
     pub(crate) memory: SymMemory,
     pub(crate) return_data: SymReturnData,
+    /// The code that a mock of a root call runs instead of that of the target, which is empty when
+    /// the mock answers the call itself.
+    pub(crate) mocked_code: Option<SymCode>,
+    /// Whether a mock reverts the root call with `return_data`.
+    pub(crate) mock_reverts: bool,
+    /// Whether this root frame returned with an expectation unmet, for which Forge reverts the
+    /// call but keeps its writes.
+    pub(crate) returned_unmet: bool,
 }
 
 impl CallFrame {
@@ -3725,10 +3853,14 @@ impl CallFrame {
             callvalue,
             is_static,
             is_constructor: false,
+            is_storage_hook: false,
             calldata,
             stack: SymStack::default(),
             memory: SymMemory::default(),
             return_data: SymReturnData::empty(cx),
+            mocked_code: None,
+            mock_reverts: false,
+            returned_unmet: false,
         }
     }
 }
@@ -3739,11 +3871,12 @@ impl CallFrame {
 pub(crate) struct PathLoops {
     /// For each step after which more than one path went on, what these paths ran.
     pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
-    /// Backward jumps taken per [`PathState::loop_key`] of the destination.
-    pub(crate) jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
-    /// The step of the last visit per [`PathState::loop_key`] of a `JUMPDEST` and the number of
-    /// `forks` before it.
-    pub(crate) jumpdests: HashMap<(usize, Vec<usize>), (usize, usize)>,
+    /// Jumps that repeated a loop per [`PathState::loop_key`] of the destination.
+    pub(crate) jumps: HashMap<Vec<usize>, LoopJumps>,
+    /// The step at which the path first passed each `JUMPDEST` in the current iterations of its
+    /// loops and the number of `forks` before it, per [`PathState::loop_key`] and in the order it
+    /// passed them.
+    pub(crate) passed: IndexMap<Vec<usize>, (usize, usize)>,
     /// The last step at which the path took each arm of a `JUMPI`, by its program counter and
     /// whether it jumped, and the program counter of the arm. The step is zero for an arm that
     /// the path did not take.
@@ -3788,10 +3921,20 @@ impl PathLoops {
 /// What the paths that went on from a fork ran before their call ended.
 #[derive(Debug, Default)]
 pub(crate) struct ForkCoverage {
+    /// Number of the paths that are known to be feasible.
+    pub(crate) feasible: usize,
+    /// The constraints of each path whose feasibility the solver has not decided.
+    pub(crate) undecided: Vec<Vec<SymBoolExpr>>,
     /// Whether one of them completed the call without reverting.
     completed: bool,
     /// The last step at which one of them took each arm of a `JUMPI`.
     arms: HashMap<(usize, bool), usize>,
+}
+
+impl ForkCoverage {
+    pub(crate) fn new(feasible: usize, undecided: Vec<Vec<SymBoolExpr>>) -> Self {
+        Self { feasible, undecided, ..Default::default() }
+    }
 }
 
 /// A path that `symbolic.loop` dropped.
@@ -3818,105 +3961,87 @@ impl CutLoop {
     }
 }
 
-/// Backward jumps of a path to one destination.
+/// Jumps of a path that repeated one loop.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoopJumps {
     /// The step at which the path entered the loop.
     pub(crate) first_step: usize,
     pub(crate) total: u32,
-    /// Jumps that count against `symbolic.loop`.
-    pub(crate) count: u32,
-    /// Number of the path's `forks` at the last of them.
-    pub(crate) forks: usize,
+    /// The path's `forks` in each iteration that counts against `symbolic.loop`.
+    pub(crate) counted: Vec<Range<usize>>,
     /// Number of the path's `forks` at the first jump.
     pub(crate) first_forks: usize,
     /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.
     pub(crate) forks_past_bound: usize,
 }
 
+/// The pranks of a path, which its frames share, and the `tx.origin` they set.
+///
+/// Like Forge's, they survive the frame and the root call that set them, and reverts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SymbolicPrank {
-    next_caller: Option<(Address, SymExpr)>,
-    next_origin: Option<(Address, SymExpr)>,
-    persistent_caller: Option<(Address, SymExpr)>,
-    persistent_origin: Option<(Address, SymExpr)>,
-    /// Whether a call used the `vm.startPrank` caller.
-    persistent_used: bool,
-    /// The caller mode, sender, and origin a caller frame's prank gave this frame. It does not
-    /// apply to calls this frame makes, but `vm.readCallers` reports it.
-    pub(crate) inherited: Option<(U256, SymExpr, SymExpr)>,
+pub(crate) struct SymbolicPranks {
+    /// Pranks by the depth of the calls they were set for, or first used by.
+    by_depth: BTreeMap<usize, SymbolicPrank>,
+    /// The `tx.origin` that replaces the one of the running transaction.
+    pub(crate) origin_override: Option<SymExpr>,
 }
 
-impl SymbolicPrank {
-    pub(crate) fn set_next(
-        &mut self,
-        caller: (Address, SymExpr),
-        origin: Option<(Address, SymExpr)>,
-    ) {
-        self.next_caller = Some(caller);
-        self.next_origin = origin;
-    }
-
-    pub(crate) fn set_persistent(
-        &mut self,
-        caller: (Address, SymExpr),
-        origin: Option<(Address, SymExpr)>,
-    ) {
-        self.persistent_caller = Some(caller);
-        self.persistent_origin = origin;
-        self.persistent_used = false;
-    }
-
-    /// Returns Forge's error for a `vm.prank` or `vm.startPrank` (`persistent`) that would
-    /// replace the active prank.
-    pub(crate) const fn overwrite_error(&self, persistent: bool) -> Option<&'static str> {
-        if self.next_caller.is_some() || (self.persistent_caller.is_some() && !self.persistent_used)
-        {
-            Some("cannot overwrite a prank until it is applied at least once")
-        } else if self.persistent_caller.is_some() && !persistent {
-            Some(
-                "cannot override an ongoing prank with a single vm.prank; use vm.startPrank to \
-                 override the current prank",
-            )
-        } else {
-            None
+impl SymbolicPranks {
+    /// Returns the pranks that `setUp` left behind.
+    pub(crate) fn from_executor(
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<Self, SymbolicError> {
+        if executor.pranks.values().any(|prank| prank.delegate_call) {
+            return Err(SymbolicError::Unsupported(
+                "symbolic delegatecall prank inherited from setUp",
+            ));
         }
+        let mut word = |address| SymExpr::constant(cx, address_word(address));
+        let by_depth = executor
+            .pranks
+            .iter()
+            .map(|(&depth, prank)| {
+                let prank = SymbolicPrank {
+                    prank_caller: word(prank.prank_caller),
+                    prank_origin: word(prank.prank_origin),
+                    new_caller: (prank.new_caller, word(prank.new_caller)),
+                    new_origin: prank.new_origin.map(&mut word),
+                    depth: prank.depth,
+                    single_call: prank.single_call,
+                    used: prank.used,
+                };
+                (depth, prank)
+            })
+            .collect();
+        Ok(Self { by_depth, origin_override: executor.origin_override.map(word) })
     }
 
-    /// Ends this frame's prank. Like Forge, a caller frame's prank stays visible.
-    pub(crate) fn stop(&mut self) {
-        *self = Self { inherited: self.inherited.take(), ..Self::default() };
+    /// Returns the prank Forge finds for a call at `depth`: the last one at or above it.
+    fn nearest(&self, depth: usize) -> Option<&SymbolicPrank> {
+        self.by_depth.range(..=depth).next_back().map(|(_, prank)| prank)
     }
 
-    pub(crate) const fn has_active(&self) -> bool {
-        self.next_caller.is_some()
-            || self.next_origin.is_some()
-            || self.persistent_caller.is_some()
-            || self.persistent_origin.is_some()
+    fn set_origin(&mut self, transaction_origin: &SymExpr, origin: SymExpr) {
+        self.origin_override = (origin != *transaction_origin).then_some(origin);
     }
+}
 
-    /// Returns the caller words of this prank.
-    pub(crate) fn caller_words(&self) -> impl Iterator<Item = &SymExpr> {
-        [&self.next_caller, &self.persistent_caller].into_iter().flatten().map(|(_, word)| word)
-    }
-
-    /// Returns the origin words of this prank.
-    pub(crate) fn origin_words(&self) -> impl Iterator<Item = &SymExpr> {
-        [&self.next_origin, &self.persistent_origin].into_iter().flatten().map(|(_, word)| word)
-    }
-
-    /// Returns the caller and origin words of this prank.
-    pub(crate) fn words(&self) -> impl Iterator<Item = &SymExpr> {
-        [&self.next_caller, &self.next_origin, &self.persistent_caller, &self.persistent_origin]
-            .into_iter()
-            .flatten()
-            .map(|(_, word)| word)
-    }
-
-    /// Returns whether this prank names `expr` as a caller or origin word.
-    pub(crate) fn mentions_address(&self, expr: &SymExpr) -> bool {
-        self.words().any(|word| word == expr || expr.symbolic_address_equivalent(word))
-    }
+/// Forge's `Prank`, with the words of its accounts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SymbolicPrank {
+    /// The account that set the prank, whose calls it changes.
+    prank_caller: SymExpr,
+    /// The `tx.origin` when the prank was set.
+    prank_origin: SymExpr,
+    new_caller: (Address, SymExpr),
+    new_origin: Option<SymExpr>,
+    /// The depth of the calls and CREATEs of the frame that set the prank.
+    depth: usize,
+    /// Whether the prank is a `vm.prank` rather than a `vm.startPrank`.
+    single_call: bool,
+    /// Whether a call or CREATE used the prank.
+    used: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3983,12 +4108,19 @@ pub(crate) struct SymbolicWorldState {
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
     arbitrary_storage_accounts: HashMap<Address, bool>,
+    /// The members of `arbitrary_storage_accounts` that the run marked with
+    /// `vm.setArbitraryStorage`. Like the rest of Forge's cheatcode state, the marks stay across
+    /// reverts.
+    arbitrary_storage_test_accounts: HashSet<Address>,
     arbitrary_storage_copies: HashMap<Address, Address>,
     arbitrary_storage_all: bool,
     zero_init_symbolic_storage: bool,
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
+    /// Accounts with a base read whose symbol a later draw of arbitrary storage would share. A
+    /// revert keeps them, since a local may still hold the value.
+    symbolic_base_read_accounts: HashSet<Address>,
     /// Equivalence-checking account mode: accounts that are not created here and have no known
     /// code — including Foundry's harness addresses (`CHEATCODE_ADDRESS`,
     /// `SYMBOLIC_VM_COMPAT_ADDRESS`, and `HARDHAT_CONSOLE_ADDRESS`) — are treated as ordinary
@@ -4052,9 +4184,10 @@ pub(crate) struct SymbolicWorldState {
     /// reverts. Storage with `overwrite` draws again only where none is cached, and a read of a
     /// copy only saves its draw in the source where none is.
     cached_slots: Vec<StorageMark>,
-    /// Slots that were read or written, with the last [`SymbolicWorld::transaction`] that did.
-    /// Like in Forge's journal, they stay loaded when a call of that transaction reverts.
-    loaded_slots: Vec<(Address, SymExpr, u64)>,
+    /// Slots that were read or written, with the last [`SymbolicWorld::transaction`] that did, or
+    /// `None` where it had created the account, which then holds no older storage. Like in Forge's
+    /// journal, they stay loaded when a call of that transaction reverts.
+    loaded_slots: Vec<(Address, SymExpr, Option<u64>)>,
     /// Counts the journal states that reverts, transactions, and resets of arbitrary storage
     /// start, so reads of untracked journal values in different states use different symbols.
     journal_generation: u64,
@@ -4063,6 +4196,9 @@ pub(crate) struct SymbolicWorldState {
     /// contract where the world cannot clear the ring as Forge does. Reverts and snapshot restores
     /// clear it with the rest of the world.
     eip2935_history_unknown: bool,
+    /// Set once the run cooled storage slots, also in code that reverted. Forge draws for a cold
+    /// slot even where a write left it at zero.
+    cooled_slots: bool,
 }
 
 /// Storage slots that a condition on their reads covers.
@@ -4474,7 +4610,7 @@ impl SymbolicWorld {
     /// Starts a transaction, for which every storage write so far is committed state.
     fn start_transaction(&mut self) {
         let writes = self.storage.iter().chain(&self.drawn_slots).map(|write| write.transaction);
-        let loads = self.loaded_slots.iter().map(|(.., transaction)| *transaction);
+        let loads = self.loaded_slots.iter().filter_map(|(.., transaction)| *transaction);
         self.transaction = writes.chain(loads).fold(self.transaction, u64::max) + 1;
     }
 
@@ -4579,7 +4715,12 @@ impl SymbolicWorld {
         }
         Ok(assignments
             .into_iter()
-            .map(|((address, slot), value)| SymbolicStorageAssignment { address, slot, value })
+            .map(|((address, slot), value)| SymbolicStorageAssignment {
+                address,
+                slot,
+                value,
+                marked_in_test: self.arbitrary_storage_test_accounts.contains(&address),
+            })
             .collect())
     }
 
@@ -4849,7 +4990,7 @@ impl SymbolicWorld {
         // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
         // So are ones with storage that this transaction loaded, which a contract created there
         // keeps.
-        let loaded = self.loaded_slots.iter().filter(|(.., by)| *by >= self.transaction);
+        let loaded = self.loaded_slots.iter().filter(|(.., by)| *by >= Some(self.transaction));
         let mut candidates = self
             .created_accounts
             .iter()
@@ -5005,6 +5146,8 @@ impl SymbolicWorld {
         move_account_entry(&mut state.code_cache, representative, to);
         move_account_entry(&mut state.nonces, representative, to);
         move_account_entry(&mut state.arbitrary_storage_accounts, representative, to);
+        move_account_member(&mut state.arbitrary_storage_test_accounts, representative, to);
+        move_account_member(&mut state.symbolic_base_read_accounts, representative, to);
         move_account_entry(&mut state.arbitrary_storage_copies, representative, to);
         for source in state.arbitrary_storage_copies.values_mut() {
             if *source == representative
@@ -5304,6 +5447,7 @@ impl SymbolicWorld {
             destroyed_accounts,
             pending_selfdestructs,
             arbitrary_storage_accounts,
+            arbitrary_storage_test_accounts,
             arbitrary_storage_copies,
             arbitrary_storage_all,
             explicit_slots,
@@ -5311,6 +5455,7 @@ impl SymbolicWorld {
             drawn_slots,
             cached_slots,
             eip2935_history_unknown,
+            cooled_slots,
             // The next call starts without them.
             loaded_slots: _,
             // Only equivalence checks use these.
@@ -5324,6 +5469,7 @@ impl SymbolicWorld {
             state_reads: _,
             code_write_history: _,
             symbolic_key_base_reads: _,
+            symbolic_base_read_accounts: _,
             symbolic_code_accounts: _,
             symbolic_codehash_accounts: _,
             unknown_account_changes: _,
@@ -5354,6 +5500,7 @@ impl SymbolicWorld {
             || *destroyed_accounts != before.destroyed_accounts
             || *pending_selfdestructs != before.pending_selfdestructs
             || *arbitrary_storage_accounts != before.arbitrary_storage_accounts
+            || *arbitrary_storage_test_accounts != before.arbitrary_storage_test_accounts
             || *arbitrary_storage_copies != before.arbitrary_storage_copies
             || *arbitrary_storage_all != before.arbitrary_storage_all
             || *explicit_slots != before.explicit_slots
@@ -5361,6 +5508,7 @@ impl SymbolicWorld {
             || *drawn_slots != before.drawn_slots
             || *cached_slots != before.cached_slots
             || *eip2935_history_unknown != before.eip2935_history_unknown
+            || *cooled_slots != before.cooled_slots
     }
 
     /// Returns whether `id` is a snapshot the backend held when the run started.
@@ -5404,9 +5552,11 @@ impl SymbolicWorld {
             SymExpr::get_var(cx, name)
         };
         let value = self.select_cached_slots(cx, executor, address, key, value);
-        Arc::make_mut(&mut self.state)
-            .symbolic_key_base_reads
-            .insert((address, key.clone()), value.clone());
+        let state = Arc::make_mut(&mut self.state);
+        state.symbolic_key_base_reads.insert((address, key.clone()), value.clone());
+        if !state.zero_init_symbolic_storage {
+            state.symbolic_base_read_accounts.insert(address);
+        }
         Ok(value)
     }
 
@@ -5435,8 +5585,8 @@ impl SymbolicWorld {
         let read_key = slot.map_or_else(|| key.clone(), |slot| SymExpr::constant(cx, slot));
         // `vm.load` draws only for a cold zero slot, also with `overwrite`.
         let overwrite = account_overwrite == Some(true) && !cheatcode;
-        // Forge draws nothing for a slot that held a value before the run, except with
-        // `overwrite`, whose draws the journal then holds there instead.
+        // Forge draws nothing for a slot that held a value before the run and that no write
+        // cleared, except with `overwrite`, whose draws the journal then holds there instead.
         if let Some(slot) = slot
             && account_overwrite != Some(true)
             && !self.arbitrary_storage_all
@@ -5445,13 +5595,18 @@ impl SymbolicWorld {
             let concrete = executor.backend.storage(address, slot)?;
             if !concrete.is_zero() {
                 let value = SymExpr::constant(cx, concrete);
-                return Ok(Some(StorageWrite::select_from(
-                    cx,
-                    &self.storage,
-                    address,
-                    read_key,
-                    value,
-                )));
+                let value =
+                    StorageWrite::select_from(cx, &self.storage, address, read_key.clone(), value);
+                if account_overwrite.is_none() || self.untracked_value.is_some() {
+                    return Ok(Some(value));
+                }
+                let redraws = self.redraw_condition(cx, executor, address, &read_key)?;
+                if redraws.as_const() == Some(false) {
+                    return Ok(Some(value));
+                }
+                let drawn = self.drawn_storage_word(cx, address, address, key, Some(slot));
+                self.cache_draw(cx, address, read_key.clone(), redraws.clone());
+                return Ok(Some(self.redraw(cx, address, read_key, redraws, drawn, value)));
             }
         }
         let owner = copied_source.unwrap_or(address);
@@ -5504,8 +5659,9 @@ impl SymbolicWorld {
             let value =
                 StorageWrite::select_from(cx, &self.storage, address, read_key.clone(), base);
             let draws = SymBoolExpr::or(cx, vec![explicit, untracked]).not(cx);
-            self.save_draw(cx, address, read_key, drawn, draws);
-            return Ok(Some(value));
+            self.save_draw(cx, address, read_key.clone(), drawn.clone(), draws);
+            let redraws = self.redraw_condition(cx, executor, address, &read_key)?;
+            return Ok(Some(self.redraw(cx, address, read_key, redraws, drawn, value)));
         }
         // Which slots are cached decides what later reads draw and save, so this read needs the
         // exact condition under which Forge draws: a cold zero slot that is not explicit. Slots
@@ -5548,7 +5704,7 @@ impl SymbolicWorld {
         };
         let mut value =
             StorageWrite::select_from(cx, &self.storage, address, read_key.clone(), base);
-        // A slot that a write of this world covers is warm, so Forge draws nothing for it.
+        // Below a write of this world, Forge draws nothing.
         let written = self.storage_write_condition(cx, address, &read_key);
         let unwritten = written.clone().not(cx);
         let draws = SymBoolExpr::and(cx, vec![base_draws.clone(), unwritten]);
@@ -5562,11 +5718,7 @@ impl SymbolicWorld {
             let draws = SymBoolExpr::and(cx, vec![not_explicit, zero_draws]);
             // Where the draw lands on a write that left zero, it replaces that write.
             let redraws = SymBoolExpr::and(cx, vec![draws.clone(), written]);
-            value = SymExpr::ite(cx, redraws.clone(), drawn.clone(), value);
-            let redraws = self.under_account_guard(cx, redraws);
-            if redraws.as_const() != Some(false) {
-                self.guarded_sstore(address, read_key.clone(), drawn.clone(), redraws);
-            }
+            value = self.redraw(cx, address, read_key.clone(), redraws, drawn.clone(), value);
             let source_saves = SymBoolExpr::and(cx, vec![draws.clone(), uncached]);
             let source_saves = self.under_account_guard(cx, source_saves);
             if source_saves.as_const() != Some(false) {
@@ -5576,6 +5728,13 @@ impl SymbolicWorld {
             self.cache_draw(cx, owner, read_key, draws);
             return Ok(Some(value));
         }
+        let mut redraws = self.redraw_condition(cx, executor, address, &read_key)?;
+        if overwrite {
+            // Where no value is cached, the read draws below whatever the slot holds.
+            let cached = uncached.clone().not(cx);
+            redraws = SymBoolExpr::and(cx, vec![redraws, cached]);
+        }
+        value = self.redraw(cx, address, read_key.clone(), redraws.clone(), drawn.clone(), value);
         let (saves, cache) = if overwrite {
             // With `overwrite`, Forge draws for a slot without a cached value even where it holds
             // a value, such as one a write left, and saves the draw over it. The draw replaces
@@ -5591,11 +5750,80 @@ impl SymbolicWorld {
             // Where a value is cached, the read caches nothing new.
             (SymBoolExpr::or(cx, vec![base_draws, overwrites]), not_explicit)
         } else {
-            (base_draws, draws)
+            (base_draws, SymBoolExpr::or(cx, vec![draws, redraws]))
         };
         self.save_draw(cx, address, read_key.clone(), drawn, saves);
         self.cache_draw(cx, owner, read_key, cache);
         Ok(Some(value))
+    }
+
+    /// Returns where a read of `key` of `address` draws over a write of this world without
+    /// `overwrite`. Forge draws for a cold slot that holds zero, and each transaction, such as an
+    /// isolated call, finds the slots that only earlier ones wrote cold. Storage that the SVM
+    /// helpers made arbitrary keeps every write.
+    fn redraw_condition(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        key: &SymExpr,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        let mut redraws = SymBoolExpr::constant(cx, false);
+        if !self.arbitrary_storage_test_accounts.contains(&address)
+            && !executor.arbitrary_storage_targets.iter().any(|(target, _)| *target == address)
+        {
+            return Ok(redraws);
+        }
+        for write in self.storage.iter().filter(|write| write.address == address) {
+            let earlier = write.transaction < self.transaction;
+            if !earlier && redraws.as_const() == Some(false) {
+                continue;
+            }
+            let mut covers = key.storage_key_eq(cx, &write.key);
+            if let Some(guard) = &write.guard {
+                covers = SymBoolExpr::and(cx, vec![guard.clone(), covers]);
+            }
+            let uncovered = covers.clone().not(cx);
+            redraws = SymBoolExpr::and(cx, vec![uncovered, redraws]);
+            if earlier {
+                let zero = SymExpr::zero(cx);
+                let holds_zero = SymBoolExpr::eq(cx, write.value.clone(), zero);
+                let left_zero = SymBoolExpr::and(cx, vec![covers, holds_zero]);
+                redraws = SymBoolExpr::or(cx, vec![redraws, left_zero]);
+            }
+        }
+        if redraws.as_const() == Some(false) {
+            return Ok(redraws);
+        }
+        let not_explicit = StorageMark::covers(cx, &self.explicit_slots, address, key).not(cx);
+        let redraws = SymBoolExpr::and(cx, vec![not_explicit, redraws]);
+        let untracked = StorageMark::covers(cx, &self.untracked_slots, address, key);
+        if SymBoolExpr::and(cx, vec![untracked, redraws.clone()]).as_const() != Some(false) {
+            return Err(SymbolicError::Unsupported(
+                "symbolic read of warmed arbitrary storage that a write may have left at zero not \
+                 modeled",
+            ));
+        }
+        Ok(redraws)
+    }
+
+    /// Returns the value of a read of `key` of `address` that draws `drawn` where `redraws` holds
+    /// and finds `value` elsewhere. Like Forge, saves the draw over the write that it replaces.
+    fn redraw(
+        &mut self,
+        cx: &mut SymCx,
+        address: Address,
+        key: SymExpr,
+        redraws: SymBoolExpr,
+        drawn: SymExpr,
+        value: SymExpr,
+    ) -> SymExpr {
+        let value = SymExpr::ite(cx, redraws.clone(), drawn.clone(), value);
+        let redraws = self.under_account_guard(cx, redraws);
+        if redraws.as_const() != Some(false) {
+            self.guarded_sstore(address, key, drawn, redraws);
+        }
+        value
     }
 
     /// Returns the value arbitrary storage draws at `key` of `address`, whose cache `owner`
@@ -5711,8 +5939,7 @@ impl SymbolicWorld {
         }
     }
 
-    /// Returns where a write of this world covers `key` of `address`. Such a slot is warm, so
-    /// Forge draws no value for it without `overwrite`.
+    /// Returns where a write of this world covers `key` of `address`.
     fn storage_write_condition(
         &self,
         cx: &mut SymCx,
@@ -5855,13 +6082,18 @@ impl SymbolicWorld {
         }
     }
 
-    /// Records that the running transaction loaded `slot` of `address`, unless it created that
-    /// account, which then holds no older storage.
+    /// Records that the running transaction loaded `slot` of `address`.
     fn record_loaded_slot(&mut self, address: Address, slot: &SymExpr) {
-        if self.current_transaction_created_accounts.contains(&address) {
-            return;
-        }
-        let transaction = self.transaction;
+        let created = self.current_transaction_created_accounts.contains(&address);
+        self.record_loaded_slot_by(address, slot, (!created).then_some(self.transaction));
+    }
+
+    fn record_loaded_slot_by(
+        &mut self,
+        address: Address,
+        slot: &SymExpr,
+        transaction: Option<u64>,
+    ) {
         let loaded = self
             .loaded_slots
             .iter()
@@ -5886,7 +6118,7 @@ impl SymbolicWorld {
         let slots = self
             .loaded_slots
             .iter()
-            .filter(|(account, _, by)| *account == address && *by >= self.transaction)
+            .filter(|(account, _, by)| *account == address && *by >= Some(self.transaction))
             .map(|(_, slot, _)| slot.clone())
             .collect::<Vec<_>>();
         slots
@@ -5928,6 +6160,61 @@ impl SymbolicWorld {
         self.enable_arbitrary_storage(address, false);
     }
 
+    /// Makes the storage of `address` arbitrary as `vm.setArbitraryStorage` does, or returns
+    /// `false` where this world cannot tell which slots Forge draws for: Forge forgets the values
+    /// it drew for the account before, and draws where a cooled slot holds zero. The value of an
+    /// earlier read at a symbolic key has the symbol that a draw would get.
+    pub(crate) fn mark_arbitrary_storage(&mut self, address: Address, overwrite: bool) -> bool {
+        if self.may_have_arbitrary_storage(address)
+            || self.symbolic_base_read_accounts.contains(&address)
+            || self.cooled_slots
+        {
+            return false;
+        }
+        self.insert_test_arbitrary_storage(address, overwrite);
+        true
+    }
+
+    fn insert_test_arbitrary_storage(&mut self, address: Address, overwrite: bool) {
+        // Forge draws nothing for a slot that is still warm from an earlier access, except for an
+        // `SLOAD` with `overwrite`. A write of this world already gives the slot its value, but
+        // where a transaction that has not ended only loaded the slot after it, the slot may be
+        // warm there or cold again after a revert.
+        let transactions = [Some(self.transaction), self.caller_transaction];
+        let warm = self
+            .loaded_slots
+            .iter()
+            .filter(|(account, slot, loaded)| {
+                if *account != address {
+                    return false;
+                }
+                let write = self.storage.iter().rev().find(|write| {
+                    write.address == address && write.guard.is_none() && write.key == *slot
+                });
+                write.is_none_or(|write| {
+                    transactions.iter().flatten().any(|transaction| {
+                        write.transaction < *transaction
+                            && loaded.is_none_or(|loaded| loaded >= *transaction)
+                    })
+                })
+            })
+            .map(|(_, slot, _)| slot.clone())
+            .collect::<Vec<_>>();
+        for slot in warm {
+            self.mark_untracked_slot(address, slot);
+        }
+        self.enable_arbitrary_storage(address, overwrite);
+        let state = Arc::make_mut(&mut self.state);
+        state.arbitrary_storage_test_accounts.insert(address);
+        // Forge no longer treats the slots that `vm.store` wrote before as explicit.
+        state.explicit_slots.retain(|mark| mark.address != address);
+    }
+
+    /// Records that a cheatcode cooled storage slots.
+    pub(crate) fn mark_cooled_slots(&mut self) {
+        Arc::make_mut(&mut self.state).cooled_slots = true;
+    }
+
     /// Returns whether a storage read of `address` may draw an arbitrary value.
     pub(crate) fn may_have_arbitrary_storage(&self, address: Address) -> bool {
         self.arbitrary_storage_all
@@ -5950,10 +6237,25 @@ impl SymbolicWorld {
         }
     }
 
-    /// Keeps the first concrete slot reads, the explicit and untracked slots, and the cached
-    /// slots of `other`, a world a revert discarded. Forge keeps the values those reads drew
-    /// cached and the explicit slots marked, but drops the draws the reads saved in its journal.
+    /// Keeps the first concrete slot reads, the explicit and untracked slots, the cached slots,
+    /// and the accounts that `vm.setArbitraryStorage` marked or that were read at symbolic keys in
+    /// `other`, a world a revert discarded. Forge keeps the values those reads drew cached and the
+    /// explicit slots marked, but drops the draws the reads saved in its journal.
     fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
+        if other.cooled_slots && !self.cooled_slots {
+            self.mark_cooled_slots();
+        }
+        for address in &other.arbitrary_storage_test_accounts {
+            if !self.arbitrary_storage_test_accounts.contains(address) {
+                let overwrite = other.arbitrary_storage_accounts[address];
+                self.insert_test_arbitrary_storage(*address, overwrite);
+            }
+        }
+        for address in &other.symbolic_base_read_accounts {
+            if !self.symbolic_base_read_accounts.contains(address) {
+                Arc::make_mut(&mut self.state).symbolic_base_read_accounts.insert(*address);
+            }
+        }
         let untracked_journal =
             !self.untracked_slots.is_empty() || !other.untracked_slots.is_empty();
         // A settled alias moves or drops slots, so an equal count does not mean the same slots.
@@ -6052,13 +6354,15 @@ impl SymbolicWorld {
                 self.record_replay_symbolic_storage_key(*symbol, *address, key);
             }
         }
+        // Slots that only the reverted call loaded are cold again, so Forge draws for them in
+        // storage that the call made arbitrary. Record their loads after its marks.
+        self.keep_concrete_slot_symbols_from(&other.state);
         // What a reverted call loaded as its own transaction does not count for this one.
         for (address, slot, transaction) in &other.loaded_slots {
-            if *transaction == self.transaction {
-                self.record_loaded_slot(*address, slot);
+            if transaction.is_none_or(|transaction| transaction == self.transaction) {
+                self.record_loaded_slot_by(*address, slot, *transaction);
             }
         }
-        self.keep_concrete_slot_symbols_from(&other.state);
         for (word, account) in &other.symbolic_code_accounts {
             self.record_symbolic_code_account(word.clone(), *account);
         }
