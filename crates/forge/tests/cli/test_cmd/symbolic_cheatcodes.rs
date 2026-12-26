@@ -10229,6 +10229,17 @@ contract FailingStorageHooksTest is Test {
         }
     }
 
+    function checkCallbackSymbolicError(uint256 newValue) public {
+        vm.assume(newValue <= 6);
+        vm.registerSstoreHook(address(target), this.onStoreExpectSymbolicRevert.selector);
+        target.store(newValue);
+    }
+
+    function checkCaughtCallbackSymbolicError(uint256 newValue) public {
+        vm.registerSstoreHook(address(target), this.onStoreExpectSymbolicRevert.selector);
+        try target.store(newValue) {} catch {}
+    }
+
     // The error of the mismatch depends on the value and is not modeled, but the test still fails
     // for the values with which the callback succeeds.
     function checkExpectedCallbackError(uint256 newValue) public {
@@ -10410,11 +10421,13 @@ Suite result: ok. 17 passed; 0 failed; 0 skipped; [ELAPSED]
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 12 tests for test/StorageHooks.t.sol:FailingStorageHooksTest
+Ran 14 tests for test/StorageHooks.t.sol:FailingStorageHooksTest
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackAssumeNoRevert(uint256) ([METRICS])
 [FAIL: Error != expected error: Error != expected error: actual != expected != EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackErrorData(uint256) ([METRICS])
 [FAIL: Error != expected error: actual != expected; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackExpectRevertMismatch(uint256) ([METRICS])
+[FAIL: Error != expected error: Failed(6) != expected; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[6]] checkCallbackSymbolicError(uint256) ([METRICS])
 [PASS] checkCaughtCallbackError(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode error in a storage hook] checkCaughtCallbackSymbolicError(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCheatcodeStateSurvivesCallbackRevert(uint256) ([METRICS])
 [FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[0]] checkExpectedCallbackError(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode error in a storage hook] checkExpectedNestedCallbackError(uint256) ([METRICS])
@@ -10423,7 +10436,7 @@ Ran 12 tests for test/StorageHooks.t.sol:FailingStorageHooksTest
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkRootLoad(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[7, 5]] checkRootMappingStore(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkRootStore(uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 11 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 13 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
