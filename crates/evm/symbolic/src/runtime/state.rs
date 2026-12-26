@@ -1481,6 +1481,102 @@ impl PathState {
         self.prank = self.root_pranks.remove(&self.frame.address).unwrap_or_default();
     }
 
+    /// Returns whether a reverted top-level call that led from `before` to this state left
+    /// anything behind that a later call or check can observe.
+    ///
+    /// If not, a concrete sequence reaches the same state without the call, so whatever can follow
+    /// here can also follow `before`. All fields are listed, so that a new one has to be sorted in.
+    pub(crate) fn reverted_call_changed_state(&self, before: &Self) -> bool {
+        let Self {
+            block,
+            gas_price,
+            world,
+            prank,
+            root_pranks,
+            recorded_logs,
+            access_record,
+            assertion_failed,
+            state_snapshot_failure,
+            expected_revert,
+            assume_no_revert_next_call,
+            expected_calls,
+            expected_creates,
+            call_mocks,
+            function_mocks,
+            persistent_accounts,
+            wallets,
+            labels,
+            symbolic_labels,
+            storage_load_hooks,
+            storage_store_hooks,
+            mapping_storage_store_hooks,
+            // Only matter to an expectation that is pending, which counts as a change below.
+            first_failed_callee: _,
+            first_reverted_callee: _,
+            // Conditions of the path, and values that are free to differ in every call.
+            constraints: _,
+            witness: _,
+            witness_preferences: _,
+            next_symbol: _,
+            svm_returns: _,
+            random_returns: _,
+            recorded_logs_generation: _,
+            // A reverted call does not hand these on, or the next call starts without them.
+            expected_emits: _,
+            expected_revert_failed: _,
+            depth: _,
+            call_depth: _,
+            call_depth_base: _,
+            origin: _,
+            origin_word: _,
+            ffi_enabled: _,
+            frame: _,
+            root_calldata: _,
+            invariant_predicate: _,
+            corpus_seed_models: _,
+            branch_target: _,
+            branch_target_reached: _,
+            needs_feasibility_check: _,
+            loops: _,
+            outer_expected_revert: _,
+            test_revert_expected: _,
+            skip_payloads: _,
+            memory_halt_pc: _,
+            mapping_hook_keccak_preimages: _,
+            storage_hook_active: _,
+            pending_storage_hook_revert: _,
+            persistent_writes: _,
+            // Only fuzz tests and equivalence checks use these.
+            reverter: _,
+            unknown_calls: _,
+            reads_origin: _,
+        } = self;
+        expected_revert.is_some()
+            || assume_no_revert_next_call.is_some()
+            || before.expected_revert.is_some()
+            || before.assume_no_revert_next_call.is_some()
+            || block.changed_for_next_call(&before.block)
+            || *gas_price != before.gas_price
+            || *prank != before.prank
+            || *root_pranks != before.root_pranks
+            || *recorded_logs != before.recorded_logs
+            || *access_record != before.access_record
+            || *assertion_failed != before.assertion_failed
+            || *state_snapshot_failure != before.state_snapshot_failure
+            || *expected_calls != before.expected_calls
+            || *expected_creates != before.expected_creates
+            || *call_mocks != before.call_mocks
+            || *function_mocks != before.function_mocks
+            || *persistent_accounts != before.persistent_accounts
+            || *wallets != before.wallets
+            || *labels != before.labels
+            || *symbolic_labels != before.symbolic_labels
+            || *storage_load_hooks != before.storage_load_hooks
+            || *storage_store_hooks != before.storage_store_hooks
+            || *mapping_storage_store_hooks != before.mapping_storage_store_hooks
+            || world.reverted_call_changed_state(&before.world)
+    }
+
     /// Returns `true` if the path can be materialized into a replayable corpus seed.
     ///
     /// Gas-dependent constraints are never modeled, so a seed for such a path would carry a
@@ -3267,7 +3363,7 @@ pub(crate) fn register_expected_call(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CallMock {
     pub(crate) callee: SymExpr,
     value: Option<U256>,
@@ -5198,6 +5294,99 @@ impl SymbolicWorld {
         self.next_snapshot_id = other.next_snapshot_id;
         self.backend_snapshots = std::mem::take(&mut other.backend_snapshots);
         self.storage_snapshots = std::mem::take(&mut other.storage_snapshots);
+    }
+
+    /// Returns whether a reverted top-level call that led from `before` to this world left
+    /// anything behind, like [`PathState::reverted_call_changed_state`].
+    fn reverted_call_changed_state(&self, before: &Self) -> bool {
+        let Self {
+            state,
+            snapshots,
+            next_snapshot_id,
+            backend_snapshots,
+            storage_snapshots,
+            // Numbers of transactions, which end with the call.
+            transaction: _,
+            caller_transaction: _,
+            // Conditions of the path, and context of a read or check that is over.
+            slot_symbol_links: _,
+            unaliased_slot_preferences: _,
+            account_constraints: _,
+            symbolic_account_guard: _,
+            untracked_value: _,
+            legacy_failed_target: _,
+            legacy_failed_unmodeled: _,
+        } = self;
+        let SymbolicWorldState {
+            storage,
+            transient_storage,
+            created_accounts,
+            current_transaction_created_accounts,
+            balances,
+            code_cache,
+            written_code,
+            nonces,
+            existing_accounts,
+            destroyed_accounts,
+            pending_selfdestructs,
+            arbitrary_storage_accounts,
+            arbitrary_storage_copies,
+            arbitrary_storage_all,
+            explicit_slots,
+            untracked_slots,
+            drawn_slots,
+            cached_slots,
+            eip2935_history_unknown,
+            // The next call starts without them.
+            loaded_slots: _,
+            // Only equivalence checks use these.
+            initial_balances: _,
+            balance_changes: _,
+            unknown_transient_storage: _,
+            // Modes that a run keeps.
+            zero_init_symbolic_storage: _,
+            symbolic_accounts: _,
+            // What the run read and learned, which does not change the state.
+            state_reads: _,
+            code_write_history: _,
+            symbolic_key_base_reads: _,
+            symbolic_code_accounts: _,
+            symbolic_codehash_accounts: _,
+            unknown_account_changes: _,
+            non_empty_nonce_words: _,
+            origin_word: _,
+            symbolic_address_aliases: _,
+            symbolic_address_equivalences: _,
+            pranked_symbolic_addresses: _,
+            guarded_symbolic_addresses: _,
+            replay_storage_slots: _,
+            replay_symbolic_storage_keys: _,
+            concrete_slot_symbols: _,
+            journal_generation: _,
+        } = &**state;
+        *next_snapshot_id != before.next_snapshot_id
+            || snapshots.len() != before.snapshots.len()
+            || *backend_snapshots != before.backend_snapshots
+            || storage_snapshots.len() != before.storage_snapshots.len()
+            || *storage != before.storage
+            || *transient_storage != before.transient_storage
+            || *created_accounts != before.created_accounts
+            || *current_transaction_created_accounts != before.current_transaction_created_accounts
+            || *balances != before.balances
+            || *written_code != before.written_code
+            || written_code.iter().any(|a| code_cache.get(a) != before.code_cache.get(a))
+            || *nonces != before.nonces
+            || *existing_accounts != before.existing_accounts
+            || *destroyed_accounts != before.destroyed_accounts
+            || *pending_selfdestructs != before.pending_selfdestructs
+            || *arbitrary_storage_accounts != before.arbitrary_storage_accounts
+            || *arbitrary_storage_copies != before.arbitrary_storage_copies
+            || *arbitrary_storage_all != before.arbitrary_storage_all
+            || *explicit_slots != before.explicit_slots
+            || *untracked_slots != before.untracked_slots
+            || *drawn_slots != before.drawn_slots
+            || *cached_slots != before.cached_slots
+            || *eip2935_history_unknown != before.eip2935_history_unknown
     }
 
     /// Returns whether `id` is a snapshot the backend held when the run started.
@@ -7232,7 +7421,7 @@ fn move_account_member(set: &mut HashSet<Address>, from: Address, to: Option<Add
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SymbolicBlock {
     pub(crate) chain_id: SymExpr,
     pub(crate) coinbase: Address,
@@ -7253,6 +7442,12 @@ pub(crate) struct SymbolicBlock {
 }
 
 impl SymbolicBlock {
+    /// Returns whether a call that starts here runs in another environment than one that starts in
+    /// `before`. Each call starts without the block hashes set in an earlier one.
+    fn changed_for_next_call(&self, before: &Self) -> bool {
+        Self { block_hashes: before.block_hashes.clone(), ..self.clone() } != *before
+    }
+
     pub(crate) fn new(cx: &mut SymCx) -> Self {
         Self {
             chain_id: SymExpr::one(cx),

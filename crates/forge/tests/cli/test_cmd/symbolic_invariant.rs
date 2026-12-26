@@ -1547,6 +1547,32 @@ contract PathLimits is Test {
     function invariant_tooFewPaths() public view {
         assertLt(target.count(), 2);
     }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_tooFewPathsForSecondCall() public view {
+        assertLt(target.count(), 2);
+    }
+}
+
+// A run may end after one call, and the fourth path checks its end.
+contract RunEndLimits is Test {
+    function setUp() public {
+        targetContract(address(new LimitTarget()));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.invariant.depth_mode = "random"
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_tooFewPathsForRunEnd() public pure {}
+
+    // A run makes two calls, so nothing checked the end of a run yet.
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_tooFewPathsForFixedRunEnd() public pure {}
+
+    function afterInvariant() public pure {}
 }
 "#,
     );
@@ -1556,12 +1582,148 @@ contract PathLimits is Test {
     let result = json_test_result(&output, "invariant_enoughPaths()");
     assert_eq!(result["symbolic"]["status"], "pass", "{result}");
     assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 3, "{result}");
-    let result = json_test_result(&output, "invariant_tooFewPaths()");
-    assert_eq!(
-        result["symbolic"]["incomplete"]["reason"], "symbolic path limit exceeded (2)",
-        "{result}"
+    for (name, reason, paths) in [
+        ("invariant_tooFewPaths()", "symbolic path limit exceeded (2)", 2),
+        (
+            "invariant_tooFewPathsForSecondCall()",
+            "symbolic path limit exceeded (3) after fully exploring invariant depth 1",
+            3,
+        ),
+        ("invariant_tooFewPathsForRunEnd()", "symbolic path limit exceeded (3)", 3),
+        ("invariant_tooFewPathsForFixedRunEnd()", "symbolic path limit exceeded (3)", 3),
+    ] {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["incomplete"]["reason"], reason, "{name}: {result}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], paths, "{name}: {result}");
+    }
+}
+
+// A sequence that continues after a reverted call finds only what the same sequence without the
+// call finds, so failed `require` guards do not use up the path limit.
+#[forgetest_init]
+fn symbolic_invariant_drops_reverted_calls_without_effects(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 3;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantReverts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract GuardedVault {
+    uint256 public assets = 100;
+    uint256 public shares = 100;
+    uint256 public locked = 1;
+
+    function deposit(uint256 amount) external {
+        require(amount > 0, "zero");
+        require(amount <= 1e18, "too much");
+        assets += amount;
+        shares += amount;
+    }
+
+    function withdraw(uint256 amount) external {
+        require(amount > 0, "zero");
+        require(amount <= shares, "shares");
+        assets -= amount;
+        shares -= amount;
+    }
+
+    function lock(uint256 value) external {
+        require(value != locked, "same");
+        locked = value;
+    }
+}
+
+contract NoisyHandler is Test {
+    event Ping();
+
+    // The next call starts without the block hash and the met expectation.
+    function succeed() external {
+        vm.setBlockhash(0, keccak256("hash"));
+        vm.expectEmit();
+        emit Ping();
+        this.ping();
+    }
+
+    function ping() external {
+        emit Ping();
+    }
+
+    function fail_() external pure {
+        revert();
+    }
+}
+
+contract NoisyInvariant is Test {
+    function setUp() public {
+        NoisyHandler handler = new NoisyHandler();
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = handler.succeed.selector;
+        selectors[1] = handler.fail_.selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_noisy() public pure {}
+}
+
+contract OneShotTarget {
+    bool public broken;
+
+    function breakOnce() external {
+        require(!broken);
+        broken = true;
+    }
+}
+
+contract OneShotInvariant is Test {
+    OneShotTarget target;
+
+    function setUp() public {
+        target = new OneShotTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    function invariant_oneShot() public pure {}
+
+    // Only a sequence whose other calls revert gets this far.
+    function afterInvariant() public view {
+        assertFalse(target.broken());
+    }
+}
+
+contract GuardedVaultInvariant is Test {
+    GuardedVault vault;
+
+    function setUp() public {
+        vault = new GuardedVault();
+        targetContract(address(vault));
+        targetSender(address(this));
+    }
+
+    function invariant_backed() public view {
+        assertEq(vault.assets(), vault.shares());
+    }
+}
+"#,
     );
-    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 2, "{result}");
+
+    let result = invariant_result(&mut cmd, "invariant_backed", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 144, "{result}");
+
+    // The check after `setUp`, and for each of the three calls both handlers and one check.
+    let result = invariant_result(&mut prj.forge_command(), "invariant_noisy", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 10, "{result}");
+
+    let result = invariant_result(&mut prj.forge_command(), "invariant_oneShot", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
 }
 
 // EIP-1153 transient storage is per-transaction scratch space. The symbolic
