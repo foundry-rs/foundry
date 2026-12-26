@@ -167,7 +167,7 @@ impl SymbolicExecutor {
         {
             state.memory.read_bytes(&mut self.cx, offset, *len)
         } else {
-            size.read_from_memory(&mut self.cx, &state.memory, offset)
+            size.read_from_memory(&mut self.cx, state, offset)
         };
         let size = size.size_word(&mut self.cx);
         let initcode = SymCode::with_size_word(&mut self.cx, bytes, size);

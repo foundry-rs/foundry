@@ -1,11 +1,12 @@
 use super::{hashcons::HashConsed, *};
 use evm2::interpreter::i256::{i256_div, i256_mod};
-use std::sync::OnceLock;
+use std::{ops::Range, sync::OnceLock};
 
 // Boolean selector recovery is an optional expression rewrite. Bound it to one word's worth of
 // unique nodes so adversarial expression trees cannot make construction unbounded.
 const MAX_BITWISE_BOOL_WORD_VISITS: usize = 256;
 const MAX_CONSTANT_DIFFERENCE_VISITS: usize = 256;
+const MAX_KNOWN_LOW_BITS_VISITS: usize = 256;
 // Storage layout keys `keccak(..) + offset` are assumed not to alias fixed slots or other hash
 // bases only while the offset stays below `2^64`, the bound Solidity's `push` enforces on
 // dynamic array lengths.
@@ -468,6 +469,31 @@ pub(in crate::runtime) struct SymExprMemo {
     known_bytes: OnceLock<([u8; 32], u32)>,
     /// The result of [`SymExpr::unsigned_bits`].
     unsigned_bits: OnceLock<u16>,
+    /// The result of [`SymExpr::contains_udiv`].
+    contains_udiv: bool,
+}
+
+impl SymExprMemo {
+    pub(in crate::runtime::expr) fn new(kind: &SymExprKind) -> Self {
+        let contains_udiv = match kind {
+            SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => false,
+            SymExprKind::Keccak { len, bytes, .. } => {
+                len.contains_udiv() || bytes.iter().any(SymExpr::contains_udiv)
+            }
+            SymExprKind::Hash { bytes, .. } => bytes.iter().any(SymExpr::contains_udiv),
+            SymExprKind::Not(value) => value.contains_udiv(),
+            SymExprKind::BinOp(op, left, right) => {
+                *op == SymBinOp::UDiv || left.contains_udiv() || right.contains_udiv()
+            }
+            SymExprKind::TernOp(_, left, right, modulus) => {
+                left.contains_udiv() || right.contains_udiv() || modulus.contains_udiv()
+            }
+            SymExprKind::Ite(condition, then_expr, else_expr) => {
+                condition.contains_udiv() || then_expr.contains_udiv() || else_expr.contains_udiv()
+            }
+        };
+        Self { contains_udiv, ..Default::default() }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -681,6 +707,10 @@ impl SymExpr {
                     let decremented = Self::constant(cx, value.wrapping_sub(U256::ONE));
                     let value = Self::constant(cx, *value);
                     Self::ite(cx, condition, decremented, value)
+                }
+                // `(a + 64) - (a + 32) => 32`.
+                _ if let Some(difference) = left.constant_difference(&right) => {
+                    Self::constant(cx, difference)
                 }
                 _ => Self::from_kind(cx, SymExprKind::BinOp(binop, left, right)),
             },
@@ -1697,7 +1727,7 @@ impl SymExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+        self.kind.memo().contains_udiv
     }
 
     pub(crate) fn contains_ite(&self) -> bool {
@@ -2028,6 +2058,83 @@ impl SymExpr {
             bit_widths.insert(expr, bits);
         }
         bit_widths.get(self).copied()
+    }
+
+    /// Returns `(bits, low)` such that this word equals `low` modulo `2^bits` under every
+    /// assignment, as `(i << 5) + 36` equals 4 modulo 32.
+    ///
+    /// Results that wrap keep their low bits, because `2^bits` divides the word modulus.
+    fn known_low_bits(&self, remaining: &mut usize) -> (usize, U256) {
+        if let Some(value) = self.as_const() {
+            return (256, value);
+        }
+        let (SymExprKind::BinOp(_, left, right) | SymExprKind::Ite(_, left, right)) = self.kind()
+        else {
+            return (0, U256::ZERO);
+        };
+        let Some(next) = remaining.checked_sub(1) else { return (0, U256::ZERO) };
+        *remaining = next;
+        let (left_bits, left) = left.known_low_bits(remaining);
+        let (right_bits, right) = right.known_low_bits(remaining);
+        let common_bits = left_bits.min(right_bits);
+        let (bits, low) = match self.kind() {
+            // Both values are possible, so only the low bits that they share are known.
+            SymExprKind::Ite(..) => (common_bits.min((left ^ right).trailing_zeros()), left),
+            // The low bits of these results do not depend on higher bits of the operands.
+            SymExprKind::BinOp(
+                op @ (SymBinOp::Add | SymBinOp::Sub | SymBinOp::Or | SymBinOp::Xor),
+                ..,
+            ) => (common_bits, op.eval(left, right)),
+            // A constant factor with `n` trailing zeros and a shift by `n` append `n` zero bits.
+            SymExprKind::BinOp(op @ SymBinOp::Mul, ..) if right_bits == 256 => {
+                (left_bits.saturating_add(right.trailing_zeros()), op.eval(left, right))
+            }
+            SymExprKind::BinOp(op @ SymBinOp::Shl, ..) if right_bits == 256 => {
+                (left_bits.saturating_add(right.saturating_to()), op.eval(left, right))
+            }
+            // A constant mask with `n` trailing zeros clears `n` bits, known or not.
+            SymExprKind::BinOp(op @ SymBinOp::And, ..) if right_bits == 256 => {
+                (left_bits.max(right.trailing_zeros()), op.eval(left, right))
+            }
+            _ => return (0, U256::ZERO),
+        };
+        let bits = bits.min(256);
+        (bits, mask_bits(low, bits))
+    }
+
+    /// Returns the values in `range` that the known low bits of this word allow.
+    pub(crate) fn possible_values(
+        &self,
+        range: Range<usize>,
+    ) -> impl DoubleEndedIterator<Item = usize> + Clone {
+        let mut remaining = MAX_KNOWN_LOW_BITS_VISITS;
+        let (bits, low) = self.known_low_bits(&mut remaining);
+        // Comparing fewer bits than are known can only allow more values.
+        let step = 1usize << bits.min(usize::BITS as usize - 1);
+        let skipped = low.wrapping_to::<usize>().wrapping_sub(range.start) & (step - 1);
+        (range.start.saturating_add(skipped)..range.end).step_by(step)
+    }
+
+    /// Selects what `read` returns for the one of the distinct `values` that this word equals, or
+    /// zero when it equals none.
+    pub(crate) fn select_value(
+        &self,
+        cx: &mut SymCx,
+        values: impl DoubleEndedIterator<Item = usize>,
+        mut read: impl FnMut(&mut SymCx, usize) -> Self,
+    ) -> Self {
+        let mut result = Self::zero(cx);
+        for value in values.rev() {
+            // At most one condition holds, so a value that reads as zero needs none.
+            let word = read(cx, value);
+            if word.as_const().is_some_and(|word| word.is_zero()) {
+                continue;
+            }
+            let value = Self::constant(cx, U256::from(value));
+            let condition = SymBoolExpr::eq(cx, self.clone(), value);
+            result = Self::ite(cx, condition, word, result);
+        }
+        result
     }
 
     pub(crate) fn extracted_byte(&self, cx: &mut SymCx, index: usize) -> Self {

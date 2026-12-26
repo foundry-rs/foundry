@@ -154,8 +154,6 @@ impl SymbolicExecutor {
         input: SymbolicEquivalenceInput<'_>,
     ) -> SymbolicEquivalenceResult {
         self.reset_run_state(true);
-        self.solver.clear_context_caches();
-        self.cx = SymCx::new();
         if input.code_a == input.code_b {
             return SymbolicEquivalenceResult::Equivalent { stats: SymbolicStats::default() };
         }
