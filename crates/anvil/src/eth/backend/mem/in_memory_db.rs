@@ -8,7 +8,9 @@ use crate::{
         SerializableHistoricalStates, SerializableState, SerializableTransaction, StateDb,
         StateSnapshot, StateSnapshots, cache_block_hash,
     },
-    mem::state::{DirtyAccount, StateRootCache, record_dirty_changes, state_root},
+    mem::state::{
+        DirtyAccount, StateRootCache, record_dirty_changes, record_dirty_diff, state_root,
+    },
 };
 use alloy_primitives::{
     Address, B256, Bytes, U256,
@@ -135,6 +137,14 @@ impl HistoricalStateCache {
         if number >= min_number {
             state.block_hashes.insert(number, hash);
         }
+    }
+
+    /// Records everything in `cache` that differs from `previous`, which it replaces.
+    pub(crate) fn record_revert(&mut self, cache: &Cache, previous: &Cache) {
+        let Some(state) = &mut self.state else { return };
+        state.block_hashes =
+            cache.block_hashes.iter().map(|(number, hash)| (*number, *hash)).collect();
+        record_dirty_diff(&mut self.dirty, &cache.accounts, &previous.accounts);
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -472,13 +482,17 @@ impl Db for StateRootDb {
     }
 
     fn revert_state(&mut self, id: U256, action: RevertStateSnapshotAction) -> bool {
-        let reverted = Db::revert_state(&mut self.inner, id, action);
-        if reverted {
-            self.state_root.get_mut().invalidate();
-            self.history.get_mut().invalidate();
-            self.block_hash_head = self.inner.inner.cache.block_hashes.keys().copied().max();
+        let previous = std::mem::take(&mut self.inner.inner);
+        if !Db::revert_state(&mut self.inner, id, action) {
+            self.inner.inner = previous;
+            return false;
         }
-        reverted
+        // Comparing the states is much cheaper than hashing and copying the reverted one again.
+        let cache = &self.inner.inner.cache;
+        self.state_root.get_mut().record_diff(&cache.accounts, &previous.cache.accounts);
+        self.history.get_mut().record_revert(cache, &previous.cache);
+        self.block_hash_head = cache.block_hashes.keys().copied().max();
+        true
     }
 
     fn delete_state_snapshot(&mut self, id: U256) -> bool {
@@ -990,5 +1004,64 @@ mod tests {
         assert_eq!(historical.basic_ref(address).unwrap().unwrap().balance, U256::ONE);
         assert_eq!(historical.storage_ref(address, slot).unwrap(), U256::from(2));
         assert!(db.history.get_mut().state.is_none());
+    }
+
+    #[test]
+    fn caches_follow_reverted_states() {
+        let [changed, deleted, created, missing] = [1, 2, 3, 4].map(Address::with_last_byte);
+        let [kept, updated, removed] = [1, 2, 3].map(U256::from);
+        let value = B256::with_last_byte(7);
+
+        // The caches are brought up to date on every block, but also change between blocks.
+        for (seen_before, seen_after) in [(true, true), (true, false), (false, true)] {
+            let mut db = StateRootDb::default();
+            for address in [changed, deleted] {
+                db.insert_account(address, AccountInfo::default().with_balance(U256::ONE));
+                db.set_storage_at(address, kept.into(), value).unwrap();
+            }
+            db.insert_block_hash(U256::ONE, value);
+            db.maybe_state_root().unwrap();
+            db.current_state();
+
+            db.set_storage_at(changed, updated.into(), value).unwrap();
+            db.insert_account(missing, AccountInfo::default().with_balance(U256::ONE));
+            db.inner.inner.cache.accounts.get_mut(&missing).unwrap().account_state =
+                AccountState::NotExisting;
+            db.state_root.get_mut().record_account(missing);
+            db.history.get_mut().record_account(missing);
+            if seen_before {
+                db.maybe_state_root().unwrap();
+                db.current_state();
+            }
+
+            let snapshot = db.snapshot_state();
+            let expected = db.inner.inner.cache.clone();
+            db.set_balance(changed, U256::from(2)).unwrap();
+            db.set_storage_at(changed, updated.into(), B256::ZERO).unwrap();
+            db.set_storage_at(changed, removed.into(), value).unwrap();
+            let account = db.inner.inner.cache.accounts.get_mut(&deleted).unwrap();
+            account.account_state = AccountState::NotExisting;
+            account.storage.clear();
+            for address in [deleted, created] {
+                db.state_root.get_mut().record_account(address);
+                db.history.get_mut().record_account(address);
+            }
+            db.insert_account(created, AccountInfo::default().with_balance(U256::ONE));
+            db.set_balance(missing, U256::from(2)).unwrap();
+            db.insert_block_hash(U256::from(2), value);
+            if seen_after {
+                db.maybe_state_root().unwrap();
+                db.current_state();
+            }
+
+            assert!(db.revert_state(snapshot, RevertStateSnapshotAction::RevertRemove));
+            assert_eq!(db.inner.inner.cache.accounts, expected.accounts);
+            assert_eq!(db.maybe_state_root(), Some(state_root(&expected.accounts)));
+            db.current_state();
+            let historical = db.history.get_mut().state.as_ref().unwrap();
+            let rebuilt = PersistentStateDb::from_cache(&expected);
+            assert_eq!(historical.full_db(true), rebuilt.full_db(true));
+            assert_eq!(historical.block_hashes, rebuilt.block_hashes);
+        }
     }
 }
