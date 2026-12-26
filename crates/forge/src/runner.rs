@@ -2464,28 +2464,17 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         func: &Function,
         fuzz_config: &FuzzConfig,
     ) -> Vec<(u64, Address, SymbolicBranchTarget, SymbolicConcreteInput)> {
-        let limit = self.config.symbolic.frontier_limit;
-        if limit == 0 {
-            return Vec::new();
-        }
-
-        let Some(frontier_dir) = fuzz_config.corpus.frontier_dir.as_ref() else {
-            let _ = sh_warn!(
-                "`--symbolic-use-fuzz-frontiers` requires `--fuzz-frontier-dir` or \
-                 `fuzz.frontier_dir`; running without targeted frontier seeds"
-            );
-            return Vec::new();
-        };
-
-        let frontier_path = frontier_dir.join(FUZZ_BRANCH_FRONTIER_FILE);
-        let Some(artifact) = FuzzBranchFrontierArtifact::read(
-            &frontier_path,
+        let Some((frontier_path, artifact)) = self.read_symbolic_frontiers(
+            fuzz_config.corpus.frontier_dir.as_ref(),
+            "`--symbolic-use-fuzz-frontiers` requires `--fuzz-frontier-dir` or \
+             `fuzz.frontier_dir`; running without targeted frontier seeds",
             "fuzz",
             FUZZ_BRANCH_FRONTIER_SCHEMA,
             1,
         ) else {
             return Vec::new();
         };
+        let limit = self.config.symbolic.frontier_limit;
         let signature = func.signature();
         if artifact.test != signature {
             warn!(
@@ -2497,13 +2486,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             return Vec::new();
         }
 
-        let requested_ids = &self.config.symbolic.frontier_ids;
-        let requested_pcs = &self.config.symbolic.frontier_pcs;
-        let requested_selectors = &self.config.symbolic.frontier_selectors;
-        let parsed_selectors = parse_frontier_selectors(requested_selectors, &signature);
-        let selection_active = !requested_ids.is_empty()
-            || !requested_pcs.is_empty()
-            || !requested_selectors.is_empty();
+        let selection = FrontierSelection::new(&self.config.symbolic, &signature);
         let mut skipped_by_selection = 0usize;
         let mut imported_ids = Vec::new();
         let mut imported_pcs = Vec::new();
@@ -2511,24 +2494,17 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let mut imported = Vec::with_capacity(limit.min(artifact.frontiers.len()));
         for frontier in artifact.frontiers {
             let selector = frontier_selector(&frontier);
-            if (!requested_ids.is_empty() && !requested_ids.contains(&frontier.id))
-                || (!requested_pcs.is_empty() && !requested_pcs.contains(&frontier.site.pc))
-                || (!requested_selectors.is_empty()
-                    && selector.is_none_or(|selector| !parsed_selectors.contains(&selector)))
-            {
+            if !selection.matches_site(&frontier) || !selection.matches_selector(selector) {
                 skipped_by_selection += 1;
                 continue;
             }
             if imported.len() == limit {
-                if selection_active {
+                if selection.is_active() {
                     continue;
                 }
                 break;
             }
-            if !matches!(
-                frontier.site.opcode,
-                opcode::EQ | opcode::LT | opcode::GT | opcode::SLT | opcode::SGT | opcode::ISZERO
-            ) {
+            if !is_supported_frontier_opcode(frontier.site.opcode) {
                 debug!(
                     opcode = frontier.site.opcode,
                     id = frontier.id,
@@ -2556,24 +2532,24 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             imported_selectors.extend(selector);
         }
 
-        warn_unimported_frontiers("id", requested_ids, &imported_ids, &signature, &frontier_path);
-        warn_unimported_frontiers("pc", requested_pcs, &imported_pcs, &signature, &frontier_path);
+        warn_unimported_frontiers("id", selection.ids, &imported_ids, &signature, &frontier_path);
+        warn_unimported_frontiers("pc", selection.pcs, &imported_pcs, &signature, &frontier_path);
         warn_unimported_frontiers(
             "selector",
-            &parsed_selectors,
+            &selection.parsed_selectors,
             &imported_selectors,
             &signature,
             &frontier_path,
         );
-        if selection_active {
+        if selection.is_active() {
             let _ = sh_status!(
                 "Symbolic frontier selection for {signature}: imported {}, skipped {} by target \
                  filters (ids: {}; pcs: {}; selectors: {}; limit: {limit})",
                 imported.len(),
                 skipped_by_selection,
-                frontier_filter_display(requested_ids),
-                frontier_filter_display(requested_pcs),
-                frontier_filter_display(requested_selectors),
+                frontier_filter_display(selection.ids),
+                frontier_filter_display(selection.pcs),
+                frontier_filter_display(selection.selectors),
             );
         }
 
@@ -2583,9 +2559,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             imported = imported.len(),
             limit,
             skipped_by_selection,
-            requested_ids = ?requested_ids,
-            requested_pcs = ?requested_pcs,
-            requested_selectors = ?requested_selectors,
+            requested_ids = ?selection.ids,
+            requested_pcs = ?selection.pcs,
+            requested_selectors = ?selection.selectors,
             "imported fuzz branch frontiers for targeted symbolic seeding"
         );
         imported
@@ -2596,21 +2572,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         invariant_contract: &InvariantContract<'_>,
         invariant_config: &InvariantConfig,
     ) -> Vec<(FuzzBranchFrontierRecord, Arc<[BasicTxDetails]>)> {
-        let limit = self.config.symbolic.frontier_limit;
-        if limit == 0 {
-            return Vec::new();
-        }
-
-        let Some(frontier_dir) = invariant_config.corpus.frontier_dir.as_ref() else {
-            let _ = sh_warn!(
-                "Symbolic invariant frontier seeding requires `--invariant-frontier-dir` or \
-                 `invariant.frontier_dir`; running without targeted frontier seeds"
-            );
-            return Vec::new();
-        };
-        let frontier_path = frontier_dir.join(FUZZ_BRANCH_FRONTIER_FILE);
-        let Some(artifact) = FuzzBranchFrontierArtifact::read(
-            &frontier_path,
+        let Some((frontier_path, artifact)) = self.read_symbolic_frontiers(
+            invariant_config.corpus.frontier_dir.as_ref(),
+            "Symbolic invariant frontier seeding requires `--invariant-frontier-dir` or \
+             `invariant.frontier_dir`; running without targeted frontier seeds",
             "invariant",
             STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA,
             2,
@@ -2630,13 +2595,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             return Vec::new();
         }
 
-        let requested_ids = &self.config.symbolic.frontier_ids;
-        let requested_pcs = &self.config.symbolic.frontier_pcs;
-        let requested_selectors = &self.config.symbolic.frontier_selectors;
-        let parsed_selectors = parse_frontier_selectors(requested_selectors, &signature);
-        let select_frontier_ids = !requested_ids.is_empty();
-        let select_frontier_pcs = !requested_pcs.is_empty();
-        let select_frontier_selectors = !requested_selectors.is_empty();
+        let selection = FrontierSelection::new(&self.config.symbolic, &signature);
 
         let FuzzBranchFrontierArtifact { sequences, mut frontiers, .. } = artifact;
         let sequences =
@@ -2653,16 +2612,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 .is_some_and(|results| *results == 3);
         }
         frontiers.retain(|frontier| {
-            if select_frontier_ids && !requested_ids.contains(&frontier.id) {
-                return false;
-            }
-            if select_frontier_pcs && !requested_pcs.contains(&frontier.site.pc) {
-                return false;
-            }
-            if !matches!(
-                frontier.site.opcode,
-                opcode::EQ | opcode::LT | opcode::GT | opcode::SLT | opcode::SGT | opcode::ISZERO
-            ) {
+            if !selection.matches_site(frontier)
+                || !is_supported_frontier_opcode(frontier.site.opcode)
+            {
                 return false;
             }
             let Some(sequence) = frontier.sequence_index.and_then(|index| sequences.get(index))
@@ -2685,13 +2637,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             {
                 return false;
             }
-            let selector = call.call_details.calldata.get(..4).map(Selector::from_slice);
-            !(select_frontier_selectors
-                && selector.is_none_or(|selector| !parsed_selectors.contains(&selector)))
+            selection
+                .matches_selector(call.call_details.calldata.get(..4).map(Selector::from_slice))
         });
-        let explicit_selection =
-            select_frontier_ids || select_frontier_pcs || select_frontier_selectors;
-        let frontiers = select_stateful_frontiers(frontiers, limit, explicit_selection);
+        let limit = self.config.symbolic.frontier_limit;
+        let frontiers = select_stateful_frontiers(frontiers, limit, selection.is_active());
 
         let mut imported = Vec::with_capacity(frontiers.len());
         for frontier in frontiers {
@@ -2709,6 +2659,28 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             "imported invariant branch frontiers for targeted symbolic seeding"
         );
         imported
+    }
+
+    /// Reads the frontier artifact in `frontier_dir` for targeted symbolic seeding, warning with
+    /// `missing_dir_warning` when no directory is configured.
+    fn read_symbolic_frontiers(
+        &self,
+        frontier_dir: Option<&PathBuf>,
+        missing_dir_warning: &str,
+        kind: &str,
+        schema: &str,
+        version: u32,
+    ) -> Option<(PathBuf, FuzzBranchFrontierArtifact)> {
+        if self.config.symbolic.frontier_limit == 0 {
+            return None;
+        }
+        let Some(frontier_dir) = frontier_dir else {
+            let _ = sh_warn!("{missing_dir_warning}");
+            return None;
+        };
+        let frontier_path = frontier_dir.join(FUZZ_BRANCH_FRONTIER_FILE);
+        let artifact = FuzzBranchFrontierArtifact::read(&frontier_path, kind, schema, version)?;
+        Some((frontier_path, artifact))
     }
 
     fn symbolic_corpus_seed_input(
@@ -2772,10 +2744,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 .then_some(self.config.fuzz.fail_on_revert),
             ..self.symbolic_run_input(func, self.sender, false, corpus_seeds, None)
         };
-        let result = symbolic.run(input);
+        let mut result = symbolic.run(input);
 
         let (status, reason, counterexample, symbolic_result) = match result {
             SymbolicRunResult::Safe { stats, .. } => {
+                self.warn_unused_length_keys(func, &symbolic);
                 (TestStatus::Success, None, None, SymbolicResult::pass(&symbolic_config, stats))
             }
             // Like a concrete test that calls `vm.skip(true)`, the test is skipped, but it is not
@@ -2808,56 +2781,17 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     None,
                 ),
             ),
-            SymbolicRunResult::Counterexample {
-                args,
-                calldata,
-                svm_returns,
-                memory_halt_pc,
-                storage,
-                test_frame_failure,
-                stats,
-                fallback,
-            } => {
-                let before = fallback.is_some().then(|| self.result.clone());
-                let replayed = self.replay_symbolic_counterexample(
-                    func,
-                    args,
-                    calldata,
-                    svm_returns,
-                    memory_halt_pc,
-                    storage,
-                    test_frame_failure,
-                    stats,
-                    &symbolic_config,
-                );
+            SymbolicRunResult::Counterexample { ref mut fallback, .. } => {
+                let fallback = fallback.take().map(|fallback| (*fallback, self.result.clone()));
+                let replayed = self.replay_symbolic_counterexample(func, result, &symbolic_config);
                 // The engine preferred this candidate to one that needs nonzero unwritten
                 // storage, which may still replay where this one does not.
-                match (fallback.map(|fallback| *fallback), before) {
-                    (
-                        Some(SymbolicRunResult::Counterexample {
-                            args,
-                            calldata,
-                            svm_returns,
-                            memory_halt_pc,
-                            storage,
-                            test_frame_failure,
-                            stats,
-                            ..
-                        }),
-                        Some(before),
-                    ) if replayed.3.replay.status != SymbolicReplayStatus::Confirmed => {
+                match fallback {
+                    Some((fallback @ SymbolicRunResult::Counterexample { .. }, before))
+                        if replayed.3.replay.status != SymbolicReplayStatus::Confirmed =>
+                    {
                         self.result = before;
-                        self.replay_symbolic_counterexample(
-                            func,
-                            args,
-                            calldata,
-                            svm_returns,
-                            memory_halt_pc,
-                            storage,
-                            test_frame_failure,
-                            stats,
-                            &symbolic_config,
-                        )
+                        self.replay_symbolic_counterexample(func, fallback, &symbolic_config)
                     }
                     _ => replayed,
                 }
@@ -2871,21 +2805,43 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         self.result
     }
 
+    /// Warns about length keys of a proven test that set no length, such as a misspelled parameter
+    /// name, since the proof then covers other lengths than the ones asked for.
+    ///
+    /// Keys that the contract's configuration also has are shared by tests with other parameters.
+    fn warn_unused_length_keys(&self, func: &Function, symbolic: &SymbolicExecutor) {
+        for key in symbolic.unused_length_keys() {
+            if !self.cr.config.symbolic.dynamic_lengths.contains_key(key) {
+                let _ = sh_warn!(
+                    "`symbolic.dynamic_lengths` key `{key}` of `{}` matches no dynamic input and \
+                     has no effect",
+                    func.signature()
+                );
+            }
+        }
+    }
+
     /// Replays a symbolic counterexample concretely, minimizing and persisting it when it
-    /// reproduces.
-    #[expect(clippy::too_many_arguments)]
+    /// reproduces. `counterexample` must be a [`SymbolicRunResult::Counterexample`].
     fn replay_symbolic_counterexample(
         &mut self,
         func: &Function,
-        args: Vec<DynSolValue>,
-        calldata: Bytes,
-        svm_returns: Vec<Bytes>,
-        memory_halt_pc: Option<usize>,
-        mut storage: Vec<SymbolicStorageAssignment>,
-        test_frame_failure: bool,
-        stats: SymbolicStats,
+        counterexample: SymbolicRunResult,
         symbolic_config: &SymbolicConfig,
     ) -> (TestStatus, Option<String>, Option<CounterExample>, SymbolicResult) {
+        let SymbolicRunResult::Counterexample {
+            args,
+            calldata,
+            svm_returns,
+            memory_halt_pc,
+            mut storage,
+            test_frame_failure,
+            stats,
+            ..
+        } = counterexample
+        else {
+            unreachable!("only counterexamples are replayed");
+        };
         // Arbitrary storage never draws a slot again once setUp fixed it with `vm.store` or a
         // read, which a copy caches under its source, so the artifact leaves those slots out.
         if let Some(cheats) = self.executor.inspector().cheatcodes.as_ref() {
@@ -4843,7 +4799,6 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 .collect::<Vec<_>>();
             let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
                 invariant_config,
-                &sender_filters,
                 &symbolic_targets,
                 evm.executor.legacy_assertions(),
             );
@@ -4893,7 +4848,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             stats,
                             SymbolicReplayMetadata::not_required(),
                         ),
-                        None => SymbolicResult::pass(&symbolic_config, stats),
+                        None => {
+                            self.warn_unused_length_keys(anchor, &symbolic);
+                            SymbolicResult::pass(&symbolic_config, stats)
+                        }
                     });
                 }
                 SymbolicInvariantRunResult::Incomplete { kind, reason, stats } => {
@@ -6440,6 +6398,47 @@ fn frontier_selector(frontier: &FuzzBranchFrontierRecord) -> Option<Selector> {
         .map(Selector::from_slice)
 }
 
+/// The `symbolic.frontier_*` filters that select which recorded frontiers to import.
+struct FrontierSelection<'a> {
+    ids: &'a [u64],
+    pcs: &'a [usize],
+    selectors: &'a [String],
+    parsed_selectors: Vec<Selector>,
+}
+
+impl<'a> FrontierSelection<'a> {
+    fn new(config: &'a SymbolicConfig, signature: &str) -> Self {
+        Self {
+            ids: &config.frontier_ids,
+            pcs: &config.frontier_pcs,
+            selectors: &config.frontier_selectors,
+            parsed_selectors: parse_frontier_selectors(&config.frontier_selectors, signature),
+        }
+    }
+
+    const fn is_active(&self) -> bool {
+        !self.ids.is_empty() || !self.pcs.is_empty() || !self.selectors.is_empty()
+    }
+
+    fn matches_site(&self, frontier: &FuzzBranchFrontierRecord) -> bool {
+        (self.ids.is_empty() || self.ids.contains(&frontier.id))
+            && (self.pcs.is_empty() || self.pcs.contains(&frontier.site.pc))
+    }
+
+    fn matches_selector(&self, selector: Option<Selector>) -> bool {
+        self.selectors.is_empty()
+            || selector.is_some_and(|selector| self.parsed_selectors.contains(&selector))
+    }
+}
+
+/// Returns whether symbolic seeding can flip a branch frontier recorded at `opcode`.
+const fn is_supported_frontier_opcode(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        opcode::EQ | opcode::LT | opcode::GT | opcode::SLT | opcode::SGT | opcode::ISZERO
+    )
+}
+
 fn parse_frontier_selectors(selectors: &[String], signature: &str) -> Vec<Selector> {
     selectors
         .iter()
@@ -6743,15 +6742,11 @@ pub(crate) fn effective_test_function_kind(
 
 fn symbolic_invariant_unsupported_domain_reason(
     invariant_config: &InvariantConfig,
-    sender_filters: &SenderFilters,
     symbolic_targets: &[SymbolicInvariantTarget],
     legacy_assertions: bool,
 ) -> Option<&'static str> {
     if legacy_assertions {
         return Some("symbolic execution does not model the legacy_assertions failed() call");
-    }
-    if sender_filters.targeted.is_empty() {
-        return Some("symbolic invariant execution requires explicit target senders");
     }
     if invariant_config.has_delay() {
         return Some("symbolic invariant execution does not model warp/roll delays");
@@ -7204,6 +7199,20 @@ mod tests {
         )
     }
 
+    /// Returns inline config that applies `docs` to `function` of the test contract.
+    fn function_inline_config(function: &str, docs: &str) -> InlineConfig {
+        let mut inline_config = InlineConfig::new();
+        inline_config
+            .insert(&NatSpec {
+                contract: CONTRACT_NAME.to_string(),
+                function: Some(function.to_string()),
+                line: "1:1".to_string(),
+                docs: docs.to_string(),
+            })
+            .unwrap();
+        inline_config
+    }
+
     #[test]
     fn runnable_campaign_anchor_count_merges_boolean_suite_and_counts_optimizations() {
         let abi = JsonAbi::parse([
@@ -7232,15 +7241,8 @@ mod tests {
             "function invariantTwo() external",
         ])
         .unwrap();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantTwo".to_string()),
-                line: "1:1".to_string(),
-                docs: "forge-config: default.invariant.depth = 1".to_string(),
-            })
-            .unwrap();
+        let inline_config =
+            function_inline_config("invariantTwo", "forge-config: default.invariant.depth = 1");
 
         assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
@@ -7259,15 +7261,10 @@ mod tests {
             .copied()
             .filter(|func| func.name != "invariantThree")
             .collect::<Vec<_>>();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantThree".to_string()),
-                line: "1:1".to_string(),
-                docs: "forge-config: default.invariant.fail-on-revert = true".to_string(),
-            })
-            .unwrap();
+        let inline_config = function_inline_config(
+            "invariantThree",
+            "forge-config: default.invariant.fail-on-revert = true",
+        );
         let config = Config::default();
         let selection = select_invariant_campaigns(
             &functions,
@@ -7299,16 +7296,10 @@ mod tests {
             "function invariantTwo() external",
         ])
         .unwrap();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantTwo".to_string()),
-                line: "1:1".to_string(),
-                docs: "forge-config: default.invariant.corpus_random_sequence_weight = 10"
-                    .to_string(),
-            })
-            .unwrap();
+        let inline_config = function_inline_config(
+            "invariantTwo",
+            "forge-config: default.invariant.corpus_random_sequence_weight = 10",
+        );
 
         assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
@@ -7316,15 +7307,10 @@ mod tests {
     #[test]
     fn runnable_campaign_anchor_count_respects_network_pass() {
         let abi = JsonAbi::parse(["function invariantTempoOnly() external"]).unwrap();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantTempoOnly".to_string()),
-                line: "1:1".to_string(),
-                docs: r#"forge-config: default.networks.network = "tempo""#.to_string(),
-            })
-            .unwrap();
+        let inline_config = function_inline_config(
+            "invariantTempoOnly",
+            r#"forge-config: default.networks.network = "tempo""#,
+        );
         let config = Config::default();
         let override_networks = [NetworkVariant::Tempo];
 

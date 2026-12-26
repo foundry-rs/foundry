@@ -1,6 +1,6 @@
 //! Deposits to Tempo L1 portals and authenticated zone withdrawals.
 
-use crate::tempo::tempo_provider;
+use crate::tempo::{require_hardfork, tempo_provider};
 use alloy_network::primitives::ReceiptResponse;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
@@ -17,13 +17,12 @@ use foundry_config::Config;
 use foundry_wallets::{WalletOpts, WalletSigner};
 use signer::ZoneSigner;
 use std::{sync::Arc, time::Duration};
-use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
+use tempo_alloy::{TempoNetwork, chainspec::hardfork::TempoHardfork, rpc::TempoTransactionReceipt};
 use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
-    zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS},
+    zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS, ZonePortal},
 };
 
-mod abi;
 mod auth;
 mod earn;
 mod encryption;
@@ -88,6 +87,13 @@ struct DepositArgs {
     /// Tempo L1 refund recipient if the deposit fails. Defaults to the sender.
     #[arg(long)]
     refund_recipient: Option<Address>,
+    /// Hide the recipient and memo with a TIP-1196 symmetric deposit code (T15).
+    ///
+    /// Requests the code from the zone RPC the portal publishes and checks that it commits to the
+    /// recipient and memo before depositing. If the sequencer does not open the deposit, it
+    /// refunds to --refund-recipient.
+    #[arg(long)]
+    symmetric: bool,
     #[command(flatten)]
     transfer: TransferArgs,
 }
@@ -200,38 +206,68 @@ impl DepositArgs {
         let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
             .wallet(signer.clone())
             .connect_provider(provider);
-        let portal = abi::IZonePortal::new(self.portal, &provider);
-        let block = provider.get_block_number().await?;
-        let key = portal
-            .encryptionKeyAtBlock(block)
-            .block(BlockId::number(block))
-            .call()
-            .await
-            .wrap_err("failed to fetch portal encryption key")?;
-        let payload = encryption::encrypt_deposit(
-            key.x,
-            key.yParity,
-            self.transfer.to.unwrap_or(sender),
-            self.transfer.memo,
-            sender,
-            self.portal,
-            key.keyIndex,
-        )?;
+        let to = self.transfer.to.unwrap_or(sender);
+        let refund_recipient = self.refund_recipient.unwrap_or(sender);
+        let portal = ZonePortal::new(self.portal, &provider);
+        let deposit = if self.symmetric {
+            require_hardfork(
+                &provider,
+                TempoHardfork::T15,
+                "symmetric zone deposits require the Tempo T15 hardfork",
+            )
+            .await?;
+            let zone_id = portal.zoneId().call().await?;
+            let zone_chain_id = l1::zone_chain_id(provider.get_chain_id().await?, zone_id)?;
+            let url = portal.rpcUrl().call().await?;
+            ensure!(
+                !url.is_empty(),
+                "portal {} publishes no zone RPC URL to request a deposit code from",
+                self.portal
+            );
+            let payload =
+                encryption::request_symmetric_code(&url, zone_chain_id, to, self.transfer.memo)
+                    .await?;
+            portal
+                .depositSymmetric(
+                    self.transfer.token,
+                    self.transfer.amount,
+                    payload,
+                    refund_recipient,
+                )
+                .from(sender)
+                .into_transaction_request()
+        } else {
+            let block = provider.get_block_number().await?;
+            let key = portal
+                .encryptionKeyAtBlock(block)
+                .block(BlockId::number(block))
+                .call()
+                .await
+                .wrap_err("failed to fetch portal encryption key")?;
+            let payload = encryption::encrypt_deposit(
+                key.x,
+                key.yParity,
+                to,
+                self.transfer.memo,
+                sender,
+                self.portal,
+                key.keyIndex,
+            )?;
+            portal
+                .deposit(
+                    self.transfer.token,
+                    self.transfer.amount,
+                    key.keyIndex,
+                    payload,
+                    refund_recipient,
+                )
+                .from(sender)
+                .into_transaction_request()
+        };
         self.transfer
             .ensure_allowance(&provider, &signer, self.portal, self.transfer.amount, None)
             .await?;
-        let pending = portal
-            .deposit(
-                self.transfer.token,
-                self.transfer.amount,
-                key.keyIndex,
-                payload,
-                self.refund_recipient.unwrap_or(sender),
-            )
-            .from(sender)
-            .map(|tx| signer.prepare(tx))
-            .send()
-            .await?;
+        let pending = provider.send_transaction(signer.prepare(deposit)).await?;
         let receipt = submitted_receipt("deposit", pending).await?;
         ensure!(receipt.status(), "deposit reverted: {}", receipt.transaction_hash());
         let _ = sh_status!("Deposit submitted on L1; zone processing is asynchronous.");
@@ -433,6 +469,8 @@ fn print_receipt(receipt: &(impl ReceiptResponse + serde::Serialize)) -> Result<
 mod tests {
     use super::*;
     use crate::cmd::tempo::{TempoArgs, TempoSubcommand};
+    use alloy_primitives::b256;
+    use alloy_sol_types::{SolCall, SolEvent};
 
     #[test]
     fn zone_commands_accept_cast_keystore_wallets() {
@@ -498,5 +536,18 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn zone_abi_selectors() {
+        assert_eq!(ZonePortal::depositCall::SELECTOR, [0x03, 0xdd, 0x6f, 0x34]);
+        assert_eq!(ZonePortal::encryptionKeyAtBlockCall::SELECTOR, [0x39, 0xdc, 0x01, 0x5d]);
+        assert_eq!(
+            ZonePortal::WithdrawalProcessed::SIGNATURE_HASH,
+            b256!("0x65042ea6dad60c26f055e80ec401b3437c854ed586a0704d305bb4e9ea4518cf")
+        );
+        assert_eq!(IZoneOutbox::requestWithdrawal_0Call::SELECTOR, [0xb3, 0xb2, 0x00, 0xaa]);
+        assert_eq!(IZoneOutbox::requestWithdrawal_1Call::SELECTOR, [0xaf, 0x89, 0xd0, 0x17]);
+        assert_eq!(IZoneOutbox::calculateWithdrawalFeeCall::SELECTOR, [0x7b, 0x9c, 0x9a, 0xa4]);
     }
 }

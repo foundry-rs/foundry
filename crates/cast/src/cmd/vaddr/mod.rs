@@ -1,5 +1,4 @@
-use crate::tx::{SendTxOpts, TxParams};
-use alloy_primitives::{Address, B256};
+use alloy_primitives::Address;
 use clap::Parser;
 use foundry_cli::opts::RpcOpts;
 
@@ -19,47 +18,7 @@ pub enum VaddrSubcommand {
     /// Mine a TIP-1022 proof-of-work salt, register as a virtual address master, and print
     /// derived virtual addresses for the given owner.
     #[command(visible_alias = "c")]
-    Create {
-        /// The master (owner) address that will control all virtual addresses under this
-        /// registration. Must not be the zero address, a virtual address, or a TIP-20 token.
-        #[arg(long, value_name = "ADDRESS")]
-        owner: Address,
-
-        /// Use this salt directly instead of mining one. Must satisfy the 32-bit PoW requirement.
-        #[arg(long, conflicts_with_all = ["seed", "no_random"], value_name = "HEX")]
-        salt: Option<B256>,
-
-        /// Starting user tag for the derived virtual address output (hex-encoded 6 bytes).
-        #[arg(long, default_value = "0", value_name = "U64")]
-        tag: u64,
-
-        /// Number of virtual addresses to derive and print.
-        #[arg(long, default_value = "1", value_name = "N")]
-        count: u32,
-
-        /// Number of threads to use for mining. Defaults to number of logical cores.
-        #[arg(long, short = 'j', visible_alias = "jobs")]
-        threads: Option<usize>,
-
-        /// Seed for the random number generator used to initialize the salt search.
-        #[arg(long, value_name = "HEX")]
-        seed: Option<B256>,
-
-        /// Start salt search from zero instead of a random value.
-        #[arg(long, conflicts_with = "seed")]
-        no_random: bool,
-
-        /// Mine and print the salt and derived virtual addresses without submitting the
-        /// registerVirtualMaster transaction.
-        #[arg(long)]
-        no_register: bool,
-
-        #[command(flatten)]
-        send_tx: Box<SendTxOpts>,
-
-        #[command(flatten)]
-        tx: Box<TxParams>,
-    },
+    Create(create::CreateArgs),
 
     /// Resolve a virtual address to its registered master and decode its components.
     #[command(visible_alias = "r")]
@@ -95,32 +54,7 @@ pub enum VaddrSubcommand {
 impl VaddrSubcommand {
     pub async fn run(self) -> eyre::Result<()> {
         match self {
-            Self::Create {
-                owner,
-                salt,
-                tag,
-                count,
-                threads,
-                seed,
-                no_random,
-                no_register,
-                send_tx,
-                tx,
-            } => {
-                create::run(
-                    owner,
-                    salt,
-                    tag,
-                    count,
-                    threads,
-                    seed,
-                    no_random,
-                    no_register,
-                    *send_tx,
-                    *tx,
-                )
-                .await?
-            }
+            Self::Create(args) => args.run().await?,
             Self::Resolve { addr, rpc } => resolve::run(addr, rpc).await?,
             Self::Watch { addr, token, from_block, rpc } => {
                 watch::run(addr, token, from_block, rpc).await?

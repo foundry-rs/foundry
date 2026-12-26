@@ -400,8 +400,8 @@ Gas used: 17152
         .stderr_eq("");
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-    // Both the CLI override and the configured hardfork must bypass the canonical BAL.
-    for flags in [&["--evm-version", "cancun"][..], &[]] {
+    // Both the CLI overrides and the configured hardfork must bypass the canonical BAL.
+    for flags in [&["--evm-version", "cancun"][..], &["--hardfork", "cancun"], &[]] {
         if flags.is_empty() {
             prj.update_config(|config| config.hardfork = Some(EthereumHardfork::Cancun.into()));
         }

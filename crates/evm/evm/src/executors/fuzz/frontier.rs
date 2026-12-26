@@ -47,10 +47,7 @@ impl FuzzBranchFrontierArtifact {
         Self {
             schema: FRONTIER_SCHEMA,
             version: 1,
-            generated_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time went backwards")
-                .as_secs(),
+            generated_at: unix_now(),
             test: func.signature(),
             limit,
             frontiers,
@@ -117,10 +114,7 @@ impl StatefulFuzzBranchFrontierArtifact {
         Self {
             schema: STATEFUL_FRONTIER_SCHEMA,
             version: 2,
-            generated_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time went backwards")
-                .as_secs(),
+            generated_at: unix_now(),
             test: func.signature(),
             limit,
             sequences,
@@ -418,9 +412,8 @@ pub(in crate::executors) fn merge_frontiers(
             Entry::Occupied(entry) => {
                 let index = *entry.get();
                 let previous = &merged[index];
-                if frontier.operands.operand_delta < previous.operands.operand_delta
-                    || (frontier.operands.operand_delta == previous.operands.operand_delta
-                        && frontier.call_index < previous.call_index)
+                if (frontier.operands.operand_delta, frontier.call_index)
+                    < (previous.operands.operand_delta, previous.call_index)
                 {
                     merged[index] = frontier;
                 }
@@ -492,6 +485,11 @@ fn signed_operand_delta(left: U256, right: U256) -> U256 {
     } else {
         left_magnitude + right_magnitude
     }
+}
+
+/// Seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards").as_secs()
 }
 
 #[cfg(test)]
