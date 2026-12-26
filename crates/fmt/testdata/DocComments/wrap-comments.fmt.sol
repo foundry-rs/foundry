@@ -117,6 +117,20 @@ contract HelloWorld {
     function malformedIndentOverflow()
         external {}
 
+    /**
+     * Reward Claim Methods *
+     */
+    function oneLineDocBlock() external {}
+
+    /**
+     * @notice The amount of shares
+     *  that can be minted is X *
+     * exchangeRate / 1e18
+     * fee = a * b
+     */
+    function docBlockTextBeforeStar()
+        external {}
+
     function inlineDocCommentInSignature(uint256 a)
         external /**
          * vis

@@ -215,10 +215,6 @@ impl<N: Network> Backend<N> {
             db.insert_account(account, info);
         }
 
-        // insert the new genesis hash to the database so it's available for the next block in
-        // the evm
-        db.insert_block_hash(U256::from(self.best_number()), self.best_hash());
-
         let evm_env = self.evm_env.read().clone();
         if let Some(transitions) = self.ethereum_block_transitions(
             &evm_env,
@@ -259,6 +255,15 @@ impl<N: Network> Backend<N> {
             })?;
             trace!(target: "backend", "initialized Tempo precompiles and fee tokens for {} accounts", self.genesis.accounts.len());
         }
+
+        // Write the default create2 deployer, if the option is not disabled.
+        if !self.node_config.read().await.disable_default_create2_deployer {
+            self.set_create2_deployer(DEFAULT_CREATE2_DEPLOYER).await?;
+        }
+
+        let mut db = self.db.write().await;
+        Self::seal_genesis(&mut self.blockchain.storage.write(), &mut **db, &self.genesis);
+        drop(db);
 
         trace!(target: "backend", "set genesis balances");
 
@@ -469,6 +474,20 @@ impl<N: Network> Backend<N> {
         Ok(())
     }
 
+    /// Completes the genesis block once the genesis state is in `db`.
+    ///
+    /// The genesis header commits to that state. A `genesis.json` header keeps the root of its
+    /// alloc, so that the genesis hash matches other clients. The database then learns the
+    /// genesis hash, so it is available for the next block in the EVM.
+    fn seal_genesis(storage: &mut BlockchainStorage<N>, db: &mut dyn Db, genesis: &GenesisConfig) {
+        if genesis.genesis_init.is_none()
+            && let Some(state_root) = db.maybe_state_root()
+        {
+            storage.set_genesis_state_root(state_root);
+        }
+        db.insert_block_hash(U256::from(storage.genesis_number), storage.genesis_hash);
+    }
+
     /// Populates a detached in-memory database from explicit reset inputs.
     #[allow(clippy::too_many_arguments)]
     fn populate_memory_db(
@@ -479,13 +498,11 @@ impl<N: Network> Backend<N> {
         chain_id: u64,
         is_tempo: bool,
         tempo_hardfork: Option<TempoHardfork>,
-        genesis_hash: B256,
         install_create2_deployer: bool,
     ) -> Result<(), DatabaseError> {
         for (account, info) in genesis.account_infos() {
             db.insert_account(account, info);
         }
-        db.insert_block_hash(U256::from(genesis.number), genesis_hash);
 
         if let Some(transitions) = &transitions {
             Self::install_system_contracts(db, transitions)?;
@@ -532,7 +549,7 @@ impl<N: Network> Backend<N> {
         if hardfork >= EthereumHardfork::Prague {
             db.set_code(eip2935::HISTORY_STORAGE_ADDRESS, eip2935::HISTORY_STORAGE_CODE.clone())?;
         }
-        if transitions.history_only {
+        if transitions.history_predeploy_only {
             // Tempo's genesis deploys the history contract with nonce 1, as a CREATE would.
             return db.set_nonce(eip2935::HISTORY_STORAGE_ADDRESS, 1);
         }
@@ -974,7 +991,7 @@ impl<N: Network> Backend<N> {
 
         let base_fee = staged_fees.is_eip1559().then_some(genesis_base_fee);
         let header = genesis_header(&staged_env, base_fee, genesis_timestamp, genesis_number);
-        let staged_storage =
+        let mut staged_storage =
             BlockchainStorage::new(foundry_header(staged_fees.tempo_hardfork(), header));
 
         // Seed the next block's fee state. Tempo always advances through its hardfork rule, while
@@ -1010,7 +1027,6 @@ impl<N: Network> Backend<N> {
             local_chain_id,
             self.networks.is_tempo(),
             local_tempo_hardfork,
-            staged_storage.genesis_hash,
             install_create2_deployer,
         )?;
         #[cfg(feature = "base")]
@@ -1021,6 +1037,7 @@ impl<N: Network> Backend<N> {
             };
             Self::apply_base_genesis(&mut *staged_db, upgrade)?;
         }
+        Self::seal_genesis(&mut staged_storage, &mut *staged_db, &self.genesis);
 
         Ok(StagedMemoryReset {
             node_config: staged_config,

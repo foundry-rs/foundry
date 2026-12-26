@@ -232,6 +232,38 @@ async fn eip3607_impersonation_during_mining() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn setters_during_mining_apply_to_next_block() {
+    let (api, _handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let coinbase = Address::repeat_byte(0x42);
+    let gas_limit = 12_345_678;
+    let base_fee = 7_000_000_000;
+
+    let hook = install_mining_commit_hook(&api);
+    let mining_api = api.clone();
+    let mining = tokio::spawn(async move { mining_api.mine_one().await });
+    hook.reached.notified().await;
+    api.anvil_set_coinbase(coinbase).await.unwrap();
+    api.evm_set_block_gas_limit(U256::from(gas_limit)).unwrap();
+    api.anvil_set_chain_id(4242).await.unwrap();
+    // The base fee setter waits for the block that is being mined.
+    let mut set_base_fee =
+        Box::pin(api.anvil_set_next_block_base_fee_per_gas(U256::from(base_fee)));
+    assert!(futures::poll!(set_base_fee.as_mut()).is_pending());
+    hook.resume.notify_one();
+    mining.await.unwrap().unwrap();
+    *api.backend.mining_commit_hook.lock() = None;
+    set_base_fee.await.unwrap();
+
+    api.mine_one().await.unwrap();
+    let block = api.block_by_number(BlockNumber::Latest).await.unwrap().unwrap();
+    assert_eq!(
+        (block.header.beneficiary, block.header.gas_limit, block.header.base_fee_per_gas),
+        (coinbase, gas_limit, Some(base_fee))
+    );
+    assert_eq!(api.chain_id(), 4242);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn eip3607_fork_reset_uses_current_impersonation() {
     let (_, origin) = spawn(NodeConfig::test()).await;
     let (api, _handle) = spawn(NodeConfig::test().with_eip3607(true)).await;

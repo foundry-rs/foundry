@@ -48,7 +48,7 @@ impl SymbolicCalldata {
     pub(super) fn raw(cx: &mut SymCx, len: usize, prefix: &str) -> Self {
         let words = (0..len.div_ceil(32))
             .map(|idx| {
-                let word = SymExpr::var(cx, &format!("{prefix}_raw{len}_{idx}"));
+                let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_{idx}"));
                 SymBytes::word(cx, word)
             })
             .collect::<Vec<_>>();
@@ -396,9 +396,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
     }
 
     pub(super) fn fresh_word(&mut self, name: &str) -> SymExpr {
-        let symbol = self.cx.intern(name);
-        self.cx.mark_replayable_input(symbol);
-        SymExpr::get_var(self.cx, symbol)
+        SymExpr::replayable_input(self.cx, name)
     }
 
     pub(super) fn fresh_byte(&mut self, state: &mut SymbolicAbiState, name: &str) -> SymExpr {
@@ -418,9 +416,10 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         let named_lengths = std::iter::once(name)
             .chain(path.halmos.as_deref())
             .chain(path.legacy.as_deref())
-            .find_map(|name| self.config.dynamic_lengths.get(name));
+            .find_map(|name| self.config.dynamic_lengths.get_key_value(name));
 
-        let lengths = if let Some(lengths) = named_lengths {
+        let lengths = if let Some((key, lengths)) = named_lengths {
+            self.cx.mark_used_length_key(key);
             lengths.clone()
         } else if let Some(lengths) = kind.default_lengths(self.config) {
             lengths.to_vec()

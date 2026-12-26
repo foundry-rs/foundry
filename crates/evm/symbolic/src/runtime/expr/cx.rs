@@ -40,6 +40,8 @@ pub(crate) struct SymCx {
     /// Scoped recorder used during call, create, and cheatcode dispatch to capture all undecided
     /// existing non-created symbolic address aliases for a new address word.
     pending_address_alias_split: Option<Option<(SymExpr, Vec<SymExpr>)>>,
+    /// Keys of `symbolic.dynamic_lengths` that set the length of an input.
+    used_length_keys: HashSet<String>,
 }
 
 pub(crate) struct SavedConcreteSplitRecorder {
@@ -87,6 +89,7 @@ impl SymCx {
             solver_normalized_words: HashMap::default(),
             pending_concrete_ite_split: None,
             pending_address_alias_split: None,
+            used_length_keys: HashSet::default(),
         }
     }
 
@@ -131,6 +134,16 @@ impl SymCx {
 
     pub(crate) fn is_replayable_input(&self, symbol: Symbol) -> bool {
         self.replayable_inputs.contains(&symbol)
+    }
+
+    pub(crate) fn mark_used_length_key(&mut self, key: &str) {
+        if !self.used_length_keys.contains(key) {
+            self.used_length_keys.insert(key.to_string());
+        }
+    }
+
+    pub(crate) fn is_used_length_key(&self, key: &str) -> bool {
+        self.used_length_keys.contains(key)
     }
 
     pub(in crate::runtime) fn record_concrete_keccak_preimage(

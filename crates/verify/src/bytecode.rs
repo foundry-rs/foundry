@@ -127,6 +127,13 @@ pub struct VerifyBytecodeArgs {
     /// Ignore verification for creation or runtime bytecode.
     #[arg(long, value_name = "BYTECODE_TYPE")]
     pub ignore: Option<BytecodeType>,
+
+    /// Disable dynamic test linking.
+    ///
+    /// Use this when the project is built with `--no-dynamic-test-linking`, so verification reuses
+    /// that build cache.
+    #[arg(long)]
+    pub no_dynamic_test_linking: bool,
 }
 
 impl figment::Provider for VerifyBytecodeArgs {
@@ -152,6 +159,9 @@ impl figment::Provider for VerifyBytecodeArgs {
             && Config::option_outranks_env("eth_rpc_url", rpc_url, "ETH_RPC_URL")
         {
             dict.insert("eth_rpc_url".into(), rpc_url.clone().into());
+        }
+        if self.no_dynamic_test_linking {
+            dict.insert("dynamic_test_linking".into(), false.into());
         }
 
         Ok(figment::value::Map::from([(Config::selected_profile(), dict)]))
