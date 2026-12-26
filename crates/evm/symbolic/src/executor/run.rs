@@ -493,7 +493,9 @@ impl SymbolicExecutor {
         // Like a stateless proof, drain the deferred branches when nested hard arithmetic was the
         // only remaining limitation of a deterministic sequence search.
         let mut completed_paths = 0;
-        let mut result = self.run_invariant_inner(&input, &mut completed_paths);
+        let mut explored_depth = 0;
+        let mut result =
+            self.run_invariant_inner(&input, &mut completed_paths, &mut explored_depth);
         for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
             if !self.retries_nested_deferred(matches!(
                 &result,
@@ -508,7 +510,8 @@ impl SymbolicExecutor {
             self.cut_loops.clear();
             self.nested_deferred_mode = mode;
             completed_paths = 0;
-            result = self.run_invariant_inner(&input, &mut completed_paths);
+            explored_depth = 0;
+            result = self.run_invariant_inner(&input, &mut completed_paths, &mut explored_depth);
         }
 
         match result {
@@ -524,7 +527,11 @@ impl SymbolicExecutor {
             }
             Ok(result) => result,
             Err(err) => {
-                let (kind, reason) = self.incomplete_reason(&err);
+                let (kind, mut reason) = self.incomplete_reason(&err);
+                if explored_depth > 0 && matches!(err, SymbolicError::PathLimit(_)) {
+                    reason =
+                        format!("{reason} after fully exploring invariant depth {explored_depth}");
+                }
                 SymbolicInvariantRunResult::Incomplete {
                     kind,
                     reason,
@@ -1091,6 +1098,7 @@ impl SymbolicExecutor {
         &mut self,
         input: &SymbolicInvariantRunInput<'_>,
         completed_paths: &mut usize,
+        explored_depth: &mut usize,
     ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
         if input.targets.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant has no targets"));
@@ -1137,6 +1145,10 @@ impl SymbolicExecutor {
             }
         }
 
+        // When every state is checked alike, a sequence with a reverted call that changed nothing
+        // finds only what the sequence without it finds.
+        let same_checks = input.check_interval == 1 && input.after_invariant.is_none();
+        let mut completed_call = false;
         let mut reaches_new_target = false;
         let mut frontier = vec![initial];
         for depth in 0..input.depth {
@@ -1174,6 +1186,14 @@ impl SymbolicExecutor {
                         }
                     }
                 }
+            }
+            // Sequences too short for a run have not made the checks of its end.
+            if (same_checks || depth >= input.min_depth)
+                && !unchecked
+                && !reaches_new_target
+                && self.deferred_incomplete().is_none()
+            {
+                *explored_depth = depth;
             }
             let mut next_frontier = Vec::new();
             for sequence in frontier {
@@ -1255,6 +1275,13 @@ impl SymbolicExecutor {
                                         let mut reverted_state = sequence.state.clone();
                                         reverted_state
                                             .take_reverted_top_level_effects(outcome.state);
+                                        if same_checks
+                                            && !reverted_state
+                                                .reverted_call_changed_state(&sequence.state)
+                                        {
+                                            completed_call = true;
+                                            continue;
+                                        }
                                         reverted_state
                                     }
                                     CallStatus::Success => outcome.state,
@@ -1306,11 +1333,11 @@ impl SymbolicExecutor {
                         }
                     }
                 }
-                // No handler call completed after this sequence. The first call has to, as only the
-                // state after `setUp` was checked. A sequence that is too short to be a run never
-                // got `afterInvariant`, nor the final check unless the interval has one here.
+                // No handler call continues this sequence. The first call has to complete, as only
+                // the state after `setUp` was checked. A sequence that is too short to be a run
+                // never got `afterInvariant`, nor the final check unless the interval has one here.
                 if next_frontier.len() == previous_len {
-                    unchecked |= depth == 0
+                    unchecked |= (depth == 0 && !completed_call)
                         || (depth < input.min_depth
                             && (input.after_invariant.is_some()
                                 || !symbolic_invariant_should_check(
