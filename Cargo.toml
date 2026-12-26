@@ -543,7 +543,7 @@ ron = "0.12"
 rustls = "0.23.49"
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["arbitrary_precision", "unbounded_depth"] }
+serde_json = { version = "1.0.151", features = ["arbitrary_precision", "unbounded_depth"] }
 shlex = "2"
 similar-asserts = "2.0"
 smolgen = { version = "0.1.1", features = ["build", "gitcl"] }
