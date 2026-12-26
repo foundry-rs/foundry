@@ -3035,8 +3035,9 @@ contract SymbolicDefaultInvariantLengthsIncomplete is DefaultInvariantLengths {
         .stderr_eq(str![[r#"
 Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
   invariant_complete()
+Warning: invariant_incomplete() is not proven: symbolic invariant execution requires explicit target senders
 
-"#]]);
+"#]].unordered());
 }
 
 #[forgetest_init]
