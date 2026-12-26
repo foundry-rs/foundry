@@ -21,6 +21,7 @@ pub(crate) use loop_merge::LoopMerge;
 
 const LEGACY_FAILED_UNMODELED: &str =
     "legacy_assertions failed() touches state Forge does not give it";
+const NETWORK_PRECOMPILE_REASON: &str = "network precompile not modeled";
 
 #[derive(Debug)]
 struct CallOutcome {
