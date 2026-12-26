@@ -309,6 +309,10 @@ impl SymbolicExecutor {
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
         state.constraints.extend(constraints);
+        // The call runs the precompile, not the code at its address.
+        if executor.precompiles.contains(target) && !is_ethereum_precompile(target) {
+            self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+        }
         Ok(SequenceCall {
             code,
             worklist: VecDeque::from([state]),
@@ -382,5 +386,47 @@ impl SymbolicExecutor {
             .collect::<Result<Vec<_>, SymbolicError>>()?;
         let storage = state.world.replay_storage_assignments(&self.cx, &model, false)?;
         Ok((sequence, storage))
+    }
+
+    /// Records that a call depends on its `msg.sender`.
+    pub(super) fn observe_caller(&mut self, state: &PathState) {
+        // The sender of predicates and `afterInvariant` is always `CALLER`.
+        if !state.invariant_predicate {
+            self.observe_sender(&state.caller_word);
+        }
+    }
+
+    /// Records that a call reads the address `word`, which it may get from the sender of a handler
+    /// call.
+    pub(super) fn observe_sender(&mut self, word: &SymExpr) {
+        // `CALLER` is the origin of predicates and `afterInvariant`, unless an earlier handler call
+        // left a prank active. Forge then restores the origin of that call.
+        if let Some(sender) = self.unobserved_sender
+            && word
+                .as_const()
+                .is_some_and(|word| [sender, CALLER].map(address_word).contains(&word))
+        {
+            self.unobserved_sender = None;
+        }
+    }
+
+    /// Records that a call depends on the storage of `account`. An earlier call of the sequence
+    /// may have deleted it if the account sent that call without having code.
+    pub(super) fn observe_account_storage(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        account: SymExpr,
+    ) -> Result<(), SymbolicError> {
+        if self.unobserved_sender.is_some()
+            && state
+                .extcode_size_word(&mut self.cx, executor, account)?
+                .as_const()
+                // One byte can be the code that a mock gave the account since.
+                .is_none_or(|size| size <= U256::ONE)
+        {
+            self.unobserved_sender = None;
+        }
+        Ok(())
     }
 }

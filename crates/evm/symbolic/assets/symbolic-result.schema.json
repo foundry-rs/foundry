@@ -95,7 +95,6 @@
       "then": {
         "properties": {
           "incomplete": { "type": "null" },
-          "counterexample": { "$ref": "#/$defs/counterexample" },
           "replay": {
             "properties": {
               "required": { "const": true },
@@ -463,6 +462,13 @@
           "type": ["string", "null"]
         },
         "svm_returns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^0x([0-9a-fA-F]{2})*$"
+          }
+        },
+        "random_returns": {
           "type": "array",
           "items": {
             "type": "string",

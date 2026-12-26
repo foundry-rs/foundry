@@ -271,11 +271,7 @@ fn accept_synced_corpus_file(
         }
 
         warn!(target: "corpus", "not overwriting conflicting corpus file {}", corpus_path.display());
-        let quarantine_path =
-            entry.path.with_file_name(format!("{}.{}.invalid", entry.name(), Uuid::new_v4()));
-        if let Err(err) = std::fs::rename(&entry.path, &quarantine_path) {
-            debug!(target: "corpus", %err, "failed to quarantine conflicting corpus file {}", entry.path.display());
-        }
+        quarantine_corpus_file(entry, "conflicting");
         return false;
     }
 
@@ -807,9 +803,31 @@ pub struct DynamicTargetCtx<'a> {
     pub artifact_filters: &'a ArtifactFilters,
 }
 
-/// Registers contracts created by the last tx so subsequent txs in the same replayed sequence
-/// can target them.
-pub(crate) fn register_replay_created(
+impl DynamicTargetCtx<'_> {
+    /// Adds the contracts that the last call of `executor`, with `state_changeset`, created or
+    /// touched to `fuzzed_contracts`, and their addresses to `created`.
+    pub(crate) fn collect_created<FEN: FoundryEvmNetwork>(
+        &self,
+        executor: &Executor<FEN>,
+        fuzzed_contracts: &FuzzRunIdentifiedContracts,
+        state_changeset: &PendingState,
+        created: &mut Vec<Address>,
+    ) -> eyre::Result<()> {
+        fuzzed_contracts.collect_created_contracts(
+            state_changeset.account_changes(),
+            |code_hash| executor.backend().code_by_hash(code_hash),
+            self.project_contracts,
+            self.setup_contracts,
+            self.artifact_filters,
+            created,
+        )
+    }
+}
+
+/// Registers contracts created or touched by the last tx so subsequent txs in the same replayed
+/// sequence can target them.
+pub(crate) fn register_replay_created<FEN: FoundryEvmNetwork>(
+    executor: &Executor<FEN>,
     state_changeset: &PendingState,
     dynamic: Option<&DynamicTargetCtx<'_>>,
     fuzzed_contracts: Option<&FuzzRunIdentifiedContracts>,
@@ -818,16 +836,12 @@ pub(crate) fn register_replay_created(
     let (Some(dynamic), Some(fuzzed_contracts)) = (dynamic, fuzzed_contracts) else {
         return;
     };
-    // A created contract is collected again by every later call that touches it. Record each
-    // address once, so clearing a suffix of `created` never drops a target an earlier call made.
+    // A contract is collected again by a later call that changes its code. Record each address
+    // once, so clearing a suffix of `created` never drops a target an earlier call made.
     let mut collected = Vec::new();
-    if let Err(error) = fuzzed_contracts.collect_created_contracts(
-        state_changeset.account_changes(),
-        dynamic.project_contracts,
-        dynamic.setup_contracts,
-        dynamic.artifact_filters,
-        &mut collected,
-    ) {
+    if let Err(error) =
+        dynamic.collect_created(executor, fuzzed_contracts, state_changeset, &mut collected)
+    {
         warn!(target: "corpus", "{error}");
     }
     for address in collected {
@@ -996,6 +1010,7 @@ fn replay_call<FEN: FoundryEvmNetwork>(
     }
     if kind == CampaignCallKind::Accepted {
         register_replay_created(
+            executor,
             &result.state_changeset,
             target.dynamic,
             target.fuzzed_contracts,
@@ -1390,10 +1405,11 @@ impl WorkerCorpus {
 
     /// Persists the current optimization best value and sequence to disk.
     fn persist_optimization_state(&self) {
-        let optimization_best = self
-            .optimization_best_value
-            .map(|value| (value, self.optimization_best_sequence.as_slice()));
-        persist_optimization_output(&self.config, optimization_best);
+        persist_campaign_optimization(
+            &self.config,
+            self.optimization_best_value,
+            &self.optimization_best_sequence,
+        );
     }
 
     /// Collects EVM and sancov coverage from call result and updates metrics.
@@ -1489,9 +1505,8 @@ impl WorkerCorpus {
                 Err(_) => continue,
             };
 
-            let exec = executor.clone();
-
-            let Ok(raw) = exec.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
+            let Ok(raw) =
+                executor.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
             else {
                 continue;
             };
@@ -1621,14 +1636,7 @@ impl WorkerCorpus {
                 }
                 Err(err) => {
                     warn!(target: "corpus", "skipping unreadable corpus file {}: {err}", entry.path.display());
-                    let quarantine_path = entry.path.with_file_name(format!(
-                        "{}.{}.invalid",
-                        entry.name(),
-                        Uuid::new_v4()
-                    ));
-                    if let Err(err) = std::fs::rename(&entry.path, &quarantine_path) {
-                        debug!(target: "corpus", %err, "failed to quarantine unreadable corpus file {}", entry.path.display());
-                    }
+                    quarantine_corpus_file(&entry, "unreadable");
                     continue;
                 }
             };
@@ -1892,51 +1900,19 @@ impl WorkerCorpus {
     // TODO(dani): currently only master syncs metrics?
     /// Syncs local metrics with global corpus metrics by calculating and applying deltas.
     pub(crate) fn sync_metrics(&mut self, global_corpus_metrics: &GlobalCorpusMetrics) {
-        // Calculate delta metrics since last sync.
-        let edges_delta = self
-            .metrics
-            .cumulative_edges_seen
-            .saturating_sub(self.last_sync_metrics.cumulative_edges_seen);
-        let features_delta = self
-            .metrics
-            .cumulative_features_seen
-            .saturating_sub(self.last_sync_metrics.cumulative_features_seen);
-        // For corpus count and favored items, calculate deltas.
-        let corpus_count_delta =
-            self.metrics.corpus_count as isize - self.last_sync_metrics.corpus_count as isize;
-        let favored_delta =
-            self.metrics.favored_items as isize - self.last_sync_metrics.favored_items as isize;
-
-        // Add delta values to global metrics.
-
-        if edges_delta > 0 {
-            global_corpus_metrics.cumulative_edges_seen.fetch_add(edges_delta, Ordering::Relaxed);
-        }
-        if features_delta > 0 {
-            global_corpus_metrics
-                .cumulative_features_seen
-                .fetch_add(features_delta, Ordering::Relaxed);
-        }
-
-        if corpus_count_delta > 0 {
-            global_corpus_metrics
-                .corpus_count
-                .fetch_add(corpus_count_delta as usize, Ordering::Relaxed);
-        } else if corpus_count_delta < 0 {
-            global_corpus_metrics
-                .corpus_count
-                .fetch_sub((-corpus_count_delta) as usize, Ordering::Relaxed);
-        }
-
-        if favored_delta > 0 {
-            global_corpus_metrics
-                .favored_items
-                .fetch_add(favored_delta as usize, Ordering::Relaxed);
-        } else if favored_delta < 0 {
-            global_corpus_metrics
-                .favored_items
-                .fetch_sub((-favored_delta) as usize, Ordering::Relaxed);
-        }
+        // Add the deltas since the last sync to the global metrics.
+        let (metrics, last) = (&self.metrics, &self.last_sync_metrics);
+        let global = global_corpus_metrics;
+        global.cumulative_edges_seen.fetch_add(
+            metrics.cumulative_edges_seen.saturating_sub(last.cumulative_edges_seen),
+            Ordering::Relaxed,
+        );
+        global.cumulative_features_seen.fetch_add(
+            metrics.cumulative_features_seen.saturating_sub(last.cumulative_features_seen),
+            Ordering::Relaxed,
+        );
+        add_delta(&global.corpus_count, metrics.corpus_count, last.corpus_count);
+        add_delta(&global.favored_items, metrics.favored_items, last.favored_items);
 
         // Store current metrics as last sync metrics for next delta calculation.
         self.last_sync_metrics = self.metrics.clone();
@@ -2005,10 +1981,7 @@ impl WorkerCorpus {
         if self.id != 0 {
             self.calibrate(executor, target, true)?;
         }
-        if !coordinator.wait() {
-            return Ok(());
-        }
-
+        coordinator.wait();
         Ok(())
     }
 
@@ -2123,14 +2096,12 @@ fn sequence_from_test_trace(
     Some(sequence)
 }
 
-fn persist_optimization_output(
+pub(crate) fn persist_campaign_optimization(
     config: &FuzzCorpusConfig,
-    optimization_best: Option<(I256, &[BasicTxDetails])>,
+    value: Option<I256>,
+    sequence: &[BasicTxDetails],
 ) {
-    let Some(root) = &config.corpus_dir else {
-        return;
-    };
-    let Some((value, sequence)) = optimization_best else {
+    let (Some(root), Some(value)) = (&config.corpus_dir, value) else {
         return;
     };
     let state = OptimizationState { best_value: value, best_sequence: sequence.to_vec() };
@@ -2145,14 +2116,6 @@ fn persist_optimization_output(
             sequence.len()
         );
     }
-}
-
-pub(crate) fn persist_campaign_optimization(
-    config: &FuzzCorpusConfig,
-    value: Option<I256>,
-    sequence: &[BasicTxDetails],
-) {
-    persist_optimization_output(config, value.map(|value| (value, sequence)));
 }
 
 fn has_legacy_invariant_corpus_dirs(path: &Path) -> bool {
@@ -2177,6 +2140,24 @@ fn unique_corpus_entries<'a>(
         }
         is_new
     })
+}
+
+/// Renames the `kind` corpus file of `entry` so that it is no longer loaded.
+fn quarantine_corpus_file(entry: &CorpusDirEntry, kind: &str) {
+    let quarantine_path =
+        entry.path.with_file_name(format!("{}.{}.invalid", entry.name(), Uuid::new_v4()));
+    if let Err(err) = std::fs::rename(&entry.path, &quarantine_path) {
+        debug!(target: "corpus", %err, "failed to quarantine {kind} corpus file {}", entry.path.display());
+    }
+}
+
+/// Adds `current - last`, which can be negative, to `global`.
+fn add_delta(global: &AtomicUsize, current: usize, last: usize) {
+    if current > last {
+        global.fetch_add(current - last, Ordering::Relaxed);
+    } else {
+        global.fetch_sub(last - current, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

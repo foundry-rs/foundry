@@ -30,14 +30,14 @@ pub(super) fn write_smt_assertions(
         out.push_str("(define-fun ");
         binding.write_definition_header(out, idx);
         match binding {
-            SmtBinding::Expr(expr) => writer.write_expr(out, expr, Some(idx), None),
-            SmtBinding::Bool(expr) => writer.write_bool(out, expr, None, Some(idx)),
+            SmtBinding::Expr(expr) => writer.write_expr_kind(out, expr),
+            SmtBinding::Bool(expr) => writer.write_bool_kind(out, expr),
         }
         out.push_str(")\n");
     }
     for constraint in constraints {
         out.push_str("(assert ");
-        writer.write_bool(out, constraint, None, None);
+        writer.write_bool(out, constraint);
         out.push_str(")\n");
     }
     Ok(())
@@ -91,7 +91,7 @@ impl SmtCsePlan {
         if !self.expr_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
-        match expr.kind() {
+        ensure_sufficient_stack(|| match expr.kind() {
             SymExprKind::Const(_)
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
@@ -117,7 +117,7 @@ impl SmtCsePlan {
                 self.walk_expr(left, bind);
                 self.walk_expr(right, bind);
             }
-        }
+        });
         if bind
             && Self::expr_can_bind(expr)
             && let Some(visit) = self.expr_visits.get_mut(expr)
@@ -132,8 +132,8 @@ impl SmtCsePlan {
         if !self.bool_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
-        match expr.kind() {
-            SymBoolExprKind::Const(_) => return,
+        ensure_sufficient_stack(|| match expr.kind() {
+            SymBoolExprKind::Const(_) => {}
             SymBoolExprKind::Not(value) => self.walk_bool(value, bind),
             SymBoolExprKind::And(values) => {
                 for value in values.iter() {
@@ -144,8 +144,9 @@ impl SmtCsePlan {
                 self.walk_expr(left, bind);
                 self.walk_expr(right, bind);
             }
-        }
+        });
         if bind
+            && expr.as_const().is_none()
             && let Some(visit) = self.bool_visits.get_mut(expr)
             && visit.count > 1
         {
@@ -186,20 +187,15 @@ struct SmtCseWriter<'a> {
 }
 
 impl SmtCseWriter<'_> {
-    fn write_expr(
-        &self,
-        out: &mut String,
-        expr: &SymExpr,
-        skip_expr: Option<usize>,
-        skip_bool: Option<usize>,
-    ) {
-        if let Some(idx) = self.plan.expr_visits.get(expr).and_then(|visit| visit.binding)
-            && Some(idx) != skip_expr
-        {
+    fn write_expr(&self, out: &mut String, expr: &SymExpr) {
+        if let Some(idx) = self.plan.expr_visits.get(expr).and_then(|visit| visit.binding) {
             let _ = write!(out, "__sym_expr_{idx}");
             return;
         }
+        ensure_sufficient_stack(|| self.write_expr_kind(out, expr));
+    }
 
+    fn write_expr_kind(&self, out: &mut String, expr: &SymExpr) {
         match expr.kind() {
             SymExprKind::Const(value) => {
                 let _ = write!(out, "(_ bv{value} 256)");
@@ -210,7 +206,7 @@ impl SmtCseWriter<'_> {
             | SymExprKind::Hash { name: symbol, .. } => out.push_str(self.cx.symbol_name(*symbol)),
             SymExprKind::Not(value) => {
                 out.push_str("(bvnot ");
-                self.write_expr(out, value, skip_expr, skip_bool);
+                self.write_expr(out, value);
                 out.push(')');
             }
             SymExprKind::BinOp(op, left, right) => {
@@ -220,16 +216,16 @@ impl SmtCseWriter<'_> {
                 }
                 if *op == SymBinOp::MulHigh {
                     out.push_str("((_ extract 511 256) (bvmul ((_ zero_extend 256) ");
-                    self.write_expr(out, left, None, None);
+                    self.write_expr(out, left);
                     out.push_str(") ((_ zero_extend 256) ");
-                    self.write_expr(out, right, None, None);
+                    self.write_expr(out, right);
                     out.push_str(")))");
                     return;
                 }
                 let _ = write!(out, "({} ", op.smt());
-                self.write_expr(out, left, skip_expr, skip_bool);
+                self.write_expr(out, left);
                 out.push(' ');
-                self.write_expr(out, right, skip_expr, skip_bool);
+                self.write_expr(out, right);
                 out.push(')');
             }
             SymExprKind::TernOp(op, left, right, modulus) => {
@@ -237,11 +233,11 @@ impl SmtCseWriter<'_> {
             }
             SymExprKind::Ite(cond, left, right) => {
                 out.push_str("(ite ");
-                self.write_bool(out, cond, skip_expr, skip_bool);
+                self.write_bool(out, cond);
                 out.push(' ');
-                self.write_expr(out, left, skip_expr, skip_bool);
+                self.write_expr(out, left);
                 out.push(' ');
-                self.write_expr(out, right, skip_expr, skip_bool);
+                self.write_expr(out, right);
                 out.push(')');
             }
         }
@@ -261,7 +257,7 @@ impl SmtCseWriter<'_> {
     ) {
         if op == SymBinOp::UDiv {
             out.push_str("(ite (= ");
-            self.write_expr(out, right, None, None);
+            self.write_expr(out, right);
             let _ = write!(out, " (_ bv0 256)) (_ bv{} 256) ", U256::MAX);
         }
         let _ = write!(
@@ -271,9 +267,9 @@ impl SmtCseWriter<'_> {
             op.smt(),
             width - 1
         );
-        self.write_expr(out, left, None, None);
+        self.write_expr(out, left);
         let _ = write!(out, ") ((_ extract {} 0) ", width - 1);
-        self.write_expr(out, right, None, None);
+        self.write_expr(out, right);
         out.push_str(")))");
         if op == SymBinOp::UDiv {
             out.push(')');
@@ -293,53 +289,48 @@ impl SmtCseWriter<'_> {
         // else:
         //   low_256((zext(left) op zext(right)) reduce zext(modulus))
         out.push_str("(ite (= ");
-        self.write_expr(out, modulus, None, None);
+        self.write_expr(out, modulus);
         let _ = write!(
             out,
             " (_ bv0 256)) (_ bv0 256) ((_ extract 255 0) ({reduce} ({op} ((_ zero_extend 256) "
         );
-        self.write_expr(out, left, None, None);
+        self.write_expr(out, left);
         out.push_str(") ((_ zero_extend 256) ");
-        self.write_expr(out, right, None, None);
+        self.write_expr(out, right);
         out.push_str(")) ((_ zero_extend 256) ");
-        self.write_expr(out, modulus, None, None);
+        self.write_expr(out, modulus);
         out.push_str("))))");
     }
 
-    fn write_bool(
-        &self,
-        out: &mut String,
-        expr: &SymBoolExpr,
-        skip_expr: Option<usize>,
-        skip_bool: Option<usize>,
-    ) {
-        if let Some(idx) = self.plan.bool_visits.get(expr).and_then(|visit| visit.binding)
-            && Some(idx) != skip_bool
-        {
+    fn write_bool(&self, out: &mut String, expr: &SymBoolExpr) {
+        if let Some(idx) = self.plan.bool_visits.get(expr).and_then(|visit| visit.binding) {
             let _ = write!(out, "__sym_bool_{idx}");
             return;
         }
+        ensure_sufficient_stack(|| self.write_bool_kind(out, expr));
+    }
 
+    fn write_bool_kind(&self, out: &mut String, expr: &SymBoolExpr) {
         match expr.kind() {
             SymBoolExprKind::Const(value) => out.push_str(if *value { "true" } else { "false" }),
             SymBoolExprKind::Not(value) => {
                 out.push_str("(not ");
-                self.write_bool(out, value, skip_expr, skip_bool);
+                self.write_bool(out, value);
                 out.push(')');
             }
             SymBoolExprKind::And(values) => {
                 out.push_str("(and");
                 for value in values.iter() {
                     out.push(' ');
-                    self.write_bool(out, value, skip_expr, skip_bool);
+                    self.write_bool(out, value);
                 }
                 out.push(')');
             }
             SymBoolExprKind::Cmp(op, left, right) => {
                 let _ = write!(out, "({} ", op.smt());
-                self.write_expr(out, left, skip_expr, skip_bool);
+                self.write_expr(out, left);
                 out.push(' ');
-                self.write_expr(out, right, skip_expr, skip_bool);
+                self.write_expr(out, right);
                 out.push(')');
             }
         }

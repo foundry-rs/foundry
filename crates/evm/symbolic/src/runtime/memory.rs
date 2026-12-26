@@ -668,9 +668,9 @@ impl SymMemory {
         dest: SymExpr,
         size: SymExpr,
         src: SymBytes,
-    ) -> Result<(), SymbolicError> {
+    ) {
         if src.is_empty() {
-            return Ok(());
+            return;
         }
         if let Some(size) = size.eval() {
             let size = usize::try_from(size).map_or(src.len(), |size| size.min(src.len()));
@@ -678,7 +678,7 @@ impl SymMemory {
                 let src = src.slice_concrete(cx, 0, size);
                 self.store_bytes_offset(cx, dest, src);
             }
-            return Ok(());
+            return;
         }
 
         if let Some(dest) = dest.as_const() {
@@ -705,7 +705,6 @@ impl SymMemory {
             let bytes = SymBytes::exprs(cx, bytes);
             self.store_symbolic_sized_bytes(cx, dest, bytes, size);
         }
-        Ok(())
     }
 
     pub(crate) fn copy_calldata_to_offset(
@@ -732,9 +731,9 @@ impl SymMemory {
         size: SymExpr,
         max_size: usize,
         calldata: &SymCalldata,
-    ) -> Result<(), SymbolicError> {
+    ) {
         let bytes = calldata.read_bytes_offset(cx, offset, max_size);
-        self.copy_bytes_size_offset(cx, dest, size, bytes)
+        self.copy_bytes_size_offset(cx, dest, size, bytes);
     }
 
     fn copy_size_byte(
@@ -780,7 +779,8 @@ impl SymMemory {
         }
         return_data.check_copy_range(&offset, max_size)?;
         let bytes = return_data.read_bytes_offset(cx, offset, max_size);
-        self.copy_bytes_size_offset(cx, dest, size, bytes)
+        self.copy_bytes_size_offset(cx, dest, size, bytes);
+        Ok(())
     }
 
     pub(crate) fn copy_call_output_offset(
@@ -877,13 +877,12 @@ impl SymMemory {
         dest: SymExpr,
         src: SymExpr,
         size: usize,
-    ) -> Result<(), SymbolicError> {
+    ) {
         if size == 0 {
-            return Ok(());
+            return;
         }
         let bytes = self.read_bytes_offset(cx, src, size);
         self.store_bytes_offset(cx, dest, bytes);
-        Ok(())
     }
 
     pub(crate) fn copy_memory_symbolic_size(
@@ -893,12 +892,12 @@ impl SymMemory {
         src: SymExpr,
         size: SymExpr,
         max_size: usize,
-    ) -> Result<(), SymbolicError> {
+    ) {
         if max_size == 0 {
-            return Ok(());
+            return;
         }
         let source = self.read_bytes_offset(cx, src, max_size);
-        self.copy_bytes_size_offset(cx, dest, size, source)
+        self.copy_bytes_size_offset(cx, dest, size, source);
     }
 
     pub(crate) fn return_data(
@@ -906,9 +905,9 @@ impl SymMemory {
         cx: &mut SymCx,
         offset: SymExpr,
         size: usize,
-    ) -> Result<SymReturnData, SymbolicError> {
+    ) -> SymReturnData {
         let bytes = self.read_bytes_offset(cx, offset, size);
-        Ok(SymReturnData::from_bytes(cx, bytes))
+        SymReturnData::from_bytes(cx, bytes)
     }
 
     pub(crate) fn return_data_symbolic_size(
@@ -917,11 +916,11 @@ impl SymMemory {
         offset: SymExpr,
         size: SymExpr,
         max_size: usize,
-    ) -> Result<SymReturnData, SymbolicError> {
-        Ok(SymReturnData {
+    ) -> SymReturnData {
+        SymReturnData {
             bytes: self.read_bytes_symbolic_size(cx, offset, size.clone(), max_size),
             len_word: size,
-        })
+        }
     }
 }
 
@@ -934,6 +933,8 @@ pub(crate) struct SymCode {
     /// The first opcode position with a symbolic byte. That byte may be a `JUMPDEST` or a `PUSH`
     /// that hides later ones, so the jump table is unknown from this position on.
     symbolic_jumpdests_from: Option<usize>,
+    /// The code size, at most `bytes.len()`, which only initcode has symbolic.
+    size_word: SymExpr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -950,6 +951,7 @@ impl SymCode {
             jump_table: JumpTable::default(),
             legacy: true,
             symbolic_jumpdests_from: None,
+            size_word: SymExpr::zero(cx),
         }
     }
 
@@ -973,7 +975,13 @@ impl SymCode {
         };
         let analyzed = Bytecode::new_legacy(Bytes::from(analysis));
         let jump_table = analyzed.legacy_jump_table().cloned().unwrap_or_default();
-        Self { bytes, jump_table, legacy: false, symbolic_jumpdests_from }
+        let size_word = SymExpr::constant(cx, U256::from(bytes.len()));
+        Self { bytes, jump_table, legacy: false, symbolic_jumpdests_from, size_word }
+    }
+
+    /// Initcode of a size of at most `bytes.len()`, whose bytes past its end are zero.
+    pub(crate) fn with_size_word(cx: &mut SymCx, bytes: SymBytes, size_word: SymExpr) -> Self {
+        Self { size_word, ..Self::from_bytes(cx, bytes) }
     }
 
     pub(crate) fn concrete(cx: &mut SymCx, bytes: Vec<u8>) -> Self {
@@ -983,11 +991,23 @@ impl SymCode {
     pub(crate) fn from_bytecode(cx: &mut SymCx, bytecode: &Bytecode) -> Self {
         let bytes = SymBytes::concrete(cx, bytecode.original_byte_slice().to_vec());
         let jump_table = bytecode.legacy_jump_table().cloned().unwrap_or_default();
-        Self { bytes, jump_table, legacy: !bytecode.is_eip7702(), symbolic_jumpdests_from: None }
+        let size_word = SymExpr::constant(cx, U256::from(bytes.len()));
+        Self {
+            bytes,
+            jump_table,
+            legacy: !bytecode.is_eip7702(),
+            symbolic_jumpdests_from: None,
+            size_word,
+        }
     }
 
+    /// Returns the number of code bytes, which is the bound of a symbolic size.
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
+    }
+
+    pub(crate) fn size_word(&self) -> SymExpr {
+        self.size_word.clone()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
