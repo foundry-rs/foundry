@@ -11,7 +11,7 @@ use foundry_compilers::{
     },
     svm_untagged,
 };
-use foundry_config::{Config, SolcReq};
+use foundry_config::{Config, SolcReq, find_project_root};
 use semver::{BuildMetadata, Version};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, path::PathBuf};
@@ -72,7 +72,7 @@ struct ResolvedCompiler {
 /// CLI arguments for `forge compiler resolve`.
 #[derive(Debug, Parser)]
 pub struct ResolveArgs {
-    /// The root directory
+    /// The project's root directory. Defaults to the discovered project root.
     #[arg(long, short, value_hint = ValueHint::DirPath, value_name = "PATH")]
     root: Option<PathBuf>,
 
@@ -89,10 +89,14 @@ impl ResolveArgs {
     pub fn run(self) -> Result<()> {
         let Self { root, skip, path } = self;
 
-        let root = root.unwrap_or_else(|| PathBuf::from("."));
+        let root = match root {
+            Some(root) => root,
+            None => find_project_root(None)?,
+        };
         let mut config = Config::load_with_root(&root)?;
         install::install_missing_dependencies(&mut config, || Config::load_with_root(&root))?;
-        let project = config.project()?;
+        // Resolve relative project paths against the selected root before building the graph.
+        let project = config.canonic().project()?;
 
         let graph = Graph::resolve(&project.paths)?;
         let sources = graph.into_sources_by_version(&project)?.sources;
