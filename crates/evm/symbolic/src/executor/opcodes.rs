@@ -242,6 +242,7 @@ impl SymbolicExecutor {
             parent.witness_preferences = std::mem::take(&mut outcome.state.witness_preferences);
             parent.next_symbol = outcome.state.next_symbol;
             parent.svm_returns = std::mem::take(&mut outcome.state.svm_returns);
+            parent.random_returns = std::mem::take(&mut outcome.state.random_returns);
             parent.storage_load_hooks = std::mem::take(&mut outcome.state.storage_load_hooks);
             parent.storage_store_hooks = std::mem::take(&mut outcome.state.storage_store_hooks);
             parent.mapping_storage_store_hooks =
@@ -259,6 +260,7 @@ impl SymbolicExecutor {
                 if outcome.status == CallStatus::Revert {
                     parent.reverter.get_or_insert(hook.callback_target);
                 }
+                parent.world.take_snapshots_from(&mut outcome.state.world);
                 parent.world.merge_replay_metadata_from(&outcome.state.world);
                 let start = state.persistent_writes.len();
                 parent.replay_persistent_writes(&mut self.cx, executor, start)?;
