@@ -6329,7 +6329,8 @@ contract SymbolicFuzzCorpusReverts is Test {
     function onStoreCheatcodeError(address, bytes32, bytes32, bytes32 newValue) external {
         if (uint256(newValue) == 9) {
             try reverter.f(9) {} catch {}
-            vm.setNonce(address(this), 0);
+            vm.expectRevert("expected");
+            reverter.f(9);
         }
     }
 

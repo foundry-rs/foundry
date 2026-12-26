@@ -1213,7 +1213,14 @@ contract HookedHandler is Test {
     }
 
     function onNonceCounterStore(address, bytes32, bytes32, bytes32 newValue) external {
-        if (uint256(newValue) == 5) vm.setNonce(address(this), 0);
+        if (uint256(newValue) == 5) {
+            vm.expectRevert("expected");
+            this.failOther();
+        }
+    }
+
+    function failOther() external pure {
+        revert("other");
     }
 
     function set(uint256 newNumber) external {
