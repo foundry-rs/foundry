@@ -2150,7 +2150,7 @@ impl EthApi<FoundryNetwork> {
                 )
                 .try_into()?;
             return match result {
-                GasEstimationCallResult::Success(gas) => Ok(gas),
+                GasEstimationCallResult::Success { gas_used, .. } => Ok(gas_used),
                 GasEstimationCallResult::OutOfGas => {
                     Err(InvalidTransactionError::BasicOutOfGas(u128::from(gas_limit)).into())
                 }
@@ -2270,8 +2270,8 @@ impl EthApi<FoundryNetwork> {
                     precompile_overrides.clone(),
                 ),
             );
-            if let Ok(GasEstimationCallResult::Success(gas)) = probe.try_into() {
-                return Ok(gas);
+            if let Ok(GasEstimationCallResult::Success { gas_used, .. }) = probe.try_into() {
+                return Ok(gas_used);
             }
         }
 
@@ -2292,8 +2292,8 @@ impl EthApi<FoundryNetwork> {
             ),
         );
 
-        let gas_used = match ethres.try_into()? {
-            GasEstimationCallResult::Success(gas) => Ok(gas),
+        let (gas_used, gas_spent) = match ethres.try_into()? {
+            GasEstimationCallResult::Success { gas_used, gas_spent } => Ok((gas_used, gas_spent)),
             GasEstimationCallResult::OutOfGas => {
                 Err(InvalidTransactionError::BasicOutOfGas(highest_gas_limit).into())
             }
@@ -2315,20 +2315,24 @@ impl EthApi<FoundryNetwork> {
         // exact-cost transactions, including Amsterdam calls below 21,000 gas, are considered.
         let mut lowest_gas_limit = gas_used.saturating_sub(1);
 
-        // pick a point that's close to the estimated gas
-        let mut mid_gas_limit =
-            std::cmp::min(gas_used * 3, (highest_gas_limit + lowest_gas_limit) / 2);
+        // Most calls need exactly the gas they spent before refunds, so confirm that first. A call
+        // that forwards all but 1/64 of its gas to another one needs up to 1/63 more.
+        let mut likely_gas_limits =
+            [gas_spent, gas_spent.saturating_sub(1), gas_spent * 64 / 63, gas_used * 3].into_iter();
 
         // Binary search for the ideal gas limit. The probes do not print console logs: a probe that
         // runs out of gas is expected, and the call above already succeeded.
         while lowest_gas_limit + 1 < highest_gas_limit {
+            let gas_limit = likely_gas_limits
+                .find(|limit| (lowest_gas_limit + 1..highest_gas_limit).contains(limit))
+                .unwrap_or((highest_gas_limit + lowest_gas_limit) / 2);
             let ethres = self.backend.call_with_state_typed_gas_limit(
                 &state,
                 request.clone(),
                 fees.clone(),
                 block_env.clone(),
                 GasEstimateCallOptions::new(
-                    mid_gas_limit as u64,
+                    gas_limit as u64,
                     disable_fee_charge,
                     monad_context.clone(),
                     ConsoleLogs::Never,
@@ -2337,26 +2341,24 @@ impl EthApi<FoundryNetwork> {
             );
 
             match ethres.try_into()? {
-                GasEstimationCallResult::Success(_) => {
+                GasEstimationCallResult::Success { .. } => {
                     // If the transaction succeeded, we can set a ceiling for the highest gas limit
-                    // at the current midpoint, as spending any more gas would
+                    // at the probed limit, as spending any more gas would
                     // make no sense (as the TX would still succeed).
-                    highest_gas_limit = mid_gas_limit;
+                    highest_gas_limit = gas_limit;
                 }
                 GasEstimationCallResult::OutOfGas
                 | GasEstimationCallResult::Revert(_)
                 | GasEstimationCallResult::EvmError(_) => {
                     // If the transaction failed, we can set a floor for the lowest gas limit at the
-                    // current midpoint, as spending any less gas would make no
+                    // probed limit, as spending any less gas would make no
                     // sense (as the TX would still revert due to lack of gas).
                     //
                     // We don't care about the reason here, as we known that transaction is correct
                     // as it succeeded earlier
-                    lowest_gas_limit = mid_gas_limit;
+                    lowest_gas_limit = gas_limit;
                 }
             };
-            // new midpoint
-            mid_gas_limit = (highest_gas_limit + lowest_gas_limit) / 2;
         }
 
         trace!(target : "node", "Estimated Gas for call {:?}", highest_gas_limit);
@@ -6450,7 +6452,7 @@ fn execution_error(exit: InstrStop) -> Option<String> {
 
 /// Keeps result of a call to the EVM used for gas estimation.
 enum GasEstimationCallResult {
-    Success(u128),
+    Success { gas_used: u128, gas_spent: u128 },
     OutOfGas,
     Revert(Option<Bytes>),
     EvmError(InstrStop),
@@ -6474,9 +6476,9 @@ impl TryFrom<Result<CallOutcome>> for GasEstimationCallResult {
                 Ok(Self::OutOfGas)
             }
             Err(err) => Err(err),
-            Ok(CallOutcome { exit, output, gas_used, .. }) => {
+            Ok(CallOutcome { exit, output, gas_used, gas_spent, .. }) => {
                 if exit.is_success() {
-                    Ok(Self::Success(gas_used))
+                    Ok(Self::Success { gas_used, gas_spent })
                 } else if exit.is_revert() {
                     Ok(Self::Revert(Some(output)))
                 } else if exit.is_out_of_gas() {
