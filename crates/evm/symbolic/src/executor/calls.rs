@@ -873,18 +873,25 @@ impl SymbolicExecutor {
         let continues = matches!(outcome, StepOutcome::Continue);
         // The path that a `vm.assume` rejects continues with its check still deferred, only to be
         // dropped.
-        let forked =
-            paths.len() + usize::from(continues && !state.has_deferred_feasibility_check()) > 1;
-        let fork = forked.then(Arc::default);
+        let continued = usize::from(continues && !state.has_deferred_feasibility_check());
+        let fork = (paths.len() + continued > 1).then(|| {
+            let undecided = paths
+                .iter()
+                .filter(|path| path.has_deferred_feasibility_check())
+                .map(|path| path.constraints.clone())
+                .collect::<Vec<_>>();
+            let feasible = paths.len() + continued - undecided.len();
+            Arc::new(Mutex::new(ForkCoverage::new(feasible, undecided)))
+        });
         for mut path in paths {
             path.loops.forks.extend(fork.clone());
-            if self.take_loop_jump(&mut path, code, pc, bound) {
+            if self.take_loop_jump(&mut path, code, pc, bound)? {
                 worklist.push_back(path);
             }
         }
         if continues {
             state.loops.forks.extend(fork);
-            if !self.take_loop_jump(state, code, pc, bound) {
+            if !self.take_loop_jump(state, code, pc, bound)? {
                 return Ok(StepOutcome::AssumeRejected);
             }
         }
@@ -900,9 +907,9 @@ impl SymbolicExecutor {
         code: &SymCode,
         source_pc: usize,
         bound: u32,
-    ) -> bool {
+    ) -> Result<bool, SymbolicError> {
         if state.pc >= source_pc {
-            return true;
+            return Ok(true);
         }
         let key = state.loop_key(code);
         let loops = &mut state.loops;
@@ -922,9 +929,9 @@ impl SymbolicExecutor {
             loops.passed.truncate(index);
         }
         loops.passed.insert(key.clone(), (state.depth, forks));
-        let Some((first_step, last_forks)) = passed else { return true };
+        let Some((first_step, last_forks)) = passed else { return Ok(true) };
 
-        let jumps = loops.jumps.entry(key).or_insert_with(|| LoopJumps {
+        let mut jumps = loops.jumps.remove(&key).unwrap_or_else(|| LoopJumps {
             first_step,
             first_forks: forks,
             ..Default::default()
@@ -932,7 +939,21 @@ impl SymbolicExecutor {
         // An iteration in which the path did not fork, as in a loop with a constant number of
         // iterations, adds no paths to bound.
         if last_forks != forks {
-            if jumps.count >= bound {
+            jumps.counted.push(last_forks..forks);
+            if jumps.counted.len() > bound as usize {
+                // The solver may not have decided every arm yet, and the path did not fork where
+                // the other arm is infeasible. Only a path that the bound may drop asks, as such
+                // arms often need hard arithmetic.
+                let mut counted = Vec::with_capacity(jumps.counted.len());
+                for iteration in jumps.counted {
+                    if self.any_forked(state, &state.loops.forks[iteration.clone()])? {
+                        counted.push(iteration);
+                    }
+                }
+                jumps.counted = counted;
+            }
+            if jumps.counted.len() > bound as usize {
+                let loops = &state.loops;
                 let first_step = jumps.first_step;
                 let untaken_arms = loops
                     .arms
@@ -946,15 +967,46 @@ impl SymbolicExecutor {
                     .collect();
                 let forks = loops.forks[jumps.first_forks..].to_vec();
                 self.cut_loops.push(CutLoop { forks, first_step, untaken_arms });
-                return false;
+                return Ok(false);
             }
-            jumps.count += 1;
         }
         jumps.total += 1;
         if jumps.total > bound {
             jumps.forks_past_bound = forks;
         }
-        true
+        state.loops.jumps.insert(key, jumps);
+        Ok(true)
+    }
+
+    /// Returns whether more than one arm of any of the `forks` of a path is feasible, which asks
+    /// the solver about arms that it has not decided yet.
+    fn any_forked(
+        &mut self,
+        state: &PathState,
+        forks: &[Arc<Mutex<ForkCoverage>>],
+    ) -> Result<bool, SymbolicError> {
+        for fork in forks {
+            loop {
+                let mut arms = fork.lock().unwrap();
+                if arms.feasible > 1 {
+                    return Ok(true);
+                }
+                let Some(constraints) = arms.undecided.pop() else { break };
+                drop(arms);
+                self.start_timeout_if_unset();
+                self.check_timeout()?;
+                let feasible = match self.is_sat_with_state(state, &constraints) {
+                    // Counts as a fork, so that the bound still ends the loop.
+                    Err(SymbolicError::SolverUnknown) => {
+                        self.defer_solver_unknown();
+                        true
+                    }
+                    feasible => feasible?,
+                };
+                fork.lock().unwrap().feasible += usize::from(feasible);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn handle_log(

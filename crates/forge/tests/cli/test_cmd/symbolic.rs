@@ -1597,6 +1597,17 @@ contract SymbolicLoopBound is Test {
         }
     }
 
+    // Only the solver can tell that `n >= 3` does not leave the loop in the fourth iteration, so
+    // for such an `n` only three iterations branch.
+    /// forge-config: default.symbolic.loop = 3
+    function checkLoopBoundIgnoresInfeasibleExit(uint8 n) public pure {
+        if (n > 11) return;
+        uint256 x = uint256(n) + n / 3;
+        uint256 i = 1;
+        while (i + i <= 2 * x) ++i;
+        assert(i != 5);
+    }
+
     // The second loop always runs five times, which says nothing about the first one.
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBoundIgnoresLaterConstantLoop(uint8 n) public pure {
@@ -1622,12 +1633,13 @@ contract SymbolicLoopBound is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 12 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 13 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallsInNestedConditions(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresEarlierBranch(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInfeasibleExit(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
 [PASS] checkLoopBoundIgnoresLaterConstantLoop(uint8) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (500)] checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256) ([METRICS])
@@ -1635,7 +1647,7 @@ Ran 12 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsCodeBehindSearch(uint256[4]) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 8 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 9 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
