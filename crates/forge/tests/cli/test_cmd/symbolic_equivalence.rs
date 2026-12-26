@@ -675,6 +675,29 @@ Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 }
 
 #[forgetest]
+fn equivalence_bounds_memory_ranges_at_the_end_of_the_host_word(cmd: _) {
+    // `size` is calldataload(0) & 63, and only an empty range fits at `offset`, 2^64 - 33.
+    let (size, offset) = ("603f5f3516", "67ffffffffffffffdf");
+    let args = ["--calldata-lengths", "32", "--ignore-out-of-gas"];
+    for (program, empty) in [
+        // CALLDATACOPY, CODECOPY, MCOPY and EXTCODECOPY to `offset`.
+        (format!("0x{size}5f{offset}37"), "0x00"),
+        (format!("0x{size}5f{offset}39"), "0x00"),
+        (format!("0x{size}5f{offset}5e"), "0x00"),
+        (format!("0x{size}5f{offset}303c"), "0x00"),
+        // KECCAK256, LOG0, RETURN and CREATE of the range at `offset`.
+        (format!("0x{size}{offset}2050"), "0x00"),
+        (format!("0x{size}{offset}a0"), "0x5f5fa0"),
+        (format!("0x{size}{offset}f3"), "0x5f5ff3"),
+        (format!("0x{size}{offset}5ff0"), "0x5f5f5ff0"),
+        // STATICCALL to the identity precompile with the range at `offset` as input.
+        (format!("0x5f5f{size}{offset}60045afa"), "0x00"),
+    ] {
+        assert_equivalent(&mut cmd, &program, empty, &args);
+    }
+}
+
+#[forgetest]
 fn equivalence_past_end_calldatacopy_zero_fills_clean_and_dirty_memory(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.via_ir = false;

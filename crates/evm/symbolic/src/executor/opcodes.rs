@@ -458,11 +458,21 @@ impl SymbolicExecutor {
             offset.clone(),
             size.clone(),
         );
+        // Only an empty range fits at an offset past the limit. The path then knows the size, so
+        // no copy computes the end of the range, which may not fit into a host word.
+        let past_limit = offset.as_const().is_some_and(|offset| {
+            !usize::try_from(offset)
+                .is_ok_and(|offset| expanded_memory_fits(offset, 1, memory_limit))
+        });
         let memory_limit = SymExpr::constant(&mut self.cx, U256::from(memory_limit));
         let local_fits = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ule, local_size, memory_limit);
         let nonzero_valid =
             SymBoolExpr::and(&mut self.cx, vec![size_fits, offset_fits, local_fits]);
-        let valid_access = SymBoolExpr::or(&mut self.cx, vec![zero_size, nonzero_valid]);
+        let valid_access = if past_limit {
+            zero_size
+        } else {
+            SymBoolExpr::or(&mut self.cx, vec![zero_size, nonzero_valid])
+        };
         let outcome = self.guard_memory_access(state, worklist, valid_access)?;
         if outcome.is_none() {
             state.memory.expand_range(&mut self.cx, offset.clone(), size.clone());
