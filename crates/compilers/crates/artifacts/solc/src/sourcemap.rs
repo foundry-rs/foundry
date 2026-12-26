@@ -129,17 +129,8 @@ impl<'input> Lexer<'input> {
     }
 
     fn number(&mut self, start: usize, mut end: usize) -> Token<'input> {
-        loop {
-            if let Some((_, ch)) = self.chars.peek().copied() {
-                if !ch.is_ascii_digit() {
-                    break;
-                }
-                self.chars.next();
-                end += 1;
-            } else {
-                end = self.input.len();
-                break;
-            }
+        while self.chars.next_if(|(_, ch)| ch.is_ascii_digit()).is_some() {
+            end += 1;
         }
         Token::Number(&self.input[start..end])
     }
@@ -400,46 +391,15 @@ impl SourceElementBuilder {
         }
         Ok(element)
     }
+}
 
-    fn set_jmp(&mut self, jmp: Jump, pos: usize) -> Result<(), SyntaxError> {
-        if self.jump.is_some() {
-            return Err(SyntaxError::new(pos, "jump already set"));
-        }
-        self.jump = Some(jmp);
-        Ok(())
+/// Sets `slot` to `value`, failing at `pos` with `msg` if it is already set.
+fn set_once<T>(slot: &mut Option<T>, value: T, pos: usize, msg: &str) -> Result<(), SyntaxError> {
+    if slot.is_some() {
+        return Err(SyntaxError::new(pos, msg));
     }
-
-    fn set_offset(&mut self, offset: usize, pos: usize) -> Result<(), SyntaxError> {
-        if self.offset.is_some() {
-            return Err(SyntaxError::new(pos, "offset already set"));
-        }
-        self.offset = Some(offset);
-        Ok(())
-    }
-
-    fn set_length(&mut self, length: usize, pos: usize) -> Result<(), SyntaxError> {
-        if self.length.is_some() {
-            return Err(SyntaxError::new(pos, "length already set"));
-        }
-        self.length = Some(length);
-        Ok(())
-    }
-
-    fn set_index(&mut self, index: Option<u32>, pos: usize) -> Result<(), SyntaxError> {
-        if self.index.is_some() {
-            return Err(SyntaxError::new(pos, "index already set"));
-        }
-        self.index = Some(index);
-        Ok(())
-    }
-
-    fn set_modifier(&mut self, modifier_depth: usize, pos: usize) -> Result<(), SyntaxError> {
-        if self.modifier_depth.is_some() {
-            return Err(SyntaxError::new(pos, "modifier depth already set"));
-        }
-        self.modifier_depth = Some(modifier_depth);
-        Ok(())
-    }
+    *slot = Some(value);
+    Ok(())
 }
 
 pub struct Parser<'input> {
@@ -485,27 +445,40 @@ impl<'input> Parser<'input> {
                 Some(Ok((token, pos))) => match token {
                     Token::Semicolon => break,
                     Token::Number(num) => match state {
-                        State::Offset => {
-                            builder
-                                .set_offset(parse_number(num, pos)?.unwrap_or(0) as usize, pos)?;
-                        }
-                        State::Length => {
-                            builder
-                                .set_length(parse_number(num, pos)?.unwrap_or(0) as usize, pos)?;
-                        }
-                        State::Index => {
-                            builder.set_index(parse_number(num, pos)?, pos)?;
-                        }
-                        State::Modifier => builder
-                            .set_modifier(parse_number(num, pos)?.unwrap_or(0) as usize, pos)?,
+                        State::Offset => set_once(
+                            &mut builder.offset,
+                            parse_number(num, pos)?.unwrap_or(0) as usize,
+                            pos,
+                            "offset already set",
+                        )?,
+                        State::Length => set_once(
+                            &mut builder.length,
+                            parse_number(num, pos)?.unwrap_or(0) as usize,
+                            pos,
+                            "length already set",
+                        )?,
+                        State::Index => set_once(
+                            &mut builder.index,
+                            parse_number(num, pos)?,
+                            pos,
+                            "index already set",
+                        )?,
+                        State::Modifier => set_once(
+                            &mut builder.modifier_depth,
+                            parse_number(num, pos)?.unwrap_or(0) as usize,
+                            pos,
+                            "modifier depth already set",
+                        )?,
                         State::Jmp => {
                             return Err(SyntaxError::new(pos, "expected jump, found number"));
                         }
                     },
                     Token::Colon => state.advance(pos)?,
-                    Token::In => builder.set_jmp(Jump::In, pos)?,
-                    Token::Out => builder.set_jmp(Jump::Out, pos)?,
-                    Token::Regular => builder.set_jmp(Jump::Regular, pos)?,
+                    Token::In => set_once(&mut builder.jump, Jump::In, pos, "jump already set")?,
+                    Token::Out => set_once(&mut builder.jump, Jump::Out, pos, "jump already set")?,
+                    Token::Regular => {
+                        set_once(&mut builder.jump, Jump::Regular, pos, "jump already set")?
+                    }
                 },
                 Some(Err(err)) => return Err(err),
                 None => {

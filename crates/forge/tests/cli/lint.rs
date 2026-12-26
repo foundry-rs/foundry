@@ -2090,6 +2090,10 @@ fn unwrapped_modifier_suggestions_compile(prj: _, cmd: _) {
             }
             modifier audit() { require(block.number > 0); _; require(block.timestamp > 0); }
             modifier auditBefore() { require(msg.sender != address(0)); _; }
+            modifier costs(uint price) { require(msg.value >= price); _; }
+            function quote() internal view costs(1) {}
+            mapping(address => uint) paid;
+            modifier record() { paid[msg.sender] += msg.value; _; }
         }
     ";
     let path = prj.add_source("Guards", guards);
@@ -2103,8 +2107,9 @@ fn unwrapped_modifier_suggestions_compile(prj: _, cmd: _) {
         .flat_map(|c| c.spans)
         .filter_map(|s| Some((s.byte_start, s.byte_end, s.suggested_replacement?)))
         .collect::<Vec<_>>();
-    // Skip the virtual modifier and conflicts with _guard, _shadow and _auditBefore.
-    assert_eq!((diagnostics, edits.len()), (7, 3));
+    // Skip the virtual modifier, conflicts with _guard, _shadow and _auditBefore, and `msg.value`
+    // reads: `quote` rules out a non-payable helper, and the write in `record` a `view` one.
+    assert_eq!((diagnostics, edits.len()), (9, 3));
     edits.sort_unstable_by_key(|edit| edit.0);
     let mut source = fs::read_to_string(&path).unwrap();
     for (start, end, text) in edits.into_iter().rev() {
