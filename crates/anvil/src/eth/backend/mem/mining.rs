@@ -477,7 +477,7 @@ where
     ) -> Result<MinedBlockOutcome<FoundryTxEnvelope>, BlockchainError> {
         trace!(target: "backend", "creating new block with {} transactions", pool_transactions.len());
 
-        let (outcome, header, block_hash) = {
+        let outcome = {
             let current_base_fee = self.base_fee();
             let current_excess_blob_gas_and_price = self.excess_blob_gas_and_price();
 
@@ -854,6 +854,10 @@ where
             self.fees.set_next_block_fees(next_block_base_fee, next_block_blob_fees);
             let finalization =
                 storage.tempo.as_ref().map_or(Ok(None), TempoChain::pending_finalization);
+            self.time.mark_block_created();
+            // Queue the block for all listeners before readers can observe it, so a filter polled
+            // after the block's receipt has it in its queue and a filter created after it doesn't.
+            self.notify_on_new_block(header.inner().clone(), block_hash);
             drop(storage);
             drop(db_guard);
             if let Err(err) = finalization.and_then(|finalization| {
@@ -861,8 +865,6 @@ where
             }) {
                 warn!(target: "backend", %err, "failed to publish Tempo finalization");
             }
-
-            self.time.mark_block_created();
 
             let timestamp = utc_from_secs(header.timestamp);
 
@@ -875,7 +877,7 @@ where
                 node_info!("    Block Time: {:?}\n", timestamp.to_rfc2822());
             }
 
-            let outcome = MinedBlockOutcome {
+            MinedBlockOutcome {
                 block_number,
                 included,
                 stale,
@@ -886,12 +888,8 @@ where
                 base_fee: header.base_fee_per_gas.unwrap_or_default(),
                 blob_base_fee: current_excess_blob_gas_and_price
                     .map_or(0, |blob| blob.blob_gasprice),
-            };
-
-            (outcome, header, block_hash)
+            }
         };
-        // notify all listeners
-        self.notify_on_new_block(header.into_inner(), block_hash);
 
         Ok(outcome)
     }
