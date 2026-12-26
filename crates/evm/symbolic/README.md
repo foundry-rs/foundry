@@ -745,7 +745,9 @@ the revert. Unmet `vm.expectCall`, `vm.expectCreate`, and `vm.expectEmit`
 expectations stay pending for the next call. A handler call that returns with an
 unmet expectation counts as reverted, but its writes stay. One that itself ends
 in `INVALID`, the failed `assert` of Solidity before 0.8, fails an assertion
-unless an expectation is still pending.
+unless an expectation is still pending. An unmet expectation fails the next
+check of an invariant, which Forge makes after a reverted call only with
+`afterInvariant` or a `check_interval` other than 1.
 
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its

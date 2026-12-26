@@ -1097,6 +1097,7 @@ impl SymbolicExecutor {
                                     )?;
                                 }
 
+                                let failed = outcome.failed();
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
                                         return self.invariant_counterexample(
@@ -1107,7 +1108,7 @@ impl SymbolicExecutor {
                                         );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
-                                        if input.fail_on_revert && outcome.failed() {
+                                        if input.fail_on_revert && failed {
                                             return self.invariant_counterexample(
                                                 SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
@@ -1128,17 +1129,27 @@ impl SymbolicExecutor {
                                     }
                                     CallStatus::Success => outcome.state,
                                 };
-                                if symbolic_invariant_should_check(
-                                    steps.len(),
-                                    input.depth,
-                                    input.check_interval,
-                                ) {
+                                // With `check_interval = 1`, Forge checks no invariant after a
+                                // failed call. An expectation that the call left unmet would fail
+                                // the check.
+                                let after_invariant = after_invariant_for(steps.len());
+                                let unchecked = failed
+                                    && input.check_interval == 1
+                                    && after_invariant.is_none()
+                                    && !post_state.clone().settle_expectations();
+                                if !unchecked
+                                    && symbolic_invariant_should_check(
+                                        steps.len(),
+                                        input.depth,
+                                        input.check_interval,
+                                    )
+                                {
                                     for mut invariant_outcome in self.execute_invariant_check(
                                         &input.executor,
                                         &post_state,
                                         input.invariant_address,
                                         input.invariant,
-                                        after_invariant_for(steps.len()),
+                                        after_invariant,
                                         &mut completed_paths,
                                     )? {
                                         if invariant_outcome.failed {
