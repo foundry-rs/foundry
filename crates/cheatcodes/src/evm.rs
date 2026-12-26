@@ -411,6 +411,7 @@ impl Cheatcode for cloneAccountCall {
         let Self { source, target } = self;
 
         ccx.evm.state_mut().account(source)?.warm();
+        ccx.record_isolation_loaded();
         let slots = ccx.db().lifecycle().loaded_storage(ccx.evm.state(), source);
         let genesis = genesis_account(ccx.evm.state_mut(), source, slots)?;
         TypesFor::<FEN>::sync_transaction(ccx.evm);
@@ -430,6 +431,7 @@ impl Cheatcode for dumpStateCall {
             ccx.state.core.config.ensure_path_allowed(pathToStateJson, FsAccessKind::Write)?;
         ccx.state.core.config.ensure_not_foundry_toml(&path)?;
 
+        ccx.record_isolation_loaded();
         let fork_id = ccx.active_fork_id();
         let state = ccx.evm.state_mut();
         let created_accounts = ccx.state.created_accounts(fork_id);
@@ -1641,6 +1643,7 @@ fn set_prevrandao<FEN: FoundryEvmNetwork>(
 }
 
 fn inner_snapshot_state<FEN: FoundryEvmNetwork>(ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+    ccx.record_isolation_loaded();
     let (evm, db) = ccx.evm_db_mut();
     let id = db.snapshot_state(evm);
     let fork_id = ccx.active_fork_id();
@@ -1674,6 +1677,7 @@ fn inner_revert_to_state<FEN: FoundryEvmNetwork>(
     snapshot_id: U256,
     delete: bool,
 ) -> Result {
+    ccx.record_isolation_loaded();
     let fork_id = ccx.active_fork_id();
     let action = if delete {
         RevertStateSnapshotAction::RevertRemove

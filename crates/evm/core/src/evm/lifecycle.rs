@@ -1549,6 +1549,16 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         slots
     }
 
+    /// Adds what the transaction around an isolated call loaded before the call to what the running
+    /// transaction loaded in the active context, so that [`Self::loaded_state`],
+    /// [`Self::loaded_storage`] and fork switches include it.
+    pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
+        let context = self.active_mut();
+        for (address, slots) in loaded {
+            context.loaded.entry(address).or_default().extend(slots);
+        }
+    }
+
     /// Returns storage keys retained from earlier context visits, attributed to their forks.
     /// These can be absent from the final pending state when an unchanged slot was read before
     /// a fork switch. Collect them before parking clears the active context's loaded keys.

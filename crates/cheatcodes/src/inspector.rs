@@ -844,6 +844,12 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// execute inside it start from this environment instead.
     pub isolation_env: Option<EvmEnvFor<FEN>>,
 
+    /// Accounts and slots that the transaction an isolated call runs in loaded before the call.
+    ///
+    /// The backend only records them once a cheatcode needs them, as that copies a backend shared
+    /// between executions.
+    pub isolation_loaded: Vec<(Address, Vec<U256>)>,
+
     /// Whether a replay is running whose fork-context changes cannot be merged into its parent.
     pub in_replay: bool,
 
@@ -972,6 +978,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             fork_block_number_override_snapshots: Default::default(),
             in_isolation_context: false,
             isolation_env: None,
+            isolation_loaded: Default::default(),
             in_replay: false,
             deploy_code_depth: None,
             deploy_code_create_state_gas: 0,

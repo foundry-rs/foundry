@@ -1549,9 +1549,13 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let resumed =
             backend.backend().lifecycle().resumed_created().copied().collect::<AddressSet>();
         let state = evm.state_mut();
-        let loaded = state.loaded_accounts().map(|(address, _)| *address).collect::<Vec<_>>();
+        let loaded = state
+            .loaded_accounts()
+            .map(|(address, slots)| (*address, slots.copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
         let held = loaded
-            .into_iter()
+            .iter()
+            .map(|(address, _)| *address)
             .filter(|address| {
                 resumed.contains(address)
                     || state.account(address).is_ok_and(|account| account.is_created())
@@ -1580,6 +1584,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             let previous = cheats.origin_override.take();
             cheats.in_isolation_context = true;
             cheats.isolation_env = Some(outer_env);
+            cheats.isolation_loaded = loaded;
             let root_call_target = mem::replace(
                 &mut cheats.root_call_target,
                 (!is_create).then_some(message.destination),
@@ -1637,6 +1642,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let restored = self.cheatcodes.as_deref_mut().zip(snapshot_restores).is_some_and(
             |(cheats, restores)| mem::replace(&mut cheats.snapshot_restores, restores).kept(),
         );
+        let isolation_loaded = self
+            .cheatcodes
+            .as_deref_mut()
+            .map(|cheats| mem::take(&mut cheats.isolation_loaded))
+            .unwrap_or_default();
         if let (Some(cheats), Some((previous, root_call_target, tx_warm_addresses))) =
             (self.cheatcodes.as_deref_mut(), previous_cheats)
         {
@@ -1725,6 +1735,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             child.overlay_db_mut().commit_pending(&executed.pending_state);
             // SAFETY: The nested EVM runs over the lifecycle's owned databases.
             unsafe { backend.backend().lifecycle().end_frame_evm(evm, child) };
+            // The new state does not know what the running transaction loaded before the call.
+            if !isolation_loaded.is_empty() {
+                backend.backend_mut().record_loaded(isolation_loaded);
+            }
             put_transient(evm.state_mut(), transient);
             if let Some(warmth) = warmth {
                 *evm.state_mut().prewarm_set_mut() = warmth;

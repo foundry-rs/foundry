@@ -9609,6 +9609,127 @@ contract PreviousCreationForkTest {
     cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
 }
 
+// What the test loaded stays loaded across an isolated call that switches or rolls forks.
+#[forgetest]
+async fn fork_copy_storage_isolated_call(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+
+    prj.add_test(
+        "IsolatedCopy.t.sol",
+        &r#"
+interface Vm {
+    function createFork(string calldata url) external returns (uint256);
+    function selectFork(uint256 forkId) external;
+    function rollFork(uint256 blockNumber) external;
+    function makePersistent(address account) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 snapshotId) external returns (bool);
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract Value {
+    uint256 value = 5;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract IsolatedCopyTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    uint256 first;
+    uint256 second;
+    Value source;
+    Value target;
+
+    function setUp() public {
+        first = vm.createFork("<url>");
+        second = vm.createFork("<url>");
+        vm.selectFork(first);
+        source = new Value();
+        target = new Value();
+        vm.makePersistent(address(target));
+    }
+
+    function copy() public {
+        vm.copyStorage(address(source), address(target));
+    }
+
+    function switchForks() public {
+        vm.selectFork(second);
+        vm.selectFork(first);
+    }
+
+    function switchForksAndCopy() external {
+        switchForks();
+        copy();
+    }
+
+    function copyOnOtherFork() external {
+        vm.selectFork(second);
+        copy();
+    }
+
+    function rollAndCopy() external {
+        vm.rollFork(1);
+        copy();
+    }
+
+    function restoreAndCopy() external {
+        uint256 snapshot = vm.snapshotState();
+        source.set(9);
+        vm.revertToState(snapshot);
+        copy();
+    }
+
+    modifier copies() {
+        source.set(7);
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(7)), "not copied");
+    }
+
+    function testCopyAfterSwitch() public copies {
+        this.switchForks();
+        copy();
+    }
+
+    function testSwitchAndCopy() public copies {
+        this.switchForksAndCopy();
+    }
+
+    function testCopyPersistentOnOtherFork() public copies {
+        vm.makePersistent(address(source));
+        this.copyOnOtherFork();
+    }
+
+    function testRollAndCopyPersistent() public copies {
+        vm.makePersistent(address(source));
+        this.rollAndCopy();
+    }
+
+    function testRestoreAndCopy() public copies {
+        this.restoreAndCopy();
+    }
+}
+"#
+        .replace("<url>", &handle.http_endpoint()),
+    );
+
+    let output = str![[r#"
+...
+[PASS] testCopyAfterSwitch() ([GAS])
+[PASS] testCopyPersistentOnOtherFork() ([GAS])
+[PASS] testRestoreAndCopy() ([GAS])
+[PASS] testRollAndCopyPersistent() ([GAS])
+[PASS] testSwitchAndCopy() ([GAS])
+...
+"#]];
+    cmd.args(["test"]).assert_success().stdout_eq(output.clone());
+    cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
+}
+
 // Raw trace data in JSON output applies the same cheatcode redaction as decoded traces.
 #[forgetest]
 fn test_json_redacts_raw_cheatcode_secrets(prj: _, cmd: _) {
