@@ -1397,6 +1397,38 @@ fn for_normalization_is_stable() {
 }
 
 #[test]
+fn else_if_width_includes_the_prefix() {
+    let source = r#"contract C {
+    function f() external {
+        if (kind == 1) reset();
+        else if (kind == 2) setCap(pool, amount, timestamp);
+        else clear();
+    }
+}
+"#;
+    let braced = r#"contract C {
+    function f() external {
+        if (kind == 1) {
+            reset();
+        } else if (kind == 2) {
+            setCap(pool, amount, timestamp);
+        } else {
+            clear();
+        }
+    }
+}
+"#;
+    let width = source.lines().map(str::len).max().unwrap();
+    for (line_length, expected) in [(width, source), (width - 1, braced)] {
+        let config = Arc::new(FormatterConfig { line_length, ..Default::default() });
+        let path = Path::new("test.sol");
+        let formatted = format(source, path, config.clone());
+        assert_eq!(formatted, expected);
+        assert_eq!(format(&formatted, path, config), formatted);
+    }
+}
+
+#[test]
 fn existing_condition_layouts_are_preserved() {
     for source in [
         r#"contract C {

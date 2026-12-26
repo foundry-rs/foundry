@@ -2859,6 +2859,11 @@ impl<'ast> State<'_, 'ast> {
         }
         if let Some(stmt) = els_opt {
             if matches!(stmt.kind, ast::StmtKind::If(..)) {
+                // The recursive check measures a standalone `if`. Include the leading
+                // `else ` when deciding whether the whole chain can stay unbraced.
+                if "else ".len() + self.estimate_inline_stmt_size(stmt) > self.space_left() {
+                    return Decision { outcome: false, is_cached: false };
+                }
                 return self.is_single_line_block(stmt);
             } else if self.is_multiline_block_stmt(stmt, true) {
                 return Decision { outcome: false, is_cached: false };
