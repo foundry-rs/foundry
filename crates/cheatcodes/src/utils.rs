@@ -6,7 +6,7 @@ use crate::{
 };
 use alloy_dyn_abi::{DynSolType, DynSolValue, Resolver, TypedData, eip712_parser::EncodeType};
 use alloy_ens::namehash;
-use alloy_primitives::{B64, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap};
+use alloy_primitives::{Address, B64, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap};
 use alloy_rlp::{Encodable, decode_exact};
 use alloy_sol_types::SolValue;
 use foundry_common::{TYPE_BINDING_PREFIX, fs};
@@ -106,6 +106,9 @@ impl Cheatcode for bound_1Call {
 
 impl Cheatcode for randomUint_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<U256>(|_| true) {
+            return value;
+        }
         Ok(random_value(state, DynSolType::Uint(256)))
     }
 }
@@ -114,6 +117,9 @@ impl Cheatcode for randomUint_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { min, max } = *self;
         ensure!(min <= max, "min must be less than or equal to max");
+        if let Some(value) = state.replayed_random::<U256>(|value| (min..=max).contains(value)) {
+            return value;
+        }
         let exclusive_modulo = max - min;
         let mut random_number: U256 = state.rng().random();
         if exclusive_modulo != U256::MAX {
@@ -128,18 +134,28 @@ impl Cheatcode for randomUint_1Call {
 impl Cheatcode for randomUint_2Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { bits } = *self;
-        Ok(random_value(state, DynSolType::Uint(random_bits(bits)?)))
+        let bits = random_bits(bits)?;
+        if let Some(value) = state.replayed_random::<U256>(|value| value.bit_len() <= bits) {
+            return value;
+        }
+        Ok(random_value(state, DynSolType::Uint(bits)))
     }
 }
 
 impl Cheatcode for randomAddressCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<Address>(|_| true) {
+            return value;
+        }
         Ok(random_value(state, DynSolType::Address))
     }
 }
 
 impl Cheatcode for randomInt_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<I256>(|_| true) {
+            return value;
+        }
         Ok(random_value(state, DynSolType::Int(256)))
     }
 }
@@ -147,12 +163,19 @@ impl Cheatcode for randomInt_0Call {
 impl Cheatcode for randomInt_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { bits } = *self;
-        Ok(random_value(state, DynSolType::Int(random_bits(bits)?)))
+        let bits = random_bits(bits)?;
+        if let Some(value) = state.replayed_random::<I256>(|value| value.bits() as usize <= bits) {
+            return value;
+        }
+        Ok(random_value(state, DynSolType::Int(bits)))
     }
 }
 
 impl Cheatcode for randomBoolCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<bool>(|_| true) {
+            return value;
+        }
         let rand_bool: bool = state.rng().random();
         Ok(rand_bool.abi_encode())
     }
@@ -163,6 +186,9 @@ impl Cheatcode for randomBytesCall {
         let Self { len } = *self;
         let len = usize::try_from(len)
             .map_err(|_| fmt_err!("bytes length cannot exceed {}", usize::MAX))?;
+        if let Some(value) = state.replayed_random::<Bytes>(|bytes| bytes.len() == len) {
+            return value;
+        }
         let mut bytes = vec![0u8; len];
         state.rng().fill_bytes(&mut bytes);
         Ok(bytes.abi_encode())
@@ -171,6 +197,9 @@ impl Cheatcode for randomBytesCall {
 
 impl Cheatcode for randomBytes4Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<B32>(|_| true) {
+            return value;
+        }
         let rand_u32 = state.rng().next_u32();
         Ok(B32::from(rand_u32).abi_encode())
     }
@@ -178,6 +207,9 @@ impl Cheatcode for randomBytes4Call {
 
 impl Cheatcode for randomBytes8Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<B64>(|_| true) {
+            return value;
+        }
         let rand_u64 = state.rng().next_u64();
         Ok(B64::from(rand_u64).abi_encode())
     }
