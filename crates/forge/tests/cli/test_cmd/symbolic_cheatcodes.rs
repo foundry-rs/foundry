@@ -1185,11 +1185,64 @@ contract CreatedBySender {
     }
 }
 
+library SenderLibrary {
+    function sender() external view returns (address) {
+        return msg.sender;
+    }
+
+    function context(SenderTarget target) external view returns (address, address) {
+        return target.context();
+    }
+}
+
+// Sets pranks that it does not end.
+contract PrankingHelper {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    SenderTarget target;
+
+    constructor(SenderTarget target_) {
+        target = target_;
+    }
+
+    function prank(address who) external {
+        VM.prank(who);
+    }
+
+    function startPrank(address who, address origin, bool fails) external {
+        VM.startPrank(who, origin);
+        require(!fails);
+    }
+
+    function context() external view returns (address, address) {
+        return target.context();
+    }
+
+    function prankLibrary(address who) external returns (address) {
+        VM.prank(who);
+        return SenderLibrary.sender();
+    }
+
+    // `vm.startPrank` can only replace a prank that a call used.
+    function replacePrank(address delegate, bytes calldata data) external {
+        VM.startPrank(address(0xA));
+        delegate.delegatecall(data);
+        VM.startPrank(address(0xB));
+    }
+}
+
+contract PrankingConstructor is PrankingHelper {
+    constructor(SenderTarget target_) PrankingHelper(target_) {
+        VM.startPrank(address(0xA));
+    }
+}
+
 contract SymbolicPrankSender is Test {
     SenderTarget target;
+    PrankingHelper helper;
 
     function setUp() public {
         target = new SenderTarget();
+        helper = new PrankingHelper(target);
     }
 
     // A prank also sets the creator of a CREATE, and a one-shot prank ends with it.
@@ -1321,6 +1374,174 @@ contract SymbolicPrankSender is Test {
         (bool ok,) = address(vm).call(abi.encodeWithSignature("prank(address)", dirty));
         assertTrue(ok);
         assertEq(target.rawSender(), uint256(uint160(0xBEEF)));
+    }
+
+    // A prank of a calling frame rejects one of the other kind.
+    function checkNestedPrankRejectsOuterStartPrank() public {
+        vm.startPrank(address(0xA));
+        helper.prank(address(0xB));
+    }
+
+    function checkNestedStartPrankRejectsOuterPrank() public {
+        vm.prank(address(0xA));
+        helper.startPrank(address(0xB), address(0xB), false);
+    }
+
+    // A prank outlives the frame that set it, even one that reverts, and still applies to the
+    // calls of that contract. The prank of a calling frame stays apart.
+    function checkLeftStartPrankApplies(address who, address origin, bool fails) public {
+        vm.startPrank(address(0xA));
+        try helper.startPrank(who, origin, fails) {} catch {}
+        (address actualSender, address actualOrigin) = helper.context();
+        assertEq(actualSender, who);
+        assertEq(actualOrigin, origin);
+        assertEq(target.sender(), address(0xA));
+    }
+
+    // Fails, since the prank that the helper left still sets its caller.
+    function checkLeftStartPrankIsLost() public {
+        helper.startPrank(address(0xA), address(0xB), false);
+        (address actualSender,) = helper.context();
+        assert(actualSender == address(helper));
+    }
+
+    function checkLeftPrankRejectsUnusedOverwrite() public {
+        helper.prank(address(0xA));
+        helper.startPrank(address(0xB), address(0xB), false);
+    }
+
+    // A prank restores the origin it was set under. An isolated call keeps that to itself.
+    function checkIsolatedCallKeepsLeftOrigin() public {
+        address origin = tx.origin;
+        vm.startPrank(address(0xA), address(0xB));
+        helper.startPrank(address(0xC), address(0xC), false);
+        vm.stopPrank();
+        (bool ok,) = address(helper).call(abi.encodeCall(PrankingHelper.context, ()));
+        assertTrue(ok);
+        assertEq(tx.origin, origin);
+    }
+
+    // `vm.deployCode` creates one depth below its own call, and both apply and end a prank.
+    function checkDeployCodeUsesLeftPrank() public {
+        helper.prank(address(0xA));
+        vm.prank(address(helper));
+        CreatedBySender created =
+            CreatedBySender(vm.deployCode("SymbolicPrankSender.t.sol:CreatedBySender"));
+        assertEq(created.creator(), address(0xA));
+        (address actualSender,) = helper.context();
+        assertEq(actualSender, address(helper));
+    }
+
+    // A constructor leaves its prank too. One that `vm.deployCode` runs leaves it a depth deeper,
+    // where the calls of its contract do not reach it.
+    function checkConstructorLeavesPrank() public {
+        PrankingHelper created = new PrankingConstructor(target);
+        (address actualSender,) = created.context();
+        assertEq(actualSender, address(0xA));
+
+        created = PrankingHelper(
+            vm.deployCode("SymbolicPrankSender.t.sol:PrankingConstructor", abi.encode(target))
+        );
+        (actualSender,) = created.context();
+        assertEq(actualSender, address(created));
+    }
+
+    // A pranked call may target the pranked account, also at a symbolic address.
+    function checkPrankedSelfCall(bytes32 salt) public {
+        PrankingHelper self = new PrankingHelper{salt: salt}(target);
+        vm.prank(address(self));
+        self.prank(address(0xA));
+    }
+
+    // A library keeps the caller of the test, while its own calls get the pranked origin.
+    function checkPrankedLibrary(address who, address origin) public {
+        vm.prank(who);
+        assertEq(SenderLibrary.sender(), msg.sender);
+        assertEq(target.sender(), address(this));
+
+        vm.startPrank(who, origin);
+        assertEq(SenderLibrary.sender(), msg.sender);
+        (address actualSender, address actualOrigin) = SenderLibrary.context(target);
+        assertEq(actualSender, address(this));
+        assertEq(actualOrigin, origin);
+        assertEq(target.sender(), who);
+    }
+
+    // Fails, since Forge also keeps the prank at the depth where the library's call used it first,
+    // which `vm.stopPrank` does not end.
+    function checkStopPrankEndsLibraryOrigin() public {
+        vm.startPrank(address(0xA), address(0xB));
+        SenderLibrary.context(target);
+        vm.stopPrank();
+        (, address origin) = SenderLibrary.context(target);
+        assert(origin != address(0xB));
+    }
+
+    // Fails, since the library call ends the prank.
+    function checkLibraryKeepsPrank() public {
+        vm.prank(address(0xA));
+        SenderLibrary.sender();
+        assert(target.sender() == address(0xA));
+    }
+
+    // The caller of a library is pranked only where it set the prank itself.
+    function checkLibraryCaller(address who) public {
+        vm.prank(who);
+        address actual = helper.prankLibrary(address(0xA));
+        assertEq(actual, who == address(helper) ? address(0xA) : who);
+    }
+
+    // A STATICCALL leaves `who` open, so the library call decides whether it is the helper.
+    function checkLibraryCallerIsNeverPranked(address who) public {
+        vm.prank(who);
+        (, bytes memory data) =
+            address(helper).staticcall(abi.encodeCall(helper.prankLibrary, (address(0xA))));
+        assert(abi.decode(data, (address)) == who);
+    }
+
+    // These fail, since a DELEGATECALL uses the prank even if no code runs.
+    function checkMockedDelegatecallKeepsPrank() public {
+        bytes memory data = abi.encodeCall(SenderTarget.origin, ());
+        vm.mockCall(address(target), data, "");
+        vm.prank(address(0xA));
+        address(target).delegatecall(data);
+        assert(target.sender() == address(0xA));
+    }
+
+    function checkConsoleDelegatecallKeepsPrank() public {
+        vm.prank(address(0xA));
+        CONSOLE.delegatecall("");
+        assert(target.sender() == address(0xA));
+    }
+
+    function checkMockedDelegatecallLeavesPrankUnused() public {
+        bytes memory data = abi.encodeCall(SenderTarget.origin, ());
+        vm.mockCall(address(target), data, "");
+        vm.startPrank(address(helper));
+        try helper.replacePrank(address(target), data) {
+            assert(false);
+        } catch {}
+    }
+}
+
+contract SymbolicSetupCalleePrank is Test {
+    PrankingHelper helper;
+
+    // Also leaves the origin that the prank of the helper was set under.
+    function setUp() public {
+        helper = new PrankingHelper(new SenderTarget());
+        vm.startPrank(address(this), address(0xC));
+        helper.startPrank(address(0xA), address(0xB), false);
+        vm.stopPrank();
+        helper.context();
+    }
+
+    function checkSetupCalleePrank() public view {
+        (,, address leftOrigin) = vm.readCallers();
+        assertEq(leftOrigin, address(0xC));
+        (address actualSender, address actualOrigin) = helper.context();
+        assertEq(actualSender, address(0xA));
+        assertEq(actualOrigin, address(0xB));
     }
 }
 "#,
@@ -2096,26 +2317,47 @@ contract SymbolicExpectCallComplement {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("^(SymbolicPrankSender|SymbolicSetupAccounts|SymbolicCheatWritesSurviveRevert|SymbolicLabel|SymbolicExpectCallComplement)$")))
+    assert_symbolic_witness(cmd.args(symbolic_contract("^(SymbolicPrankSender|SymbolicSetupCalleePrank|SymbolicSetupAccounts|SymbolicCheatWritesSurviveRevert|SymbolicLabel|SymbolicExpectCallComplement)$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 14 tests for test/SymbolicPrankSender.t.sol:SymbolicPrankSender
+Ran 31 tests for test/SymbolicPrankSender.t.sol:SymbolicPrankSender
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkConsoleDelegatecallKeepsPrank() ([METRICS])
+[PASS] checkConstructorLeavesPrank() ([METRICS])
 [PASS] checkCreateConsumesPrank() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateConsumesStartPrank() ([METRICS])
 [PASS] checkDeployCodeAtMaxNonce() ([METRICS])
 [PASS] checkDeployCodeConsumesPrank() ([METRICS])
+[PASS] checkDeployCodeUsesLeftPrank() ([METRICS])
 [PASS] checkDirtyPrankWord() ([METRICS])
+[PASS] checkIsolatedCallKeepsLeftOrigin() ([METRICS])
+[FAIL: vm.startPrank: cannot overwrite a prank until it is applied at least once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLeftPrankRejectsUnusedOverwrite() ([METRICS])
+[PASS] checkLeftStartPrankApplies(address,address,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLeftStartPrankIsLost() ([METRICS])
+[PASS] checkLibraryCaller(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLibraryCallerIsNeverPranked(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLibraryKeepsPrank() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockedDelegatecallKeepsPrank() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockedDelegatecallLeavesPrankUnused() ([METRICS])
+[FAIL: vm.prank: cannot override an ongoing prank with a single vm.prank; use vm.startPrank to override the current prank; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNestedPrankRejectsOuterStartPrank() ([METRICS])
+[FAIL: vm.startPrank: cannot override an ongoing prank with a single vm.prank; use vm.startPrank to override the current prank; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNestedStartPrankRejectsOuterPrank() ([METRICS])
 [PASS] checkPrankCreate() ([METRICS])
 [FAIL: vm.prank: cannot override an ongoing prank with a single vm.prank; use vm.startPrank to override the current prank; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankRejectsOngoingStartPrankOverride() ([METRICS])
 [FAIL: vm.prank: cannot overwrite a prank until it is applied at least once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankRejectsUnusedPrankOverwrite() ([METRICS])
+[PASS] checkPrankedLibrary(address,address) ([METRICS])
+[PASS] checkPrankedSelfCall(bytes32) ([METRICS])
 [PASS] checkStartPrankCreate2(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStopPrankEndsLibraryOrigin() ([METRICS])
 [PASS] checkSymbolicPrank(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicPrankCreate(address) ([METRICS])
 [PASS] checkSymbolicPrankOrigin(address,address) ([METRICS])
 [PASS] checkSymbolicStartPrank(address) ([METRICS])
 [PASS] checkSymbolicStartPrankOrigin(address,address) ([METRICS])
-Suite result: FAILED. 10 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 17 passed; 14 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicPrankSender.t.sol:SymbolicSetupCalleePrank
+[PASS] checkSetupCalleePrank() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 22 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBalance(address) ([METRICS])
@@ -10216,6 +10458,17 @@ contract StorageHooksTest is Test {
         }
     }
 
+    function prankingStoreHook(address, bytes32, bytes32, bytes32 newValue)
+        external
+        onlyStorageHook
+    {
+        vm.startPrank(address(uint160(uint256(newValue))));
+    }
+
+    function prankedSender() external view returns (address sender) {
+        (, sender,) = vm.readCallers();
+    }
+
     function checkSymbolicMapping(address account, uint256 newValue) public {
         target.setBalance(account, newValue);
         bytes32 expectedSlot = keccak256(abi.encode(account, uint256(1)));
@@ -10327,6 +10580,15 @@ contract StorageHooksTest is Test {
         assertEq(logs.length, 0);
         assertEq(callbackWrites.length, 0);
         assertEq(ghostValue, 42);
+    }
+
+    // Like a call, a callback leaves its prank to later calls at its depth.
+    function checkSymbolicCallbackLeavesPrank(address who) public {
+        hookVm.registerSstoreHook(address(this), this.prankingStoreHook.selector);
+
+        ghostValue = uint160(who);
+
+        assertEq(this.prankedSender(), who);
     }
 
     function checkSymbolicCallbackCanWriteUnderStaticcall(uint256 newValue) public {
@@ -10653,10 +10915,11 @@ contract FailingStorageHooksTest is Test {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 17 tests for test/StorageHooks.t.sol:StorageHooksTest
+Ran 18 tests for test/StorageHooks.t.sol:StorageHooksTest
 [PASS] checkSymbolicAliasedMappingWrites(address,address,uint256,uint256) ([METRICS])
 [PASS] checkSymbolicCallbackCanWriteUnderStaticcall(uint256) ([METRICS])
 [PASS] checkSymbolicCallbackInspectorStateIsIsolated(uint256) ([METRICS])
+[PASS] checkSymbolicCallbackLeavesPrank(address) ([METRICS])
 [PASS] checkSymbolicCallbackPanic(uint256) ([METRICS])
 [PASS] checkSymbolicCallbackPreservesPendingExpectations(uint256) ([METRICS])
 [PASS] checkSymbolicCallbackPreservesReturnData(uint256) ([METRICS])
@@ -10671,7 +10934,7 @@ Ran 17 tests for test/StorageHooks.t.sol:StorageHooksTest
 [PASS] checkSymbolicPreexistingMappingWrites(uint256,uint256) ([METRICS])
 [PASS] checkSymbolicRollback(uint256) ([METRICS])
 [PASS] checkSymbolicStorageHookConsumesCallDepth(uint256) ([METRICS])
-Suite result: ok. 17 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 18 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 

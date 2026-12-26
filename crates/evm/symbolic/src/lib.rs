@@ -665,8 +665,7 @@ pub struct SymbolicExecutor {
     ///   counts in predicates and `afterInvariant` too, since a handler call that leaves a prank
     ///   active passes its origin on to them.
     /// - makes a `DELEGATECALL` as the sender while a prank is active, which Forge applies if the
-    ///   sender set it. The engine drops a prank with the nested frame that leaves it active, so
-    ///   leaving one already counts.
+    ///   sender set it.
     /// - uses the storage of an account without code, with `vm.load`, `vm.etch`, or a function
     ///   mocked by `vm.mockFunction`. Forge deletes an empty account that sends a call, together
     ///   with its storage.

@@ -242,7 +242,6 @@ impl SymbolicExecutor {
 
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
-            reject_left_prank(executor, &outcome.state)?;
             let mut parent = state.clone();
             parent.take_call_outcome_state(&mut outcome.state);
             parent.restore_storage_hook_state(state);
@@ -1550,8 +1549,8 @@ impl SymbolicExecutor {
                     }
                     opcode::ORIGIN => {
                         state.reads_origin = true;
-                        self.observe_sender(&state.origin_word);
-                        &state.origin_word
+                        self.observe_sender(state.origin());
+                        state.origin()
                     }
                     opcode::CALLVALUE => &state.callvalue,
                     opcode::CHAINID => &state.block.chain_id,

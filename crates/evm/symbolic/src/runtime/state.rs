@@ -695,17 +695,14 @@ pub(crate) struct PathState {
     /// The `call_depth` of the frame that the EVM counts as depth 0 for the call depth limit: the
     /// first frame of the current transaction or of a `vm.deployCode` constructor.
     pub(crate) call_depth_base: usize,
-    pub(crate) origin: Address,
+    /// The origin of the running transaction, which a prank may override.
     pub(crate) origin_word: SymExpr,
     pub(crate) gas_price: SymExpr,
     pub(crate) ffi_enabled: bool,
     pub(crate) block: SymbolicBlock,
     pub(crate) frame: CallFrame,
     pub(crate) world: SymbolicWorld,
-    pub(crate) prank: SymbolicPrank,
-    /// Pranks of other root frames of an invariant sequence, which Forge scopes to the contract
-    /// that set them.
-    pub(crate) root_pranks: HashMap<Address, SymbolicPrank>,
+    pub(crate) pranks: SymbolicPranks,
     pub(crate) constraints: Vec<SymBoolExpr>,
     /// Model of the constraints at the last feasibility check that found one. It satisfies one
     /// side of the next branch, which then needs no solver query.
@@ -826,15 +823,13 @@ impl PathState {
             depth: 0,
             call_depth: 0,
             call_depth_base: 0,
-            origin: caller,
             origin_word,
             gas_price,
             ffi_enabled,
             block,
             frame,
             world: SymbolicWorld::default(),
-            prank: SymbolicPrank::default(),
-            root_pranks: HashMap::default(),
+            pranks: SymbolicPranks::default(),
             constraints: Vec::new(),
             witness: None,
             witness_preferences: Vec::new(),
@@ -923,29 +918,7 @@ impl PathState {
         }
         self.persistent_accounts.extend(executor.persistent_accounts.iter().copied());
 
-        // Forge applies a `setUp` prank from the test frame, which is depth 1 in the inspector.
-        for prank in &executor.pranks {
-            if prank.depth != 1 || prank.delegate_call {
-                return Err(SymbolicError::Unsupported("symbolic prank inherited from setUp"));
-            }
-            let caller = (prank.new_caller, SymExpr::constant(cx, address_word(prank.new_caller)));
-            let origin = prank
-                .new_origin
-                .map(|origin| (origin, SymExpr::constant(cx, address_word(origin))));
-            // A run rooted at a handler parks the test contract's prank for that caller.
-            let slot = if prank.prank_caller == self.address {
-                &mut self.prank
-            } else {
-                self.root_pranks.entry(prank.prank_caller).or_default()
-            };
-            if prank.single_call {
-                slot.set_next(caller, origin);
-            } else {
-                slot.set_persistent(caller, origin);
-                // A `startPrank` that `setUp` already applied can be replaced.
-                slot.persistent_used = prank.used;
-            }
-        }
+        self.pranks = SymbolicPranks::from_executor(cx, executor)?;
         if let Some(accesses) = executor.accesses
             && (executor.recording_accesses || !accesses.reads.is_empty())
         {
@@ -1053,9 +1026,6 @@ impl PathState {
         let mut child = self.clone();
         child.call_depth += 1;
         child.frame = frame;
-        // A prank changes the call being entered; calls made by the callee use normal EVM caller
-        // semantics unless the callee sets its own prank.
-        child.prank = SymbolicPrank::default();
         child.loops = PathLoops::default();
         child.outer_expected_revert = self.outer_expected_revert || self.expected_revert.is_some();
         child.expected_revert = None;
@@ -1418,6 +1388,7 @@ impl PathState {
     /// Takes the cheatcode state of `other`, which survives reverts and exceptional halts.
     fn take_inspector_state(&mut self, other: &mut Self) {
         self.reads_origin |= other.reads_origin;
+        self.pranks = std::mem::take(&mut other.pranks);
         self.reverter = other.reverter;
         self.access_record = other.access_record.take();
         self.block = other.block.clone();
@@ -1473,13 +1444,6 @@ impl PathState {
         self.state_snapshot_failure = reverted.state_snapshot_failure;
         self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
         self.expected_emits = reverted.expected_emits;
-        // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
-        // already parked in `reverted.root_pranks` under this frame's address.
-        self.root_pranks = reverted.root_pranks;
-        if reverted.prank.has_active() {
-            self.root_pranks.insert(reverted.frame.address, reverted.prank);
-        }
-        self.prank = self.root_pranks.remove(&self.frame.address).unwrap_or_default();
     }
 
     /// Returns whether a reverted top-level call that led from `before` to this state left
@@ -1492,8 +1456,7 @@ impl PathState {
             block,
             gas_price,
             world,
-            prank,
-            root_pranks,
+            pranks,
             recorded_logs,
             access_record,
             assertion_failed,
@@ -1528,7 +1491,6 @@ impl PathState {
             depth: _,
             call_depth: _,
             call_depth_base: _,
-            origin: _,
             origin_word: _,
             ffi_enabled: _,
             frame: _,
@@ -1558,8 +1520,7 @@ impl PathState {
             || before.assume_no_revert_next_call.is_some()
             || block.changed_for_next_call(&before.block)
             || *gas_price != before.gas_price
-            || *prank != before.prank
-            || *root_pranks != before.root_pranks
+            || *pranks != before.pranks
             || *recorded_logs != before.recorded_logs
             || *access_record != before.access_record
             || *assertion_failed != before.assertion_failed
@@ -2235,12 +2196,8 @@ impl PathState {
             }
             self.world.settle_symbolic_address(&word, representative, to);
             let frame = &mut self.frame;
-            for frame_address in [
-                &mut frame.address,
-                &mut frame.storage_address,
-                &mut frame.caller,
-                &mut self.origin,
-            ] {
+            for frame_address in [&mut frame.address, &mut frame.storage_address, &mut frame.caller]
+            {
                 if *frame_address == representative {
                     *frame_address = account;
                 }
@@ -2463,46 +2420,180 @@ impl PathState {
         value
     }
 
-    /// Takes the caller, its word, and the origin for the next call or CREATE, which a prank
-    /// may set. Callers resolve prank aliases via [`Self::resolve_prank_addresses`] first; this
-    /// only refreshes any slot that path constraints fixed afterwards.
-    pub(crate) fn prank_for_next_call(
+    /// Returns the depth Forge gives the calls and CREATEs of this frame.
+    const fn next_call_depth(&self) -> usize {
+        self.call_depth + 1
+    }
+
+    /// Returns the condition under which a prank changes the next call or CREATE of this frame,
+    /// or `None` if no prank does.
+    ///
+    /// Like Forge, only the nearest prank at or above the depth of the call counts, and only if
+    /// the call's caller set it. A DELEGATECALL (`delegates`) keeps the caller of its frame. Below
+    /// its own depth, a prank sets nothing but the origin.
+    pub(crate) fn next_call_prank_condition(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> Option<SymBoolExpr> {
+        let depth = self.next_call_depth();
+        let prank = self.pranks.nearest(depth)?;
+        let changes_origin =
+            prank.new_origin.as_ref().is_some_and(|origin| !prank.used || origin != self.origin());
+        let caller = if delegates { &self.caller_word } else { &self.address_word };
+        (prank.depth == depth || changes_origin)
+            .then(|| SymBoolExpr::eq(cx, caller.clone(), prank.prank_caller.clone()))
+    }
+
+    /// Returns the prank that changes the next call or CREATE of this frame. Callers decide
+    /// [`Self::next_call_prank_condition`] first for a DELEGATECALL, whose caller can be any
+    /// pranked word. Otherwise the caller is an account with one address word, so a condition that
+    /// is still open compares two different accounts.
+    pub(crate) fn next_call_prank(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> Option<&SymbolicPrank> {
+        let condition = self.next_call_prank_condition(cx, delegates)?;
+        (self.constrained_bool(cx, &condition) == Some(true))
+            .then(|| self.pranks.nearest(self.next_call_depth()))
+            .flatten()
+    }
+
+    /// Returns the caller and origin words that a prank gives the next call or CREATE of this
+    /// frame.
+    pub(crate) fn next_call_prank_words(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> (Option<SymExpr>, Option<SymExpr>) {
+        let Some(prank) = self.next_call_prank(cx, delegates) else { return (None, None) };
+        let at_depth = prank.depth == self.next_call_depth();
+        (at_depth.then(|| prank.new_caller.1.clone()), prank.new_origin.clone())
+    }
+
+    /// Runs the next call or CREATE of this frame through the prank that changes it, and returns
+    /// its caller, the caller's word, and the pranks its callee sees. This frame keeps the pranks
+    /// as they are after a call without a callee. Callers resolve prank aliases via
+    /// [`Self::resolve_prank_addresses`] first; this only refreshes a caller that path constraints
+    /// fixed afterwards.
+    pub(crate) fn prank_next_call(
         &mut self,
         cx: &mut SymCx,
-    ) -> (Address, SymExpr, Option<(Address, SymExpr)>) {
-        self.refresh_fixed_prank_addresses(cx);
-        // Any root call ends an unused single-call prank at this depth, even when it was set by
-        // another handler in the same invariant sequence.
-        if self.call_depth == 0 {
-            self.root_pranks.retain(|_, prank| {
-                prank.next_caller = None;
-                prank.next_origin = None;
-                prank.has_active()
-            });
-        }
-        if let Some((caller, caller_word)) = self.prank.next_caller.take() {
-            (caller, caller_word, self.prank.next_origin.take())
+        delegates: bool,
+    ) -> (Address, SymExpr, SymbolicPranks) {
+        let depth = self.next_call_depth();
+        let (mut caller, mut caller_word) = if delegates {
+            (self.caller, self.caller_word.clone())
         } else {
-            match self.prank.persistent_caller.clone() {
-                Some((caller, caller_word)) => {
-                    self.prank.persistent_used = true;
-                    (caller, caller_word, self.prank.persistent_origin.clone())
-                }
-                None => {
-                    (self.address, self.address_word.clone(), self.prank.persistent_origin.clone())
-                }
+            (self.address, self.address_word.clone())
+        };
+        if let Some(prank) = self.next_call_prank(cx, delegates).cloned() {
+            if prank.depth == depth {
+                (caller, caller_word) = prank.new_caller.clone();
+                caller = self.fixed_prank_address(cx, &caller_word).unwrap_or(caller);
             }
+            if let Some(origin) = &prank.new_origin {
+                self.pranks.set_origin(&self.origin_word, origin.clone());
+            }
+            // Like Forge, a prank first used below its own depth is kept at the depth of that call
+            // too, where nothing but `vm.stopPrank` ends it.
+            if !prank.used {
+                self.pranks.by_depth.insert(depth, SymbolicPrank { used: true, ..prank });
+            }
+        }
+        let callee_pranks = self.pranks.clone();
+        self.end_call_prank();
+        (caller, caller_word, callee_pranks)
+    }
+
+    /// Runs the CREATE of a `vm.deployCode` through the pranks, like [`Self::prank_next_call`].
+    /// Forge applies and ends a prank for the cheatcode call and again for the CREATE, which runs
+    /// one depth below, where an earlier callee may have left another one.
+    pub(crate) fn prank_deploy_code(
+        &mut self,
+        cx: &mut SymCx,
+    ) -> (Address, SymExpr, SymbolicPranks) {
+        let (creator, creator_word, pranks) = self.prank_next_call(cx, false);
+        let address = std::mem::replace(&mut self.address, creator);
+        let address_word = std::mem::replace(&mut self.address_word, creator_word);
+        self.pranks = pranks;
+        self.call_depth += 1;
+        let next_call = self.prank_next_call(cx, false);
+        self.call_depth -= 1;
+        self.address = address;
+        self.address_word = address_word;
+        self.end_call_prank();
+        next_call
+    }
+
+    /// Ends the prank at the depth of the call or CREATE this frame made. Like Forge, it restores
+    /// the origin from when the prank was set, even if another account made the call.
+    pub(crate) fn end_call_prank(&mut self) {
+        let depth = self.next_call_depth();
+        let Some(prank) = self.pranks.nearest(depth).filter(|prank| prank.depth == depth) else {
+            return;
+        };
+        let single_call = prank.single_call;
+        let origin = prank.prank_origin.clone();
+        self.pranks.set_origin(&self.origin_word, origin);
+        if single_call {
+            self.pranks.by_depth.remove(&depth);
         }
     }
 
-    /// Returns Forge's error for a `vm.prank` or `vm.startPrank` (`persistent`) that would replace
-    /// an active prank. Like Forge, root frames share one prank slot, so a prank parked for another
-    /// root frame also blocks an overwrite.
-    pub(crate) fn prank_overwrite_error(&self, persistent: bool) -> Option<&'static str> {
-        let parked = self.root_pranks.values().filter(|_| self.call_depth == 0);
-        std::iter::once(&self.prank)
-            .chain(parked)
-            .find_map(|prank| prank.overwrite_error(persistent))
+    /// Returns Forge's error for a `vm.prank` (`single_call`) or `vm.startPrank` that would
+    /// replace the nearest prank, which can belong to a calling frame.
+    pub(crate) fn prank_overwrite_error(&self, single_call: bool) -> Option<&'static str> {
+        let prank = self.pranks.nearest(self.next_call_depth())?;
+        if !prank.used {
+            Some("cannot overwrite a prank until it is applied at least once")
+        } else if prank.single_call != single_call {
+            Some(
+                "cannot override an ongoing prank with a single vm.prank; use vm.startPrank to \
+                 override the current prank",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Sets a prank for the calls and CREATEs of this frame.
+    pub(crate) fn set_prank(
+        &mut self,
+        new_caller: (Address, SymExpr),
+        new_origin: Option<SymExpr>,
+        single_call: bool,
+    ) {
+        let depth = self.next_call_depth();
+        let prank = SymbolicPrank {
+            prank_caller: self.address_word.clone(),
+            prank_origin: self.origin().clone(),
+            new_caller,
+            new_origin,
+            depth,
+            single_call,
+            used: false,
+        };
+        self.pranks.by_depth.insert(depth, prank);
+    }
+
+    /// Removes the prank at the depth of this frame's calls. Like Forge, a calling frame's prank
+    /// stays.
+    pub(crate) fn stop_prank(&mut self) {
+        self.pranks.by_depth.remove(&self.next_call_depth());
+    }
+
+    /// Returns whether Forge's `always_use_create_2_factory` setting covers a CREATE2 of this
+    /// frame: one at the depth of the nearest prank, or without one, from a root frame.
+    pub(crate) fn uses_create2_factory(&self) -> bool {
+        let depth = self.next_call_depth();
+        self.pranks.nearest(depth).map_or(1, |prank| prank.depth) == depth
+    }
+
+    /// Returns the `tx.origin` that this frame reads.
+    pub(crate) fn origin(&self) -> &SymExpr {
+        self.pranks.origin_override.as_ref().unwrap_or(&self.origin_word)
     }
 
     /// Resolves a pranked address word to its concrete account or representative symbolic slot,
@@ -2547,25 +2638,6 @@ impl PathState {
             .or_else(|| self.world.resolve_address(word))
     }
 
-    /// Points each pranked caller and origin at the account the path fixed its word to since it
-    /// was resolved.
-    fn refresh_fixed_prank_addresses(&mut self, cx: &mut SymCx) {
-        let mut prank = std::mem::take(&mut self.prank);
-        for slot in [
-            &mut prank.next_caller,
-            &mut prank.next_origin,
-            &mut prank.persistent_caller,
-            &mut prank.persistent_origin,
-        ] {
-            if let Some((address, word)) = slot
-                && let Some(fixed) = self.fixed_prank_address(cx, word)
-            {
-                *address = fixed;
-            }
-        }
-        self.prank = prank;
-    }
-
     /// Resolves the pranked caller and origin accounts from their words again, so a word the
     /// path fixed after the prank, such as one the pranked call forked, names its account.
     ///
@@ -2579,51 +2651,54 @@ impl PathState {
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
+        delegates: bool,
         writes_caller: bool,
         writes_origin: bool,
     ) {
-        let mut prank = std::mem::take(&mut self.prank);
-        for (writes_account, slot) in [
-            (writes_caller, &mut prank.next_caller),
-            (writes_origin, &mut prank.next_origin),
-            (writes_caller, &mut prank.persistent_caller),
-            (writes_origin, &mut prank.persistent_origin),
-        ] {
-            let Some((address, word)) = slot else { continue };
-            if writes_account {
-                *address = self.alias_pranked_address(cx, executor, word.clone());
-            } else if let Some(fixed) = self.fixed_prank_address(cx, word) {
-                *address = fixed;
-            } else {
-                self.world.record_pranked_address(word.clone());
-                *address = word.representative_symbolic_address();
+        let (caller, origin) = self.next_call_prank_words(cx, delegates);
+        if let Some(word) = caller {
+            let address = self.resolve_pranked_word(cx, executor, word, writes_caller);
+            let depth = self.next_call_depth();
+            if let Some(prank) = self.pranks.by_depth.get_mut(&depth) {
+                prank.new_caller.0 = address;
             }
         }
-        self.prank = prank;
+        if let Some(word) = origin {
+            self.resolve_pranked_word(cx, executor, word, writes_origin);
+        }
     }
 
-    /// Returns the caller mode, sender, and origin of the nearest prank at or below this frame,
-    /// as Forge's `vm.readCallers` reports it.
-    pub(crate) fn callers(&self) -> Option<(U256, SymExpr, SymExpr)> {
-        let (mode, caller_word, origin) = if let Some((_, caller_word)) = &self.prank.next_caller {
-            (U256::from(3), caller_word, &self.prank.next_origin)
-        } else if let Some((_, caller_word)) = &self.prank.persistent_caller {
-            (U256::from(4), caller_word, &self.prank.persistent_origin)
+    fn resolve_pranked_word(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: SymExpr,
+        writes_account: bool,
+    ) -> Address {
+        if writes_account {
+            self.alias_pranked_address(cx, executor, word)
+        } else if let Some(fixed) = self.fixed_prank_address(cx, &word) {
+            fixed
         } else {
-            return self.prank.inherited.clone();
-        };
-        let origin_word = origin
-            .as_ref()
-            .map(|(_, origin_word)| origin_word.clone())
-            .unwrap_or_else(|| self.origin_word.clone());
-        Some((mode, caller_word.clone(), origin_word))
+            let address = word.representative_symbolic_address();
+            self.world.record_pranked_address(word);
+            address
+        }
     }
 
+    /// Returns the caller mode, sender, and origin of the nearest prank at or above this frame, as
+    /// Forge's `vm.readCallers` reports them.
     pub(crate) fn read_callers_words(&self, cx: &mut SymCx) -> Vec<SymExpr> {
-        let (mode, caller, origin) = self
-            .callers()
-            .unwrap_or_else(|| (U256::ZERO, self.origin_word.clone(), self.origin_word.clone()));
-        vec![SymExpr::constant(cx, mode), caller, origin]
+        let origin = self.origin();
+        let (mode, caller, origin) = match self.pranks.nearest(self.next_call_depth()) {
+            Some(prank) => (
+                if prank.single_call { 3 } else { 4 },
+                &prank.new_caller.1,
+                prank.new_origin.as_ref().unwrap_or(origin),
+            ),
+            None => (0, origin, origin),
+        };
+        vec![SymExpr::constant(cx, U256::from(mode)), caller.clone(), origin.clone()]
     }
 
     pub(crate) fn record_log(&mut self, log: SymbolicLog) {
@@ -3860,89 +3935,73 @@ pub(crate) struct LoopJumps {
     pub(crate) forks_past_bound: usize,
 }
 
+/// The pranks of a path, which its frames share, and the `tx.origin` they set.
+///
+/// Like Forge's, they survive the frame and the root call that set them, and reverts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SymbolicPrank {
-    next_caller: Option<(Address, SymExpr)>,
-    next_origin: Option<(Address, SymExpr)>,
-    persistent_caller: Option<(Address, SymExpr)>,
-    persistent_origin: Option<(Address, SymExpr)>,
-    /// Whether a call used the `vm.startPrank` caller.
-    persistent_used: bool,
-    /// The caller mode, sender, and origin a caller frame's prank gave this frame. It does not
-    /// apply to calls this frame makes, but `vm.readCallers` reports it.
-    pub(crate) inherited: Option<(U256, SymExpr, SymExpr)>,
+pub(crate) struct SymbolicPranks {
+    /// Pranks by the depth of the calls they were set for, or first used by.
+    by_depth: BTreeMap<usize, SymbolicPrank>,
+    /// The `tx.origin` that replaces the one of the running transaction.
+    pub(crate) origin_override: Option<SymExpr>,
 }
 
-impl SymbolicPrank {
-    pub(crate) fn set_next(
-        &mut self,
-        caller: (Address, SymExpr),
-        origin: Option<(Address, SymExpr)>,
-    ) {
-        self.next_caller = Some(caller);
-        self.next_origin = origin;
-    }
-
-    pub(crate) fn set_persistent(
-        &mut self,
-        caller: (Address, SymExpr),
-        origin: Option<(Address, SymExpr)>,
-    ) {
-        self.persistent_caller = Some(caller);
-        self.persistent_origin = origin;
-        self.persistent_used = false;
-    }
-
-    /// Returns Forge's error for a `vm.prank` or `vm.startPrank` (`persistent`) that would
-    /// replace the active prank.
-    pub(crate) const fn overwrite_error(&self, persistent: bool) -> Option<&'static str> {
-        if self.next_caller.is_some() || (self.persistent_caller.is_some() && !self.persistent_used)
-        {
-            Some("cannot overwrite a prank until it is applied at least once")
-        } else if self.persistent_caller.is_some() && !persistent {
-            Some(
-                "cannot override an ongoing prank with a single vm.prank; use vm.startPrank to \
-                 override the current prank",
-            )
-        } else {
-            None
+impl SymbolicPranks {
+    /// Returns the pranks that `setUp` left behind.
+    pub(crate) fn from_executor(
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<Self, SymbolicError> {
+        if executor.pranks.values().any(|prank| prank.delegate_call) {
+            return Err(SymbolicError::Unsupported(
+                "symbolic delegatecall prank inherited from setUp",
+            ));
         }
+        let mut word = |address| SymExpr::constant(cx, address_word(address));
+        let by_depth = executor
+            .pranks
+            .iter()
+            .map(|(&depth, prank)| {
+                let prank = SymbolicPrank {
+                    prank_caller: word(prank.prank_caller),
+                    prank_origin: word(prank.prank_origin),
+                    new_caller: (prank.new_caller, word(prank.new_caller)),
+                    new_origin: prank.new_origin.map(&mut word),
+                    depth: prank.depth,
+                    single_call: prank.single_call,
+                    used: prank.used,
+                };
+                (depth, prank)
+            })
+            .collect();
+        Ok(Self { by_depth, origin_override: executor.origin_override.map(word) })
     }
 
-    /// Ends this frame's prank. Like Forge, a caller frame's prank stays visible.
-    pub(crate) fn stop(&mut self) {
-        *self = Self { inherited: self.inherited.take(), ..Self::default() };
+    /// Returns the prank Forge finds for a call at `depth`: the last one at or above it.
+    fn nearest(&self, depth: usize) -> Option<&SymbolicPrank> {
+        self.by_depth.range(..=depth).next_back().map(|(_, prank)| prank)
     }
 
-    pub(crate) const fn has_active(&self) -> bool {
-        self.next_caller.is_some()
-            || self.next_origin.is_some()
-            || self.persistent_caller.is_some()
-            || self.persistent_origin.is_some()
+    fn set_origin(&mut self, transaction_origin: &SymExpr, origin: SymExpr) {
+        self.origin_override = (origin != *transaction_origin).then_some(origin);
     }
+}
 
-    /// Returns the caller words of this prank.
-    pub(crate) fn caller_words(&self) -> impl Iterator<Item = &SymExpr> {
-        [&self.next_caller, &self.persistent_caller].into_iter().flatten().map(|(_, word)| word)
-    }
-
-    /// Returns the origin words of this prank.
-    pub(crate) fn origin_words(&self) -> impl Iterator<Item = &SymExpr> {
-        [&self.next_origin, &self.persistent_origin].into_iter().flatten().map(|(_, word)| word)
-    }
-
-    /// Returns the caller and origin words of this prank.
-    pub(crate) fn words(&self) -> impl Iterator<Item = &SymExpr> {
-        [&self.next_caller, &self.next_origin, &self.persistent_caller, &self.persistent_origin]
-            .into_iter()
-            .flatten()
-            .map(|(_, word)| word)
-    }
-
-    /// Returns whether this prank names `expr` as a caller or origin word.
-    pub(crate) fn mentions_address(&self, expr: &SymExpr) -> bool {
-        self.words().any(|word| word == expr || expr.symbolic_address_equivalent(word))
-    }
+/// Forge's `Prank`, with the words of its accounts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SymbolicPrank {
+    /// The account that set the prank, whose calls it changes.
+    prank_caller: SymExpr,
+    /// The `tx.origin` when the prank was set.
+    prank_origin: SymExpr,
+    new_caller: (Address, SymExpr),
+    new_origin: Option<SymExpr>,
+    /// The depth of the calls and CREATEs of the frame that set the prank.
+    depth: usize,
+    /// Whether the prank is a `vm.prank` rather than a `vm.startPrank`.
+    single_call: bool,
+    /// Whether a call or CREATE used the prank.
+    used: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

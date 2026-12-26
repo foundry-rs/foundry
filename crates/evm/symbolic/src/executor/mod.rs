@@ -183,13 +183,17 @@ impl SymbolicExecutor {
         failed_callee: Option<&SymExpr>,
         assume_no_revert: Option<&AssumeNoRevert>,
     ) -> Result<JoinedCallOutcome, SymbolicError> {
-        reject_left_prank(executor, &outcome.state)?;
         let mut parent = state.clone();
         parent.first_failed_callee =
             parent.first_failed_callee.or_else(|| outcome.state.first_failed_callee.clone());
         parent.first_reverted_callee =
             parent.first_reverted_callee.or_else(|| outcome.state.first_reverted_callee.clone());
         parent.take_call_outcome_state(&mut outcome.state);
+        // An isolated call is its own transaction, so the origin it left ends with it.
+        if state.starts_isolated_transaction(executor) && outcome.state.call_depth_base > 0 {
+            parent.pranks.origin_override = state.pranks.origin_override.clone();
+        }
+        parent.end_call_prank();
         // Like Forge's `call_end`, a frame that ends with its own `vm.expectRevert` still pending
         // reverts. If a deeper revert already matched a counted expectation, Forge's depth check
         // passed and the reason is the unmet one. A frame that returned keeps its state, like a
@@ -673,18 +677,4 @@ fn rerun_current_step(state: &PathState) -> PathState {
     rerun.pc = rerun.pc.saturating_sub(1);
     rerun.depth = rerun.depth.saturating_sub(1);
     rerun
-}
-
-/// Forge keeps a prank that a returning frame left active, which sends a later CREATE2 at that
-/// frame's depth to the CREATE2 factory, while the engine drops the prank with the frame.
-const fn reject_left_prank(
-    executor: &ExecutorView<'_>,
-    child: &PathState,
-) -> Result<(), SymbolicError> {
-    if executor.always_use_create_2_factory && child.prank.has_active() {
-        return Err(SymbolicError::Unsupported(
-            "prank left active by a returning frame with `always_use_create_2_factory`",
-        ));
-    }
-    Ok(())
 }
