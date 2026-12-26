@@ -1184,7 +1184,7 @@ contract SymbolicLongLoop {
         .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicLongLoop.t.sol:SymbolicLongLoop
-[PASS] checkTwice(uint256) (paths: 602, queries: 1203, smt: 0, [..])
+[PASS] checkTwice(uint256) (paths: 602, queries: 603, smt: 0, [..])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] args=[550]] checkTwiceFails(uint256) ([..] smt: 0, [..])
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
