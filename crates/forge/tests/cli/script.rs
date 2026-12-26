@@ -35,6 +35,7 @@ use foundry_test_utils::{
 use regex::Regex;
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     sync::{
@@ -1269,8 +1270,8 @@ contract InvisibleSubmission is Script {
     for dropped in [false, true] {
         let (api, handle) = spawn(NodeConfig::test()).await;
         api.anvil_set_auto_mine(false).await.unwrap();
-        // The first transaction is returned once, confirming its failed submission, and then
-        // forgotten.
+        // The first transaction is returned once, which confirms its submission if that failed, and
+        // then forgotten.
         let forgotten = Arc::new(AtomicBool::new(true));
         let lookups = Arc::new(AtomicUsize::new(0));
         let rpc =
@@ -1288,7 +1289,8 @@ contract InvisibleSubmission is Script {
                 }
             })
             .await;
-        // The first submission is answered last, so its hash is pending after ten successors.
+        // The first submission is answered last, so its hash is pending after ten successors. It is
+        // not always the first transaction, because Forge sends all of them at once.
         let (rpc, submissions, reached, release) =
             spawn_rpc_proxy_blocking_first_submission(rpc, "eth_sendRawTransaction", true).await;
 
@@ -1353,12 +1355,16 @@ Warning: Some transactions were discarded by the RPC node. Use `--resume` to ret
         // again, and a dropped one is replayed with the identical signed bytes before its
         // successors are waited on.
         if dropped {
-            let first_hash = hashes[0].as_str().unwrap().parse().unwrap();
+            let first_hash = hashes[0].as_str().unwrap().parse::<B256>().unwrap();
             api.anvil_drop_transaction(first_hash).await.unwrap();
             // The node drops the successors too, so they are added back to stay visible but
-            // unmineable.
-            for payload in original.iter().filter(|payload| **payload != original[0]) {
-                let payload = hex::decode(payload[0].as_str().unwrap()).unwrap();
+            // unmineable. One of them can be the held submission, which is sent twice.
+            let successors = original
+                .iter()
+                .map(|payload| hex::decode(payload[0].as_str().unwrap()).unwrap())
+                .filter(|payload| keccak256(payload) != first_hash)
+                .collect::<BTreeSet<_>>();
+            for payload in successors {
                 api.send_raw_transaction(payload.into()).await.unwrap();
             }
             api.anvil_set_auto_mine(true).await.unwrap();
@@ -1986,7 +1992,8 @@ contract StartFresh is Script {
 
     // Only the first operation is sent.
     cmd.arg("script").arg(&script).args(args);
-    cmd.assert_failure();
+    // The endpoint accepts only one operation, and without `--slow` that can be the second.
+    cmd.arg("--slow").assert_failure();
     assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 1);
     let unfinished = fs::read(&recovery_path).unwrap();
 
@@ -10261,16 +10268,22 @@ contract HandoffResume is Script {
         .await
         .expect("a submitted transaction was not mined");
     }
-    // Mining does not guarantee Forge has finished checkpointing the second submission.
+    // Mining does not guarantee Forge has finished checkpointing the second submission. It can be
+    // either transaction, because Forge sends both at once.
     let (recovery, planned) = tokio::time::timeout(Duration::from_secs(30), async {
         let second_hash = serde_json::to_value(hashes[1]).unwrap();
+        let has_second_hash = |sequence: &Value| {
+            sequence["transactions"]
+                .as_array()
+                .is_some_and(|transactions| transactions.iter().any(|tx| tx["hash"] == second_hash))
+        };
         loop {
             if let Ok(recovery) =
                 foundry_common::fs::read_json_file::<Value>(&prj.root().join(snapshot))
-                && recovery["data"]["sequence"]["transactions"][1]["hash"] == second_hash
+                && has_second_hash(&recovery["data"]["sequence"])
                 && let Ok(planned) =
                     foundry_common::fs::read_json_file::<Value>(&prj.root().join(broadcast))
-                && planned["transactions"][1]["hash"] == second_hash
+                && has_second_hash(&planned)
                 && !prj.root().join(snapshot).with_extension("pending").exists()
             {
                 break (recovery, planned);
@@ -13133,10 +13146,7 @@ async fn script_json_rpc_failure_codes_fork(prj: _, cmd: _) {
     let anvil = handle.http_endpoint();
 
     // A port that refuses connections.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let closed = "http://127.0.0.1:1";
     // An endpoint that answers `method` with a JSON-RPC error and forwards the rest to anvil.
     let failing = async |method, message| {
         rpc::spawn_rpc_proxy_method_error(anvil.clone(), method, -32000, message).await
@@ -13144,11 +13154,11 @@ async fn script_json_rpc_failure_codes_fork(prj: _, cmd: _) {
     // The fork cheatcode in `CatchesForkFailure` connects to `FORK_URL`.
     let mut script = |target: &str, args: &[&str]| {
         cmd.forge_fuse().args(["script", target, "--json"]).args(args);
-        cmd.env("FORK_URL", &closed);
+        cmd.env("FORK_URL", closed);
         cmd.assert_failure()
     };
 
-    script("Succeeds", &["--fork-url", &closed]).stdout_eq(
+    script("Succeeds", &["--fork-url", closed]).stdout_eq(
         str![[r#"
 {"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.transport","message":"{...}","details":{}}],"warnings":[]}
 

@@ -1489,6 +1489,19 @@ contract SymbolicSetupAccounts is Test {
         assert(data.length == 0);
     }
 
+    // The decoder fails an input shorter than a selector with a different error.
+    function checkCheatcodeCallInputSize(address target, uint256 size) public {
+        vm.assume(target == address(vm) || target == address(a));
+        vm.assume(size <= 4);
+        bytes memory input = new bytes(4);
+        assembly {
+            mstore(input, size)
+        }
+        (, bytes memory data) = target.call(input);
+        (, bytes memory unknown) = address(vm).call(new bytes(4));
+        assert(target != address(vm) || data.length == unknown.length);
+    }
+
     // A cheatcode call leaves `vm.expectRevert` pending, so the later successful call fails.
     function checkCheatcodeCallKeepsExpectRevert(address target) public {
         vm.assume(target == address(vm) || target == address(reverter));
@@ -1920,9 +1933,10 @@ Ran 14 tests for test/SymbolicPrankSender.t.sol:SymbolicPrankSender
 [PASS] checkSymbolicStartPrankOrigin(address,address) ([METRICS])
 Suite result: FAILED. 10 passed; 4 failed; 0 skipped; [ELAPSED]
 
-Ran 21 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
+Ran 22 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBalance(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeBalance(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input size] checkCheatcodeCallInputSize(address,uint256) ([METRICS])
 [FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeCallKeepsExpectRevert(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeCallRevertData(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCheatcodeCallcode(address) ([METRICS])
@@ -1942,7 +1956,7 @@ Ran 21 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupRecordedLogs() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupUsedPrankCanBeReplaced() ([METRICS])
 [FAIL: unknown cheatcode with selector 0x5c36b186; you may have a mismatch between the `Vm` interface (likely in `forge-std`) and the `forge` version; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnconstrainedHighLevelCall(address) ([METRICS])
-Suite result: FAILED. 0 passed; 21 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 22 failed; 0 skipped; [ELAPSED]
 
 Ran 9 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWritesSurviveRevert
 [FAIL: assertion failed: 0 != [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReplayedBalanceDoesNotWrap() ([METRICS])
@@ -3115,6 +3129,101 @@ Ran 6 tests for test/SymbolicEnvNonUnicode.t.sol:SymbolicEnvNonUnicode
 Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Cheatcodes whose result depends on nothing but their arguments run Forge's own implementation.
+#[forgetest_init]
+fn symbolic_vm_pure_helpers(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPureHelpers.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicPureHelpers is Test {
+    string constant JSON = '{"a": 7, "b": ["0x0000000000000000000000000000000000000001"], "s": "hi"}';
+    string constant TOML = 'a = 7\nb = [true, false]';
+
+    function checkJson(uint256 value) public view {
+        assert(vm.parseJsonUint(JSON, ".a") == 7);
+        assert(vm.parseJsonUint(JSON, ".missing", 9) == 9);
+        assert(vm.parseJsonAddressArray(JSON, ".b")[0] == address(1));
+        assert(keccak256(bytes(vm.parseJsonString(JSON, ".s"))) == keccak256("hi"));
+        assert(vm.parseJsonKeys(JSON, "$").length == 3);
+        assert(vm.parseJsonArrayLength(JSON, ".b") == 1);
+        assert(vm.keyExistsJson(JSON, ".a") && !vm.keyExistsJson(JSON, ".missing"));
+        assert(value != vm.parseJsonUint(JSON, ".a"));
+    }
+
+    function checkToml() public view {
+        assert(vm.parseTomlUint(TOML, ".a") == 7);
+        assert(!vm.parseTomlBoolArray(TOML, ".b")[1]);
+        assert(vm.parseTomlKeys(TOML, "$").length == 2);
+        assert(vm.keyExistsToml(TOML, ".a"));
+    }
+
+    function checkSort() public {
+        uint256[] memory values = new uint256[](3);
+        (values[0], values[1], values[2]) = (3, 1, 2);
+        values = vm.sort(values);
+        assert(values[0] == 1 && values[1] == 2 && values[2] == 3);
+    }
+
+    function checkP256() public view {
+        bytes32 digest = keccak256("digest");
+        (uint256 x, uint256 y) = vm.publicKeyP256(5);
+        (bytes32 r, bytes32 s) = vm.signP256(5, digest);
+        (, bytes memory valid) = address(0x100).staticcall(abi.encode(digest, r, s, x, y));
+        assert(abi.decode(valid, (uint256)) == 1);
+    }
+
+    function checkCaughtError() public pure {
+        try vm.publicKeyP256(0) returns (uint256, uint256) {
+            assert(false);
+        } catch (bytes memory reason) {
+            assert(
+                keccak256(reason)
+                    == keccak256(
+                        abi.encodeWithSignature(
+                            "CheatcodeError(string)", "vm.publicKeyP256: private key cannot be 0"
+                        )
+                    )
+            );
+        }
+    }
+
+    function checkUncaughtError() public pure {
+        vm.parseJsonUint(JSON, ".missing");
+    }
+
+    function checkSymbolicKey(uint256 key) public pure {
+        vm.publicKeyP256(key);
+    }
+
+    // The type of the result depends on the project's structs.
+    function checkUntypedJson() public pure {
+        vm.parseJson(JSON);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPureHelpers"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 8 tests for test/SymbolicPureHelpers.t.sol:SymbolicPureHelpers
+[PASS] checkCaughtError() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkJson(uint256) ([METRICS])
+[PASS] checkP256() ([METRICS])
+[PASS] checkSort() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkSymbolicKey(uint256) ([METRICS])
+[PASS] checkToml() ([METRICS])
+[FAIL: vm.parseJsonUint: path ".missing" must return exactly one JSON value; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUncaughtError() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkUntypedJson() ([METRICS])
+Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
 }
 
 #[forgetest_init]
@@ -5716,6 +5825,63 @@ contract SymbolicCallDataMismatch is Test {
     );
 
     prj.add_test(
+        "SymbolicCallInputSize.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract InputSizeAnswer {
+    uint256 immutable answer;
+
+    constructor(uint256 answer_) {
+        answer = answer_;
+    }
+
+    fallback(bytes calldata) external returns (bytes memory) {
+        return abi.encode(answer);
+    }
+}
+
+// The inputs and the registered data are all zeros, so only their sizes decide a match.
+contract SymbolicCallInputSize is Test {
+    address target;
+    address other;
+
+    function setUp() public {
+        target = address(new InputSizeAnswer(1));
+        other = address(new InputSizeAnswer(1));
+    }
+
+    function callZeros(address callee, uint256 size) internal returns (uint256) {
+        vm.assume(size <= 40);
+        bytes memory input = new bytes(40);
+        assembly {
+            mstore(input, size)
+        }
+        (, bytes memory answer) = callee.call(input);
+        return abi.decode(answer, (uint256));
+    }
+
+    function checkExpectCallComparesInputSize(uint256 size) public {
+        vm.expectCall(target, new bytes(36));
+        callZeros(target, size);
+    }
+
+    function checkMockCallComparesInputSize(address callee, uint256 size) public {
+        vm.assume(callee == target || callee == other);
+        vm.mockCall(target, new bytes(36), abi.encode(2));
+        assertEq(callZeros(callee, size), callee == target && size >= 36 ? 2 : 1);
+    }
+
+    function checkMockFunctionComparesInputSize(uint256 size) public {
+        vm.mockFunction(target, address(new InputSizeAnswer(2)), new bytes(36));
+        vm.mockFunction(target, address(new InputSizeAnswer(3)), new bytes(4));
+        assertEq(callZeros(target, size), size == 36 ? 2 : size >= 4 ? 3 : 1);
+    }
+}
+"#,
+    );
+
+    prj.add_test(
         "SymbolicExpectEmit.t.sol",
         r#"
 import "forge-std/Test.sol";
@@ -6228,7 +6394,7 @@ contract SymbolicPinnedCallValue is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("^(SymbolicExpectCallRedirect|SymbolicCallDataCheatcodes|SymbolicCallDataMismatch|SymbolicExpectEmit|SymbolicExpectEmitMismatch|SymbolicExpectEmitQueue|SymbolicExpectCall|SymbolicPinnedCallValue)$")))
+    assert_symbolic_witness(cmd.args(symbolic_contract("^(SymbolicExpectCallRedirect|SymbolicCallDataCheatcodes|SymbolicCallDataMismatch|SymbolicCallInputSize|SymbolicExpectEmit|SymbolicExpectEmitMismatch|SymbolicExpectEmitQueue|SymbolicExpectCall|SymbolicPinnedCallValue)$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -6254,6 +6420,12 @@ Ran 4 tests for test/SymbolicCallDataMismatch.t.sol:SymbolicCallDataMismatch
 [FAIL: assertion failed: 0 != 32; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockFunctionSymbolicCalleeFindsMismatch(address) ([METRICS])
 [FAIL: assertion failed: 0 != 32; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockFunctionSymbolicDataFindsMismatch(uint256,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+
+Ran 3 tests for test/SymbolicCallInputSize.t.sol:SymbolicCallInputSize
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x000000000000000000000000000000000000000000000000000000000000000000000000 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallComparesInputSize(uint256) ([METRICS])
+[PASS] checkMockCallComparesInputSize(address,uint256) ([METRICS])
+[PASS] checkMockFunctionComparesInputSize(uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 
 Ran 6 tests for test/SymbolicExpectEmit.t.sol:SymbolicExpectEmit
 [PASS] checkExpectEmit(uint256) ([METRICS])

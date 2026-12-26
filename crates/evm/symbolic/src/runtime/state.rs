@@ -2430,7 +2430,7 @@ impl PathState {
         &self,
         cx: &mut SymCx,
         target: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> SymBoolExpr {
         let hooks = self
             .expected_calls
@@ -2933,7 +2933,7 @@ impl ExpectedCall {
         callee: Address,
         value: Option<U256>,
         gas: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<SymBoolExpr>, SymbolicError> {
         if !self.value.is_none_or(|expected| value == Some(expected))
             || !self.gas_matches(gas, value)?
@@ -3041,7 +3041,7 @@ impl CallMock {
         world: &SymbolicWorld,
         callee: Address,
         value: Option<U256>,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
         if !self.value.is_none_or(|expected| value == Some(expected)) {
             return None;
@@ -3092,8 +3092,9 @@ impl FunctionMock {
         self.callee == *callee && self.data.same_bytes(cx, data)
     }
 
-    pub(crate) fn calldata_len(&self) -> usize {
-        self.data.len()
+    /// Whether this mock matches every call with its selector rather than its full calldata.
+    pub(crate) fn matches_selector(&self) -> bool {
+        self.data.len() == 4
     }
 
     pub(crate) const fn target(&self) -> Address {
@@ -3107,12 +3108,9 @@ impl FunctionMock {
         cx: &mut SymCx,
         world: &SymbolicWorld,
         code_address: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
-        if self.data.len() != calldata.len() && self.data.len() != 4 {
-            return None;
-        }
-        let data_condition = calldata.prefix_condition(cx, &self.data)?;
+        let data_condition = self.data_condition(cx, calldata)?;
         let callee_condition = match code_address.as_const() {
             Some(address) => world.callee_condition(cx, &self.callee, word_to_address(address)),
             None => SymBoolExpr::eq(cx, self.callee.clone(), code_address.clone()),
@@ -3125,9 +3123,19 @@ impl FunctionMock {
         cx: &mut SymCx,
         world: &SymbolicWorld,
         callee: Address,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
-        call_match_condition(cx, world, &self.callee, callee, &self.data, calldata)
+        let data_condition = self.data_condition(cx, calldata)?;
+        let callee_condition = world.callee_condition(cx, &self.callee, callee);
+        Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+    }
+
+    fn data_condition(&self, cx: &mut SymCx, calldata: &SymCalldata) -> Option<SymBoolExpr> {
+        if self.matches_selector() {
+            calldata.prefix_condition(cx, &self.data)
+        } else {
+            calldata.eq_condition(cx, &self.data)
+        }
     }
 }
 
@@ -3139,7 +3147,7 @@ fn call_match_condition(
     word: &SymExpr,
     callee: Address,
     data: &SymBytes,
-    calldata: &SymBytes,
+    calldata: &SymCalldata,
 ) -> Option<SymBoolExpr> {
     let data_condition = calldata.prefix_condition(cx, data)?;
     let callee_condition = world.callee_condition(cx, word, callee);
