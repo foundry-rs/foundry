@@ -93,8 +93,8 @@ normalized status (`pass`, `fail_counterexample`, or `incomplete`), incomplete
 reason kind, effective bounds, solver identity and counters, explicit
 assumptions, call-trace location metadata, replay status, and counterexample
 payload when one exists. The payload holds a single call, so it is `null` for a
-failing invariant, whose call sequence is in `invariant_failures` and in the
-artifact.
+failing invariant, whose call sequence is in `invariant_failures`, or in
+`invariant_handler_failures` if a handler assertion failed, and in the artifact.
 
 When Forge materializes a replay candidate, `symbolic.artifact` points to a
 durable replay artifact written under the configured cache path. The artifact
