@@ -302,7 +302,7 @@ impl SuiteResult {
             .collect::<Vec<_>>();
         if !default_length_tests.is_empty() {
             warnings.push(format!(
-                "symbolic execution covered `bytes`, `string` and array values only at length {default_length} in the following test(s); set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` to cover other lengths:\n  {}",
+                "symbolic execution covered `bytes`, `string` and array values only at length {default_length} in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:\n  {}",
                 default_length_tests.join("\n  ")
             ));
         }

@@ -2858,7 +2858,7 @@ Warning: `symbolic.dynamic_lengths` key `amount` of `checkOutOfRange(bytes[],uin
 Warning: `symbolic.dynamic_lengths` key `dta` of `checkMisspelled(bytes)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `items[1]` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `mmo` of `invariant_lengthIsBounded()` matches no dynamic input and has no effect
-Warning: symbolic execution covered `bytes`, `string` and array values only at length 2 in the following test(s); set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` to cover other lengths:
+Warning: symbolic execution covered `bytes`, `string` and array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:
   checkMisspelled(bytes)
   checkOutOfRange(bytes[],uint256)
 
@@ -2969,7 +2969,7 @@ contract SymbolicDefaultLengths {
     assert_symbolic(cmd.args(symbolic_contract("SymbolicDefaultLengths")))
         .failure()
         .stderr_eq(str![[r#"
-Warning: symbolic execution covered `bytes`, `string` and array values only at length 2 in the following test(s); set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` to cover other lengths:
+Warning: symbolic execution covered `bytes`, `string` and array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:
   checkArray(uint256[])
   checkBytes(bytes)
   checkCreatedBytes()

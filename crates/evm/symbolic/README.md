@@ -635,7 +635,9 @@ this order:
 
 A pass covers only these lengths. While `symbolic.default_dynamic_length` keeps its
 default of 2, Forge warns about tests that passed with a value that no other setting
-covers, which includes `svm.createBytes(string)` and `svm.createString(string)`.
+covers. That includes `svm.createBytes(string)` and `svm.createString(string)`, which
+always use this length; `svm.createBytes(uint256,string)` and
+`svm.createString(uint256,string)` take another one.
 
 Length-set config fields accept Halmos-style arrays and expand into separate
 symbolic calldata shapes. For nested dynamic values, Foundry explores the cross
