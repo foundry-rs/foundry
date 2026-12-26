@@ -999,6 +999,9 @@ pub struct SymbolicCounterexample {
     /// Return data of each `svm.*` helper call, in call order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svm_returns: Vec<Bytes>,
+    /// Return data of each `vm.random*` call, in call order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub random_returns: Vec<Bytes>,
 }
 
 impl From<&BaseCounterExample> for SymbolicCounterexample {
@@ -1009,6 +1012,7 @@ impl From<&BaseCounterExample> for SymbolicCounterexample {
             raw_args: counterexample.raw_args.clone(),
             value: counterexample.value,
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
         }
     }
 }
@@ -1207,6 +1211,9 @@ pub struct SymbolicCounterexampleCall {
     /// with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svm_returns: Vec<Bytes>,
+    /// Return data of each `vm.random*` call, as `svm_returns`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub random_returns: Vec<Bytes>,
 }
 
 impl SymbolicCounterexampleCall {
@@ -1231,6 +1238,7 @@ impl SymbolicCounterexampleCall {
             args: counterexample.args.clone(),
             raw_args: counterexample.raw_args.clone(),
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
         }
     }
 
