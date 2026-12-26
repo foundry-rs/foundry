@@ -811,7 +811,8 @@ mod tests {
         assert_eq!(approve_metrics, &InvariantMetrics { calls: 2, reverts: 1, discards: 1 });
 
         let coverage = result.line_coverage.unwrap();
-        assert_eq!(coverage.get(&B256::ZERO).unwrap().get(7).unwrap().get(), 6);
+        let hits = coverage.get(&B256::ZERO).unwrap().instruction_hits();
+        assert_eq!(hits.get(7).unwrap().get(), 6);
         assert_eq!(result.failed_corpus_replays, 4);
     }
 

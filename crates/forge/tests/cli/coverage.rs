@@ -7793,6 +7793,62 @@ contract CounterTest {
     assert_data_eq!(fs::read_to_string(&creation_path).unwrap(), creation);
 }
 
+// `expectEmit` reverts a frame after the instruction that emitted an unwanted log.
+#[forgetest]
+fn coverage_bytecode_report_failed_expect_emit(prj: _, cmd: _) {
+    prj.insert_vm();
+    prj.add_source(
+        "Emitter.sol",
+        r#"
+contract Emitter {
+    fallback() external {
+        assembly {
+            log1(0, 0, 1)
+            sstore(2, 3)
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Emitter.t.sol",
+        r#"
+import "src/Emitter.sol";
+import "src/Vm.sol";
+
+contract EmitterTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function testEmit() public {
+        Emitter emitter = new Emitter();
+        vm.expectEmit(0);
+        assembly {
+            log1(0, 0, 1)
+        }
+        (bool success,) = address(emitter).call("");
+        require(!success);
+    }
+}
+"#,
+    );
+    cmd.args(["coverage", "--report=bytecode"]).assert_success();
+    assert_data_eq!(
+        fs::read_to_string(prj.root().join("bytecode-coverage/Emitter.asm")).unwrap(),
+        str![[r#"
+...
+[001] 00000010: PUSH1 0x01                     // src/Emitter.sol: 7:24-7:25 (159-160)
+[001] 00000012: PUSH0                          // src/Emitter.sol: 7:21-7:22 (156-157)
+[001] 00000013: PUSH0                          // src/Emitter.sol: 7:18-7:19 (153-154)
+[001] 00000014: LOG1                           // src/Emitter.sol: 7:13-7:26 (148-161)
+      00000015: PUSH1 0x03                     // src/Emitter.sol: 8:23-8:24 (184-185)
+      00000017: PUSH1 0x02                     // src/Emitter.sol: 8:20-8:21 (181-182)
+      00000019: SSTORE                         // src/Emitter.sol: 8:13-8:25 (174-186)
+      0000001a: STOP                           // src/Emitter.sol: 4:1-11:2 (72-204)
+
+"#]]
+    );
+}
+
 // Debug report snippets come from compiler byte offsets, so CRLF sources must not shift them.
 #[forgetest]
 fn coverage_debug_report_crlf(prj: _, cmd: _) {
