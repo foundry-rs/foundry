@@ -720,12 +720,9 @@ pub(crate) struct PathState {
     branch_target: Option<SymbolicBranchTarget>,
     branch_target_reached: bool,
     needs_feasibility_check: bool,
-    /// For each step of this path after which more than one path went on, whether one of them
-    /// completed its call, see [`Self::leave_loops`].
+    /// For each step of this path in its call after which more than one path went on, whether one
+    /// of them completed the call, see [`Self::leave_loops`].
     pub(crate) forks: Vec<Arc<AtomicBool>>,
-    /// Number of `forks` when this path entered its call or last jumped back more often than
-    /// `symbolic.loop`.
-    pub(crate) forks_past_bound: usize,
     /// Backward jumps taken per destination and return addresses on the stack.
     pub(crate) loop_jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
     pub(crate) expected_revert: Option<ExpectedRevert>,
@@ -843,7 +840,6 @@ impl PathState {
             branch_target_reached: false,
             needs_feasibility_check: false,
             forks: Vec::new(),
-            forks_past_bound: 0,
             loop_jumps: HashMap::default(),
             expected_revert: None,
             outer_expected_revert: false,
@@ -1050,7 +1046,7 @@ impl PathState {
         // semantics unless the callee sets its own prank.
         child.prank = SymbolicPrank::default();
         child.loop_jumps.clear();
-        child.forks_past_bound = self.forks.len();
+        child.forks.clear();
         child.outer_expected_revert = self.outer_expected_revert || self.expected_revert.is_some();
         child.expected_revert = None;
         child.first_failed_callee = None;
@@ -1384,11 +1380,19 @@ impl PathState {
         self.function_mocks = std::mem::take(&mut other.function_mocks);
     }
 
-    /// Records that this path completed its call, for the paths that parted from it since it last
-    /// ran a loop past `symbolic.loop`.
+    /// Records that this path completed its call, for the paths that parted from it. A loop that it
+    /// ran past `symbolic.loop` shows nothing about the paths that parted from it in that loop.
     pub(crate) fn leave_loops(&self) {
-        for fork in &self.forks[self.forks_past_bound..] {
-            fork.store(true, Ordering::Relaxed);
+        let past_bound = self
+            .loop_jumps
+            .values()
+            .map(|jumps| jumps.first_forks..jumps.forks_past_bound)
+            .filter(|forks| !forks.is_empty())
+            .collect::<Vec<_>>();
+        for (index, fork) in self.forks.iter().enumerate() {
+            if !past_bound.iter().any(|forks| forks.contains(&index)) {
+                fork.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -3350,6 +3354,8 @@ pub(crate) struct LoopJumps {
     pub(crate) forks: usize,
     /// Number of the path's `forks` at the first jump.
     pub(crate) first_forks: usize,
+    /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.
+    pub(crate) forks_past_bound: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

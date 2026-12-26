@@ -664,9 +664,10 @@ even when it decodes symbolic values or checks additions that cannot overflow,
 unless its body branches. Paths that would iterate further are dropped. Each of
 them makes the run incomplete unless another path that parted from it after the
 loop's first iteration completes its call without reverting. A path that then
-goes past the bound in iterations that do not count is not enough: a search that
-branches on every element of a longer fixed array is incomplete, although a path
-that found its element runs through the rest of the array.
+goes past the bound of the same loop in iterations that do not count is not
+enough: a search that branches on every element of a longer fixed array is
+incomplete, although a path that found its element runs through the rest of the
+array.
 
 Supported ABI shapes include:
 

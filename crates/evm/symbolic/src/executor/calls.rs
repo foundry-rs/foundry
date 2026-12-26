@@ -854,11 +854,9 @@ impl SymbolicExecutor {
             jumps.count += 1;
             jumps.forks = forks;
         }
-        // A path that stopped forking runs the loop to its end, which shows nothing about the paths
-        // that parted from it in the loop.
         jumps.total += 1;
         if jumps.total > bound {
-            state.forks_past_bound = forks;
+            jumps.forks_past_bound = forks;
         }
         true
     }
