@@ -45,6 +45,29 @@ impl SymCalldata {
     ) -> SymBytes {
         self.bytes.read_offset(cx, offset, size)
     }
+
+    /// Returns the condition for this calldata to start with `prefix`, or `None` when it cannot.
+    /// Its size must cover `prefix`, as bytes past a symbolic size read as zero.
+    pub(crate) fn prefix_condition(
+        &self,
+        cx: &mut SymCx,
+        prefix: &SymBytes,
+    ) -> Option<SymBoolExpr> {
+        let bytes = self.bytes.prefix_condition(cx, prefix)?;
+        let len = U256::from(prefix.len());
+        let size = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Uge, &self.size_word, len);
+        Some(SymBoolExpr::and(cx, vec![size, bytes]))
+    }
+
+    /// Returns the condition for this calldata to equal `data`, or `None` when it cannot.
+    pub(crate) fn eq_condition(&self, cx: &mut SymCx, data: &SymBytes) -> Option<SymBoolExpr> {
+        let size = SymBoolExpr::eq_word_const(cx, &self.size_word, U256::from(data.len()));
+        if size.as_const() == Some(false) {
+            return None;
+        }
+        let bytes = self.bytes.prefix_condition(cx, data)?;
+        Some(SymBoolExpr::and(cx, vec![size, bytes]))
+    }
 }
 
 impl BoundedCopySize {
