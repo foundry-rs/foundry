@@ -449,8 +449,18 @@ fn test_fork_backtrace(prj: _, cmd: _) {
 
     prj.add_test("ForkBacktrace.t.sol", include_str!("../fixtures/backtraces/ForkBacktrace.t.sol"));
 
+    // Naming the forked contracts needs a live lookup, which
+    // `flaky_fork_backtrace_with_etherscan_names` covers.
     let output = cmd
-        .args(["test", "-vvvvv", "--fork-url", &fork_url, "--match-contract", "ForkBacktraceTest"])
+        .args([
+            "test",
+            "-vvvvv",
+            "--fork-url",
+            &fork_url,
+            "--match-contract",
+            "ForkBacktraceTest",
+            "--disable-external-identification",
+        ])
         .assert_failure();
 
     output.stdout_eq(str![[r#"
