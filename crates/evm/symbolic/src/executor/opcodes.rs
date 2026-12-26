@@ -262,8 +262,8 @@ impl SymbolicExecutor {
                         *state = parent;
                         return Ok(StepOutcome::Failure);
                     }
-                    // In an invariant run, the error of a cheatcode is an ordinary revert, but its
-                    // message is not modeled.
+                    // In an invariant run, the error of a cheatcode is an ordinary revert, but the
+                    // message of this one is not modeled.
                     self.defer_incomplete("symbolic cheatcode error in a storage hook");
                 }
                 // Like Forge, the frame that made the access reverts with the callback's data. It

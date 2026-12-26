@@ -22,6 +22,7 @@ pub(crate) use loop_merge::LoopMerge;
 const LEGACY_FAILED_UNMODELED: &str =
     "legacy_assertions failed() touches state Forge does not give it";
 const NETWORK_PRECOMPILE_REASON: &str = "network precompile not modeled";
+const EXPECT_REVERT_MISMATCH_REASON: &str = "symbolic vm.expectRevert mismatch data";
 
 #[derive(Debug)]
 struct CallOutcome {
@@ -267,22 +268,15 @@ impl SymbolicExecutor {
                             "ambiguous symbolic vm.expectRevert match",
                         ));
                     } else {
-                        const REASON: &str = "symbolic vm.expectRevert mismatch data";
-                        let return_data = &outcome.state.frame.return_data;
-                        if return_data.len_word.as_const().is_none() {
-                            return Err(SymbolicError::Unsupported(REASON));
-                        }
-                        let retdata = return_data.read_concrete(&mut self.cx, REASON)?.into();
-                        let no_contracts = None;
-                        let known_contracts = executor
-                            .cheatcodes
-                            .map_or(&no_contracts, |cheats| &cheats.config.available_artifacts);
-                        let error = expected
-                            .mismatch_error(reverter, InstrStop::Revert, &retdata, known_contracts)
-                            .flatten()
-                            .ok_or(SymbolicError::Unsupported(REASON))?;
-                        outcome.state.frame.return_data =
-                            SymReturnData::from_concrete_bytes(&mut self.cx, error.abi_encode());
+                        outcome.state.frame.return_data = self
+                            .expected_revert_mismatch_data(
+                                executor,
+                                &expected,
+                                reverter,
+                                InstrStop::Revert,
+                                &outcome.state.frame.return_data,
+                            )?
+                            .ok_or(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON))?;
                     }
                 }
                 CallStatus::Revert
@@ -406,6 +400,22 @@ impl SymbolicExecutor {
                 reverter,
                 &outcome.state.frame.return_data,
             )? {
+                // The caller can catch the error of a mismatch. `deployCode` and CREATE pass no
+                // failed callee for a rejected runtime, which Forge does not name a revert.
+                if outcome.status == CallStatus::Revert
+                    && failed_callee.is_some()
+                    && let Ok(Some(return_data)) = self.expected_revert_mismatch_data(
+                        executor,
+                        &expected,
+                        reverter,
+                        InstrStop::Revert,
+                        &outcome.state.frame.return_data,
+                    )
+                {
+                    parent.expected_revert = None;
+                    outcome.state.frame.return_data = return_data;
+                    return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
+                }
                 if self.fuzz_reverter_ignored(executor, &parent) {
                     parent.expected_revert = None;
                     return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
