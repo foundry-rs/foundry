@@ -708,6 +708,143 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     );
 }
 
+// Whether a symbolic signature or curve point is valid is opaque, so both cases are explored. The
+// calls fail for coordinates outside the field, and their outputs may collide.
+#[forgetest_init]
+fn symbolic_curve_precompiles_explore_validity(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCurvePrecompiles.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PasskeyWallet {
+    uint256 public nonce;
+
+    function execute(uint256 value, uint256 usedNonce, bytes32 r, bytes32 s) external {
+        bytes32 digest = sha256(abi.encode(value, usedNonce, address(this)));
+        (, bytes memory out) =
+            address(0x100).staticcall(abi.encode(digest, r, s, uint256(0x1234), uint256(0x5678)));
+        require(out.length == 32 && abi.decode(out, (uint256)) == 1, "signature");
+        require(usedNonce == nonce++, "nonce");
+    }
+}
+
+contract SymbolicCurvePrecompiles is Test {
+    uint256 constant FIELD = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47;
+
+    PasskeyWallet wallet;
+
+    function setUp() public {
+        wallet = new PasskeyWallet();
+    }
+
+    function checkPasskeyReplay(uint256 value, uint256 nonce, bytes32 r, bytes32 s) public {
+        wallet.execute(value, nonce, r, s);
+        (bool ok,) = address(wallet).call(abi.encodeCall(wallet.execute, (value, nonce, r, s)));
+        assert(!ok);
+    }
+
+    function checkP256Output(bytes32[5] memory input) public view {
+        (bool ok, bytes memory out) = address(0x100).staticcall(abi.encode(input));
+        assert(ok && (out.length == 0 || (out.length == 32 && uint256(bytes32(out)) == 1)));
+    }
+
+    function checkP256ShortInput(bytes32[4] memory input) public view {
+        (bool ok, bytes memory out) = address(0x100).staticcall(abi.encode(input));
+        assert(ok && out.length == 0);
+    }
+
+    function checkP256NeverInvalid(bytes32[5] memory input) public view {
+        (, bytes memory out) = address(0x100).staticcall(abi.encode(input));
+        assert(out.length == 32);
+    }
+
+    // No model names a signature that is valid.
+    function checkP256NeverValid(bytes32[5] memory input) public view {
+        (, bytes memory out) = address(0x100).staticcall(abi.encode(input));
+        assert(out.length == 0);
+    }
+
+    function checkBn254Output(uint256[12] memory input) public view {
+        for (uint160 i = 6; i <= 8; i++) {
+            (bool ok, bytes memory out) = address(i).staticcall(abi.encode(input));
+            assert(out.length == (!ok ? 0 : i == 8 ? 32 : 64));
+            assert(!ok || i != 8 || uint256(bytes32(out)) <= 1);
+
+            (bool okAgain, bytes memory outAgain) = address(i).staticcall(abi.encode(input));
+            assert(ok == okAgain && keccak256(out) == keccak256(outAgain));
+        }
+    }
+
+    function checkBn254OutsideField(uint256 x, uint256 y) public view {
+        vm.assume(x >= FIELD || y >= FIELD);
+        for (uint160 i = 6; i <= 8; i++) {
+            (bool ok,) = address(i).staticcall(abi.encode(x, y, 0, 0, 0, 0));
+            assert(!ok);
+        }
+    }
+
+    function checkBn254PairingLength(uint256[5] memory input) public view {
+        (bool ok,) = address(8).staticcall(abi.encode(input));
+        assert(!ok);
+    }
+
+    // A scalar may be larger than the field, and short input is padded with zeros.
+    function checkBn254LargeScalar(uint256 scalar) public view {
+        vm.assume(scalar >= FIELD);
+        (bool ok,) = address(7).staticcall(abi.encode(0, 0, scalar));
+        assert(!ok);
+    }
+
+    function checkBn254ShortInput(uint256 x) public view {
+        (bool ok,) = address(6).staticcall(abi.encode(x));
+        assert(!ok);
+    }
+
+    function checkBn254OutputsDiffer(uint256 a, uint256 b) public view {
+        vm.assume(a != b);
+        (, bytes memory left) = address(7).staticcall(abi.encode(0, 0, a));
+        (, bytes memory right) = address(7).staticcall(abi.encode(0, 0, b));
+        assert(keccak256(left) != keccak256(right));
+    }
+
+    function checkBn254PairingNeverOne(uint256 x) public view {
+        (bool ok, bytes memory out) = address(8).staticcall(abi.encode(x, 0, 0, 0, 0, 0));
+        assert(!ok || uint256(bytes32(out)) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "osaka",
+        "--match-contract",
+        "SymbolicCurvePrecompiles",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 12 tests for test/SymbolicCurvePrecompiles.t.sol:SymbolicCurvePrecompiles
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254LargeScalar(uint256) ([METRICS])
+[PASS] checkBn254Output(uint256[12]) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254OutputsDiffer(uint256,uint256) ([METRICS])
+[PASS] checkBn254OutsideField(uint256,uint256) ([METRICS])
+[PASS] checkBn254PairingLength(uint256[5]) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254PairingNeverOne(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254ShortInput(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkP256NeverInvalid(bytes32[5]) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkP256NeverValid(bytes32[5]) ([METRICS])
+[PASS] checkP256Output(bytes32[5]) ([METRICS])
+[PASS] checkP256ShortInput(bytes32[4]) ([METRICS])
+[PASS] checkPasskeyReplay(uint256,uint256,bytes32,bytes32) ([METRICS])
+Suite result: FAILED. 6 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Precompiles follow the active spec: the KZG address is an empty account before Cancun, and from
 // Osaka the BLS12-381 and P256 precompiles are active, while account code and code hashes stay
 // observable at precompile addresses. A constructor can set the active spec with
