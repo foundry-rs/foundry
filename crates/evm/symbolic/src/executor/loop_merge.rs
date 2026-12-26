@@ -122,7 +122,7 @@ impl SymbolicExecutor {
         let merged = self.run_inner(input, None, &mut merged_paths);
         self.loop_merge.enabled = false;
         self.deadline = deadline;
-        self.solver.set_deadline(deadline);
+        self.cx.set_deadline(deadline);
         let decided = matches!(
             merged,
             Ok(SymbolicRunResult::Safe { .. } | SymbolicRunResult::Counterexample { .. })

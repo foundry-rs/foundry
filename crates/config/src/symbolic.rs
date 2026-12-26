@@ -52,8 +52,9 @@ pub struct SymbolicConfig {
     /// Whether to run fuzz tests symbolically and persist the concrete inputs found to the fuzz
     /// corpus.
     ///
-    /// Non-failing concrete inputs from the symbolic run seed later fuzz campaigns. This requires
-    /// `fuzz.corpus_dir`; without it, seeding is skipped with a warning.
+    /// The concrete input seeds this and later fuzz campaigns. It is one that fails the test if
+    /// the symbolic run finds one. This requires `fuzz.corpus_dir`; without it, seeding is skipped
+    /// with a warning.
     pub seed_corpus: bool,
     /// Whether to run fuzz tests symbolically, using existing fuzz corpus entries as
     /// path-priority hints.
