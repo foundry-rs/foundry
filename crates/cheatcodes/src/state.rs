@@ -247,13 +247,6 @@ impl Clone for TestContext {
     }
 }
 
-impl TestContext {
-    /// Clears the context.
-    pub fn clear(&mut self) {
-        self.opened_read_files.clear();
-    }
-}
-
 /// CREATE2 deployments recorded while Forge sets up a test contract.
 #[derive(Clone, Debug, Default)]
 pub struct Create2Deployments {

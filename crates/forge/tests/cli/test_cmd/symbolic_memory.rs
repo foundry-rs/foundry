@@ -1277,6 +1277,82 @@ contract SymbolicSquaringChain {
 "#]]);
 }
 
+// Each round uses the previous word twice, so the word gains a few nodes but doubles in size as a
+// tree. Building, masking, shifting and comparing it must visit each node once; walking the tree
+// took hours, mostly outside the solver, where no timeout applies.
+#[forgetest_init]
+fn symbolic_shared_operands_stay_linear(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSharedOperands.t.sol",
+        r#"
+contract SymbolicSharedOperands {
+    mapping(uint256 => uint256) values;
+
+    function smear(uint256 a, uint256 b) internal pure returns (uint256 h) {
+        for (uint256 i; i < 40; ++i) {
+            h = (h | (a >> i)) | (h | (b << i));
+        }
+    }
+
+    function checkMappingKey(uint256 x, uint256 y, uint256 z) external {
+        uint256 key = x;
+        for (uint256 i; i < 40; ++i) {
+            key |= key ^ y;
+        }
+        values[key] = 1;
+        values[z] = 2;
+        assert(values[key] != 0);
+    }
+
+    function checkMaskedOr(uint256 a, uint256 b) external pure {
+        assert(smear(a, b) & 0xff <= 0xff);
+    }
+
+    function checkMax(uint256 x, uint256 y) external pure {
+        uint256 max = x;
+        for (uint256 i; i < 40; ++i) {
+            assembly {
+                max := xor(max, mul(xor(max, y), lt(max, y)))
+            }
+        }
+        assert(max >= y);
+    }
+
+    function checkShiftedOr(uint256 a, uint256 b) external pure {
+        assert(smear(a, b) >> 200 < 1 << 56);
+    }
+
+    function checkSlices(uint256 a) external pure {
+        uint256 h;
+        for (uint256 i; i < 40; ++i) {
+            h = (h | (a & (1 << i))) | (h | (a & (1 << (i + 41))));
+        }
+        assert(h <= a);
+    }
+
+    function checkZeroOr(uint256 a, uint256 b) external pure {
+        if (smear(a, b) == 0) assert(a == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSharedOperands"))).success().stdout_eq(
+        str![[r#"
+...
+Ran 6 tests for test/SymbolicSharedOperands.t.sol:SymbolicSharedOperands
+[PASS] checkMappingKey(uint256,uint256,uint256) ([METRICS])
+[PASS] checkMaskedOr(uint256,uint256) ([METRICS])
+[PASS] checkMax(uint256,uint256) ([METRICS])
+[PASS] checkShiftedOr(uint256,uint256) ([METRICS])
+[PASS] checkSlices(uint256) ([METRICS])
+[PASS] checkZeroOr(uint256,uint256) ([METRICS])
+Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
 // Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
 // solver normalizer applies `n <= 1`, those bytes collapse to `((p >> 8) << 8) | p`, which is `p`.
 // Folding it lets reads resolve against writes at `p`; without the fold this check issues 35 SMT

@@ -352,7 +352,7 @@ pub struct Config {
     /// Dynamic test linking rewrites eligible `new Contract(...)` expressions in test and script
     /// sources to `vm.deployCode` and `vm.getCode` calls. Tests that deploy a contract then don't
     /// depend on its bytecode at compile time, so changing a contract doesn't recompile every test
-    /// that deploys it.
+    /// that deploys it. Sources compiled with Solidity older than 0.6.9 are not rewritten.
     ///
     /// As a result, test and script artifacts no longer contain the `linkReferences` of libraries
     /// used by the contracts they deploy. Tools that link libraries from artifacts should read

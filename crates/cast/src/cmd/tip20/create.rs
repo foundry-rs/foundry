@@ -9,7 +9,9 @@ use alloy_primitives::{B256, Bytes};
 use alloy_provider::Provider;
 use alloy_rpc_types::TransactionInputKind;
 use alloy_sol_types::{SolCall, SolError};
+use clap::Parser;
 use eyre::Result;
+use std::str::FromStr;
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionRequest};
 use tempo_contracts::precompiles::{
     TIP20_FACTORY_ADDRESS, UnknownFunctionSelector, createTokenCall, createTokenWithLogoCall,
@@ -39,52 +41,96 @@ pub(crate) fn iso4217_warning_message(currency: &str) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run(
+/// CLI arguments for `cast tip20 create`.
+#[derive(Clone, Debug, Parser)]
+pub struct CreateArgs {
+    /// The token name (e.g. "US Dollar Coin").
     name: String,
+
+    /// The token symbol (e.g. "USDC").
     symbol: String,
+
+    /// The ISO 4217 currency code (e.g. "USD", "EUR", "GBP").
+    /// This field is IMMUTABLE after creation and affects fee payment
+    /// eligibility, DEX routing, and quote token pairing.
     currency: String,
+
+    /// The TIP-20 quote token address used for exchange pricing.
+    #[arg(value_parser = NameOrAddress::from_str)]
     quote_token: NameOrAddress,
+
+    /// The admin address to receive DEFAULT_ADMIN_ROLE on the new token.
+    #[arg(value_parser = NameOrAddress::from_str)]
     admin: NameOrAddress,
+
+    /// A unique salt for deterministic address derivation (hex-encoded bytes32).
     salt: B256,
+
+    /// Optional T5 logo URI for the token.
+    #[arg(long, value_name = "URI")]
     logo_uri: Option<String>,
+
+    /// Skip the ISO 4217 currency code validation warning.
+    #[arg(long)]
     force: bool,
+
+    #[command(flatten)]
     send_tx: SendTxOpts,
-    tx_opts: TxParams,
-) -> Result<()> {
-    if let Some(logo_uri) = logo_uri.as_deref() {
-        super::logo::validate_logo_uri(logo_uri)?;
-    }
 
-    if !is_iso4217_currency(&currency) && !force {
-        sh_warn!("{}", iso4217_warning_message(&currency))?;
-        if !confirm_continue()? {
-            return Ok(());
+    #[command(flatten)]
+    tx: TxParams,
+}
+
+impl CreateArgs {
+    pub(super) async fn run(self) -> Result<()> {
+        let Self {
+            name,
+            symbol,
+            currency,
+            quote_token,
+            admin,
+            salt,
+            logo_uri,
+            force,
+            send_tx,
+            tx: tx_opts,
+        } = self;
+        if let Some(logo_uri) = logo_uri.as_deref() {
+            super::logo::validate_logo_uri(logo_uri)?;
         }
-    }
 
-    let (_, provider) = tempo_provider(&send_tx.eth.rpc)?;
-    let quote_token = quote_token.resolve(&provider).await?;
-    let admin = admin.resolve(&provider).await?;
-
-    let data = match logo_uri {
-        Some(logo_uri) => {
-            let call = createTokenWithLogoCall {
-                name,
-                symbol,
-                currency,
-                quoteToken: quote_token,
-                admin,
-                salt,
-                logoURI: logo_uri,
-            };
-            ensure_t5_create_logo_supported(&provider, &call).await?;
-            call.abi_encode()
+        if !is_iso4217_currency(&currency) && !force {
+            sh_warn!("{}", iso4217_warning_message(&currency))?;
+            if !confirm_continue()? {
+                return Ok(());
+            }
         }
-        None => createTokenCall { name, symbol, currency, quoteToken: quote_token, admin, salt }
-            .abi_encode(),
-    };
-    super::send_tip20_transaction(TIP20_FACTORY_ADDRESS, data, send_tx, tx_opts).await
+
+        let (_, provider) = tempo_provider(&send_tx.eth.rpc)?;
+        let quote_token = quote_token.resolve(&provider).await?;
+        let admin = admin.resolve(&provider).await?;
+
+        let data = match logo_uri {
+            Some(logo_uri) => {
+                let call = createTokenWithLogoCall {
+                    name,
+                    symbol,
+                    currency,
+                    quoteToken: quote_token,
+                    admin,
+                    salt,
+                    logoURI: logo_uri,
+                };
+                ensure_t5_create_logo_supported(&provider, &call).await?;
+                call.abi_encode()
+            }
+            None => {
+                createTokenCall { name, symbol, currency, quoteToken: quote_token, admin, salt }
+                    .abi_encode()
+            }
+        };
+        super::send_tip20_transaction(TIP20_FACTORY_ADDRESS, data, send_tx, tx_opts).await
+    }
 }
 
 /// Fails early when the factory rejects the 7-arg `createToken` selector, which only T5+
