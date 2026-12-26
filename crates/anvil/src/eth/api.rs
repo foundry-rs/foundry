@@ -5974,6 +5974,10 @@ impl EthApi<FoundryNetwork> {
         {
             return Err(RpcError::invalid_params("blobs require commitments and proofs").into());
         }
+        // Blob transactions are priced with dynamic fees, so a legacy price would be ignored.
+        if request.gas_price.is_some() {
+            return Err(RpcError::invalid_params("blob transactions don't take gasPrice").into());
+        }
         let blobs =
             deserialize_blobs(blobs).map_err(|err| RpcError::invalid_params(err.to_string()))?;
         let settings = EnvKzgSettings::Default.get();

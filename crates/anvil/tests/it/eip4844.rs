@@ -1185,6 +1185,19 @@ async fn builds_sidecar_from_blobs() {
     let error = error.as_error_resp().unwrap();
     assert_eq!(error.code, -32602);
     assert_eq!(error.message, "blobs require commitments and proofs");
+
+    // A legacy gas price is rejected rather than replaced by dynamic fees.
+    let request = json!({
+        "from": accounts[0],
+        "to": accounts[1],
+        "blobs": [blob],
+        "gasPrice": "0x59682f00",
+    });
+    let error =
+        provider.client().request::<_, Value>("eth_sendTransaction", (request,)).await.unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.message, "blob transactions don't take gasPrice");
     assert_eq!(provider.get_block_number().await.unwrap(), 0);
 
     // A blob fee cap with no blobs still builds an EIP-1559 transaction.
