@@ -1991,6 +1991,7 @@ contract StartFresh is Script {
     ];
 
     // Only the first operation is sent.
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args(args);
     // The endpoint accepts only one operation, and without `--slow` that can be the second.
     cmd.arg("--slow").assert_failure();
@@ -2350,6 +2351,7 @@ contract InvisibleSubmission is Script {
 
     // The second batch fails after the first hash lost visibility, so the guidance must already
     // be on stderr.
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args([
         "--tc",
         "InvisibleSubmission",
@@ -8678,6 +8680,7 @@ contract TempoResume is Script {
         .await
         .unwrap();
 
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args([
         "--tc",
         "TempoResume",
@@ -8793,6 +8796,7 @@ contract TempoRejected is Script {
         "tempo",
     ];
 
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args(args).assert_failure().stderr_eq(str![[r#"
 Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
 Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
@@ -9109,6 +9113,7 @@ async fn tempo_script_resume_continues_after_signed_lane_nonce(prj: _, cmd: _) {
         "42",
     ];
 
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args(args).args(["--rpc-url", &failing]);
     cmd.assert_failure();
     assert_eq!(
