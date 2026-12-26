@@ -203,8 +203,10 @@ impl FoundryEvmFactory for TempoEvmFactory {
         spec: TempoHardfork,
         version: Version,
     ) -> ExecutionConfig<TempoEvmTypes> {
-        evm2::spec_to_generic!(SpecId::from(spec), |BASE_SPEC_ID| ExecutionConfig::for_config::<
-            InstrumentedTempoConfig<BASE_SPEC_ID>,
+        evm2::spec_to_generic!(SpecId::from(spec), |BASE_SPEC_ID| edgecov::select_config::<
+            _,
+            InstrumentedTempoConfig<BASE_SPEC_ID, false>,
+            InstrumentedTempoConfig<BASE_SPEC_ID, true>,
         >()
         .with_version(version))
     }
@@ -260,12 +262,14 @@ impl FoundryEvmFactory for TempoEvmFactory {
     }
 }
 
-/// Tempo's opcode table of `BASE_SPEC_ID` with the [`edgecov`] instrumentation opcodes.
-struct InstrumentedTempoConfig<const BASE_SPEC_ID: u32>;
+/// Tempo's opcode table of `BASE_SPEC_ID` with the [`edgecov`] instrumentation.
+struct InstrumentedTempoConfig<const BASE_SPEC_ID: u32, const CANCELLABLE: bool>;
 
-impl<const BASE_SPEC_ID: u32> EvmConfig<TempoEvmTypes> for InstrumentedTempoConfig<BASE_SPEC_ID> {
+impl<const BASE_SPEC_ID: u32, const CANCELLABLE: bool> EvmConfig<TempoEvmTypes>
+    for InstrumentedTempoConfig<BASE_SPEC_ID, CANCELLABLE>
+{
     const BASE_SPEC_ID: SpecId =
         SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid Tempo base spec id");
     const OPCODE_CONFIG: &'static OpcodeConfig<TempoEvmTypes> =
-        &edgecov::with_instrumentation(tempo_opcode_config::<BASE_SPEC_ID>());
+        &edgecov::with_instrumentation(tempo_opcode_config::<BASE_SPEC_ID>(), CANCELLABLE);
 }
