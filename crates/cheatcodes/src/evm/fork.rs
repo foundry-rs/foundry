@@ -441,6 +441,7 @@ fn switch_fork<FEN: FoundryEvmNetwork, T: SolValue>(
         .into_iter()
         .filter(|(address, _)| ccx.is_persistent(address))
         .collect::<Vec<_>>();
+    ccx.record_isolation_loaded();
     let result = fork_op(ccx, switch)?;
 
     let target_fork_id = ccx.active_fork_id();
@@ -465,6 +466,7 @@ fn roll_fork<FEN: FoundryEvmNetwork>(
     roll: impl FnOnce(&mut Backend<FEN>, &mut FoundryEvmFor<'_, FEN>) -> eyre::Result<()>,
 ) -> Result {
     persist_caller(ccx);
+    ccx.record_isolation_loaded();
     let result = fork_op(ccx, roll)?;
 
     let active_fork_id = ccx.active_fork_id();

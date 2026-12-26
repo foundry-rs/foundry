@@ -641,6 +641,12 @@ this order:
    leaf that was not matched by a named or type-specific default.
 4. `symbolic.default_dynamic_length`.
 
+A pass covers only these lengths. While `symbolic.default_dynamic_length` keeps its
+default of 2, Forge warns about tests whose symbolic run passed with a value that no
+other setting covers. That includes `svm.createBytes(string)` and `svm.createString(string)`, which
+always use this length; `svm.createBytes(uint256,string)` and
+`svm.createString(uint256,string)` take another one.
+
 Length-set config fields accept Halmos-style arrays and expand into separate
 symbolic calldata shapes. For nested dynamic values, Foundry explores the cross
 product implied by the selected outer lengths. Eager calldata expansion is capped
@@ -687,6 +693,21 @@ mismatch of words built from both arms of one merged branch, is unsatisfiable
 without an SMT call.
 Branches are also not merged while a branch-target search has not yet reached
 its target.
+
+`symbolic.loop` bounds loops in which a path keeps forking. A path takes each
+backward jump at most that many times, counting only iterations in which it
+forked, such as at a `JUMPI` both of whose arms can run or at a call that may
+fail. A loop with a constant number of iterations therefore runs to its end,
+even when it decodes symbolic values or checks additions that cannot overflow,
+unless its body branches. Paths that would iterate further are dropped. Each of
+them makes the run incomplete unless paths that parted from it after the loop's
+first iteration end their call, at least one of them without reverting, and take
+every branch in the loop that it did not take, except those that only revert. A
+search that returns from a loop over a longer fixed array is therefore
+incomplete, because no path reaches the code behind the loop. A path that goes
+past the bound of the same loop in iterations that do not count is not enough
+either, such as one that found its element and runs through the rest of the
+array.
 
 Supported ABI shapes include:
 
@@ -974,7 +995,7 @@ solver = "z3"
 # the rest of a test after a query the solver left undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
-max_depth = 10000
+max_depth = 100000
 max_paths = 1024
 exploration_order = "bfs"
 max_solver_queries = 10000

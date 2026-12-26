@@ -153,6 +153,9 @@ jobs:
         with:
           toolchain: stable
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@2ab28a31ae569be9f780c7675b684471060afa40
+        with:
+          # Reads from Depot's cache fail since v0.22.0, see https://github.com/apache/opendal/issues/8406
+          version: v0.21.0
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@2ab28a31ae569be9f780c7675b684471060afa40
       - name: Install cargo-hack
         uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@2ab28a31ae569be9f780c7675b684471060afa40
@@ -207,6 +210,9 @@ jobs:
           checksum: true
           fallback: none
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@2ab28a31ae569be9f780c7675b684471060afa40
+        with:
+          # Reads from Depot's cache fail since v0.22.0, see https://github.com/apache/opendal/issues/8406
+          version: v0.21.0
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@2ab28a31ae569be9f780c7675b684471060afa40
       - name: test
         run: |
@@ -229,6 +235,9 @@ jobs:
         with:
           toolchain: stable
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@2ab28a31ae569be9f780c7675b684471060afa40
+        with:
+          # Reads from Depot's cache fail since v0.22.0, see https://github.com/apache/opendal/issues/8406
+          version: v0.21.0
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@2ab28a31ae569be9f780c7675b684471060afa40
       - name: Install Linux system dependencies
         run: sudo apt-get update && sudo apt-get install --yes libudev-dev
@@ -254,6 +263,9 @@ jobs:
         with:
           toolchain: stable
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@2ab28a31ae569be9f780c7675b684471060afa40
+        with:
+          # Reads from Depot's cache fail since v0.22.0, see https://github.com/apache/opendal/issues/8406
+          version: v0.21.0
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@2ab28a31ae569be9f780c7675b684471060afa40
       - run: |
           # shellcheck disable=SC2086 # CRATES holds several -p arguments.

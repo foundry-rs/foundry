@@ -1543,6 +1543,10 @@ fn sync_on_forge_update(prj: _, cmd: _) {
     let forge_std_path = prj.root().join("lib/forge-std");
     let git = Git::new(&forge_std_path);
 
+    // Restore the library that the template empties, because git does not switch to a revision
+    // that changes a locally modified file.
+    git.reset(true, "HEAD").unwrap();
+
     // Ensure we're on the release tag first (known starting point)
     git.checkout(false, forge_std.name()).unwrap();
     assert_eq!(git.head().unwrap(), forge_std.rev(), "Forge std should be at the release tag");

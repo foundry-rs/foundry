@@ -411,7 +411,7 @@ impl Cheatcode for cloneAccountCall {
         let Self { source, target } = self;
 
         ccx.evm.state_mut().account(source)?.warm();
-        let slots = ccx.db().lifecycle().loaded_storage(ccx.evm.state(), source);
+        let slots = ccx.loaded_storage(source);
         let genesis = genesis_account(ccx.evm.state_mut(), source, slots)?;
         TypesFor::<FEN>::sync_transaction(ccx.evm);
         let (evm, db) = ccx.evm_db_mut();
@@ -444,7 +444,10 @@ impl Cheatcode for dumpStateCall {
                 || key == &ccx.state.core.config.evm_opts.sender
         };
 
-        let accounts = ccx.backend.backend().lifecycle().loaded_state(state);
+        let mut accounts = ccx.backend.backend().lifecycle().loaded_state(state);
+        for (address, slots) in &ccx.state.isolation_loaded {
+            accounts.entry(*address).or_default().extend(slots);
+        }
         let mut alloc = BTreeMap::new();
         for (address, slots) in accounts {
             if skip(&address)
@@ -1641,6 +1644,7 @@ fn set_prevrandao<FEN: FoundryEvmNetwork>(
 }
 
 fn inner_snapshot_state<FEN: FoundryEvmNetwork>(ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+    ccx.record_isolation_loaded();
     let (evm, db) = ccx.evm_db_mut();
     let id = db.snapshot_state(evm);
     let fork_id = ccx.active_fork_id();
@@ -1674,6 +1678,7 @@ fn inner_revert_to_state<FEN: FoundryEvmNetwork>(
     snapshot_id: U256,
     delete: bool,
 ) -> Result {
+    ccx.record_isolation_loaded();
     let fork_id = ccx.active_fork_id();
     let action = if delete {
         RevertStateSnapshotAction::RevertRemove

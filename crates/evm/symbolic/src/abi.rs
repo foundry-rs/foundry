@@ -429,6 +429,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             state.positional_dynamic_index += 1;
             vec![len]
         } else {
+            self.cx.used_default_length = true;
             vec![self.config.default_dynamic_length]
         };
 

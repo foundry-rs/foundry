@@ -292,7 +292,7 @@ impl SymbolicExecutor {
         state.call_depth = 0;
         state.call_depth_base = 0;
         // Like a nested call, each sequence call has the full loop bound.
-        state.loop_jumps.clear();
+        state.loops = PathLoops::default();
         state.assertion_failed = false;
         state.state_snapshot_failure = false;
         // Like Forge, expectations end with the root call; only met ones can remain.

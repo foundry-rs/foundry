@@ -21,4 +21,15 @@ contract Contract {
     ) public {
         // do something
     }
+
+    function castWidth() internal returns (uint256) {
+        return
+            failOpaque(Error.MATH_ERROR, FailureInfo.OK, uint256(vars.mathErr));
+        return failOpaque(
+            Error.MATH_ERROR, FailureInfo.UNDERFLOW, int256(vars.mathErr)
+        );
+        return failOpaque(
+            Error.MATH_ERROR, FailureInfo.OVERFLOW, uint256(vars.mathErr)
+        );
+    }
 }
