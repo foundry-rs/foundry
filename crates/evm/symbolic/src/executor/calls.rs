@@ -365,7 +365,8 @@ impl SymbolicExecutor {
         gas: &SymExpr,
         calldata: &SymCalldata,
     ) -> Result<bool, SymbolicError> {
-        if state.expected_calls.is_empty() {
+        // Forge drops the expectations of a storage hook callback with it, without checking them.
+        if state.expected_calls.is_empty() || state.storage_hook_active {
             return Ok(true);
         }
         // Like Forge, the call counts for every expectation it matches.
@@ -606,6 +607,31 @@ impl SymbolicExecutor {
         Ok(true)
     }
 
+    /// Returns the data of the `CheatcodeError` that Forge reverts with when a call that ends with
+    /// `status` and `return_data` does not meet `expected`, or `None` when it does. The error is
+    /// `Unsupported` when the data depends on symbolic values.
+    pub(super) fn expected_revert_mismatch_data(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        expected: &ExpectedRevert,
+        reverter: Option<&SymExpr>,
+        status: InstrStop,
+        return_data: &SymReturnData,
+    ) -> Result<Option<SymReturnData>, SymbolicError> {
+        if return_data.len_word.as_const().is_none() {
+            return Err(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON));
+        }
+        let retdata =
+            return_data.read_concrete(&mut self.cx, EXPECT_REVERT_MISMATCH_REASON)?.into();
+        let no_contracts = None;
+        let known_contracts =
+            executor.cheatcodes.map_or(&no_contracts, |cheats| &cheats.config.available_artifacts);
+        let error = expected
+            .mismatch_error(reverter, status, &retdata, known_contracts)
+            .ok_or(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON))?;
+        Ok(error.map(|error| SymReturnData::from_concrete_bytes(&mut self.cx, error.abi_encode())))
+    }
+
     /// Returns a concrete call input that Forge's console decodes or rejects like `input`, which
     /// is `size` bytes long.
     ///
@@ -683,7 +709,8 @@ impl SymbolicExecutor {
 
     /// Finishes a call that runs no callee code, such as a mock, a precompile, an account without
     /// code or a failed value transfer, applying a pending `vm.expectRevert` as Forge's
-    /// `call_end` does. Like `join_call_outcome`, a mismatch fails the path.
+    /// `call_end` does. Like `join_call_outcome`, a mismatch reverts with an error that the caller
+    /// can catch, or fails the path when that error is not modeled.
     ///
     /// Like `join_call_outcome`, a revert under `vm.assumeNoRevert` skips `vm.expectRevert`, and
     /// a matching revert returns `FOUNDRY::ASSUME`.
@@ -736,6 +763,7 @@ impl SymbolicExecutor {
                 state.expected_revert = None;
                 return_data =
                     error_string_return_data(&mut self.cx, "next call did not revert as expected");
+                success = false;
             } else {
                 // Like Forge, the reverter is the first call that failed since `vm.expectRevert`,
                 // which is this call unless an earlier one failed.
@@ -743,15 +771,34 @@ impl SymbolicExecutor {
                 let first_failed_callee = state.first_failed_callee.clone();
                 let reverter =
                     expected.reverted_by(callee, first_failed_callee.as_ref().or(callee));
-                if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+                success = self.expected_revert_matches(state, &expected, reverter, &return_data)?;
+                if success {
+                    let done = expected.consume_one();
+                    state.expected_revert = (!done).then_some(expected);
+                    return_data = SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        DUMMY_CALL_OUTPUT.to_vec(),
+                    );
+                } else if status == CallStatus::Revert
+                    // Forge describes empty data by how the call failed, which is not known here.
+                    && !return_data.len_word.as_const().is_some_and(|len| len.is_zero())
+                    && let Ok(Some(error)) = self.expected_revert_mismatch_data(
+                        executor,
+                        &expected,
+                        reverter,
+                        InstrStop::Revert,
+                        &return_data,
+                    )
+                {
+                    state.expected_revert = None;
+                    state.expected_revert_failed = true;
+                    return_data = error;
+                } else if self.fuzz_reverter_ignored(executor, state) {
+                    state.expected_revert = None;
+                } else {
                     return Ok(StepOutcome::Failure);
                 }
-                let done = expected.consume_one();
-                state.expected_revert = (!done).then_some(expected);
-                return_data =
-                    SymReturnData::from_concrete_bytes(&mut self.cx, DUMMY_CALL_OUTPUT.to_vec());
             }
-            success = !success;
         } else if !success && !assumed_revert {
             // Like Forge, a failure not consumed here can be the reverter of a pending
             // `vm.expectRevert`.

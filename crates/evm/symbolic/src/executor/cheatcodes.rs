@@ -724,24 +724,17 @@ impl SymbolicExecutor {
                     if let Some(expected) = &expected_revert
                         && let Some((status, return_data)) = &settled_revert =>
                 {
-                    const REASON: &str = "symbolic vm.expectRevert mismatch data";
-                    if return_data.len_word.as_const().is_none() {
-                        return Err(SymbolicError::Unsupported(REASON));
-                    }
-                    let retdata = return_data.read_concrete(&mut self.cx, REASON)?.into();
                     let reverter = expected
                         .reverted_by(failed_callee.as_ref(), parent.first_failed_callee.as_ref());
-                    let no_contracts = None;
-                    let known_contracts = executor
-                        .cheatcodes
-                        .map_or(&no_contracts, |cheats| &cheats.config.available_artifacts);
-                    let mismatch = expected
-                        .mismatch_error(reverter, *status, &retdata, known_contracts)
-                        .ok_or(SymbolicError::Unsupported(REASON))?;
-                    if let Some(error) = mismatch {
+                    if let Some(return_data) = self.expected_revert_mismatch_data(
+                        executor,
+                        expected,
+                        reverter,
+                        *status,
+                        return_data,
+                    )? {
                         parent.expected_revert = None;
-                        let return_data =
-                            SymReturnData::from_concrete_bytes(&mut self.cx, error.abi_encode());
+                        parent.expected_revert_failed = true;
                         revert_cheatcode_call(
                             &mut self.cx,
                             &mut parent,

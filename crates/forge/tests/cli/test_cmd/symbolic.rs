@@ -6724,9 +6724,20 @@ contract Counter {
     }
 }
 
+contract Deployed {
+    uint256 number;
+
+    constructor(Reverter reverter, uint256 a) {
+        try reverter.f(a) {
+            if (a > 9) number = a;
+        } catch {}
+    }
+}
+
 contract SymbolicFuzzCorpusReverts is Test {
     Reverter reverter;
     Counter counter;
+    uint256 number;
 
     function setUp() public {
         reverter = new Reverter();
@@ -6742,6 +6753,14 @@ contract SymbolicFuzzCorpusReverts is Test {
             assembly {
                 invalid()
             }
+        }
+    }
+
+    function onStoreCheatcodeError(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) == 9) {
+            try reverter.f(9) {} catch {}
+            vm.expectRevert("expected");
+            reverter.f(9);
         }
     }
 
@@ -6778,10 +6797,36 @@ contract SymbolicFuzzCorpusReverts is Test {
         assertTrue(a != 9);
     }
 
+    // The wrong revert for 9 is ignored, but not that the call succeeds for other inputs.
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevert(uint256 a) public {
+        vm.expectRevert("expected");
+        reverter.f(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevertTransfer(uint256 value) public {
+        vm.expectRevert("expected");
+        (bool success,) = address(0xBEEF).call{value: value}("");
+        assertTrue(success);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevertDeployCode(uint256 a) public {
+        vm.expectRevert("expected");
+        vm.deployCode("SymbolicFuzzCorpusReverts.t.sol:Deployed", abi.encode(reverter, a));
+    }
+
     /// forge-config: default.fuzz.fail_on_revert = false
     function testFuzz_storageHookRevert(uint256 a) public {
         vm.registerSstoreHook(address(counter), this.onStore.selector);
         counter.set(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ownStorageHookRevert(uint256 a) public {
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        number = a;
     }
 
     // Forge names the reverting frame, not a halting callback, so the revert is ignored.
@@ -6789,6 +6834,13 @@ contract SymbolicFuzzCorpusReverts is Test {
     function testFuzz_storageHookHalt(uint256 a) public {
         vm.registerSstoreHook(address(counter), this.onStoreHalt.selector);
         counter.set(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookCheatcodeError(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStoreCheatcodeError.selector);
+        counter.set(a);
+        assertTrue(a != 42);
     }
 
     // The hooked contract, not the callback, is the `vm.assumeNoRevert` reverter.
@@ -6825,9 +6877,16 @@ contract SymbolicFuzzCorpusReverts is Test {
     assert_eq!(status("checkRequire(uint256)"), "pass");
     assert_eq!(status("testFuzz_externalRevert(uint256)"), "pass");
     assert_eq!(status("testFuzz_caughtExternalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_expectRevert(uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_expectRevertTransfer(uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_expectRevertDeployCode(uint256)"), "fail_counterexample");
     assert_eq!(status("testFuzz_storageHookRevert(uint256)"), "fail_counterexample");
     assert_eq!(raw_args("testFuzz_storageHookRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_ownStorageHookRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_ownStorageHookRevert(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookHalt(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookCheatcodeError(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_storageHookCheatcodeError(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookAssumedRevert(uint256)"), "pass");
 }
 
