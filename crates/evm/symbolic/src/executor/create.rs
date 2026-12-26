@@ -226,10 +226,12 @@ impl SymbolicExecutor {
             let mut failure = state.clone();
             failure.constraints.push(collision);
             if self.is_sat_with_state(state, &failure.constraints)? {
-                // A CREATE2 succeeds at an account that holds only a balance and keeps it, which
-                // the created account does not model.
+                // A CREATE2 succeeds at an account that holds only a balance or storage and keeps
+                // it, which the created account does not model.
                 if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
-                    self.defer_incomplete("CREATE2 at an address that may already hold a balance");
+                    self.defer_incomplete(
+                        "CREATE2 at an address that may already hold a balance or storage",
+                    );
                     continue;
                 }
                 collides = true;
@@ -269,14 +271,14 @@ impl SymbolicExecutor {
         child.prank.inherited = inherited_prank;
         child.world = failure_world.clone();
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
         }
         if let Some((origin, origin_word)) = pranked_origin {
             child.origin = origin;
             child.origin_word = origin_word;
         }
-        child.world.mark_current_transaction_created(created);
+        child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
@@ -342,23 +344,22 @@ impl SymbolicExecutor {
                     let runtime = &child.frame.return_data;
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&failure_world);
-                    }
-                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
-                    // code stays deployed and `expectCreate` does not count it.
-                    if unmet_expected_revert.is_none() {
-                        self.observe_expected_create(&mut parent, creator, kind, runtime)?;
+                        parent.world.end_isolated_transaction(&failure_world);
                     }
                     if !parent.world.is_destroyed(created) {
                         parent.world.install_code(created, runtime.to_code(&mut self.cx)?);
                     }
+                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
+                    // code stays deployed and `expectCreate` does not count it.
                     if let Some(reason) = unmet_expected_revert {
                         parent.return_data = error_string_return_data(&mut self.cx, reason);
                         parent.stack.push(SymExpr::zero(&mut self.cx))?;
+                        parents.push_back(parent);
                     } else {
                         parent.stack.push(created_word.clone())?;
+                        parents
+                            .extend(self.observe_expected_create(parent, creator, kind, runtime)?);
                     }
-                    parents.push_back(parent);
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {
                     parent.return_data = child.frame.return_data;
@@ -394,6 +395,11 @@ impl SymbolicExecutor {
                 )
             });
         self.cx.restore_recording_concrete_ite_split(saved_ite_split);
+        // The caller drops a prank that the frame leaves active, which Forge may apply to calls of
+        // the sender.
+        if result.iter().flatten().any(|outcome| outcome.state.prank.has_active()) {
+            self.unobserved_sender = None;
+        }
         result
     }
 

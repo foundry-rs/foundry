@@ -1289,6 +1289,75 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 "#]]);
 }
 
+// The endpoint is asked again after it rejected a read, so an invariant that reads from it is
+// always checked again.
+#[forgetest_init]
+async fn hyperevm_fork_invariant_repeats_rejected_read(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let (answering, _) = rpc::spawn_rpc_proxy_canned_method(
+        handle.http_endpoint(),
+        "eth_call",
+        json!(B256::from(U256::from(1234))),
+    )
+    .await;
+    let rejecting_first = rpc::spawn_rpc_proxy_method_error_once(
+        answering,
+        "eth_call",
+        0,
+        -32003,
+        "EVM error: PrecompileError",
+    )
+    .await;
+
+    prj.update_config(|config| {
+        // Checks are never skipped while `tx.gasprice` is overridden with the fork's.
+        config.gas_price = Some(0);
+        config.invariant.runs = 1;
+        config.invariant.depth = 10;
+        config.invariant.shrink_run_limit = 0;
+    });
+    prj.add_test(
+        "HyperEvmInvariant.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract HyperEvmInvariantTest is Test {
+    bool started;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = this.step.selector;
+        targetSelector(FuzzSelector(address(this), selectors));
+    }
+
+    function step() external {
+        started = true;
+    }
+
+    // Reads nothing before the campaign's first call.
+    function invariant_rejected() public view {
+        if (started) {
+            (bool success,) = address(0x807).staticcall{gas: 50000}(abi.encode(1));
+            require(!success, "answered");
+        }
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--fuzz-seed", "1", "--fork-url", &rejecting_first])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: answered]
+...
+ invariant_rejected() (block: 0) (runs: 1, calls: 2, reverts: 0)
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn tempo_precompile_storage_accesses(prj: _, cmd: _) {
     prj.update_config(|config| config.networks = NetworkConfigs::with_tempo());

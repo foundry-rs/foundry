@@ -577,11 +577,22 @@ contract SymbolicExternalCall {
         r#"
 import {Helper} from "./SymbolicExternalCall.t.sol";
 
+contract CalldataWord {
+    fallback() external {
+        assembly {
+            calldatacopy(0, 0, 32)
+            return(0, 32)
+        }
+    }
+}
+
 contract SymbolicLowLevelCall {
     Helper helper;
+    CalldataWord calldataWord;
 
     function setUp() public {
         helper = new Helper();
+        calldataWord = new CalldataWord();
     }
 
     function checkLowLevel(uint256 x) public {
@@ -590,6 +601,17 @@ contract SymbolicLowLevelCall {
         require(ok);
         uint256 value = abi.decode(ret, (uint256));
         assert(value != 7);
+    }
+
+    // The callee gets the first 4 bytes of `x` and reads zeros past them.
+    function checkShortCalldata(uint256 x) public {
+        (, bytes memory ret) = address(calldataWord).call(msg.data[4:8]);
+        assert(abi.decode(ret, (uint256)) == (x >> 224) << 224);
+    }
+
+    function checkShortCalldataIsWholeWord(uint256 x) public {
+        (, bytes memory ret) = address(calldataWord).call(msg.data[4:8]);
+        assert(abi.decode(ret, (uint256)) == x);
     }
 }
 "#,
@@ -893,9 +915,11 @@ Ran 1 test for test/SymbolicExternalCall.t.sol:SymbolicExternalCall
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExternal(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test for test/SymbolicLowLevelCall.t.sol:SymbolicLowLevelCall
+Ran 3 tests for test/SymbolicLowLevelCall.t.sol:SymbolicLowLevelCall
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLowLevel(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkShortCalldata(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkShortCalldataIsWholeWord(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicSelectorBackdoor.t.sol:SymbolicSelectorBackdoor
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoBackdoor(bytes4,uint256) ([METRICS])

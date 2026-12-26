@@ -891,9 +891,8 @@ contract DynamicTargetContract is Test {
     Handler handler;
 
     function setUp() public {
-        Target target = new Target();
-        bytes memory targetCode = address(target).code;
-        vm.etch(address(0x6B175474E89094C44Da98b954EedeAC495271d0F), targetCode);
+        // Deployed here, `Target` would be a target without the call of the handler.
+        vm.etch(address(0x6B175474E89094C44Da98b954EedeAC495271d0F), type(Target).runtimeCode);
 
         handler = new Handler();
     }

@@ -3,7 +3,10 @@ use alloy_primitives::map::B256HashMap;
 use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
-    core::{backend::Backend, evm::FoundryEvmFactory},
+    core::{
+        backend::Backend,
+        evm::{EvmFactoryFor, FoundryEvmFactory},
+    },
     fuzz::strategies::LiteralsDictionary,
     inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
 };
@@ -145,8 +148,16 @@ impl<'a> ExecutorView<'a> {
     /// Snapshots the environment, backend, and cheatcode configuration of `executor`.
     pub fn new<FEN: FoundryEvmNetwork>(executor: &'a Executor<FEN>) -> Self {
         let backend = executor.backend();
-        let evm_env = executor.evm_env();
+        let mut evm_env = *executor.evm_env();
         let cheats = executor.inspector().cheatcodes.as_deref();
+        // Concrete calls use the version last requested with `vm.setEvmVersion`. The executor's
+        // environment only takes it over when `setUp` returns, and loses it again when the test
+        // function has inline configuration.
+        if let Some(spec) = cheats.and_then(|cheats| cheats.execution_evm_version)
+            && spec != evm_env.spec
+        {
+            evm_env = EvmFactoryFor::<FEN>::default().env_with_spec(evm_env, spec);
+        }
         let block = cheats.and_then(|cheats| cheats.block.as_ref()).unwrap_or(&evm_env.block);
         let difficulty = if evm_env.version.feature(EvmFeatures::EIP4399) {
             block.prevrandao
@@ -159,13 +170,13 @@ impl<'a> ExecutorView<'a> {
         let tx = executor.tx();
         let next_snapshot_id = backend.lifecycle().next_snapshot_id().saturating_to::<u64>();
 
-        let spec_id = executor.spec_id().into();
+        let spec_id = evm_env.spec.into();
         let network_precompiles =
             backend.networks().precompiles(None).into_values().collect::<Vec<_>>();
         // The provider knows the precompiles of the network's hardfork, but need not list those the
         // network configures, such as Tempo's.
         let factory = backend.lifecycle().factory();
-        let mut precompiles = factory.precompiles(evm_env, &factory.evm_ext(evm_env)).addresses();
+        let mut precompiles = factory.precompiles(&evm_env, &factory.evm_ext(&evm_env)).addresses();
         precompiles.sort_unstable();
         let canonical_precompiles = network_precompiles.is_empty()
             && precompiles == active_precompile_addresses(spec_id)
