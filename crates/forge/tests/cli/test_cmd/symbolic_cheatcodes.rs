@@ -10491,7 +10491,8 @@ Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
 
 // Zero-value non-isolated pranked calls keep the symbolic caller and origin lazy without forking
 // over concrete accounts, while stateful follow-up calls or CREATEs under `vm.startPrank` still
-// fork and update the aliased concrete account.
+// fork and update the aliased concrete account. Expected calls and mocks apply to a symbolic
+// sender, origin, or `vm.deal` target, and a call that none of them can match keeps its one path.
 #[forgetest_init]
 fn symbolic_lazy_prank_skips_stateless_caller_fork_and_resolves_stateful_followups(prj: _, cmd: _) {
     prj.add_test(
@@ -10539,6 +10540,17 @@ contract LazyPrankTarget {
         (bool ok, bytes memory data) = msg.sender.call(abi.encodeWithSelector(bytes4(0x12345678)));
         require(ok);
         result = abi.decode(data, (uint256));
+    }
+
+    function pingAfterExpectingNoCall(address callee) external {
+        Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).expectCall(callee, "", 0);
+        (bool ok,) = msg.sender.call("");
+        require(ok);
+    }
+
+    function refundOrigin() external {
+        (bool ok,) = tx.origin.call{value: 1}("");
+        require(ok);
     }
 
     function refundCallerWithHighBit() external payable {
@@ -10612,6 +10624,11 @@ contract SimplePingTarget {
     }
 }
 
+// An address that is neither a precompile nor an account of these tests.
+function isUnknown(address who) pure returns (bool) {
+    return uint160(who) > 0xffff && uint160(who) < 2 ** 64;
+}
+
 contract SymbolicLazyPrankSinglePath is Test {
     LazyPrankTarget target;
     Peer fundedPeer;
@@ -10653,6 +10670,51 @@ contract SymbolicLazyPrankSinglePath is Test {
         assert(originSeen == origin);
         assert(callerCode <= address(this).code.length);
         assert(originCode <= address(this).code.length);
+    }
+}
+
+contract SymbolicHooksSinglePath is Test {
+    LazyPrankTarget target = new LazyPrankTarget();
+
+    function checkPrankedAddressesMeetExpectedCalls(address who, address origin) public {
+        vm.assume(isUnknown(who) && isUnknown(origin) && who != origin);
+        vm.deal(address(target), 1);
+        vm.expectCall(who, "", 2);
+        vm.expectCall(origin, 1, "");
+        vm.startPrank(who, origin);
+        target.pingEmpty();
+        target.pingEmpty();
+        target.refundOrigin();
+    }
+
+    function checkWrittenTargetMeetsExpectedCalls(address to) public {
+        vm.assume(isUnknown(to));
+        vm.deal(to, 1);
+        vm.expectCall(to, hex"01", 1);
+        vm.expectCall(to, "", 1);
+        (bool ok,) = to.call(hex"01");
+        assert(ok);
+    }
+
+    // The sender is not the callee of the first hook, and the call lacks the data of the second.
+    function checkPrankCallbackMissesOtherHooks(address who) public {
+        vm.assume(isUnknown(who) && who != address(0xA11CE));
+        vm.expectCall(address(0xA11CE), "", 0);
+        vm.mockFunction(who, address(this), abi.encodeWithSelector(bytes4(0x12345678)));
+        vm.prank(who);
+        assert(target.pingEmpty());
+    }
+
+    // The created contract is assumed not to be at the target, whose address the run did not hash.
+    function checkCreatedContractMeetsOwnHookOnly(bytes32 salt) public {
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        address created = address(new Peer{salt: salt}());
+        vm.expectCall(address(target), "", 0);
+        (bool ok,) = created.call("");
+        assert(!ok);
+        vm.mockFunction(created, address(mockImpl), "");
+        (ok,) = created.call("");
+        assert(ok);
     }
 }
 
@@ -10778,6 +10840,87 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         } catch {}
     }
 
+    function checkPrankCallbackReachesExpectCallOnUnknownAccount(address who) public {
+        vm.expectCall(address(0xA11CE), "", 0);
+        vm.prank(who);
+        target.pingEmpty();
+    }
+
+    function checkPrankCallbackReachesMockFunctionOnUnknownAccount(address who) public {
+        vm.assume(isUnknown(who));
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.mockFunction(
+            address(0xA11CE), address(mockImpl), abi.encodeWithSelector(bytes4(0x12345678))
+        );
+        vm.prank(who);
+        try target.pingSelector() returns (uint256 result) {
+            assert(result != 77);
+        } catch {}
+    }
+
+    function checkPrankCallbackReachesMockCallOfSender(address who) public {
+        vm.assume(isUnknown(who));
+        vm.mockCall(who, abi.encodeWithSelector(bytes4(0x12345678)), abi.encode(uint256(77)));
+        vm.prank(who);
+        assert(target.pingSelector() != 77);
+    }
+
+    // The mocked function would run at an address that the path does not fix.
+    function checkPrankCallbackReachesMockFunctionOfSender(address who) public {
+        vm.assume(isUnknown(who));
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.mockFunction(who, address(mockImpl), abi.encodeWithSelector(bytes4(0x12345678)));
+        vm.prank(who);
+        assert(target.pingSelector() == 77);
+    }
+
+    // The pranked call is under way when its callee registers the expected call.
+    /// forge-config: default.isolate = false
+    function checkPrankCallbackReachesLaterExpectCall(address who) public {
+        vm.prank(who);
+        target.pingAfterExpectingNoCall(address(0xA11CE));
+    }
+
+    function checkWrittenTargetReachesExpectCallOnUnknownAccount(address to) public {
+        vm.assume(isUnknown(to));
+        vm.deal(to, 1);
+        vm.expectCall(address(0xA11CE), "", 0);
+        (bool ok,) = to.call("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkUnknownTargetReachesMockFunction(address to) public {
+        vm.assume(isUnknown(to));
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.mockFunction(address(0xA11CE), address(mockImpl), "");
+        (, bytes memory data) = to.call("");
+        assert(data.length == 0);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkUnknownTargetBesideExpectCallFindsCounterexample(address to) public {
+        vm.assume(isUnknown(to));
+        vm.expectCall(address(0xA11CE), "", 0);
+        (bool ok,) = to.call("");
+        assert(!ok);
+    }
+
+    function checkExpectCallsOnOneAccountAdd(address who) public {
+        vm.assume(who == address(target));
+        vm.expectCall(address(target), "");
+        vm.expectCall(who, "");
+        vm.expectCall(who, "");
+        (bool ok,) = who.call("");
+        (ok,) = who.call("");
+        assert(!ok);
+    }
+
+    function checkCountedExpectCallsOnOneAccountConflict(address first, address second) public {
+        vm.expectCall(first, "", 0);
+        vm.expectCall(second, "", 0);
+    }
+
     function checkPrankSelfdestructBeneficiaryFindsContractCaller(address who) public {
         Bomb bomb = new Bomb();
         vm.deal(address(bomb), 1);
@@ -10867,7 +11010,7 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     );
 
     let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicLazyPrankSinglePath"])
+        .args(["test", "--symbolic", "--json", "--match-contract", "SinglePath$"])
         .assert_success()
         .get_output()
         .stdout
@@ -10877,6 +11020,10 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         "checkZeroValuePrankCallExploresOnePath(address)",
         "checkZeroValuePrankWithOriginExploresOnePath(address,uint160)",
         "checkPrankStaticCallExploresOnePath(address,uint160)",
+        "checkPrankedAddressesMeetExpectedCalls(address,address)",
+        "checkWrittenTargetMeetsExpectedCalls(address)",
+        "checkPrankCallbackMissesOtherHooks(address)",
+        "checkCreatedContractMeetsOwnHookOnly(bytes32)",
     ] {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
@@ -10895,11 +11042,18 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 18 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+[FAIL: vm.expectCall: counted expected calls can only bet set once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedExpectCallsOnOneAccountConflict(address,address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
+[FAIL: expected call to [..] with data 0x to be called 3 times, but was called 2 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallsOnOneAccountAdd(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnCodelessAccount(address) ([METRICS])
+[FAIL: expected call to 0x00000000000000000000000000000000000A11cE with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnUnknownAccount(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkPrankCallbackReachesLaterExpectCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockCallOfSender(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.mockFunction callee] checkPrankCallbackReachesMockFunctionOfSender(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnCodelessAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnUnknownAccount(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCoinbaseForksContractCaller(address) ([METRICS])
 [PASS] checkPrankCoinbaseTracksSymbolicAndConcreteUpdates(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCreateCalldataForksContractCaller(address) ([METRICS])
@@ -10914,7 +11068,10 @@ Ran 18 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
 [PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
-Suite result: FAILED. 3 passed; 15 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnknownTargetBesideExpectCallFindsCounterexample(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkUnknownTargetReachesMockFunction(address) ([METRICS])
+[FAIL: expected call to 0x00000000000000000000000000000000000A11cE with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrittenTargetReachesExpectCallOnUnknownAccount(address) ([METRICS])
+Suite result: FAILED. 3 passed; 25 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

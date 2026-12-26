@@ -2413,6 +2413,31 @@ impl PathState {
             && self.expected_creates.is_empty()
     }
 
+    /// Returns the condition for an expected call or a mock to apply to a call to `target` with
+    /// `calldata`, whatever value and gas the call passes.
+    pub(crate) fn call_hook_condition(
+        &self,
+        cx: &mut SymCx,
+        target: &SymExpr,
+        calldata: &SymBytes,
+    ) -> SymBoolExpr {
+        let hooks = self
+            .expected_calls
+            .iter()
+            .map(|expected| (&expected.callee, &expected.data))
+            .chain(self.call_mocks.iter().map(|mock| (&mock.callee, &mock.data)))
+            .chain(self.function_mocks.iter().map(|mock| (&mock.callee, &mock.data)));
+        let conditions = hooks
+            .filter_map(|(callee, data)| {
+                let data_condition = calldata.prefix_condition(cx, data)?;
+                let callee = callee.clone().address_operand(cx);
+                let callee_condition = SymBoolExpr::eq(cx, callee, target.clone());
+                Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+            })
+            .collect();
+        SymBoolExpr::or(cx, conditions)
+    }
+
     /// Sets a balance as `vm.deal` does, recording the write so it survives reverts.
     pub(crate) fn set_persistent_balance(
         &mut self,
@@ -2814,11 +2839,11 @@ pub(crate) struct AssumeNoRevert {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExpectedCall {
-    callee: SymExpr,
+    pub(crate) callee: SymExpr,
     value: Option<U256>,
     gas: Option<u64>,
     min_gas: Option<u64>,
-    data: SymBytes,
+    pub(crate) data: SymBytes,
     expected: u64,
     observed: u64,
     exact: bool,
@@ -2889,6 +2914,7 @@ impl ExpectedCall {
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
+        world: &SymbolicWorld,
         callee: Address,
         value: Option<U256>,
         gas: &SymExpr,
@@ -2899,7 +2925,7 @@ impl ExpectedCall {
         {
             return Ok(None);
         }
-        Ok(call_match_condition(cx, &self.callee, callee, &self.data, calldata))
+        Ok(call_match_condition(cx, world, &self.callee, callee, &self.data, calldata))
     }
 
     fn gas_matches(&self, gas: &SymExpr, value: Option<U256>) -> Result<bool, SymbolicError> {
@@ -2925,34 +2951,38 @@ impl ExpectedCall {
     pub(crate) const fn is_satisfied(&self) -> bool {
         if self.exact { self.observed == self.expected } else { self.observed >= self.expected }
     }
+
+    /// Returns the condition under which `other` cannot be registered beside this expectation. An
+    /// explicit count conflicts with the same callee and data even when the filters differ.
+    pub(crate) fn conflict_condition(&self, cx: &mut SymCx, other: &Self) -> Option<SymBoolExpr> {
+        if !(self.exact || other.exact) || self.data.len() != other.data.len() {
+            return None;
+        }
+        let data_condition = self.data.prefix_condition(cx, &other.data)?;
+        let [callee, other] = [self, other].map(|call| call.callee.clone().address_operand(cx));
+        let callee_condition = SymBoolExpr::eq(cx, callee, other);
+        Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+    }
 }
 
-/// Registers an expected call using the concrete cheatcode's keyed-additive semantics.
+/// Registers an expected call that conflicts with none, using the concrete cheatcode's
+/// keyed-additive semantics.
 pub(crate) fn register_expected_call(
     expected_calls: &mut Vec<ExpectedCall>,
     cx: &mut SymCx,
     expected: ExpectedCall,
-) -> Result<(), &'static str> {
+) {
     if let Some(existing) = expected_calls.iter_mut().find(|call| {
-        let same_filters = call.value == expected.value
-            && call.gas == expected.gas
-            && call.min_gas == expected.min_gas;
-        // An explicit count conflicts even when the filters differ.
         call.callee == expected.callee
-            && (call.exact || expected.exact || same_filters)
+            && call.value == expected.value
+            && call.gas == expected.gas
+            && call.min_gas == expected.min_gas
             && call.data.same_bytes(cx, &expected.data)
     }) {
-        if expected.exact {
-            return Err("counted expected calls can only bet set once");
-        }
-        if existing.exact {
-            return Err("cannot overwrite a counted expectCall with a non-counted expectCall");
-        }
-        existing.expected += 1;
+        existing.expected += expected.expected;
     } else {
         expected_calls.push(expected);
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -2993,6 +3023,7 @@ impl CallMock {
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
+        world: &SymbolicWorld,
         callee: Address,
         value: Option<U256>,
         calldata: &SymBytes,
@@ -3000,7 +3031,7 @@ impl CallMock {
         if !self.value.is_none_or(|expected| value == Some(expected)) {
             return None;
         }
-        call_match_condition(cx, &self.callee, callee, &self.data, calldata)
+        call_match_condition(cx, world, &self.callee, callee, &self.data, calldata)
     }
 
     pub(crate) fn next_outcome(&mut self, cx: &mut SymCx) -> CallMockOutcome {
@@ -3059,6 +3090,7 @@ impl FunctionMock {
     pub(crate) fn code_match_condition(
         &self,
         cx: &mut SymCx,
+        world: &SymbolicWorld,
         code_address: &SymExpr,
         calldata: &SymBytes,
     ) -> Option<SymBoolExpr> {
@@ -3066,17 +3098,21 @@ impl FunctionMock {
             return None;
         }
         let data_condition = calldata.prefix_condition(cx, &self.data)?;
-        let callee_condition = SymBoolExpr::eq(cx, self.callee.clone(), code_address.clone());
+        let callee_condition = match code_address.as_const() {
+            Some(address) => world.callee_condition(cx, &self.callee, word_to_address(address)),
+            None => SymBoolExpr::eq(cx, self.callee.clone(), code_address.clone()),
+        };
         Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
     }
 
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
+        world: &SymbolicWorld,
         callee: Address,
         calldata: &SymBytes,
     ) -> Option<SymBoolExpr> {
-        call_match_condition(cx, &self.callee, callee, &self.data, calldata)
+        call_match_condition(cx, world, &self.callee, callee, &self.data, calldata)
     }
 }
 
@@ -3084,13 +3120,14 @@ impl FunctionMock {
 /// and to start with `data`.
 fn call_match_condition(
     cx: &mut SymCx,
+    world: &SymbolicWorld,
     word: &SymExpr,
     callee: Address,
     data: &SymBytes,
     calldata: &SymBytes,
 ) -> Option<SymBoolExpr> {
     let data_condition = calldata.prefix_condition(cx, data)?;
-    let callee_condition = word.address_match_condition(cx, callee);
+    let callee_condition = world.callee_condition(cx, word, callee);
     Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
 }
 
@@ -4650,6 +4687,26 @@ impl SymbolicWorld {
             }
         }
         SymBoolExpr::and(cx, conditions)
+    }
+
+    /// Returns the condition under which the callee `word` of a mock or an expected call names the
+    /// account at `address`.
+    fn callee_condition(&self, cx: &mut SymCx, word: &SymExpr, address: Address) -> SymBoolExpr {
+        // Like reads of a concrete address, a concrete callee does not see a contract created at a
+        // symbolic one, unless the run computed the callee as a hash.
+        let unseen = self.created_accounts.contains(&address)
+            && word.as_const().is_some_and(|word| cx.concrete_keccak_with_address(word).is_none());
+        if unseen || self.symbolic_word_for_address(address).is_none() {
+            return word.address_match_condition(cx, address);
+        }
+        self.symbolic_address_condition(cx, word, address)
+    }
+
+    /// Returns whether the account at `address` stands for a symbolic address at which the run
+    /// created no contract.
+    pub(crate) fn stands_for_free_address(&self, address: Address) -> bool {
+        self.symbolic_word_for_address(address).is_some()
+            && !self.created_accounts.contains(&address)
     }
 
     pub(crate) fn snapshot_state(&mut self, block: &SymbolicBlock, gas_price: &SymExpr) -> U256 {

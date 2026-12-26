@@ -395,14 +395,37 @@ impl SymbolicExecutor {
         min_gas: Option<u64>,
         data: SymBytes,
         count: Option<u64>,
-    ) -> CheatcodeOutcome {
+    ) -> Result<CheatcodeOutcome, SymbolicError> {
         let expected = ExpectedCall::new(callee, value, gas, min_gas, data, count);
-        match register_expected_call(&mut state.expected_calls, &mut self.cx, expected) {
-            Ok(()) => CheatcodeOutcome::Continue(Vec::new()),
-            Err(message) => {
-                CheatcodeOutcome::Revert(error_string_return_data(&mut self.cx, message))
-            }
+        let conflicts = state
+            .expected_calls
+            .iter()
+            .filter_map(|call| call.conflict_condition(&mut self.cx, &expected))
+            .collect();
+        let conflict = SymBoolExpr::or(&mut self.cx, conflicts);
+        let (constraints, may_conflict) =
+            self.constraints_with_condition(state, conflict.clone())?;
+        if !may_conflict {
+            register_expected_call(&mut state.expected_calls, &mut self.cx, expected);
+            return Ok(CheatcodeOutcome::Continue(Vec::new()));
         }
+
+        let message = if count.is_some() {
+            "counted expected calls can only bet set once"
+        } else {
+            "cannot overwrite a counted expectCall with a non-counted expectCall"
+        };
+        let revert = error_string_return_data(&mut self.cx, message);
+        if conflict.as_const().is_some() {
+            return Ok(CheatcodeOutcome::Revert(revert));
+        }
+        // Symbolic callees or data conflict only for some values.
+        let mut passing = state.clone();
+        passing.constraints.push(conflict.not(&mut self.cx));
+        passing.defer_feasibility_check();
+        register_expected_call(&mut passing.expected_calls, &mut self.cx, expected);
+        state.constraints = constraints;
+        Ok(CheatcodeOutcome::Fork { passing: Box::new(passing), revert: Some(revert) })
     }
 
     pub(super) fn set_expected_create(
@@ -1931,7 +1954,7 @@ impl SymbolicExecutor {
                 } else {
                     (gas, None)
                 };
-                Ok(self.set_expected_call(state, callee, value, gas, min_gas, data, count))
+                self.set_expected_call(state, callee, value, gas, min_gas, data, count)
             }
             expectCreateCall::SELECTOR | expectCreate2Call::SELECTOR => {
                 let bytecode =

@@ -1314,7 +1314,11 @@ be modeled safely. The supported surface includes:
 - `ffi`, gated by Forge's existing `--ffi` setting
 - console calls as no-ops
 - logs and expectations such as `recordLogs`, `getRecordedLogs`, `expectEmit`
-- call expectations and mocks for supported concrete and symbolic forms
+- call expectations and mocks for supported concrete and symbolic forms. They
+  also apply to a symbolic address that the test pranks or writes to, but a
+  mocked function whose callee is symbolic too reports incomplete there. So does
+  a call to any other unknown symbolic address that an expectation or mock may
+  match
 - snapshots and state/storage helper calls used by symbolic tests
 
 If a cheatcode is not modeled, the executor reports an incomplete symbolic run
