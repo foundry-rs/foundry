@@ -2495,11 +2495,15 @@ impl PathState {
         &mut self,
         cx: &mut SymCx,
     ) -> (Address, SymExpr, SymbolicPranks) {
-        let mut create = self.clone();
-        (create.address, create.address_word, create.pranks) = self.prank_next_call(cx, false);
-        create.call_depth += 1;
-        let next_call = create.prank_next_call(cx, false);
-        self.pranks = create.pranks;
+        let (creator, creator_word, pranks) = self.prank_next_call(cx, false);
+        let address = std::mem::replace(&mut self.address, creator);
+        let address_word = std::mem::replace(&mut self.address_word, creator_word);
+        self.pranks = pranks;
+        self.call_depth += 1;
+        let next_call = self.prank_next_call(cx, false);
+        self.call_depth -= 1;
+        self.address = address;
+        self.address_word = address_word;
         self.end_call_prank();
         next_call
     }
