@@ -3189,6 +3189,44 @@ contract SymbolicHandlerUnmetExpectCall is Test {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// Only the invariant reads the two accounts: 0xBEEF before any call, and 0xCAFE once a call funded
+// 0xBEEF. A handler call may name each of them from then on.
+#[forgetest_init]
+fn symbolic_invariant_handler_deals_to_read_accounts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicHandlerDeal.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract DealHandler is Test {
+    function deal(address who) external {
+        vm.deal(who, 5);
+    }
+}
+
+contract SymbolicHandlerDeal is Test {
+    function setUp() public {
+        targetContract(address(new DealHandler()));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_oneUnfunded() public view {
+        assert(address(0xBEEF).balance == 0 || address(0xCAFE).balance == 0);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_oneUnfunded", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 #[forgetest_init]
 fn symbolic_invariant_retries_deferred_nested_arithmetic(prj: _, cmd: _) {
     prj.update_config(|config| {

@@ -524,6 +524,12 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
     let size_is_five = "0x5f353b6005145f5260205ff3";
     // Both codes read the same unknown account's size.
     assert_equivalent(&mut cmd, size_is_five, "0x5b5f353b6005145f5260205ff3", &[]);
+    // Returns `balance(calldataload(32))` where that address starts with 0xfe, as the accounts
+    // that stand for symbolic addresses do, and zero elsewhere. Reading the code size of
+    // `calldataload(0)` first adds no account that the address may name.
+    let balance = "60203580319060981c60fe145f03165f5260205ff3";
+    let code_a = format!("0x5f353b50{balance}");
+    assert_equivalent(&mut cmd, &code_a, &format!("0x{balance}"), &[]);
     // Against returning zero: the size check above, the same with `extcodehash`, and the size
     // check of an address that equals one read before, 0xdead.
     for (code_a, code_b) in [
@@ -2355,13 +2361,13 @@ contract AlwaysTrue {
 
 contract CodehashZero {
     function check(address target) external view returns (bool) {
-        return target.codehash == bytes32(0);
+        return target != msg.sender && target.codehash == bytes32(0);
     }
 }
 
 contract ZeroBalanceAndCode {
     function check(address target) external view returns (bool) {
-        return target.balance == 0 && target.code.length == 0;
+        return target != msg.sender && target.balance == 0 && target.code.length == 0;
     }
 }
 
@@ -2414,7 +2420,8 @@ Explored [..]
         "{drained_json}"
     );
 
-    // `t.codehash == 0` differs from `t.balance == 0 && t.code.length == 0` on a drained EOA.
+    // `t.codehash == 0` differs from `t.balance == 0 && t.code.length == 0` on a drained EOA. The
+    // sender, which needs no pre-state nonce, does not count.
     equivalence(&mut cmd, &codehash_zero, &zero_bal_code, &["--sig", "check(address)"])
         .assert_failure()
         .stdout_eq(str![[r#"
