@@ -149,6 +149,33 @@ impl SymbolicExecutor {
         Ok(MappingStorageProvenance::None)
     }
 
+    /// Ends the path where the account at a symbolic address whose storage the frame accesses may
+    /// be one of `hooked`, the accounts with a storage hook for such an access. The hook would not
+    /// run, since the placeholder account of that address has none.
+    fn reject_hooked_placeholder<'a>(
+        &mut self,
+        state: &PathState,
+        hooked: impl Iterator<Item = &'a Address>,
+    ) -> Result<(), SymbolicError> {
+        let mut hooked = hooked.peekable();
+        if !state.storage_hook_active
+            && hooked.peek().is_some()
+            && let Some(word) = state.world.placeholder_word(state.storage_address)
+        {
+            let conditions = hooked
+                .map(|&account| {
+                    let account = SymExpr::constant(&mut self.cx, address_word(account));
+                    word.same_address_condition(&mut self.cx, &account)
+                })
+                .collect();
+            let condition = SymBoolExpr::or(&mut self.cx, conditions);
+            if self.constraints_for_condition(state, condition)?.is_some() {
+                return Err(SymbolicError::Unsupported("storage hook at a symbolic address"));
+            }
+        }
+        Ok(())
+    }
+
     fn storage_hook_calldata(
         &mut self,
         selector: [u8; 4],
@@ -191,7 +218,7 @@ impl SymbolicExecutor {
         }
 
         let callvalue = SymExpr::zero(&mut self.cx);
-        let frame = CallFrame::new(
+        let mut frame = CallFrame::new(
             &mut self.cx,
             hook.callback_target,
             hook.callback_target,
@@ -200,6 +227,7 @@ impl SymbolicExecutor {
             false,
             calldata,
         );
+        frame.address_word = state.world.word_for_address(&mut self.cx, hook.callback_target);
         let child = state.storage_hook_child(frame);
         let outcomes = self.execute_external_call(executor, child, &code, used_paths)?;
         if outcomes.is_empty() {
@@ -739,6 +767,12 @@ impl SymbolicExecutor {
             opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
                 return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
+            opcode::BLOCKHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_block_hashes = true;
+                let number = state.stack.pop()?;
+                let hash = state.block.unknown_block_hash_word(&mut self.cx, number);
+                state.stack.push(hash)?;
+            }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
                 let hash = state.block.block_hash_word(&mut self.cx, executor, number)?;
@@ -997,6 +1031,7 @@ impl SymbolicExecutor {
                 }
             }
             opcode::SLOAD => {
+                self.reject_hooked_placeholder(state, state.storage_load_hooks.keys())?;
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
                 self.resolve_folded_slot(state, Some(state.storage_address), &key);
@@ -1031,6 +1066,12 @@ impl SymbolicExecutor {
                     }
                     return Ok(self.exceptional_halt(state));
                 }
+                let mapping_hooks = state.mapping_storage_store_hooks.keys();
+                let hooked = state
+                    .storage_store_hooks
+                    .keys()
+                    .chain(mapping_hooks.map(|(account, _)| account));
+                self.reject_hooked_placeholder(state, hooked)?;
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
                 self.resolve_folded_slot(state, Some(state.storage_address), &key);
@@ -1107,6 +1148,9 @@ impl SymbolicExecutor {
                 }
             }
             opcode::TLOAD => {
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
+                }
                 let key = state.stack.pop()?;
                 let value = state.world.tload(&mut self.cx, state.storage_address, key);
                 state.stack.push(value)?;
@@ -1114,6 +1158,9 @@ impl SymbolicExecutor {
             opcode::TSTORE => {
                 if state.is_static {
                     return Ok(self.exceptional_halt(state));
+                }
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
                 }
                 let key = state.stack.pop()?;
                 let value = state.stack.pop()?;
@@ -1476,6 +1523,16 @@ impl SymbolicExecutor {
                 .clone();
                 state.stack.push(value)?;
             }
+            opcode::BLOBHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_blob_hashes = true;
+                let index = state.stack.pop()?;
+                let hash = if mode.unknown_transaction {
+                    unknown_function_word(&mut self.cx, "blobhash", vec![index])
+                } else {
+                    SymExpr::zero(&mut self.cx)
+                };
+                state.stack.push(hash)?;
+            }
             opcode::BLOBHASH => {
                 let index = state.stack.pop()?;
                 let index = state.expect_constrained_word(
@@ -1537,7 +1594,8 @@ impl SymbolicExecutor {
                     self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
-                let mut log = SymbolicLog::new(log_topics, data_len, data, state.address);
+                let emitter = state.address_word.clone().address_operand(&mut self.cx);
+                let mut log = SymbolicLog::new(log_topics, data_len, data, emitter);
                 log.unknown_world =
                     self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
                 return self.handle_log(executor, state, worklist, log);
@@ -1776,7 +1834,7 @@ impl SymbolicExecutor {
             && self.assume_no_revert_matches(
                 state,
                 &assumption,
-                assumption.reverted_by.unwrap_or(state.address),
+                assumption.reverted_by.as_ref().unwrap_or(&state.address_word),
                 &state.return_data,
             )?
         {
@@ -1814,10 +1872,10 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Failure);
             }
             // A revert of the test frame itself has the test contract as its reverter.
-            let reverter = expected.reverted_by(
-                Some(state.address),
-                state.first_failed_callee.or(Some(state.address)),
-            );
+            let callee = state.address_word.clone();
+            let first_failed_callee = state.first_failed_callee.clone();
+            let reverter =
+                expected.reverted_by(Some(&callee), first_failed_callee.as_ref().or(Some(&callee)));
             let return_data = state.return_data.clone();
             if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                 return Ok(StepOutcome::Failure);

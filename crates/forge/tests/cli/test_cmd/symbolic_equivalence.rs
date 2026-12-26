@@ -4,6 +4,7 @@ use foundry_compilers::artifacts::EvmVersion;
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
+use std::time::{Duration, Instant};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
 const ADD_ONE: &str = "0x60043560010160005260206000f3";
@@ -765,6 +766,274 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
     ] {
         equivalence(&mut cmd, code_a, code_b, &[]).assert_failure();
     }
+}
+
+#[forgetest]
+fn equivalence_treats_slot_number_as_symbolic(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Amsterdam);
+    // Returns `slotnum() == 5` against zero.
+    let slot_is_five = "0x4b6005145f5260205ff3";
+    equivalence(&mut cmd, slot_is_five, "0x60205ff3", &[]).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  slot number 5
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+    // Slot numbers fit in 64 bits: returns `slotnum() >> 64` against zero.
+    assert_equivalent(&mut cmd, "0x4b60401c5f5260205ff3", "0x60205ff3", &[]);
+    // Before Amsterdam the opcode is undefined, like INVALID.
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    assert_equivalent(&mut cmd, slot_is_five, "0xfe", &[]);
+}
+
+#[forgetest]
+fn equivalence_treats_blob_hashes_as_unknown(prj: _, cmd: _) {
+    // Return `blobhash(0)`, `blobhash(1)`, and `blobhash(calldataload(0))`.
+    let first_hash = "0x5f495f5260205ff3";
+    let second_hash = "0x6001495f5260205ff3";
+    let hash_at_input = "0x5f35495f5260205ff3";
+    let zero = "0x60205ff3";
+    // The transaction may carry blobs, but replay has none.
+    for (code_a, code_b) in [(first_hash, zero), (hash_at_input, zero), (first_hash, second_hash)] {
+        equivalence(&mut cmd, code_a, code_b, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on blob hashes
+
+"#]]);
+    }
+    // Both codes read the same hash, also at an index that is only equal on a path:
+    // `blobhash(calldataload(0) == calldataload(32) ? calldataload(32) : calldataload(0))`.
+    assert_equivalent(&mut cmd, first_hash, "0x5b5f495f5260205ff3", &[]);
+    let hash_at_equal_input = "0x602035805f3514600d57505f355b495f5260205ff3";
+    assert_equivalent(&mut cmd, hash_at_input, hash_at_equal_input, &[]);
+    // `blobhash(0) + (calldataload(0) == 5)` against `2 * blobhash(0)` differs without blobs too,
+    // which replay confirms.
+    let out = not_equivalent(
+        &mut cmd,
+        "0x5f356005145f49015f5260205ff3",
+        "0x5f495f49015f5260205ff3",
+        &["--calldata-lengths", "32"],
+    );
+    assert!(out.contains(&format!("calldata 0x{:064x}\n", 5)), "{out}");
+    // Before Cancun the opcode is undefined, like INVALID.
+    prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
+    assert_equivalent(&mut cmd, first_hash, "0xfe", &[]);
+}
+
+#[forgetest]
+fn equivalence_treats_transient_storage_at_entry_as_unknown(prj: _, cmd: _) {
+    // Earlier calls of the transaction may have written transient storage, also when persistent
+    // storage is still empty, but replay starts with none: `tload(0)` against zero and `tload(1)`.
+    let entry = "0x5f5c5f5260205ff3";
+    for (code_b, args) in [
+        ("0x60205ff3", &[][..]),
+        ("0x60205ff3", &["--empty-storage"]),
+        ("0x60015c5f5260205ff3", &[]),
+    ] {
+        equivalence(&mut cmd, entry, code_b, args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on transient storage at entry
+
+"#]]);
+    }
+    // `tload(0) != 0 ? 1 : calldataload(0) == 5` against zero also differs without a transient
+    // value, which replay confirms.
+    let out = not_equivalent(
+        &mut cmd,
+        "0x5f5c60105760055f35145f5260205ff35b60015f5260205ff3",
+        "0x60205ff3",
+        &["--calldata-lengths", "32"],
+    );
+    assert!(out.contains(&format!("calldata 0x{:064x}\n", 5)), "{out}");
+
+    prj.add_source(
+        "Transient.sol",
+        r#"
+contract Reader {
+    fallback() external {
+        assembly {
+            mstore(0, tload(0))
+            return(0, 32)
+        }
+    }
+}
+
+contract Frames {
+    uint256 public transient entry;
+
+    function setAndRevert(uint256 value) external {
+        entry = value;
+        revert();
+    }
+
+    function reverted(uint256 value) external returns (uint256) {
+        try this.setAndRevert(value) {} catch {}
+        return entry;
+    }
+
+    function viewed() external view returns (uint256) {
+        return this.entry();
+    }
+
+    function delegated() external returns (uint256) {
+        (, bytes memory data) = address(new Reader()).delegatecall("");
+        return abi.decode(data, (uint256));
+    }
+
+    function overwritten(uint256 x, uint256 y) external returns (uint256 value) {
+        assembly {
+            tstore(x, 7)
+            value := tload(y)
+        }
+    }
+
+    function created() external returns (uint256) {
+        (, bytes memory data) = address(new Reader()).call("");
+        return abi.decode(data, (uint256));
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        (, bytes memory data) = address(new Reader{salt: salt}()).call("");
+        return abi.decode(data, (uint256));
+    }
+}
+
+contract Direct {
+    uint256 transient entry;
+
+    function reverted(uint256) external view returns (uint256) {
+        return entry;
+    }
+
+    function viewed() external view returns (uint256) {
+        return entry;
+    }
+
+    function delegated() external returns (uint256) {
+        new Reader();
+        return entry;
+    }
+
+    function overwritten(uint256 x, uint256 y) external view returns (uint256 value) {
+        assembly {
+            value := tload(y)
+        }
+        if (x == y) value = 7;
+    }
+
+    function created() external returns (uint256) {
+        new Reader();
+        return 0;
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        new Reader{salt: salt}();
+        return 0;
+    }
+}
+
+contract Swapped {
+    uint256 transient entry;
+
+    function reverted(uint256) external pure returns (uint256) {
+        return 0;
+    }
+
+    function viewed() external pure returns (uint256) {
+        return 0;
+    }
+
+    function delegated() external returns (uint256) {
+        new Reader();
+        return 0;
+    }
+
+    function overwritten(uint256 x, uint256 y) external pure returns (uint256) {
+        return x == y ? 7 : 0;
+    }
+
+    function created() external returns (uint256) {
+        new Reader();
+        return entry;
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        new Reader{salt: salt}();
+        return entry;
+    }
+}
+
+contract Guarded {
+    bool transient locked;
+    uint256 public total;
+
+    modifier nonReentrant() {
+        require(!locked);
+        locked = true;
+        _;
+        locked = false;
+    }
+
+    function add(uint256 amount) external nonReentrant returns (uint256) {
+        total += amount;
+        return total;
+    }
+}
+"#,
+    );
+    // Every frame at the contracts' account reads the same values, which reverts bring back, while
+    // accounts created in the call start with none.
+    let [frames, direct, swapped] = deployed_bytecodes(&mut cmd, ["Frames", "Direct", "Swapped"]);
+    for sig in [
+        "reverted(uint256)",
+        "viewed()",
+        "delegated()",
+        "overwritten(uint256,uint256)",
+        "created()",
+        "salted(bytes32)",
+    ] {
+        let args = ["--sig", sig, "--value", "0"];
+        assert_equivalent(&mut cmd, &frames, &direct, &args);
+        equivalence(&mut cmd, &frames, &swapped, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it [..]depends on transient storage at entry
+
+"#]]);
+    }
+    // A lock in transient storage may be taken at entry, for both builds alike.
+    let [unoptimized] = deployed_bytecodes(&mut cmd, ["Guarded"]);
+    prj.update_config(|config| config.optimizer = Some(true));
+    let [optimized] = deployed_bytecodes(&mut cmd, ["Guarded"]);
+    assert_ne!(unoptimized, optimized);
+    assert_equivalent(&mut cmd, &unoptimized, &optimized, &[]);
+}
+
+#[forgetest]
+fn equivalence_models_block_hashes(cmd: _) {
+    // Equal block numbers have one hash: `blockhash(number - 1)`, also written as
+    // `blockhash(~(~number + 1))`.
+    let parent = "0x60014303405f5260205ff3";
+    assert_equivalent(&mut cmd, parent, "0x431960010119405f5260205ff3", &[]);
+    // The hashes of two blocks may differ, which replay confirms: `blockhash(number - 1)` against
+    // `blockhash(number - 2)`, each multiplied by `number > 2` so that both blocks exist.
+    let parent_after_two = "0x600243116001430340025f5260205ff3";
+    not_equivalent(&mut cmd, parent_after_two, "0x600243116002430340025f5260205ff3", &[]);
+    // The current block and `number - 257` read zero, but `number - 256` does not.
+    for code_a in ["0x43405f5260205ff3", "0x6101014303405f5260205ff3"] {
+        assert_equivalent(&mut cmd, code_a, "0x60205ff3", &[]);
+    }
+    not_equivalent(&mut cmd, "0x6101004303405f5260205ff3", "0x60205ff3", &[]);
+    // `blockhash(n)` of an input `n` against `n < number && number - n <= 256 ? blockhash(n) : 0`.
+    let checked = "0x435f3510156018576101005f354303116018575f35405f525b60205ff3";
+    assert_equivalent(&mut cmd, "0x5f35405f5260205ff3", checked, &[]);
+    // The solver may pick any hash, such as in `blockhash(number - 1) == 5`, but replay has its
+    // own.
+    equivalence(&mut cmd, "0x60056001430340145f5260205ff3", "0x60205ff3", &[])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on block hashes
+
+"#]]);
 }
 
 #[forgetest]
@@ -3681,8 +3950,23 @@ contract CallsPrecompile {
         }
     }
 
+    function celoCodeSize() external view returns (uint256 out) {
+        assembly { out := extcodesize(0xfd) }
+    }
+
+    function tempoFactory() external view returns (uint256 out) {
+        address factory = 0x20Fc000000000000000000000000000000000000;
+        assembly {
+            if iszero(extcodesize(factory)) { out := staticcall(gas(), factory, 0, 0, 0, 0) }
+        }
+    }
+
     function bscP256Verify() external view returns (uint256 out) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
+        return p256Verify();
+    }
+
+    function p256Verify() public view returns (uint256 out) {
         bytes memory signature =
             hex"4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d"
             hex"a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac"
@@ -3710,9 +3994,23 @@ contract AssumesEmptyAccount {
         }
     }
 
+    function celoCodeSize() external pure returns (uint256) {
+        return 0;
+    }
+
+    function tempoFactory() external view returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0x20Fc000000000000000000000000000000000000)) { out := 1 }
+        }
+    }
+
     function bscP256Verify() external view returns (uint256) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
         return 0;
+    }
+
+    function p256Verify() external pure returns (uint256) {
+        return 32;
     }
 }
 "#,
@@ -3740,9 +4038,27 @@ contract AssumesEmptyAccount {
         "{out}"
     );
 
+    // A configured chain ID does not make it that precompile on every chain.
+    let check = equivalence(&mut cmd, &calls, &assumes, &["--sig", "p256Verify()", "--value", "0"]);
+    check.envs([("FOUNDRY_CHAIN_ID", "56"), ("FOUNDRY_BLOCK_TIMESTAMP", "1720000000")]);
+    check.assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+...
+"#]]);
+
     // Celo's transfer precompile has no code either, but rejects empty input.
     prj.update_config(|config| config.networks = NetworkConfigs::with_celo());
+    assert_equivalent(&mut cmd, &calls, &assumes, &["--sig", "celoCodeSize()", "--value", "0"]);
     not_equivalent(&mut cmd, &calls, &assumes, &celo_args);
+
+    // Neither has Tempo's token factory, but the check does not run it.
+    let args = ["--sig", "tempoFactory()", "--value", "0"];
+    assert_equivalent(&mut cmd, &calls, &assumes, &args);
+    prj.update_config(|config| config.networks = NetworkConfigs::with_tempo());
+    equivalence(&mut cmd, &calls, &assumes, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 1 calls into unknown code[..]
+
+"#]]);
 }
 
 #[forgetest]
@@ -5679,4 +5995,31 @@ contract BalancesB is Payments {
     ] {
         assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
+}
+
+// The programs write to memory at symbolic offsets and call contracts they create, so simplifying
+// a single constraint takes longer than the timeout.
+#[forgetest]
+fn equivalence_timeout_ends_simplification(cmd: _) {
+    let code = |target: &str| {
+        format!(
+            "0x6020361415610040576020355f1061001c5760203560b15261002e565b601f3560005d60046080fd601f35\
+             60c0525b5f5c60015c106020350160055260405ff35b6098610091600039609860005ff061030052603d6101\
+             29600039603d5f5ff0610320526001603b51601f60646080610320513c6040601f6020351660046060600261\
+             03{target}515af16055526101005ff30061008c80600c6000396000f37f8000000000000000000000000000\
+             0000000000000000000000000000000000007fffffffffffffffffffffffffffffffffffffffffffffffffff\
+             ffffffffffffff6005040561005657603c35451860f552610085565b604060c0fd7f80000000000000000000\
+             000000000000000000000000000000000000000000006001526020355f525b60216020f30061003180600c60\
+             00396000f36001354a011561000f576005603b525b5f356101001a603c3560891216600255600460601b4301\
+             6020536101006000f300"
+        )
+    };
+    let (code_a, code_b) = (code("00"), code("01"));
+    let args =
+        ["--promise-no-reent", "--max-calldata", "96", "--max-returndata", "64", "--timeout", "1"];
+    let started = Instant::now();
+    // A replay can still find the difference once the time is up.
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
 }
