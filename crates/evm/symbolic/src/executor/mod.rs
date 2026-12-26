@@ -138,7 +138,7 @@ impl SymbolicExecutor {
         loop {
             while let Some(mut state) = self.pop_next_path(paths) {
                 if state.take_deferred_feasibility_check() {
-                    match self.branch_feasibility_with_state(&state) {
+                    match self.branch_feasibility_with_state(&mut state) {
                         Ok(BranchFeasibility::Sat) => {}
                         Ok(BranchFeasibility::Unsat) => continue,
                         Ok(BranchFeasibility::NeedsSolver) => {

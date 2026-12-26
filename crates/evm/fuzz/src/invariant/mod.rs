@@ -398,20 +398,8 @@ impl TargetedContract {
     }
 
     pub fn rebuild_function_lookups(&mut self) {
-        let functions_by_selector =
-            self.abi.functions().fold(FunctionLookup::default(), |mut functions, function| {
-                functions.entry(function.selector()).or_insert_with(|| function.clone());
-                functions
-            });
-        let fuzzed_functions_by_selector = self.abi_fuzzed_functions().fold(
-            FunctionLookup::default(),
-            |mut functions, function| {
-                functions.entry(function.selector()).or_insert_with(|| function.clone());
-                functions
-            },
-        );
-        self.functions_by_selector = functions_by_selector;
-        self.fuzzed_functions_by_selector = fuzzed_functions_by_selector;
+        self.functions_by_selector = function_lookup(self.abi.functions());
+        self.fuzzed_functions_by_selector = function_lookup(self.abi_fuzzed_functions());
     }
 
     /// Returns any ABI function for the given selector.
@@ -690,6 +678,14 @@ impl fmt::Display for InvariantSettings {
 /// In optimization mode, the fuzzer maximizes the return value instead of checking invariants.
 pub fn is_optimization_invariant(func: &Function) -> bool {
     func.outputs.len() == 1 && func.outputs[0].ty == "int256"
+}
+
+/// Indexes `functions` by selector, keeping the first function of each selector.
+fn function_lookup<'a>(functions: impl Iterator<Item = &'a Function>) -> FunctionLookup {
+    functions.fold(FunctionLookup::default(), |mut functions, function| {
+        functions.entry(function.selector()).or_insert_with(|| function.clone());
+        functions
+    })
 }
 
 #[cfg(test)]

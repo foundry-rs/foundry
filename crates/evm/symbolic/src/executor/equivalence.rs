@@ -12,6 +12,10 @@ struct EquivalenceEnd {
 struct EquivalenceEnv {
     address: SymExpr,
     caller: SymExpr,
+    /// Account that stands for the caller while its address is symbolic: the caller's word's own
+    /// representative, which reads through the word resolve like any other symbolic address's,
+    /// rather than a real account such as Foundry's default sender, which code may name.
+    sender: Address,
     origin: SymExpr,
     value: SymExpr,
     timestamp: SymExpr,
@@ -33,6 +37,7 @@ impl EquivalenceEnv {
         // the programs compute or read from calldata reaches their own code when it equals it.
         let address = SymExpr::constant(cx, address_word(input.address));
         let caller = SymExpr::var(cx, "env_caller");
+        let sender = caller.representative_symbolic_address();
         let origin = SymExpr::var(cx, "env_origin");
         let coinbase = SymExpr::var(cx, "env_coinbase");
         let value = match input.value {
@@ -92,6 +97,7 @@ impl EquivalenceEnv {
         Self {
             address,
             caller,
+            sender,
             origin,
             value,
             timestamp,
@@ -159,7 +165,17 @@ impl SymbolicExecutor {
             ignore_out_of_gas: input.ignore_out_of_gas,
         });
         let mut completed_paths = 0;
-        let result = self.run_equivalence_inner(&input, &mut completed_paths);
+        let result = match self.run_equivalence_inner(&input, &mut completed_paths) {
+            Err(err)
+                if err.is_path_limit()
+                    && self.loop_merge.candidate_seen()
+                    && self.config.loop_bound.is_none()
+                    && self.check_timeout().is_ok() =>
+            {
+                self.retry_equivalence_with_merged_loop_exits(&input, err, &mut completed_paths)
+            }
+            result => result,
+        };
         self.equivalence_side_a_calls = None;
         let reads_gas = self.equivalence.take().is_some_and(|mode| mode.reads_gas);
         let stats = self.stats_with_paths(completed_paths);
@@ -186,6 +202,35 @@ impl SymbolicExecutor {
                 reason: err.to_string(),
                 stats,
             },
+        }
+    }
+
+    /// Reruns an equivalence check that exceeded the path limit with pure loop-exit merging
+    /// enabled. The first path-limit error stands unless the second pass proves equivalence or
+    /// finds a counterexample candidate.
+    fn retry_equivalence_with_merged_loop_exits(
+        &mut self,
+        input: &SymbolicEquivalenceInput<'_>,
+        first_err: SymbolicError,
+        completed_paths: &mut usize,
+    ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
+        debug!(completed_paths = *completed_paths, "retrying equivalence with merged loop exits");
+        self.deferred_incomplete = None;
+        if let Some(mode) = &mut self.equivalence {
+            mode.reads_gas = false;
+        }
+        self.loop_merge.set_enabled(true);
+        let mut merged_paths = 0;
+        let merged = self.run_equivalence_inner(input, &mut merged_paths);
+        self.loop_merge.set_enabled(false);
+        *completed_paths += merged_paths;
+        let decided = matches!(&merged, Ok(Some(_)))
+            || (matches!(&merged, Ok(None)) && self.deferred_incomplete.is_none());
+        if decided {
+            merged
+        } else {
+            debug!(merged_paths, "merged loop exits left equivalence check undecided");
+            Err(first_err)
         }
     }
 
@@ -252,17 +297,17 @@ impl SymbolicExecutor {
                     self.check_timeout()?;
                     let end_b = self.equivalence_end(&outcome_b);
                     let mut state_b = outcome_b.state;
-                    // A side settles the caller alias only once it reaches a CALL-family opcode
-                    // after fixing the caller, so both settle here under B's constraints, which
-                    // extend A's, to compare the same accounts. Only successful paths compare
-                    // accounts.
+                    // A side settles an address alias, such as the caller's once a CALL-family
+                    // opcode reached it, only on a later CALL-family opcode after fixing the
+                    // word, so both settle here under B's constraints, which extend A's, to
+                    // compare the same accounts. Only successful paths compare accounts.
                     let mut state_a = state_a.clone();
                     let both_succeeded = end_a.success && end_b.success;
-                    // Settlement moves the sender's balance onto the caller only where a value
+                    // Replay maps the sender's balance onto the caller only where a value
                     // transfer wrote it.
-                    let settled = both_succeeded
-                        && (state_a.world.balance_addresses().contains(&input.sender)
-                            || state_b.world.balance_addresses().contains(&input.sender));
+                    let sender_paid = both_succeeded
+                        && (state_a.world.balance_addresses().contains(&env.sender)
+                            || state_b.world.balance_addresses().contains(&env.sender));
                     if both_succeeded {
                         // Different success or return data needs no account comparison, and
                         // settling may stop the check, so it is decided first.
@@ -305,7 +350,7 @@ impl SymbolicExecutor {
                         &calldata,
                         (&state_a, &state_b),
                         mismatch,
-                        settled,
+                        sender_paid,
                     )? {
                         return Ok(Some(found));
                     }
@@ -435,7 +480,7 @@ impl SymbolicExecutor {
         calldata: &SymbolicCalldata,
         (state_a, state_b): (&PathState, &PathState),
         mismatch: SymBoolExpr,
-        settled: bool,
+        sender_paid: bool,
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
         if mismatch.as_const() == Some(false) {
             return Ok(None);
@@ -463,7 +508,7 @@ impl SymbolicExecutor {
                     (state_a, state_b),
                     &constraints,
                     state_a.unknown_calls.len() + state_b.unknown_calls.len(),
-                    settled,
+                    sender_paid,
                 )
                 .map(Some),
             Ok(false) => Ok(None),
@@ -483,7 +528,7 @@ impl SymbolicExecutor {
         code: &SymCode,
     ) -> Result<PathState, SymbolicError> {
         let cx = &mut self.cx;
-        let mut root = PathState::new(cx, input.address, input.sender, U256::ZERO, calldata, false);
+        let mut root = PathState::new(cx, input.address, env.sender, U256::ZERO, calldata, false);
         root.apply_executor_env(cx, &input.executor)?;
         // Equivalence mode runs without forks or cheatcodes, so Foundry's default persistent
         // accounts (`CHEATCODE_ADDRESS`, `DEFAULT_CREATE2_DEPLOYER`, `CALLER`) are ordinary
@@ -493,7 +538,6 @@ impl SymbolicExecutor {
         root.world.clear_transaction_scoped_state(cx);
         root.world.install_code(input.address, code.clone());
         root.world.enable_symbolic_accounts();
-        root.world.alias_symbolic_address(env.caller.clone(), input.sender);
         root.world.set_origin_word(env.origin.clone());
         if input.executor.spec_id >= SpecId::SPURIOUS_DRAGON {
             root.world.set_non_empty_nonce_words(vec![env.caller.clone(), env.origin.clone()]);
@@ -519,7 +563,7 @@ impl SymbolicExecutor {
 
         // The sender pays the call value, which it must hold, to the programs' account.
         if env.value.as_const() != Some(U256::ZERO) {
-            let sender = root.world.balance_word_for_address(cx, &input.executor, input.sender)?;
+            let sender = root.world.balance_word_for_address(cx, &input.executor, env.sender)?;
             let target = root.world.balance_word_for_address(cx, &input.executor, input.address)?;
             let can_pay = SymBoolExpr::cmp(cx, SymCmpOp::Uge, sender.clone(), env.value.clone());
             let max_value = SymExpr::constant(cx, U256::MAX);
@@ -529,7 +573,7 @@ impl SymbolicExecutor {
             root.constraints.push(fits);
             let sender = SymExpr::binop(cx, SymBinOp::Sub, sender, env.value.clone());
             let target = SymExpr::binop(cx, SymBinOp::Add, target, env.value.clone());
-            root.world.set_balance_word(input.sender, sender);
+            root.world.set_balance_word(env.sender, sender);
             root.world.set_balance_word(input.address, target);
         }
         Ok(root)
@@ -1149,7 +1193,7 @@ impl SymbolicExecutor {
         (state_a, state_b): (&PathState, &PathState),
         constraints: &[SymBoolExpr],
         unknown_calls: usize,
-        settled: bool,
+        sender_paid: bool,
     ) -> Result<SymbolicEquivalenceCounterexample, SymbolicError> {
         let reads_origin = state_a.reads_origin || state_b.reads_origin;
         // Prefer a model with `caller == origin`, which replay can reproduce faithfully.
@@ -1180,12 +1224,12 @@ impl SymbolicExecutor {
         let origin = address(&env.origin)?;
         let mut balances = Vec::new();
         for account in union(
-            vec![input.sender, input.address],
+            vec![env.sender, input.address],
             union(state_a.world.balance_addresses(), state_b.world.balance_addresses()),
         ) {
-            // Replay runs the sender at the caller, so a settled caller account holds the
-            // sender's modeled balance, not its own.
-            if settled && account == caller && account != input.sender {
+            // Replay runs the sender at the caller, so where the sender paid, the caller's
+            // account holds the sender's modeled balance, not its own.
+            if sender_paid && account == caller {
                 continue;
             }
             let balance = SymExpr::var(&mut self.cx, &format!("balance_{account:?}"));
@@ -1220,7 +1264,6 @@ impl SymbolicExecutor {
             let bal = word(&balance)?;
             if !bal.is_zero()
                 && concrete != caller
-                && concrete != input.sender
                 && !balances.iter().any(|(account, _)| *account == concrete)
             {
                 balances.push((concrete, bal));
@@ -1270,7 +1313,6 @@ impl SymbolicExecutor {
             if !seen_balance_accounts.insert(concrete)
                 || concrete == env_address
                 || concrete == caller
-                || concrete == input.sender
                 || balances.iter().any(|(account, _)| *account == concrete)
                 || state_a.world.created_account_addresses().contains(&concrete)
                 || state_b.world.created_account_addresses().contains(&concrete)
@@ -1291,6 +1333,7 @@ impl SymbolicExecutor {
         let env = SymbolicEquivalenceEnv {
             address: env_address,
             caller,
+            sender: env.sender,
             origin,
             value: word(&env.value)?,
             timestamp: word(&env.timestamp)?,

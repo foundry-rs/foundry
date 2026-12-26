@@ -134,19 +134,25 @@ impl SymbolicExecutor {
         constraints: &[SymBoolExpr],
     ) -> Result<bool, SymbolicError> {
         let replayable_storage = state.world.replay_storage_symbols();
-        self.solver.is_sat_with_replayable_storage(&mut self.cx, constraints, &replayable_storage)
+        self.solver.is_sat_with_replayable_storage(
+            &mut self.cx,
+            constraints,
+            &replayable_storage,
+            &mut state.witness.clone(),
+        )
     }
 
     /// Returns the branch feasibility of `state`'s constraints.
     pub(super) fn branch_feasibility_with_state(
         &mut self,
-        state: &PathState,
+        state: &mut PathState,
     ) -> Result<BranchFeasibility, SymbolicError> {
         let replayable_storage = state.world.replay_storage_symbols();
         self.solver.branch_feasibility_with_replayable_storage(
             &mut self.cx,
             &state.constraints,
             &replayable_storage,
+            &mut state.witness,
         )
     }
 
@@ -797,6 +803,7 @@ impl SymbolicExecutor {
                         &mut self.cx,
                         &constraints,
                         &replayable_storage,
+                        &mut None,
                     ) {
                         Ok(true) => {
                             confirmed_skip = Some(reason);

@@ -97,12 +97,9 @@ pub fn replay_run<FEN: FoundryEvmNetwork>(
     debug_bytecodes.extend(invariant_result.debug_bytecodes);
     traces.push((TraceKind::Execution, invariant_result.traces.unwrap()));
     logs.extend(invariant_result.logs);
-    deprecated_cheatcodes.extend(
-        invariant_result
-            .cheatcodes
-            .as_ref()
-            .map_or_else(Default::default, |cheats| cheats.deprecated.clone()),
-    );
+    if let Some(cheats) = invariant_result.cheatcodes {
+        deprecated_cheatcodes.extend(cheats.deprecated);
+    }
 
     // Collect after invariant logs and traces.
     if invariant_contract.call_after_invariant && invariant_success {

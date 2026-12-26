@@ -264,12 +264,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         Ok(match ty {
             DynSolType::Bool => {
                 let word = self.fresh_word(&name);
-                state.constraints.push(SymBoolExpr::cmp_word_const(
-                    self.cx,
-                    SymCmpOp::Ult,
-                    &word,
-                    U256::from(2),
-                ));
+                self.constrain_uint(state, &word, 1);
                 SymbolicAbiValue::Bool { word }
             }
             DynSolType::Uint(bits) => {
@@ -408,12 +403,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
 
     pub(super) fn fresh_byte(&mut self, state: &mut SymbolicAbiState, name: &str) -> SymExpr {
         let word = self.fresh_word(name);
-        state.constraints.push(SymBoolExpr::cmp_word_const(
-            self.cx,
-            SymCmpOp::Ult,
-            &word,
-            U256::from(256),
-        ));
+        self.constrain_uint(state, &word, 8);
         word
     }
 

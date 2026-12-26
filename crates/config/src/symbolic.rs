@@ -222,9 +222,9 @@ pub struct SymbolicConfig {
     /// before it falls back to fuzzing. Once the solver leaves a branch of a stateless test
     /// undecided, which makes the test incomplete, it also bounds the rest of that test, starting
     /// from the first undecided query. When a stateless test reaches `max_paths` and is rerun with
-    /// merged loop exits, the rerun takes one more timeout, or what is left of the running one. A
-    /// timeout makes the result incomplete. `0` removes these limits, except for `live`, where it
-    /// disables assistance.
+    /// merged loop exits, the rerun takes one more timeout, or what is left of the running one; in
+    /// `forge equivalence`, both passes share the configured timeout. A timeout makes the result
+    /// incomplete. `0` removes these limits, except for `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
@@ -252,10 +252,11 @@ pub struct SymbolicConfig {
     /// Maximum number of symbolic paths to explore per test.
     ///
     /// It also caps how many calldata shapes dynamic length sets expand into. Reaching it makes
-    /// the result incomplete, except that a stateless test that reached a symbolic branch of a
-    /// stack-only loop is rerun once with the paths that leave such loops through their exit
-    /// merged into one path per loop entry; the rerun's result is reported only when it passes or
-    /// finds a counterexample. `width` overrides it when set.
+    /// the result incomplete, except that a stateless test or `forge equivalence` check that
+    /// reached a symbolic branch of a stack-only loop is rerun once with the paths that leave such
+    /// loops through their exit merged into one path per loop entry; the rerun's result is
+    /// reported only when it proves the property or finds a counterexample candidate. `width`
+    /// overrides it when set.
     pub max_paths: u32,
     /// Maximum number of calls in a bounded symbolic invariant sequence.
     ///

@@ -361,13 +361,7 @@ fn asserted_order(cond: &SymBoolExpr, holds: bool) -> Option<(&SymExpr, &SymExpr
 
 fn masked_eq_pair<'a>(expr: &'a SymExpr, candidate: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
     let SymExprKind::BinOp(SymBinOp::And, left, right) = candidate.kind() else { return None };
-    if left == expr {
-        right.as_const().map(|mask| (expr, mask))
-    } else if right == expr {
-        left.as_const().map(|mask| (expr, mask))
-    } else {
-        None
-    }
+    if left == expr { right.as_const().map(|mask| (expr, mask)) } else { None }
 }
 
 fn collect_forced_vars(
@@ -705,6 +699,9 @@ pub(crate) struct PathState {
     /// that set them.
     pub(crate) root_pranks: HashMap<Address, SymbolicPrank>,
     pub(crate) constraints: Vec<SymBoolExpr>,
+    /// Model of the constraints at the last feasibility check that found one. It satisfies one
+    /// side of the next branch, which then needs no solver query.
+    pub(crate) witness: Option<Arc<SymbolicModel>>,
     /// Conditions a counterexample model meets when it can, so that replay reproduces it.
     pub(crate) witness_preferences: Vec<SymBoolExpr>,
     pub(crate) next_symbol: usize,
@@ -832,6 +829,7 @@ impl PathState {
             prank: SymbolicPrank::default(),
             root_pranks: HashMap::default(),
             constraints: Vec::new(),
+            witness: None,
             witness_preferences: Vec::new(),
             next_symbol: 0,
             svm_returns: Vec::new(),
@@ -1349,6 +1347,7 @@ impl PathState {
 
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
         self.constraints = std::mem::take(&mut child.constraints);
+        self.witness = child.witness.take();
         self.witness_preferences = std::mem::take(&mut child.witness_preferences);
         self.next_symbol = child.next_symbol;
         self.svm_returns = std::mem::take(&mut child.svm_returns);
@@ -1918,8 +1917,8 @@ impl PathState {
                     }
                 }
             }
-            // The word names its own representative, a real account such as the default sender,
-            // so the state written on it is already where it belongs.
+            // The word names its own representative, a real account such as one a CREATE2
+            // collided with, so the state written on it is already where it belongs.
             if account == representative {
                 self.world.settle_symbolic_address(&word, representative, Some(representative));
                 continue;

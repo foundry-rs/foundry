@@ -777,7 +777,7 @@ impl SymbolicExecutor {
         let mut paths = Vec::new();
         for mut path in worklist.split_off(queued) {
             if path.take_deferred_feasibility_check() {
-                match self.branch_feasibility_with_state(&path) {
+                match self.branch_feasibility_with_state(&mut path) {
                     Ok(BranchFeasibility::Sat) => {}
                     Ok(BranchFeasibility::Unsat) => continue,
                     Ok(BranchFeasibility::NeedsSolver) => path.defer_feasibility_check(),

@@ -138,60 +138,32 @@ impl SymBoolExpr {
                         // reaches the Keccak rewrite below.
                         Self::eq(cx, left_value.clone(), right_value.clone())
                     }
-                    (
-                        SymExprKind::Keccak { len: left_len, .. },
-                        SymExprKind::Keccak { len: right_len, .. },
-                    ) if left_len
-                        .as_const()
-                        .zip(right_len.as_const())
-                        .is_some_and(|(left_len, right_len)| left_len != right_len) =>
+                    _ if let (
+                        Some((left_hash, left_len, left_bytes)),
+                        Some((right_hash, right_len, right_bytes)),
+                    ) = (
+                        Self::collision_resistant_hash_input(&left),
+                        Self::collision_resistant_hash_input(&right),
+                    ) && left_hash == right_hash =>
                     {
-                        // `keccak(a) == keccak(b) => false` for different input lengths.
-                        Self::constant(cx, false)
-                    }
-                    (
-                        SymExprKind::Keccak { len: left_len, bytes: left_bytes, .. },
-                        SymExprKind::Keccak { len: right_len, bytes: right_bytes, .. },
-                    ) if left_bytes.len() == right_bytes.len() => {
-                        // `keccak(a) == keccak(b) => len(a) == len(b) && bytes(a) == bytes(b)`.
-                        let mut conditions =
-                            vec![Self::eq(cx, left_len.clone(), right_len.clone())];
-                        conditions.extend(Self::bytes_eq(cx, left_bytes, right_bytes));
-                        Self::and(cx, conditions)
-                    }
-                    (
-                        SymExprKind::Hash { algorithm: left_algorithm, bytes: left_bytes, .. },
-                        SymExprKind::Hash {
-                            algorithm: right_algorithm, bytes: right_bytes, ..
-                        },
-                    ) if left_algorithm == right_algorithm
-                        && matches!(*left_algorithm, "sha256" | "ripemd160")
-                        && left_bytes[0]
+                        if left_len
                             .as_const()
-                            .zip(right_bytes[0].as_const())
-                            .is_some_and(|(left_len, right_len)| left_len != right_len) =>
-                    {
-                        // `hash(a) == hash(b) => false` for different input lengths.
-                        Self::constant(cx, false)
-                    }
-                    (
-                        SymExprKind::Hash { algorithm: left_algorithm, bytes: left_bytes, .. },
-                        SymExprKind::Hash {
-                            algorithm: right_algorithm, bytes: right_bytes, ..
-                        },
-                    ) if left_algorithm == right_algorithm
-                        && matches!(*left_algorithm, "sha256" | "ripemd160")
-                        && left_bytes.len() == right_bytes.len() =>
-                    {
-                        // `hash(a) == hash(b) => len(a) == len(b) && bytes(a) == bytes(b)` for
-                        // collision-resistant hashes, whose first entry is the input length. Other
-                        // precompile outputs, such as modexp, BLAKE2f with zero rounds, and
-                        // ecrecover, collide, so they compare as words. The bytes compare as words
-                        // so a nested sha256 or Keccak hash reaches its rewrite again.
-                        let mut conditions =
-                            vec![Self::eq(cx, left_bytes[0].clone(), right_bytes[0].clone())];
-                        conditions.extend(Self::bytes_eq(cx, &left_bytes[1..], &right_bytes[1..]));
-                        Self::and(cx, conditions)
+                            .zip(right_len.as_const())
+                            .is_some_and(|(left_len, right_len)| left_len != right_len)
+                        {
+                            // `hash(a) == hash(b) => false` for different input lengths.
+                            Self::constant(cx, false)
+                        } else if left_bytes.len() == right_bytes.len() {
+                            // `hash(a) == hash(b) => len(a) == len(b) && bytes(a) == bytes(b)`.
+                            // The bytes compare as words so a nested sha256 or Keccak hash
+                            // reaches its rewrite again.
+                            let mut conditions =
+                                vec![Self::eq(cx, left_len.clone(), right_len.clone())];
+                            conditions.extend(Self::bytes_eq(cx, left_bytes, right_bytes));
+                            Self::and(cx, conditions)
+                        } else {
+                            Self::ordered_eq(cx, left, right)
+                        }
                     }
                     _ => Self::ordered_eq(cx, left, right),
                 }
@@ -409,6 +381,22 @@ impl SymBoolExpr {
         }
         cx.word_eq_depth -= 1;
         conditions
+    }
+
+    /// Returns the hash kind, input length, and input bytes of a Keccak, sha256, or ripemd160
+    /// hash. Keccak keeps the length in its `len` field, while sha256 and ripemd160 store it as
+    /// their first `Hash` entry. Other precompile outputs, such as modexp, BLAKE2f with zero
+    /// rounds, and ecrecover, collide, so they compare as words.
+    fn collision_resistant_hash_input(
+        expr: &SymExpr,
+    ) -> Option<(&'static str, &SymExpr, &[SymExpr])> {
+        match expr.kind() {
+            SymExprKind::Keccak { len, bytes, .. } => Some(("keccak256", len, bytes)),
+            SymExprKind::Hash {
+                algorithm: algorithm @ ("sha256" | "ripemd160"), bytes, ..
+            } => bytes.split_first().map(|(len, bytes)| (*algorithm, len, bytes)),
+            _ => None,
+        }
     }
 
     /// Compares a word that keeps the low 160 bits of a Keccak hash, such as a CREATE2 address,

@@ -448,8 +448,6 @@ pub struct SymbolicEquivalenceInput<'a> {
     pub code_a: Bytes,
     /// Runtime bytecode of the second contract.
     pub code_b: Bytes,
-    /// Account that stands for the sender of the top-level call, whose address is symbolic.
-    pub sender: Address,
     /// Fixed call value of the top-level call; symbolic when `None`.
     pub value: Option<U256>,
     /// When set, calldata is limited to ABI-encoded calls of this function.
@@ -476,6 +474,8 @@ pub struct SymbolicEquivalenceEnv {
     pub address: Address,
     /// Sender of the call.
     pub caller: Address,
+    /// Account that stands for the sender in `balances` and `storage`.
+    pub sender: Address,
     /// Origin of the transaction.
     pub origin: Address,
     /// Call value.
@@ -580,7 +580,7 @@ pub struct SymbolicStats {
     /// Number of concrete model requests requested by the executor.
     #[serde(default)]
     pub model_queries: usize,
-    /// Number of satisfiability checks served from the normalized cache.
+    /// Number of satisfiability checks served from the normalized cache or a model of the path.
     #[serde(default)]
     pub sat_cache_hits: usize,
     /// Number of model requests served from the normalized model cache.

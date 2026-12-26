@@ -165,7 +165,7 @@ pub(crate) async fn register_virtual_master(
         .registerVirtualMaster(salt)
         .into_transaction_request();
     tempo::print_expires(tx_opts.tempo.resolve_expires())?;
-    tx_opts.apply::<TempoNetwork>(&mut tx, chain.is_legacy());
+    tx_opts.into_transaction_opts().apply::<TempoNetwork>(&mut tx, chain.is_legacy());
     sh_status!("Submitting registerVirtualMaster({salt}){}", msgs.submitting)?;
 
     let timeout = send_tx.timeout.unwrap_or(config.transaction_timeout);
