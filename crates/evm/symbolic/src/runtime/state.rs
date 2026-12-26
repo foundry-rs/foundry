@@ -3647,9 +3647,10 @@ pub(crate) struct SymbolicWorldState {
     /// reverts. Storage with `overwrite` draws again only where none is cached, and a read of a
     /// copy only saves its draw in the source where none is.
     cached_slots: Vec<StorageMark>,
-    /// Slots that were read or written, with the last [`SymbolicWorld::transaction`] that did.
-    /// Like in Forge's journal, they stay loaded when a call of that transaction reverts.
-    loaded_slots: Vec<(Address, SymExpr, u64)>,
+    /// Slots that were read or written, with the last [`SymbolicWorld::transaction`] that did, or
+    /// `None` where it had created the account, which then holds no older storage. Like in Forge's
+    /// journal, they stay loaded when a call of that transaction reverts.
+    loaded_slots: Vec<(Address, SymExpr, Option<u64>)>,
     /// Counts the journal states that reverts, transactions, and resets of arbitrary storage
     /// start, so reads of untracked journal values in different states use different symbols.
     journal_generation: u64,
@@ -4052,7 +4053,7 @@ impl SymbolicWorld {
     /// Starts a transaction, for which every storage write so far is committed state.
     fn start_transaction(&mut self) {
         let writes = self.storage.iter().chain(&self.drawn_slots).map(|write| write.transaction);
-        let loads = self.loaded_slots.iter().map(|(.., transaction)| *transaction);
+        let loads = self.loaded_slots.iter().filter_map(|(.., transaction)| *transaction);
         self.transaction = writes.chain(loads).fold(self.transaction, u64::max) + 1;
     }
 
@@ -4429,7 +4430,7 @@ impl SymbolicWorld {
         // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
         // So are ones with storage that this transaction loaded, which a contract created there
         // keeps.
-        let loaded = self.loaded_slots.iter().filter(|(.., by)| *by >= self.transaction);
+        let loaded = self.loaded_slots.iter().filter(|(.., by)| *by >= Some(self.transaction));
         let mut candidates = self
             .created_accounts
             .iter()
@@ -5350,7 +5351,16 @@ impl SymbolicWorld {
 
     /// Records that the running transaction loaded `slot` of `address`.
     fn record_loaded_slot(&mut self, address: Address, slot: &SymExpr) {
-        let transaction = self.transaction;
+        let created = self.current_transaction_created_accounts.contains(&address);
+        self.record_loaded_slot_by(address, slot, (!created).then_some(self.transaction));
+    }
+
+    fn record_loaded_slot_by(
+        &mut self,
+        address: Address,
+        slot: &SymExpr,
+        transaction: Option<u64>,
+    ) {
         let loaded = self
             .loaded_slots
             .iter()
@@ -5375,7 +5385,7 @@ impl SymbolicWorld {
         let slots = self
             .loaded_slots
             .iter()
-            .filter(|(account, _, by)| *account == address && *by >= self.transaction)
+            .filter(|(account, _, by)| *account == address && *by >= Some(self.transaction))
             .map(|(_, slot, _)| slot.clone())
             .collect::<Vec<_>>();
         slots
@@ -5603,8 +5613,8 @@ impl SymbolicWorld {
         }
         // What a reverted call loaded as its own transaction does not count for this one.
         for (address, slot, transaction) in &other.loaded_slots {
-            if *transaction == self.transaction {
-                self.record_loaded_slot(*address, slot);
+            if transaction.is_none_or(|transaction| transaction == self.transaction) {
+                self.record_loaded_slot_by(*address, slot, *transaction);
             }
         }
         self.keep_concrete_slot_symbols_from(&other.state);
