@@ -137,6 +137,9 @@ pub enum SymbolicError {
     /// ABI encoding failed while constructing a concrete counterexample call.
     #[error(transparent)]
     Abi(#[from] alloy_dyn_abi::Error),
+    /// A path reached the configured maximum number of opcodes.
+    #[error("symbolic depth limit exceeded ({0})")]
+    DepthLimit(u32),
     /// The paths of a call frame exceeded the path-width budget.
     #[error("unsupported symbolic execution feature: symbolic path limit exceeded")]
     CallPathLimit,
@@ -155,6 +158,7 @@ impl SymbolicError {
             | Self::CalldataVariantLimit(_)
             | Self::UnsupportedOpcode(_)
             | Self::SolverQueryLimit(_)
+            | Self::DepthLimit(_)
             | Self::CallPathLimit
             | Self::PathLimit(_)
             | Self::InvalidKeccakModel => SymbolicStopReason::Stuck,
