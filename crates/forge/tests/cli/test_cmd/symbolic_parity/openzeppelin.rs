@@ -1,4 +1,4 @@
-use super::{assert_symbolic, assert_symbolic_witness, symbolic_test};
+use super::{assert_symbolic_witness, json_test_result, symbolic_test, symbolic_test_json};
 use foundry_test_utils::{forgetest_init, str};
 
 // The token properties below share one `--symbolic` run.
@@ -185,6 +185,9 @@ Tip: Run `forge test --symbolic --rerun` to retry only the 2 failed tests
 // zero address after mint. Symbolic invariant should PROVE within depth 2.
 #[forgetest_init]
 fn erc721_unique_ownership_passes(prj: _, cmd: _) {
+    // A concrete fuzz fallback must not satisfy this symbolic parity test.
+    prj.update_config(|config| config.invariant.runs = 0);
+
     prj.add_test(
         "Erc721Ownership.t.sol",
         r#"
@@ -192,8 +195,8 @@ import "forge-std/Test.sol";
 
 contract MiniNft {
     mapping(uint256 => address) public ownerOf;
-    address constant A = address(0xA);
-    address constant B = address(0xB);
+    address constant A = address(0xA11CE);
+    address constant B = address(0xB0B);
 
     constructor() {
         ownerOf[1] = A;
@@ -214,6 +217,8 @@ contract Erc721Ownership is Test {
     function setUp() public {
         nft = new MiniNft();
         targetContract(address(nft));
+        targetSender(address(0xA11CE));
+        targetSender(address(0xB0B));
     }
 
     /// forge-config: default.symbolic.invariant_depth = 2
@@ -225,12 +230,12 @@ contract Erc721Ownership is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(symbolic_test("invariant_ownerNonZero"))).success().stdout_eq(str![[
-        r#"
-...
-Ran 1 test for test/Erc721Ownership.t.sol:Erc721Ownership
-[PASS] invariant_ownerNonZero() ([METRICS])
-...
-"#
-    ]]);
+    let output = cmd
+        .args(symbolic_test_json("invariant_ownerNonZero"))
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_ownerNonZero()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
 }

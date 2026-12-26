@@ -41,7 +41,7 @@ type HashPair = (usize, usize);
 /// that reads a symbolic number of bytes from a small buffer.
 struct HashNode {
     symbol: Symbol,
-    /// `keccak256` for `Keccak` nodes, otherwise the precompile name.
+    /// `keccak256` for `Keccak` nodes, otherwise the name of the precompile or unknown function.
     algorithm: &'static str,
     bytes: Arc<[SymExpr]>,
     /// The range of `bytes` the hash reads, or the whole buffer for a symbolic length.
@@ -61,7 +61,7 @@ impl HashNode {
             {
                 (*name, *algorithm, bytes, 1, bytes.first()?)
             }
-            // Chunked precompiles (`blake2f`, `modexp`) read every stored byte.
+            // Chunked precompiles (`blake2f`, `modexp`) and unknown functions read every byte.
             SymExprKind::Hash { name, algorithm, bytes } => {
                 return Some(Self {
                     symbol: *name,
@@ -729,7 +729,7 @@ fn congruence_bytes_eq(
 }
 
 fn congruence_word_at(cx: &mut SymCx, bytes: &[SymExpr]) -> Option<SymExpr> {
-    SymExpr::word_of_bytes(cx, bytes)
+    SymExpr::word_of_bytes(cx, bytes, 32)
         .or_else(|| word_from_extracted_bytes(cx, bytes))
         .or_else(|| low_masked_word_from_extracted_bytes(cx, bytes))
 }
