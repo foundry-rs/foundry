@@ -16,7 +16,7 @@ pub(super) fn retry_spawn<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Re
     for delay in RETRY_DELAYS {
         match spawn() {
             Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
-                std::thread::sleep(delay);
+                std::thread::sleep(delay)
             }
             result => return result,
         }

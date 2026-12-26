@@ -910,22 +910,21 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         )
     }
 
-    /// Like [`Self::is_raw_call_mut_success`] but uses [`Self::is_success_handler_gate`] under
+    /// Like [`Self::is_raw_call_success`] but uses [`Self::is_success_handler_gate`] under
     /// the hood. Intended for invariant view-call success checks during a campaign where the
     /// committed `GLOBAL_FAIL_SLOT` may be stale poison from a previously-recorded handler bug.
-    pub fn is_raw_call_mut_success_handler_gate(
+    pub fn is_raw_call_success_handler_gate(
         &self,
         address: Address,
-        call_result: &mut RawCallResult<FEN>,
+        call_result: &RawCallResult<FEN>,
     ) -> bool {
         if call_result.has_state_snapshot_failure {
             return false;
         }
-        let state_changeset = std::mem::take(&mut call_result.state_changeset);
         self.is_success_raw(
             address,
             call_result.reverted,
-            Cow::Owned(state_changeset),
+            Cow::Borrowed(&call_result.state_changeset),
             true,
             call_result.post_execution_backend.as_deref().unwrap_or_else(|| self.backend()),
         )
@@ -1500,6 +1499,13 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// `None` when not recorded, or when a frame halted, such as on an invalid jump, at an
     /// instruction that is not recorded.
     pub failure_provenance: Option<B256>,
+    /// Whether the call may give another result, or has an effect that is lost, if it is not run
+    /// again although nothing in `state_changeset` changed. See
+    /// [`Cheatcodes::unrepeatable`](foundry_cheatcodes::Cheatcodes::unrepeatable).
+    ///
+    /// Moved out of the cheatcode state on conversion, like `skip_payloads`, so it resets per
+    /// call.
+    pub unrepeatable: bool,
 }
 
 #[cfg(test)]
@@ -1541,6 +1547,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             failure_identity: None,
             failure_halt: None,
             failure_provenance: None,
+            unrepeatable: false,
         }
     }
 }
@@ -1909,6 +1916,8 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
     let failure_provenance =
         cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut()).and_then(|p| p.take());
 
+    let unrepeatable = cheatcodes.as_mut().is_some_and(|c| std::mem::take(&mut c.unrepeatable));
+
     let violation =
         cheatcodes.as_mut().is_some_and(|c| std::mem::take(&mut c.unexpected_native_value));
     let mut raw = RawCallResult {
@@ -1947,6 +1956,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         failure_identity,
         failure_halt,
         failure_provenance,
+        unrepeatable,
     };
     // Invariant handlers can ignore ordinary reverts, so report forbidden payments as assertions.
     if violation && !raw.reverted {

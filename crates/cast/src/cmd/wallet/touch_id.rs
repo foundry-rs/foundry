@@ -3,10 +3,9 @@ use super::{
     remove_touch_id_sidecar, touch_id_sidecar_path, touch_id_sidecar_policy,
     touch_id_sidecar_state,
 };
+use crate::cmd::print_json_success_or;
 use clap::{Args, Parser};
 use eyre::Result;
-use foundry_cli::json::print_json_success;
-use foundry_common::{sh_println, shell};
 use serde_json::json;
 
 #[cfg(all(target_os = "macos", feature = "touch-id"))]
@@ -85,27 +84,27 @@ fn status(account_name: &str, keystore_dir: Option<String>) -> Result<()> {
     let sidecar = touch_id_sidecar_path(&keystore_path);
 
     match touch_id_sidecar_state(&sidecar)? {
-        TouchIdSidecarState::Missing => print_status(
+        TouchIdSidecarState::Missing => print_json_success_or(
             json!({"account": account_name, "status": "not-enrolled"}),
             format!("Touch ID is not enrolled for keystore `{account_name}`."),
         ),
         TouchIdSidecarState::Recognized => {
             let policy = touch_id_sidecar_policy(&sidecar)?.as_str();
-            print_status(
+            print_json_success_or(
                 json!({"account": account_name, "status": "enrolled", "policy": policy}),
                 format!(
                     "Touch ID is enrolled for keystore `{account_name}` with `{policy}` policy."
                 ),
             )
         }
-        TouchIdSidecarState::Keystore => print_status(
+        TouchIdSidecarState::Keystore => print_json_success_or(
             json!({"account": account_name, "status": "conflict"}),
             format!(
                 "Touch ID status for keystore `{account_name}` is conflicted: {} is an existing keystore.",
                 sidecar.display()
             ),
         ),
-        TouchIdSidecarState::Unknown => print_status(
+        TouchIdSidecarState::Unknown => print_json_success_or(
             json!({"account": account_name, "status": "unknown"}),
             format!(
                 "Touch ID status for keystore `{account_name}` is unknown: {} is not a recognized Touch ID sidecar.",
@@ -123,7 +122,7 @@ fn remove(account_name: &str, keystore_dir: Option<String>) -> Result<()> {
     } else {
         format!("Touch ID is not enrolled for keystore `{account_name}`.")
     };
-    print_status(json!({"account": account_name, "removed": removed}), message)
+    print_json_success_or(json!({"account": account_name, "removed": removed}), message)
 }
 
 #[cfg(all(target_os = "macos", feature = "touch-id"))]
@@ -162,7 +161,7 @@ fn enroll(
     } else {
         format!("Touch ID enrolled for keystore `{account_name}`.")
     };
-    print_status(
+    print_json_success_or(
         json!({"account": account_name, "touch_id": true, "reenrolled": reenrolled}),
         message,
     )
@@ -176,8 +175,4 @@ fn enroll(
 ) -> Result<()> {
     existing_keystore_path(account_name, keystore_dir)?;
     ensure_touch_id_available(true)
-}
-
-fn print_status(value: serde_json::Value, message: String) -> Result<()> {
-    if shell::is_json() { print_json_success(value) } else { sh_println!("{message}") }
 }
