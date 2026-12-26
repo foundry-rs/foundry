@@ -1313,7 +1313,10 @@ Ran 3 tests for test/CeloPrecompiles.t.sol:CeloPrecompiles
 // caller but the token.
 #[forgetest_init]
 fn symbolic_invariant_reports_network_precompile(prj: _, cmd: _) {
-    prj.update_config(|config| config.invariant.runs = 0);
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
     prj.add_test(
         "CeloInvariant.t.sol",
         r#"
