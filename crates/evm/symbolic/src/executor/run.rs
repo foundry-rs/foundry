@@ -1157,7 +1157,7 @@ impl SymbolicExecutor {
             let mut next_frontier = Vec::new();
             for sequence in frontier {
                 self.check_timeout()?;
-                let extended = next_frontier.len();
+                let previous_len = next_frontier.len();
                 for (target_idx, target) in input.targets.iter().enumerate() {
                     for (sender_idx, sender) in senders.iter().copied().enumerate() {
                         self.check_timeout()?;
@@ -1277,7 +1277,7 @@ impl SymbolicExecutor {
                 // No handler call completed after this sequence. The first call has to, as only the
                 // state after `setUp` was checked. A sequence that is too short to be a run never
                 // got `afterInvariant`, nor the final check unless the interval has one here.
-                if next_frontier.len() == extended {
+                if next_frontier.len() == previous_len {
                     unchecked |= depth == 0
                         || (depth < input.min_depth
                             && (input.after_invariant.is_some()
