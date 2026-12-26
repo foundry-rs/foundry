@@ -1645,7 +1645,7 @@ macro_rules! extend {
             $a.fork_block_number = $b.fork_block_number;
         }
         $a.logs.execution.extend($b.logs);
-        $a.labels.extend($b.labels);
+        $a.labels.extend(Arc::unwrap_or_clone($b.labels));
         $a.traces.extend($b.traces.map(|traces| ($trace_kind, traces)));
         $a.debug_bytecodes.extend($b.debug_bytecodes);
         $a.merge_coverages($b.line_coverage);
