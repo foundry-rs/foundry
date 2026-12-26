@@ -21,10 +21,7 @@ use evm2::{
     bytecode::{Bytecode, JumpTable},
     constants::{CALL_DEPTH_LIMIT, EIP7702_BYTECODE_LEN},
     interpreter::{GasTracker, op as opcode},
-    precompiles::{
-        Precompiles, blake2, bls12_381, bn254, hash, identity, kzg_point_evaluation, modexp,
-        secp256k1, secp256r1,
-    },
+    precompiles::{Precompiles, hash},
 };
 use foundry_cheatcodes_spec::{SymbolicVm, Vm};
 use foundry_common::FoundryTransactionBuilder;
@@ -45,7 +42,7 @@ use std::{
     ops::{ControlFlow, Deref, DerefMut},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -168,6 +165,9 @@ pub fn symbolic_vm_selectors() -> impl Iterator<Item = [u8; 4]> {
         .filter(|selector| SymbolicVmCheatcode::from_selector(*selector).is_some())
 }
 
+/// The selector of the `svm.snapshotStorage` helper.
+pub const SNAPSHOT_STORAGE_SELECTOR: [u8; 4] = SymbolicVm::snapshotStorageCall::SELECTOR;
+
 /// Returns whether concrete revert data from a `check*` or `prove*` test call is a failure that
 /// symbolic execution reports instead of pruning: an assertion failure or a `CheatcodeError`, such
 /// as an unmet `vm.expectRevert`.
@@ -220,6 +220,8 @@ pub enum SymbolicRunResult {
         calldata: Bytes,
         /// Return data of each `svm.*` helper call on the failing path, in call order.
         svm_returns: Vec<Bytes>,
+        /// Return data of each `vm.random*` call on the failing path, in call order.
+        random_returns: Vec<Bytes>,
         /// Pc in the test contract of the memory access beyond `memory_limit` or the host word
         /// that halted the failing path. Concrete execution may charge gas for that access first
         /// and run out of gas there.
@@ -359,6 +361,9 @@ pub struct SymbolicInvariantRunInput<'a> {
     pub excluded_senders: Vec<Address>,
     /// Maximum number of sequence calls to execute.
     pub depth: usize,
+    /// Minimum number of calls after which a run can end. The checks at the end of a run apply to
+    /// every sequence of at least this many calls, and always to those of `depth` calls.
+    pub min_depth: usize,
     /// Concrete invariant check interval. `0` means only check at sequence end.
     pub check_interval: u32,
     /// Whether ordinary target-call reverts should be reported as failures.
@@ -448,8 +453,6 @@ pub struct SymbolicEquivalenceInput<'a> {
     pub code_a: Bytes,
     /// Runtime bytecode of the second contract.
     pub code_b: Bytes,
-    /// Account that stands for the sender of the top-level call, whose address is symbolic.
-    pub sender: Address,
     /// Fixed call value of the top-level call; symbolic when `None`.
     pub value: Option<U256>,
     /// When set, calldata is limited to ABI-encoded calls of this function.
@@ -494,12 +497,13 @@ pub struct SymbolicEquivalenceEnv {
     pub blob_basefee: U256,
     /// Chain ID.
     pub chain_id: U256,
+    /// Beacon chain slot number, as `SLOTNUM` reads it.
+    pub slot_num: U256,
     /// Block beneficiary.
     pub coinbase: Address,
     /// Gas price.
     pub gas_price: U256,
-    /// Starting balances of the accounts the counterexample reads, keyed by the account that
-    /// stands for them in the check.
+    /// Starting balances of the accounts the counterexample reads.
     pub balances: Vec<(Address, U256)>,
     /// Starting runtime bytecode of external accounts whose code size the counterexample
     /// constrained to be non-empty, keyed by their concrete address in the counterexample.
@@ -532,6 +536,15 @@ pub enum SymbolicEquivalenceResult {
         unknown_calls: usize,
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
+        /// Whether a path read `BLOCKHASH`, whose hashes the model chooses freely.
+        reads_block_hashes: bool,
+        /// Whether a path read a blob hash that the model chooses freely, while replay reads zero.
+        /// Such a counterexample is only returned when none exists with zero blob hashes and empty
+        /// transient storage at entry.
+        reads_blob_hashes: bool,
+        /// Whether a path read or wrote transient storage, whose values at entry the model chooses
+        /// freely, like blob hashes.
+        uses_transient_storage: bool,
         /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
         reads_origin: bool,
         /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
@@ -580,7 +593,7 @@ pub struct SymbolicStats {
     /// Number of concrete model requests requested by the executor.
     #[serde(default)]
     pub model_queries: usize,
-    /// Number of satisfiability checks served from the normalized cache.
+    /// Number of satisfiability checks served from the normalized cache or a model of the path.
     #[serde(default)]
     pub sat_cache_hits: usize,
     /// Number of model requests served from the normalized model cache.
@@ -610,6 +623,10 @@ pub struct SymbolicStats {
     /// Number of raced queries whose `unsat` came from the integer encoding.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub int_encoding_unsat: usize,
+    /// Whether a `bytes`, `string` or array value only had the length
+    /// `symbolic.default_dynamic_length`, because no other setting covers it.
+    #[serde(skip)]
+    pub used_default_length: bool,
 }
 
 /// SMT-LIB-backed symbolic executor.
@@ -623,6 +640,8 @@ pub struct SymbolicExecutor {
     cx: runtime::SymCx,
     solver: runtime::SmtLibSubprocessSolver,
     deferred_incomplete: Option<DeferredIncomplete>,
+    /// Number of paths dropped at the depth limit.
+    depth_limited_paths: u32,
     deadline: Option<Instant>,
     nested_deferred_mode: DeferredPathMode,
     stateless_retry_safe: bool,
@@ -633,11 +652,30 @@ pub struct SymbolicExecutor {
     /// when a call's inputs and ordinal provably match.
     equivalence_side_a_calls: Option<Arc<[runtime::UnknownCall]>>,
     loop_merge: executor::LoopMerge,
-    /// For each path that `symbolic.loop` dropped, its forks since the loop's first iteration.
-    cut_loops: Vec<Vec<Arc<AtomicBool>>>,
+    /// The paths that `symbolic.loop` dropped.
+    cut_loops: Vec<runtime::CutLoop>,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,
+    /// The default sender of an invariant run without target senders, until an explored call may
+    /// tell it from another one. Forge draws a random sender for each handler call there, so
+    /// calls from this one prove nothing about the others once a call:
+    ///
+    /// - reads the sender with `CALLER`, `ORIGIN`, or `vm.readCallers`, in any frame. The origin
+    ///   counts in predicates and `afterInvariant` too, since a handler call that leaves a prank
+    ///   active passes its origin on to them.
+    /// - makes a `DELEGATECALL` as the sender while a prank is active, which Forge applies if the
+    ///   sender set it. The engine drops a prank with the nested frame that leaves it active, so
+    ///   leaving one already counts.
+    /// - uses the storage of an account without code, with `vm.load`, `vm.etch`, or a function
+    ///   mocked by `vm.mockFunction`. Forge deletes an empty account that sends a call, together
+    ///   with its storage.
+    ///
+    /// Nothing else the engine models depends on the sender. Its account does not change, since
+    /// handler calls carry no value and pay no fees, and Forge takes the nonce increment back.
+    /// Forge also accepts senders with code. Logs, `vm.accesses`, mocks, and expected calls do not
+    /// name the sender. A state diff names it, but the engine does not support state diffs.
+    unobserved_sender: Option<Address>,
 }
 
 /// Settings of a running equivalence check.
@@ -649,8 +687,27 @@ struct EquivalenceMode {
     max_returndata: usize,
     /// Whether a program read GAS, which counterexamples may then depend on.
     reads_gas: bool,
+    /// Whether a program read a block hash, which counterexamples may then depend on.
+    reads_block_hashes: bool,
+    /// Whether a program read a blob hash.
+    reads_blob_hashes: bool,
+    /// Whether a program read or wrote transient storage, so that its values at entry may matter.
+    uses_transient_storage: bool,
+    /// Whether the transaction's blob hashes and what its earlier calls left in transient storage
+    /// are unknown instead of zero, as replay reads them.
+    unknown_transaction: bool,
     /// Leave out inputs on which a program runs out of memory gas.
     ignore_out_of_gas: bool,
+}
+
+impl EquivalenceMode {
+    /// Forgets what the programs read, for another pass over their paths.
+    const fn reset_reads(&mut self) {
+        self.reads_gas = false;
+        self.reads_block_hashes = false;
+        self.reads_blob_hashes = false;
+        self.uses_transient_storage = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,8 +720,10 @@ enum DeferredPathMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredIncomplete {
     Unsupported(&'static str),
+    DepthLimit,
     SolverUnknown,
     HardArithmetic,
+    InvalidKeccakModel,
 }
 
 const fn is_zero(value: &usize) -> bool {

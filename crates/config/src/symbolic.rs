@@ -52,8 +52,9 @@ pub struct SymbolicConfig {
     /// Whether to run fuzz tests symbolically and persist the concrete inputs found to the fuzz
     /// corpus.
     ///
-    /// Non-failing concrete inputs from the symbolic run seed later fuzz campaigns. This requires
-    /// `fuzz.corpus_dir`; without it, seeding is skipped with a warning.
+    /// The concrete input seeds this and later fuzz campaigns. It is one that fails the test if
+    /// the symbolic run finds one. This requires `fuzz.corpus_dir`; without it, seeding is skipped
+    /// with a warning.
     pub seed_corpus: bool,
     /// Whether to run fuzz tests symbolically, using existing fuzz corpus entries as
     /// path-priority hints.
@@ -221,22 +222,22 @@ pub struct SymbolicConfig {
     /// tests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test
     /// before it falls back to fuzzing. Once the solver leaves a branch of a stateless test
     /// undecided, which makes the test incomplete, it also bounds the rest of that test, starting
-    /// from the first undecided query. When a stateless test reaches `max_paths` and is rerun with
-    /// merged loop exits, the rerun takes one more timeout, or what is left of the running one. A
-    /// timeout makes the result incomplete. `0` removes these limits, except for `live`, where it
-    /// disables assistance.
+    /// from the first undecided query, or once a path reaches `max_depth`, starting there. When a
+    /// stateless test reaches `max_paths` and is rerun with merged loop exits, the rerun takes one
+    /// more timeout, or what is left of the running one; in `forge equivalence`, both passes share
+    /// the configured timeout. A timeout makes the result incomplete. `0` removes these limits,
+    /// except for `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
-    /// Only iterations in which the path forks count, so a loop with a constant number of
-    /// iterations is not bounded unless its body branches on symbolic values. A loop that no path
-    /// leaves within the bound makes the result incomplete.
-    ///
-    /// Each loop and each recursion, counted per calling context, is repeated at most this many
-    /// times on a path; paths that would iterate further are dropped. A `PASS` then covers only
-    /// the explored iterations, and skipped iterations are not necessarily reported as incomplete.
-    /// When unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit
-    /// rerun described under `max_paths`.
+    /// Iterations, which include recursive calls, are counted per loop and calling context, and
+    /// the count starts over in each nested call and in each call of an invariant sequence,
+    /// including the invariant checks. Only iterations in which the path forks count, so a loop
+    /// with a constant number of iterations is not bounded unless its body branches on symbolic
+    /// values. Paths that would iterate further are dropped, which makes the result incomplete if
+    /// no path runs the code behind the loop. Otherwise, a `PASS` covers only the explored
+    /// iterations. When unset, loops are bounded only by `max_depth`. Setting it disables the
+    /// merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set.
@@ -247,15 +248,17 @@ pub struct SymbolicConfig {
     pub width: Option<u32>,
     /// Maximum number of opcodes to execute along one symbolic path.
     ///
-    /// Reaching it makes the result incomplete. `depth` overrides it when set.
+    /// A path that reaches it is dropped, which makes the result incomplete unless another path
+    /// has a counterexample. `depth` overrides it when set.
     pub max_depth: u32,
     /// Maximum number of symbolic paths to explore per test.
     ///
-    /// It also caps how many calldata shapes dynamic length sets expand into. Reaching it makes
-    /// the result incomplete, except that a stateless test that reached a symbolic branch of a
-    /// stack-only loop is rerun once with the paths that leave such loops through their exit
-    /// merged into one path per loop entry; the rerun's result is reported only when it passes or
-    /// finds a counterexample. `width` overrides it when set.
+    /// It also caps how many calldata shapes dynamic length sets expand into. Exceeding it makes
+    /// the result incomplete, except that a stateless test or `forge equivalence` check that
+    /// reached a symbolic branch of a stack-only loop is rerun once with the paths that leave such
+    /// loops through their exit merged into one path per loop entry; the rerun's result is
+    /// reported only when it proves the property or finds a counterexample candidate. `width`
+    /// overrides it when set.
     pub max_paths: u32,
     /// Maximum number of calls in a bounded symbolic invariant sequence.
     ///
@@ -323,12 +326,13 @@ pub struct SymbolicConfig {
     /// Generated calldata larger than this, and symbolic-size data copies above it during
     /// execution, are unsupported and make the result incomplete.
     pub max_calldata_bytes: u32,
-    /// Whether a symbolic call target may be an address other than a known contract.
+    /// Whether a symbolic call target may always be an address other than a known contract.
     ///
     /// Concrete call targets, and symbolic targets constrained to known deployed contracts or
-    /// active precompiles, are always supported. By default, a symbolic target that may be any
-    /// other address makes the result incomplete. When enabled, that case is modeled as a
-    /// successful call to an empty account with no code, including the value transfer for `CALL`;
+    /// active precompiles, are always supported. A symbolic target that may be any other address
+    /// is modeled as a successful call to an empty account with no code. By default, it makes the
+    /// result incomplete if the call sends value, a fork is active, or the chain is an Arbitrum
+    /// chain. When enabled, it is modeled there as well, including the value transfer for `CALL`;
     /// arbitrary unknown code is still not modeled.
     pub symbolic_call_targets: bool,
     /// Whether to print each SMT-LIB query to standard error before invoking the solver.
@@ -372,7 +376,7 @@ impl Default for SymbolicConfig {
             loop_bound: None,
             depth: None,
             width: None,
-            max_depth: 10_000,
+            max_depth: 100_000,
             max_paths: 1_024,
             invariant_depth: 10,
             exploration_order: SymbolicExplorationOrder::default(),
@@ -427,7 +431,7 @@ mod tests {
             "frontier_selectors": [],
             "solver": "z3",
             "timeout": 30,
-            "max_depth": 10000,
+            "max_depth": 100000,
             "max_paths": 1024,
             "invariant_depth": 10,
             "max_solver_queries": 10000,

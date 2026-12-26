@@ -66,7 +66,7 @@ pub use foundry_fork_db::{
     AccountFetchPolicy, BlockchainDb, ForkBlock, ForkBlockEnv, SharedBackend,
     cache::BlockchainDbMeta,
 };
-use std::{collections::BTreeMap, mem, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, mem, ops::RangeInclusive, sync::Arc, time::Instant};
 
 mod diagnostic;
 pub use diagnostic::RevertDiagnostic;
@@ -419,6 +419,12 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         self.lifecycle.restore_persistent_warmth(warmth);
     }
 
+    /// Adds what the transaction around an isolated call loaded before the call, see
+    /// [`ExecutionLifecycle::record_loaded`].
+    pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
+        self.lifecycle.record_loaded(loaded);
+    }
+
     /// Executes `tx` over the active context with `inspector` and accepts its state.
     pub fn inspect_commit<'a>(
         &mut self,
@@ -476,6 +482,34 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Returns a block hash of the active context.
     pub fn block_hash(&self, number: U256) -> DbResult<B256> {
         self.lifecycle.accepted_db().get_block_hash(&number)
+    }
+
+    /// Returns whether the active context's accepted state has the values that every account and
+    /// storage slot in `loaded`, a transaction's detached state, had when the transaction started.
+    ///
+    /// Ignores changed nonces that make no difference to a transaction that creates no contracts,
+    /// since every isolated call increments the nonce of its caller.
+    ///
+    /// Returns `false` if a value cannot be read.
+    pub fn has_original_values(&self, loaded: &PendingState) -> bool {
+        // Not the nonces of an empty account or one that can run out of them.
+        const ORDINARY_NONCES: RangeInclusive<u64> = 1..=u64::MAX / 2;
+
+        let mut db = self.lifecycle.accepted_db();
+        loaded.account_changes().all(|account| {
+            let Ok(mut info) = db.get_account(&account.address) else { return false };
+            if let (Some(info), Some(original)) = (&mut info, account.original)
+                && ORDINARY_NONCES.contains(&info.nonce)
+                && ORDINARY_NONCES.contains(&original.nonce)
+            {
+                info.nonce = original.nonce;
+            }
+            info.as_ref() == account.original
+                && account.storage.slots.iter().all(|(slot, loaded)| {
+                    db.get_storage(&account.address, slot)
+                        .is_ok_and(|value| value == loaded.value.original)
+                })
+        })
     }
 
     /// Inserts account info into the active context's accepted state.

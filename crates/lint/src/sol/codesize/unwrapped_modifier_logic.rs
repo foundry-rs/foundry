@@ -4,13 +4,14 @@ use crate::{
     sol::{
         Severity, SolLint,
         analysis::{
-            block_outcome, count_placeholders, for_each_lhs_var, referenced_item, write_target,
+            block_outcome, count_placeholders, for_each_lhs_var, referenced_item, stmt_expr,
+            visit_stmts, write_target,
         },
     },
 };
 use solar::{
     ast::{ContractKind, FunctionKind},
-    interface::diagnostics::Applicability,
+    interface::{Ident, diagnostics::Applicability},
     sema::{
         Gcx,
         hir::{self, Expr, ExprKind, Function, ItemId, Stmt, StmtKind, Visit as _},
@@ -132,9 +133,8 @@ fn snippet<'gcx>(
         let var = hir.variable(var_id);
         // Unnamed parameters cannot be forwarded to the helper.
         let Some(ident) = var.name else { continue };
-        let ty = ctx.span_to_snippet(var.ty.span).unwrap_or_else(|| "/* unknown type */".into());
         param_list.push(ident.to_string());
-        param_decls.push(format!("{ty} {ident}"));
+        param_decls.push(ctx.span_to_snippet(var.span)?);
     }
     let (param_list, param_decls) = (param_list.join(", "), param_decls.join(", "));
     let body_indent = " ".repeat(
@@ -143,10 +143,13 @@ fn snippet<'gcx>(
     let mod_indent = " ".repeat(ctx.get_span_indentation(func.span));
     let (before_suffix, after_suffix) =
         if wrap_before && wrap_after { ("Before", "After") } else { ("", "") };
+    let contract = func.contract?;
+    // Only locals left in the modifier can shadow a generated call.
+    let retained = if wrap_before { &[] } else { shared.as_slice() };
 
     // A side that needs wrapping becomes a helper call plus the helper definition; the other side
     // is preserved verbatim so the rewrite never drops statements.
-    let side = |stmts: &[Stmt<'_>], wrap: bool, suffix: &str| -> Option<(Vec<String>, String)> {
+    let side = |stmts: &'gcx [Stmt<'gcx>], wrap: bool, suffix: &str| -> Option<(Vec<_>, String)> {
         if !wrap {
             let lines = stmts
                 .iter()
@@ -154,30 +157,77 @@ fn snippet<'gcx>(
                 .collect::<Option<_>>()?;
             return Some((lines, String::new()));
         }
+
+        let stem = Ident::from_str(&format!("{name}{suffix}"));
+        let helper = Ident::from_str(&format!("_{stem}"));
+        // Include inherited items and competing edits like `guard` and `guardBefore`.
+        let conflicts = |item: hir::Item<'_, '_>| {
+            item.name() == Some(helper)
+                || (!suffix.is_empty()
+                    && item.name() == Some(stem)
+                    && matches!(item, hir::Item::Function(f) if f.kind.is_modifier()))
+        };
+        let mut locals = func.parameters.iter().chain(retained);
+        if func.virtual_
+            || locals.any(|&id| hir.variable(id).name == Some(helper))
+            || hir.contracts_enumerated().any(|(id, c)| {
+                c.linearized_bases.contains(&contract)
+                    && (gcx.source_path_resolutions(&[helper], c.source, None).is_some()
+                        || hir.contract_items(id).any(conflicts))
+            })
+        {
+            return None;
+        }
+
+        // An event changes state even when its arguments are pure.
+        let mut mode = hir::StateMutability::Pure;
+        visit_stmts(hir, stmts, |s| {
+            mode = match s.kind {
+                StmtKind::AssemblyBlock(..) | StmtKind::Switch(_) | StmtKind::Err(_) => {
+                    return ControlFlow::Break(());
+                }
+                StmtKind::Emit(_) => hir::StateMutability::NonPayable,
+                _ => stmt_expr(hir, s).map_or(mode, |e| mode.max(gcx.expr_state_mutability(e))),
+            };
+            ControlFlow::Continue(())
+        })
+        .continue_value()?;
+        let mutability = match mode {
+            hir::StateMutability::Pure => " pure",
+            hir::StateMutability::View => " view",
+            hir::StateMutability::NonPayable => "",
+            // A read of `msg.value` can mask writes in the same expression, and a helper without
+            // a mutability specifier would break `view` functions that use the modifier.
+            hir::StateMutability::Payable => return None,
+        };
         let body = stmts
             .iter()
             .map(|s| Some(format!("\n{body_indent}{}", ctx.span_to_snippet(s.span)?)))
             .collect::<Option<String>>()?;
         Some((
-            vec![format!("{body_indent}_{name}{suffix}({param_list});")],
+            vec![format!("{body_indent}{helper}({param_list});")],
             format!(
-                "\n\n{mod_indent}function _{name}{suffix}({param_decls}) internal {{{body}\n{mod_indent}}}"
+                "\n\n{mod_indent}function {helper}({param_decls}) internal{mutability} {{{body}\n{mod_indent}}}"
             ),
         ))
     };
-    let (before_lines, before_helper) = side(before, wrap_before, before_suffix)?;
-    let (after_lines, after_helper) = side(after, wrap_after, after_suffix)?;
+    let (Some((before_lines, before_helper)), Some((after_lines, after_helper))) =
+        (side(before, wrap_before, before_suffix), side(after, wrap_after, after_suffix))
+    else {
+        return Some(Suggestion::example(
+            "check helper names and state mutability before extracting modifier logic".into(),
+        ));
+    };
     let body = before_lines
         .into_iter()
         .chain([format!("{body_indent}_;")])
         .chain(after_lines)
         .collect::<Vec<_>>()
         .join("\n");
-    let replacement = format!(
-        "modifier {name}({param_decls}) {{\n{body}\n{mod_indent}}}{before_helper}{after_helper}"
-    );
+    let replacement = format!("{{\n{body}\n{mod_indent}}}{before_helper}{after_helper}");
     Some(
-        Suggestion::fix(replacement, Applicability::MachineApplicable)
+        Suggestion::fix(replacement, Applicability::MaybeIncorrect)
+            .with_span(func.body_span)
             .with_desc("wrap modifier logic to reduce code size"),
     )
 }

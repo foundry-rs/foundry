@@ -1009,10 +1009,11 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         // A snapshot an earlier transaction took holds that transaction in flight, which ended
         // since. Its changes are accepted, and the accounts it created are no longer created ones,
         // which EIP-6780 SELFDESTRUCT would delete, here or when the running transaction resumes
-        // their fork. Its warmth stays.
+        // their fork. What it loaded is no longer loaded either. Its warmth stays.
         let earlier = transaction != self.transactions;
         if earlier {
             context.created.values_mut().for_each(|in_tx| *in_tx = false);
+            context.loaded.clear();
         }
         let active = fork.as_ref().map(|(id, _)| *id);
         // A failing frame needs the replaced state with its logs. Move the live logs into
@@ -1385,12 +1386,16 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         context.created.extend(persistent_created);
         let created = context.created.clone();
         // A selected context resumes with its own warmth from this
-        // transaction, and a rolled one warms every account the running transaction loaded, with
-        // slots for created and persistent accounts. Persistent accounts keep their warmth.
+        // transaction, and a rolled one keeps every account warm that was, with slots for created
+        // accounts. Loaded accounts can be cold, such as those that only the transaction around an
+        // isolated call accessed. Persistent accounts keep their warmth.
         let mut warm = mem::take(&mut context.warm);
         if carry {
-            for (address, slots) in &source_loaded {
-                warm.entry(*address).or_default().extend(slots);
+            for (address, slots) in &source_warm {
+                let warm = warm.entry(*address).or_default();
+                if created.contains_key(address) {
+                    warm.extend(slots);
+                }
             }
         }
         self.switch_slots.clear();
@@ -1547,6 +1552,15 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         slots.sort_unstable();
         slots.dedup();
         slots
+    }
+
+    /// Adds what the transaction around an isolated call loaded before the call to what the running
+    /// transaction loaded in the active context, so that snapshots and fork switches include it.
+    pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
+        let context = self.active_mut();
+        for (address, slots) in loaded {
+            context.loaded.entry(address).or_default().extend(slots);
+        }
     }
 
     /// Returns storage keys retained from earlier context visits, attributed to their forks.
@@ -2150,7 +2164,7 @@ fn apply_account(
 }
 
 /// Returns the accounts `state` loaded with their loaded slots.
-fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
+pub fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
     state.loaded_accounts().map(|(address, slots)| (*address, slots.copied().collect())).collect()
 }
 

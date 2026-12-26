@@ -3,10 +3,7 @@
 use crate::constants::*;
 use foundry_cli::utils::parse_json;
 use foundry_compilers::{
-    artifacts::{
-        ConfigurableContractArtifact, Metadata, output_selection::OutputSelection,
-        remappings::Remapping,
-    },
+    artifacts::{ConfigurableContractArtifact, Metadata, remappings::Remapping},
     solc::Solc,
 };
 use foundry_config::{
@@ -2492,7 +2489,7 @@ fn solar_receives_threads(prj: _, cmd: _) {
 // Solc parallel compilation parts follow `-j` / `--threads`.
 #[forgetest]
 fn solc_split_respects_threads(prj: _, cmd: _) {
-    for i in 0..3 * OutputSelection::MIN_FILES_PER_PART {
+    for i in 0..3 {
         prj.add_source(&format!("C{i}.sol"), &format!("contract C{i} {{}}"));
     }
 
@@ -4027,7 +4024,7 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
   {
     "contract": "test/DelegateProxyTest.sol:ArgsCounterFactory",
     "deployment": {
-      "gas": 567253,
+      "gas": 567241,
       "size": 2326
     },
     "functions": {
@@ -4104,7 +4101,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 +=====================================================================================================================+
 | Deployment Cost                                                | Deployment Size |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
-|                                                         132459 |             396 |       |        |       |         |
+|                                                         132471 |             396 |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
 |                                                                |                 |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
@@ -4127,7 +4124,7 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
   {
     "contract": "test/FallbackWithCalldataTest.sol:CounterWithFallback",
     "deployment": {
-      "gas": 132459,
+      "gas": 132471,
       "size": 396
     },
     "functions": {

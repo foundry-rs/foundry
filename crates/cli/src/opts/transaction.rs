@@ -5,7 +5,7 @@ use crate::utils::{parse_ether_value, parse_json, parse_uint};
 use alloy_eips::{eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, U64, U256, hex};
-use alloy_rlp::Decodable;
+use alloy_rlp::decode_exact;
 use clap::Parser;
 use foundry_common::FoundryTransactionBuilder;
 
@@ -24,14 +24,12 @@ impl FromStr for CliAuthorizationList {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Ok(addr) = Address::from_str(s) {
-            Ok(Self::Address(addr))
-        } else if let Ok(auth) = SignedAuthorization::decode(&mut hex::decode(s)?.as_ref()) {
-            auth.signature()
-                .map_err(|err| eyre::eyre!("Invalid authorization signature: {err}"))?;
-            Ok(Self::Signed(auth))
-        } else {
-            eyre::bail!("Failed to decode authorization");
+            return Ok(Self::Address(addr));
         }
+        let auth = decode_exact::<SignedAuthorization>(hex::decode(s)?)
+            .map_err(|err| eyre::eyre!("Failed to decode authorization: {err}"))?;
+        auth.signature().map_err(|err| eyre::eyre!("Invalid authorization signature: {err}"))?;
+        Ok(Self::Signed(auth))
     }
 }
 
@@ -162,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_signed_authorization_rejects_invalid_parity() {
+    fn parse_signed_authorization_rejects_invalid_input() {
         let auth = |y_parity| {
             let auth = Authorization { chain_id: U256::from(1), address: Address::ZERO, nonce: 0 };
             hex::encode(alloy_rlp::encode(SignedAuthorization::new_unchecked(
@@ -177,6 +175,11 @@ mod tests {
         assert_eq!(
             auth(27).parse::<CliAuthorizationList>().unwrap_err().to_string(),
             "Invalid authorization signature: invalid parity: 27"
+        );
+        // Bytes after the signed authorization must not be ignored.
+        assert_eq!(
+            format!("{}00", auth(1)).parse::<CliAuthorizationList>().unwrap_err().to_string(),
+            "Failed to decode authorization: unexpected length"
         );
     }
 }

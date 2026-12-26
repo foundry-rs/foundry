@@ -147,7 +147,7 @@
         "DAPP_DYNAMIC_TEST_LINKING",
         "DAPP_TEST_DYNAMIC_TEST_LINKING"
       ],
-      "description": "Whether to compile tests and scripts with dynamic test linking.\n\nDynamic test linking rewrites eligible `new Contract(...)` expressions in test and script\nsources to `vm.deployCode` and `vm.getCode` calls. Tests that deploy a contract then don't\ndepend on its bytecode at compile time, so changing a contract doesn't recompile every test\nthat deploys it.\n\nAs a result, test and script artifacts no longer contain the `linkReferences` of libraries\nused by the contracts they deploy. Tools that link libraries from artifacts should read\n`linkReferences` from the deployed contract's own artifact, or disable this setting.\nDisable it as well for external tools that don't support the generated cheatcode calls.\n\nIf a build with rewritten sources fails with an error the rewrite can cause (such as \"stack\ntoo deep\"), Forge warns and compiles again without it. `--no-dynamic-test-linking` disables\nit for one invocation; it cannot be combined with `--no-cache`. Mutation testing always\nenables it. It does not create Solidity library link references, so it works with\n`allow_linked_libraries = false`."
+      "description": "Whether to compile tests and scripts with dynamic test linking.\n\nDynamic test linking rewrites eligible `new Contract(...)` expressions in test and script\nsources to `vm.deployCode` and `vm.getCode` calls. Tests that deploy a contract then don't\ndepend on its bytecode at compile time, so changing a contract doesn't recompile every test\nthat deploys it. Sources compiled with Solidity older than 0.6.9 are not rewritten.\n\nAs a result, test and script artifacts no longer contain the `linkReferences` of libraries\nused by the contracts they deploy. Tools that link libraries from artifacts should read\n`linkReferences` from the deployed contract's own artifact, or disable this setting.\nDisable it as well for external tools that don't support the generated cheatcode calls.\n\nIf a build with rewritten sources fails with an error the rewrite can cause (such as \"stack\ntoo deep\"), Forge warns and compiles again without it. `--no-dynamic-test-linking` disables\nit for one invocation; it cannot be combined with `--no-cache`. Mutation testing always\nenables it. It does not create Solidity library link references, so it works with\n`allow_linked_libraries = false`."
     },
     {
       "key": "allow_linked_libraries",
@@ -1758,7 +1758,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_SEED_CORPUS"
       ],
-      "description": "Whether to run fuzz tests symbolically and persist the concrete inputs found to the fuzz\ncorpus.\n\nNon-failing concrete inputs from the symbolic run seed later fuzz campaigns. This requires\n`fuzz.corpus_dir`; without it, seeding is skipped with a warning."
+      "description": "Whether to run fuzz tests symbolically and persist the concrete inputs found to the fuzz\ncorpus.\n\nThe concrete input seeds this and later fuzz campaigns. It is one that fails the test if\nthe symbolic run finds one. This requires `fuzz.corpus_dir`; without it, seeding is skipped\nwith a warning."
     },
     {
       "key": "symbolic.use_fuzz_corpus",
@@ -1916,7 +1916,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_TIMEOUT"
       ],
-      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. Once the solver leaves a branch of a stateless test\nundecided, which makes the test incomplete, it also bounds the rest of that test, starting\nfrom the first undecided query. When a stateless test reaches `max_paths` and is rerun with\nmerged loop exits, the rerun takes one more timeout, or what is left of the running one. A\ntimeout makes the result incomplete. `0` removes these limits, except for `live`, where it\ndisables assistance."
+      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. Once the solver leaves a branch of a stateless test\nundecided, which makes the test incomplete, it also bounds the rest of that test, starting\nfrom the first undecided query, or once a path reaches `max_depth`, starting there. When a\nstateless test reaches `max_paths` and is rerun with merged loop exits, the rerun takes one\nmore timeout, or what is left of the running one; in `forge equivalence`, both passes share\nthe configured timeout. A timeout makes the result incomplete. `0` removes these limits,\nexcept for `live`, where it disables assistance."
     },
     {
       "key": "symbolic.loop",
@@ -1927,7 +1927,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_LOOP"
       ],
-      "description": "Halmos-compatible bound on loop iterations per path.\n\nOnly iterations in which the path forks count, so a loop with a constant number of\niterations is not bounded unless its body branches on symbolic values. A loop that no path\nleaves within the bound makes the result incomplete.\n\nEach loop and each recursion, counted per calling context, is repeated at most this many\ntimes on a path; paths that would iterate further are dropped. A `PASS` then covers only\nthe explored iterations, and skipped iterations are not necessarily reported as incomplete.\nWhen unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit\nrerun described under `max_paths`."
+      "description": "Halmos-compatible bound on loop iterations per path.\n\nIterations, which include recursive calls, are counted per loop and calling context, and\nthe count starts over in each nested call and in each call of an invariant sequence,\nincluding the invariant checks. Only iterations in which the path forks count, so a loop\nwith a constant number of iterations is not bounded unless its body branches on symbolic\nvalues. Paths that would iterate further are dropped, which makes the result incomplete if\nno path runs the code behind the loop. Otherwise, a `PASS` covers only the explored\niterations. When unset, loops are bounded only by `max_depth`. Setting it disables the\nmerged-loop-exit rerun described under `max_paths`."
     },
     {
       "key": "symbolic.depth",
@@ -1956,11 +1956,11 @@
       "section": "symbolic",
       "type": "integer",
       "table": false,
-      "default": "10000",
+      "default": "100000",
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_DEPTH"
       ],
-      "description": "Maximum number of opcodes to execute along one symbolic path.\n\nReaching it makes the result incomplete. `depth` overrides it when set."
+      "description": "Maximum number of opcodes to execute along one symbolic path.\n\nA path that reaches it is dropped, which makes the result incomplete unless another path\nhas a counterexample. `depth` overrides it when set."
     },
     {
       "key": "symbolic.max_paths",
@@ -1971,7 +1971,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_PATHS"
       ],
-      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Reaching it makes\nthe result incomplete, except that a stateless test that reached a symbolic branch of a\nstack-only loop is rerun once with the paths that leave such loops through their exit\nmerged into one path per loop entry; the rerun's result is reported only when it passes or\nfinds a counterexample. `width` overrides it when set."
+      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Exceeding it makes\nthe result incomplete, except that a stateless test or `forge equivalence` check that\nreached a symbolic branch of a stack-only loop is rerun once with the paths that leave such\nloops through their exit merged into one path per loop entry; the rerun's result is\nreported only when it proves the property or finds a counterexample candidate. `width`\noverrides it when set."
     },
     {
       "key": "symbolic.invariant_depth",
@@ -2096,7 +2096,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_SYMBOLIC_CALL_TARGETS"
       ],
-      "description": "Whether a symbolic call target may be an address other than a known contract.\n\nConcrete call targets, and symbolic targets constrained to known deployed contracts or\nactive precompiles, are always supported. By default, a symbolic target that may be any\nother address makes the result incomplete. When enabled, that case is modeled as a\nsuccessful call to an empty account with no code, including the value transfer for `CALL`;\narbitrary unknown code is still not modeled."
+      "description": "Whether a symbolic call target may always be an address other than a known contract.\n\nConcrete call targets, and symbolic targets constrained to known deployed contracts or\nactive precompiles, are always supported. A symbolic target that may be any other address\nis modeled as a successful call to an empty account with no code. By default, it makes the\nresult incomplete if the call sends value, a fork is active, or the chain is an Arbitrum\nchain. When enabled, it is modeled there as well, including the value transfer for `CALL`;\narbitrary unknown code is still not modeled."
     },
     {
       "key": "symbolic.dump_smt",

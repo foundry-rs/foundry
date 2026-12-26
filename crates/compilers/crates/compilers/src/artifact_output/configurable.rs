@@ -175,10 +175,6 @@ impl ArtifactOutput for ConfigurableArtifacts {
     type Artifact = ConfigurableContractArtifact;
     type CompilerContract = Contract;
 
-    fn read_cached_artifact(path: &Path) -> Result<Self::Artifact, SolcError> {
-        utils::read_json_file_with(path, ConfigurableContractArtifact::from_json)
-    }
-
     /// Writes extra files for compiled artifact based on [Self::additional_files]
     fn handle_artifacts(
         &self,
@@ -435,32 +431,28 @@ impl ArtifactOutput for ConfigurableArtifacts {
     ) -> Result<(), SolcError> {
         for artifacts in artifacts.values() {
             for artifacts in artifacts.values() {
-                for artifact_file in artifacts {
-                    let file = &artifact_file.file;
-                    let artifact = &artifact_file.artifact;
-                    self.additional_files.process_abi(artifact.abi.as_ref(), file)?;
-                    self.additional_files.process_assembly(artifact.assembly.as_deref(), file)?;
-                    self.additional_files
-                        .process_legacy_assembly(artifact.legacy_assembly.clone(), file)?;
-                    self.additional_files
-                        .process_bytecode(artifact.bytecode.as_ref().map(|b| &b.object), file)?;
-                    self.additional_files.process_deployed_bytecode(
-                        artifact
-                            .deployed_bytecode
-                            .as_ref()
-                            .and_then(|d| d.bytecode.as_ref())
-                            .map(|b| &b.object),
+                for ArtifactFile { artifact, file, .. } in artifacts {
+                    let source_map = artifact.get_source_map_str();
+                    self.additional_files.write_files(
                         file,
+                        ExtraFiles {
+                            abi: artifact.abi.as_ref(),
+                            metadata: artifact.metadata.as_ref(),
+                            ir: artifact.ir.as_deref(),
+                            ir_optimized: artifact.ir_optimized.as_deref(),
+                            ewasm: artifact.ewasm.as_ref(),
+                            assembly: artifact.assembly.as_deref(),
+                            legacy_assembly: artifact.legacy_assembly.as_ref(),
+                            generated_sources: Some(&artifact.generated_sources),
+                            source_map: source_map.as_deref(),
+                            bytecode: artifact.bytecode.as_ref().map(|b| &b.object),
+                            deployed_bytecode: artifact
+                                .deployed_bytecode
+                                .as_ref()
+                                .and_then(|d| d.bytecode.as_ref())
+                                .map(|b| &b.object),
+                        },
                     )?;
-                    self.additional_files
-                        .process_generated_sources(Some(&artifact.generated_sources), file)?;
-                    self.additional_files.process_ir(artifact.ir.as_deref(), file)?;
-                    self.additional_files
-                        .process_ir_optimized(artifact.ir_optimized.as_deref(), file)?;
-                    self.additional_files.process_ewasm(artifact.ewasm.as_ref(), file)?;
-                    self.additional_files.process_metadata(artifact.metadata.as_ref(), file)?;
-                    self.additional_files
-                        .process_source_map(artifact.get_source_map_str().as_deref(), file)?;
                 }
             }
         }
@@ -538,24 +530,12 @@ impl ExtraOutputValues {
         let mut config = Self::default();
         for value in settings {
             match value {
-                ContractOutputSelection::DevDoc => {
-                    config.devdoc = true;
-                }
-                ContractOutputSelection::UserDoc => {
-                    config.userdoc = true;
-                }
-                ContractOutputSelection::Metadata => {
-                    config.metadata = true;
-                }
-                ContractOutputSelection::Ir => {
-                    config.ir = true;
-                }
-                ContractOutputSelection::IrOptimized => {
-                    config.ir_optimized = true;
-                }
-                ContractOutputSelection::StorageLayout => {
-                    config.storage_layout = true;
-                }
+                ContractOutputSelection::DevDoc => config.devdoc = true,
+                ContractOutputSelection::UserDoc => config.userdoc = true,
+                ContractOutputSelection::Metadata => config.metadata = true,
+                ContractOutputSelection::Ir => config.ir = true,
+                ContractOutputSelection::IrOptimized => config.ir_optimized = true,
+                ContractOutputSelection::StorageLayout => config.storage_layout = true,
                 ContractOutputSelection::Evm(evm) => match evm {
                     EvmOutputSelection::All => {
                         config.assembly = true;
@@ -566,45 +546,31 @@ impl ExtraOutputValues {
                         config.source_map = true;
                         config.opcodes = true;
                     }
-                    EvmOutputSelection::Assembly => {
-                        config.assembly = true;
-                    }
-                    EvmOutputSelection::LegacyAssembly => {
-                        config.legacy_assembly = true;
-                    }
-                    EvmOutputSelection::MethodIdentifiers => {
-                        config.method_identifiers = true;
-                    }
-                    EvmOutputSelection::GasEstimates => {
-                        config.gas_estimates = true;
-                    }
+                    EvmOutputSelection::Assembly => config.assembly = true,
+                    EvmOutputSelection::LegacyAssembly => config.legacy_assembly = true,
+                    EvmOutputSelection::MethodIdentifiers => config.method_identifiers = true,
+                    EvmOutputSelection::GasEstimates => config.gas_estimates = true,
                     EvmOutputSelection::ByteCode(BytecodeOutputSelection::FunctionDebugData) => {
-                        config.function_debug_data = true;
+                        config.function_debug_data = true
                     }
                     EvmOutputSelection::DeployedByteCode(
                         DeployedBytecodeOutputSelection::FunctionDebugData,
-                    ) => {
-                        config.deployed_function_debug_data = true;
-                    }
+                    ) => config.deployed_function_debug_data = true,
                     EvmOutputSelection::ByteCode(BytecodeOutputSelection::Opcodes) => {
-                        config.opcodes = true;
+                        config.opcodes = true
                     }
                     EvmOutputSelection::ByteCode(BytecodeOutputSelection::GeneratedSources) => {
-                        config.generated_sources = true;
+                        config.generated_sources = true
                     }
                     EvmOutputSelection::ByteCode(BytecodeOutputSelection::SourceMap) => {
-                        config.source_map = true;
+                        config.source_map = true
                     }
                     _ => {}
                 },
-                ContractOutputSelection::Ewasm(_) => {
-                    config.ewasm = true;
-                }
-                ContractOutputSelection::IrOptimizedAst => {
-                    config.ir_optimized_ast = true;
-                }
+                ContractOutputSelection::Ewasm(_) => config.ewasm = true,
+                ContractOutputSelection::IrOptimizedAst => config.ir_optimized_ast = true,
                 ContractOutputSelection::TransientStorageLayout => {
-                    config.transient_storage_layout = true;
+                    config.transient_storage_layout = true
                 }
                 ContractOutputSelection::Abi => {}
             }
@@ -667,18 +633,10 @@ impl ExtraOutputFiles {
         let mut config = Self::default();
         for value in settings {
             match value {
-                ContractOutputSelection::Abi => {
-                    config.abi = true;
-                }
-                ContractOutputSelection::Metadata => {
-                    config.metadata = true;
-                }
-                ContractOutputSelection::Ir => {
-                    config.ir = true;
-                }
-                ContractOutputSelection::IrOptimized => {
-                    config.ir_optimized = true;
-                }
+                ContractOutputSelection::Abi => config.abi = true,
+                ContractOutputSelection::Metadata => config.metadata = true,
+                ContractOutputSelection::Ir => config.ir = true,
+                ContractOutputSelection::IrOptimized => config.ir_optimized = true,
                 ContractOutputSelection::Evm(evm) => match evm {
                     EvmOutputSelection::All => {
                         config.assembly = true;
@@ -688,199 +646,119 @@ impl ExtraOutputFiles {
                         config.bytecode = true;
                         config.deployed_bytecode = true;
                     }
-                    EvmOutputSelection::Assembly => {
-                        config.assembly = true;
-                    }
-                    EvmOutputSelection::LegacyAssembly => {
-                        config.legacy_assembly = true;
-                    }
+                    EvmOutputSelection::Assembly => config.assembly = true,
+                    EvmOutputSelection::LegacyAssembly => config.legacy_assembly = true,
                     EvmOutputSelection::ByteCode(BytecodeOutputSelection::GeneratedSources) => {
-                        config.generated_sources = true;
+                        config.generated_sources = true
                     }
                     EvmOutputSelection::ByteCode(BytecodeOutputSelection::Object) => {
-                        config.bytecode = true;
+                        config.bytecode = true
                     }
                     EvmOutputSelection::ByteCode(BytecodeOutputSelection::SourceMap) => {
-                        config.source_map = true;
+                        config.source_map = true
                     }
                     EvmOutputSelection::DeployedByteCode(
                         DeployedBytecodeOutputSelection::All
                         | DeployedBytecodeOutputSelection::Object,
-                    ) => {
-                        config.deployed_bytecode = true;
-                    }
+                    ) => config.deployed_bytecode = true,
                     _ => {}
                 },
-                ContractOutputSelection::Ewasm(_) => {
-                    config.ewasm = true;
-                }
+                ContractOutputSelection::Ewasm(_) => config.ewasm = true,
                 _ => {}
             }
         }
         config
     }
 
-    fn process_abi(&self, abi: Option<&JsonAbi>, file: &Path) -> Result<(), SolcError> {
-        if self.abi
-            && let Some(abi) = abi
-        {
-            let file = file.with_extension("abi.json");
-            fs::write(&file, serde_json::to_string_pretty(abi)?)
-                .map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_metadata(&self, metadata: Option<&Metadata>, file: &Path) -> Result<(), SolcError> {
-        if self.metadata
-            && let Some(metadata) = metadata
-        {
-            let file = file.with_extension("metadata.json");
-            fs::write(&file, serde_json::to_string_pretty(metadata)?)
-                .map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_ir(&self, ir: Option<&str>, file: &Path) -> Result<(), SolcError> {
-        if self.ir
-            && let Some(ir) = ir
-        {
-            let file = file.with_extension("ir");
-            fs::write(&file, ir).map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_ir_optimized(
-        &self,
-        ir_optimized: Option<&str>,
-        file: &Path,
-    ) -> Result<(), SolcError> {
-        if self.ir_optimized
-            && let Some(ir_optimized) = ir_optimized
-        {
-            let file = file.with_extension("iropt");
-            fs::write(&file, ir_optimized).map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_ewasm(&self, ewasm: Option<&Ewasm>, file: &Path) -> Result<(), SolcError> {
-        if self.ewasm
-            && let Some(ewasm) = ewasm
-        {
-            let file = file.with_extension("ewasm");
-            fs::write(&file, serde_json::to_vec_pretty(ewasm)?)
-                .map_err(|err| SolcError::io(err, file))?;
-        }
-        Ok(())
-    }
-
-    fn process_assembly(&self, asm: Option<&str>, file: &Path) -> Result<(), SolcError> {
-        if self.assembly
-            && let Some(asm) = asm
-        {
-            let file = file.with_extension("asm");
-            fs::write(&file, asm).map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_legacy_assembly(
-        &self,
-        asm: Option<serde_json::Value>,
-        file: &Path,
-    ) -> Result<(), SolcError> {
-        if self.legacy_assembly
-            && let Some(legacy_asm) = asm
-        {
-            let file = file.with_extension("legacyAssembly.json");
-            fs::write(&file, format!("{legacy_asm}")).map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_generated_sources(
-        &self,
-        generated_sources: Option<&Vec<GeneratedSource>>,
-        file: &Path,
-    ) -> Result<(), SolcError> {
-        if self.generated_sources
-            && let Some(generated_sources) = generated_sources
-        {
-            let file = file.with_extension("gensources");
-            fs::write(&file, serde_json::to_vec_pretty(generated_sources)?)
-                .map_err(|err| SolcError::io(err, file))?;
-        }
-        Ok(())
-    }
-
-    fn process_source_map(&self, source_map: Option<&str>, file: &Path) -> Result<(), SolcError> {
-        if self.source_map
-            && let Some(source_map) = source_map
-        {
-            let file = file.with_extension("sourcemap");
-            fs::write(&file, source_map).map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_bytecode(
-        &self,
-        bytecode: Option<&BytecodeObject>,
-        file: &Path,
-    ) -> Result<(), SolcError> {
-        if self.bytecode
-            && let Some(bytecode) = bytecode
-        {
-            let file = file.with_extension("bin");
-            fs::write(&file, bytecode.to_unprefixed_string().as_bytes())
-                .map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
-    fn process_deployed_bytecode(
-        &self,
-        deployed: Option<&BytecodeObject>,
-        file: &Path,
-    ) -> Result<(), SolcError> {
-        if self.deployed_bytecode
-            && let Some(deployed) = deployed
-        {
-            let file = file.with_extension("deployed-bin");
-            fs::write(&file, deployed.to_unprefixed_string().as_bytes())
-                .map_err(|err| SolcError::io(err, file))?
-        }
-        Ok(())
-    }
-
     /// Write the set values as separate files
     pub fn write_extras(&self, contract: &Contract, file: &Path) -> Result<(), SolcError> {
-        self.process_abi(contract.abi.as_ref(), file)?;
-        self.process_metadata(contract.metadata.as_ref().map(|m| &m.metadata), file)?;
-        self.process_ir(contract.ir.as_deref(), file)?;
-        self.process_ir_optimized(contract.ir_optimized.as_deref(), file)?;
-        self.process_ewasm(contract.ewasm.as_ref(), file)?;
-
         let evm = contract.evm.as_ref();
-        self.process_assembly(evm.and_then(|evm| evm.assembly.as_deref()), file)?;
-        self.process_legacy_assembly(evm.and_then(|evm| evm.legacy_assembly.clone()), file)?;
-
         let bytecode = evm.and_then(|evm| evm.bytecode.as_ref());
-        self.process_generated_sources(bytecode.map(|b| &b.generated_sources), file)?;
-
-        let deployed_bytecode = evm.and_then(|evm| evm.deployed_bytecode.as_ref());
-        self.process_source_map(bytecode.and_then(|b| b.source_map.as_deref()), file)?;
-        self.process_bytecode(bytecode.map(|b| &b.object), file)?;
-        self.process_deployed_bytecode(
-            deployed_bytecode.and_then(|d| d.bytecode.as_ref()).map(|b| &b.object),
+        self.write_files(
             file,
-        )?;
-
-        Ok(())
+            ExtraFiles {
+                abi: contract.abi.as_ref(),
+                metadata: contract.metadata.as_ref().map(|m| &m.metadata),
+                ir: contract.ir.as_deref(),
+                ir_optimized: contract.ir_optimized.as_deref(),
+                ewasm: contract.ewasm.as_ref(),
+                assembly: evm.and_then(|evm| evm.assembly.as_deref()),
+                legacy_assembly: evm.and_then(|evm| evm.legacy_assembly.as_ref()),
+                generated_sources: bytecode.map(|b| &b.generated_sources),
+                source_map: bytecode.and_then(|b| b.source_map.as_deref()),
+                bytecode: bytecode.map(|b| &b.object),
+                deployed_bytecode: evm
+                    .and_then(|evm| evm.deployed_bytecode.as_ref())
+                    .and_then(|d| d.bytecode.as_ref())
+                    .map(|b| &b.object),
+            },
+        )
     }
+
+    /// Writes each enabled file that has contents.
+    fn write_files<'a>(&self, file: &Path, contents: ExtraFiles<'a>) -> Result<(), SolcError> {
+        let ExtraFiles {
+            abi,
+            metadata,
+            ir,
+            ir_optimized,
+            ewasm,
+            assembly,
+            legacy_assembly,
+            generated_sources,
+            source_map,
+            bytecode,
+            deployed_bytecode,
+        } = contents;
+        let unprefixed = |object: &'a BytecodeObject| Ok(object.to_unprefixed_string());
+        write_extra(self.abi, abi, file, "abi.json", to_pretty_json)?;
+        write_extra(self.metadata, metadata, file, "metadata.json", to_pretty_json)?;
+        write_extra(self.ir, ir, file, "ir", Ok)?;
+        write_extra(self.ir_optimized, ir_optimized, file, "iropt", Ok)?;
+        write_extra(self.ewasm, ewasm, file, "ewasm", to_pretty_json)?;
+        write_extra(self.assembly, assembly, file, "asm", Ok)?;
+        write_extra(self.legacy_assembly, legacy_assembly, file, "legacyAssembly.json", |asm| {
+            Ok(asm.to_string())
+        })?;
+        write_extra(self.generated_sources, generated_sources, file, "gensources", to_pretty_json)?;
+        write_extra(self.source_map, source_map, file, "sourcemap", Ok)?;
+        write_extra(self.bytecode, bytecode, file, "bin", unprefixed)?;
+        write_extra(self.deployed_bytecode, deployed_bytecode, file, "deployed-bin", unprefixed)
+    }
+}
+
+/// The contents of the files that [`ExtraOutputFiles`] can write.
+struct ExtraFiles<'a> {
+    abi: Option<&'a JsonAbi>,
+    metadata: Option<&'a Metadata>,
+    ir: Option<&'a str>,
+    ir_optimized: Option<&'a str>,
+    ewasm: Option<&'a Ewasm>,
+    assembly: Option<&'a str>,
+    legacy_assembly: Option<&'a serde_json::Value>,
+    generated_sources: Option<&'a Vec<GeneratedSource>>,
+    source_map: Option<&'a str>,
+    bytecode: Option<&'a BytecodeObject>,
+    deployed_bytecode: Option<&'a BytecodeObject>,
+}
+
+/// Writes `value` next to `file` with the given extension if `enabled`.
+fn write_extra<T, C: AsRef<str>>(
+    enabled: bool,
+    value: Option<T>,
+    file: &Path,
+    extension: &str,
+    contents: impl FnOnce(T) -> Result<C, SolcError>,
+) -> Result<(), SolcError> {
+    if enabled && let Some(value) = value {
+        let file = file.with_extension(extension);
+        fs::write(&file, contents(value)?.as_ref()).map_err(|err| SolcError::io(err, file))?;
+    }
+    Ok(())
+}
+
+fn to_pretty_json(value: &impl Serialize) -> Result<String, SolcError> {
+    Ok(serde_json::to_string_pretty(value)?)
 }
 
 #[cfg(test)]

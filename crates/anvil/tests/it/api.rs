@@ -2,12 +2,11 @@
 
 use crate::{
     abi::{Multicall, SimpleStorage, VendingMachine},
-    utils::{connect_pubsub_with_wallet, http_provider, http_provider_with_signer},
+    utils::{
+        connect_pubsub_with_wallet, http_provider, http_provider_with_signer, zero_blob_sidecar,
+    },
 };
-use alloy_consensus::{
-    BlobTransactionSidecar, SidecarBuilder, SignableTransaction, SimpleCoder, Transaction,
-    TxEip1559,
-};
+use alloy_consensus::{SignableTransaction, Transaction, TxEip1559};
 use alloy_network::{
     AnyRpcHeader, EthereumWallet, ReceiptResponse, TransactionBuilder, TransactionBuilder4844,
     TxSignerSync,
@@ -43,6 +42,7 @@ use anvil::{
 };
 use foundry_common::provider::RetryProviderWithSigner;
 use futures::join;
+use serde_json::json;
 use std::{
     sync::{Arc, Mutex, mpsc},
     time::Duration,
@@ -160,6 +160,9 @@ async fn can_get_node_info() {
     let network_id = api.network_id().unwrap().unwrap();
     assert_eq!(network_id, CHAIN_ID.to_string());
     assert_eq!(provider.get_net_version().await.unwrap(), CHAIN_ID);
+
+    let peer_count = provider.raw_request::<_, String>("net_peerCount".into(), ()).await.unwrap();
+    assert_eq!(peer_count, "0x0");
 }
 
 /// Sends `value` from the first to the second dev account with a signing provider, waits for the
@@ -1308,12 +1311,6 @@ async fn test_fill_transaction_fills_nonce() {
     assert_eq!(filled.tx.nonce(), 1);
 }
 
-fn dummy_blob_sidecar() -> BlobTransactionSidecar {
-    let mut builder = SidecarBuilder::<SimpleCoder>::new();
-    builder.ingest(b"dummy blob");
-    builder.build().unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fill_transaction_eip4844_blob_fee() {
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
@@ -1323,7 +1320,7 @@ async fn test_fill_transaction_eip4844_blob_fee() {
 
     // EIP-4844 blob transaction with sidecar but no blob fee
     let mut tx_req = TransactionRequest::default().with_from(from).with_to(Address::random());
-    tx_req.sidecar = Some(dummy_blob_sidecar().into());
+    tx_req.sidecar = Some(zero_blob_sidecar(1).into());
     tx_req.transaction_type = Some(3); // EIP-4844
 
     let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
@@ -1350,7 +1347,7 @@ async fn test_fill_transaction_eip4844_preserves_blob_fee() {
         .with_from(from)
         .with_to(Address::random())
         .with_max_fee_per_blob_gas(provided_blob_fee);
-    tx_req.sidecar = Some(dummy_blob_sidecar().into());
+    tx_req.sidecar = Some(zero_blob_sidecar(1).into());
     tx_req.transaction_type = Some(3); // EIP-4844
 
     let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
@@ -1505,38 +1502,70 @@ impl PrecompileFactory for GatePrecompile {
     }
 }
 
-// A long `eth_call` must not hold up requests on other connections while it runs.
+// A long call must not hold up requests on other connections while it runs.
 #[test]
 fn long_call_does_not_block_other_requests() {
-    let entered = Arc::new(Notify::new());
-    let (release, release_rx) = mpsc::channel::<()>();
-    let gate =
-        GatePrecompile { entered: Arc::clone(&entered), release: Arc::new(Mutex::new(release_rx)) };
-    // With a single worker, a call that runs on it stalls the node's I/O until it returns.
-    let node_rt =
-        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let (_api, handle) = node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
+    let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
+    let mut tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        gas_limit: 21_000,
+        max_fee_per_gas: 20_000_000_000,
+        to: GATE_PRECOMPILE.into(),
+        ..Default::default()
+    };
+    let signature = NodeConfig::test().signer_accounts[0].sign_transaction_sync(&mut tx).unwrap();
+    let mut raw_tx = Vec::new();
+    tx.into_signed(signature).eip2718_encode(&mut raw_tx);
+    let requests = [
+        ("eth_call", json!([call, "latest"])),
+        ("eth_createAccessList", json!([call, "latest"])),
+        ("debug_traceCall", json!([call, "latest"])),
+        ("trace_call", json!([call, ["trace"], "latest"])),
+        ("trace_callMany", json!([[[call, ["trace"]]], "latest"])),
+        ("trace_rawTransaction", json!([Bytes::from(raw_tx), ["trace"], "latest"])),
+    ];
+    let rt = tokio::runtime::Runtime::new().unwrap();
 
-    let (chain_id, call) = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let provider = handle.http_provider();
-        let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
-        let call =
-            tokio::spawn(async move { provider.call(call.into()).block(BlockId::latest()).await });
+    for (method, params) in requests {
+        let entered = Arc::new(Notify::new());
+        let (release, release_rx) = mpsc::channel::<()>();
+        let gate = GatePrecompile {
+            entered: Arc::clone(&entered),
+            release: Arc::new(Mutex::new(release_rx)),
+        };
+        // With a single worker, a call that runs on it stalls the node's I/O until it returns.
+        let node_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, handle) =
+            node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
 
-        tokio::time::timeout(Duration::from_secs(10), entered.notified())
-            .await
-            .expect("eth_call did not reach the EVM");
-        let chain_id =
-            tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
-                .await;
-        // Dropping the sender releases this and any later entry, also when the test panics.
-        drop(release);
-        (chain_id, tokio::time::timeout(Duration::from_secs(10), call).await)
-    });
+        let (chain_id, response) = rt.block_on(async {
+            let provider = handle.http_provider();
+            let response = tokio::spawn(async move {
+                provider.raw_request::<_, serde_json::Value>(method.into(), params).await
+            });
 
-    chain_id.expect("eth_chainId waited for the eth_call").unwrap();
-    assert_eq!(
-        call.expect("eth_call did not return after release").unwrap().unwrap(),
-        Bytes::new()
-    );
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{method} did not reach the EVM"));
+            let chain_id =
+                tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
+                    .await;
+            // Dropping the sender releases this and any later entry, also when the test panics.
+            drop(release);
+            (chain_id, tokio::time::timeout(Duration::from_secs(10), response).await)
+        });
+
+        chain_id.unwrap_or_else(|_| panic!("eth_chainId waited for the {method}")).unwrap();
+        let response = response
+            .unwrap_or_else(|_| panic!("{method} did not return after release"))
+            .unwrap()
+            .unwrap();
+        if method == "eth_call" {
+            assert_eq!(response, "0x");
+        }
+    }
 }

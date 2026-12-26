@@ -3,12 +3,14 @@ use super::{
     call_overrides::CallOverrideOpts,
     fetch_code_via_rpc, print_raw_line,
     run::{
-        block_num_hash, call_tracer_frame, fetch_contracts_bytecode_from_trace, trace_addresses,
+        block_num_hash, call_frame_trace_result, call_tracer_frame,
+        fetch_contracts_bytecode_from_trace, remote_trace_context, trace_addresses,
+        trace_requirements,
     },
 };
 use crate::{
-    debug::{ensure_remote_trace_context_unchanged, handle_traces, resolve_remote_trace_hardfork},
-    rpc_trace::{call_frame_to_arena, call_tracer_config},
+    debug::{ensure_remote_trace_context_unchanged, handle_traces},
+    rpc_trace::call_tracer_config,
     tempo,
     traces::TraceKind,
     tx::{CastTxBuilder, SenderKind, read_only_sender},
@@ -29,7 +31,7 @@ use evm2::EvmFeatures;
 use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{ChainValueParser, RpcOpts, TracingArgs, TransactionOpts},
-    utils::{TraceResult, get_provider, load_config_from_provider, parse_ether_value},
+    utils::{TraceResult, get_chain, get_provider, load_config_from_provider, parse_ether_value},
 };
 use foundry_common::{
     abi::{encode_function_args, get_func},
@@ -39,7 +41,7 @@ use foundry_common::{
 };
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{
-    Chain, Config, TracingConfig,
+    Chain, Config, FoundryHardfork, TracingConfig,
     figment::{
         self, Metadata, Profile,
         value::{Dict, Map},
@@ -52,7 +54,6 @@ use foundry_evm::{
     },
     executors::{Executor, ExecutorBuilder, TracingExecutor},
     opts::EvmOpts,
-    traces::{InternalTraceMode, SparsedTraceArena, TraceContext, TraceRequirements},
 };
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_wallets::{BrowserWalletOpts, WalletOpts};
@@ -133,12 +134,12 @@ pub struct CallArgs {
     /// This is a call-tree view: nested calls, value, gas, emitted logs and revert data. It does
     /// not provide the opcode / struct-log level detail of a local `--trace` / `--debug` run.
     ///
-    /// The local-execution-only trace flags (`--debug`, `--decode-internal`, `--evm-version`) do
-    /// not apply, since the trace comes from the node rather than a local run.
+    /// The local-execution-only trace flags (`--debug`, `--decode-internal`, `--evm-version`,
+    /// `--hardfork`) do not apply, since the trace comes from the node rather than a local run.
     #[arg(
         long = "debug-trace-call",
         default_value_t = false,
-        conflicts_with_all = ["trace", "debug", "decode_internal", "evm_version"]
+        conflicts_with_all = ["trace", "debug", "decode_internal", "evm_version", "hardfork"]
     )]
     debug_trace_call: bool,
 
@@ -154,6 +155,13 @@ pub struct CallArgs {
     /// Can only be used with `--trace`.
     #[arg(long, requires = "trace")]
     evm_version: Option<EvmVersion>,
+
+    /// The hardfork to execute the call with, instead of the one active at the block.
+    /// Can only be used with `--trace`.
+    ///
+    /// Network-specific hardforks must be namespaced, for example `tempo:T5`.
+    #[arg(long, value_name = "HARDFORK", requires = "trace", conflicts_with = "evm_version")]
+    hardfork: Option<FoundryHardfork>,
 
     /// The block height to query at.
     ///
@@ -285,6 +293,7 @@ impl CallArgs {
             return Ok(());
         };
         evm_opts.infer_network_from_fork().await?;
+        super::validate_hardfork_network(self.hardfork, evm_opts.networks)?;
         if self.chain.is_none()
             && let Some(chain_id) = evm_opts.env.chain_id
         {
@@ -432,9 +441,7 @@ impl CallArgs {
             ..
         } = self;
 
-        if let Some(data) = data {
-            sig = Some(data);
-        }
+        sig = data.or(sig);
 
         let provider = ProviderBuilder::<FEN::Network>::from_config(&config)?.build()?;
         let endpoint_identity =
@@ -442,10 +449,7 @@ impl CallArgs {
         let sender = match auth_sender {
             Some(sender) => sender,
             None => {
-                let chain_id = match config.chain {
-                    Some(chain) => chain.id(),
-                    None => provider.get_chain_id().await?,
-                };
+                let chain_id = get_chain(config.chain, &provider).await?.id();
                 read_only_sender::<FEN::Network>(&browser, wallet.clone(), &tx, chain_id).await?.0
             }
         };
@@ -547,7 +551,6 @@ impl CallArgs {
                 fetched_block.as_ref().map(|block| block.header().hash()),
             )?;
             let block_time_override = block_overrides.as_ref().and_then(|overrides| overrides.time);
-            let mut call_options = call_tracer_options();
             // A contract that only exists through a `--override-code` entry has no on-chain
             // code to fetch for local-artifact matching, so remember the override code before
             // handing the overrides to `debug_traceCall`.
@@ -561,12 +564,11 @@ impl CallArgs {
             }
 
             // Honour the same state / block overrides as the local `--trace` path.
-            if let Some(state_overrides) = state_overrides {
-                call_options = call_options.with_state_overrides(state_overrides);
-            }
-            if let Some(block_overrides) = block_overrides {
-                call_options = call_options.with_block_overrides(block_overrides);
-            }
+            let call_options = GethDebugTracingCallOptions {
+                state_overrides,
+                block_overrides,
+                ..call_tracer_options()
+            };
 
             let frame = call_tracer_frame(
                 provider.debug_trace_call(tx, block, call_options).await,
@@ -575,18 +577,12 @@ impl CallArgs {
                 "the requested block; use an archive endpoint, or target a more recent block with `--block`",
             )?;
 
-            let arena = SparsedTraceArena {
-                arena: call_frame_to_arena(&frame, None),
-                ignored: Default::default(),
-                diagnostics: Default::default(),
-                transient_storage: Default::default(),
-                debug_steps: None,
-            };
-            let result = TraceResult {
-                success: frame.error.is_none() && frame.revert_reason.is_none(),
-                traces: Some(vec![(TraceKind::Execution, arena)]),
-                gas_used: frame.gas_used.saturating_to(),
-            };
+            let result = call_frame_trace_result(
+                &frame,
+                None,
+                frame.error.is_none() && frame.revert_reason.is_none(),
+                frame.gas_used.saturating_to(),
+            );
 
             // Local-artifact labeling matches deployed runtime bytecode against the
             // project artifacts. There is no local executor on this path, so fetch the code
@@ -605,13 +601,8 @@ impl CallArgs {
             let final_endpoint_identity = evm_opts.fork_endpoint_identity().await?;
             ensure_remote_trace_context_unchanged(&endpoint_identity, &final_endpoint_identity)?;
 
-            // The remote node executed this trace, so its reported family is authoritative for
-            // decoding even when the caller selected a compatible local EVM implementation.
-            let chain = alloy_chains::Chain::from_id(endpoint_identity.source_chain_id);
             let block_timestamp = block_time_override
                 .or_else(|| fetched_block.as_ref().map(|block| block.header().timestamp()));
-            let resolved_hardfork =
-                resolve_remote_trace_hardfork(config.hardfork, &endpoint_identity, block_timestamp);
             if let Some(resolved_block) = resolved_canonical_block {
                 let canonical_block =
                     provider.get_block_by_number(resolved_block.number.into()).await?;
@@ -623,14 +614,7 @@ impl CallArgs {
             return handle_traces(
                 result,
                 &config,
-                {
-                    let context = TraceContext::new(
-                        chain,
-                        endpoint_identity.network_profile,
-                        resolved_hardfork,
-                    );
-                    context.with_hardfork(context.decoding_hardfork(&config))
-                },
+                remote_trace_context(&config, &endpoint_identity, block_timestamp),
                 &contracts_bytecode,
                 &tracing,
                 with_local_artifacts,
@@ -689,19 +673,9 @@ impl CallArgs {
             fork.extend_precompile_labels(&mut config);
             let context = fork.context();
 
-            let trace_requirements = TraceRequirements::none()
-                .with_calls(true)
-                .with_debug_recording(debug)
-                .with_decode_internal(if tracing.decode_internal {
-                    InternalTraceMode::Full
-                } else {
-                    InternalTraceMode::None
-                })
-                .with_state_changes(tracing.verbosity > 4)
-                .with_state_diff_all_steps(shell::is_json());
             let mut executor = fork.into_executor(
                 executor_builder,
-                trace_requirements,
+                trace_requirements(debug, &tracing),
                 create2_deployer,
                 state_overrides,
             )?;
@@ -778,7 +752,7 @@ impl CallArgs {
                 }
             };
 
-            let contracts_bytecode = fetch_contracts_bytecode_from_trace(&executor, &trace)?;
+            let contracts_bytecode = fetch_contracts_bytecode_from_trace(&executor, &trace);
             return handle_traces(
                 trace,
                 &config,
@@ -791,13 +765,11 @@ impl CallArgs {
             .await;
         }
 
-        let mut call = provider
+        let call = provider
             .call(tx.clone())
             .block(block.unwrap_or_default())
-            .with_block_overrides_opt(block_overrides);
-        if let Some(state_override) = state_overrides {
-            call = call.overrides(state_override)
-        }
+            .with_block_overrides_opt(block_overrides)
+            .overrides_opt(state_overrides);
 
         let res = match call.await {
             Ok(res) => res,
@@ -854,7 +826,11 @@ impl CallArgs {
         if response == "0x"
             && !delegate
             && let Some(contract_address) = tx.to()
-            && provider.get_code_at(contract_address).await?.is_empty()
+            && provider
+                .get_code_at(contract_address)
+                .block_id(block.unwrap_or_default())
+                .await
+                .is_ok_and(|code| code.is_empty())
         {
             sh_warn!("Contract code is empty")?;
         }
@@ -917,28 +893,23 @@ impl CallArgs {
         let tx_opts = TransactionOpts { tempo: Default::default(), ..self.tx };
         tx_opts.apply::<Ethereum>(&mut call_request, legacy);
 
-        let block_param = self
-            .block
-            .map(|b| serde_json::to_value(b).unwrap_or(serde_json::json!("latest")))
-            .unwrap_or(serde_json::json!("latest"));
+        let block = self.block.unwrap_or_else(BlockId::latest);
 
         // `--debug-trace-call` fetches a callTracer trace of the call instead of executing it,
         // so the curl payload must target `debug_traceCall` with the same third param as the
         // non-curl path: the tracer options plus any state / block overrides, so the printed
         // request traces the same state as the command it represents.
         let (method, params) = if self.debug_trace_call {
-            let mut call_options = call_tracer_options();
-            if let Some(state_overrides) = self.overrides.get_state_overrides()? {
-                call_options = call_options.with_state_overrides(state_overrides);
-            }
-            if let Some(block_overrides) = self.overrides.get_block_overrides()? {
-                call_options = call_options.with_block_overrides(block_overrides);
-            }
-            ("debug_traceCall", serde_json::json!([call_request, block_param, call_options]))
+            let call_options = GethDebugTracingCallOptions {
+                state_overrides: self.overrides.get_state_overrides()?,
+                block_overrides: self.overrides.get_block_overrides()?,
+                ..call_tracer_options()
+            };
+            ("debug_traceCall", serde_json::json!([call_request, block, call_options]))
         } else {
             // Serialize like the provider path so state and block overrides keep their positions.
             let params = EthCallParams::<Ethereum>::new(call_request)
-                .with_block(self.block.unwrap_or_else(BlockId::latest))
+                .with_block(block)
                 .with_overrides_opt(self.overrides.get_state_overrides()?)
                 .with_block_overrides_opt(self.overrides.get_block_overrides()?);
             ("eth_call", serde_json::to_value(params)?)
@@ -1011,6 +982,9 @@ impl figment::Provider for CallArgs {
     fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
         let mut map = Map::new();
 
+        if let Some(hardfork) = self.hardfork {
+            map.insert("hardfork".into(), figment::value::Value::serialize(hardfork)?);
+        }
         if let Some(evm_version) = self.evm_version {
             map.insert("evm_version".into(), figment::value::Value::serialize(evm_version)?);
         }

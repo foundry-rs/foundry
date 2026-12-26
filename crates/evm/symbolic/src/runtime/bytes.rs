@@ -195,15 +195,8 @@ impl SymBytes {
         offset: &SymExpr,
         delta: usize,
     ) -> SymExpr {
-        let mut result = SymExpr::zero(cx);
-        for candidate in (delta..self.len()).rev() {
-            let candidate_offset = candidate - delta;
-            let candidate_expr = SymExpr::constant(cx, U256::from(candidate_offset));
-            let condition = SymBoolExpr::eq(cx, offset.clone(), candidate_expr);
-            let byte = self.byte(cx, candidate);
-            result = SymExpr::ite(cx, condition, byte, result);
-        }
-        result
+        let offsets = offset.possible_values(0..self.len().saturating_sub(delta));
+        offset.select_value(cx, offsets, |cx, offset| self.byte(cx, offset + delta))
     }
 
     pub(crate) fn slice_concrete(&self, cx: &mut SymCx, offset: usize, len: usize) -> Self {
@@ -238,8 +231,10 @@ impl SymBytes {
                 Self::exprs(cx, bytes)
             }
             SymBytesKind::Word(word) if offset == 0 && len == 32 => Self::word(cx, word.clone()),
+            // A read past the end of the slice must not see the bytes that follow it.
             SymBytesKind::Slice { bytes, offset: base_offset, .. }
-                if let Some(offset) = concrete_offset(base_offset, offset) =>
+                if len <= self_len - offset
+                    && let Some(offset) = concrete_offset(base_offset, offset) =>
             {
                 bytes.slice_concrete(cx, offset, len)
             }

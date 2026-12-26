@@ -1,11 +1,12 @@
 //! Implementations of [`Utilities`](spec::Group::Utilities) cheatcodes.
 
 use crate::{
-    Cheatcode, CheatcodesCore, CheatcodesExecutor, CheatsCtxt, Result, Vm::*, evm::touch_account,
+    Cheatcode, CheatcodesCore, CheatcodesExecutor, CheatsConfig, CheatsCtxt, Result, Vm::*,
+    evm::touch_account,
 };
 use alloy_dyn_abi::{DynSolType, DynSolValue, Resolver, TypedData, eip712_parser::EncodeType};
 use alloy_ens::namehash;
-use alloy_primitives::{B64, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap};
+use alloy_primitives::{Address, B64, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap};
 use alloy_rlp::{Encodable, decode_exact};
 use alloy_sol_types::SolValue;
 use foundry_common::{TYPE_BINDING_PREFIX, fs};
@@ -14,7 +15,7 @@ use foundry_evm_core::{constants::DEFAULT_CREATE2_DEPLOYER, evm::FoundryEvmNetwo
 use foundry_evm_fuzz::strategies::BoundMutator;
 use proptest::prelude::Strategy;
 use rand::{Rng, RngCore, seq::SliceRandom};
-use std::path::PathBuf;
+use std::path::Path;
 
 /// Contains locations of traces ignored via cheatcodes.
 ///
@@ -105,50 +106,76 @@ impl Cheatcode for bound_1Call {
 
 impl Cheatcode for randomUint_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
-        random_uint(state, None, None)
+        if let Some(value) = state.replayed_random::<U256>(|_| true) {
+            return value;
+        }
+        Ok(random_value(state, DynSolType::Uint(256)))
     }
 }
 
 impl Cheatcode for randomUint_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { min, max } = *self;
-        random_uint(state, None, Some((min, max)))
+        ensure!(min <= max, "min must be less than or equal to max");
+        if let Some(value) = state.replayed_random::<U256>(|value| (min..=max).contains(value)) {
+            return value;
+        }
+        let exclusive_modulo = max - min;
+        let mut random_number: U256 = state.rng().random();
+        if exclusive_modulo != U256::MAX {
+            let inclusive_modulo = exclusive_modulo + U256::ONE;
+            random_number %= inclusive_modulo;
+        }
+        random_number += min;
+        Ok(random_number.abi_encode())
     }
 }
 
 impl Cheatcode for randomUint_2Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { bits } = *self;
-        random_uint(state, Some(bits), None)
+        let bits = random_bits(bits)?;
+        if let Some(value) = state.replayed_random::<U256>(|value| value.bit_len() <= bits) {
+            return value;
+        }
+        Ok(random_value(state, DynSolType::Uint(bits)))
     }
 }
 
 impl Cheatcode for randomAddressCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
-        Ok(DynSolType::Address
-            .value_strategy()
-            .new_tree(state.test_runner())
-            .unwrap()
-            .current()
-            .abi_encode())
+        if let Some(value) = state.replayed_random::<Address>(|_| true) {
+            return value;
+        }
+        Ok(random_value(state, DynSolType::Address))
     }
 }
 
 impl Cheatcode for randomInt_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
-        random_int(state, None)
+        if let Some(value) = state.replayed_random::<I256>(|_| true) {
+            return value;
+        }
+        Ok(random_value(state, DynSolType::Int(256)))
     }
 }
 
 impl Cheatcode for randomInt_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { bits } = *self;
-        random_int(state, Some(bits))
+        let bits = random_bits(bits)?;
+        if let Some(value) = state.replayed_random::<I256>(|value| value.bits() as usize <= bits) {
+            return value;
+        }
+        Ok(random_value(state, DynSolType::Int(bits)))
     }
 }
 
 impl Cheatcode for randomBoolCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<bool>(|_| true) {
+            return value;
+        }
         let rand_bool: bool = state.rng().random();
         Ok(rand_bool.abi_encode())
     }
@@ -159,6 +186,9 @@ impl Cheatcode for randomBytesCall {
         let Self { len } = *self;
         let len = usize::try_from(len)
             .map_err(|_| fmt_err!("bytes length cannot exceed {}", usize::MAX))?;
+        if let Some(value) = state.replayed_random::<Bytes>(|bytes| bytes.len() == len) {
+            return value;
+        }
         let mut bytes = vec![0u8; len];
         state.rng().fill_bytes(&mut bytes);
         Ok(bytes.abi_encode())
@@ -167,6 +197,9 @@ impl Cheatcode for randomBytesCall {
 
 impl Cheatcode for randomBytes4Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<B32>(|_| true) {
+            return value;
+        }
         let rand_u32 = state.rng().next_u32();
         Ok(B32::from(rand_u32).abi_encode())
     }
@@ -174,6 +207,9 @@ impl Cheatcode for randomBytes4Call {
 
 impl Cheatcode for randomBytes8Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        if let Some(value) = state.replayed_random::<B64>(|_| true) {
+            return value;
+        }
         let rand_u64 = state.rng().next_u64();
         Ok(B64::from(rand_u64).abi_encode())
     }
@@ -263,7 +299,7 @@ impl Cheatcode for copyStorageCall {
             "target address cannot have arbitrary storage"
         );
 
-        let slots = ccx.db().lifecycle().loaded_storage(ccx.evm.state(), from);
+        let slots = ccx.loaded_storage(from);
         let state = ccx.evm.state_mut();
         state.account(from)?.warm();
         touch_account(state, *to)?;
@@ -316,61 +352,24 @@ impl Cheatcode for setSeedCall {
     }
 }
 
-fn random_uint(
-    state: &mut CheatcodesCore,
-    bits: Option<U256>,
-    bounds: Option<(U256, U256)>,
-) -> Result {
-    if let Some(bits) = bits {
-        let bits = usize::try_from(bits)
-            .ok()
-            .filter(|bits| *bits <= 256)
-            .ok_or_else(|| fmt_err!("number of bits cannot exceed 256"))?;
-        return Ok(DynSolValue::type_strategy(&DynSolType::Uint(bits))
-            .new_tree(state.test_runner())
-            .unwrap()
-            .current()
-            .abi_encode());
-    }
-
-    if let Some((min, max)) = bounds {
-        ensure!(min <= max, "min must be less than or equal to max");
-        let exclusive_modulo = max - min;
-        let mut random_number: U256 = state.rng().random();
-        if exclusive_modulo != U256::MAX {
-            let inclusive_modulo = exclusive_modulo + U256::ONE;
-            random_number %= inclusive_modulo;
-        }
-        random_number += min;
-        return Ok(random_number.abi_encode());
-    }
-
-    Ok(DynSolType::Uint(256)
-        .value_strategy()
-        .new_tree(state.test_runner())
-        .unwrap()
-        .current()
-        .abi_encode())
+/// Draws an ABI-encoded random value of type `ty`.
+fn random_value(state: &mut CheatcodesCore, ty: DynSolType) -> Vec<u8> {
+    DynSolValue::type_strategy(&ty).new_tree(state.test_runner()).unwrap().current().abi_encode()
 }
 
-fn random_int(state: &mut CheatcodesCore, bits: Option<U256>) -> Result {
-    let bits = bits.unwrap_or(U256::from(256));
-    let bits = usize::try_from(bits)
+/// Returns the bit width of a random integer.
+fn random_bits(bits: U256) -> Result<usize> {
+    usize::try_from(bits)
         .ok()
         .filter(|bits| *bits <= 256)
-        .ok_or_else(|| fmt_err!("number of bits cannot exceed 256"))?;
-    Ok(DynSolValue::type_strategy(&DynSolType::Int(bits))
-        .new_tree(state.test_runner())
-        .unwrap()
-        .current()
-        .abi_encode())
+        .ok_or_else(|| fmt_err!("number of bits cannot exceed 256"))
 }
 
 impl Cheatcode for eip712HashType_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { typeNameOrDefinition } = self;
 
-        let type_def = get_canonical_type_def(typeNameOrDefinition, state, None)?;
+        let type_def = get_canonical_type_def(typeNameOrDefinition, state)?;
 
         Ok(keccak256(type_def.as_bytes()).to_vec())
     }
@@ -380,8 +379,7 @@ impl Cheatcode for eip712HashType_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { bindingsPath, typeName } = self;
 
-        let path = state.config.ensure_path_allowed(bindingsPath, FsAccessKind::Read)?;
-        let type_def = get_type_def_from_bindings(typeName, path, &state.config.root)?;
+        let type_def = get_type_def_from_bindings(typeName, bindingsPath, &state.config)?;
 
         Ok(keccak256(type_def.as_bytes()).to_vec())
     }
@@ -391,7 +389,7 @@ impl Cheatcode for eip712HashStruct_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { typeNameOrDefinition, abiEncodedData } = self;
 
-        let type_def = get_canonical_type_def(typeNameOrDefinition, state, None)?;
+        let type_def = get_canonical_type_def(typeNameOrDefinition, state)?;
         let primary = &type_def[..type_def.find('(').unwrap_or(type_def.len())];
 
         get_struct_hash(primary, &type_def, abiEncodedData)
@@ -402,8 +400,7 @@ impl Cheatcode for eip712HashStruct_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { bindingsPath, typeName, abiEncodedData } = self;
 
-        let path = state.config.ensure_path_allowed(bindingsPath, FsAccessKind::Read)?;
-        let type_def = get_type_def_from_bindings(typeName, path, &state.config.root)?;
+        let type_def = get_type_def_from_bindings(typeName, bindingsPath, &state.config)?;
 
         get_struct_hash(typeName, &type_def, abiEncodedData)
     }
@@ -421,27 +418,26 @@ impl Cheatcode for eip712HashTypedDataCall {
 
 /// Returns EIP-712 canonical type definition from the provided string type representation or type
 /// name. If type name provided, then it looks up bindings from file generated by `forge bind-json`.
-fn get_canonical_type_def(
-    name_or_def: &String,
-    state: &mut CheatcodesCore,
-    path: Option<PathBuf>,
-) -> Result<String> {
+fn get_canonical_type_def(name_or_def: &String, state: &mut CheatcodesCore) -> Result<String> {
     let type_def = if name_or_def.contains('(') {
         // If the input contains '(', it must be the type definition.
         EncodeType::parse(name_or_def).and_then(|parsed| parsed.canonicalize())?
     } else {
         // Otherwise, it must be the type name.
-        let path = path.as_ref().unwrap_or(&state.config.bind_json_path);
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Read)?;
-        get_type_def_from_bindings(name_or_def, path, &state.config.root)?
+        get_type_def_from_bindings(name_or_def, &state.config.bind_json_path, &state.config)?
     };
 
     Ok(type_def)
 }
 
-/// Returns the EIP-712 type definition from the bindings in the provided path.
-/// Assumes that read validation for the path has already been checked.
-fn get_type_def_from_bindings(name: &String, path: PathBuf, root: &PathBuf) -> Result<String> {
+/// Returns the EIP-712 type definition from the bindings in the provided path, if it may be read.
+fn get_type_def_from_bindings(
+    name: &String,
+    path: impl AsRef<Path>,
+    config: &CheatsConfig,
+) -> Result<String> {
+    let path = config.ensure_path_allowed(path, FsAccessKind::Read)?;
+    let root = &config.root;
     let content = fs::read_to_string(&path)?;
 
     let type_defs: HashMap<&str, &str> = content

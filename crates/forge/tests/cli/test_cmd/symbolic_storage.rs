@@ -1494,8 +1494,8 @@ contract SymbolicEqualKeys {
         assert(x == y);
     }
 
-    // Each refinement round is a solver query: the proof needs two, so a budget of four stops it.
-    /// forge-config: default.symbolic.max_solver_queries = 4
+    // Each refinement round is a solver query: the proof needs two, so a budget of three stops it.
+    /// forge-config: default.symbolic.max_solver_queries = 3
     function checkIndirectEqualKeysQueryBudget(uint256 a, uint256 b) public view {
         checkIndirectEqualKeys(a, b);
     }
@@ -1532,7 +1532,7 @@ Ran 10 tests for test/SymbolicEqualKeys.t.sol:SymbolicEqualKeys
 [PASS] checkConstantVsSymbolicKey(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkDistinctKeysReplay(uint256,uint256) ([METRICS])
 [PASS] checkIndirectEqualKeys(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (4)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (3)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertToState(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertedCall(uint256,uint256) ([METRICS])
 [PASS] checkSenderKey(uint256,uint256) ([METRICS])
@@ -2134,7 +2134,7 @@ Encountered 3 failing tests in test/SymbolicSLoadUnwrittenMapping.t.sol:Symbolic
 
 Encountered a total of 3 failing tests, 1 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 3 failed tests
+Tip: Run `forge test --symbolic --rerun` to retry only the 3 failed tests
 
 "#]]);
 }
@@ -3861,6 +3861,138 @@ Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The search for the preimage of a constant slot does not finish with this many literals. It is
+// only needed next to a symbolic key that may name a nested entry, and never for the slot of
+// OpenZeppelin's `ReentrancyGuard`.
+#[forgetest_init]
+fn symbolic_constant_slots_past_search_budget(prj: _, cmd: _) {
+    add_literals(&prj, "ManyLiterals", 700);
+    prj.add_test(
+        "SymbolicConstantSlots.t.sol",
+        r#"
+contract Vault {
+    mapping(address => uint256) public balances;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    // The namespace root `openzeppelin.storage.ReentrancyGuard`.
+    bytes32 private constant GUARD_SLOT =
+        0x9b779b17422d0df92223018b32b4d1fa46e071723d6817e2486d003becc55f00;
+    bytes32 private constant FEE_SLOT =
+        0x5555555555555555555555555555555555555555555555555555555555555555;
+
+    modifier nonReentrant() {
+        bytes32 slot = GUARD_SLOT;
+        uint256 entered;
+        assembly {
+            entered := sload(slot)
+        }
+        require(entered != 2);
+        assembly {
+            sstore(slot, 2)
+        }
+        _;
+        assembly {
+            sstore(slot, 1)
+        }
+    }
+
+    function deposit(address to, uint256 amount) external nonReentrant {
+        balances[to] = amount;
+    }
+
+    function approve(address owner, address spender, uint256 amount) external nonReentrant {
+        allowance[owner][spender] = amount;
+    }
+
+    function depositWithFee(address to, uint256 amount) external {
+        uint256 fee;
+        bytes32 slot = FEE_SLOT;
+        assembly {
+            sstore(slot, 3)
+        }
+        balances[to] = amount;
+        assembly {
+            fee := sload(slot)
+        }
+        balances[to] -= fee;
+    }
+
+    function approveWithFee(address owner, address spender, uint256 amount) external {
+        uint256 fee;
+        bytes32 slot = FEE_SLOT;
+        assembly {
+            sstore(slot, 3)
+        }
+        allowance[owner][spender] = amount;
+        assembly {
+            fee := sload(slot)
+        }
+        allowance[owner][spender] -= fee;
+    }
+}
+
+interface Vm {
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract SymbolicConstantSlots {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    Vault vault = new Vault();
+
+    function checkGuard(address to, uint256 amount) public {
+        vault.deposit(to, amount);
+        assert(vault.balances(to) == amount);
+    }
+
+    function checkGuardNextToNestedEntry(address owner, address spender, uint256 amount) public {
+        vault.approve(owner, spender, amount);
+        assert(vault.allowance(owner, spender) == amount);
+    }
+
+    function checkOtherConstant(address to, uint256 amount) public {
+        if (amount < 3) return;
+        vault.depositWithFee(to, amount);
+        assert(vault.balances(to) == amount - 3);
+    }
+
+    // The entry may be the constant slot, as far as the unfinished search can tell.
+    function checkOtherConstantNextToNestedEntry(address owner, address spender, uint256 amount) public {
+        if (amount < 3) return;
+        vault.approveWithFee(owner, spender, amount);
+        assert(vault.allowance(owner, spender) == amount - 3);
+    }
+
+    // The search starts in a cheatcode call that forks on its slot and runs again for each slot.
+    function checkOtherConstantBeforeForkedLoad(address owner, address spender, uint256 x) public {
+        Vault created = new Vault();
+        created.depositWithFee(address(this), 3);
+        uint256 slot;
+        assembly {
+            slot := eq(x, 7)
+        }
+        vm.load(address(created), bytes32(slot));
+        assert(created.allowance(owner, spender) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicConstantSlots"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 5 tests for test/SymbolicConstantSlots.t.sol:SymbolicConstantSlots
+[PASS] checkGuard(address,uint256) ([METRICS])
+[PASS] checkGuardNextToNestedEntry(address,address,uint256) ([METRICS])
+[PASS] checkOtherConstant(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot search incomplete] checkOtherConstantBeforeForkedLoad(address,address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot search incomplete] checkOtherConstantNextToNestedEntry(address,address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+}
+
 // A diamond-style root compared with a written three-level mapping is searched against every pair
 // of candidate keys. With a few hundred keys, as an unoptimized ERC721 has, that search completes
 // within the root budget, kept apart from the budget of constant slots, so the diamond entry
@@ -4444,4 +4576,40 @@ contract SymbolicZeroInitFixedSlots is Test {
 "#]]
         .unordered(),
     );
+}
+
+// Each entry of the mapping is a choice between all entries written before it, so the conditions
+// and words of its zero check share most of their parts.
+#[forgetest_init]
+fn symbolic_checks_zero_of_entry_after_many_moves(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMappingMoves.t.sol",
+        r#"
+contract SymbolicMappingMoves {
+    mapping(uint256 => uint256) values;
+
+    function checkClearsMovedEntry(
+        uint256[24] calldata to,
+        uint256[24] calldata from,
+        uint256 key
+    ) public {
+        for (uint256 i; i < 24; ++i) {
+            values[to[i]] = values[from[i]];
+        }
+        if (values[key] != 0) {
+            values[key] = 0;
+        }
+        assert(values[key] == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicMappingMoves"))).success().stdout_eq(str![
+        [r#"
+...
+[PASS] checkClearsMovedEntry(uint256[24],uint256[24],uint256) ([METRICS])
+...
+"#]
+    ]);
 }

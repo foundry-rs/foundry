@@ -1277,6 +1277,82 @@ contract SymbolicSquaringChain {
 "#]]);
 }
 
+// Each round uses the previous word twice, so the word gains a few nodes but doubles in size as a
+// tree. Building, masking, shifting and comparing it must visit each node once; walking the tree
+// took hours, mostly outside the solver, where no timeout applies.
+#[forgetest_init]
+fn symbolic_shared_operands_stay_linear(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSharedOperands.t.sol",
+        r#"
+contract SymbolicSharedOperands {
+    mapping(uint256 => uint256) values;
+
+    function smear(uint256 a, uint256 b) internal pure returns (uint256 h) {
+        for (uint256 i; i < 40; ++i) {
+            h = (h | (a >> i)) | (h | (b << i));
+        }
+    }
+
+    function checkMappingKey(uint256 x, uint256 y, uint256 z) external {
+        uint256 key = x;
+        for (uint256 i; i < 40; ++i) {
+            key |= key ^ y;
+        }
+        values[key] = 1;
+        values[z] = 2;
+        assert(values[key] != 0);
+    }
+
+    function checkMaskedOr(uint256 a, uint256 b) external pure {
+        assert(smear(a, b) & 0xff <= 0xff);
+    }
+
+    function checkMax(uint256 x, uint256 y) external pure {
+        uint256 max = x;
+        for (uint256 i; i < 40; ++i) {
+            assembly {
+                max := xor(max, mul(xor(max, y), lt(max, y)))
+            }
+        }
+        assert(max >= y);
+    }
+
+    function checkShiftedOr(uint256 a, uint256 b) external pure {
+        assert(smear(a, b) >> 200 < 1 << 56);
+    }
+
+    function checkSlices(uint256 a) external pure {
+        uint256 h;
+        for (uint256 i; i < 40; ++i) {
+            h = (h | (a & (1 << i))) | (h | (a & (1 << (i + 41))));
+        }
+        assert(h <= a);
+    }
+
+    function checkZeroOr(uint256 a, uint256 b) external pure {
+        if (smear(a, b) == 0) assert(a == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSharedOperands"))).success().stdout_eq(
+        str![[r#"
+...
+Ran 6 tests for test/SymbolicSharedOperands.t.sol:SymbolicSharedOperands
+[PASS] checkMappingKey(uint256,uint256,uint256) ([METRICS])
+[PASS] checkMaskedOr(uint256,uint256) ([METRICS])
+[PASS] checkMax(uint256,uint256) ([METRICS])
+[PASS] checkShiftedOr(uint256,uint256) ([METRICS])
+[PASS] checkSlices(uint256) ([METRICS])
+[PASS] checkZeroOr(uint256,uint256) ([METRICS])
+Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
 // Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
 // solver normalizer applies `n <= 1`, those bytes collapse to `((p >> 8) << 8) | p`, which is `p`.
 // Folding it lets reads resolve against writes at `p`; without the fold this check issues 35 SMT
@@ -1347,6 +1423,216 @@ contract SymbolicLengthArrayCopy is Test {
     .stdout_eq(str![[r#"
 ...
 [FAIL: assertion failed: [] != [0]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkArrayEq(uint8) ([METRICS])
+...
+"#]]);
+}
+
+// A read at a symbolic offset selects only among the positions that the offset can equal, such as
+// every 32nd byte between the bounds of an array index. Selecting among all bytes overflows the
+// stack for the large arrays, and the lookups and the structs take minutes or time out.
+#[forgetest_init]
+fn symbolic_memory_reads_select_matching_positions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMemoryRead.t.sol",
+        r#"
+contract SymbolicMemoryRead {
+    struct Order {
+        uint256 id;
+        uint256 price;
+        uint256 amount;
+    }
+
+    function checkLargeArray(uint256 i) public pure {
+        uint256[] memory a = new uint256[](8192);
+        a[4096] = 1;
+        if (i < 8192) assert(a[i] != 2);
+    }
+
+    function checkLargeArrayElement(uint256 i) public pure {
+        uint256[] memory a = new uint256[](8192);
+        a[4096] = 1;
+        if (i < 8192) assert(a[i] != 1);
+    }
+
+    function checkMemoryLookups(uint8[4][6] calldata indices, uint8[4] calldata start) public pure {
+        uint256[4] memory values;
+        for (uint256 i; i < 4; ++i) values[i] = start[i];
+        for (uint256 round; round < 6; ++round) {
+            uint256[4] memory next;
+            for (uint256 i; i < 4; ++i) next[i] = values[indices[round][i] & 3];
+            values = next;
+        }
+        assert(values[0] < 256);
+    }
+
+    function checkCalldataLookups(uint8[3][8] calldata next, uint256 row) public pure {
+        uint256 first = next[row & 7][1];
+        if (row & 7 == 5) assert(first == next[5][1]);
+        for (uint256 i; i < 6; ++i) row = next[row & 7][1];
+        assert(row < 256);
+    }
+
+    function checkStructs(uint256 i, uint256 price) public pure {
+        Order[] memory orders = new Order[](4);
+        for (uint256 n; n < 4; ++n) orders[n] = Order(n, n + 1, n + 2);
+        if (i < 4) {
+            assert(orders[i].id == i && orders[i].price == i + 1);
+            orders[i].price = price;
+            assert(orders[i].price == price && orders[i].amount == i + 2);
+        }
+    }
+
+    // The last write stores a zero, which hides the words that earlier writes stored there.
+    function checkSymbolicWrites(uint8[4] calldata order) public pure {
+        uint256[4] memory ranks;
+        for (uint256 i; i < 4; ++i) ranks[order[i] & 3] = 3 - i;
+        for (uint256 i; i < 4; ++i) assert(ranks[order[i] & 3] <= 3 - i);
+        if (order[2] & 3 == 1 && order[3] & 3 == 2) assert(ranks[1] == 1 && ranks[2] == 0);
+        if (order[3] & 3 == order[0] & 3) assert(ranks[order[0] & 3] == 0);
+    }
+
+    // Both branches load at the same offset, each between its own bounds and next to nonzero words.
+    function checkBounds(uint256 i, uint256 word) public pure {
+        uint256[4] memory a = [1, word, ~word, 4];
+        uint256 value;
+        if (i < 2) value = a[i];
+        else if (i < 4) value = a[i];
+        else return;
+        assert(value == (i == 0 ? 1 : i == 1 ? word : i == 2 ? ~word : 4));
+    }
+
+    // The last load reaches past all writes and expands memory.
+    function checkUnaligned(uint256 i, uint256 word) public pure {
+        if (i < 1 || i > 2) return;
+        uint256 aligned;
+        uint256 unaligned;
+        uint256 size;
+        assembly {
+            mstore(0x80, not(0))
+            mstore(0xa0, word)
+            mstore(0xc0, not(word))
+            mstore(0xe0, not(0))
+            let offset := add(0x80, shl(5, i))
+            aligned := mload(and(add(offset, 31), not(31)))
+            unaligned := mload(add(offset, 4))
+            pop(mload(add(offset, 0x44)))
+            size := msize()
+        }
+        uint256 expected = i == 1 ? word : ~word;
+        assert(aligned == expected);
+        assert(unaligned == (expected << 32 | (i == 1 ? ~word : type(uint256).max) >> 224));
+        assert(size == 0x100 + 32 * i);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicMemoryRead")).assert_failure().stdout_eq(str![[r#"
+...
+[PASS] checkBounds(uint256,uint256) ([..])
+[PASS] checkCalldataLookups(uint8[3][8],uint256) ([..] smt: 0, [..])
+[PASS] checkLargeArray(uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[4096]] checkLargeArrayElement(uint256) ([..])
+[PASS] checkMemoryLookups(uint8[4][6],uint8[4]) ([..] smt: 0, [..])
+[PASS] checkStructs(uint256,uint256) ([..])
+[PASS] checkSymbolicWrites(uint8[4]) ([..] smt: 0, [..])
+[PASS] checkUnaligned(uint256,uint256) ([..])
+...
+"#]]);
+}
+
+// Copies to and from a symbolic offset consider only the positions that the path allows. After an
+// allocation of symbolic size every new object is at a symbolic offset. When such a copy may have
+// changed the free memory pointer or a length before it, `checkConcat` takes minutes.
+#[forgetest_init]
+fn symbolic_memory_copies_select_matching_positions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMemoryCopy.t.sol",
+        r#"
+contract SymbolicMemoryCopy {
+    function checkEncode(uint256 n, uint256 x) public pure {
+        if (n > 64) return;
+        bytes memory filler = new bytes(n);
+        assert(keccak256(abi.encode(x, n)) == keccak256(abi.encode(x, filler.length)));
+        (uint256 a, uint256 b) = abi.decode(abi.encode(x, ~x), (uint256, uint256));
+        assert(a == x && b == ~x);
+    }
+
+    function checkReturnData(bytes calldata data, uint256 n) public view {
+        if (n > data.length) return;
+        for (uint256 i; i < 3; ++i) {
+            (bool ok, bytes memory output) = address(4).staticcall(data[:n]);
+            assert(ok && output.length == n);
+        }
+    }
+
+    function checkConcat(uint256 n, uint256 x) public pure {
+        if (n > 64) return;
+        for (uint256 i; i < 4; ++i) {
+            bytes memory joined = bytes.concat(new bytes(n), bytes32(x));
+            assert(joined.length == n + 32);
+        }
+    }
+
+    // Each kind of copy may or may not reach the byte at 0xa0.
+    function checkOverlap(uint256 at, uint256 size, uint256 kind) public view {
+        if (at > 33 || size > 33) return;
+        bytes memory source = new bytes(33);
+        uint256 actual;
+        assembly {
+            switch kind
+            case 0 { calldatacopy(add(source, 0x20), 4, 33) }
+            case 1 { codecopy(add(source, 0x20), 0, 33) }
+            default { mcopy(add(source, 0x20), 0x40, 33) }
+            mstore(0xe0, not(0))
+            mstore(0x100, not(0))
+            let to := add(0xe0, at)
+            switch kind
+            case 0 { calldatacopy(to, 4, size) }
+            case 1 { codecopy(to, 0, size) }
+            case 2 { mcopy(to, 0x40, size) }
+            default { pop(staticcall(gas(), 4, 0x40, size, to, size)) }
+            actual := byte(0, mload(0x100))
+        }
+        bool copied = at <= 32 && 32 - at < size;
+        assert(actual == (copied ? uint8(source[32 - at]) : 0xff));
+    }
+
+    // An empty copy to the end of the address space does not bring back the word at zero.
+    function checkEmptyCopy(uint256 to, uint256 size, uint256 cleared, uint256 at) public pure {
+        if (size > 33 || cleared > 32 || at > 0x100) return;
+        uint256 word;
+        assembly {
+            mstore(0, not(0))
+            if or(iszero(size), lt(to, 0x100)) { calldatacopy(or(to, 0x80), 4, size) }
+            calldatacopy(0, calldatasize(), cleared)
+            word := mload(at)
+        }
+        if (size == 0 && cleared == 32 && at == 0) assert(word == 0);
+    }
+
+    function checkOverlapFails(uint256 at, uint256 size) public pure {
+        if (at > 32 || size > 1) return;
+        uint256 word;
+        assembly {
+            mstore(0xa0, not(0))
+            calldatacopy(add(0x80, at), 4, size)
+            word := mload(0xa0)
+        }
+        assert(word == type(uint256).max);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicMemoryCopy")).assert_failure().stdout_eq(str![[r#"
+...
+[PASS] checkConcat(uint256,uint256) ([..])
+[PASS] checkEmptyCopy(uint256,uint256,uint256,uint256) ([..])
+[PASS] checkEncode(uint256,uint256) ([..] smt: 0, [..])
+[PASS] checkOverlap(uint256,uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[32, 1]] checkOverlapFails(uint256,uint256) ([..])
+[PASS] checkReturnData(bytes,uint256) ([..] smt: 0, [..])
 ...
 "#]]);
 }

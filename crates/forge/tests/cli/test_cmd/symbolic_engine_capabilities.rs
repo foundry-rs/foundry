@@ -1148,6 +1148,49 @@ Suite result: ok. 8 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Each round of the loop adds a lower bound for `n` to the path, and only the last one matters. The
+// time per query must not grow with the number of rounds.
+#[forgetest_init]
+fn symbolic_long_input_bounded_loop(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLongLoop.t.sol",
+        r#"
+contract SymbolicLongLoop {
+    function twice(uint256 n) internal pure returns (uint256 sum) {
+        for (uint256 i; i < n; ++i) sum += 2;
+    }
+
+    /// forge-config: default.symbolic.max_depth = 100000
+    function checkTwice(uint256 n) public pure {
+        if (n > 600) return;
+        assert(twice(n) == 2 * n);
+    }
+
+    /// forge-config: default.symbolic.max_depth = 100000
+    function checkTwiceFails(uint256 n) public pure {
+        if (n > 600) return;
+        assert(twice(n) != 1100);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicLongLoop"))
+        .assert_with(&[
+            ("[SENDER]", r"(?:sender=|addr=(?:\[[^\]]+\])?)0x[0-9a-fA-F]{40}"),
+            ("[CALLDATA]", r"calldata=0x[0-9a-fA-F]+"),
+        ])
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLongLoop.t.sol:SymbolicLongLoop
+[PASS] checkTwice(uint256) (paths: 602, queries: 603, smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] args=[550]] checkTwiceFails(uint256) ([..] smt: 0, [..])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Paths that leave a pure loop through its exit are merged.
 #[forgetest_init]
 fn loop_exit_merge(prj: _, cmd: _) {
@@ -1386,13 +1429,13 @@ contract SymbolicLoopPaths {
 ...
 Ran 10 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
 [PASS] checkBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBuggyBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [PASS] checkChunksAtMostThree(uint64,uint64,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChunksNeverThree(uint64,uint64,uint256) ([METRICS])
 [PASS] checkCoefficientFits(uint256,uint64,uint64) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountDown(uint16,uint16) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedWordUnreachable(uint256,uint64,uint64) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkScaleNeverFour(uint256,uint64,uint64) ([METRICS])
 Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
