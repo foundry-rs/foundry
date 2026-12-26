@@ -314,9 +314,15 @@ Current modeling notes:
   incomplete results with an explanatory reason.
 - Symbolic `KECCAK256` supports common Solidity storage patterns; arbitrary
   symbolic hashing may require heuristics and can make a run incomplete.
+- From Amsterdam onward each ether transfer between two accounts emits a
+  `Transfer` log (EIP-7708), which `vm.recordLogs`, `vm.expectEmit`, and
+  `forge equivalence` observe. A transfer of no ether emits none, so where a
+  test observes the log, a call, create, or self-destruct that may move no ether
+  forks. As in Forge, a mocked call moves ether without a log.
 - `SELFDESTRUCT` follows the active fork. Before Cancun it deletes the account;
   from Cancun onward it only deletes contracts created in the same top-level
-  symbolic transaction, otherwise it transfers balance and halts while
+  symbolic transaction, which from Amsterdam onward keep the ether that they
+  still hold (EIP-8246), otherwise it transfers balance and halts while
   preserving code and storage. Cancun beneficiaries must resolve to concrete
   addresses; unresolved symbolic beneficiaries report incomplete, except in
   `forge equivalence`.
@@ -1310,6 +1316,7 @@ Known incomplete, bounded, or approximate surfaces include:
 |---|---|
 | Call depth limit | Calls and creates beyond the 1024 call depth limit fail, as on a node. As in concrete `forge test`, the depth counts from the first frame of the current transaction: under isolation, a `CALL` or `CREATE` from the test, handler, or invariant frame starts a new one, while any other call or create stays in the current transaction. A `vm.deployCode` constructor always starts a fresh depth budget. Reaching the limit nests 1024 frames, which needs a larger `--symbolic-max-depth` than the default. Concrete replay with the default gas limit runs out of gas first, so a counterexample that depends on reaching the limit can fail replay and report incomplete. |
 | Gas-dependent behavior | The engine does not use gas to prove properties, except precompile costs as described under Precompiles. A raw `GAS` / `gasleft()` value is tolerated only as the direct gas operand to a CALL-family opcode and is not used to model gas availability. Explicit or computed CALL-family gas caps report incomplete, including the caps emitted by Solidity `send` and `transfer`. Branches on observed gas may be explored through local solver witnesses, but they never produce counterexamples: arithmetic, call targets/values, calldata/returndata, memory/log offsets or sizes, `expectCall` gas matching, or counterexample models derived from observed gas report incomplete. Non-observable gas metering helpers are accepted as no-ops; observable gas read/snapshot helpers such as `lastCallGas`, `lastFrameGas`, `snapshotGasLastCall`, `snapshotGasLastFrame`, and `stopSnapshotGas` report incomplete and should not be used as symbolic properties. A counterexample whose concrete replay runs out of gas, including at the `SSTORE` stipend check or while paying for memory, did not replay the modeled failure and reports incomplete, unless a soft assertion failed first or the modeled failure is a memory access beyond `memory_limit` that the replay runs out of gas paying for at the same instruction. |
+| Ether transfer logs | From Amsterdam onward, where its log is observed, an ether transfer reports incomplete if its pranked sender may be a target that the run has not seen yet, if `vm.deployCode` sends a symbolic value that may be zero, or if `vm.expectEmit` forbids the log or matches it only for some inputs. |
 | EIP-2935 history | On Prague and later, `vm.roll` and `vm.setBlockhash` write the history contract's storage as Forge does, and reverts undo the writes. A local `vm.etch` that replaces the history contract clears its ring as Forge does. Reads of that storage after a `vm.roll` whose old or new block number the path does not fix, or after such a `vm.etch` with symbolic code or over a ring slot written at a symbolic key, report incomplete. |
 | `SELFDESTRUCT` | Pre-Cancun deletion is modeled. Cancun/EIP-6780 is modeled for concrete beneficiaries: contracts created in the current top-level symbolic transaction are deleted, while existing contracts transfer balance and halt without deleting code or storage. Unresolved symbolic Cancun beneficiaries report incomplete, except in `forge equivalence`. |
 | Symbolic account/code queries | `BALANCE`, `EXTCODESIZE`, `EXTCODEHASH`, and `EXTCODECOPY` on symbolic addresses are scoped to the engine's known symbolic/overlay/code-cache candidates plus the documented empty-account fallback. They do not prove quantified properties over every possible fork/backend account. In `forge equivalence`, each state-changing call into unknown code may change an unknown account's code, unless it already has some or is `msg.sender` or `tx.origin`, and its balance. |

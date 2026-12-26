@@ -450,8 +450,17 @@ impl<'sess> State<'sess, '_> {
         if self.inline_config.is_disabled(span) && self.copied.is_some_and(|c| c.contains(span)) {
             return true;
         }
-        let cursor_span = self.cursor.span(span.hi());
+        let mut cursor_span = self.cursor.span(span.hi());
         if self.inline_config.is_disabled(cursor_span) {
+            // A hardbreak indents the line that the copy starts. Skip the source indent before the
+            // span, or each run adds it to the printed one. A line break is not part of the indent:
+            // it is a blank line of the source and stays.
+            if self.is_bol_after_hardbreak()
+                && let Some(snip) = self.snippet(cursor_span)
+            {
+                let ws_len = snip.len() - snip.trim_start_matches([' ', '\t']).len();
+                cursor_span = cursor_span.with_lo(cursor_span.lo() + BytePos(ws_len as u32));
+            }
             self.print_span_cold(cursor_span);
             return true;
         }
@@ -1625,7 +1634,11 @@ fn style_doc_comment(style: DocCommentStyle, mut cmnt: Comment) -> Comment {
                     continue;
                 }
 
-                // Convert ' * {content}' to '/// {content}'
+                // Convert ' * {content}' to '/// {content}'. solc ends a line comment at any
+                // Unicode line terminator, not only at `\r` and `\n`, so print the ones inside the
+                // content as spaces.
+                let line =
+                    line.replace(['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
                 let trimmed = line.trim_start();
                 if let Some(content) = trimmed.strip_prefix('*') {
                     new_lines.push(format!("///{content}"));
@@ -1638,7 +1651,11 @@ fn style_doc_comment(style: DocCommentStyle, mut cmnt: Comment) -> Comment {
             cmnt.kind = ast::CommentKind::Line;
             cmnt
         }
-        DocCommentStyle::Block if cmnt.kind == ast::CommentKind::Line => {
+        // A line that contains `*/` would end the block early, so its group keeps the line style.
+        DocCommentStyle::Block
+            if cmnt.kind == ast::CommentKind::Line
+                && !cmnt.lines.iter().any(|line| line.contains("*/")) =>
+        {
             let mut new_lines = vec!["/**".to_string()];
 
             for line in &cmnt.lines {
