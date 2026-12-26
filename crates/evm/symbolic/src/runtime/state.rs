@@ -699,6 +699,9 @@ pub(crate) struct PathState {
     /// that set them.
     pub(crate) root_pranks: HashMap<Address, SymbolicPrank>,
     pub(crate) constraints: Vec<SymBoolExpr>,
+    /// Model of the constraints at the last feasibility check that found one. It satisfies one
+    /// side of the next branch, which then needs no solver query.
+    pub(crate) witness: Option<Arc<SymbolicModel>>,
     /// Conditions a counterexample model meets when it can, so that replay reproduces it.
     pub(crate) witness_preferences: Vec<SymBoolExpr>,
     pub(crate) next_symbol: usize,
@@ -820,6 +823,7 @@ impl PathState {
             prank: SymbolicPrank::default(),
             root_pranks: HashMap::default(),
             constraints: Vec::new(),
+            witness: None,
             witness_preferences: Vec::new(),
             next_symbol: 0,
             svm_returns: Vec::new(),
@@ -1334,6 +1338,7 @@ impl PathState {
 
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
         self.constraints = std::mem::take(&mut child.constraints);
+        self.witness = child.witness.take();
         self.witness_preferences = std::mem::take(&mut child.witness_preferences);
         self.next_symbol = child.next_symbol;
         self.svm_returns = std::mem::take(&mut child.svm_returns);

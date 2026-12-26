@@ -580,7 +580,7 @@ pub struct SymbolicStats {
     /// Number of concrete model requests requested by the executor.
     #[serde(default)]
     pub model_queries: usize,
-    /// Number of satisfiability checks served from the normalized cache.
+    /// Number of satisfiability checks served from the normalized cache or a model of the path.
     #[serde(default)]
     pub sat_cache_hits: usize,
     /// Number of model requests served from the normalized model cache.

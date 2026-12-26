@@ -1494,8 +1494,8 @@ contract SymbolicEqualKeys {
         assert(x == y);
     }
 
-    // Each refinement round is a solver query: the proof needs two, so a budget of four stops it.
-    /// forge-config: default.symbolic.max_solver_queries = 4
+    // Each refinement round is a solver query: the proof needs two, so a budget of three stops it.
+    /// forge-config: default.symbolic.max_solver_queries = 3
     function checkIndirectEqualKeysQueryBudget(uint256 a, uint256 b) public view {
         checkIndirectEqualKeys(a, b);
     }
@@ -1532,7 +1532,7 @@ Ran 10 tests for test/SymbolicEqualKeys.t.sol:SymbolicEqualKeys
 [PASS] checkConstantVsSymbolicKey(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkDistinctKeysReplay(uint256,uint256) ([METRICS])
 [PASS] checkIndirectEqualKeys(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (4)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (3)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertToState(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertedCall(uint256,uint256) ([METRICS])
 [PASS] checkSenderKey(uint256,uint256) ([METRICS])
