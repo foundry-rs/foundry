@@ -1671,8 +1671,8 @@ import "forge-std/Test.sol";
 contract LoopTarget {
     uint256[3] public values;
 
-    function incrementAll() external {
-        for (uint256 i; i < 3; ++i) ++values[i];
+    function incrementAll(uint256 skipped) external {
+        for (uint256 i; i < 3; ++i) if (i != skipped) ++values[i];
     }
 }
 
@@ -1699,8 +1699,8 @@ contract SymbolicInvariantLoopBound is Test {
 ...
 [FAIL: assertion failed: 6 >= 6]
 	[Sequence] (original: 2, shrunk: 2)
-		[SENDER] [SENDER] calldata=incrementAll() [ARGS]
-		[SENDER] [SENDER] calldata=incrementAll() [ARGS]
+		[SENDER] [SENDER] calldata=incrementAll(uint256) [ARGS]
+		[SENDER] [SENDER] calldata=incrementAll(uint256) [ARGS]
  invariant_sumBelowSix() ([METRICS])
 ...
 "#]],
@@ -1836,14 +1836,16 @@ import "forge-std/Test.sol";
 contract CoverageHandler is Test {
     uint256[] public values;
     uint256 iterations;
+    uint256 branches;
     bool initialized;
 
     function pushOne() external {
         values.push(1);
     }
 
-    function pushThree() external {
-        for (uint256 i; i < 3; ++i) values.push(1);
+    // Each iteration branches, as `symbolic.loop` bounds no other loops.
+    function pushThree(uint256 mask) external {
+        for (uint256 i; i < 3; ++i) if (mask >> i & 1 != 0) values.push(1);
     }
 
     function initialize() external {
@@ -1868,12 +1870,17 @@ contract CoverageHandler is Test {
         revert();
     }
 
-    function iterate() external view returns (uint256 total) {
-        for (uint256 i; i < iterations; ++i) total += i;
+    function iterate() external {
+        branch(iterations);
     }
 
-    function sum() external view returns (uint256 total) {
-        for (uint256 i; i < values.length; ++i) total += values[i];
+    function sum() external {
+        branch(values.length);
+    }
+
+    function branch(uint256 times) internal {
+        uint256 mask = vm.randomUint();
+        for (uint256 i; i < times; ++i) if (mask >> i & 1 != 0) ++branches;
     }
 }
 
@@ -1908,13 +1915,13 @@ contract CheckLoopCoverage is CoverageBase {
     // The state after `setUp` already exceeds the bound.
     /// forge-config: default.symbolic.invariant_depth = 0
     /// forge-config: default.symbolic.loop = 1
-    function invariant_initialCheckLoop() public view {
+    function invariant_initialCheckLoop() public {
         handler.sum();
     }
 
     // Only the state after two calls exceeds the bound.
     /// forge-config: default.symbolic.loop = 3
-    function invariant_laterCheckLoop() public view {
+    function invariant_laterCheckLoop() public {
         handler.sum();
     }
 }
@@ -1983,7 +1990,7 @@ contract ShorterRunCoverage is CoverageBase {
     /// forge-config: default.invariant.depth_mode = "random"
     function invariant_shorterRunLoop() public pure {}
 
-    function afterInvariant() public view {
+    function afterInvariant() public {
         handler.iterate();
     }
 }
@@ -2001,22 +2008,19 @@ contract RevertCoverage is CoverageBase {
 
     let output =
         cmd.args(symbolic_contract_json("Coverage")).assert_success().get_output().stdout.clone();
-    for name in [
-        "invariant_handlerLoop()",
-        "invariant_initialCheckLoop()",
-        "invariant_laterCheckLoop()",
-        "invariant_oneShotFinalCheck()",
-        "invariant_oneShotAfterInvariant()",
-        "invariant_deadEndAfterInvariant()",
-        "invariant_uncheckedDeadEnd()",
-        "invariant_shorterRunLoop()",
+    for (name, reason) in [
+        ("invariant_handlerLoop()", "symbolic loop bound exceeded (2)"),
+        ("invariant_initialCheckLoop()", "symbolic loop bound exceeded (1)"),
+        ("invariant_laterCheckLoop()", "symbolic loop bound exceeded (3)"),
+        ("invariant_shorterRunLoop()", "symbolic loop bound exceeded (2)"),
+        ("invariant_oneShotFinalCheck()", "no successful symbolic paths"),
+        ("invariant_oneShotAfterInvariant()", "no successful symbolic paths"),
+        ("invariant_deadEndAfterInvariant()", "no successful symbolic paths"),
+        ("invariant_uncheckedDeadEnd()", "no successful symbolic paths"),
     ] {
         let result = json_test_result(&output, name);
         assert_eq!(result["symbolic"]["status"], "incomplete", "{name}: {result}");
-        assert_eq!(
-            result["symbolic"]["incomplete"]["reason"], "no successful symbolic paths",
-            "{name}: {result}"
-        );
+        assert_eq!(result["symbolic"]["incomplete"]["reason"], reason, "{name}: {result}");
     }
     for name in [
         "invariant_oneShot()",
@@ -4256,6 +4260,58 @@ Warning: Counterexample artifact: [..]/invariant_broken[..]
 Warning: Counterexample artifact: [..]/original__invariant_broken[..]
 
 "#]]);
+}
+
+// The paths that the first call completed say nothing about the loop that the bound cuts in the
+// second call.
+#[forgetest_init]
+fn symbolic_invariant_loop_bound_reports_later_call(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+        config.symbolic.loop_bound = Some(2);
+    });
+
+    prj.add_test(
+        "SymbolicInvariantLoopBound.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SearchHandler {
+    uint256 calls;
+    bool public hit;
+
+    function search(uint256 x) external {
+        uint256 length = ++calls == 1 ? 2 : 3;
+        for (uint256 i; i < length; ++i) {
+            if (x == i) return;
+        }
+        if (calls == 2) hit = true;
+    }
+}
+
+contract SymbolicInvariantLoopBound is Test {
+    SearchHandler handler;
+
+    function setUp() public {
+        handler = new SearchHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_noHit() public view {
+        assertFalse(handler.hit());
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_noHit", true);
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(
+        result["symbolic"]["incomplete"]["reason"], "symbolic loop bound exceeded (2)",
+        "{result}"
+    );
 }
 
 /// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.

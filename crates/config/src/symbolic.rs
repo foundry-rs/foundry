@@ -230,12 +230,13 @@ pub struct SymbolicConfig {
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
-    /// Each backward jump, counted per loop and calling context, is taken at most this many times
-    /// on a path. The count starts over in each nested call and in each call of an invariant
-    /// sequence, including the invariant checks. Paths that would iterate further are dropped. A
-    /// `PASS` then covers only the explored iterations, and skipped iterations are not necessarily
-    /// reported as incomplete. When unset, loops are bounded only by `max_depth`. Setting it
-    /// disables the merged-loop-exit rerun described under `max_paths`.
+    /// Iterations are counted per loop and calling context, and the count starts over in each
+    /// nested call and in each call of an invariant sequence, including the invariant checks. Only
+    /// iterations in which the path forks count, so a loop with a constant number of iterations is
+    /// not bounded unless its body branches on symbolic values. Paths that would iterate further
+    /// are dropped, which makes the result incomplete if no path runs the code behind the loop.
+    /// Otherwise, a `PASS` covers only the explored iterations. When unset, loops are bounded only
+    /// by `max_depth`. Setting it disables the merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set.
@@ -324,12 +325,13 @@ pub struct SymbolicConfig {
     /// Generated calldata larger than this, and symbolic-size data copies above it during
     /// execution, are unsupported and make the result incomplete.
     pub max_calldata_bytes: u32,
-    /// Whether a symbolic call target may be an address other than a known contract.
+    /// Whether a symbolic call target may always be an address other than a known contract.
     ///
     /// Concrete call targets, and symbolic targets constrained to known deployed contracts or
-    /// active precompiles, are always supported. By default, a symbolic target that may be any
-    /// other address makes the result incomplete. When enabled, that case is modeled as a
-    /// successful call to an empty account with no code, including the value transfer for `CALL`;
+    /// active precompiles, are always supported. A symbolic target that may be any other address
+    /// is modeled as a successful call to an empty account with no code. By default, it makes the
+    /// result incomplete if the call sends value, a fork is active, or the chain is an Arbitrum
+    /// chain. When enabled, it is modeled there as well, including the value transfer for `CALL`;
     /// arbitrary unknown code is still not modeled.
     pub symbolic_call_targets: bool,
     /// Whether to print each SMT-LIB query to standard error before invoking the solver.
@@ -373,7 +375,7 @@ impl Default for SymbolicConfig {
             loop_bound: None,
             depth: None,
             width: None,
-            max_depth: 10_000,
+            max_depth: 100_000,
             max_paths: 1_024,
             invariant_depth: 10,
             exploration_order: SymbolicExplorationOrder::default(),
@@ -428,7 +430,7 @@ mod tests {
             "frontier_selectors": [],
             "solver": "z3",
             "timeout": 30,
-            "max_depth": 10000,
+            "max_depth": 100000,
             "max_paths": 1024,
             "invariant_depth": 10,
             "max_solver_queries": 10000,

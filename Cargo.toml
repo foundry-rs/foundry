@@ -253,6 +253,30 @@ axum.opt-level = 3
 # Keystores.
 scrypt.opt-level = 3
 
+# Allocator. Its build script compiles jemalloc itself at this level.
+tikv-jemalloc-sys.opt-level = 3
+tikv-jemallocator.opt-level = 3
+
+# Config loading.
+figment2.opt-level = 3
+heck.opt-level = 3
+
+# Mnemonic accounts.
+block-buffer.opt-level = 3
+coins-bip32.opt-level = 3
+coins-bip39.opt-level = 3
+crypto-bigint.opt-level = 3
+crypto-common.opt-level = 3
+digest.opt-level = 3
+elliptic-curve.opt-level = 3
+generic-array.opt-level = 3
+hmac.opt-level = 3
+hybrid-array.opt-level = 3
+k256.opt-level = 3
+pbkdf2.opt-level = 3
+primeorder.opt-level = 3
+subtle.opt-level = 3
+
 # Misc.
 hashbrown.opt-level = 3
 foldhash.opt-level = 3
@@ -262,6 +286,10 @@ regex.opt-level = 3
 regex-syntax.opt-level = 3
 regex-automata.opt-level = 3
 walkdir.opt-level = 3
+bytes.opt-level = 3
+memchr.opt-level = 3
+rustls-pki-types.opt-level = 3
+xxhash-rust.opt-level = 3
 
 # Override packages which aren't perf-sensitive for faster compilation speed and smaller binary size.
 [profile.release.package]

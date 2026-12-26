@@ -88,6 +88,9 @@ jobs:
       - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          # Reads from Depot's cache fail since v0.22.0, see https://github.com/apache/opendal/issues/8406
+          version: v0.21.0
 
       - name: Setup Foundry
         env:

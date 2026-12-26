@@ -28,6 +28,7 @@ impl SymbolicExecutor {
             equivalence: None,
             equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
+            cut_loops: Vec::new(),
             unwritten_storage_counterexample: None,
             unobserved_sender: None,
         }
@@ -51,6 +52,7 @@ impl SymbolicExecutor {
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
+        self.cut_loops.clear();
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
@@ -261,6 +263,15 @@ impl SymbolicExecutor {
 
     /// Returns any deferred incomplete reason.
     pub(super) fn deferred_incomplete(&self) -> Option<(SymbolicStopReason, String)> {
+        if self.deferred_incomplete.is_none()
+            && let Some(bound) = self.config.loop_bound
+            && !self.cut_loops.iter().all(CutLoop::is_covered)
+        {
+            return Some((
+                SymbolicStopReason::Stuck,
+                format!("symbolic loop bound exceeded ({bound})"),
+            ));
+        }
         Some(match self.deferred_incomplete? {
             DeferredIncomplete::Unsupported(reason) => (
                 SymbolicStopReason::Stuck,
@@ -426,6 +437,7 @@ impl SymbolicExecutor {
             }
 
             self.deferred_incomplete = None;
+            self.cut_loops.clear();
             result = match self.run_inner(&input, None, &mut completed_paths) {
                 Ok(result) => result,
                 Err(err) => return self.incomplete_with_paths(&err, completed_paths),
@@ -495,6 +507,7 @@ impl SymbolicExecutor {
                 break;
             }
             self.deferred_incomplete = None;
+            self.cut_loops.clear();
             self.nested_deferred_mode = mode;
             completed_paths = 0;
             explored_depth = 0;
@@ -673,7 +686,7 @@ impl SymbolicExecutor {
                 let outcome = match op {
                     Some(op) => {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
-                        self.step(
+                        self.bounded_step(
                             &input.executor,
                             &code,
                             &mut state,
@@ -702,6 +715,9 @@ impl SymbolicExecutor {
                     }
                     outcome => outcome,
                 };
+                if matches!(outcome, StepOutcome::Halt | StepOutcome::Revert) {
+                    state.loops.leave(matches!(outcome, StepOutcome::Halt));
+                }
                 match outcome {
                     StepOutcome::Continue => {}
                     StepOutcome::AssumeRejected | StepOutcome::Forked => break,
@@ -1388,9 +1404,11 @@ impl SymbolicExecutor {
     }
 
     pub(super) fn stats_with_paths(&self, paths: usize) -> SymbolicStats {
-        let mut stats = self.solver.stats();
-        stats.paths = paths;
-        stats
+        SymbolicStats {
+            paths,
+            used_default_length: self.cx.used_default_length,
+            ..self.solver.stats()
+        }
     }
 
     /// Returns the incomplete result for a run that `err` stopped after `paths` completed paths.
