@@ -238,8 +238,10 @@ impl SymBytes {
                 Self::exprs(cx, bytes)
             }
             SymBytesKind::Word(word) if offset == 0 && len == 32 => Self::word(cx, word.clone()),
+            // A read past the end of the slice must not see the bytes that follow it.
             SymBytesKind::Slice { bytes, offset: base_offset, .. }
-                if let Some(offset) = concrete_offset(base_offset, offset) =>
+                if len <= self_len - offset
+                    && let Some(offset) = concrete_offset(base_offset, offset) =>
             {
                 bytes.slice_concrete(cx, offset, len)
             }

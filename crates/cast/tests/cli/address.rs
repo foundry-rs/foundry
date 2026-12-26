@@ -88,6 +88,20 @@ contract InitCodeHash {
 }
 "#,
     );
+    // Dynamic test linking rewrites test contracts, so the hash must still use native bytecode.
+    prj.add_test(
+        "InitCodeHashFactory.t.sol",
+        r#"
+import {InitCodeHash} from "../src/InitCodeHash.sol";
+
+contract InitCodeHashFactory {
+    function make() external returns (InitCodeHash) {
+        return new InitCodeHash(1, address(this));
+    }
+}
+"#,
+    );
+    cmd.forge_fuse().arg("build").assert_success();
 
     let owner = Address::with_last_byte(1);
     let bytecode = cmd
@@ -144,6 +158,70 @@ contract InitCodeHash {
         .assert_json_stdout(format!(
             r#"{{"schema_version":1,"success":true,"data":"{expected}","errors":[],"warnings":[]}}"#
         ));
+
+    // The hash reuses the build cache.
+    cmd.forge_fuse().arg("build").assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+"#]]);
+
+    let factory = cmd
+        .forge_fuse()
+        .args(["inspect", "InitCodeHashFactory", "bytecode", "--no-dynamic-test-linking"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let expected = keccak256(hex::decode(factory.trim()).unwrap());
+    cmd.cast_fuse()
+        .current_dir(prj.root())
+        .args(["create2", "init-code-hash", "InitCodeHashFactory"])
+        .assert_success()
+        .stdout_eq(format!("{expected}\n"));
+
+    // Dynamic test linking keeps a cached script when an import changes only its implementation,
+    // which leaves the script's metadata hash stale, so the hash must use a native compile.
+    prj.add_script(
+        "InitCodeHashAdapter.s.sol",
+        r#"
+import {InitCodeHash} from "../src/InitCodeHash.sol";
+
+contract InitCodeHashAdapter {
+    function owner(InitCodeHash target) external view returns (address) {
+        return target.owner();
+    }
+}
+"#,
+    );
+    cmd.forge_fuse().arg("build").assert_success();
+    prj.add_source(
+        "InitCodeHash",
+        r#"
+contract InitCodeHash {
+    int256 public immutable value;
+    address public immutable owner;
+
+    constructor(int256 value_, address owner_) {
+        value = value_ + 1;
+        owner = owner_;
+    }
+}
+"#,
+    );
+    cmd.forge_fuse().arg("build").assert_success();
+    let hash = cmd
+        .cast_fuse()
+        .current_dir(prj.root())
+        .args(["create2", "init-code-hash", "InitCodeHashAdapter"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let adapter = cmd
+        .forge_fuse()
+        .args(["inspect", "InitCodeHashAdapter", "bytecode", "--no-dynamic-test-linking"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(hash.trim(), keccak256(hex::decode(adapter.trim()).unwrap()).to_string());
 }
 
 #[casttest]

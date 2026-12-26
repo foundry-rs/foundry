@@ -337,7 +337,7 @@ impl SymbolicExecutor {
         self.guard_memory_access(state, worklist, valid_access)
     }
 
-    fn apply_memory_access_guard(
+    pub(super) fn apply_memory_access_guard(
         &mut self,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
@@ -458,11 +458,21 @@ impl SymbolicExecutor {
             offset.clone(),
             size.clone(),
         );
+        // Only an empty range fits at an offset past the limit. The path then knows the size, so
+        // no copy computes the end of the range, which may not fit into a host word.
+        let past_limit = offset.as_const().is_some_and(|offset| {
+            !usize::try_from(offset)
+                .is_ok_and(|offset| expanded_memory_fits(offset, 1, memory_limit))
+        });
         let memory_limit = SymExpr::constant(&mut self.cx, U256::from(memory_limit));
         let local_fits = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ule, local_size, memory_limit);
         let nonzero_valid =
             SymBoolExpr::and(&mut self.cx, vec![size_fits, offset_fits, local_fits]);
-        let valid_access = SymBoolExpr::or(&mut self.cx, vec![zero_size, nonzero_valid]);
+        let valid_access = if past_limit {
+            zero_size
+        } else {
+            SymBoolExpr::or(&mut self.cx, vec![zero_size, nonzero_valid])
+        };
         let outcome = self.guard_memory_access(state, worklist, valid_access)?;
         if outcome.is_none() {
             state.memory.expand_range(&mut self.cx, offset.clone(), size.clone());
@@ -573,8 +583,11 @@ impl SymbolicExecutor {
                 } else {
                     decode_stack_immediate(immediate).map(|n| (0, n))
                 };
-                let Some((n, m)) = decoded else {
-                    return Ok(StepOutcome::ExceptionalHalt);
+                // The immediate gives the depth, so the stack check above does not cover it.
+                let height = state.stack.len();
+                let fits = |m| if op == opcode::DUPN { m <= height } else { m < height };
+                let Some((n, m)) = decoded.filter(|&(_, m)| fits(m)) else {
+                    return Ok(self.exceptional_halt(state));
                 };
                 if op == opcode::DUPN {
                     let value = state.stack.peek(m - 1)?.clone();
@@ -781,7 +794,7 @@ impl SymbolicExecutor {
                                 offset,
                                 max_size,
                             )?;
-                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes)?;
+                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     }
                 }
@@ -844,7 +857,7 @@ impl SymbolicExecutor {
                                 size,
                                 max_size,
                                 calldata,
-                            )?;
+                            );
                         }
                     },
                 }
@@ -896,7 +909,7 @@ impl SymbolicExecutor {
                         Some(0) => {}
                         Some(max_size) => {
                             let bytes = code.read_bytes_offset(&mut self.cx, offset, max_size);
-                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes)?;
+                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     },
                 }
@@ -906,12 +919,14 @@ impl SymbolicExecutor {
                 state.stack.push(size)?;
             }
             opcode::RETURNDATACOPY => {
+                // evm2 checks the return data range before memory expands, so the memory guard
+                // cannot drop an out-of-bounds copy as out of gas.
+                if let Some(outcome) = self.guard_returndata_copy_range(state, worklist)? {
+                    return Ok(outcome);
+                }
                 if let Some(outcome) =
                     self.guard_stack_memory_range(executor, state, worklist, 0, 2)?
                 {
-                    return Ok(outcome);
-                }
-                if let Some(outcome) = self.guard_returndata_copy_range(state, worklist)? {
                     return Ok(outcome);
                 }
                 let dest = state.stack.pop()?;
@@ -1271,7 +1286,7 @@ impl SymbolicExecutor {
                 let size = state.stack.pop()?;
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
-                        state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size)?;
+                        state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size);
                     }
                     Some(Err(_)) => return Ok(StepOutcome::Revert),
                     None => {
@@ -1284,7 +1299,7 @@ impl SymbolicExecutor {
                                 src,
                                 size,
                                 max_size,
-                            )?;
+                            );
                         }
                     }
                 }
@@ -1350,6 +1365,21 @@ impl SymbolicExecutor {
                     state.settle_fixed_addresses(&mut self.cx, executor)?;
                 }
                 let spec_id = executor.spec_id;
+                let deletes = spec_id < SpecId::CANCUN
+                    || state.world.was_created_in_current_transaction(state.address);
+                if self.equivalence.is_some() {
+                    let beneficiary = state.stack.pop()?;
+                    state.world.equivalence_selfdestruct(
+                        &mut self.cx,
+                        executor,
+                        state.address,
+                        &beneficiary,
+                        deletes,
+                    )?;
+                    state.link_account_constraints();
+                    state.return_data = SymReturnData::empty(&mut self.cx);
+                    return Ok(StepOutcome::Halt);
+                }
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
                 let beneficiary_pre_state = state.clone();
@@ -1385,9 +1415,7 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
-                if spec_id < SpecId::CANCUN
-                    || state.world.was_created_in_current_transaction(state.address)
-                {
+                if deletes {
                     state.world.selfdestruct_legacy(
                         &mut self.cx,
                         executor,
@@ -1402,7 +1430,6 @@ impl SymbolicExecutor {
                         beneficiary,
                     )?;
                 }
-                state.link_account_constraints();
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
@@ -1427,9 +1454,13 @@ impl SymbolicExecutor {
             | opcode::SLOTNUM => {
                 let value = match op {
                     opcode::ADDRESS => &state.address_word,
-                    opcode::CALLER => &state.caller_word,
+                    opcode::CALLER => {
+                        self.observe_caller(state);
+                        &state.caller_word
+                    }
                     opcode::ORIGIN => {
                         state.reads_origin = true;
+                        self.observe_sender(&state.origin_word);
                         &state.origin_word
                     }
                     opcode::CALLVALUE => &state.callvalue,
@@ -1507,12 +1538,10 @@ impl SymbolicExecutor {
                     self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
-                return self.handle_log(
-                    executor,
-                    state,
-                    worklist,
-                    SymbolicLog::new(log_topics, data_len, data, state.address),
-                );
+                let mut log = SymbolicLog::new(log_topics, data_len, data, state.address);
+                log.unknown_world =
+                    self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
+                return self.handle_log(executor, state, worklist, log);
             }
             _ => return Err(SymbolicError::UnsupportedOpcode(op)),
         };
@@ -1684,6 +1713,18 @@ impl SymbolicExecutor {
         let size = &state.stack.peek(2)?.clone();
         self.ensure_gas_modeled(offset)?;
         self.ensure_gas_modeled(size)?;
+        // A size beyond the host word runs out of gas before the range is checked.
+        if state.upper_bound_usize(&mut self.cx, size).is_none() {
+            let size_fits = SymBoolExpr::cmp_word_const(
+                &mut self.cx,
+                SymCmpOp::Ule,
+                size,
+                U256::from(usize::MAX),
+            );
+            if let Some(outcome) = self.guard_memory_access(state, worklist, size_fits)? {
+                return Ok(Some(outcome));
+            }
+        }
         let return_data_len = state.return_data.len_word.clone();
         let offset_in_bounds = SymBoolExpr::cmp_word_expr(
             &mut self.cx,
@@ -1709,7 +1750,7 @@ impl SymbolicExecutor {
         let size = state.stack.pop()?;
         match state.constrained_usize_checked(&mut self.cx, &size) {
             Some(Ok(size)) => {
-                state.return_data = state.memory.return_data(&mut self.cx, offset, size)?;
+                state.return_data = state.memory.return_data(&mut self.cx, offset, size);
             }
             Some(Err(_)) => return Ok(StepOutcome::Revert),
             None => {
@@ -1717,7 +1758,7 @@ impl SymbolicExecutor {
                     if is_revert { "symbolic REVERT size" } else { "symbolic RETURN size" };
                 let max_size = self.calldata_size_bound(state, &size, reason)?;
                 state.return_data =
-                    state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size)?;
+                    state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size);
             }
         }
         if is_revert { self.classify_revert(executor, state) } else { Ok(StepOutcome::Halt) }
