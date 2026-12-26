@@ -7,7 +7,26 @@ const MAX_CONSTANT_ITE_EQ_UNFOLDED_NODES: usize = 8 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SymBoolExpr {
-    pub(in crate::runtime::expr) kind: HashConsed<SymBoolExprKind>,
+    pub(in crate::runtime::expr) kind: HashConsed<SymBoolExprKind, SymBoolExprMemo>,
+}
+
+/// Facts computed once per expression node.
+#[derive(Default)]
+pub(in crate::runtime) struct SymBoolExprMemo {
+    /// The result of [`SymBoolExpr::contains_udiv`].
+    contains_udiv: bool,
+}
+
+impl SymBoolExprMemo {
+    pub(in crate::runtime::expr) fn new(kind: &SymBoolExprKind) -> Self {
+        let contains_udiv = match kind {
+            SymBoolExprKind::Const(_) => false,
+            SymBoolExprKind::Not(value) => value.contains_udiv(),
+            SymBoolExprKind::And(values) => values.iter().any(SymBoolExpr::contains_udiv),
+            SymBoolExprKind::Cmp(_, left, right) => left.contains_udiv() || right.contains_udiv(),
+        };
+        Self { contains_udiv }
+    }
 }
 
 impl fmt::Debug for SymBoolExpr {
@@ -291,11 +310,13 @@ impl SymBoolExpr {
             return None;
         };
         if then_expr == expected {
-            let else_matches = Self::eq(cx, else_expr.clone(), expected.clone());
+            let else_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, else_expr.clone(), expected.clone()));
             return Some(Self::or(cx, vec![condition.clone(), else_matches]));
         }
         if else_expr == expected {
-            let then_matches = Self::eq(cx, then_expr.clone(), expected.clone());
+            let then_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, then_expr.clone(), expected.clone()));
             let condition = Self::not_bool(cx, condition.clone());
             return Some(Self::or(cx, vec![condition, then_matches]));
         }
@@ -354,10 +375,11 @@ impl SymBoolExpr {
 
     /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
     /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
-    /// preimage, which may compare by its own preimage in turn. Since a preimage may hold a hash
-    /// many times, which compares it as many times, that nesting is bounded in depth and in the
-    /// words one comparison and those it nests compare; past either bound, bytes compare one by
-    /// one.
+    /// preimage, and 20 bytes that spell out an address as that address, such as the creator in a
+    /// CREATE preimage, both of which may compare by their own preimage in turn. Since a preimage
+    /// may hold a hash many times, which compares it as many times, that nesting is bounded in
+    /// depth and in the words one comparison and those it nests compare; past either bound, bytes
+    /// compare one by one.
     fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
         const MAX_WORD_EQ_DEPTH: usize = 4;
         const WORD_EQ_BUDGET: usize = 32;
@@ -372,12 +394,14 @@ impl SymBoolExpr {
             if words
                 && cx.word_eq_budget > 0
                 && left[index] != right[index]
-                && let Some(left) = SymExpr::word_of_bytes(cx, &left[index..])
-                && let Some(right) = SymExpr::word_of_bytes(cx, &right[index..])
+                && let Some((len, left, right)) = [32, 20].into_iter().find_map(|len| {
+                    let left = SymExpr::word_of_bytes(cx, &left[index..], len)?;
+                    Some((len, left, SymExpr::word_of_bytes(cx, &right[index..], len)?))
+                })
             {
                 cx.word_eq_budget -= 1;
                 conditions.push(Self::eq(cx, left, right));
-                index += 32;
+                index += len;
             } else {
                 conditions.push(Self::eq(cx, left[index].clone(), right[index].clone()));
                 index += 1;
@@ -423,7 +447,7 @@ impl SymBoolExpr {
             return Some(Self::constant(cx, false));
         }
         // `keccak(a) & mask == keccak(b) & mask => keccak(a) == keccak(b)` for a known `b`.
-        let known = cx.concrete_keccak_with_address(other)?;
+        let known = cx.concrete_address_hash(other)?;
         let known = SymExpr::constant(cx, known);
         Some(Self::eq(cx, hash, known))
     }
@@ -577,7 +601,7 @@ impl SymBoolExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+        self.kind.memo().contains_udiv
     }
 
     /// Returns whether a conjunct or negated conjunct equates a variable with a nonzero constant,
@@ -750,7 +774,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_cached(cx, folder, folded);
@@ -764,7 +788,7 @@ impl SymBoolExpr {
             SymBoolExprKind::Cmp(op, left, right) => {
                 Self::cmp(cx, *op, left.clone(), right.clone())
             }
-        };
+        });
         let expr = folder(cx, expr);
         folded.insert(self, expr.clone());
         expr
@@ -792,7 +816,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_exprs_cached(cx, folder, folded);
@@ -810,7 +834,7 @@ impl SymBoolExpr {
                 let right = right.fold_cached(cx, folder, folded);
                 Self::cmp(cx, *op, left, right)
             }
-        };
+        });
         folded.bools.insert(self, expr.clone());
         expr
     }

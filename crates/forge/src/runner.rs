@@ -3507,15 +3507,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     continue;
                 }
                 SymbolicRunResult::Counterexample { args, calldata, fallback, .. } => {
-                    let mut inputs = vec![SymbolicConcreteInput { args, calldata }];
-                    // The engine preferred this input to one that needs nonzero unwritten
-                    // storage, which may still fail on replay where this one does not.
-                    if let Some(SymbolicRunResult::Counterexample { args, calldata, .. }) =
-                        fallback.map(|fallback| *fallback)
-                    {
-                        inputs.push(SymbolicConcreteInput { args, calldata });
-                    }
-                    (inputs, true)
+                    (counterexample_inputs(args, calldata, fallback), true)
                 }
             };
 
@@ -4091,52 +4083,62 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         confirmed_failures
     }
 
-    fn try_seed_fuzz_corpus_symbolically(&self, func: &Function, fuzz_config: &FuzzConfig) {
+    /// Runs a fuzz test symbolically and writes the input it finds to the corpus. Returns the
+    /// calldata of that input when the test fails with it.
+    fn try_seed_fuzz_corpus_symbolically(
+        &self,
+        func: &Function,
+        fuzz_config: &FuzzConfig,
+    ) -> Option<Bytes> {
         if !self.config.symbolic.seed_corpus || !func.test_function_kind().is_fuzz_test() {
-            return;
+            return None;
         }
         if fuzz_config.corpus.corpus_dir.is_none() {
             let _ = sh_warn!(
                 "`--symbolic-seed-corpus` requires `--fuzz-corpus-dir` or `fuzz.corpus_dir`; \
                  skipping symbolic corpus seeding"
             );
-            return;
+            return None;
         }
 
         let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
         let result =
             symbolic.run(self.symbolic_run_input(func, self.sender, true, Vec::new(), None));
 
-        let input = match result {
-            SymbolicRunResult::Safe { success_input: Some(input), .. } => input,
+        let (inputs, expect_failure) = match result {
+            SymbolicRunResult::Safe { success_input: Some(input), .. } => (vec![input], false),
             SymbolicRunResult::Safe { success_input: None, .. } => {
                 warn!(test = %func.signature(), "symbolic fuzz corpus seeding found no successful input");
-                return;
+                return None;
             }
             SymbolicRunResult::Incomplete { kind, reason, .. } => {
                 warn!(?kind, %reason, test = %func.signature(), "symbolic fuzz corpus seeding incomplete");
-                return;
+                return None;
             }
             SymbolicRunResult::Skipped { .. } => {
                 warn!(test = %func.signature(), "symbolic fuzz corpus seeding skipped");
-                return;
+                return None;
             }
-            SymbolicRunResult::Counterexample { .. } => {
-                warn!(test = %func.signature(), "symbolic fuzz corpus seeding found a counterexample");
-                return;
+            SymbolicRunResult::Counterexample { args, calldata, fallback, .. } => {
+                (counterexample_inputs(args, calldata, fallback), true)
             }
         };
 
-        if self.symbolic_fuzz_seed_replay(self.sender, &input, fuzz_config) != Some(true) {
-            warn!(test = %func.signature(), "symbolic fuzz corpus seed did not pass concrete replay");
-            return;
-        }
+        let Some(input) = inputs.into_iter().find(|input| {
+            self.symbolic_fuzz_seed_replay(self.sender, input, fuzz_config) == Some(!expect_failure)
+        }) else {
+            warn!(test = %func.signature(), "symbolic fuzz corpus seed did not replay with the expected outcome");
+            return None;
+        };
 
-        if let Err(err) =
-            self.persist_symbolic_fuzz_seed(&fuzz_config.corpus, self.sender, input.calldata)
-        {
+        if let Err(err) = self.persist_symbolic_fuzz_seed(
+            &fuzz_config.corpus,
+            self.sender,
+            input.calldata.clone(),
+        ) {
             warn!(%err, test = %func.signature(), "failed to persist symbolic fuzz corpus seed");
         }
+        expect_failure.then_some(input.calldata)
     }
 
     /// Persists a concretely confirmed symbolic input as a fuzz corpus seed.
@@ -5673,7 +5675,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         // Load the validated explicit input for its unique target, or fall back to this test's
         // canonical cache.
-        let persisted_failure = if is_explicit_target {
+        let mut persisted_failure = if is_explicit_target {
             fuzz_input.map(|input| input.failure.as_ref().clone())
         } else {
             foundry_common::fs::read_json_file::<BaseCounterExample>(&failure_file).ok().or_else(
@@ -5727,7 +5729,21 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
 
         self.try_seed_fuzz_corpus_from_frontiers(func, &fuzz_config);
-        self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config);
+        if let Some(calldata) = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config)
+            && !is_explicit_target
+            && !persisted_failure.as_ref().is_some_and(|failure| {
+                let input =
+                    SymbolicConcreteInput { args: Vec::new(), calldata: failure.calldata.clone() };
+                input.calldata.get(..4).is_some_and(|selector| func.selector() == selector)
+                    && self.symbolic_fuzz_seed_replay(self.sender, &input, &fuzz_config)
+                        == Some(false)
+            })
+        {
+            // The fuzz run only mutates corpus entries, but it starts with the persisted failure,
+            // which stays until it is fixed.
+            persisted_failure =
+                Some(BaseCounterExample::from_fuzz_call(calldata, Vec::new(), None));
+        }
 
         let progress = self.fuzz_progress(
             &func.name,
@@ -6364,6 +6380,23 @@ fn replayed_memory_halt<FEN: FoundryEvmNetwork>(
         && raw
             .failure_halt
             .is_some_and(|(halt_pc, end)| halt_pc == pc && end > U256::from(memory_limit))
+}
+
+/// Returns the failing inputs of a symbolic counterexample, in the order to replay them.
+fn counterexample_inputs(
+    args: Vec<DynSolValue>,
+    calldata: Bytes,
+    fallback: Option<Box<SymbolicRunResult>>,
+) -> Vec<SymbolicConcreteInput> {
+    let mut inputs = vec![SymbolicConcreteInput { args, calldata }];
+    // The engine preferred this input to one that needs nonzero unwritten storage, which may still
+    // fail on replay where this one does not.
+    if let Some(SymbolicRunResult::Counterexample { args, calldata, .. }) =
+        fallback.map(|fallback| *fallback)
+    {
+        inputs.push(SymbolicConcreteInput { args, calldata });
+    }
+    inputs
 }
 
 /// Applies the setup storage of a symbolic counterexample. Arbitrary storage draws the modeled
