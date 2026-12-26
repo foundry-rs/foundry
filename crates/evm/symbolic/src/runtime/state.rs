@@ -5348,12 +5348,8 @@ impl SymbolicWorld {
         }
     }
 
-    /// Records that the running transaction loaded `slot` of `address`, unless it created that
-    /// account, which then holds no older storage.
+    /// Records that the running transaction loaded `slot` of `address`.
     fn record_loaded_slot(&mut self, address: Address, slot: &SymExpr) {
-        if self.current_transaction_created_accounts.contains(&address) {
-            return;
-        }
         let transaction = self.transaction;
         let loaded = self
             .loaded_slots
@@ -5432,6 +5428,22 @@ impl SymbolicWorld {
             || self.cooled_slots
         {
             return false;
+        }
+        // Forge draws nothing for a slot that is still warm from an earlier access, except for an
+        // `SLOAD` with `overwrite`. A write of this world already gives the slot its value.
+        let warm = self
+            .loaded_slots
+            .iter()
+            .filter(|(account, slot, _)| {
+                *account == address
+                    && !self.storage.iter().any(|write| {
+                        write.address == address && write.guard.is_none() && write.key == *slot
+                    })
+            })
+            .map(|(_, slot, _)| slot.clone())
+            .collect::<Vec<_>>();
+        for slot in warm {
+            self.mark_untracked_slot(address, slot);
         }
         self.insert_test_arbitrary_storage(address, overwrite);
         true

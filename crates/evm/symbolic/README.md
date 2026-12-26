@@ -788,7 +788,9 @@ before keep their values without `overwrite`, and the storage stays arbitrary
 when the call that marked it reverts. Marking storage that is already arbitrary
 or that the test read at a symbolic key before, or marking any storage after
 `vm.cool` or `vm.coolSlot`, reports incomplete, and so does the cheatcode with
-`symbolic.storage_layout = "generic"`.
+`symbolic.storage_layout = "generic"`. Forge draws no value for a slot that the
+test only read before, so its later reads return an unknown value, or report
+incomplete with `overwrite`.
 Counterexamples that depend on `svm.enableSymbolicStorage` do not replay, so
 prefer `vm.setArbitraryStorage`.
 

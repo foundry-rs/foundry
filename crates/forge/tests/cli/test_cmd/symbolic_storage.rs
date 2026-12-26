@@ -3275,6 +3275,7 @@ interface Vm {
     function computeCreateAddress(address deployer, uint256 nonce) external pure returns (address);
     function cool(address target) external;
     function getNonce(address account) external view returns (uint64);
+    function load(address target, bytes32 slot) external view returns (bytes32);
     function revertToState(uint256 id) external returns (bool);
     function setArbitraryStorage(address target) external;
     function setArbitraryStorage(address target, bool overwrite) external;
@@ -3405,6 +3406,19 @@ contract SymbolicStorageMarkIncomplete is SymbolicStorageMark {
         assert(counter.balances(who) == value);
     }
 
+    // `vm.load` draws nothing for the warm slot, but `count` then does.
+    function checkWarmSlot() public {
+        counter.count();
+        vm.setArbitraryStorage(address(counter), true);
+        uint256 value = uint256(vm.load(address(counter), 0));
+        assert(counter.count() == value);
+    }
+
+    function checkWarmSlotOfNewContract() public {
+        counter = new Counter();
+        checkWarmSlot();
+    }
+
     function readAndRevert(address who) external view {
         uint256 value = counter.balances(who);
         assembly {
@@ -3459,12 +3473,14 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
+Ran 6 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkCooledSlot() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkReadBefore(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkRevertedReadBefore(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkSecondMark() ([METRICS])
-Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlot() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlotOfNewContract() ([METRICS])
+Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
