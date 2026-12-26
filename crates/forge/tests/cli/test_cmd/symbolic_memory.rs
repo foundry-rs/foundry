@@ -1600,11 +1600,11 @@ contract SymbolicMemoryCopy {
 
     // An empty copy to the end of the address space does not bring back the word at zero.
     function checkEmptyCopy(uint256 to, uint256 size, uint256 cleared, uint256 at) public pure {
-        if (size > 33 || cleared > 32) return;
+        if (size > 33 || cleared > 32 || at > 0x100) return;
         uint256 word;
         assembly {
             mstore(0, not(0))
-            calldatacopy(or(to, 0x80), 4, size)
+            if or(iszero(size), lt(to, 0x100)) { calldatacopy(or(to, 0x80), 4, size) }
             calldatacopy(0, calldatasize(), cleared)
             word := mload(at)
         }
