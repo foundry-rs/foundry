@@ -28,6 +28,7 @@ use evm2::{
 };
 use foundry_cheatcodes_spec::{SymbolicVm, Vm};
 use foundry_common::FoundryTransactionBuilder;
+use foundry_compilers::artifacts::{Storage, StorageLayout};
 use foundry_config::{
     SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
 };
@@ -465,6 +466,9 @@ pub struct SymbolicEquivalenceInput<'a> {
     /// Compare the programs modulo gas, like hevm: inputs on which either program runs out of
     /// memory gas are left out instead of counting as a difference.
     pub ignore_out_of_gas: bool,
+    /// Storage layout of the programs. When set, the bits of their arbitrary storage that no
+    /// declared variable occupies start at zero.
+    pub storage_layout: Option<Arc<StorageLayout>>,
 }
 
 /// Concrete transaction and block environment of an equivalence counterexample.
