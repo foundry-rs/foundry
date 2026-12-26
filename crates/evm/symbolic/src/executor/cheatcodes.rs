@@ -10,7 +10,7 @@ use foundry_evm::{
         },
     },
     executors::ITest,
-    inspectors::cheatcodes::{StorageHook, current_execution_context},
+    inspectors::cheatcodes::{StorageHook, apply_pure_cheatcode, current_execution_context},
 };
 
 use super::{
@@ -646,7 +646,6 @@ impl SymbolicExecutor {
             child.origin_word = origin_word;
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
-        child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
 
@@ -2235,7 +2234,7 @@ impl SymbolicExecutor {
                 }
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
-                self.resolve_folded_slot(&state.world, None, &slot);
+                self.resolve_folded_slot(state, None, &slot);
                 // Forge marks the slot explicit for good, so its reads return the journal value
                 // even after a revert drops this write.
                 let marked_slot = match state.constrained_word(&mut self.cx, &slot) {
@@ -2268,7 +2267,7 @@ impl SymbolicExecutor {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 self.observe_account_storage(executor, state, target.clone())?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
-                self.resolve_folded_slot(&state.world, None, &slot);
+                self.resolve_folded_slot(state, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
                     state.world.load_word(&mut self.cx, executor, target, slot, concrete_slot)?;
@@ -2393,15 +2392,17 @@ impl SymbolicExecutor {
                     .constrained_word(&mut self.cx, &value)
                     .map(|value| SymExpr::constant(&mut self.cx, value))
                     .unwrap_or(value);
-                for (address, condition) in
-                    state.guard_free_address_write(&mut self.cx, executor, &word)
-                {
-                    let previous =
-                        state.world.balance_word_for_address(&mut self.cx, executor, address)?;
-                    let balance = SymExpr::ite(&mut self.cx, condition, value.clone(), previous);
-                    state.set_persistent_balance(&mut self.cx, executor, address, balance)?;
+                let mut writes = state.guard_free_address_write(&mut self.cx, executor, &word);
+                writes.push((target, SymBoolExpr::constant(&mut self.cx, true)));
+                for (address, condition) in writes {
+                    state.set_persistent_balance(
+                        &mut self.cx,
+                        executor,
+                        address,
+                        value.clone(),
+                        condition,
+                    )?;
                 }
-                state.set_persistent_balance(&mut self.cx, executor, target, value)?;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             setNonceCall::SELECTOR | setNonceUnsafeCall::SELECTOR => {
@@ -3576,7 +3577,25 @@ impl SymbolicExecutor {
                     bytes,
                 )))
             }
-            _ => Err(SymbolicError::Unsupported("symbolic Foundry cheatcode")),
+            _ => {
+                let result = state
+                    .memory
+                    .read_concrete(&mut self.cx, in_offset, in_size)
+                    .ok()
+                    .and_then(|input| VmCalls::abi_decode(&input).ok())
+                    .and_then(|call| apply_pure_cheatcode(&call))
+                    .ok_or(SymbolicError::Unsupported("symbolic Foundry cheatcode"))?;
+                Ok(match result {
+                    Ok(data) => CheatcodeOutcome::ContinueData(SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        data,
+                    )),
+                    Err(error) => CheatcodeOutcome::Revert(SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        error.abi_encode(),
+                    )),
+                })
+            }
         }
     }
 

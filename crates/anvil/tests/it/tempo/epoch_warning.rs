@@ -2,7 +2,10 @@
 
 use super::*;
 use alloy_provider::{IpcConnect, builder};
-use std::fs::{File, read_to_string};
+use std::{
+    fs::{File, read_to_string},
+    net::TcpListener,
+};
 
 const FALLBACK_WARNING: &str = "Warning: Tempo fork epoch length is unavailable; using 21600. \
                               Set --tempo.epoch-length to match the source.\n";

@@ -90,6 +90,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use tokio::task::JoinHandle;
 
 #[cfg(feature = "base")]
 use foundry_evm::core::evm::BaseEvmNetwork;
@@ -2682,7 +2683,13 @@ impl TestArgs {
         let serialize_json =
             self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json();
         if serialize_json || self.junit {
-            let mut results = runner.test_collect(filter)?;
+            // Rayon runs a single test on the calling thread, so leave the main thread, whose stack
+            // is smaller than that of the threads for EVM execution.
+            let handle = tokio::task::spawn_blocking({
+                let filter = filter.clone();
+                move || runner.test_collect(&filter).map(|results| (runner, results))
+            });
+            let (runner, mut results) = join_blocking(handle).await?;
             if serialize_json {
                 prepare_results_for_json(
                     &mut results,
@@ -3035,16 +3042,8 @@ impl TestArgs {
         let json_results_rx = self.json_file.is_some().then_some(rx);
 
         // Reattach the task.
-        match handle.await {
-            Ok(result) => {
-                let runner = result?;
-                outcome.known_contracts = Some(runner.known_contracts);
-            }
-            Err(e) => match e.try_into_panic() {
-                Ok(payload) => std::panic::resume_unwind(payload),
-                Err(e) => return Err(e.into()),
-            },
-        }
+        let runner = join_blocking(handle).await?;
+        outcome.known_contracts = Some(runner.known_contracts);
 
         // Include suites that completed after fail-fast stopped console output in the JSON file.
         if let Some(rx) = json_results_rx {
@@ -3100,6 +3099,17 @@ impl TestArgs {
 /// Returns the names of the enabled flags.
 fn enabled_flags<const N: usize>(flags: [(bool, &'static str); N]) -> Vec<&'static str> {
     flags.into_iter().filter_map(|(enabled, name)| enabled.then_some(name)).collect()
+}
+
+/// Waits for a blocking task, continuing its panic if it panicked.
+async fn join_blocking<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
+    match handle.await {
+        Ok(result) => result,
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(e) => Err(e.into()),
+        },
+    }
 }
 
 fn prepare_results_for_json(
