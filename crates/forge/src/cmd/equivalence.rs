@@ -6,7 +6,7 @@ use alloy_primitives::{
     map::{HashMap, HashSet},
 };
 use clap::{Parser, ValueHint};
-use evm2::{EvmFeatures, bytecode::Bytecode, interpreter::InstrStop};
+use evm2::{EvmFeatures, SpecId, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
 use foundry_common::{sh_println, shell};
@@ -186,6 +186,9 @@ impl EquivalenceArgs {
             env,
             unknown_calls,
             reads_gas,
+            reads_block_hashes,
+            reads_blob_hashes,
+            uses_transient_storage,
             reads_origin,
             unknown_codehash,
             stats,
@@ -209,6 +212,9 @@ impl EquivalenceArgs {
                 env,
                 unknown_calls,
                 reads_gas,
+                reads_block_hashes,
+                reads_blob_hashes,
+                uses_transient_storage,
                 reads_origin,
                 unknown_codehash,
                 stats,
@@ -219,6 +225,9 @@ impl EquivalenceArgs {
                 env,
                 unknown_calls,
                 reads_gas,
+                reads_block_hashes,
+                reads_blob_hashes,
+                uses_transient_storage,
                 reads_origin,
                 unknown_codehash,
                 stats,
@@ -291,14 +300,18 @@ impl EquivalenceArgs {
             .collect::<Vec<_>>();
         let both_succeeded = run_a.success && run_b.success;
         let logs_differ = both_succeeded && run_a.logs != run_b.logs;
+        // The replay has less gas than the memory the check allows can cost.
+        let ignored_out_of_gas = self.ignore_out_of_gas && (run_a.out_of_gas || run_b.out_of_gas);
         let replayed = !(reads_origin && env.origin != env.caller)
+            && !ignored_out_of_gas
             && (run_a.success != run_b.success
                 || run_a.output != run_b.output
                 || (both_succeeded
                     && (!slots.is_empty() || !balances.is_empty() || !accounts_differ.is_empty()))
                 || logs_differ);
         // Only a model that replays concretely is a counterexample. One that answers calls into
-        // unknown code, reads `GAS` or picks a separate origin may not, so say why.
+        // unknown code, reads `GAS`, block or blob hashes or transient storage, or picks a separate
+        // origin may not, so say why.
         if !replayed {
             let mut reasons = Vec::new();
             if unknown_calls > 0 {
@@ -306,6 +319,15 @@ impl EquivalenceArgs {
             }
             if reads_gas {
                 reasons.push("depends on GAS".to_string());
+            }
+            if reads_block_hashes {
+                reasons.push("depends on block hashes".to_string());
+            }
+            if reads_blob_hashes {
+                reasons.push("depends on blob hashes".to_string());
+            }
+            if uses_transient_storage {
+                reasons.push("depends on transient storage at entry".to_string());
             }
             if unknown_codehash {
                 reasons.push(
@@ -316,6 +338,9 @@ impl EquivalenceArgs {
             }
             if env.origin != env.caller {
                 reasons.push("needs tx.origin to differ from the sender".to_string());
+            }
+            if ignored_out_of_gas {
+                reasons.push("runs out of gas".to_string());
             }
             let reasons = if reasons.is_empty() {
                 String::new()
@@ -382,6 +407,9 @@ impl EquivalenceArgs {
                 env.number,
                 env.timestamp
             )?;
+            if executor.spec_id() >= SpecId::AMSTERDAM {
+                sh_println!("  slot number {}", env.slot_num)?;
+            }
             for (account, code) in &env.code {
                 sh_println!("  pre-state code of {account}: {} bytes", code.len())?;
             }
@@ -493,6 +521,7 @@ fn prepare_replay(
     let block = &mut evm_env.block;
     block.number = env.number;
     block.timestamp = env.timestamp;
+    block.slot_num = env.slot_num;
     block.beneficiary = env.coinbase;
     block.difficulty = env.prevrandao;
     block.prevrandao = env.prevrandao;
@@ -615,6 +644,7 @@ fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
         "value": env.value,
         "timestamp": env.timestamp,
         "number": env.number,
+        "slot_num": env.slot_num,
         "prevrandao": env.prevrandao,
         "gas_limit": env.gas_limit,
         "basefee": env.basefee,

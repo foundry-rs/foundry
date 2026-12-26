@@ -276,7 +276,7 @@ impl ConstraintFacts {
         match cond.kind() {
             SymBoolExprKind::Const(value) => Some(*value),
             SymBoolExprKind::Not(inner) => self.eval_known_bool(inner).map(|value| !value),
-            SymBoolExprKind::And(values) => {
+            SymBoolExprKind::And(values) => ensure_sufficient_stack(|| {
                 let mut all_true = true;
                 for value in values.iter() {
                     match self.eval_known_bool(value) {
@@ -286,7 +286,7 @@ impl ConstraintFacts {
                     }
                 }
                 all_true.then_some(true)
-            }
+            }),
             SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
                 let lv = left.as_const().or_else(|| self.forced_exprs.get(left).copied());
                 let rv = right.as_const().or_else(|| self.forced_exprs.get(right).copied());
@@ -478,7 +478,7 @@ fn simplify_expr_cached(
         cache.words.insert(expr.clone(), constant.clone());
         return constant;
     }
-    let simplified = match expr.kind() {
+    let simplified = ensure_sufficient_stack(|| match expr.kind() {
         SymExprKind::Const(_) | SymExprKind::GasLeft(_) => expr.clone(),
         SymExprKind::Var(symbol) => {
             model.get(symbol).map_or_else(|| expr.clone(), |value| SymExpr::constant(cx, *value))
@@ -549,7 +549,7 @@ fn simplify_expr_cached(
                 SymExpr::ite(cx, condition, then_expr, else_expr)
             }
         }
-    };
+    });
     cache.words.insert(expr.clone(), simplified.clone());
     simplified
 }
@@ -571,18 +571,22 @@ fn prune_ite_under_eq_const(
     let SymExprKind::Ite(cond, inner_then, inner_else) = expr.kind() else {
         return expr.clone();
     };
+    let mut prune = |branch: &SymExpr| {
+        ensure_sufficient_stack(|| {
+            prune_ite_under_eq_const(cx, branch, assumed_lhs, assumed_const, facts)
+        })
+    };
     if let Some((inner_lhs, inner_const)) = eq_expr_const(cond) {
         let relation = facts.class_eq(assumed_lhs, inner_lhs);
         if inner_lhs == assumed_lhs || relation == Some(true) {
-            let chosen = if inner_const == assumed_const { inner_then } else { inner_else };
-            return prune_ite_under_eq_const(cx, chosen, assumed_lhs, assumed_const, facts);
+            return prune(if inner_const == assumed_const { inner_then } else { inner_else });
         }
         if inner_const == assumed_const && relation == Some(false) {
-            return prune_ite_under_eq_const(cx, inner_else, assumed_lhs, assumed_const, facts);
+            return prune(inner_else);
         }
     }
-    let pruned_then = prune_ite_under_eq_const(cx, inner_then, assumed_lhs, assumed_const, facts);
-    let pruned_else = prune_ite_under_eq_const(cx, inner_else, assumed_lhs, assumed_const, facts);
+    let pruned_then = prune(inner_then);
+    let pruned_else = prune(inner_else);
     if pruned_then == *inner_then && pruned_else == *inner_else {
         expr.clone()
     } else {
@@ -614,7 +618,9 @@ fn simplify_bool_cached(
         SymBoolExprKind::And(values) => 'and: {
             let mut simplified = Vec::with_capacity(values.len());
             for value in values.iter() {
-                let value = simplify_bool_cached(cx, value, model, facts, cache);
+                let value = ensure_sufficient_stack(|| {
+                    simplify_bool_cached(cx, value, model, facts, cache)
+                });
                 match value.as_const() {
                     Some(false) => break 'and SymBoolExpr::constant(cx, false),
                     Some(true) => {}
@@ -1938,8 +1944,8 @@ impl PathState {
                 .rposition(|write| matches!(write, PersistentWrite::Restore));
             let guarded = self.world.is_guarded_at_all(&word, account);
             for (index, write) in self.persistent_writes.iter_mut().enumerate() {
-                if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
-                    write
+                if let PersistentWrite::Balance { address, .. }
+                | PersistentWrite::Nonce { address, .. } = write
                     && *address == representative
                 {
                     let restored = last_restore.is_some_and(|restore| index < restore);
@@ -1952,7 +1958,7 @@ impl PathState {
                             ));
                         }
                         None if restored => *address = account,
-                        None => *write = PersistentWrite::Nonce(representative, 0),
+                        None => *write = PersistentWrite::Dropped,
                     }
                 }
             }
@@ -2428,7 +2434,7 @@ impl PathState {
         &self,
         cx: &mut SymCx,
         target: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> SymBoolExpr {
         let hooks = self
             .expected_calls
@@ -2447,17 +2453,26 @@ impl PathState {
         SymBoolExpr::or(cx, conditions)
     }
 
-    /// Sets a balance as `vm.deal` does, recording the write so it survives reverts.
+    /// Sets a balance as `vm.deal` does where `condition` holds, recording the write so it survives
+    /// reverts.
     pub(crate) fn set_persistent_balance(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
         value: SymExpr,
+        condition: SymBoolExpr,
     ) -> Result<(), SymbolicError> {
         let previous = self.world.balance_word_for_address(cx, executor, address)?;
-        self.world.set_balance_word(address, value.clone());
-        self.persistent_writes.push(PersistentWrite::Balance { address, balance: value, previous });
+        let balance = SymExpr::ite(cx, condition.clone(), value, previous.clone());
+        self.world.set_balance_word(address, balance.clone());
+        self.persistent_writes.push(PersistentWrite::Balance {
+            address,
+            balance,
+            previous,
+            written: condition,
+            absolute: SymBoolExpr::constant(cx, false),
+        });
         Ok(())
     }
 
@@ -2497,8 +2512,13 @@ impl PathState {
     ) -> Result<(), SymbolicError> {
         let previous = self.world.nonce(executor, address)?;
         self.world.set_nonce(address, nonce);
-        let delta = i128::from(nonce) - i128::from(previous);
-        self.persistent_writes.push(PersistentWrite::Nonce(address, delta));
+        self.persistent_writes.push(PersistentWrite::Nonce {
+            address,
+            nonce,
+            previous,
+            created: self.world.was_created_in_current_transaction(address),
+            absolute: false,
+        });
         Ok(())
     }
 
@@ -2507,10 +2527,11 @@ impl PathState {
     ///
     /// Forge's cheatcodes write balances and nonces outside the journal, so a revert only undoes
     /// the journaled changes made on top of them: each account keeps the sum of its writes'
-    /// balance and nonce deltas, saturated once at the bounds, unless the revert undoes the
-    /// account's creation, which resets the nonce. A failed frame that restored a snapshot
-    /// returns to the state from just before the first restore made since it started, so later
-    /// writes are dropped.
+    /// balance and nonce deltas, saturated once at the bounds, except that a revert which undoes
+    /// the account's creation also undoes the nonce writes made since. A failed frame that
+    /// restored a snapshot returns to the state from just before the first restore made since it
+    /// started. The writes made after that restore changed another state, so they are absolute:
+    /// each replaces the sum so far with the value it left.
     pub(crate) fn replay_persistent_writes(
         &mut self,
         cx: &mut SymCx,
@@ -2519,64 +2540,101 @@ impl PathState {
     ) -> Result<(), SymbolicError> {
         // Kept in the order the accounts were first written, so the built expressions do not
         // depend on hash order.
-        let mut balance_writes = Vec::<(Address, Vec<(SymExpr, SymExpr)>)>::new();
-        let mut nonce_deltas = HashMap::<Address, i128>::default();
-        let mut created = HashSet::<Address>::default();
+        let mut balance_writes = Vec::<(Address, Vec<_>)>::new();
+        // The value of the last absolute write, if any, and the delta since.
+        let mut nonce_writes = HashMap::<Address, (Option<u64>, i128)>::default();
+        let mut restored = false;
         for write in self.persistent_writes.split_off(start) {
             match write {
-                PersistentWrite::Balance { address, balance, previous } => {
+                PersistentWrite::Balance { address, balance, previous, written, absolute } => {
+                    let absolute = if restored { written.clone() } else { absolute };
+                    let write = (balance, previous, written, absolute);
                     match balance_writes.iter_mut().find(|(account, _)| *account == address) {
-                        Some((_, writes)) => writes.push((balance, previous)),
-                        None => balance_writes.push((address, vec![(balance, previous)])),
+                        Some((_, writes)) => writes.push(write),
+                        None => balance_writes.push((address, vec![write])),
                     }
                 }
-                PersistentWrite::Nonce(address, delta) => {
-                    *nonce_deltas.entry(address).or_default() += delta;
+                PersistentWrite::Nonce { address, nonce, previous, created, absolute } => {
+                    if created && !self.world.was_created_in_current_transaction(address) {
+                        continue;
+                    }
+                    let (set, delta) = nonce_writes.entry(address).or_default();
+                    if restored || absolute {
+                        (*set, *delta) = (Some(nonce), 0);
+                    } else {
+                        *delta += i128::from(nonce) - i128::from(previous);
+                    }
                 }
-                PersistentWrite::Created(address) => {
-                    created.insert(address);
-                }
-                PersistentWrite::Restore => break,
+                PersistentWrite::Restore => restored = true,
+                PersistentWrite::Dropped => {}
             }
         }
         // Each account's balance and nonce writes are recorded again as one net change, so an
-        // enclosing replay keeps this replay's saturation.
+        // enclosing replay keeps this replay's saturation. A change that leaves the value as it is
+        // matters only if an enclosing replay may set that value, which takes an absolute write or
+        // an earlier restore.
+        let restored_before =
+            self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
         for (address, writes) in balance_writes {
             let reverted = self.world.balance_word_for_address(cx, executor, address)?;
+            let zero = SymExpr::zero(cx);
             // The exact sum of the balance and the deltas, as `high * 2^256 + low` with a signed
             // `high`.
             let mut low = reverted.clone();
-            let mut high = SymExpr::zero(cx);
-            for (balance, previous) in writes {
-                let added = SymExpr::binop(cx, SymBinOp::Add, low.clone(), balance);
-                let carry = SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), low);
-                let carry = SymExpr::bool_word(cx, carry);
-                let borrow = SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), previous.clone());
-                let borrow = SymExpr::bool_word(cx, borrow);
-                high = SymExpr::binop(cx, SymBinOp::Add, high, carry);
-                high = SymExpr::binop(cx, SymBinOp::Sub, high, borrow);
-                low = SymExpr::binop(cx, SymBinOp::Sub, added, previous);
+            let mut high = zero.clone();
+            let mut any_written = SymBoolExpr::constant(cx, false);
+            let mut any_absolute = SymBoolExpr::constant(cx, false);
+            for (balance, previous, written, absolute) in writes {
+                // A write that left the balance as it was, or that is absolute wherever it was
+                // made, adds nothing.
+                if balance != previous && absolute != written {
+                    let added = SymExpr::binop(cx, SymBinOp::Add, low.clone(), balance.clone());
+                    let carry = SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), low);
+                    let carry = SymExpr::bool_word(cx, carry);
+                    let borrow =
+                        SymBoolExpr::cmp(cx, SymCmpOp::Ult, added.clone(), previous.clone());
+                    let borrow = SymExpr::bool_word(cx, borrow);
+                    high = SymExpr::binop(cx, SymBinOp::Add, high, carry);
+                    high = SymExpr::binop(cx, SymBinOp::Sub, high, borrow);
+                    low = SymExpr::binop(cx, SymBinOp::Sub, added, previous);
+                }
+                low = SymExpr::ite(cx, absolute.clone(), balance, low);
+                high = SymExpr::ite(cx, absolute.clone(), zero.clone(), high);
+                any_written = SymBoolExpr::or(cx, vec![any_written, written]);
+                any_absolute = SymBoolExpr::or(cx, vec![any_absolute, absolute]);
             }
-            let zero = SymExpr::zero(cx);
             let max = SymExpr::constant(cx, U256::MAX);
             let in_range = SymBoolExpr::eq(cx, high.clone(), zero.clone());
             let saturated = SymExpr::ite(cx, in_range, low, max);
             let negative = SymBoolExpr::cmp(cx, SymCmpOp::Slt, high, zero.clone());
             let balance = SymExpr::ite(cx, negative, zero, saturated);
-            if balance != reverted {
-                self.set_persistent_balance(cx, executor, address, balance)?;
+            if balance == reverted && any_absolute.as_const() == Some(false) && !restored_before {
+                continue;
             }
+            self.world.set_balance_word(address, balance.clone());
+            self.persistent_writes.push(PersistentWrite::Balance {
+                address,
+                balance,
+                previous: reverted,
+                written: any_written,
+                absolute: any_absolute,
+            });
         }
-        for (address, delta) in nonce_deltas {
+        for (address, (set, delta)) in nonce_writes {
             let previous = self.world.nonce(executor, address)?;
-            let nonce = if created.contains(&address) {
-                0
-            } else {
-                u64::try_from((i128::from(previous) + delta).max(0)).unwrap_or(u64::MAX)
-            };
-            if nonce != previous {
-                self.set_persistent_nonce(executor, address, nonce)?;
+            let nonce = (i128::from(set.unwrap_or(previous)) + delta).max(0);
+            let nonce = u64::try_from(nonce).unwrap_or(u64::MAX);
+            if nonce == previous && set.is_none() && !restored_before {
+                continue;
             }
+            self.world.set_nonce(address, nonce);
+            self.persistent_writes.push(PersistentWrite::Nonce {
+                address,
+                nonce,
+                previous,
+                created: self.world.was_created_in_current_transaction(address),
+                absolute: set.is_some(),
+            });
         }
         Ok(())
     }
@@ -2949,7 +3007,7 @@ impl ExpectedCall {
         callee: Address,
         value: Option<U256>,
         gas: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<SymBoolExpr>, SymbolicError> {
         if !self.value.is_none_or(|expected| value == Some(expected))
             || !self.gas_matches(gas, value)?
@@ -3057,7 +3115,7 @@ impl CallMock {
         world: &SymbolicWorld,
         callee: Address,
         value: Option<U256>,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
         if !self.value.is_none_or(|expected| value == Some(expected)) {
             return None;
@@ -3108,8 +3166,9 @@ impl FunctionMock {
         self.callee == *callee && self.data.same_bytes(cx, data)
     }
 
-    pub(crate) fn calldata_len(&self) -> usize {
-        self.data.len()
+    /// Whether this mock matches every call with its selector rather than its full calldata.
+    pub(crate) fn matches_selector(&self) -> bool {
+        self.data.len() == 4
     }
 
     pub(crate) const fn target(&self) -> Address {
@@ -3123,12 +3182,9 @@ impl FunctionMock {
         cx: &mut SymCx,
         world: &SymbolicWorld,
         code_address: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
-        if self.data.len() != calldata.len() && self.data.len() != 4 {
-            return None;
-        }
-        let data_condition = calldata.prefix_condition(cx, &self.data)?;
+        let data_condition = self.data_condition(cx, calldata)?;
         let callee_condition = match code_address.as_const() {
             Some(address) => world.callee_condition(cx, &self.callee, word_to_address(address)),
             None => SymBoolExpr::eq(cx, self.callee.clone(), code_address.clone()),
@@ -3141,9 +3197,19 @@ impl FunctionMock {
         cx: &mut SymCx,
         world: &SymbolicWorld,
         callee: Address,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
-        call_match_condition(cx, world, &self.callee, callee, &self.data, calldata)
+        let data_condition = self.data_condition(cx, calldata)?;
+        let callee_condition = world.callee_condition(cx, &self.callee, callee);
+        Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+    }
+
+    fn data_condition(&self, cx: &mut SymCx, calldata: &SymCalldata) -> Option<SymBoolExpr> {
+        if self.matches_selector() {
+            calldata.prefix_condition(cx, &self.data)
+        } else {
+            calldata.eq_condition(cx, &self.data)
+        }
     }
 }
 
@@ -3155,7 +3221,7 @@ fn call_match_condition(
     word: &SymExpr,
     callee: Address,
     data: &SymBytes,
-    calldata: &SymBytes,
+    calldata: &SymCalldata,
 ) -> Option<SymBoolExpr> {
     let data_condition = calldata.prefix_condition(cx, data)?;
     let callee_condition = world.callee_condition(cx, word, callee);
@@ -3563,6 +3629,9 @@ pub(crate) struct SymbolicWorldState {
     /// abstracted. Must only be enabled together with `SymbolicExecutor::equivalence`, which gates
     /// executor-side harness interception identically.
     symbolic_accounts: bool,
+    /// Whether transient storage that the run did not write is unknown, as earlier calls of the
+    /// transaction may have written it. Otherwise, and in accounts created here, it is zero.
+    unknown_transient_storage: bool,
     /// Unknown external accounts whose code size or code hash was read, in first-seen order:
     /// `(address_word, account)` with `address_word` masked to 160 bits.
     symbolic_code_accounts: Vec<(SymExpr, Address)>,
@@ -3934,6 +4003,11 @@ impl SymbolicWorld {
         Arc::make_mut(&mut self.state).symbolic_accounts = true;
     }
 
+    /// Leaves the transient storage at the start of the current transaction's call unknown.
+    pub(crate) fn enable_unknown_transient_storage(&mut self) {
+        Arc::make_mut(&mut self.state).unknown_transient_storage = true;
+    }
+
     /// Records address words whose accounts have non-zero nonces during transaction execution.
     pub(crate) fn set_non_empty_nonce_words(&mut self, words: Vec<SymExpr>) {
         Arc::make_mut(&mut self.state).non_empty_nonce_words = words;
@@ -3968,7 +4042,12 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn tload(&self, cx: &mut SymCx, address: Address, key: SymExpr) -> SymExpr {
-        let base = SymExpr::zero(cx);
+        let base = if self.unknown_transient_storage && !self.created_accounts.contains(&address) {
+            let account = SymExpr::constant(cx, address_word(address));
+            unknown_function_word(cx, "transient_storage", vec![account, key.clone()])
+        } else {
+            SymExpr::zero(cx)
+        };
         StorageWrite::select_from(cx, &self.transient_storage, address, key, base)
     }
 
@@ -3996,6 +4075,7 @@ impl SymbolicWorld {
     fn start_top_level_transaction(&mut self) {
         let state = Arc::make_mut(&mut self.state);
         state.transient_storage.clear();
+        state.unknown_transient_storage = false;
         state.current_transaction_created_accounts.clear();
         state.pending_selfdestructs.clear();
         state.loaded_slots.clear();
@@ -5537,9 +5617,18 @@ impl SymbolicWorld {
         }
         state.pranked_symbolic_addresses.extend(other.pranked_symbolic_addresses.iter().cloned());
         for (expr, candidates) in &other.guarded_symbolic_addresses {
-            let guarded = state.guarded_symbolic_addresses.entry(expr.clone()).or_default();
+            let holds_state = self.alias_holds_state(expr);
+            let guarded = Arc::make_mut(&mut self.state)
+                .guarded_symbolic_addresses
+                .entry(expr.clone())
+                .or_default();
+            // If `other` restored a snapshot, an account that only one of the two worlds knows
+            // missed the writes made through the word in the other one.
+            for (address, complete) in guarded.iter_mut() {
+                *complete &= candidates.get(address) == Some(&true);
+            }
             for (address, complete) in candidates {
-                guarded.entry(*address).and_modify(|own| *own &= complete).or_insert(*complete);
+                guarded.entry(*address).or_insert(*complete && !holds_state);
             }
         }
     }
@@ -5833,6 +5922,44 @@ impl SymbolicWorld {
             return Ok(false);
         }
         Ok(!self.extcode(cx, executor, address)?.is_empty() || self.nonce(executor, address)? != 0)
+    }
+
+    /// Returns the condition under which the account at the address `word`, which `account` stands
+    /// for, has code or a nonce that an equivalence check does not know.
+    ///
+    /// `word` is the address of a creation. Since it is a hash, it is assumed to name no account
+    /// whose code is known from before the run.
+    pub(crate) fn has_unknown_code_or_nonce(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: SymExpr,
+        account: Address,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        if !self.is_unknown_account(cx, executor, account)? {
+            return Ok(SymBoolExpr::constant(cx, false));
+        }
+        let word = word.address_operand(cx);
+        for &known in &executor.account_addresses {
+            let same = SymBoolExpr::eq_word_const(cx, &word, address_word(known));
+            if same.as_const() != Some(false) && !self.is_unknown_account(cx, executor, known)? {
+                self.account_constraints.push(same.not(cx));
+            }
+        }
+        let size = self.unknown_code_value(
+            cx,
+            executor,
+            word.clone(),
+            account,
+            Self::unknown_codesize_raw,
+        )?;
+        let nonce =
+            self.unknown_code_value(cx, executor, word, account, |world, cx, _, word, account| {
+                Ok(world.unknown_nonce_raw(cx, word, account))
+            })?;
+        let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
+        let no_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
+        Ok(SymBoolExpr::and(cx, vec![no_code, no_nonce]).not(cx))
     }
 
     pub(crate) fn install_code(&mut self, address: Address, code: SymCode) {
@@ -6225,8 +6352,21 @@ impl SymbolicWorld {
         let non_empty = SymBoolExpr::eq(cx, non_empty_hash.clone(), empty_hash.clone()).not(cx);
         self.account_constraints.push(non_zero);
         self.account_constraints.push(non_empty);
-        let empty_code_hash = if self.nonces.get(&account).copied().unwrap_or_default() != 0 {
-            empty_hash
+        let nonce = self.unknown_nonce_raw(cx, word, account);
+        let zero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
+        let zero_balance = SymBoolExpr::eq_word_const(cx, current_balance, U256::ZERO);
+        let empty_account = SymBoolExpr::and(cx, vec![zero_balance, zero_nonce]);
+        let zero = SymExpr::zero(cx);
+        let empty_code_hash = SymExpr::ite(cx, empty_account, zero, empty_hash);
+        let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
+        Ok(SymExpr::ite(cx, no_code, empty_code_hash, non_empty_hash))
+    }
+
+    /// Returns the nonce of an unknown account, which is not zero for the sender and the origin.
+    fn unknown_nonce_raw(&mut self, cx: &mut SymCx, word: &SymExpr, account: Address) -> SymExpr {
+        let nonce = self.nonces.get(&account).copied().unwrap_or_default();
+        if nonce != 0 {
+            SymExpr::constant(cx, U256::from(nonce))
         } else {
             let nonce = SymExpr::var(cx, &format!("nonce_{account:?}"));
             let change = UnknownChange::WhileZero("nonce");
@@ -6237,8 +6377,7 @@ impl SymbolicWorld {
                 &nonce,
                 U256::from(u64::MAX),
             ));
-            let zero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
-            let nonzero_nonce = zero_nonce.clone().not(cx);
+            let nonzero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO).not(cx);
             for active in self.non_empty_nonce_words.clone() {
                 let active = active.address_operand(cx);
                 let same = SymBoolExpr::eq(cx, word.clone(), active);
@@ -6248,13 +6387,8 @@ impl SymbolicWorld {
                         .push(SymBoolExpr::or(cx, vec![not_same, nonzero_nonce.clone()]));
                 }
             }
-            let zero_balance = SymBoolExpr::eq_word_const(cx, current_balance, U256::ZERO);
-            let empty_account = SymBoolExpr::and(cx, vec![zero_balance, zero_nonce]);
-            let zero = SymExpr::zero(cx);
-            SymExpr::ite(cx, empty_account, zero, empty_hash)
-        };
-        let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
-        Ok(SymExpr::ite(cx, no_code, empty_code_hash, non_empty_hash))
+            nonce
+        }
     }
 
     fn unknown_code_value(
@@ -6928,18 +7062,49 @@ impl SymbolicBlock {
 
         Ok(result)
     }
+
+    /// Returns an unknown hash for `block_number`, the same for equal numbers, if it is one of the
+    /// 256 most recent complete blocks, and zero otherwise.
+    pub(crate) fn unknown_block_hash_word(&self, cx: &mut SymCx, block_number: SymExpr) -> SymExpr {
+        let complete =
+            SymBoolExpr::cmp(cx, SymCmpOp::Ult, block_number.clone(), self.number.clone());
+        let distance = SymExpr::binop(cx, SymBinOp::Sub, self.number.clone(), block_number.clone());
+        let recent = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &distance, U256::from(256));
+        let readable = SymBoolExpr::and(cx, vec![complete, recent]);
+        let hash = unknown_function_word(cx, "blockhash", vec![block_number]);
+        let zero = SymExpr::zero(cx);
+        SymExpr::ite(cx, readable, hash, zero)
+    }
 }
 
 /// A cheatcode write that survives a revert of the frame that made it, see
 /// [`PathState::replay_persistent_writes`].
 #[derive(Clone, Debug)]
 pub(crate) enum PersistentWrite {
-    /// Adds `balance - previous` to an account's balance, saturating at its bounds.
-    Balance { address: Address, balance: SymExpr, previous: SymExpr },
-    /// Adds a delta to an account's nonce.
-    Nonce(Address, i128),
-    /// Marks an account created, so a revert that undoes the creation resets its nonce.
-    Created(Address),
+    /// Changes an account's balance from `previous` to `balance`.
+    Balance {
+        address: Address,
+        balance: SymExpr,
+        previous: SymExpr,
+        /// The condition under which the write was made, as a write through a symbolic address
+        /// reaches each known account only where the address names it. `balance` is `previous`
+        /// elsewhere.
+        written: SymBoolExpr,
+        /// The condition under which a replay sets `balance` instead of adding the change.
+        absolute: SymBoolExpr,
+    },
+    /// Changes an account's nonce from `previous` to `nonce`.
+    Nonce {
+        address: Address,
+        nonce: u64,
+        previous: u64,
+        /// Whether the running transaction had created the account.
+        created: bool,
+        /// Whether a replay sets `nonce` instead of adding the change.
+        absolute: bool,
+    },
     /// Marks a snapshot restore.
     Restore,
+    /// Stands in for a write that [`PathState::settle_fixed_addresses`] dropped.
+    Dropped,
 }

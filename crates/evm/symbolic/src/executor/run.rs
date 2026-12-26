@@ -17,6 +17,7 @@ impl SymbolicExecutor {
             cx: SymCx::new(),
             solver,
             deferred_incomplete: None,
+            depth_limited_paths: 0,
             deadline: None,
             nested_deferred_mode: DeferredPathMode::Skip,
             stateless_retry_safe: true,
@@ -41,6 +42,7 @@ impl SymbolicExecutor {
 
     pub(super) fn reset_run_state(&mut self, use_wall_clock_deadline: bool) {
         self.deferred_incomplete = None;
+        self.depth_limited_paths = 0;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
@@ -120,6 +122,20 @@ impl SymbolicExecutor {
             self.deadline = self.solver.unknown_deadline().or_else(|| self.timeout_deadline());
             self.solver.set_deadline(self.deadline);
         }
+    }
+
+    /// Drops a path that reached the depth limit while continuing with its siblings.
+    ///
+    /// Like after a solver-unknown result, the search for counterexamples that remains is bounded
+    /// by one timeout. Without a timeout, only the path limit bounds the paths dropped here.
+    pub(super) fn drop_path_at_depth_limit(&mut self) -> Result<(), SymbolicError> {
+        self.defer_over_hard_arithmetic(DeferredIncomplete::DepthLimit);
+        self.start_timeout_if_unset();
+        self.depth_limited_paths += 1;
+        if self.depth_limited_paths >= self.config.path_width() {
+            return Err(SymbolicError::DepthLimit(self.config.execution_depth()));
+        }
+        Ok(())
     }
 
     /// Defers an incomplete result for a hard-arithmetic branch skipped by nested execution.
@@ -219,6 +235,10 @@ impl SymbolicExecutor {
                 SymbolicStopReason::Stuck,
                 format!("unsupported symbolic execution feature: {reason}"),
             ),
+            DeferredIncomplete::DepthLimit => {
+                let err = SymbolicError::DepthLimit(self.config.execution_depth());
+                (err.stop_reason(), err.to_string())
+            }
             DeferredIncomplete::SolverUnknown => {
                 (SymbolicStopReason::Timeout, "solver returned unknown".to_string())
             }
@@ -227,6 +247,14 @@ impl SymbolicExecutor {
                 "nested hard arithmetic branch requires deferred SMT solving".to_string(),
             ),
         })
+    }
+
+    /// Returns why a run that ended with `err` is incomplete. A path dropped at the depth limit
+    /// before says more than a limit of the search that went on after it.
+    pub(super) fn incomplete_reason(&self, err: &SymbolicError) -> (SymbolicStopReason, String) {
+        self.deferred_incomplete()
+            .filter(|_| self.deferred_incomplete == Some(DeferredIncomplete::DepthLimit))
+            .unwrap_or_else(|| (err.stop_reason(), err.to_string()))
     }
 
     /// Executes one function symbolically against an already-deployed test contract.
@@ -439,11 +467,10 @@ impl SymbolicExecutor {
                 }
             }
             Ok(result) => result,
-            Err(err) => SymbolicInvariantRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.solver.stats(),
-            },
+            Err(err) => {
+                let (kind, reason) = self.incomplete_reason(&err);
+                SymbolicInvariantRunResult::Incomplete { kind, reason, stats: self.solver.stats() }
+            }
         }
     }
 
@@ -583,11 +610,8 @@ impl SymbolicExecutor {
                 self.check_timeout()?;
                 if state.depth >= depth_limit {
                     debug!(depth = state.depth, depth_limit, "symbolic depth limit reached");
-                    return Ok(SymbolicRunResult::Incomplete {
-                        kind: SymbolicStopReason::Stuck,
-                        reason: format!("symbolic depth limit exceeded ({depth_limit})"),
-                        stats: self.stats_with_paths(*completed_paths),
-                    });
+                    self.drop_path_at_depth_limit()?;
+                    break;
                 }
                 state.depth += 1;
 
@@ -1245,11 +1269,8 @@ impl SymbolicExecutor {
         err: &SymbolicError,
         paths: usize,
     ) -> SymbolicRunResult {
-        SymbolicRunResult::Incomplete {
-            kind: err.stop_reason(),
-            reason: err.to_string(),
-            stats: self.stats_with_paths(paths),
-        }
+        let (kind, reason) = self.incomplete_reason(err);
+        SymbolicRunResult::Incomplete { kind, reason, stats: self.stats_with_paths(paths) }
     }
 }
 

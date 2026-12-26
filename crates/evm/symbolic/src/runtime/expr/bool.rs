@@ -291,11 +291,13 @@ impl SymBoolExpr {
             return None;
         };
         if then_expr == expected {
-            let else_matches = Self::eq(cx, else_expr.clone(), expected.clone());
+            let else_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, else_expr.clone(), expected.clone()));
             return Some(Self::or(cx, vec![condition.clone(), else_matches]));
         }
         if else_expr == expected {
-            let then_matches = Self::eq(cx, then_expr.clone(), expected.clone());
+            let then_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, then_expr.clone(), expected.clone()));
             let condition = Self::not_bool(cx, condition.clone());
             return Some(Self::or(cx, vec![condition, then_matches]));
         }
@@ -750,7 +752,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_cached(cx, folder, folded);
@@ -764,7 +766,7 @@ impl SymBoolExpr {
             SymBoolExprKind::Cmp(op, left, right) => {
                 Self::cmp(cx, *op, left.clone(), right.clone())
             }
-        };
+        });
         let expr = folder(cx, expr);
         folded.insert(self, expr.clone());
         expr
@@ -792,7 +794,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_exprs_cached(cx, folder, folded);
@@ -810,7 +812,7 @@ impl SymBoolExpr {
                 let right = right.fold_cached(cx, folder, folded);
                 Self::cmp(cx, *op, left, right)
             }
-        };
+        });
         folded.bools.insert(self, expr.clone());
         expr
     }
