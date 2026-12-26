@@ -231,6 +231,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
+            eyre::ensure!(output.len().is_multiple_of(2), "odd number of digits: {output}");
             print_scalar(format!("0x{output}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToCheckSumAddress {
