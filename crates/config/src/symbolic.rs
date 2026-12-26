@@ -230,12 +230,13 @@ pub struct SymbolicConfig {
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
-    /// Iterations are counted per loop and calling context. Only those in which the path forks
-    /// count, so a loop with a constant number of iterations is not bounded unless its body
-    /// branches on symbolic values. Paths that would iterate further are dropped, which makes the
-    /// result incomplete if no path runs the code behind the loop. Otherwise, a `PASS` covers only
-    /// the explored iterations. When unset, loops are bounded only by `max_depth`. Setting it
-    /// disables the merged-loop-exit rerun described under `max_paths`.
+    /// Iterations are counted per loop and calling context, and the count starts over in each
+    /// nested call and in each call of an invariant sequence, including the invariant checks. Only
+    /// iterations in which the path forks count, so a loop with a constant number of iterations is
+    /// not bounded unless its body branches on symbolic values. Paths that would iterate further
+    /// are dropped, which makes the result incomplete if no path runs the code behind the loop.
+    /// Otherwise, a `PASS` covers only the explored iterations. When unset, loops are bounded only
+    /// by `max_depth`. Setting it disables the merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set.
@@ -251,7 +252,7 @@ pub struct SymbolicConfig {
     pub max_depth: u32,
     /// Maximum number of symbolic paths to explore per test.
     ///
-    /// It also caps how many calldata shapes dynamic length sets expand into. Reaching it makes
+    /// It also caps how many calldata shapes dynamic length sets expand into. Exceeding it makes
     /// the result incomplete, except that a stateless test or `forge equivalence` check that
     /// reached a symbolic branch of a stack-only loop is rerun once with the paths that leave such
     /// loops through their exit merged into one path per loop entry; the rerun's result is

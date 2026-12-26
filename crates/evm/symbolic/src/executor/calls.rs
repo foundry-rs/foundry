@@ -2749,6 +2749,7 @@ impl SymbolicExecutor {
             }
         }
 
+        let path_limit = self.config.path_width() as usize;
         let mut out = Vec::new();
         for mut branch in branches {
             let code_address = match callee {
@@ -2781,8 +2782,8 @@ impl SymbolicExecutor {
                 for condition in conditions {
                     match_branches = self.split_branches_on(match_branches, condition)?;
                 }
-                if out.len() + match_branches.len() > self.config.path_width() as usize {
-                    return Err(SymbolicError::CallPathLimit);
+                if out.len() + match_branches.len() > path_limit {
+                    return Err(SymbolicError::PathLimit(path_limit));
                 }
                 out.extend(match_branches);
             }
@@ -2796,6 +2797,7 @@ impl SymbolicExecutor {
         branches: Vec<PathState>,
         condition: SymBoolExpr,
     ) -> Result<Vec<PathState>, SymbolicError> {
+        let path_limit = self.config.path_width() as usize;
         let mismatch_condition = condition.clone().not(&mut self.cx);
         let mut next = Vec::with_capacity(branches.len());
         for branch in branches {
@@ -2820,8 +2822,8 @@ impl SymbolicExecutor {
                 }
                 (false, false) => {}
             }
-            if next.len() > self.config.path_width() as usize {
-                return Err(SymbolicError::CallPathLimit);
+            if next.len() > path_limit {
+                return Err(SymbolicError::PathLimit(path_limit));
             }
         }
         Ok(next)
