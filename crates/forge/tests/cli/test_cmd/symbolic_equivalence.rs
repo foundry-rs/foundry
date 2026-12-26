@@ -69,6 +69,97 @@ fn equivalence_proves_and_refutes_add_one(cmd: _) {
     assert_eq!(json["args"].as_array().unwrap().len(), 1);
 }
 
+// These codes compute words that nest so many operations that walking them recursively needs more
+// stack than the main thread has left.
+#[forgetest]
+fn equivalence_compares_deeply_nested_results(prj: _, cmd: _) {
+    // The second code adds one to the result of the first.
+    let pair = |code: &str| ["", "600101"].map(|add_one| format!("0x{code}{add_one}5f5260205ff3"));
+    let args = ["--calldata-lengths", "32"];
+
+    // `h = (~h) ** 32`, 500 times from `h = x`. Each power expands into multiplications.
+    let [code_a, code_b] = pair(&format!("5f35{}", "196020900a".repeat(500)));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0xc9597394c8e4e25644ebe38015cd460000060f00000002000000000100000000
+  code-b: returned 0xc9597394c8e4e25644ebe38015cd460000060f00000002000000000100000001
+Explored [..]
+
+"#]]);
+
+    prj.update_config(|config| config.symbolic.max_depth = 1_000_000);
+
+    // `storage[i] = i` for `i` from 30000 down to 1, then `h = storage[x]`, plus one unless
+    // `h == x`.
+    let [code_a, code_b] = pair("6175305b808055600190038061000357505f35805481811461001f576001015b");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // `h = iszero((i < x) * h)` for `i` from 25000 down to 1, for an `x` above 0xffff, which
+    // decides every comparison. Both codes branch on `h` and return `x`.
+    let [code_a, code_b] =
+        pair("5f3561ffff811161000c57005b5f6161a85b9082821002159060019003806100115750610027575b");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000010000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000010000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000010001
+Explored [..]
+
+"#]]);
+
+    // `h = i - h` for `i` from 40000 down to 1, starting from `h = x`, plus one unless
+    // `h == 0x1234`, which holds for a single `x` that the solver has to find.
+    let [code_a, code_b] =
+        pair("5f35619c405b90810390600190038061000557506112348114610020576001015b");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000006054
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000001234
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000001235
+Explored [..]
+
+"#]]);
+
+    // The same from 1500, in the innermost of 150 nested calls, which take most of the stack. The
+    // second calldata word counts the calls.
+    let [code_a, code_b] = pair(
+        "5f35602035806096146023576001016020525f5260205f60405f5f305af15060205ff3\
+         5b506105dc5b9081039060019003806028575061123481146041576001015b",
+    );
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000001522
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000001234
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000001235
+Explored [..]
+
+"#]]);
+
+    // A read from 30000 nested mappings, also in the innermost call: `slot = keccak256(17 . slot)`
+    // from slot 7, and `storage[slot]` after a write to `keccak256(x . 5)`.
+    let [code_a, code_b] = pair(
+        "5f35602035806096146023576001016020525f5260205f60405f5f305af15060205ff3\
+         5b505060076175305b9060205260115f5260405f2090600190038061002b57505f355f52\
+         6005602052600160405f205554",
+    );
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+}
+
 #[forgetest]
 fn equivalence_compares_storage_from_empty_or_symbolic_state(cmd: _) {
     // Clearing an empty slot changes nothing when storage starts empty.
@@ -518,6 +609,25 @@ fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
 }
 
 #[forgetest]
+fn equivalence_compares_inputs_beside_an_endless_path(cmd: _) {
+    // For x = calldataload(0), both loop forever if x == 1 and otherwise return x == 7 vs 0.
+    let seven = "0x5f35806001146012576007145f5260205ff35b601256";
+    let zero = "0x5f3580600114601157505f5f5260205ff35b601156";
+    let out = not_equivalent(&mut cmd, seven, zero, &[]);
+    assert!(
+        out.contains(
+            "differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000007"
+        ),
+        "{out}"
+    );
+    // The same code with an unreachable byte: the endless path leaves the check incomplete.
+    equivalence(&mut cmd, zero, &format!("{zero}00"), &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): symbolic depth limit exceeded ([..])
+
+"#]]);
+}
+
+#[forgetest]
 fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
     // mstore(x, mload(x)) for x = calldataload(0) runs out of gas for a large x, where stop
     // doesn't.
@@ -526,6 +636,14 @@ fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
     assert!(out.contains("code-a: ran out of gas"), "{out}");
     let ignore_oog = ["--ignore-out-of-gas"];
     assert_equivalent(&mut cmd, touch_memory, "0x00", &ignore_oog);
+    // Returning `mload(32 MiB) + 1` differs from returning 0, but the replay can't pay for it.
+    let distant_word = "0x6302000000516001015f5260205ff3";
+    equivalence(&mut cmd, distant_word, "0x5f5f5260205ff3", &ignore_oog)
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it runs out of gas
+
+"#]]);
 
     // EIP-3860 halts `create(0, type(uint256).max, size)` for initcode above the limit before
     // the out-of-range offset runs out of gas, so the halt still counts modulo gas.
@@ -609,6 +727,24 @@ Error: --code-b is an EIP-7702 delegation designator; pass the code it delegates
 "#]]);
     // Other code that starts with 0xef halts at this undefined opcode.
     assert_equivalent(&mut cmd, "0xef00", "0xfe", &[]);
+}
+
+#[forgetest]
+fn equivalence_keeps_symbolic_initcode_size(cmd: _) {
+    // `create(0, 0, size)` of the initcode `sstore(0, codesize())`, once for the size
+    // `4 + (callvalue() & 7)` and once for its maximum.
+    let create = |size: &str| format!("0x63385f550060e01b5f52{size}5f5ff000");
+    equivalence(&mut cmd, &create("34600716600401"), &create("600b"), &[])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned no data
+  code-b: returned no data
+  storage slot 0x0 of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: code-a 0x4, code-b 0xb
+Explored [..]
+
+"#]]);
 }
 
 #[forgetest]
@@ -2318,6 +2454,93 @@ Explored [..]
 
 "#]]);
     }
+}
+
+#[forgetest]
+fn equivalence_lets_creations_collide_with_existing_accounts(cmd: _) {
+    // Both codes run `create`, after which one returns whether it failed and the other `result`.
+    let failed = |create: &str, result: &str| {
+        [format!("0x{create}155f5260205ff3"), format!("0x{create}50{result}5f5260205ff3")]
+    };
+    let args = ["--value", "0", "--calldata-lengths", "0", "--promise-no-reent"];
+
+    // An earlier call may have deployed to the address of `create(0, 0, 0)`.
+    let create = "5f5f5ff0";
+    let [code_a, code_b] = failed(create, "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state [..] of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // The same for `create2(0, 0, 0, 0)` and its address.
+    let create2 = "5f5f5f5ff5";
+    let address = "737a3d6f26c2a4bdd09dd9377a260f5a65f364bee8";
+    let [code_a, code_b] = failed(create2, "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state [..] of 0x7A3d6f26C2A4BdD09dD9377A260f5a65f364Bee8: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // After `require(extcodehash(address) == keccak256(""))`, only a nonce can be there.
+    let [code_a, code_b] = failed(&format!("{address}3f5f5f20146020575f5ffd5b{create2}"), "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state nonce of 0x7A3d6f26C2A4BdD09dD9377A260f5a65f364Bee8: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // The creation always fails if the address is the sender, which has a nonce, if a
+    // `staticcall` to it returned data, if it has code after `call(gas(), 0xdead, 0, 0, 0, 0, 0)`,
+    // and after the same creation.
+    for taken in [
+        format!("{address}3314601d575f5ffd5b"),
+        format!("5f5f5f5f{address}5afa503d6023575f5ffd5b"),
+        format!("5f5f5f5f5f61dead5af150{address}3b6027575f5ffd5b"),
+        format!("{create2}50"),
+    ] {
+        let [code_a, code_b] = failed(&format!("{taken}{create2}"), "6001");
+        assert_equivalent(&mut cmd, &code_a, &code_b, &args);
+    }
+
+    // A failed creation uses up the nonce, so after `require(extcodehash(next) == 0)`, the second
+    // of two always succeeds.
+    let next = "735615deb798bb3e4dfa0139dfa1b3d433cc23b72f";
+    let creates = format!("{next}3f15601d575f5ffd5b{create}50{create}");
+    let [code_a, code_b] = failed(&creates, "5f");
+    assert_equivalent(&mut cmd, &code_a, &code_b, &args);
+
+    // The code size at the address of `create2(0, 0, 0, calldataload(0))` is the same before and
+    // after it: the created contract has no code, and none is created where there is some.
+    let create2 = "5f355f5f5ff5";
+    let address = "305f5260ff600b535f356020525f5f206040526055600b20";
+    assert_equivalent(
+        &mut cmd,
+        &format!("0x{address}3b{create2}505f5260205ff3"),
+        &format!("0x{create2}50{address}3b5f5260205ff3"),
+        &["--value", "0", "--calldata-lengths", "32"],
+    );
+
+    // `return(0, create2(0, 22, 10, salt))` for code that returns one byte: the sender pays the
+    // call value, and is not at the created address.
+    let clone =
+        |salt: &str| format!("0x6960016000526001601ff35f525f35{salt}600a60165ff55f5260205ff3");
+    let args = ["--calldata-lengths", "32"];
+    assert_equivalent(&mut cmd, &clone(""), &clone("600118600118"), &args);
+    not_equivalent(&mut cmd, &clone(""), &clone("600118"), &args);
 }
 
 #[forgetest]
@@ -4143,6 +4366,7 @@ contract ReadsAfterCall is Distinct {
 
     function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         uint256 before = address(child).balance;
         child.destroy(payable(address(0x2000)));
@@ -4339,6 +4563,7 @@ contract AssumesUnchanged is Distinct {
 
     function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         child.destroy(payable(address(0x2000)));
         return true;

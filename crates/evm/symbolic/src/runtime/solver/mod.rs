@@ -2844,13 +2844,13 @@ impl<'a> ModelSexp<'a> {
     /// Parses one S-expression; returns `None` at the end of the tokens or at a closing paren.
     fn parse(tokens: &mut impl Iterator<Item = &'a str>) -> Option<Self> {
         match tokens.next()? {
-            "(" => {
+            "(" => ensure_sufficient_stack(|| {
                 let mut items = Vec::new();
                 while let Some(item) = Self::parse(tokens) {
                     items.push(item);
                 }
                 Some(Self::List(items))
-            }
+            }),
             ")" => None,
             atom => Some(Self::Atom(atom)),
         }
@@ -2933,7 +2933,7 @@ impl<'a> ModelSexp<'a> {
                             bindings.insert(name, value);
                         }
                     }
-                    body.value(bindings)
+                    ensure_sufficient_stack(|| body.value(bindings))
                 }
                 _ => Ok(None),
             },

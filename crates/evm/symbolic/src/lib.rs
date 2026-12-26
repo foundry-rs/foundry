@@ -620,6 +620,8 @@ pub struct SymbolicExecutor {
     cx: runtime::SymCx,
     solver: runtime::SmtLibSubprocessSolver,
     deferred_incomplete: Option<DeferredIncomplete>,
+    /// Number of paths dropped at the depth limit.
+    depth_limited_paths: u32,
     deadline: Option<Instant>,
     nested_deferred_mode: DeferredPathMode,
     stateless_retry_safe: bool,
@@ -677,6 +679,7 @@ enum DeferredPathMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredIncomplete {
     Unsupported(&'static str),
+    DepthLimit,
     SolverUnknown,
     HardArithmetic,
     InvalidKeccakModel,
