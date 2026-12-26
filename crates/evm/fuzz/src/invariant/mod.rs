@@ -117,9 +117,15 @@ impl FuzzRunIdentifiedContracts {
             let Some(info) = changes.current.filter(|info| !info.is_empty_code_hash()) else {
                 continue;
             };
-            // Later calls touch a target again.
-            if changes.code.is_none() && self.targets.borrow().contains_key(&address) {
-                continue;
+            {
+                let targets = self.targets.borrow();
+                // `setUp` does not always deploy an excluded contract. Later calls touch a target
+                // again.
+                if targets.excluded.contains(&address)
+                    || (changes.code.is_none() && targets.contains_key(&address))
+                {
+                    continue;
+                }
             }
             let load_code = || match changes.code {
                 Some((_, code)) => Ok(code.clone()),
@@ -219,6 +225,8 @@ impl CachedTargetContract {
 pub struct TargetedContracts {
     /// The inner map of targeted contracts.
     pub inner: BTreeMap<Address, TargetedContract>,
+    /// The addresses from `excludeContracts()`. Never added as dynamic targets.
+    pub excluded: Vec<Address>,
 }
 
 impl TargetedContracts {
@@ -584,6 +592,9 @@ pub struct InvariantSettings {
     pub target_senders: Vec<Address>,
     /// Excluded senders for the invariant test.
     pub excluded_senders: Vec<Address>,
+    /// Excluded contracts for the invariant test.
+    #[serde(default)]
+    pub excluded_contracts: Vec<Address>,
     /// Whether the test should fail on any revert.
     pub fail_on_revert: bool,
 }
@@ -609,11 +620,15 @@ impl InvariantSettings {
         let mut excluded_senders = sender_filters.excluded.clone();
         excluded_senders.sort_unstable();
 
+        let mut excluded_contracts = targeted_contracts.excluded.clone();
+        excluded_contracts.sort_unstable();
+
         Self {
             target_contracts,
             target_selectors,
             target_senders,
             excluded_senders,
+            excluded_contracts,
             fail_on_revert,
         }
     }
@@ -655,6 +670,10 @@ impl InvariantSettings {
 
         if self.excluded_senders != other.excluded_senders {
             changes.push("excluded senders changed".to_string());
+        }
+
+        if self.excluded_contracts != other.excluded_contracts {
+            changes.push("excluded contracts changed".to_string());
         }
 
         if self.fail_on_revert != other.fail_on_revert {
@@ -905,6 +924,8 @@ mod tests {
         let setup = Address::repeat_byte(0x44);
         let untouched = Address::repeat_byte(0x45);
         let touched = Address::repeat_byte(0x46);
+        let excluded_created = Address::repeat_byte(0x47);
+        let excluded_touched = Address::repeat_byte(0x48);
         let runtime_code = Bytes::from_static(&[0x60, 0x00, 0x56]);
         let project_contracts = project_contracts_with_runtime_code_and_abi(
             "DynamicTarget",
@@ -912,6 +933,7 @@ mod tests {
             JsonAbi::new(),
         );
         let mut targets = TargetedContracts::new();
+        targets.excluded = vec![excluded_created, excluded_touched];
         for address in [existing, setup, untouched] {
             targets.inner.insert(
                 address,
@@ -927,10 +949,11 @@ mod tests {
         // The state of a call has no code for an account whose code did not change.
         let loaded = AccountInfo { code: None, ..AccountInfo::default().with_code(code.clone()) };
         state.insert_account(untouched, Some(loaded.clone()), Some(loaded.clone()));
-        insert_created_account(&mut state, created, runtime_code);
+        insert_created_account(&mut state, created, runtime_code.clone());
+        insert_created_account(&mut state, excluded_created, runtime_code);
         let storage = StorageOverlay::default();
-        let touched_only = AccountChanges {
-            address: touched,
+        let touched_only = [touched, excluded_touched].map(|address| AccountChanges {
+            address,
             original: Some(&loaded),
             current: Some(&loaded),
             created: false,
@@ -938,14 +961,14 @@ mod tests {
             touched: true,
             code: None,
             storage: &storage,
-        };
+        });
         let mut created_contracts = Vec::new();
         let setup_contracts =
             ContractsByAddress::from([(setup, ("Setup".to_string(), JsonAbi::new()))]);
 
         identified
             .collect_created_contracts(
-                state.account_changes().chain([touched_only]),
+                state.account_changes().chain(touched_only),
                 |code_hash| {
                     assert_eq!(code_hash, loaded.code_hash);
                     Ok(code.clone())
@@ -965,11 +988,13 @@ mod tests {
         assert_eq!(targets[&touched].identifier, "DynamicTarget");
         assert_eq!(targets[&setup].identifier, "AlreadyTargeted");
         assert_eq!(targets[&untouched].identifier, "AlreadyTargeted");
+        assert!(!targets.contains_key(&excluded_created));
+        assert!(!targets.contains_key(&excluded_touched));
         drop(targets);
 
         identified
             .collect_created_contracts(
-                state.account_changes().chain([touched_only]),
+                state.account_changes().chain(touched_only),
                 |_| unreachable!(),
                 &Default::default(),
                 &setup_contracts,

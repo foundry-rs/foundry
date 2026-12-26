@@ -897,20 +897,69 @@ contract DynamicTargetContract is Test {
         handler = new Handler();
     }
 
+    function excludeContracts() public view returns (address[] memory addrs) {
+        if (vm.envOr("EXCLUDE_TARGET", false)) {
+            addrs = new address[](1);
+            addrs[0] = address(0x6B175474E89094C44Da98b954EedeAC495271d0F);
+        }
+    }
+
     function invariant_dynamic_targets() public {}
+}
+
+contract ExcludedTargetContract is Test {
+    Vm constant vm = Vm(HEVM_ADDRESS);
+    Handler handler;
+
+    function setUp() public {
+        vm.etch(address(0x6B175474E89094C44Da98b954EedeAC495271d0F), type(Target).runtimeCode);
+
+        handler = new Handler();
+    }
+
+    function excludeContracts() public pure returns (address[] memory) {
+        address[] memory addrs = new address[](1);
+        addrs[0] = address(0x6B175474E89094C44Da98b954EedeAC495271d0F);
+        return addrs;
+    }
+
+    function invariant_excluded_target() public {}
 }
 "#,
     );
 
     assert_invariant(cmd.args(["test", "-j1"])).failure().stdout_eq(str![[r#"
 ...
-[PASS] invariant_explicit_target() ([RUNS])
-...
 [FAIL: wrong target selector called]
 	[SEQUENCE]
  invariant_dynamic_targets() ([RUNS])
 ...
+[PASS] invariant_excluded_target() ([RUNS])
+...
+[PASS] invariant_explicit_target() ([RUNS])
+...
 
+"#]]);
+
+    // The persisted failure calls `Target`. It is not replayed when the contract is excluded.
+    cmd.forge_fuse().args(["test", "--mt", "invariant_dynamic_targets"]);
+    cmd.env("EXCLUDE_TARGET", "true");
+    cmd.assert_with(&[
+        ("[RUNS]", r"runs: \d+, calls: \d+, reverts: \d+"),
+        (
+            "[FAILURE_PATH]",
+            r#""[^"]*/cache/invariant/failures/DynamicTargetContract/invariants/invariant_dynamic_targets""#,
+        ),
+    ])
+    .success()
+    .stderr_eq(str![[r#"
+Warning: Failure from [FAILURE_PATH] file was ignored because invariant test settings have changed: excluded contracts changed
+
+"#]])
+    .stdout_eq(str![[r#"
+...
+[PASS] invariant_dynamic_targets() ([RUNS])
+...
 "#]]);
 }
 
