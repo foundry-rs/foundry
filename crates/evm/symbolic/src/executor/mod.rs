@@ -190,15 +190,15 @@ impl SymbolicExecutor {
         state: &PathState,
         failure_world: &SymbolicWorld,
         mut outcome: CallOutcome,
-        failed_callee: Option<Address>,
+        failed_callee: Option<&SymExpr>,
         assume_no_revert: Option<&AssumeNoRevert>,
     ) -> Result<JoinedCallOutcome, SymbolicError> {
         reject_left_prank(executor, &outcome.state)?;
         let mut parent = state.clone();
         parent.first_failed_callee =
-            parent.first_failed_callee.or(outcome.state.first_failed_callee);
+            parent.first_failed_callee.or_else(|| outcome.state.first_failed_callee.clone());
         parent.first_reverted_callee =
-            parent.first_reverted_callee.or(outcome.state.first_reverted_callee);
+            parent.first_reverted_callee.or_else(|| outcome.state.first_reverted_callee.clone());
         parent.take_call_outcome_state(&mut outcome.state);
         // Like Forge's `call_end`, a frame that ends with its own `vm.expectRevert` still pending
         // reverts. If a deeper revert already matched a counted expectation, Forge's depth check
@@ -220,7 +220,7 @@ impl SymbolicExecutor {
                 {
                     // The reverter history belongs to the expectation, which the child reset.
                     parent.expected_revert = Some(expected);
-                    parent.first_failed_callee = outcome.state.first_failed_callee;
+                    parent.first_failed_callee = outcome.state.first_failed_callee.clone();
                     return Ok(JoinedCallOutcome::Success {
                         parent,
                         child: outcome.state,
@@ -260,7 +260,7 @@ impl SymbolicExecutor {
                     }
                     let reverter = expected.reverted_by(
                         failed_callee,
-                        outcome.state.first_failed_callee.or(failed_callee),
+                        outcome.state.first_failed_callee.as_ref().or(failed_callee),
                     );
                     let constraints = parent.constraints.len();
                     if assume_no_revert.is_some()
@@ -272,7 +272,7 @@ impl SymbolicExecutor {
                         )?
                     {
                         parent.expected_revert = Some(expected);
-                        parent.first_failed_callee = outcome.state.first_failed_callee;
+                        parent.first_failed_callee = outcome.state.first_failed_callee.clone();
                     } else if parent.constraints.len() != constraints {
                         return Err(SymbolicError::Unsupported(
                             "ambiguous symbolic vm.expectRevert match",
@@ -314,7 +314,10 @@ impl SymbolicExecutor {
         if let Some(assumption) = &mut parent.assume_no_revert_next_call {
             // CREATE leaves the assumption pending, but nested CALL reverts still establish its
             // first reverter. The CREATE revert itself is not a call_end event.
-            assumption.reverted_by = assumption.reverted_by.or(outcome.state.first_reverted_callee);
+            assumption.reverted_by = assumption
+                .reverted_by
+                .take()
+                .or_else(|| outcome.state.first_reverted_callee.clone());
         }
         if outcome.state.frame.is_constructor
             && let Some(child_assumption) = outcome.state.assume_no_revert_next_call.take()
@@ -362,8 +365,9 @@ impl SymbolicExecutor {
         {
             let reverter = assumption
                 .reverted_by
-                .or(outcome.state.first_reverted_callee)
-                .unwrap_or(outcome.state.address);
+                .as_ref()
+                .or(outcome.state.first_reverted_callee.as_ref())
+                .unwrap_or(&outcome.state.address_word);
             if self.assume_no_revert_matches(
                 &parent,
                 assumption,
@@ -382,7 +386,7 @@ impl SymbolicExecutor {
         }
         // Like Forge, the first failure inside the call precedes the call's own failure, which
         // `vm.assumeNoRevert` handles before it is recorded.
-        parent.first_failed_callee = parent.first_failed_callee.or(failed_callee);
+        parent.first_failed_callee = parent.first_failed_callee.or_else(|| failed_callee.cloned());
 
         if let Some(mut expected) = parent.expected_revert.clone() {
             // Like Forge, a call that succeeds under `vm.expectRevert` keeps its state, but the
@@ -400,7 +404,8 @@ impl SymbolicExecutor {
                     unmet_expected_revert,
                 });
             }
-            let reverter = expected.reverted_by(failed_callee, parent.first_failed_callee);
+            let first_failed_callee = parent.first_failed_callee.clone();
+            let reverter = expected.reverted_by(failed_callee, first_failed_callee.as_ref());
             if !self.expected_revert_matches(
                 &mut parent,
                 &expected,
@@ -698,8 +703,10 @@ impl SymbolicExecutor {
             return Ok(false);
         }
         // A revert of the root frame itself has the called contract as its reverter.
-        let reverter = expected
-            .reverted_by(Some(state.address), state.first_failed_callee.or(Some(state.address)));
+        let callee = state.address_word.clone();
+        let first_failed_callee = state.first_failed_callee.clone();
+        let reverter =
+            expected.reverted_by(Some(&callee), first_failed_callee.as_ref().or(Some(&callee)));
         let return_data = state.return_data.clone();
         self.expected_revert_matches(state, expected, reverter, &return_data)
     }

@@ -349,9 +349,7 @@ pub(crate) fn recorded_logs_return_data(cx: &mut SymCx, logs: Vec<SymbolicLog>) 
                     elements: vec![
                         SymbolicAbiValue::Array { elements: topics },
                         SymbolicAbiValue::Bytes { len: data_len, bytes: data },
-                        SymbolicAbiValue::Address {
-                            word: SymExpr::constant(cx, address_word(emitter)),
-                        },
+                        SymbolicAbiValue::Address { word: emitter },
                     ],
                 }
             })
@@ -363,6 +361,7 @@ pub(crate) fn recorded_logs_return_data(cx: &mut SymCx, logs: Vec<SymbolicLog>) 
 
 pub(crate) fn recorded_logs_json_return_data(
     cx: &mut SymCx,
+    state: &PathState,
     logs: Vec<SymbolicLog>,
 ) -> Result<SymReturnData, SymbolicError> {
     let mut bytes = Vec::new();
@@ -393,8 +392,11 @@ pub(crate) fn recorded_logs_json_return_data(
             push_hex_byte(cx, &mut bytes, byte);
         }
 
+        let emitter = state
+            .constrained_word(cx, &emitter)
+            .ok_or(SymbolicError::Unsupported("symbolic vm.getRecordedLogsJson emitter"))?;
         push_ascii(cx, &mut bytes, "\",\"emitter\":\"");
-        push_ascii(cx, &mut bytes, &format!("{emitter}"));
+        push_ascii(cx, &mut bytes, &word_to_address(emitter).to_string());
         push_ascii(cx, &mut bytes, "\"}");
     }
     push_ascii(cx, &mut bytes, "]");
@@ -435,11 +437,12 @@ pub(crate) fn revert_cheatcode_call(
     out_size: &BoundedCopySize,
     return_data: SymReturnData,
 ) -> Result<(), SymbolicError> {
-    state.first_failed_callee.get_or_insert(CHEATCODE_ADDRESS);
-    state.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
+    let vm = SymExpr::constant(cx, address_word(CHEATCODE_ADDRESS));
+    state.first_failed_callee.get_or_insert_with(|| vm.clone());
+    state.first_reverted_callee.get_or_insert_with(|| vm.clone());
     state.reverter.get_or_insert(CHEATCODE_ADDRESS);
     if let Some(assumption) = &mut state.assume_no_revert_next_call {
-        assumption.reverted_by.get_or_insert(CHEATCODE_ADDRESS);
+        assumption.reverted_by.get_or_insert(vm);
     }
     state.return_data = return_data;
     state.copy_call_output_offset(cx, out_offset, out_size)?;
