@@ -318,6 +318,18 @@ Current modeling notes:
   it, and a `CALL` increments the nonce of the caller (the pranked sender under
   a prank) even when it fails. Cheatcode, console, and `vm.mockCall` calls are
   not isolated.
+- As in concrete Forge, a new contract starts with empty storage, except for
+  slots that the transaction creating it wrote before. With isolation, a value
+  the test sets with `vm.store` is therefore gone once a `CREATE`,
+  `vm.deployCode`, or call of the test creates the contract at that address, but
+  stays after a `CREATE2` by the test itself. Forge also keeps older slots that
+  the creating transaction loaded before, with `vm.load`, a `vm.store` that was
+  reverted, or code that was at the address; the creation then reports
+  incomplete. So does a `CREATE2` whose symbolic address may equal one with
+  storage that the contract would keep, a creation at an address whose arbitrary
+  storage an earlier transaction read, and an isolated call that creates a
+  contract again at an address with storage where the transaction of its caller
+  had created one.
 - Counterexamples are shown only after successful concrete replay.
 
 ### Checked XOR specialization

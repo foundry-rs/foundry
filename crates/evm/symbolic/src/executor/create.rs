@@ -226,10 +226,12 @@ impl SymbolicExecutor {
             let mut failure = state.clone();
             failure.constraints.push(collision);
             if self.is_sat_with_state(state, &failure.constraints)? {
-                // A CREATE2 succeeds at an account that holds only a balance and keeps it, which
-                // the created account does not model.
+                // A CREATE2 succeeds at an account that holds only a balance or storage and keeps
+                // it, which the created account does not model.
                 if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
-                    self.defer_incomplete("CREATE2 at an address that may already hold a balance");
+                    self.defer_incomplete(
+                        "CREATE2 at an address that may already hold a balance or storage",
+                    );
                     continue;
                 }
                 collides = true;
@@ -269,14 +271,14 @@ impl SymbolicExecutor {
         child.prank.inherited = inherited_prank;
         child.world = failure_world.clone();
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
         }
         if let Some((origin, origin_word)) = pranked_origin {
             child.origin = origin;
             child.origin_word = origin_word;
         }
-        child.world.mark_current_transaction_created(created);
+        child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
@@ -342,7 +344,7 @@ impl SymbolicExecutor {
                     let runtime = &child.frame.return_data;
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&failure_world);
+                        parent.world.end_isolated_transaction(&failure_world);
                     }
                     // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
                     // code stays deployed and `expectCreate` does not count it.
