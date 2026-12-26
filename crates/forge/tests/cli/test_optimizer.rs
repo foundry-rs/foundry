@@ -6235,3 +6235,45 @@ Encountered a total of 3 failing tests, 0 tests succeeded
 ...
 "#]]);
 }
+
+// Constructor helpers need free functions, which Solidity supports since 0.7.1. Reading the
+// creation code does not use them, so it must work without them.
+#[forgetest]
+fn preprocess_creation_code_without_free_functions(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(foundry_config::SolcReq::Version("0.6.12".parse().unwrap()));
+    });
+    let source = r#"
+pragma solidity 0.6.12;
+contract Counter {
+    constructor(uint256) public {}
+    function number() external pure returns (uint256) { return 111; }
+}
+"#;
+    prj.add_raw_source("Counter.sol", source);
+    prj.add_raw_test(
+        "Counter.t.sol",
+        r#"
+pragma solidity 0.6.12;
+import "../src/Counter.sol";
+contract CounterTest {
+    function test_number() external {
+        bytes memory code = abi.encodePacked(type(Counter).creationCode, uint256(7));
+        Counter counter;
+        assembly { counter := create(0, add(code, 32), mload(code)) }
+        require(counter.number() == 111, "number changed");
+    }
+}
+"#,
+    );
+    cmd.arg("test").assert_success();
+
+    // The test loads the new creation code without compiling again.
+    prj.add_raw_source("Counter.sol", &source.replace("return 111", "return 222"));
+    cmd.with_no_redact().assert_failure().stdout_eq(str![[r#"
+Compiling 1 files with Solc 0.6.12
+...
+[FAIL: number changed] test_number() (gas: [..])
+...
+"#]]);
+}

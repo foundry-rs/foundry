@@ -196,8 +196,12 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
                 source_units,
             );
 
-            // Extend existing sources with preprocessor deploy helper sources.
-            sources.extend(create_deploy_helpers(gcx, constructor_context, &data));
+            // Extend existing sources with preprocessor deploy helper sources. A compiler without
+            // free functions can't parse them and doesn't need them, because deployments with
+            // constructor arguments stay native there.
+            if constructor_context.supports_free_functions {
+                sources.extend(create_deploy_helpers(gcx, constructor_context, &data));
+            }
 
             // Generate and apply preprocessor source updates.
             updates =
