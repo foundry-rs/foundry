@@ -1,15 +1,20 @@
 use super::*;
 use alloy_primitives::map::B256HashMap;
-use evm2::evm::AccountInfo;
+use evm2::{
+    Evm, EvmTypes,
+    evm::{AccountInfo, EmptyDB},
+    interpreter::Message,
+};
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
     core::{
         backend::Backend,
-        evm::{EvmFactoryFor, FoundryEvmFactory},
+        evm::{EvmEnv, EvmFactoryFor, FoundryEvmFactory, bsc_p256},
     },
     fuzz::strategies::LiteralsDictionary,
     inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
 };
+use std::cell::RefCell;
 
 /// Reads of a backend's accepted state, independent of its network.
 ///
@@ -60,6 +65,40 @@ fn backend_error(err: impl std::fmt::Display) -> SymbolicError {
     SymbolicError::Backend(err.to_string())
 }
 
+/// A token of Base, which runs a precompile for all addresses with this prefix.
+const BASE_TOKEN_ADDRESS: Address = address!("0xb200000000000000000000000000000000000000");
+
+/// The precompiles that calls run on the configured network, independent of its EVM types.
+pub(crate) trait NetworkPrecompiles {
+    /// Returns whether a call to `address` runs a precompile, which the network need not list.
+    fn contains(&self, address: Address) -> bool;
+
+    /// Runs the precompile at `address` on `input` with at most `gas` gas, without any state.
+    ///
+    /// Returns `None` when it fails, including when it runs out of gas.
+    fn run(&self, address: Address, input: &[u8], gas: u64) -> Option<Bytes>;
+}
+
+impl<T: EvmTypes> NetworkPrecompiles for RefCell<Evm<'_, T>> {
+    fn contains(&self, address: Address) -> bool {
+        self.borrow().precompiles().contains(&address)
+    }
+
+    fn run(&self, address: Address, input: &[u8], gas: u64) -> Option<Bytes> {
+        let evm = &mut *self.borrow_mut();
+        let message = Message::<T> {
+            call_target: address,
+            code_address: address,
+            input: Bytes::copy_from_slice(input).into(),
+            ..Default::default()
+        };
+        let mut precompiles = evm.take_precompiles();
+        let result = precompiles.execute(evm, &message, &mut GasTracker::new(gas));
+        evm.set_boxed_precompiles(precompiles);
+        Some(result?.ok()?.into_bytes())
+    }
+}
+
 /// Network-independent, read-only view of a concrete Foundry executor.
 ///
 /// The view is built by the caller of the public entry points so the symbolic executor does not
@@ -67,8 +106,17 @@ fn backend_error(err: impl std::fmt::Display) -> SymbolicError {
 pub struct ExecutorView<'a> {
     pub(crate) backend: &'a dyn AcceptedState,
     pub(crate) spec_id: SpecId,
-    /// Precompiles the configured network adds to those of `spec_id`.
+    /// The precompiles of the configured network, hardfork and chain, which calls run.
+    pub(crate) precompiles: Box<dyn NetworkPrecompiles + 'a>,
+    /// Those the network lists, in address order. Like Forge's, cheatcodes only reject these.
+    pub(crate) precompile_addresses: Vec<Address>,
+    /// Precompiles the configured network adds to those of `spec_id`, listed or not.
     pub(crate) network_precompiles: Vec<Address>,
+    /// Whether the network has others, such as the tokens of Tempo and Base.
+    pub(crate) unlisted_precompiles: bool,
+    /// BSC's `P256VERIFY` in `precompiles`, as [`bsc_p256`] describes it. No other precompile that
+    /// is modeled depends on the chain or the time.
+    pub(crate) bsc_p256: Option<Option<bool>>,
     pub(crate) chain_id: u64,
     pub(crate) memory_limit: u64,
     /// Gas limit of the calls and deployments the executor runs.
@@ -176,10 +224,25 @@ impl<'a> ExecutorView<'a> {
             .map(|cache| cache.accounts.keys().copied().collect())
             .unwrap_or_default();
 
+        let evm =
+            backend.factory().new_evm(EmptyDB::default(), EvmEnv { block: *block, ..evm_env });
+        let mut precompile_addresses = evm.precompiles().addresses();
+        precompile_addresses.sort_unstable();
+        let network_precompiles =
+            backend.networks().precompiles(None).into_values().collect::<Vec<_>>();
+        let unlisted_precompiles =
+            network_precompiles.iter().chain([&BASE_TOKEN_ADDRESS]).any(|address| {
+                evm.precompiles().contains(address) && !precompile_addresses.contains(address)
+            });
+
         Self {
             backend,
             spec_id: evm_env.spec.into(),
-            network_precompiles: backend.networks().precompiles(None).into_values().collect(),
+            precompiles: Box::new(RefCell::new(evm)),
+            precompile_addresses,
+            network_precompiles,
+            unlisted_precompiles,
+            bsc_p256: bsc_p256(evm_env.chain_id(), block.timestamp.saturating_to()),
             chain_id: overrides
                 .and_then(|overrides| overrides.chain_id)
                 .unwrap_or(evm_env.chain_id()),
@@ -287,6 +350,11 @@ impl<'a> ExecutorView<'a> {
     pub const fn with_legacy_failed_target(mut self, target: Option<Address>) -> Self {
         self.legacy_failed_target = target;
         self
+    }
+
+    /// Returns whether cheatcodes reject `address` as a precompile.
+    pub(crate) fn is_listed_precompile(&self, address: Address) -> bool {
+        self.precompile_addresses.binary_search(&address).is_ok()
     }
 
     /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
