@@ -16,7 +16,7 @@ use alloy_network::{
     TransactionBuilder, TransactionBuilder4844,
 };
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
-use alloy_provider::{Provider, ProviderBuilder};
+use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types::{Authorization, BlockId, TransactionRequest, trace::parity::TraceType};
 use alloy_serde::WithOtherFields;
 use alloy_signer::SignerSync;
@@ -426,6 +426,39 @@ async fn rejects_malformed_eip4844_transaction() {
     let err = handle.http_provider().send_raw_transaction(&[EIP4844_TX_TYPE_ID]).await.unwrap_err();
 
     assert!(err.to_string().contains("Failed to decode transaction"));
+}
+
+// The pool counts the maximum blob fee in full against the balance of the sender, also when the
+// cost does not fit in a `u128`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_blob_tx_with_unaffordable_blob_fee() {
+    let (api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+    let from = wallets[0].address();
+    let to = wallets[1].address();
+    let provider = http_provider(&handle.http_endpoint());
+
+    // One blob at this cap costs exactly 2^128 wei. An explicit gas limit skips gas estimation,
+    // which has its own funds check.
+    let mut tx = blob_tx(&provider, from, to, build_sidecar(b"Hello World")).await;
+    tx.max_fee_per_blob_gas = Some(1 << 111);
+    tx.gas = Some(100_000);
+    let blob_cost = U256::from(1) << 128;
+
+    // A balance equal to the blob cost alone does not cover the execution gas.
+    for balance in [None, Some(blob_cost)] {
+        if let Some(balance) = balance {
+            api.anvil_set_balance(from, balance).await.unwrap();
+        }
+        let err = provider.send_transaction(tx.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("Insufficient funds for gas * price + value"), "{err}");
+        assert_eq!(provider.get_transaction_count(from).pending().await.unwrap(), 0);
+    }
+
+    api.anvil_set_balance(from, U256::MAX).await.unwrap();
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.blob_gas_used, Some(DATA_GAS_PER_BLOB));
 }
 
 // <https://github.com/foundry-rs/foundry/issues/9924>
@@ -1125,4 +1158,90 @@ async fn rejects_blob_fee_cap_without_blob_hashes() {
             );
         }
     }
+}
+
+// Like geth, a request carrying only blobs gets its sidecar built instead of losing the blobs.
+#[tokio::test(flavor = "multi_thread")]
+async fn builds_sidecar_from_blobs() {
+    let sidecar = build_sidecar(b"Hello World");
+    let blob = sidecar.blobs[0];
+    let hashes = sidecar.versioned_hashes().collect::<Vec<_>>();
+
+    for hardfork in [EthereumHardfork::Cancun, EthereumHardfork::Osaka] {
+        let (api, handle) = spawn(config(hardfork)).await;
+        let provider = http_provider(&handle.http_endpoint());
+        let accounts = provider.get_accounts().await.unwrap();
+        let request = json!({
+            "from": accounts[0],
+            "to": accounts[1],
+            "blobs": [blob],
+            "maxFeePerBlobGas": "0x2540be400",
+        });
+        let hash: B256 =
+            provider.client().request("eth_sendTransaction", (request,)).await.unwrap();
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
+            .get_receipt()
+            .await
+            .unwrap();
+        assert!(receipt.status(), "{hardfork:?}");
+        let tx = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
+        assert_eq!(tx.inner.ty(), 3, "{hardfork:?}");
+        assert_eq!(tx.blob_versioned_hashes(), Some(hashes.as_slice()), "{hardfork:?}");
+        assert_eq!(api.anvil_get_blob_by_tx_hash(hash).unwrap(), Some(vec![blob]), "{hardfork:?}");
+    }
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let accounts = provider.get_accounts().await.unwrap();
+
+    // Calls keep accepting blobs alongside their hashes, as viem sends for estimation.
+    let request = json!({
+        "from": accounts[0],
+        "to": accounts[1],
+        "blobs": [blob],
+        "blobVersionedHashes": hashes,
+        "maxFeePerBlobGas": "0x2540be400",
+    });
+    for method in ["eth_estimateGas", "eth_call"] {
+        provider.client().request::<_, Value>(method, (&request,)).await.unwrap();
+    }
+
+    // Blobs with commitments but no proofs are rejected rather than dropped.
+    let request = json!({
+        "from": accounts[0],
+        "to": accounts[1],
+        "blobs": [blob],
+        "commitments": sidecar.commitments,
+    });
+    let error =
+        provider.client().request::<_, Value>("eth_sendTransaction", (request,)).await.unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.message, "blobs require commitments and proofs");
+
+    // A legacy gas price is rejected rather than replaced by dynamic fees.
+    let request = json!({
+        "from": accounts[0],
+        "to": accounts[1],
+        "blobs": [blob],
+        "gasPrice": "0x59682f00",
+    });
+    let error =
+        provider.client().request::<_, Value>("eth_sendTransaction", (request,)).await.unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.message, "blob transactions don't take gasPrice");
+    assert_eq!(provider.get_block_number().await.unwrap(), 0);
+
+    // A blob fee cap with no blobs still builds an EIP-1559 transaction.
+    let request = json!({
+        "from": accounts[0],
+        "to": accounts[1],
+        "blobs": [],
+        "maxFeePerBlobGas": "0x2540be400",
+    });
+    let hash: B256 = provider.client().request("eth_sendTransaction", (request,)).await.unwrap();
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert_eq!(receipt.inner.inner.r#type, 2);
 }

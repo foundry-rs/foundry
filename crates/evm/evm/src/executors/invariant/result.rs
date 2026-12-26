@@ -3,6 +3,7 @@ use super::{
     LiveInvariantStats, call_after_invariant_function, call_invariant_function,
     error::{InvariantRunCtx, invariant_test_error, record_handler_assertion_bug},
     failure_provenance,
+    passed::PassedChecks,
     shrink::TerminalFailureSite,
 };
 use crate::executors::{Executor, RawCallResult};
@@ -154,7 +155,8 @@ pub fn did_fail_on_assert<FEN: FoundryEvmNetwork>(
 }
 
 /// Given the executor state, asserts that no invariant has been broken. Otherwise, it fills the
-/// external `invariant_failures.failed_invariant` map.
+/// external `invariant_failures.failed_invariant` map. Skips the checks that would repeat one of
+/// `passed_checks`.
 ///
 /// Returns the first newly-broken invariant in declaration order (if any), so callers can
 /// attribute the failure event without re-scanning `invariant_failures.errors` afterwards.
@@ -165,6 +167,7 @@ pub(crate) fn assert_invariants<'a, FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     calldata: &[BasicTxDetails],
     invariant_failures: &mut InvariantFailures,
+    passed_checks: &mut PassedChecks<FEN>,
 ) -> Result<(Option<&'a Function>, bool)> {
     let mut inner_sequence = None;
     let mut first_broken: Option<&'a Function> = None;
@@ -175,9 +178,12 @@ pub(crate) fn assert_invariants<'a, FEN: FoundryEvmNetwork>(
         calldata,
     };
 
+    passed_checks.start(executor);
     for (idx, (invariant, fail_on_revert)) in invariant_contract.invariant_fns.iter().enumerate() {
         // We only care about invariants which we haven't broken yet.
-        if invariant_failures.has_failure(invariant) {
+        if invariant_failures.has_failure(invariant)
+            || passed_checks.repeats(idx, invariant_contract, executor)
+        {
             continue;
         }
 
@@ -187,7 +193,9 @@ pub(crate) fn assert_invariants<'a, FEN: FoundryEvmNetwork>(
         if call_result.execution_cancelled {
             return Ok((first_broken, true));
         }
-        if !success {
+        if success {
+            passed_checks.record(idx, call_result);
+        } else {
             call_result.failure_provenance =
                 failure_provenance(executor, invariant_config, |executor| {
                     call_invariant_function(executor, invariant_contract.address, calldata)
@@ -292,24 +300,35 @@ pub(crate) fn can_continue<'a, FEN: FoundryEvmNetwork>(
         }
 
         if is_optimization {
-            // Optimization mode: call invariant and track max value, never fail.
-            let (inv_result, success) = call_invariant_function(
+            // Optimization mode: call invariant and track max value, never fail. A check that
+            // repeats an earlier one returns a value this run already tracks.
+            let anchor = invariant_contract.anchor_idx;
+            invariant_run.passed_checks.start(&invariant_run.executor);
+            if !invariant_run.passed_checks.repeats(
+                anchor,
+                invariant_contract,
                 &invariant_run.executor,
-                invariant_contract.address,
-                invariant_contract.anchor_calldata(),
-            )?;
-            if inv_result.execution_cancelled {
-                return Ok(ContinueOutcome { continues: true, cancelled: true });
-            }
-            if success
-                && inv_result.result.len() >= 32
-                && let Some(value) = I256::try_from_be_slice(&inv_result.result[..32])
-            {
-                // Track the best value and its prefix length for this run
-                // (used for corpus persistence — materialized once at run end).
-                if invariant_run.optimization_value.is_none_or(|prev| value > prev) {
-                    invariant_run.optimization_value = Some(value);
-                    invariant_run.optimization_prefix_len = invariant_run.inputs.len();
+            ) {
+                let (inv_result, success) = call_invariant_function(
+                    &invariant_run.executor,
+                    invariant_contract.address,
+                    invariant_contract.anchor_calldata(),
+                )?;
+                if inv_result.execution_cancelled {
+                    return Ok(ContinueOutcome { continues: true, cancelled: true });
+                }
+                if success {
+                    if inv_result.result.len() >= 32
+                        && let Some(value) = I256::try_from_be_slice(&inv_result.result[..32])
+                    {
+                        // Track the best value and its prefix length for this run
+                        // (used for corpus persistence — materialized once at run end).
+                        if invariant_run.optimization_value.is_none_or(|prev| value > prev) {
+                            invariant_run.optimization_value = Some(value);
+                            invariant_run.optimization_prefix_len = invariant_run.inputs.len();
+                        }
+                    }
+                    invariant_run.passed_checks.record(anchor, inv_result);
                 }
             }
         }
@@ -416,6 +435,7 @@ pub(crate) fn can_continue<'a, FEN: FoundryEvmNetwork>(
             &invariant_run.executor,
             &invariant_run.inputs,
             &mut invariant_test.test_data.failures,
+            &mut invariant_run.passed_checks,
         )?;
         if cancelled {
             return Ok(ContinueOutcome { continues: true, cancelled: true });
@@ -562,6 +582,7 @@ mod tests {
             &executor,
             &[],
             &mut failures,
+            &mut PassedChecks::default(),
         )
         .unwrap();
 

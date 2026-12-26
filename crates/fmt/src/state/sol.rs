@@ -2076,7 +2076,7 @@ impl<'ast> State<'_, 'ast> {
                     s.print_ident(&arg.name);
                     s.word(":");
                     if s.same_source_line(arg.name.span.hi(), arg.value.span.hi())
-                        || !s.print_trailing_comment(arg.name.span.hi(), None)
+                        || !s.print_trailing_comment(arg.name.span.hi(), Some(arg.value.span.lo()))
                     {
                         s.nbsp();
                     }

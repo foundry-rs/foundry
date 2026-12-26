@@ -129,12 +129,21 @@ impl NatSpec {
     /// Returns Foundry inline config values translated from legacy Halmos annotations.
     ///
     /// Native `forge-config:` annotations remain preferred. This compatibility path only
-    /// translates the Halmos flags that map cleanly onto Foundry symbolic config.
+    /// translates the Halmos flags that map cleanly onto Foundry symbolic config. An annotation
+    /// ends at the next tag, and later lines belong to it if they start with a flag.
     pub fn halmos_config_values(&self) -> Result<Vec<String>, InlineConfigError> {
         let mut values = Vec::new();
-        for line in self.docs.lines() {
-            let Some(idx) = line.find(HALMOS_CONFIG_PREFIX) else { continue };
-            let args = line[idx + HALMOS_CONFIG_PREFIX.len()..].trim();
+        let mut in_annotation = false;
+        for line in self.docs.lines().map(str::trim) {
+            let args = if let Some((_, args)) = line.split_once(HALMOS_CONFIG_PREFIX) {
+                in_annotation = true;
+                args.trim()
+            } else if in_annotation && line.starts_with("--") {
+                line
+            } else {
+                in_annotation &= !line.starts_with('@');
+                continue;
+            };
             translate_halmos_config(args, &mut values).map_err(|message| InlineConfigError {
                 location: self.location_string(),
                 kind: InlineConfigErrorKind::InvalidHalmosConfig(message),
@@ -530,30 +539,19 @@ impl<'a> SolarParser<'a> {
                 return;
             }
             let mut span = Span::DUMMY;
-            let lines = item
-                .docs
-                .iter()
-                .filter_map(|d| {
-                    let s = d.symbol.as_str();
-                    if !contains_inline_config(s) {
-                        return None;
-                    }
-                    span = if span.is_dummy() { d.span } else { span.to(d.span) };
-                    match d.kind {
-                        ast::CommentKind::Line => Some(s.trim().to_string()),
-                        ast::CommentKind::Block => Some(
-                            s.lines()
-                                .filter(|line| contains_inline_config(line))
-                                .map(|line| line.trim_start().trim_start_matches('*').trim())
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        ),
-                    }
-                })
-                .join("\n");
-            if lines.is_empty() {
+            for doc in item.docs.iter().filter(|doc| contains_inline_config(doc.symbol.as_str())) {
+                span = if span.is_dummy() { doc.span } else { span.to(doc.span) };
+            }
+            if span.is_dummy() {
                 return;
             }
+            let docs = item
+                .docs
+                .iter()
+                .flat_map(|doc| doc.symbol.as_str().lines())
+                .map(|line| line.trim_start().trim_start_matches('*').trim())
+                .filter(|line| !line.is_empty())
+                .join("\n");
             natspecs.push(NatSpec {
                 contract: contract_id.to_string(),
                 function: if let ast::ItemKind::Function(f) = &item.kind {
@@ -570,7 +568,7 @@ impl<'a> SolarParser<'a> {
                     let (_, loc) = self.sess.source_map().span_to_location_info(span);
                     format!("{}:{}", loc.lo.line, loc.lo.col.0 + 1)
                 },
-                docs: lines,
+                docs,
             });
         };
 

@@ -408,27 +408,6 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Pro
         self.paths.cache.with_file_name(name)
     }
 
-    /// Parses the sources in memory and collects all the contract names mapped to their file paths.
-    fn collect_contract_names(&self) -> Result<HashMap<String, Vec<PathBuf>>>
-    where
-        T: Clone,
-        C: Clone,
-    {
-        let graph = Graph::<C::Parser>::resolve(&self.paths)?;
-        let mut contracts: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        if !graph.is_empty() {
-            for node in &graph.nodes {
-                for contract_name in node.data.contract_names() {
-                    contracts
-                        .entry(contract_name.clone())
-                        .or_default()
-                        .push(node.path().to_path_buf());
-                }
-            }
-        }
-        Ok(contracts)
-    }
-
     /// Finds the path of the contract with the given name.
     /// Throws error if multiple or no contracts with the same name are found.
     pub fn find_contract_path(&self, target_name: &str) -> Result<PathBuf>
@@ -436,19 +415,23 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Pro
         T: Clone,
         C: Clone,
     {
-        let mut contracts = self.collect_contract_names()?;
-
-        if contracts.get(target_name).is_none_or(|paths| paths.is_empty()) {
-            return Err(SolcError::msg(format!("No contract found with the name `{target_name}`")));
-        }
-        let mut paths = contracts.remove(target_name).unwrap();
-        if paths.len() > 1 {
-            return Err(SolcError::msg(format!(
+        let graph = Graph::<C::Parser>::resolve(&self.paths)?;
+        let mut paths = graph.nodes.iter().flat_map(|node| {
+            node.data
+                .contract_names()
+                .iter()
+                .filter(|name| *name == target_name)
+                .map(|_| node.path())
+        });
+        match (paths.next(), paths.next()) {
+            (None, _) => {
+                Err(SolcError::msg(format!("No contract found with the name `{target_name}`")))
+            }
+            (Some(path), None) => Ok(path.to_path_buf()),
+            (Some(_), Some(_)) => Err(SolcError::msg(format!(
                 "Multiple contracts found with the name `{target_name}`"
-            )));
+            ))),
         }
-
-        Ok(paths.remove(0))
     }
 
     /// Invokes [CompilerSettings::update_output_selection] on the project's settings and all
