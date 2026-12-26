@@ -18,7 +18,7 @@ use foundry_cli::{
     opts::{EtherscanOpts, RpcOpts},
     utils::{self, LoadConfig},
 };
-use foundry_common::{ContractsByArtifact, compile::ProjectCompiler};
+use foundry_common::{ContractsByArtifact, compile::ProjectCompiler, has_metadata_hash};
 use foundry_compilers::{SVM_BUILD, artifacts::EvmVersion, info::ContractInfo, svm_untagged};
 use foundry_config::{
     Chain, Config, NamedChain,
@@ -989,13 +989,21 @@ impl VerifyArgs {
 
             // Match the build's dynamic test linking so the build cache stays valid. It rewrites
             // test contracts, so a contract that embeds one is only found by a native compile,
-            // which runs only when the first lookup has no unique exact match.
+            // which runs only when the first lookup has no unique exact match. Without a metadata
+            // hash, an exact match does not identify the source, so only the native lookup can
+            // report ambiguity.
             let mut found = None;
-            for dynamic_test_linking in [config.dynamic_test_linking, false] {
+            let first_pass = config.dynamic_test_linking && has_metadata_hash(&code);
+            for dynamic_test_linking in [first_pass, false] {
                 let output = ProjectCompiler::new()
                     .quiet(true)
+                    .bail(!dynamic_test_linking)
                     .dynamic_test_linking(dynamic_test_linking)
                     .compile(&project)?;
+                // Rewritten sources can fail where native ones compile, such as on old solc.
+                if dynamic_test_linking && output.has_compiler_errors() {
+                    continue;
+                }
                 let contracts = ContractsByArtifact::new(
                     output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
                 );

@@ -16,7 +16,7 @@ use axum::{
 use forge_script_sequence::ScriptSequence;
 use foundry_cli::utils::parse_json;
 use foundry_common::retry::Retry;
-use foundry_compilers::PathStyle;
+use foundry_compilers::{PathStyle, artifacts::BytecodeHash};
 use foundry_evm::traces::CallKind;
 use foundry_test_utils::{
     forgetest,
@@ -1522,4 +1522,25 @@ No files changed, compilation skipped
 
 "#]
     ]);
+
+    // Without a metadata hash, the source copy and the test factory match exactly, so the lookup
+    // stays ambiguous instead of picking the copy that dynamic linking leaves unchanged.
+    prj.update_config(|config| config.bytecode_hash = BytecodeHash::None);
+    let create = cmd
+        .forge_fuse()
+        .args(["create", "test/CounterFactory.t.sol:CounterFactory", "--broadcast", "--json"])
+        .args(["--rpc-url", rpc.as_str(), "--private-key", pk.as_str()])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let create = serde_json::from_str::<serde_json::Value>(&create).unwrap();
+    let address = create["deployedTo"].as_str().unwrap();
+    cmd.forge_fuse()
+        .args(["verify-contract", address, "--show-standard-json-input", "--rpc-url"])
+        .arg(rpc.as_str())
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Multiple local contracts match the deployed bytecode exactly. Specify the contract as <path>:<contract>
+
+"#]]);
 }

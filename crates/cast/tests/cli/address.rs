@@ -177,6 +177,51 @@ No files changed, compilation skipped
         .args(["create2", "init-code-hash", "InitCodeHashFactory"])
         .assert_success()
         .stdout_eq(format!("{expected}\n"));
+
+    // Dynamic test linking keeps a cached script when an import changes only its implementation,
+    // which leaves the script's metadata hash stale, so the hash must use a native compile.
+    prj.add_script(
+        "InitCodeHashAdapter.s.sol",
+        r#"
+import {InitCodeHash} from "../src/InitCodeHash.sol";
+
+contract InitCodeHashAdapter {
+    function owner(InitCodeHash target) external view returns (address) {
+        return target.owner();
+    }
+}
+"#,
+    );
+    cmd.forge_fuse().arg("build").assert_success();
+    prj.add_source(
+        "InitCodeHash",
+        r#"
+contract InitCodeHash {
+    int256 public immutable value;
+    address public immutable owner;
+
+    constructor(int256 value_, address owner_) {
+        value = value_ + 1;
+        owner = owner_;
+    }
+}
+"#,
+    );
+    cmd.forge_fuse().arg("build").assert_success();
+    let hash = cmd
+        .cast_fuse()
+        .current_dir(prj.root())
+        .args(["create2", "init-code-hash", "InitCodeHashAdapter"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let adapter = cmd
+        .forge_fuse()
+        .args(["inspect", "InitCodeHashAdapter", "bytecode", "--no-dynamic-test-linking"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(hash.trim(), keccak256(hex::decode(adapter.trim()).unwrap()).to_string());
 }
 
 #[casttest]
