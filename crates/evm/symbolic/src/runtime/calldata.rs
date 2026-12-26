@@ -33,14 +33,8 @@ impl SymCalldata {
                 Err(_) => SymExpr::zero(cx),
             };
         }
-        let mut result = SymExpr::zero(cx);
-        for candidate in (0..self.size).rev() {
-            let candidate_expr = SymExpr::constant(cx, U256::from(candidate));
-            let condition = SymBoolExpr::eq(cx, offset.clone(), candidate_expr);
-            let word = self.bytes.word_at(cx, candidate);
-            result = SymExpr::ite(cx, condition, word, result);
-        }
-        result
+        let offsets = offset.possible_values(0..self.size);
+        offset.select_value(cx, offsets, |cx, offset| self.bytes.word_at(cx, offset))
     }
 
     pub(crate) fn read_bytes_offset(
@@ -85,13 +79,14 @@ impl BoundedCopySize {
     pub(crate) fn read_from_memory(
         &self,
         cx: &mut SymCx,
-        memory: &SymMemory,
+        state: &PathState,
         offset: SymExpr,
     ) -> SymBytes {
+        let offset = state.memory_offset(cx, offset);
         match self {
-            Self::Concrete(size) => memory.read_bytes_offset(cx, offset, *size),
+            Self::Concrete(size) => state.memory.read_bytes_offset(cx, offset, *size),
             Self::Symbolic { size, max_size } => {
-                memory.read_bytes_symbolic_size(cx, offset, size.clone(), *max_size)
+                state.memory.read_bytes_symbolic_size(cx, offset, size.clone(), *max_size)
             }
         }
     }

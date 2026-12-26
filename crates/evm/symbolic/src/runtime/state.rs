@@ -1091,7 +1091,10 @@ impl PathState {
     /// deferred feasibility check is sound because `self.constraints` and
     /// `self.needs_feasibility_check` stay intact, so unsatisfiable paths are still discarded.
     pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
-        let bytes = self.frame.memory.load_word_bytes_offset(cx, offset);
+        let minimum_offset = self.lower_bound_usize(&offset);
+        let maximum_offset = self.upper_bound_usize(cx, &offset);
+        let bytes =
+            self.frame.memory.load_word_bytes_offset(cx, offset, minimum_offset, maximum_offset);
         if let Some(word) = bytes.try_word_at(cx, 0) {
             return word;
         }
@@ -1119,6 +1122,7 @@ impl PathState {
         dest: SymExpr,
         size: &BoundedCopySize,
     ) -> Result<(), SymbolicError> {
+        let dest = self.memory_offset(cx, dest);
         let CallFrame { memory, return_data, .. } = &mut self.frame;
         memory.copy_call_output_offset(cx, dest, size, return_data)
     }
@@ -1133,6 +1137,16 @@ impl PathState {
         expr: &SymExpr,
     ) -> Option<Result<usize, U256>> {
         self.constrained_word(cx, expr).map(|value| usize::try_from(value).map_err(|_| value))
+    }
+
+    /// Returns the memory offset `word` with the bounds that this path puts on it.
+    ///
+    /// Without an upper bound, the positions after `word` may wrap around to zero, which only a
+    /// range of size zero allows, so there is no lower bound either.
+    pub(crate) fn memory_offset(&self, cx: &mut SymCx, word: SymExpr) -> MemoryOffset {
+        let maximum = self.upper_bound_usize(cx, &word);
+        let minimum = maximum.map_or(0, |_| self.lower_bound_usize(&word));
+        MemoryOffset { word, minimum, maximum }
     }
 
     pub(crate) fn upper_bound_usize(&self, _cx: &mut SymCx, expr: &SymExpr) -> Option<usize> {
