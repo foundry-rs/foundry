@@ -840,7 +840,7 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                 if let Some(function) = &tx.function {
                     name = format!("{name}.{function}");
                 }
-                sh_err!(
+                sh_warn!(
                     "`{name}` is above the transaction gas limit of chain {} ({gas} > {cap}).",
                     provider_info.chain
                 )?;

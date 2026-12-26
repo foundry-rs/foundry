@@ -3407,3 +3407,38 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Test transactions enforce EIP-7825's gas cap with `enable_tx_gas_limit` on a network whose
+// default spec has no cap.
+#[forgetest]
+fn test_optimism_karst_tx_gas_limit_cap(prj: _, cmd: _) {
+    prj.add_test(
+        "TxGasLimitCap.t.sol",
+        r#"
+contract TxGasLimitCapTest {
+    function test_pass() public pure {}
+}
+"#,
+    );
+
+    prj.update_config(|config| {
+        config.hardfork = Some("optimism:karst".parse().unwrap());
+        config.gas_limit = 26_000_000.into();
+    });
+    cmd.args(["test", "--mc", "TxGasLimitCapTest"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for test/TxGasLimitCap.t.sol:TxGasLimitCapTest
+[PASS] test_pass() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    prj.update_config(|config| config.enable_tx_gas_limit = true);
+    cmd.forge_fuse().args(["test", "--mc", "TxGasLimitCapTest"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/TxGasLimitCap.t.sol:TxGasLimitCapTest
+[FAIL: EVM error; transaction validation error: transaction [GAS_LIMIT] is greater than the cap (16777216)] setUp() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

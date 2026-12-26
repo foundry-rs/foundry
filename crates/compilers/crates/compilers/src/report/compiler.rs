@@ -7,7 +7,12 @@
 
 use foundry_compilers_artifacts::{CompilerOutput, SolcInput};
 use semver::Version;
-use std::{env, path::PathBuf, str::FromStr};
+use serde::Serialize;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 /// Debug Helper type that can be used to write the [crate::compilers::solc::Solc] [SolcInput] and
 /// [CompilerOutput] to disk if configured.
@@ -85,30 +90,25 @@ struct Target {
 
 impl Target {
     fn write_input(&self, input: &SolcInput, version: &Version) {
-        trace!("logging compiler input to {}", self.dest_input.display());
-        match serde_json::to_string_pretty(input) {
-            Ok(json) => {
-                if let Err(err) = std::fs::write(get_file_name(&self.dest_input, version), json) {
-                    error!("Failed to write compiler input: {}", err)
-                }
-            }
-            Err(err) => {
-                error!("Failed to serialize compiler input: {}", err)
-            }
-        }
+        write_json(&self.dest_input, input, version, "compiler input");
     }
 
     fn write_output(&self, output: &CompilerOutput, version: &Version) {
-        trace!("logging compiler output to {}", self.dest_output.display());
-        match serde_json::to_string_pretty(output) {
-            Ok(json) => {
-                if let Err(err) = std::fs::write(get_file_name(&self.dest_output, version), json) {
-                    error!("Failed to write compiler output: {}", err)
-                }
+        write_json(&self.dest_output, output, version, "compiler output");
+    }
+}
+
+/// Writes `value` as pretty JSON to the versioned file name of `dest`, logging failures.
+fn write_json(dest: &Path, value: &impl Serialize, version: &Version, kind: &str) {
+    trace!("logging {kind} to {}", dest.display());
+    match serde_json::to_string_pretty(value) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(get_file_name(dest, version), json) {
+                error!("Failed to write {kind}: {}", err)
             }
-            Err(err) => {
-                error!("Failed to serialize compiler output: {}", err)
-            }
+        }
+        Err(err) => {
+            error!("Failed to serialize {kind}: {}", err)
         }
     }
 }
@@ -125,26 +125,17 @@ impl Default for Target {
 impl FromStr for Target {
     type Err = Box<dyn std::error::Error + Send + Sync>;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut dest_input = None;
-        let mut dest_output = None;
+        let mut target = Self::default();
         for part in s.split(',') {
             let (name, val) =
                 part.split_once('=').ok_or_else(|| BadName { name: part.to_string() })?;
             match name {
-                "i" | "in" | "input" | "compilerinput" => {
-                    dest_input = Some(PathBuf::from(val));
-                }
-                "o" | "out" | "output" | "compileroutput" => {
-                    dest_output = Some(PathBuf::from(val));
-                }
+                "i" | "in" | "input" | "compilerinput" => target.dest_input = val.into(),
+                "o" | "out" | "output" | "compileroutput" => target.dest_output = val.into(),
                 _ => return Err(BadName { name: part.to_string() }.into()),
             };
         }
-
-        Ok(Self {
-            dest_input: dest_input.unwrap_or_else(|| "compiler-input.json".into()),
-            dest_output: dest_output.unwrap_or_else(|| "compiler-output.json".into()),
-        })
+        Ok(target)
     }
 }
 

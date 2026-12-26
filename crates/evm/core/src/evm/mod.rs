@@ -111,7 +111,7 @@ pub trait FoundryEvmFactory: Clone + Debug + Default + Send + Sync + 'static {
         + EvmTypesHost<
             SpecId: ExecutionSpec + Default + Debug + PartialEq + Send + Sync + Unpin,
             Tx: Typed2718 + Clone + Debug + Send + Sync,
-            BlockEnvExt: Copy + Debug + Default + Send + Sync + 'static,
+            BlockEnvExt: Copy + Debug + Default + PartialEq + Send + Sync + 'static,
             EvmExt: FoundryEvmExt<<Self::Types as EvmTypesHost>::Tx>,
             TxResultExt: FoundryTxResultExt,
         >;

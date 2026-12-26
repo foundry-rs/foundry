@@ -196,9 +196,7 @@ impl SolDataBuilder {
             Ok((sess, ast)) => builder.parse_from_ast(sess, ast),
             Err(err) => {
                 builder.parse_from_regex(content);
-                if let Some(err) = err {
-                    builder.parse_err = Some(err);
-                }
+                builder.parse_err = err;
             }
         }
         builder.build(content, file)
@@ -233,8 +231,9 @@ impl SolDataBuilder {
                         }
                         ast::ImportItems::Aliases(aliases) => aliases,
                     };
-                    let sol_import = SolImport::new(PathBuf::from(path)).set_aliases(
-                        aliases
+                    let sol_import = SolImport {
+                        path: PathBuf::from(path),
+                        aliases: aliases
                             .iter()
                             .map(|(id, alias)| match alias {
                                 Some(al) => SolImportAlias::Contract(
@@ -244,7 +243,7 @@ impl SolDataBuilder {
                                 None => SolImportAlias::File(id.name.to_string()),
                             })
                             .collect(),
-                    );
+                    };
                     self.imports.push(Spanned::new(sol_import, loc));
                 }
 
@@ -262,23 +261,13 @@ impl SolDataBuilder {
     }
 
     fn parse_from_regex(&mut self, content: &str) {
-        if self.version.is_none() {
-            self.version = utils::capture_outer_and_inner(
-                content,
-                &utils::RE_SOL_PRAGMA_VERSION,
-                &["version"],
-            )
-            .first()
-            .map(|(cap, name)| Spanned::new(name.as_str().to_owned(), cap.range()));
-        }
-        if self.imports.is_empty() {
-            self.imports = capture_imports(content);
-        }
-        if self.contract_names.is_empty() {
-            utils::RE_CONTRACT_NAMES.captures_iter(content).for_each(|cap| {
-                self.contract_names.push(cap[1].to_owned());
-            });
-        }
+        self.version =
+            utils::capture_outer_and_inner(content, &utils::RE_SOL_PRAGMA_VERSION, &["version"])
+                .first()
+                .map(|(cap, name)| Spanned::new(name.as_str().to_owned(), cap.range()));
+        self.imports = capture_imports(content);
+        self.contract_names =
+            utils::RE_CONTRACT_NAMES.captures_iter(content).map(|cap| cap[1].to_owned()).collect();
     }
 
     fn build(self, content: &str, file: &Path) -> SolData {
@@ -330,11 +319,6 @@ impl SolImport {
 
     pub fn aliases(&self) -> &[SolImportAlias] {
         &self.aliases
-    }
-
-    fn set_aliases(mut self, aliases: Vec<SolImportAlias>) -> Self {
-        self.aliases = aliases;
-        self
     }
 }
 
@@ -391,7 +375,7 @@ impl<T> Spanned<T> {
     }
 }
 
-fn library_is_inlined(contract: &ast::ItemContract<'_>) -> bool {
+pub(crate) fn library_is_inlined(contract: &ast::ItemContract<'_>) -> bool {
     contract
         .body
         .iter()
@@ -424,8 +408,7 @@ pub fn capture_imports(content: &str) -> Vec<Spanned<SolImport>> {
                     aliases.push(import_alias);
                 }
             }
-            let sol_import =
-                SolImport::new(PathBuf::from(name_match.as_str())).set_aliases(aliases);
+            let sol_import = SolImport { path: PathBuf::from(name_match.as_str()), aliases };
             imports.push(Spanned::new(sol_import, statement_match.range()));
         }
     }

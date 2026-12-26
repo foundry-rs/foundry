@@ -173,7 +173,7 @@ Encountered 1 failing test in test/Erc4626Inflation.t.sol:Erc4626Inflation
 
 Encountered a total of 2 failing tests, 1 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 2 failed tests
+Tip: Run `forge test --symbolic --rerun` to retry only the 2 failed tests
 
 "#]]);
 }

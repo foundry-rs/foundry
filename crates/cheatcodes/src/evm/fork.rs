@@ -4,7 +4,7 @@ use crate::{
 };
 use alloy_dyn_abi::DynSolValue;
 use alloy_network::AnyNetwork;
-use alloy_primitives::{Address, B256, U256, map::AddressHashMap};
+use alloy_primitives::{Address, B256, U256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types::Filter;
 use alloy_sol_types::SolValue;
@@ -67,48 +67,36 @@ impl Cheatcode for createSelectFork_2Call {
 impl Cheatcode for rollFork_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { blockNumber } = self;
-        persist_caller(ccx);
-        let result = fork_op(ccx, |db, evm| {
+        roll_fork(ccx, None, |db, evm| {
             db.roll_fork(None, (*blockNumber).to(), evm, ExecutionPhase::InFlight)
-        })?;
-        record_fork_roll(ccx, None);
-        Ok(result)
+        })
     }
 }
 
 impl Cheatcode for rollFork_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { txHash } = self;
-        persist_caller(ccx);
-        let result = fork_op(ccx, |db, evm| {
+        roll_fork(ccx, None, |db, evm| {
             db.roll_fork_to_transaction(None, *txHash, evm, ExecutionPhase::InFlight)
-        })?;
-        record_fork_roll(ccx, None);
-        Ok(result)
+        })
     }
 }
 
 impl Cheatcode for rollFork_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { forkId, blockNumber } = self;
-        persist_caller(ccx);
-        let result = fork_op(ccx, |db, evm| {
+        roll_fork(ccx, Some(*forkId), |db, evm| {
             db.roll_fork(Some(*forkId), (*blockNumber).to(), evm, ExecutionPhase::InFlight)
-        })?;
-        record_fork_roll(ccx, Some(*forkId));
-        Ok(result)
+        })
     }
 }
 
 impl Cheatcode for rollFork_3Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { forkId, txHash } = self;
-        persist_caller(ccx);
-        let result = fork_op(ccx, |db, evm| {
+        roll_fork(ccx, Some(*forkId), |db, evm| {
             db.roll_fork_to_transaction(Some(*forkId), *txHash, evm, ExecutionPhase::InFlight)
-        })?;
-        record_fork_roll(ccx, Some(*forkId));
-        Ok(result)
+        })
     }
 }
 
@@ -117,13 +105,7 @@ impl Cheatcode for selectForkCall {
         let Self { forkId } = self;
         persist_caller(ccx);
         check_broadcast(ccx.state)?;
-        let source_fork_id = ccx.active_fork_id();
-        let initial = ccx.state.created_account_bindings(None);
-        let propagated = persistent_created_accounts(ccx);
-        let result =
-            fork_op(ccx, |db, evm| db.select_fork(*forkId, evm, ExecutionPhase::InFlight))?;
-        record_fork_switch(ccx, source_fork_id, initial, propagated);
-        Ok(result)
+        switch_fork(ccx, |db, evm| db.select_fork(*forkId, evm, ExecutionPhase::InFlight))
     }
 }
 
@@ -222,10 +204,7 @@ impl Cheatcode for isPersistentCall {
 impl Cheatcode for rpc_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { method, params } = self;
-        let url = ccx.active_fork_url().ok_or_else(|| fmt_err!("no active fork URL found"))?;
-        let result = rpc_call(&url, method, params)?;
-        refresh_active_fork_state(ccx, method, params)?;
-        Ok(result)
+        active_fork_rpc(ccx, method, params, rpc_call)
     }
 }
 
@@ -240,10 +219,7 @@ impl Cheatcode for rpc_1Call {
 impl Cheatcode for rpcJson_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { method, params } = self;
-        let url = ccx.active_fork_url().ok_or_else(|| fmt_err!("no active fork URL found"))?;
-        let result = rpc_json_call(&url, method, params)?;
-        refresh_active_fork_state(ccx, method, params)?;
-        Ok(result)
+        active_fork_rpc(ccx, method, params, rpc_json_call)
     }
 }
 
@@ -360,13 +336,7 @@ fn create_select_fork<FEN: FoundryEvmNetwork>(
     check_broadcast(ccx.state)?;
 
     let fork = create_fork_request(ccx, url_or_alias, block)?;
-    let source_fork_id = ccx.active_fork_id();
-    let initial = ccx.state.created_account_bindings(None);
-    let propagated = persistent_created_accounts(ccx);
-    let result =
-        fork_op(ccx, |db, evm| db.create_select_fork(fork, evm, ExecutionPhase::InFlight))?;
-    record_fork_switch(ccx, source_fork_id, initial, propagated);
-    Ok(result)
+    switch_fork(ccx, |db, evm| db.create_select_fork(fork, evm, ExecutionPhase::InFlight))
 }
 
 /// Creates a new fork
@@ -389,14 +359,9 @@ fn create_select_fork_at_transaction<FEN: FoundryEvmNetwork>(
     check_broadcast(ccx.state)?;
 
     let fork = create_fork_request(ccx, url_or_alias, None)?;
-    let source_fork_id = ccx.active_fork_id();
-    let initial = ccx.state.created_account_bindings(None);
-    let propagated = persistent_created_accounts(ccx);
-    let result = fork_op(ccx, |db, evm| {
+    switch_fork(ccx, |db, evm| {
         db.create_select_fork_at_transaction(fork, evm, ExecutionPhase::InFlight, *transaction)
-    })?;
-    record_fork_switch(ccx, source_fork_id, initial, propagated);
-    Ok(result)
+    })
 }
 
 /// Creates a new fork at the given transaction
@@ -463,23 +428,21 @@ fn fork_op<FEN: FoundryEvmNetwork, T: SolValue>(
     Ok(result.abi_encode())
 }
 
-fn persistent_created_accounts<FEN: FoundryEvmNetwork>(
-    ccx: &CheatsCtxt<'_, '_, FEN>,
-) -> Vec<(Address, usize)> {
-    let fork_id = ccx.active_fork_id();
-    ccx.state
-        .created_account_bindings(fork_id)
+/// Runs `switch`, a fork operation that switches the active fork, and records the switch.
+fn switch_fork<FEN: FoundryEvmNetwork, T: SolValue>(
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
+    switch: impl FnOnce(&mut Backend<FEN>, &mut FoundryEvmFor<'_, FEN>) -> eyre::Result<T>,
+) -> Result {
+    let source_fork_id = ccx.active_fork_id();
+    let initial = ccx.state.created_account_bindings(None);
+    let propagated = ccx
+        .state
+        .created_account_bindings(source_fork_id)
         .into_iter()
         .filter(|(address, _)| ccx.is_persistent(address))
-        .collect()
-}
+        .collect::<Vec<_>>();
+    let result = fork_op(ccx, switch)?;
 
-fn record_fork_switch<FEN: FoundryEvmNetwork>(
-    ccx: &mut CheatsCtxt<'_, '_, FEN>,
-    source_fork_id: Option<LocalForkId>,
-    initial: AddressHashMap<usize>,
-    propagated: Vec<(Address, usize)>,
-) {
     let target_fork_id = ccx.active_fork_id();
     ccx.state.fork_block_number_override = ccx.active_fork_block_number();
     if source_fork_id != target_fork_id {
@@ -491,12 +454,19 @@ fn record_fork_switch<FEN: FoundryEvmNetwork>(
     ccx.state.record_initial_created_accounts(target_fork_id, initial);
     ccx.state.record_propagated_accounts(target_fork_id, propagated);
     sync_chain_id_override(ccx, target_fork_id);
+    Ok(result)
 }
 
-fn record_fork_roll<FEN: FoundryEvmNetwork>(
+/// Runs `roll`, a fork operation that rolls the fork `target_fork_id` or the active fork, and
+/// records the roll.
+fn roll_fork<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     target_fork_id: Option<LocalForkId>,
-) {
+    roll: impl FnOnce(&mut Backend<FEN>, &mut FoundryEvmFor<'_, FEN>) -> eyre::Result<()>,
+) -> Result {
+    persist_caller(ccx);
+    let result = fork_op(ccx, roll)?;
+
     let active_fork_id = ccx.active_fork_id();
     let rolled_fork_id = target_fork_id.or(active_fork_id);
     ccx.state.env_overrides.clear_implicit_basefee(rolled_fork_id);
@@ -508,6 +478,7 @@ fn record_fork_roll<FEN: FoundryEvmNetwork>(
         ccx.state.snapshot_restores.accept_writes();
         sync_chain_id_override(ccx, active_fork_id);
     }
+    Ok(result)
 }
 
 /// Makes `CHAINID` on the fork `fork_id` just switched to or rolled read the fork's chain ID at
@@ -531,11 +502,8 @@ fn sync_chain_id_override<FEN: FoundryEvmNetwork>(
 }
 
 fn check_broadcast<FEN: FoundryEvmNetwork>(state: &Cheatcodes<FEN>) -> Result<()> {
-    if state.broadcast.is_none() {
-        Ok(())
-    } else {
-        Err(fmt_err!("cannot select forks during a broadcast"))
-    }
+    ensure!(state.broadcast.is_none(), "cannot select forks during a broadcast");
+    Ok(())
 }
 
 fn transact<FEN: FoundryEvmNetwork>(
@@ -574,17 +542,32 @@ fn active_fork_provider<FEN: FoundryEvmNetwork>(
     Ok(fork.evm_opts.fork_provider_with_url(&fork.url)?)
 }
 
+/// Performs a JSON-RPC request with `call` on the active fork, then refreshes the fork state the
+/// request may have changed.
+fn active_fork_rpc<FEN: FoundryEvmNetwork>(
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
+    method: &str,
+    params: &str,
+    call: fn(&str, &str, &str) -> Result,
+) -> Result {
+    let url = ccx.active_fork_url().ok_or_else(|| fmt_err!("no active fork URL found"))?;
+    let result = call(&url, method, params)?;
+    refresh_active_fork_state(ccx, method, params)?;
+    Ok(result)
+}
+
 /// Performs an Ethereum JSON-RPC request to the given endpoint.
 fn rpc_call(url: &str, method: &str, params: &str) -> Result {
     let result = rpc_result(url, method, params)?;
-    let result_as_tokens = convert_to_bytes(
-        &json_value_to_token(&result, None)
-            .map_err(|err| fmt_err!("failed to parse result: {err}"))?,
-    );
-
-    let payload = match &result_as_tokens {
-        DynSolValue::Bytes(b) => b.clone(),
-        _ => result_as_tokens.abi_encode(),
+    let token = json_value_to_token(&result, None)
+        .map_err(|err| fmt_err!("failed to parse result: {err}"))?;
+    let payload = match token {
+        // Convert fixed bytes and addresses to bytes to prevent encoding issues.
+        // See: <https://github.com/foundry-rs/foundry/issues/8287>
+        DynSolValue::FixedBytes(bytes, size) => bytes[..size].to_vec(),
+        DynSolValue::Address(addr) => addr.to_vec(),
+        DynSolValue::Bytes(bytes) => bytes,
+        token => token.abi_encode(),
     };
     Ok(DynSolValue::Bytes(payload).abi_encode())
 }
@@ -646,17 +629,4 @@ fn rpc_result(url: &str, method: &str, params: &str) -> Result<serde_json::Value
     let params_json: serde_json::Value = serde_json::from_str(params)?;
     foundry_common::block_on(provider.raw_request(method.to_string().into(), params_json))
         .map_err(|err| fmt_err!("{method:?}: {err}").with_rpc_failure_of(&err))
-}
-
-/// Convert fixed bytes and address values to bytes in order to prevent encoding issues.
-fn convert_to_bytes(token: &DynSolValue) -> DynSolValue {
-    match token {
-        // Convert fixed bytes to prevent encoding issues.
-        // See: <https://github.com/foundry-rs/foundry/issues/8287>
-        DynSolValue::FixedBytes(bytes, size) => {
-            DynSolValue::Bytes(bytes.as_slice()[..*size].to_vec())
-        }
-        DynSolValue::Address(addr) => DynSolValue::Bytes(addr.to_vec()),
-        val => val.clone(),
-    }
 }

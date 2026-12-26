@@ -136,16 +136,12 @@ impl fmt::Display for Error {
             return f.write_str(fmtd_msg);
         }
 
-        if short_msg.is_empty() {
-            // if the message is empty, try to extract the first line from the formatted message
-            if let Some(first_line) = fmtd_msg.lines().next() {
-                // this is something like `ParserError: <short_message>`
-                if let Some((_, s)) = first_line.split_once(':') {
-                    short_msg = s.trim_start();
-                } else {
-                    short_msg = first_line;
-                }
-            }
+        // if the message is empty, try to extract the first line from the formatted message
+        if short_msg.is_empty()
+            && let Some(first_line) = fmtd_msg.lines().next()
+        {
+            // this is something like `ParserError: <short_message>`
+            short_msg = first_line.split_once(':').map_or(first_line, |(_, s)| s.trim_start());
         }
 
         // Error (XXXX): Error Message
@@ -154,23 +150,16 @@ impl fmt::Display for Error {
 
         let mut lines = fmtd_msg.lines();
 
-        if let Some(l) = lines.clone().next() {
-            if l.bytes().filter(|&b| b == b':').count() >= 3
-                && (l.contains(['/', '\\']) || l.contains(".sol"))
-            {
-                // This is an old style error message, like:
-                //     path/to/file:line:column: ErrorType: message
-                // We want to display this as-is.
-            } else {
-                // Otherwise, assume that the messages are the same until we find a source
-                // location.
+        // An old style error message, like `path/to/file:line:column: ErrorType: message`, is
+        // displayed as-is. Otherwise, assume that the messages are the same until we find a
+        // source location.
+        if let Some(l) = lines.clone().next()
+            && !(l.bytes().filter(|&b| b == b':').count() >= 3
+                && (l.contains(['/', '\\']) || l.contains(".sol")))
+        {
+            lines.next();
+            while lines.clone().next().is_some_and(|line| !line.contains(ARROW)) {
                 lines.next();
-                while let Some(line) = lines.clone().next() {
-                    if line.contains(ARROW) {
-                        break;
-                    }
-                    lines.next();
-                }
             }
         }
 
