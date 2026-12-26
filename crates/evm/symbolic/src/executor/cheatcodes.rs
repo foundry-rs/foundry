@@ -646,7 +646,6 @@ impl SymbolicExecutor {
             child.origin_word = origin_word;
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
-        child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
 
@@ -2399,15 +2398,17 @@ impl SymbolicExecutor {
                     .constrained_word(&mut self.cx, &value)
                     .map(|value| SymExpr::constant(&mut self.cx, value))
                     .unwrap_or(value);
-                for (address, condition) in
-                    state.guard_free_address_write(&mut self.cx, executor, &word)
-                {
-                    let previous =
-                        state.world.balance_word_for_address(&mut self.cx, executor, address)?;
-                    let balance = SymExpr::ite(&mut self.cx, condition, value.clone(), previous);
-                    state.set_persistent_balance(&mut self.cx, executor, address, balance)?;
+                let mut writes = state.guard_free_address_write(&mut self.cx, executor, &word);
+                writes.push((target, SymBoolExpr::constant(&mut self.cx, true)));
+                for (address, condition) in writes {
+                    state.set_persistent_balance(
+                        &mut self.cx,
+                        executor,
+                        address,
+                        value.clone(),
+                        condition,
+                    )?;
                 }
-                state.set_persistent_balance(&mut self.cx, executor, target, value)?;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             setNonceCall::SELECTOR | setNonceUnsafeCall::SELECTOR => {
