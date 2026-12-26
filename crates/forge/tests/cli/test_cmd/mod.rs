@@ -9717,7 +9717,7 @@ contract IsolatedCopyTest {
     function balanceCost(address account) internal view returns (uint256 cost) {
         assembly {
             cost := gas()
-            pop(balance(account))
+            let value := balance(account) // solc removes a popped read
             cost := sub(cost, gas())
         }
     }
