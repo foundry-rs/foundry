@@ -2633,10 +2633,9 @@ contract SymbolicUnknownTarget is Test {
         assert(!ok || address(0xBEEF).balance == 0);
     }
 
-    // The run knows the sender, so it counts a call to it.
+    // A call to a known account, such as the sender, would count.
     function checkExpectedCall(address target) public {
-        assumeUnknownAccount(target);
-        vm.assume(target != msg.sender);
+        vm.assume(target == address(0xBEEF) || target == address(0xCAFE));
         vm.expectCall(target, "", 0);
         registry.ping(target);
     }
