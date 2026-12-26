@@ -3949,8 +3949,23 @@ contract CallsPrecompile {
         }
     }
 
+    function celoCodeSize() external view returns (uint256 out) {
+        assembly { out := extcodesize(0xfd) }
+    }
+
+    function tempoFactory() external view returns (uint256 out) {
+        address factory = 0x20Fc000000000000000000000000000000000000;
+        assembly {
+            if iszero(extcodesize(factory)) { out := staticcall(gas(), factory, 0, 0, 0, 0) }
+        }
+    }
+
     function bscP256Verify() external view returns (uint256 out) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
+        return p256Verify();
+    }
+
+    function p256Verify() public view returns (uint256 out) {
         bytes memory signature =
             hex"4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d"
             hex"a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac"
@@ -3978,9 +3993,23 @@ contract AssumesEmptyAccount {
         }
     }
 
+    function celoCodeSize() external pure returns (uint256) {
+        return 0;
+    }
+
+    function tempoFactory() external view returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0x20Fc000000000000000000000000000000000000)) { out := 1 }
+        }
+    }
+
     function bscP256Verify() external view returns (uint256) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
         return 0;
+    }
+
+    function p256Verify() external pure returns (uint256) {
+        return 32;
     }
 }
 "#,
@@ -4008,9 +4037,27 @@ contract AssumesEmptyAccount {
         "{out}"
     );
 
+    // A configured chain ID does not make it that precompile on every chain.
+    let check = equivalence(&mut cmd, &calls, &assumes, &["--sig", "p256Verify()", "--value", "0"]);
+    check.envs([("FOUNDRY_CHAIN_ID", "56"), ("FOUNDRY_BLOCK_TIMESTAMP", "1720000000")]);
+    check.assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+...
+"#]]);
+
     // Celo's transfer precompile has no code either, but rejects empty input.
     prj.update_config(|config| config.networks = NetworkConfigs::with_celo());
+    assert_equivalent(&mut cmd, &calls, &assumes, &["--sig", "celoCodeSize()", "--value", "0"]);
     not_equivalent(&mut cmd, &calls, &assumes, &celo_args);
+
+    // Neither has Tempo's token factory, but the check does not run it.
+    let args = ["--sig", "tempoFactory()", "--value", "0"];
+    assert_equivalent(&mut cmd, &calls, &assumes, &args);
+    prj.update_config(|config| config.networks = NetworkConfigs::with_tempo());
+    equivalence(&mut cmd, &calls, &assumes, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 1 calls into unknown code[..]
+
+"#]]);
 }
 
 #[forgetest]

@@ -21,10 +21,7 @@ use evm2::{
     bytecode::{Bytecode, JumpTable},
     constants::{CALL_DEPTH_LIMIT, EIP7702_BYTECODE_LEN},
     interpreter::{GasTracker, op as opcode},
-    precompiles::{
-        Precompiles, blake2, bls12_381, bn254, hash, identity, kzg_point_evaluation, modexp,
-        secp256k1, secp256r1,
-    },
+    precompiles::{Precompiles, hash},
 };
 use foundry_cheatcodes_spec::{SymbolicVm, Vm};
 use foundry_common::FoundryTransactionBuilder;
@@ -711,6 +708,7 @@ enum DeferredIncomplete {
     DepthLimit,
     SolverUnknown,
     HardArithmetic,
+    InvalidKeccakModel,
 }
 
 const fn is_zero(value: &usize) -> bool {

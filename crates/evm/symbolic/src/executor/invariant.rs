@@ -307,6 +307,10 @@ impl SymbolicExecutor {
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
         state.constraints.extend(constraints);
+        // The call runs the precompile, not the code at its address.
+        if executor.precompiles.contains(target) && !is_ethereum_precompile(target) {
+            self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+        }
         Ok(SequenceCall {
             code,
             worklist: VecDeque::from([state]),
