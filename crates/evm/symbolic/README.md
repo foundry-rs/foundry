@@ -1063,6 +1063,20 @@ repeated compatibility flags wins, also across flags that set the same option. N
 `forge-config:` values win when both native and compatibility annotations set the same symbolic
 option.
 
+An annotation ends at the next `@` tag. Until then, each comment line that starts with a flag
+belongs to it:
+
+```solidity
+/// @custom:halmos --array-lengths 2,4
+///                --loop 3
+function check_continued(bytes memory a, bytes memory b) external {
+    // ...
+}
+```
+
+Unlike an unsupported flag, an unknown `symbolic` key in a `forge-config:` annotation prints a
+warning.
+
 ## SVM Compatibility Helpers
 
 The executor recognizes a Halmos-style symbolic VM helper address:

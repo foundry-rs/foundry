@@ -1977,6 +1977,9 @@ impl TestArgs {
             Some(inline_config) => inline_config,
             None => Arc::new(InlineConfig::new_parsed(&output, &config)?),
         };
+        for warning in inline_config.warnings() {
+            sh_warn!("{warning}")?;
+        }
 
         // The types of the internal functions come from Solar's lowering of the sources.
         let mut output = output;

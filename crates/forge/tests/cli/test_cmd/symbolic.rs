@@ -2666,6 +2666,23 @@ contract SymbolicHalmosLengths {
         assert(values.length == 3);
     }
 
+    /// @custom:halmos --loop 5
+    ///                --array-lengths 3
+    function checkContinuedLine(uint256[] memory values) public pure {
+        assert(values.length == 3);
+    }
+
+    /**
+     * @custom:halmos --loop 5
+     * Fixes the length.
+     *     --array-lengths 3
+     * @dev Runs do not use
+     * --array-lengths 2
+     */
+    function checkContinuedLineInBlock(uint256[] memory values) public pure {
+        assert(values.length == 3);
+    }
+
     /// @custom:halmos --array-lengths items=2,items[1]=3
     function checkNamedElement(bytes[] memory items) public pure {
         assert(items.length == 2 && items[1].length == 3);
@@ -2683,11 +2700,39 @@ contract SymbolicHalmosLengths {
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
+Ran 5 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
 [PASS] checkArray(uint256[]) ([METRICS])
+[PASS] checkContinuedLine(uint256[]) ([METRICS])
+[PASS] checkContinuedLineInBlock(uint256[]) ([METRICS])
 [PASS] checkNamedElement(bytes[]) ([METRICS])
 [PASS] checkUnderscoreName(bytes[][],bytes[]) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_warns_about_unknown_inline_config_keys(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnknownKeys.t.sol",
+        r#"
+/// forge-config: default.symbolic.loops = 5
+contract SymbolicUnknownKeys {
+    /// Checks one length only.
+    /// forge-config: default.symbolic.array-length = [3]
+    /// forge-config: default.symbolic.max-paths = 100
+    function checkArray(uint256[] memory values) public pure {
+        assert(values.length <= 2);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUnknownKeys")))
+        .success()
+        .stderr_eq(str![[r#"
+Warning: Found unknown `loops` config key in section `symbolic` defined in test/SymbolicUnknownKeys.t.sol:4:1.
+Warning: Found unknown `array_length` config key in section `symbolic` defined in test/SymbolicUnknownKeys.t.sol:7:5.
 ...
 "#]]);
 }
