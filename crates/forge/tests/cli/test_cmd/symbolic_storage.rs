@@ -3389,6 +3389,29 @@ contract SymbolicStorageMarkIncomplete is SymbolicStorageMark {
         vm.setArbitraryStorage(address(counter));
         assert(counter.count() == 0);
     }
+
+    function checkReadBefore(address who) public {
+        uint256 value = counter.balances(who);
+        vm.setArbitraryStorage(address(counter), true);
+        assert(counter.balances(who) == value);
+    }
+
+    function checkRevertedReadBefore(address who) public {
+        uint256 value;
+        try this.readAndRevert(who) {} catch (bytes memory data) {
+            value = abi.decode(data, (uint256));
+        }
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.balances(who) == value);
+    }
+
+    function readAndRevert(address who) external view {
+        uint256 value = counter.balances(who);
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
+    }
 }
 "#,
     );
@@ -3436,10 +3459,12 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary, or after vm.cool, not modeled] checkCooledSlot() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary, or after vm.cool, not modeled] checkSecondMark() ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+Ran 4 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkCooledSlot() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkReadBefore(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkRevertedReadBefore(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkSecondMark() ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 

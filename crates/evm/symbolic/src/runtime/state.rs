@@ -3518,6 +3518,9 @@ pub(crate) struct SymbolicWorldState {
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
+    /// Accounts with a base read whose symbol a later draw of arbitrary storage would share. A
+    /// revert keeps them, since a local may still hold the value.
+    symbolic_base_read_accounts: HashSet<Address>,
     /// Equivalence-checking account mode: accounts that are not created here and have no known
     /// code — including Foundry's harness addresses (`CHEATCODE_ADDRESS`,
     /// `SYMBOLIC_VM_COMPAT_ADDRESS`, and `HARDHAT_CONSOLE_ADDRESS`) — are treated as ordinary
@@ -4516,6 +4519,7 @@ impl SymbolicWorld {
         move_account_entry(&mut state.nonces, representative, to);
         move_account_entry(&mut state.arbitrary_storage_accounts, representative, to);
         move_account_member(&mut state.arbitrary_storage_test_accounts, representative, to);
+        move_account_member(&mut state.symbolic_base_read_accounts, representative, to);
         move_account_entry(&mut state.arbitrary_storage_copies, representative, to);
         for source in state.arbitrary_storage_copies.values_mut() {
             if *source == representative
@@ -4825,9 +4829,11 @@ impl SymbolicWorld {
             SymExpr::get_var(cx, name)
         };
         let value = self.select_cached_slots(cx, executor, address, key, value);
-        Arc::make_mut(&mut self.state)
-            .symbolic_key_base_reads
-            .insert((address, key.clone()), value.clone());
+        let state = Arc::make_mut(&mut self.state);
+        state.symbolic_key_base_reads.insert((address, key.clone()), value.clone());
+        if !state.zero_init_symbolic_storage {
+            state.symbolic_base_read_accounts.insert(address);
+        }
         Ok(value)
     }
 
@@ -5351,10 +5357,12 @@ impl SymbolicWorld {
 
     /// Makes the storage of `address` arbitrary as `vm.setArbitraryStorage` does, or returns
     /// `false` where this world cannot tell which slots Forge draws for: Forge forgets the values
-    /// it drew for the account before, and draws where a cooled slot holds zero.
+    /// it drew for the account before, and draws where a cooled slot holds zero. The value of an
+    /// earlier read at a symbolic key has the symbol that a draw would get.
     pub(crate) fn mark_arbitrary_storage(&mut self, address: Address, overwrite: bool) -> bool {
         if self.may_have_arbitrary_storage(address)
             || self.arbitrary_storage_copies.values().any(|source| *source == address)
+            || self.symbolic_base_read_accounts.contains(&address)
             || self.cooled_slots
         {
             return false;
@@ -5399,9 +5407,9 @@ impl SymbolicWorld {
     }
 
     /// Keeps the first concrete slot reads, the explicit and untracked slots, the cached slots,
-    /// and the accounts that `vm.setArbitraryStorage` marked in `other`, a world a revert
-    /// discarded. Forge keeps the values those reads drew cached and the explicit slots marked,
-    /// but drops the draws the reads saved in its journal.
+    /// and the accounts that `vm.setArbitraryStorage` marked or that were read at symbolic keys in
+    /// `other`, a world a revert discarded. Forge keeps the values those reads drew cached and the
+    /// explicit slots marked, but drops the draws the reads saved in its journal.
     fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
         if other.cooled_slots && !self.cooled_slots {
             self.mark_cooled_slots();
@@ -5410,6 +5418,11 @@ impl SymbolicWorld {
             if !self.arbitrary_storage_test_accounts.contains(address) {
                 let overwrite = other.arbitrary_storage_accounts[address];
                 self.insert_test_arbitrary_storage(*address, overwrite);
+            }
+        }
+        for address in &other.symbolic_base_read_accounts {
+            if !self.symbolic_base_read_accounts.contains(address) {
+                Arc::make_mut(&mut self.state).symbolic_base_read_accounts.insert(*address);
             }
         }
         let untracked_journal =

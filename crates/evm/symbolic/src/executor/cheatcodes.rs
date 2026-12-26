@@ -2295,8 +2295,8 @@ impl SymbolicExecutor {
                     .is_zero();
                 if !state.world.mark_arbitrary_storage(target, overwrite) {
                     return Err(SymbolicError::Unsupported(
-                        "symbolic vm.setArbitraryStorage of storage that is already arbitrary, or \
-                         after vm.cool, not modeled",
+                        "symbolic vm.setArbitraryStorage of storage that is already arbitrary or \
+                         was read at a symbolic key, or after vm.cool, not modeled",
                     ));
                 }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))

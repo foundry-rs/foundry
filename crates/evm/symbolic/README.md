@@ -779,9 +779,10 @@ states and counterexamples that concrete replay rejects.
 
 A test may also call the cheatcode itself. As in Forge, slots that the test wrote
 before keep their values without `overwrite`, and the storage stays arbitrary
-when the call that marked it reverts. Marking storage that is already arbitrary,
-or marking any storage after `vm.cool` or `vm.coolSlot`, reports incomplete, and
-so does the cheatcode with `symbolic.storage_layout = "generic"`.
+when the call that marked it reverts. Marking storage that is already arbitrary
+or that the test read at a symbolic key before, or marking any storage after
+`vm.cool` or `vm.coolSlot`, reports incomplete, and so does the cheatcode with
+`symbolic.storage_layout = "generic"`.
 Counterexamples that depend on `svm.enableSymbolicStorage` do not replay, so
 prefer `vm.setArbitraryStorage`.
 
