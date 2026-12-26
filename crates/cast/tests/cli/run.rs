@@ -1549,6 +1549,65 @@ async fn cast_run_upstream_tx_through_amsterdam_fork(cmd: _) {
     }
 }
 
+// Under EIP-8037, a gas limit above the EIP-7825 cap is divided into regular gas and the state gas
+// reservoir. `--enable-tx-gas-limit` keeps the cap, so that the replay divides it like the chain.
+#[casttest]
+async fn cast_run_enable_tx_gas_limit_keeps_state_gas_reservoir(prj: _, cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into())))
+            .await;
+    // Reverts if the regular gas left is over 2^24, the EIP-7825 cap.
+    let probe = Address::with_last_byte(0xaa);
+    api.anvil_set_code(probe, bytes!("0x63010000005a11600b57005b5f5ffd")).await.unwrap();
+    let tx = TransactionRequest::default()
+        .with_from(handle.dev_accounts().next().unwrap())
+        .with_to(probe)
+        .with_gas_limit(26_000_000);
+    let receipt = handle
+        .http_provider()
+        .send_transaction(tx.into())
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+
+    let tx_hash = receipt.transaction_hash.to_string();
+    let endpoint = handle.http_endpoint();
+    let mut run = |args: &[&str]| {
+        cmd.cast_fuse()
+            .current_dir(prj.root())
+            .args(["run", &tx_hash, "--rpc-url", &endpoint])
+            .args(args)
+            .assert_success()
+    };
+    run(&[]).stdout_eq(str![[r#"
+Traces:
+  [..] 0x00000000000000000000000000000000000000AA::fallback()
+    └─ ← [Revert] EvmError: Revert
+
+
+[GAS]
+
+"#]]);
+
+    // The flag and the config each enable the cap on their own.
+    for (configured, args) in [(false, &["--enable-tx-gas-limit"][..]), (true, &[])] {
+        prj.update_config(|config| config.enable_tx_gas_limit = configured);
+        run(args).stdout_eq(str![[r#"
+Traces:
+  [..] 0x00000000000000000000000000000000000000AA::fallback()
+    └─ ← [Stop]
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+    }
+}
+
 // Prefix transactions from system senders replay only with `--replay-system-txes`, which the
 // target observes: here a HyperEVM-style system transfer funds the account it reads and stores.
 #[casttest]
