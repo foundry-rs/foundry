@@ -137,6 +137,18 @@ impl Fork {
         })
     }
 
+    /// Returns the hardfork of the fork block, which its state is at: the [exact
+    /// one](Self::exact_hardfork), or the one the source chain's schedule activates at the block's
+    /// timestamp. Returns `None` for a chain whose schedule this build does not know.
+    pub(crate) fn hardfork(&self) -> Option<FoundryHardfork> {
+        self.exact_hardfork().or_else(|| {
+            FoundryHardfork::from_chain_and_timestamp(
+                self.context.source_chain_id,
+                self.block.header.timestamp(),
+            )
+        })
+    }
+
     /// Returns an exact state selector that remains valid for a retained noncanonical block.
     pub fn exact_block_id(&self) -> BlockId {
         BlockId::from((self.hash(), Some(false)))

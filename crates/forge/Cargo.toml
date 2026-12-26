@@ -124,6 +124,7 @@ globset = "0.4"
 similar-asserts.workspace = true
 svm.workspace = true
 tempfile.workspace = true
+tempo-contracts.workspace = true
 
 alloy-signer-local.workspace = true
 base-common-consensus = { workspace = true, features = ["serde", "std"] }

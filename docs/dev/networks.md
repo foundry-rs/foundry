@@ -184,6 +184,12 @@ fetch policy, chosen at fork creation, decides whether the fork cache fetches it
 `eth_getAccount` and `eth_getAccountInfo` responses. A path that rebuilds accounts from balance,
 nonce, and code alone drops it.
 
+A network upgrade can also change accounts, such as the shared zone contracts that Tempo replaces at
+some hardforks. A fork that executes at a later hardfork than its block's needs those changes, which
+`FoundryEvmFactory::upgrade_fork` applies when the fork is seeded and when its spec changes. They go
+into the fork's accepted state, not the journal, and an earlier spec does not undo them. Anvil
+applies them when it sets up its fork.
+
 Isolated calls, `vm.executeTransaction`, and `vm.transact` run as nested transactions on an EVM
 that [`ExecutionLifecycle::nested_evm`](../../crates/evm/core/src/evm/lifecycle.rs) builds from
 the running transaction's state, with network extension state derived from the running EVM. Their
