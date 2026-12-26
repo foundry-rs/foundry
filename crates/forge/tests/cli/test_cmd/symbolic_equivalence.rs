@@ -2397,6 +2397,14 @@ Explored [..]
         &format!("0x{create2}50{address}3b5f5260205ff3"),
         &["--value", "0", "--calldata-lengths", "32"],
     );
+
+    // `return(0, create2(0, 22, 10, salt))` for code that returns one byte: the sender pays the
+    // call value, and is not at the created address.
+    let clone =
+        |salt: &str| format!("0x6960016000526001601ff35f525f35{salt}600a60165ff55f5260205ff3");
+    let args = ["--calldata-lengths", "32"];
+    assert_equivalent(&mut cmd, &clone(""), &clone("600118600118"), &args);
+    not_equivalent(&mut cmd, &clone(""), &clone("600118"), &args);
 }
 
 #[forgetest]
