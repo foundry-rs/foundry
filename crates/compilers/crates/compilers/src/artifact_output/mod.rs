@@ -246,11 +246,6 @@ impl<T> Artifacts<T> {
         self
     }
 
-    /// Returns all `ArtifactFile`s for the contract with the matching name
-    fn get_contract_artifact_files(&self, contract_name: &str) -> Option<&Vec<ArtifactFile<T>>> {
-        self.0.values().find_map(|all| all.get(contract_name))
-    }
-
     /// Returns the `Artifact` with matching file, contract name and version
     pub fn find_artifact(
         &self,
@@ -281,9 +276,9 @@ impl<T> Artifacts<T> {
 
     /// Returns true if this type contains an artifact with the given path for the given contract
     pub fn has_contract_artifact(&self, contract_name: &str, artifact_path: &Path) -> bool {
-        self.get_contract_artifact_files(contract_name)
-            .map(|artifacts| artifacts.iter().any(|artifact| artifact.file == artifact_path))
-            .unwrap_or_default()
+        self.0.values().find_map(|all| all.get(contract_name)).is_some_and(|artifacts| {
+            artifacts.iter().any(|artifact| artifact.file == artifact_path)
+        })
     }
 
     /// Returns true if this type contains an artifact with the given path
@@ -691,10 +686,7 @@ pub trait ArtifactOutput {
         contract_file: &Path,
         artifacts_folder: &Path,
     ) -> PathBuf {
-        let mut rel_candidate = conflict;
-        if let Ok(stripped) = rel_candidate.strip_prefix(artifacts_folder) {
-            rel_candidate = stripped.to_path_buf();
-        }
+        let rel_candidate = strip_prefix_owned(conflict, artifacts_folder);
         #[allow(clippy::redundant_clone)] // false positive
         let mut candidate = rel_candidate.clone();
         let mut current_parent = contract_file.parent();
@@ -753,15 +745,11 @@ pub trait ArtifactOutput {
         with_version: bool,
         with_profile: bool,
     ) -> PathBuf {
-        contract_file
-            .file_name()
-            .map(Path::new)
-            .map(|p| {
-                p.join(Self::output_file_name(name, version, profile, with_version, with_profile))
-            })
-            .unwrap_or_else(|| {
-                Self::output_file_name(name, version, profile, with_version, with_profile)
-            })
+        let file_name = Self::output_file_name(name, version, profile, with_version, with_profile);
+        match contract_file.file_name() {
+            Some(contract_file) => Path::new(contract_file).join(file_name),
+            None => file_name,
+        }
     }
 
     /// The inverse of `contract_file_name`

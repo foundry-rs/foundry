@@ -504,10 +504,7 @@ pub fn create_parent_dir_all(file: &Path) -> Result<(), SolcError> {
 #[cfg(any(test, feature = "test-utils"))]
 // <https://doc.rust-lang.org/rust-by-example/std_misc/fs.html>
 pub fn touch(path: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    }
+    std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path).map(drop)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -516,12 +513,11 @@ pub fn mkdir_or_touch(tmp: &std::path::Path, paths: &[&str]) {
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(tmp.join(parent)).unwrap();
         }
+        let full_path = tmp.join(path);
         if path.ends_with(".sol") {
-            let path = tmp.join(path);
-            touch(&path).unwrap();
+            touch(&full_path).unwrap();
         } else {
-            let path: PathBuf = tmp.join(path);
-            std::fs::create_dir_all(path).unwrap();
+            std::fs::create_dir_all(full_path).unwrap();
         }
     }
 }

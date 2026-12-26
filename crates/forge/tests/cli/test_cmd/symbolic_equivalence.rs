@@ -79,6 +79,26 @@ fn equivalence_compares_storage_from_empty_or_symbolic_state(cmd: _) {
     let out = not_equivalent(&mut cmd, STORE, STORE_AND_CLEAR, &[]);
     assert!(out.contains("storage slot 0x1: code-a "), "{out}");
     assert!(out.contains(", code-b 0x0"), "{out}");
+
+    // So may a slot whose key depends on raw calldata, a block value or another slot, even where
+    // any value of that input will do: `if (sload(key) != 0) revert(0, 32)` for the keys
+    // `calldataload(32)`, `prevrandao()`, `blobbasefee()` and `sload(0) + 1`, each against
+    // `revert(0, 0)`.
+    for code_a in [
+        "0x6020355461000d5760006000fd5b60206000fd",
+        "0x445461000b5760006000fd5b60206000fd",
+        "0x4a5461000b5760006000fd5b60206000fd",
+        "0x5f546001015461000f5760006000fd5b60206000fd",
+    ] {
+        equivalence(&mut cmd, code_a, "0x60006000fd", &[]).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: reverted with 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: reverted with no data
+Explored [..]
+
+"#]]);
+    }
 }
 
 // Checked against unchecked arithmetic, and reads of aliased mapping keys.
@@ -452,6 +472,18 @@ fn equivalence_treats_block_values_as_symbolic(cmd: _) {
     for code_b in ["0x43600155", "0x42600155"] {
         equivalence(&mut cmd, "0x5f600155", code_b, &[]).assert_failure();
     }
+
+    // `return gaslimit() == 30000000 && blobbasefee() == 7` vs `return 0`: the replay runs with
+    // both values of the model, although its call may use more gas than that block gas limit.
+    let block = "0x456301c9c380144a600714165f5260205ff3";
+    let found = equivalence(&mut cmd, block, "0x5f5f5260205ff3", &["--json"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert_eq!(found["env"]["gas_limit"], "0x1c9c380", "{found}");
+    assert_eq!(found["env"]["blob_basefee"], "0x7", "{found}");
 }
 
 #[forgetest]
@@ -474,6 +506,15 @@ fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
     // sstore(0, calldataload(2^256 - 1)) vs sstore(0, 0).
     let load = "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff355f55";
     assert_equivalent(&mut cmd, load, "0x5f5f55", &[]);
+
+    // calldatacopy(0, 0, 32) vs mstore(0, calldataload(0)), each before return(0, 32), where
+    // calldata is the first 4 bytes of a symbolic word.
+    let copy = "0x60205f5f3760205ff3";
+    assert_equivalent(&mut cmd, copy, "0x5f355f5260205ff3", &["--calldata-lengths", "4"]);
+
+    // The copy of 32 bytes of calldata vs the copy in a call to itself with the first 4 of them.
+    let call_copy = "0x366004146019575f355f5260205f60045f305afa5060205ff35b60205f5f3760205ff3";
+    not_equivalent(&mut cmd, copy, call_copy, &["--calldata-lengths", "32"]);
 }
 
 #[forgetest]
@@ -516,6 +557,58 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
     // A size beyond 64 bits runs out of gas before the limit check, `calldataload(0) > 2^64`.
     let out_of_gas_create = "0x5f35806801000000000000000010601257005b5f5ff000";
     assert_equivalent(&mut cmd, out_of_gas_create, "0x00", &ignore_oog);
+
+    // `returndatacopy(type(uint256).max, 0, 1)` halts on the empty return data before the
+    // out-of-range destination runs out of gas.
+    let copy_past_end =
+        "0x60015f7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3e00";
+    equivalence(&mut cmd, copy_past_end, "0x00", &ignore_oog).assert_failure().stdout_eq(str![[
+        r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: reverted with no data
+  code-b: returned no data
+Explored [..]
+
+"#
+    ]]);
+    // A size beyond 64 bits runs out of gas first, `returndatacopy(0, 0, 2^64)`.
+    assert_equivalent(&mut cmd, "0x680100000000000000005f5f3e00", "0x00", &ignore_oog);
+
+    // `return staticcall(gas(), address(), 0, 1, 0, 0)` against `return 1`. The static frame, which
+    // has calldata, halts on the value of `call(gas(), 0, 1, type(uint256).max, 1, 0, 0)` before
+    // the out-of-range input runs out of gas.
+    let static_value = "0x366012575f5f60015f305afa5f5260205ff35b5f5f60015f1960015f5af100";
+    equivalence(&mut cmd, static_value, "0x60015f5260205ff3", &ignore_oog)
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_rejects_delegation_designators(cmd: _) {
+    // Execution follows a designator, `0xef0100` and an address, to the delegate's code. evm2
+    // rejects any other code with the prefix `0xef01`.
+    equivalence(&mut cmd, "0xef0100", "0xfe", &[]).assert_failure().stderr_eq(str![[r#"
+Error: --code-a is not valid runtime bytecode
+
+Context:
+- Eip7702 is not 23 bytes long
+
+"#]]);
+    let designator = "0xef01001111111111111111111111111111111111111111";
+    equivalence(&mut cmd, "0xfe", designator, &[]).assert_failure().stderr_eq(str![[r#"
+Error: --code-b is an EIP-7702 delegation designator; pass the code it delegates to instead
+
+"#]]);
+    // Other code that starts with 0xef halts at this undefined opcode.
+    assert_equivalent(&mut cmd, "0xef00", "0xfe", &[]);
 }
 
 #[forgetest]
@@ -579,6 +672,29 @@ Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 
 "#
     ]]);
+}
+
+#[forgetest]
+fn equivalence_bounds_memory_ranges_at_the_end_of_the_host_word(cmd: _) {
+    // `size` is calldataload(0) & 63, and only an empty range fits at `offset`, 2^64 - 33.
+    let (size, offset) = ("603f5f3516", "67ffffffffffffffdf");
+    let args = ["--calldata-lengths", "32", "--ignore-out-of-gas"];
+    for (program, empty) in [
+        // CALLDATACOPY, CODECOPY, MCOPY and EXTCODECOPY to `offset`.
+        (format!("0x{size}5f{offset}37"), "0x00"),
+        (format!("0x{size}5f{offset}39"), "0x00"),
+        (format!("0x{size}5f{offset}5e"), "0x00"),
+        (format!("0x{size}5f{offset}303c"), "0x00"),
+        // KECCAK256, LOG0, RETURN and CREATE of the range at `offset`.
+        (format!("0x{size}{offset}2050"), "0x00"),
+        (format!("0x{size}{offset}a0"), "0x5f5fa0"),
+        (format!("0x{size}{offset}f3"), "0x5f5ff3"),
+        (format!("0x{size}{offset}5ff0"), "0x5f5f5ff0"),
+        // STATICCALL to the identity precompile with the range at `offset` as input.
+        (format!("0x5f5f{size}{offset}60045afa"), "0x00"),
+    ] {
+        assert_equivalent(&mut cmd, &program, empty, &args);
+    }
 }
 
 #[forgetest]
@@ -3804,7 +3920,7 @@ Encountered 4 failing tests in test/BoundedCallOutputMload.t.sol:ShortReturnSoun
 
 Encountered a total of 4 failing tests, 2 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 4 failed tests
+Tip: Run `forge test --symbolic --rerun` to retry only the 4 failed tests
 
 "#]]);
 }
