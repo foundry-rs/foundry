@@ -7757,6 +7757,15 @@ contract MatchBadCtor {
     }
 }
 
+contract MatchRejectedRuntime {
+    constructor() {
+        assembly {
+            mstore8(0, 0xef)
+            return(0, 1)
+        }
+    }
+}
+
 contract SymbolicExpectRevertMatch is Test {
     function checkStringReason(uint256 amount) public {
         vm.assume(amount > 0);
@@ -7843,7 +7852,7 @@ contract SymbolicExpectRevertMatch is Test {
 
     function checkRevertAfterDeployCodeMismatch() public {
         vm.expectRevert("expected");
-        try vm.deployCode("SymbolicExpectRevertMatch.t.sol:MatchBadCtor") {} catch {}
+        try vm.deployCode("SymbolicExpectRevertMatch.t.sol:MatchRejectedRuntime") {} catch {}
         revert("later");
     }
 
