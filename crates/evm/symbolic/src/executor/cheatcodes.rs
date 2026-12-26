@@ -733,6 +733,7 @@ impl SymbolicExecutor {
                         return_data,
                     )? {
                         parent.expected_revert = None;
+                        parent.expected_revert_failed = true;
                         revert_cheatcode_call(
                             &mut self.cx,
                             &mut parent,
@@ -747,11 +748,6 @@ impl SymbolicExecutor {
                     let mut expected = expected.clone();
                     parent.expected_revert = (!expected.consume_one()).then_some(expected);
                     JoinedCallOutcome::ExpectedRevert(parent)
-                }
-                JoinedCallOutcome::Success { parent, child, unmet_expected_revert: Some(_) }
-                    if self.fuzz_reverter_ignored(executor, &parent) =>
-                {
-                    JoinedCallOutcome::Revert { parent, child }
                 }
                 joined => joined,
             };

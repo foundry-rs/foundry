@@ -7833,6 +7833,31 @@ contract SymbolicExpectRevertMatch is Test {
         }
     }
 
+    // A caught mismatch fails the test when it reverts later.
+    function checkRevertAfterMismatch() public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert("expected");
+        try token.burn(1) {} catch {}
+        revert("later");
+    }
+
+    function checkRevertAfterDeployCodeMismatch() public {
+        vm.expectRevert("expected");
+        try vm.deployCode("SymbolicExpectRevertMatch.t.sol:MatchBadCtor") {} catch {}
+        revert("later");
+    }
+
+    function revertWithPendingCount(MatchToken token) external {
+        vm.expectRevert(bytes("expected"), 2);
+        token.failWith(abi.encodeWithSignature("Error(string)", "expected"));
+        revert("actual");
+    }
+
+    function checkRevertAfterNestedMismatch() public {
+        try this.revertWithPendingCount(new MatchToken()) {} catch {}
+        revert("later");
+    }
+
     function mismatch(string memory actual) internal pure returns (bytes memory) {
         return abi.encodeWithSignature(
             "CheatcodeError(string)", string.concat("Error != expected error: ", actual, " != expected")
@@ -8397,19 +8422,22 @@ Ran 11 tests for test/SymbolicExpectRevertUnmet.t.sol:SymbolicExpectRevertUnmet
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrongReasonPayload() ([METRICS])
 Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 
-Ran 11 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
+Ran 14 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
 [PASS] checkCaughtMismatch() ([METRICS])
 [PASS] checkEmptyReason() ([METRICS])
 [PASS] checkMatchedCallOutput() ([METRICS])
 [PASS] checkMatchedCreateAddress() ([METRICS])
 [PASS] checkPartialSelector() ([METRICS])
 [PASS] checkReasonAtOtherOffset() ([METRICS])
+[FAIL: later; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRevertAfterDeployCodeMismatch() ([METRICS])
+[FAIL: later; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRevertAfterMismatch() ([METRICS])
+[FAIL: later; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRevertAfterNestedMismatch() ([METRICS])
 [FAIL: Error != expected error: Unauthorized(0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496) != custom error 0x8e4a23d6; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelectorWithArgs() ([METRICS])
 [PASS] checkStringReason(uint256) ([METRICS])
 [PASS] checkTrailingData(uint256) ([METRICS])
 [FAIL: Error != expected error: bang != boom; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTrailingDataWrongReason(uint256) ([METRICS])
 [PASS] checkUnpaddedReason(bytes4) ([METRICS])
-Suite result: FAILED. 9 passed; 2 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 9 passed; 5 failed; 0 skipped; [ELAPSED]
 
 Ran 17 tests for test/SymbolicExpectRevertReverter.t.sol:SymbolicExpectRevertReverter
 [PASS] checkCaughtInner() ([METRICS])
@@ -10076,8 +10104,14 @@ contract StorageHooksTest is Test {
 }
 
 contract StorageHookReverter {
+    error Failed(uint256 value);
+
     function fail() external pure {
         revert("actual");
+    }
+
+    function fail(uint256 value) external pure {
+        revert Failed(value);
     }
 }
 
@@ -10177,6 +10211,31 @@ contract FailingStorageHooksTest is Test {
             string memory message = "Error != expected error: actual != expected";
             assertEq(data, abi.encodeWithSignature("CheatcodeError(string)", message));
         }
+    }
+
+    function onStoreExpectSymbolicRevert(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) > 5) {
+            vm.expectRevert("expected");
+            reverter.fail(uint256(newValue));
+        }
+    }
+
+    // The error of the mismatch depends on the value and is not modeled, but the test still fails
+    // for the values with which the callback succeeds.
+    function checkExpectedCallbackError(uint256 newValue) public {
+        vm.registerSstoreHook(address(target), this.onStoreExpectSymbolicRevert.selector);
+        vm.expectRevert();
+        target.store(newValue);
+    }
+
+    function onStoreCallExpectSymbolicRevert(address, bytes32, bytes32, bytes32 newValue) external {
+        this.onStoreExpectSymbolicRevert(address(0), 0, 0, newValue);
+    }
+
+    function checkExpectedNestedCallbackError(uint256 newValue) public {
+        vm.registerSstoreHook(address(target), this.onStoreCallExpectSymbolicRevert.selector);
+        vm.expectRevert();
+        target.store(newValue);
     }
 
     // The callback's own assumption ends with it and does not discard the run.
@@ -10342,18 +10401,20 @@ Suite result: ok. 17 passed; 0 failed; 0 skipped; [ELAPSED]
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 10 tests for test/StorageHooks.t.sol:FailingStorageHooksTest
+Ran 12 tests for test/StorageHooks.t.sol:FailingStorageHooksTest
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackAssumeNoRevert(uint256) ([METRICS])
 [FAIL: Error != expected error: Error != expected error: actual != expected != EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackErrorData(uint256) ([METRICS])
 [FAIL: Error != expected error: actual != expected; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackExpectRevertMismatch(uint256) ([METRICS])
 [PASS] checkCaughtCallbackError(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCheatcodeStateSurvivesCallbackRevert(uint256) ([METRICS])
+[FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[0]] checkExpectedCallbackError(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode error in a storage hook] checkExpectedNestedCallbackError(uint256) ([METRICS])
 [FAIL: assertion failed: 0x464f554e4452593a3a415353554d45 == 0x464f554e4452593a3a415353554d45; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkPendingAssumeNoRevert(uint256) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkPendingExpectRevert(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkRootLoad(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[7, 5]] checkRootMappingStore(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkRootStore(uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 9 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 11 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

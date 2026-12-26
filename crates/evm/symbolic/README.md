@@ -501,8 +501,9 @@ an access kind replaces its callback for that target. A callback that fails
 reverts the frame that made the access with the callback's return data, so a
 failed assertion in it counts as it does in any other nested call. If it fails
 with a cheatcode error whose message depends on symbolic data, such as that of a
-`vm.expectRevert` that symbolic revert data does not match, an invariant run
-reports incomplete unless it finds a counterexample. Registration and other cheatcode effects, such as
+`vm.expectRevert` that symbolic revert data does not match, an invariant run,
+or a test that expects the revert of the access, reports incomplete unless it
+finds a counterexample. Registration and other cheatcode effects, such as
 `vm.warp`, survive EVM reverts, while
 callback state follows the enclosing EVM context and rolls back with it. Hooks
 use the effective storage account, so a `delegatecall` is attributed to the

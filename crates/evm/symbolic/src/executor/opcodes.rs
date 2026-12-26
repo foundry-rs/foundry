@@ -258,12 +258,12 @@ impl SymbolicExecutor {
                 let start = state.persistent_writes.len();
                 parent.replay_persistent_writes(&mut self.cx, executor, start)?;
                 if outcome.status == CallStatus::Failure {
-                    if state.root_calldata.is_some() {
+                    if state.root_calldata.is_some() && !state.outer_expected_revert {
                         *state = parent;
                         return Ok(StepOutcome::Failure);
                     }
-                    // In an invariant run, the error of a cheatcode is an ordinary revert, but the
-                    // message of this one is not modeled.
+                    // In an invariant run or under a caller's `vm.expectRevert`, the error of a
+                    // cheatcode is an ordinary revert, but the message of this one is not modeled.
                     self.defer_incomplete("symbolic cheatcode error in a storage hook");
                 }
                 // Like Forge, the frame that made the access reverts with the callback's data. It

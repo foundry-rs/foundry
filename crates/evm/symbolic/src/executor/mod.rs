@@ -277,6 +277,7 @@ impl SymbolicExecutor {
                                 &outcome.state.frame.return_data,
                             )?
                             .ok_or(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON))?;
+                        parent.expected_revert_failed = true;
                     }
                 }
                 CallStatus::Revert
