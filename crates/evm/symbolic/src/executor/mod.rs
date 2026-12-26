@@ -413,6 +413,7 @@ impl SymbolicExecutor {
                     )
                 {
                     parent.expected_revert = None;
+                    parent.expected_revert_failed = true;
                     outcome.state.frame.return_data = return_data;
                     return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
                 }

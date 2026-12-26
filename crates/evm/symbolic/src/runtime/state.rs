@@ -748,6 +748,9 @@ pub(crate) struct PathState {
     pub(crate) reverter: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Whether a call reverted without matching its `vm.expectRevert`, even when the caller caught
+    /// the error.
+    pub(crate) expected_revert_failed: bool,
     /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
     /// Forge rolls back before it calls `failed()` under `legacy_assertions`.
     pub(crate) test_revert_expected: bool,
@@ -853,6 +856,7 @@ impl PathState {
             first_reverted_callee: None,
             reverter: None,
             assertion_failed: false,
+            expected_revert_failed: false,
             test_revert_expected: false,
             state_snapshot_failure: false,
             skip_payloads: Vec::new(),
@@ -1382,6 +1386,7 @@ impl PathState {
         self.recorded_logs = child.recorded_logs.take();
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
+        self.expected_revert_failed |= child.expected_revert_failed;
         self.state_snapshot_failure |= child.state_snapshot_failure;
         self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
@@ -2536,9 +2541,10 @@ impl PathState {
         false
     }
 
-    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet.
-    pub(crate) fn expected_emit_failed(&self) -> bool {
-        self.expected_emits.iter().any(|expected| expected.failed)
+    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet, or reverted without
+    /// matching its `vm.expectRevert`.
+    pub(crate) fn expectation_failed(&self) -> bool {
+        self.expected_revert_failed || self.expected_emits.iter().any(|expected| expected.failed)
     }
 
     /// Returns the index of the expectation that Forge's `observe_log` fills or checks with the

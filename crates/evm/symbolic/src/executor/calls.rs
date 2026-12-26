@@ -716,6 +716,7 @@ impl SymbolicExecutor {
                     )
                 {
                     state.expected_revert = None;
+                    state.expected_revert_failed = true;
                     return_data = error;
                 } else if self.fuzz_reverter_ignored(executor, state) {
                     state.expected_revert = None;

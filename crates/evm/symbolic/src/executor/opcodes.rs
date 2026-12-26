@@ -1963,8 +1963,9 @@ impl SymbolicExecutor {
             }
         }
         // A call that failed a pending `vm.expectEmit` reverted with a bare string, so an
-        // uncaught failure is classified from the expectation, not from the revert data.
-        if state.root_calldata.is_some() && state.expected_emit_failed() {
+        // uncaught failure is classified from the expectation, not from the revert data. A caught
+        // failure of a `vm.expectRevert` can also be the reason for this revert.
+        if state.root_calldata.is_some() && state.expectation_failed() {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)
