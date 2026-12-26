@@ -62,7 +62,16 @@ impl<'ast> State<'_, 'ast> {
                 self.print_word("if "); // 3 chars
                 self.print_yul_expr(expr);
                 self.nbsp(); // 1 char
-                self.print_yul_block(stmts, span, false, 4 + self.estimate_size(expr.span));
+                let width = if matches!(expr.kind, yul::ExprKind::Call(..))
+                    && !self.has_comment_between(expr.span.lo(), expr.span.hi())
+                {
+                    let mut state = self.statement_sizing_state();
+                    state.print_yul_expr(expr);
+                    state.s.eof().len()
+                } else {
+                    self.estimate_size(expr.span)
+                };
+                self.print_yul_block(stmts, span, false, 4 + width);
             }
             yul::StmtKind::For(yul::StmtFor { init, cond, step, body }) => {
                 self.ibox(0);
@@ -221,10 +230,29 @@ impl<'ast> State<'_, 'ast> {
             && !self.is_multiline_yul_block(block)
             && !self.yul_block_breaks(block)
         {
-            if self.max_space_left(prefix_len) == 0 {
-                self.estimate_size(block.span) + self.config.tab_width < self.space_left()
+            let margin = if self.max_space_left(prefix_len) == 0 {
+                self.config.tab_width
             } else {
-                self.estimate_size(block.span) + prefix_len < self.space_left()
+                prefix_len
+            };
+            // Only reprint leaf statements. Measuring nested blocks here would recurse
+            // through the same layout decision. Keep comments in the source estimate.
+            if let [stmt] = &block.stmts[..]
+                && matches!(
+                    stmt.kind,
+                    yul::StmtKind::Expr(..)
+                        | yul::StmtKind::AssignSingle(..)
+                        | yul::StmtKind::AssignMulti(..)
+                        | yul::StmtKind::VarDecl(..)
+                )
+                && !self.has_comment_between(block.span.lo(), block.span.hi())
+            {
+                let mut state = self.statement_sizing_state();
+                state.print_yul_stmt(stmt);
+                // Include the braces and the space on each side of the statement.
+                margin + state.s.eof().len() + 4 <= self.space_left()
+            } else {
+                margin + self.estimate_size(block.span) < self.space_left()
             }
         } else {
             false
