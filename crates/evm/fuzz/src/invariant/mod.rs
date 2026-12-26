@@ -225,7 +225,7 @@ impl CachedTargetContract {
 pub struct TargetedContracts {
     /// The inner map of targeted contracts.
     pub inner: BTreeMap<Address, TargetedContract>,
-    /// The addresses from `excludeContracts()`. A run never adds them as targets.
+    /// The addresses from `excludeContracts()`. Never added as dynamic targets.
     pub excluded: Vec<Address>,
 }
 
@@ -592,6 +592,9 @@ pub struct InvariantSettings {
     pub target_senders: Vec<Address>,
     /// Excluded senders for the invariant test.
     pub excluded_senders: Vec<Address>,
+    /// Excluded contracts for the invariant test.
+    #[serde(default)]
+    pub excluded_contracts: Vec<Address>,
     /// Whether the test should fail on any revert.
     pub fail_on_revert: bool,
 }
@@ -617,11 +620,15 @@ impl InvariantSettings {
         let mut excluded_senders = sender_filters.excluded.clone();
         excluded_senders.sort_unstable();
 
+        let mut excluded_contracts = targeted_contracts.excluded.clone();
+        excluded_contracts.sort_unstable();
+
         Self {
             target_contracts,
             target_selectors,
             target_senders,
             excluded_senders,
+            excluded_contracts,
             fail_on_revert,
         }
     }
@@ -663,6 +670,10 @@ impl InvariantSettings {
 
         if self.excluded_senders != other.excluded_senders {
             changes.push("excluded senders changed".to_string());
+        }
+
+        if self.excluded_contracts != other.excluded_contracts {
+            changes.push("excluded contracts changed".to_string());
         }
 
         if self.fail_on_revert != other.fail_on_revert {
