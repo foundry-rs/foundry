@@ -5706,8 +5706,16 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         self.try_seed_fuzz_corpus_from_frontiers(func, &fuzz_config);
         if let Some(calldata) = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config)
             && !is_explicit_target
+            && !persisted_failure.as_ref().is_some_and(|failure| {
+                let input =
+                    SymbolicConcreteInput { args: Vec::new(), calldata: failure.calldata.clone() };
+                input.calldata.get(..4).is_some_and(|selector| func.selector() == selector)
+                    && self.symbolic_fuzz_seed_replay(self.sender, &input, &fuzz_config)
+                        == Some(false)
+            })
         {
-            // The fuzz run only mutates corpus entries, but it starts with the persisted failure.
+            // The fuzz run only mutates corpus entries, but it starts with the persisted failure,
+            // which stays until it is fixed.
             persisted_failure =
                 Some(BaseCounterExample::from_fuzz_call(calldata, Vec::new(), None));
         }
