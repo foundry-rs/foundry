@@ -4,7 +4,10 @@ use super::{
     CommentConfig, State,
     common::{BlockFormat, ListFormat},
 };
-use solar::parse::ast::{self, Span, yul};
+use solar::parse::{
+    ast::{self, Span, yul},
+    interface::BytePos,
+};
 
 #[rustfmt::skip]
 macro_rules! get_span {
@@ -68,13 +71,13 @@ impl<'ast> State<'_, 'ast> {
                 self.ibox(0);
 
                 self.print_word("for "); // 4 chars
-                self.print_yul_block(init, init.span, false, 4);
+                self.print_yul_block_before(init, init.span, false, 4, Some(cond.span.lo()));
 
                 self.space();
                 self.print_yul_expr(cond);
 
                 self.space();
-                self.print_yul_block(step, step.span, false, 0);
+                self.print_yul_block_before(step, step.span, false, 0, Some(body.span.lo()));
 
                 self.space();
                 self.print_yul_block(body, body.span, false, 0);
@@ -85,9 +88,12 @@ impl<'ast> State<'_, 'ast> {
                 self.print_word("switch ");
                 self.print_yul_expr(selector);
 
-                self.print_trailing_comment(selector.span.hi(), None);
+                self.print_trailing_comment(
+                    selector.span.hi(),
+                    cases.first().map(|case| case.span.lo()),
+                );
 
-                for yul::StmtSwitchCase { constant, body, span } in cases.iter() {
+                for (i, yul::StmtSwitchCase { constant, body, span }) in cases.iter().enumerate() {
                     self.hardbreak_if_not_bol();
                     if let Some(constant) = constant {
                         self.print_comments(
@@ -104,9 +110,8 @@ impl<'ast> State<'_, 'ast> {
                         );
                         self.print_word("default ");
                     }
-                    self.print_yul_block(body, *span, false, 0);
-
-                    self.print_trailing_comment(selector.span.hi(), None);
+                    let next_pos = cases.get(i + 1).map(|case| case.span.lo());
+                    self.print_yul_block_before(body, *span, false, 0, next_pos);
                 }
             }
             yul::StmtKind::Leave => self.print_word("leave"),
@@ -209,6 +214,17 @@ impl<'ast> State<'_, 'ast> {
         skip_opening_brace: bool,
         prefix_len: usize,
     ) {
+        self.print_yul_block_before(block, span, skip_opening_brace, prefix_len, None);
+    }
+
+    fn print_yul_block_before(
+        &mut self,
+        block: &'ast yul::Block<'ast>,
+        span: Span,
+        skip_opening_brace: bool,
+        prefix_len: usize,
+        next_pos: Option<BytePos>,
+    ) {
         if self.handle_span(span, false) {
             return;
         }
@@ -287,7 +303,7 @@ impl<'ast> State<'_, 'ast> {
             );
         }
         self.print_word("}");
-        self.print_trailing_comment(span.hi(), None);
+        self.print_trailing_comment(span.hi(), next_pos);
     }
 
     /// Checks if a block statement `{ ... }` contains more than one line of actual code.
