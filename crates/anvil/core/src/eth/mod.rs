@@ -446,7 +446,7 @@ pub enum EthRequest {
     DebugCodeByHash(B256, #[serde(default)] Option<BlockId>),
 
     /// reth's `debug_dbGet` endpoint
-    #[serde(rename = "debug_dbGet")]
+    #[serde(rename = "debug_dbGet", with = "sequence")]
     DebugDbGet(String),
 
     /// reth's `debug_getModifiedAccountsByNumber` endpoint.
@@ -2259,6 +2259,16 @@ true}]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         match serde_json::from_value::<EthRequest>(value).unwrap() {
             EthRequest::DebugFreeOsMemory(()) => {}
+            req => panic!("unexpected request: {req:?}"),
+        }
+    }
+
+    #[test]
+    fn test_serde_debug_db_get() {
+        let s = r#"{"method": "debug_dbGet", "params": ["0x00"]}"#;
+        let value: serde_json::Value = serde_json::from_str(s).unwrap();
+        match serde_json::from_value::<EthRequest>(value).unwrap() {
+            EthRequest::DebugDbGet(key) => assert_eq!(key, "0x00"),
             req => panic!("unexpected request: {req:?}"),
         }
     }
