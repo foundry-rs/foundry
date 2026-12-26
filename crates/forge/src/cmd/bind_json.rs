@@ -426,8 +426,10 @@ library JsonBindings {
 "#,
         );
 
-        // write schema constants
+        // Write schema constants and reserve all scalar deserializer names.
+        let mut struct_names = HashSet::with_capacity(structs_to_write.len());
         for struct_to_write in structs_to_write {
+            struct_names.insert(struct_to_write.name_in_fns.as_str());
             writeln!(
                 &mut result,
                 "    {}{} = \"{}\";",
@@ -437,6 +439,15 @@ library JsonBindings {
 
         // write serialization functions
         for struct_to_write in structs_to_write {
+            // The array and scalar path overloads both take two strings.
+            let name_in_fns = &struct_to_write.name_in_fns;
+            let mut array_name = format!("{name_in_fns}Array");
+            let mut i = 0;
+            while struct_names.contains(array_name.as_str()) {
+                array_name = format!("{name_in_fns}Array_{i}");
+                i += 1;
+            }
+
             write!(
                 &mut result,
                 r#"
@@ -456,11 +467,10 @@ library JsonBindings {
         return abi.decode(vm.parseJsonType(json, path, schema_{name_in_fns}), ({path}));
     }}
 
-    function deserialize{name_in_fns}Array(string memory json, string memory path) public pure returns ({path}[] memory) {{
+    function deserialize{array_name}(string memory json, string memory path) public pure returns ({path}[] memory) {{
         return abi.decode(vm.parseJsonTypeArray(json, path, schema_{name_in_fns}), ({path}[]));
     }}
 "#,
-                name_in_fns = struct_to_write.name_in_fns,
                 path = struct_to_write.full_path()
             )?;
         }
