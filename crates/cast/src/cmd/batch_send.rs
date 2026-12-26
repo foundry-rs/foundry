@@ -95,15 +95,7 @@ impl BatchSendArgs {
             .await?
         };
 
-        // An access-key send keeps the account's first unscoped key, which an unlocked send
-        // requires. Without one, wallet preparation selects a key from the encoded calls.
-        if let Some(access_key) = &tempo_access_key {
-            if unlocked {
-                tx.tempo.key_id = Some(access_key.key_id()?);
-            } else if tx.tempo.key_id.is_none() {
-                tx.tempo.key_id = access_key.key_id().ok();
-            }
-        }
+        tempo::set_access_key_id(&mut tx.tempo, tempo_access_key.as_ref(), unlocked)?;
 
         let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;
         let mut builder = with_batch_calls(&calls, builder, &provider).await?;
