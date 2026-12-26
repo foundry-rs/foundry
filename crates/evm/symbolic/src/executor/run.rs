@@ -2,6 +2,9 @@ use super::*;
 use foundry_evm::executors::should_ignore_revert;
 use std::cmp::Reverse;
 
+/// How many nonces of each account the search for the contracts it created in setup tries.
+const MAX_SETUP_CREATE_NONCES: u64 = 1_000;
+
 impl SymbolicExecutor {
     /// Creates a symbolic executor from Foundry's symbolic configuration.
     ///
@@ -17,6 +20,7 @@ impl SymbolicExecutor {
             cx: SymCx::new(),
             solver,
             deferred_incomplete: None,
+            depth_limited_paths: 0,
             deadline: None,
             nested_deferred_mode: DeferredPathMode::Skip,
             stateless_retry_safe: true,
@@ -41,6 +45,7 @@ impl SymbolicExecutor {
 
     pub(super) fn reset_run_state(&mut self, use_wall_clock_deadline: bool) {
         self.deferred_incomplete = None;
+        self.depth_limited_paths = 0;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
@@ -73,6 +78,25 @@ impl SymbolicExecutor {
             let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
             let input = input.collect::<Vec<_>>();
             keccak_word(&mut self.cx, input);
+        }
+        // Record also those of the contracts that setup created with CREATE, found by trying the
+        // nonces of each account, and of the default caller, the hash of a name, which created the
+        // test contract. Where the bounded search misses one, a comparison with it can end
+        // incomplete.
+        let caller = b"foundry default caller";
+        let preimage =
+            caller.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte))).collect();
+        self.cx.record_derived_address_preimage(keccak256(caller).into(), preimage);
+        let mut accounts = executor.account_addresses.clone();
+        accounts.sort_unstable();
+        for &creator in &accounts {
+            let nonce = executor.backend.basic(creator)?.map_or(0, |info| info.nonce);
+            for nonce in 0..nonce.min(MAX_SETUP_CREATE_NONCES) {
+                if accounts.binary_search(&creator.create(nonce)).is_ok() {
+                    let creator = SymExpr::constant(&mut self.cx, address_word(creator));
+                    create_hash_address_word(&mut self.cx, &creator, nonce);
+                }
+            }
         }
         self.solver.check_available()
     }
@@ -120,6 +144,20 @@ impl SymbolicExecutor {
             self.deadline = self.solver.unknown_deadline().or_else(|| self.timeout_deadline());
             self.solver.set_deadline(self.deadline);
         }
+    }
+
+    /// Drops a path that reached the depth limit while continuing with its siblings.
+    ///
+    /// Like after a solver-unknown result, the search for counterexamples that remains is bounded
+    /// by one timeout. Without a timeout, only the path limit bounds the paths dropped here.
+    pub(super) fn drop_path_at_depth_limit(&mut self) -> Result<(), SymbolicError> {
+        self.defer_over_hard_arithmetic(DeferredIncomplete::DepthLimit);
+        self.start_timeout_if_unset();
+        self.depth_limited_paths += 1;
+        if self.depth_limited_paths >= self.config.path_width() {
+            return Err(SymbolicError::DepthLimit(self.config.execution_depth()));
+        }
+        Ok(())
     }
 
     /// Defers an incomplete result for a hard-arithmetic branch skipped by nested execution.
@@ -171,6 +209,15 @@ impl SymbolicExecutor {
             && timed_out
     }
 
+    /// Whether a deterministic run repeats because the models of failing paths broke more hash
+    /// pairs than the `known` ones, and nothing else was left to decide. The feasibility checks of
+    /// the next pass state the new pairs, so it no longer follows a path that they refute.
+    fn retries_broken_hash_pairs(&self, known: usize) -> bool {
+        self.stateless_retry_safe
+            && self.deferred_incomplete == Some(DeferredIncomplete::InvalidKeccakModel)
+            && self.solver.stated_broken_hash_pairs() > known
+    }
+
     /// Checks branch feasibility, recording solver-unknown as an incomplete proof path.
     pub(super) fn branch_is_sat_or_defer(
         &mut self,
@@ -219,6 +266,10 @@ impl SymbolicExecutor {
                 SymbolicStopReason::Stuck,
                 format!("unsupported symbolic execution feature: {reason}"),
             ),
+            DeferredIncomplete::DepthLimit => {
+                let err = SymbolicError::DepthLimit(self.config.execution_depth());
+                (err.stop_reason(), err.to_string())
+            }
             DeferredIncomplete::SolverUnknown => {
                 (SymbolicStopReason::Timeout, "solver returned unknown".to_string())
             }
@@ -226,7 +277,21 @@ impl SymbolicExecutor {
                 SymbolicStopReason::Timeout,
                 "nested hard arithmetic branch requires deferred SMT solving".to_string(),
             ),
+            DeferredIncomplete::InvalidKeccakModel => (
+                SymbolicStopReason::Stuck,
+                "unsupported symbolic execution feature: symbolic Keccak counterexample model did \
+                 not validate"
+                    .to_string(),
+            ),
         })
+    }
+
+    /// Returns why a run that ended with `err` is incomplete. A path dropped at the depth limit
+    /// before says more than a limit of the search that went on after it.
+    pub(super) fn incomplete_reason(&self, err: &SymbolicError) -> (SymbolicStopReason, String) {
+        self.deferred_incomplete()
+            .filter(|_| self.deferred_incomplete == Some(DeferredIncomplete::DepthLimit))
+            .unwrap_or_else(|| (err.stop_reason(), err.to_string()))
     }
 
     /// Executes one function symbolically against an already-deployed test contract.
@@ -343,12 +408,17 @@ impl SymbolicExecutor {
         // Preserve the cheap-path priority of the first pass, then drain what it deferred. Only a
         // deterministic stateless proof retries after nested hard arithmetic was its remaining
         // limitation.
-        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
-            if !self.retries_nested_deferred(matches!(
-                &result,
-                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
-            )) {
-                return result;
+        let mut modes = [DeferredPathMode::Yield, DeferredPathMode::Drain].into_iter();
+        let mut known_hash_pairs = 0;
+        while let SymbolicRunResult::Incomplete { kind, .. } = &result {
+            if self.retries_broken_hash_pairs(known_hash_pairs) {
+                known_hash_pairs = self.solver.stated_broken_hash_pairs();
+            } else if self.retries_nested_deferred(*kind == SymbolicStopReason::Timeout)
+                && let Some(mode) = modes.next()
+            {
+                self.nested_deferred_mode = mode;
+            } else {
+                break;
             }
 
             if let Err(err) = self.check_timeout() {
@@ -356,7 +426,6 @@ impl SymbolicExecutor {
             }
 
             self.deferred_incomplete = None;
-            self.nested_deferred_mode = mode;
             result = match self.run_inner(&input, None, &mut completed_paths) {
                 Ok(result) => result,
                 Err(err) => return self.incomplete_with_paths(&err, completed_paths),
@@ -439,11 +508,10 @@ impl SymbolicExecutor {
                 }
             }
             Ok(result) => result,
-            Err(err) => SymbolicInvariantRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.solver.stats(),
-            },
+            Err(err) => {
+                let (kind, reason) = self.incomplete_reason(&err);
+                SymbolicInvariantRunResult::Incomplete { kind, reason, stats: self.solver.stats() }
+            }
         }
     }
 
@@ -583,11 +651,8 @@ impl SymbolicExecutor {
                 self.check_timeout()?;
                 if state.depth >= depth_limit {
                     debug!(depth = state.depth, depth_limit, "symbolic depth limit reached");
-                    return Ok(SymbolicRunResult::Incomplete {
-                        kind: SymbolicStopReason::Stuck,
-                        reason: format!("symbolic depth limit exceeded ({depth_limit})"),
-                        stats: self.stats_with_paths(*completed_paths),
-                    });
+                    self.drop_path_at_depth_limit()?;
+                    break;
                 }
                 state.depth += 1;
 
@@ -709,8 +774,8 @@ impl SymbolicExecutor {
                                 Ok(materialized) => materialized,
                                 // Other paths may still fail with a model that validates.
                                 Err(SymbolicError::InvalidKeccakModel) => {
-                                    self.defer_incomplete(
-                                        "symbolic Keccak counterexample model did not validate",
+                                    self.defer_over_hard_arithmetic(
+                                        DeferredIncomplete::InvalidKeccakModel,
                                     );
                                     *completed_paths += 1;
                                     break;
@@ -1209,7 +1274,7 @@ impl SymbolicExecutor {
         for address in state.world.reached_accounts() {
             if address == invariant_address
                 || targets.setup_contracts.contains_key(&address)
-                || is_precompile_for_spec(address, executor.spec_id)
+                || executor.is_listed_precompile(address)
                 || [CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS]
                     .contains(&address)
             {
@@ -1245,11 +1310,8 @@ impl SymbolicExecutor {
         err: &SymbolicError,
         paths: usize,
     ) -> SymbolicRunResult {
-        SymbolicRunResult::Incomplete {
-            kind: err.stop_reason(),
-            reason: err.to_string(),
-            stats: self.stats_with_paths(paths),
-        }
+        let (kind, reason) = self.incomplete_reason(err);
+        SymbolicRunResult::Incomplete { kind, reason, stats: self.stats_with_paths(paths) }
     }
 }
 

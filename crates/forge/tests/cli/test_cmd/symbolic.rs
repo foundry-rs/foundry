@@ -1434,6 +1434,43 @@ contract SymbolicJsonPass {
     assert_eq!(symbolic["assumptions"][0]["kind"], "bounded_exploration");
 }
 
+// The value nests 200000 operations, more than the stack of the main thread can release.
+#[forgetest_init]
+fn symbolic_json_and_junit_report_deep_expressions(prj: _, cmd: _) {
+    prj.update_config(|config| config.symbolic.max_depth = 10_000_000);
+    prj.add_test(
+        "SymbolicDeepExpression.t.sol",
+        r#"
+contract SymbolicDeepExpression {
+    function checkNested(uint256 x) public pure {
+        assembly {
+            for { let i := 100000 } i { i := sub(i, 1) } { x := sub(i, not(x)) }
+        }
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_test_json("checkNested"), true);
+    let result = json_test_result(&output, "checkNested(uint256)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+
+    cmd.forge_fuse().args(["test", "--symbolic", "--junit", "--match-test", "checkNested"]);
+    assert_symbolic(&mut cmd).success().stdout_eq(str![[r#"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="Test run" tests="1" skipped="0" failures="0" errors="0" timestamp="[..]" time="[..]">
+    <testsuite name="test/SymbolicDeepExpression.t.sol:SymbolicDeepExpression" tests="1" skipped="0" errors="0" failures="0" time="[..]">
+        <testcase name="checkNested(uint256)" time="[..]">
+            <system-out>[PASS] checkNested(uint256) ([METRICS])</system-out>
+        </testcase>
+        <system-out>Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]</system-out>
+    </testsuite>
+</testsuites>
+
+
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_loop_bound_limits_symbolic_unrolling(prj: _, cmd: _) {
     prj.add_test(
@@ -2881,6 +2918,71 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 }
 
 #[forgetest_init]
+fn symbolic_depth_limit_drops_only_the_path(prj: _, cmd: _) {
+    prj.update_config(|config| config.symbolic.max_depth = 2_000);
+    prj.add_test(
+        "SymbolicDepthLimitPaths.t.sol",
+        r#"
+contract LongLoop {
+    uint256 public value;
+
+    function spin() public pure {
+        for (uint256 i; i < 1_000; ++i) {}
+    }
+
+    function set(uint256 x) external {
+        if (x == 1) spin();
+        value = x;
+    }
+}
+
+contract SymbolicDepthLimitPaths {
+    LongLoop internal loop;
+
+    function setUp() public {
+        loop = new LongLoop();
+    }
+
+    function checkLongPath(uint256 x) external pure {
+        if (x == 1) {
+            for (uint256 i; i < 1_000; ++i) {}
+        }
+        assert(x != 7);
+    }
+
+    function checkLongCall(uint256 x) external {
+        loop.set(x);
+        assert(loop.value() != 7);
+    }
+
+    function checkSafeSiblings(uint256 x) external {
+        loop.set(x);
+        assert(loop.value() == x);
+    }
+
+    function checkOnlyLongPaths(uint256 x) external view {
+        loop.spin();
+        assert(x != 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicDepthLimitPaths")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicDepthLimitPaths.t.sol:SymbolicDepthLimitPaths
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLongCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLongPath(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (2000)] checkOnlyLongPaths(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (2000)] checkSafeSiblings(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
 fn symbolic_reports_calldata_variant_width_exhaustion(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicVariantLimit.t.sol",
@@ -3383,6 +3485,7 @@ contract OverwriteStorageRegression is StorageRegressionBase {
 fn symbolic_emits_handler_assertion_regression(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
+        config.invariant.runs = 0;
     });
     prj.add_test(
         "SymbolicRegressionHandler.t.sol",
@@ -3446,6 +3549,8 @@ contract SymbolicRegressionHandler is Test {
 fn symbolic_emits_multiple_handler_assertion_regressions(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
+        // The symbolic run finds one of the bugs. The fixture leads the campaign to the other.
+        config.invariant.runs = 4;
     });
     prj.add_test(
         "SymbolicRegressionMultipleHandlers.t.sol",
@@ -3477,6 +3582,7 @@ contract SymbolicRegressionMultipleHandlersSecond {
 contract SymbolicRegressionMultipleHandlers is Test {
     SymbolicRegressionMultipleHandlersFirst first;
     SymbolicRegressionMultipleHandlersSecond second;
+    uint256[] public fixture_x = [7, 11];
 
     function setUp() public {
         first = new SymbolicRegressionMultipleHandlersFirst();
@@ -3962,6 +4068,61 @@ Ran 1 test for test/SymbolicFuzzCorpusSeed.t.sol:SymbolicFuzzCorpusSeed
         .stdout_lossy();
 
     assert!(stdout.contains(expected_x_decimal), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_seed_corpus_reports_failing_fuzz_input(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFuzzCorpusFailure.t.sol",
+        r#"
+contract SymbolicFuzzCorpusFailure {
+    function testFuzz_rareFailure(uint256 x) public pure {
+        unchecked {
+            assert(x * 7 != 1);
+        }
+    }
+}
+"#,
+    );
+
+    cmd.args([
+        "test",
+        "--match-test",
+        "testFuzz_rareFailure",
+        "--symbolic-seed-corpus",
+        "--fuzz-corpus-dir",
+        "fuzz_corpus",
+    ])
+    .assert_failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareFailure(uint256) (runs: [..], [AVG_GAS])
+...
+"#]]);
+
+    // The failure is still replayed first, although the symbolic run now finds another one.
+    let source = prj.root().join("test/SymbolicFuzzCorpusFailure.t.sol");
+    let code = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, code.replace("unchecked {", "assert(x != 1000);\n        unchecked {"))
+        .unwrap();
+    cmd.assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareFailure(uint256) (runs: [..], [AVG_GAS])
+...
+"#]]);
+
+    // So is an input file.
+    let input = prj.root().join("input.json");
+    std::fs::rename(
+        prj.root().join("cache/fuzz/failures/SymbolicFuzzCorpusFailure/testFuzz_rareFailure"),
+        &input,
+    )
+    .unwrap();
+    cmd.arg("--fuzz-input-file").arg(&input).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareFailure(uint256) (runs: [..], [AVG_GAS])
+...
+"#]]);
 }
 
 #[forgetest_init]

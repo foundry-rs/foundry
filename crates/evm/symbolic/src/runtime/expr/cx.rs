@@ -13,6 +13,10 @@ pub(crate) struct SymCx {
     concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
     /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
     concrete_keccak_addresses: HashMap<U256, U256>,
+    /// Concrete hashes of the addresses the engine derived, such as those of CREATEs, by those
+    /// addresses. The test did not hash them itself, so a collision check takes them for addresses
+    /// of unknown origin.
+    derived_addresses: HashMap<U256, U256>,
     /// Inputs of the SHA256 precompile calls the run made with concrete input, by their output.
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
@@ -76,6 +80,7 @@ impl SymCx {
             replayable_inputs: SymbolicVars::default(),
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
+            derived_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
             word_eq_budget: 0,
@@ -153,6 +158,13 @@ impl SymCx {
         self.concrete_keccak_addresses.entry(address).or_insert(hash);
     }
 
+    /// Records the preimage of a concrete address the engine derived, `hash` cut to its low 160
+    /// bits.
+    pub(crate) fn record_derived_address_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
+        self.concrete_keccak_preimages.entry(hash).or_insert(bytes);
+        self.derived_addresses.insert(hash & ((U256::ONE << 160) - U256::ONE), hash);
+    }
+
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(
         &self,
         hash: U256,
@@ -178,6 +190,13 @@ impl SymCx {
     /// Returns a recorded concrete hash whose low 160 bits are `address`.
     pub(in crate::runtime) fn concrete_keccak_with_address(&self, address: U256) -> Option<U256> {
         self.concrete_keccak_addresses.get(&address).copied()
+    }
+
+    /// Returns the hash that `address` is the low 160 bits of, if the run hashed the address or
+    /// the engine derived it.
+    pub(in crate::runtime::expr) fn concrete_address_hash(&self, address: U256) -> Option<U256> {
+        self.concrete_keccak_with_address(address)
+            .or_else(|| self.derived_addresses.get(&address).copied())
     }
 
     /// Returns the closest recorded concrete hash below `value` that `value` is a storage layout

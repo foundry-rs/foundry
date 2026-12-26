@@ -29,6 +29,12 @@ pub(crate) const MODEXP_INPUT_SIZE_LIMIT: usize = 1024;
 pub(crate) const CALL_FRAME_STACK_RED_ZONE: usize = 1024 * 1024;
 pub(crate) const CALL_FRAME_STACK_GROWTH: usize = 8 * 1024 * 1024;
 
+// Native stack reserved for recursive walks over expressions, which can nest deeper than the stack
+// of a thread allows. The red zone leaves room for the walks that a visit limit bounds, which do
+// not grow the stack.
+pub(crate) const EXPR_WALK_STACK_RED_ZONE: usize = 1024 * 1024;
+pub(crate) const EXPR_WALK_STACK_GROWTH: usize = 8 * 1024 * 1024;
+
 // Solver subprocess supervision.
 pub(crate) const SOLVER_CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 /// Bytes of a query that an empty pipe to a solver takes at once, on every supported system.

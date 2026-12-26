@@ -1416,6 +1416,29 @@ contract RememberedKeysSetUpCreate2 is SetUpCreator {
     }
 }
 
+contract Deployer {
+    function create() external returns (address) {
+        return address(new Tiny());
+    }
+}
+
+contract SetUpDeployer {
+    Deployer deployer;
+
+    function setUp() public {
+        deployer = new Deployer();
+    }
+
+    function checkOtherDeployer(bytes32 salt) public {
+        Deployer other = new Deployer{salt: salt}();
+        assert(address(other) != address(deployer));
+        address created = other.create();
+        assert(created != address(deployer));
+        assert(created != address(this));
+        assert(created != deployer.create());
+    }
+}
+
 contract SetUpDeployCollision is Test {
     function deploy(bytes32 salt, uint256 x) internal returns (address created) {
         bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
@@ -1485,6 +1508,16 @@ contract BeforeTestSetupDeploy {
 "#]
     ]);
 
+    // A contract that setUp created with CREATE compares by its creator and nonce.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(symbolic_contract("SetUpDeployer"))).success().stdout_eq(
+        str![[r#"
+...
+[PASS] checkOtherDeployer(bytes32) ([METRICS])
+...
+"#]],
+    );
+
     // A CREATE2 that may land on an account `setUp` created with CREATE2 collides with it, through
     // the salt or constructor arguments.
     cmd.forge_fuse();
@@ -1542,7 +1575,7 @@ Ran 37 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkEtchedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEtchedTarget(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkFactoryChild(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFactoryChild(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFailedDeployHasCode(bytes32,bytes32) ([METRICS])
 [PASS] checkFailedDeployKeepsCode(bytes32,bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkFundedTarget(uint256) ([METRICS])
@@ -2969,7 +3002,7 @@ Ran 20 tests for test/SymbolicCreateStorage.t.sol:SymbolicCreateStorage
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkArbitraryStorageAfterLoad() ([METRICS])
 [PASS] checkCreate(uint256) ([METRICS])
 [PASS] checkCreate2(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 at an address that may already hold a balance or storage] checkCreate2AfterLoad(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: creation at an address that may already hold a balance or storage] checkCreate2AfterLoad(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkCreate2AfterLoadInCall() ([METRICS])
 [PASS] checkCreate2AfterRestoreInCall(uint256) ([METRICS])
 [PASS] checkCreate2AfterRevertedCall() ([METRICS])
