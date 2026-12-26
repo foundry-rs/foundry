@@ -1,9 +1,8 @@
 //! Parent-chain selection and correlated withdrawal settlement.
 
-use super::abi::IZonePortal;
 use alloy_consensus::BlockHeader;
 use alloy_network::BlockResponse;
-use alloy_primitives::{Address, B256, keccak256};
+use alloy_primitives::{Address, B256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types::{BlockNumberOrTag, Filter};
 use alloy_sol_types::SolEvent;
@@ -12,7 +11,7 @@ use eyre::{Result, ensure, eyre};
 use foundry_common::sh_status;
 use std::time::Duration;
 use tempo_alloy::TempoNetwork;
-use tempo_contracts::zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS};
+use tempo_contracts::zones::{IZoneOutbox, Withdrawal, ZONE_OUTBOX_ADDRESS, ZonePortal};
 
 /// L1 connection options, deliberately separate from the authenticated zone RPC.
 #[derive(Debug, Parser)]
@@ -41,7 +40,7 @@ impl L1Args {
         let url = self.parent_rpc_url(zone_chain_id, zone_id).await?;
         let provider = RootProvider::<TempoNetwork>::new_http(url.parse()?);
         ensure!(
-            IZonePortal::new(portal, &provider).zoneId().call().await? == zone_id,
+            ZonePortal::new(portal, &provider).zoneId().call().await? == zone_id,
             "--portal does not belong to --zone-id"
         );
         Ok(provider)
@@ -101,14 +100,6 @@ fn public_rpc(parent: u64) -> Result<&'static str> {
     }
 }
 
-fn sender_tag(sender: Address, tx_hash: B256, nonce: u64) -> B256 {
-    let mut bytes = [0u8; 60];
-    bytes[..20].copy_from_slice(sender.as_slice());
-    bytes[20..52].copy_from_slice(tx_hash.as_slice());
-    bytes[52..].copy_from_slice(&nonce.to_be_bytes());
-    keccak256(bytes)
-}
-
 pub(super) async fn wait_for_withdrawal(
     zone: &impl Provider<TempoNetwork>,
     l1: &impl Provider<TempoNetwork>,
@@ -131,7 +122,7 @@ pub(super) async fn wait_for_withdrawal(
         .filter(|log| log.transaction_hash == Some(zone_hash))
         .find_map(|log| IZoneOutbox::WithdrawalRequested::decode_log(&log.inner).ok())
         .ok_or_else(|| eyre!("withdrawal request event missing from {zone_hash}"))?;
-    let tag = sender_tag(requested.sender, zone_hash, requested.fallbackNonce);
+    let tag = Withdrawal::sender_tag(requested.sender, zone_hash, requested.fallbackNonce);
     // TIP-1150 pays a queued plain withdrawal in installments, each emitting its own
     // `WithdrawalProcessed`, and can return the unpaid rest to the zone in one failed event.
     // The totals span polls, so scan only finalized blocks: a reorg could otherwise move an
@@ -151,7 +142,7 @@ pub(super) async fn wait_for_withdrawal(
                 .get_logs(
                     &Filter::new()
                         .address(portal)
-                        .event_signature(IZonePortal::WithdrawalProcessed::SIGNATURE_HASH)
+                        .event_signature(ZonePortal::WithdrawalProcessed::SIGNATURE_HASH)
                         .topic1(requested.to)
                         .topic2(tag)
                         .from_block(from_block)
@@ -159,7 +150,7 @@ pub(super) async fn wait_for_withdrawal(
                 )
                 .await?;
             for log in logs {
-                let event = IZonePortal::WithdrawalProcessed::decode_log(&log.inner)?;
+                let event = ZonePortal::WithdrawalProcessed::decode_log(&log.inner)?;
                 if !log.removed
                     && event.senderTag == tag
                     && event.to == requested.to
@@ -232,16 +223,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sender_tag_binds_transaction_and_nonce() {
-        let sender = Address::repeat_byte(0x11);
-        let hash = B256::repeat_byte(0x22);
-        let expected =
-            keccak256([sender.as_slice(), hash.as_slice(), &3u64.to_be_bytes()].concat());
-        assert_eq!(sender_tag(sender, hash, 3), expected);
-        assert_ne!(sender_tag(sender, hash, 3), sender_tag(sender, hash, 4));
-        assert_ne!(sender_tag(sender, hash, 3), sender_tag(sender, B256::ZERO, 3));
-    }
     #[tokio::test]
     async fn wait_checks_delivery_result_and_ignores_other_transactions() {
         let last_hash = B256::repeat_byte(0x11);
@@ -296,9 +277,9 @@ mod tests {
             let processed = |amount, success, hash| Log {
                 inner: alloy_primitives::Log {
                     address: portal,
-                    data: IZonePortal::WithdrawalProcessed {
+                    data: ZonePortal::WithdrawalProcessed {
                         to: request.to,
-                        senderTag: sender_tag(request.sender, zone_hash, 8),
+                        senderTag: Withdrawal::sender_tag(request.sender, zone_hash, 8),
                         token: request.token,
                         amount,
                         callbackSuccess: success,

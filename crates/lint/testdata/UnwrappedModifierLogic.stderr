@@ -187,6 +187,24 @@ LL +     }
 note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
    │
+LL │ ┏     modifier nestedAssembly(address sender) {
+LL │ ┃         if (sender != address(0)) {
+LL │ ┃             assembly {
+LL │ ┃                 sstore(0, sender)
+   ‡ ┃
+LL │ ┃         _;
+LL │ ┃     }
+   │ ┗━━━━━┛
+   │
+   ├ note:  
+   │       check helper names and state mutability before extracting modifier logic
+   │       
+   │       
+   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic
+
+note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size
+   ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
+   │
 LL │ ┏     modifier onlyRole(bytes32 role) {
 LL │ ┃         if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRole(role);
 LL │ ┃         _;

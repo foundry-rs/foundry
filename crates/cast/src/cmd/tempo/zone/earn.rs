@@ -4,11 +4,7 @@
 //!
 //! Source: <https://github.com/tempoxyz/earn/blob/0c0f141f76f1f3c1f56f414a413f21a9e677d93d/src/router/SingleZoneEarnRouter.sol>
 
-use super::{
-    abi::{DepositPayload, IZonePortal},
-    encryption,
-    l1::L1Args,
-};
+use super::{encryption, l1::L1Args};
 use alloy_primitives::{Address, B256, Bytes, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
@@ -17,6 +13,7 @@ use clap::Parser;
 use eyre::{Result, ensure};
 use foundry_cli::json::print_scalar;
 use foundry_common::sh_status;
+use tempo_contracts::zones::{DepositPayload, ZonePortal};
 
 sol! {
     struct ZoneReturn {
@@ -130,7 +127,7 @@ impl EarnArgs {
             "Earn router belongs to a different zone"
         );
         let portal_address = args.l1.portal()?;
-        let portal = IZonePortal::new(portal_address, &provider);
+        let portal = ZonePortal::new(portal_address, &provider);
         let block = provider.get_block_number().await?;
         let key = portal.encryptionKeyAtBlock(block).block(BlockId::number(block)).call().await?;
         // The router submits the return deposit, so ECIES must bind to its address.

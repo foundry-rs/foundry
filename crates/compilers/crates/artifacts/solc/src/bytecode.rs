@@ -143,11 +143,7 @@ impl Bytecode {
 
     /// Same as `Bytecode::link` but with fully qualified name (`file.sol:Math`)
     pub fn link_fully_qualified(&mut self, name: &str, addr: Address) -> bool {
-        if let Some((file, lib)) = name.split_once(':') {
-            self.link(file, lib, addr)
-        } else {
-            false
-        }
+        name.split_once(':').is_some_and(|(file, lib)| self.link(file, lib, addr))
     }
 
     /// Tries to link the bytecode object with the `file` and `library` name.
@@ -166,12 +162,7 @@ impl Bytecode {
         S: AsRef<str>,
         T: AsRef<str>,
     {
-        for (file, lib, addr) in libs {
-            if self.link(file.as_ref(), lib.as_ref(), addr) {
-                return true;
-            }
-        }
-        false
+        libs.into_iter().any(|(file, lib, addr)| self.link(file.as_ref(), lib.as_ref(), addr))
     }
 
     /// Links the bytecode object with all provided `(fully_qualified, addr)`
@@ -180,12 +171,7 @@ impl Bytecode {
         I: IntoIterator<Item = (S, Address)>,
         S: AsRef<str>,
     {
-        for (name, addr) in libs {
-            if self.link_fully_qualified(name.as_ref(), addr) {
-                return true;
-            }
-        }
-        false
+        libs.into_iter().any(|(name, addr)| self.link_fully_qualified(name.as_ref(), addr))
     }
 
     /// Returns a reference to the underlying `Bytes` if the object is a valid bytecode.
@@ -344,12 +330,10 @@ impl BytecodeObject {
 
     /// Returns whether the bytecode contains a matching placeholder using the qualified name.
     pub fn contains_fully_qualified_placeholder(&self, name: &str) -> bool {
-        if let Self::Unlinked(unlinked) = self {
+        self.as_str().is_some_and(|unlinked| {
             unlinked.contains(&utils::library_hash_placeholder(name))
                 || unlinked.contains(&utils::library_fully_qualified_placeholder(name))
-        } else {
-            false
-        }
+        })
     }
 
     /// Returns whether the bytecode contains a matching placeholder.
@@ -364,11 +348,8 @@ impl BytecodeObject {
     pub fn strip_bytecode_placeholders(&self) -> Option<Bytes> {
         match &self {
             Self::Bytecode(bytes) => Some(bytes.clone()),
-            Self::Unlinked(s) => {
-                // Replace all __$xxx$__ placeholders with 20 zero bytes
-                let bytes = replace_placeholders_and_decode(s).ok()?;
-                Some(bytes.into())
-            }
+            // Replace all __$xxx$__ placeholders with 20 zero bytes
+            Self::Unlinked(s) => replace_placeholders_and_decode(s).ok().map(Into::into),
         }
     }
 }

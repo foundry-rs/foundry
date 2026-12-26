@@ -158,11 +158,6 @@ impl Error {
         unsafe { &*self.data }
     }
 
-    /// Returns `true` if this error is a human-readable string.
-    pub const fn is_str(&self) -> bool {
-        self.is_str
-    }
-
     /// Returns how the RPC request behind this error failed, if one did.
     pub(crate) fn rpc_failure(&self) -> Option<&RpcFailure> {
         self.rpc.as_deref()
