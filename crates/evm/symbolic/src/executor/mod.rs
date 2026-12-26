@@ -490,7 +490,8 @@ impl SymbolicExecutor {
             loop {
                 self.check_timeout()?;
                 if state.depth >= depth_limit {
-                    return Err(SymbolicError::Unsupported("symbolic depth limit exceeded"));
+                    self.drop_path_at_depth_limit()?;
+                    break;
                 }
                 state.depth += 1;
 

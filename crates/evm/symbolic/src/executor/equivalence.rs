@@ -190,11 +190,10 @@ impl SymbolicExecutor {
                 }
                 None => SymbolicEquivalenceResult::Equivalent { stats },
             },
-            Err(err) => SymbolicEquivalenceResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats,
-            },
+            Err(err) => {
+                let (kind, reason) = self.incomplete_reason(&err);
+                SymbolicEquivalenceResult::Incomplete { kind, reason, stats }
+            }
         }
     }
 
@@ -208,7 +207,7 @@ impl SymbolicExecutor {
         completed_paths: &mut usize,
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
         debug!(completed_paths = *completed_paths, "retrying equivalence with merged loop exits");
-        self.deferred_incomplete = None;
+        let first_deferred = self.deferred_incomplete.take();
         if let Some(mode) = &mut self.equivalence {
             mode.reads_gas = false;
         }
@@ -223,6 +222,7 @@ impl SymbolicExecutor {
             merged
         } else {
             debug!(merged_paths, "merged loop exits left equivalence check undecided");
+            self.deferred_incomplete = first_deferred;
             Err(first_err)
         }
     }
