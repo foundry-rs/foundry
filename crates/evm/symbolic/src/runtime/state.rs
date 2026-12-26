@@ -5460,8 +5460,8 @@ impl SymbolicWorld {
         let read_key = slot.map_or_else(|| key.clone(), |slot| SymExpr::constant(cx, slot));
         // `vm.load` draws only for a cold zero slot, also with `overwrite`.
         let overwrite = account_overwrite == Some(true) && !cheatcode;
-        // Forge draws nothing for a slot that held a value before the run, except with
-        // `overwrite`, whose draws the journal then holds there instead.
+        // Forge draws nothing for a slot that held a value before the run and that no write
+        // cleared, except with `overwrite`, whose draws the journal then holds there instead.
         if let Some(slot) = slot
             && account_overwrite != Some(true)
             && !self.arbitrary_storage_all
@@ -5470,13 +5470,18 @@ impl SymbolicWorld {
             let concrete = executor.backend.storage(address, slot)?;
             if !concrete.is_zero() {
                 let value = SymExpr::constant(cx, concrete);
-                return Ok(Some(StorageWrite::select_from(
-                    cx,
-                    &self.storage,
-                    address,
-                    read_key,
-                    value,
-                )));
+                let value =
+                    StorageWrite::select_from(cx, &self.storage, address, read_key.clone(), value);
+                if account_overwrite.is_none() || self.untracked_value.is_some() {
+                    return Ok(Some(value));
+                }
+                let redraws = self.redraw_condition(cx, executor, address, &read_key)?;
+                if redraws.as_const() == Some(false) {
+                    return Ok(Some(value));
+                }
+                let drawn = self.drawn_storage_word(cx, address, address, key, Some(slot));
+                self.cache_draw(cx, address, read_key.clone(), redraws.clone());
+                return Ok(Some(self.redraw(cx, address, read_key, redraws, drawn, value)));
             }
         }
         let owner = copied_source.unwrap_or(address);
@@ -5529,8 +5534,9 @@ impl SymbolicWorld {
             let value =
                 StorageWrite::select_from(cx, &self.storage, address, read_key.clone(), base);
             let draws = SymBoolExpr::or(cx, vec![explicit, untracked]).not(cx);
-            self.save_draw(cx, address, read_key, drawn, draws);
-            return Ok(Some(value));
+            self.save_draw(cx, address, read_key.clone(), drawn.clone(), draws);
+            let redraws = self.redraw_condition(cx, executor, address, &read_key)?;
+            return Ok(Some(self.redraw(cx, address, read_key, redraws, drawn, value)));
         }
         // Which slots are cached decides what later reads draw and save, so this read needs the
         // exact condition under which Forge draws: a cold zero slot that is not explicit. Slots
@@ -5573,7 +5579,7 @@ impl SymbolicWorld {
         };
         let mut value =
             StorageWrite::select_from(cx, &self.storage, address, read_key.clone(), base);
-        // A slot that a write of this world covers is warm, so Forge draws nothing for it.
+        // Below a write of this world, Forge draws nothing.
         let written = self.storage_write_condition(cx, address, &read_key);
         let unwritten = written.clone().not(cx);
         let draws = SymBoolExpr::and(cx, vec![base_draws.clone(), unwritten]);
@@ -5587,11 +5593,7 @@ impl SymbolicWorld {
             let draws = SymBoolExpr::and(cx, vec![not_explicit, zero_draws]);
             // Where the draw lands on a write that left zero, it replaces that write.
             let redraws = SymBoolExpr::and(cx, vec![draws.clone(), written]);
-            value = SymExpr::ite(cx, redraws.clone(), drawn.clone(), value);
-            let redraws = self.under_account_guard(cx, redraws);
-            if redraws.as_const() != Some(false) {
-                self.guarded_sstore(address, read_key.clone(), drawn.clone(), redraws);
-            }
+            value = self.redraw(cx, address, read_key.clone(), redraws, drawn.clone(), value);
             let source_saves = SymBoolExpr::and(cx, vec![draws.clone(), uncached]);
             let source_saves = self.under_account_guard(cx, source_saves);
             if source_saves.as_const() != Some(false) {
@@ -5601,6 +5603,13 @@ impl SymbolicWorld {
             self.cache_draw(cx, owner, read_key, draws);
             return Ok(Some(value));
         }
+        let mut redraws = self.redraw_condition(cx, executor, address, &read_key)?;
+        if overwrite {
+            // Where no value is cached, the read draws below whatever the slot holds.
+            let cached = uncached.clone().not(cx);
+            redraws = SymBoolExpr::and(cx, vec![redraws, cached]);
+        }
+        value = self.redraw(cx, address, read_key.clone(), redraws.clone(), drawn.clone(), value);
         let (saves, cache) = if overwrite {
             // With `overwrite`, Forge draws for a slot without a cached value even where it holds
             // a value, such as one a write left, and saves the draw over it. The draw replaces
@@ -5616,11 +5625,80 @@ impl SymbolicWorld {
             // Where a value is cached, the read caches nothing new.
             (SymBoolExpr::or(cx, vec![base_draws, overwrites]), not_explicit)
         } else {
-            (base_draws, draws)
+            (base_draws, SymBoolExpr::or(cx, vec![draws, redraws]))
         };
         self.save_draw(cx, address, read_key.clone(), drawn, saves);
         self.cache_draw(cx, owner, read_key, cache);
         Ok(Some(value))
+    }
+
+    /// Returns where a read of `key` of `address` draws over a write of this world without
+    /// `overwrite`. Forge draws for a cold slot that holds zero, and each transaction, such as an
+    /// isolated call, finds the slots that only earlier ones wrote cold. Storage that the SVM
+    /// helpers made arbitrary keeps every write.
+    fn redraw_condition(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        key: &SymExpr,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        let mut redraws = SymBoolExpr::constant(cx, false);
+        if !self.arbitrary_storage_test_accounts.contains(&address)
+            && !executor.arbitrary_storage_targets.iter().any(|(target, _)| *target == address)
+        {
+            return Ok(redraws);
+        }
+        for write in self.storage.iter().filter(|write| write.address == address) {
+            let earlier = write.transaction < self.transaction;
+            if !earlier && redraws.as_const() == Some(false) {
+                continue;
+            }
+            let mut covers = key.storage_key_eq(cx, &write.key);
+            if let Some(guard) = &write.guard {
+                covers = SymBoolExpr::and(cx, vec![guard.clone(), covers]);
+            }
+            let uncovered = covers.clone().not(cx);
+            redraws = SymBoolExpr::and(cx, vec![uncovered, redraws]);
+            if earlier {
+                let zero = SymExpr::zero(cx);
+                let holds_zero = SymBoolExpr::eq(cx, write.value.clone(), zero);
+                let left_zero = SymBoolExpr::and(cx, vec![covers, holds_zero]);
+                redraws = SymBoolExpr::or(cx, vec![redraws, left_zero]);
+            }
+        }
+        if redraws.as_const() == Some(false) {
+            return Ok(redraws);
+        }
+        let not_explicit = StorageMark::covers(cx, &self.explicit_slots, address, key).not(cx);
+        let redraws = SymBoolExpr::and(cx, vec![not_explicit, redraws]);
+        let untracked = StorageMark::covers(cx, &self.untracked_slots, address, key);
+        if SymBoolExpr::and(cx, vec![untracked, redraws.clone()]).as_const() != Some(false) {
+            return Err(SymbolicError::Unsupported(
+                "symbolic read of warmed arbitrary storage that a write may have left at zero not \
+                 modeled",
+            ));
+        }
+        Ok(redraws)
+    }
+
+    /// Returns the value of a read of `key` of `address` that draws `drawn` where `redraws` holds
+    /// and finds `value` elsewhere. Like Forge, saves the draw over the write that it replaces.
+    fn redraw(
+        &mut self,
+        cx: &mut SymCx,
+        address: Address,
+        key: SymExpr,
+        redraws: SymBoolExpr,
+        drawn: SymExpr,
+        value: SymExpr,
+    ) -> SymExpr {
+        let value = SymExpr::ite(cx, redraws.clone(), drawn.clone(), value);
+        let redraws = self.under_account_guard(cx, redraws);
+        if redraws.as_const() != Some(false) {
+            self.guarded_sstore(address, key, drawn, redraws);
+        }
+        value
     }
 
     /// Returns the value arbitrary storage draws at `key` of `address`, whose cache `owner`
@@ -5736,8 +5814,7 @@ impl SymbolicWorld {
         }
     }
 
-    /// Returns where a write of this world covers `key` of `address`. Such a slot is warm, so
-    /// Forge draws no value for it without `overwrite`.
+    /// Returns where a write of this world covers `key` of `address`.
     fn storage_write_condition(
         &self,
         cx: &mut SymCx,
@@ -5975,15 +6052,26 @@ impl SymbolicWorld {
 
     fn insert_test_arbitrary_storage(&mut self, address: Address, overwrite: bool) {
         // Forge draws nothing for a slot that is still warm from an earlier access, except for an
-        // `SLOAD` with `overwrite`. A write of this world already gives the slot its value.
+        // `SLOAD` with `overwrite`. A write of this world already gives the slot its value, but
+        // where a transaction that has not ended only loaded the slot after it, the slot may be
+        // warm there or cold again after a revert.
+        let transactions = [Some(self.transaction), self.caller_transaction];
         let warm = self
             .loaded_slots
             .iter()
-            .filter(|(account, slot, _)| {
-                *account == address
-                    && !self.storage.iter().any(|write| {
-                        write.address == address && write.guard.is_none() && write.key == *slot
+            .filter(|(account, slot, loaded)| {
+                if *account != address {
+                    return false;
+                }
+                let write = self.storage.iter().rev().find(|write| {
+                    write.address == address && write.guard.is_none() && write.key == *slot
+                });
+                write.is_none_or(|write| {
+                    transactions.iter().flatten().any(|transaction| {
+                        write.transaction < *transaction
+                            && loaded.is_none_or(|loaded| loaded >= *transaction)
                     })
+                })
             })
             .map(|(_, slot, _)| slot.clone())
             .collect::<Vec<_>>();

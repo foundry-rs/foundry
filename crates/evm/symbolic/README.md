@@ -834,7 +834,10 @@ states and counterexamples that concrete replay rejects.
 
 A test may also call the cheatcode itself. As in Forge, slots that the test wrote
 before keep their values without `overwrite`, and the storage stays arbitrary
-when the call that marked it reverts. Marking storage that is already arbitrary
+when the call that marked it reverts. Where a write left a slot at zero, a read in
+a later transaction, such as the next handler call or, with `isolate`, the next
+call that is not static, draws a value again. Only a `vm.store` after the cheatcode
+fixes a slot at zero. Marking storage that is already arbitrary
 or that the test read at a symbolic key before, or marking any storage after
 `vm.cool` or `vm.coolSlot`, reports incomplete, and so does the cheatcode with
 `symbolic.storage_layout = "generic"`. Forge draws no value for a slot that the
