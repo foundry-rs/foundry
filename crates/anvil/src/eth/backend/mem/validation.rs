@@ -459,15 +459,17 @@ where
 
             // Execution rejects a transaction whose gas limit does not cover its intrinsic gas,
             // including its EIP-7702 authorizations, or its EIP-7623 floor, so reject it here
-            // instead of dropping it after admission. Tempo and Monad, and deposit and EIP-8130
-            // transactions, follow their own gas rules.
+            // instead of dropping it after admission. Under EIP-8037 it also rejects a gas limit
+            // above the regular gas cap when the intrinsic or floor gas exceeds that cap. Tempo
+            // and Monad, and deposit and EIP-8130 transactions, follow their own gas rules.
             if !self.is_tempo()
                 && !self.is_monad()
                 && !is_deposit_tx
                 && !is_eip8130_tx
                 && !is_tempo_tx
             {
-                let version = Version::new(evm_env.cfg_env.spec);
+                let mut version = Version::new(evm_env.cfg_env.spec);
+                version.tx_gas_limit_cap = evm_env.cfg_env.tx_gas_limit_cap();
                 let (accounts, storage_keys) =
                     tx.access_list().map(access_list_counts).unwrap_or_default();
                 let (intrinsic_gas, floor_gas) = intrinsic_and_floor_gas(
@@ -486,6 +488,14 @@ where
                     );
                 validate_intrinsic_gas(tx.gas_limit(), intrinsic_gas, 0)
                     .and_then(|()| validate_floor_gas(tx.gas_limit(), floor_gas))
+                    .and_then(|()| {
+                        validate_execution_gas_limit_cap(
+                            &version,
+                            tx.gas_limit(),
+                            intrinsic_gas,
+                            floor_gas,
+                        )
+                    })
                     .map_err(|err| {
                         debug!(target: "backend", "[{:?}] {err}", tx.hash());
                         InvalidTransactionError::from(err)
@@ -574,21 +584,17 @@ where
                 #[cfg(feature = "monad")]
                 _ if self.validate_monad_transaction_funds(pending, account, evm_env)? => {}
                 _ => {
-                    let max_cost = (tx.gas_limit() as u128)
-                        .saturating_mul(tx.max_fee_per_gas())
-                        .saturating_add(
-                            tx.blob_gas_used()
-                                .map(|g| g as u128)
-                                .unwrap_or(0)
-                                .mul(tx.max_fee_per_blob_gas().unwrap_or(0)),
-                        );
+                    // Each product of a `u64` and a `u128` fits in 192 bits, so the sum of both
+                    // cannot overflow a `U256`.
+                    let max_cost = U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas())
+                        + U256::from(tx.blob_gas_used().unwrap_or_default())
+                            * U256::from(tx.max_fee_per_blob_gas().unwrap_or_default());
                     // check sufficient funds: `gas * price + value`
-                    let req_funds =
-                        max_cost.checked_add(value.saturating_to()).ok_or_else(|| {
-                            debug!(target: "backend", "[{:?}] cost too high", tx.hash());
-                            InvalidTransactionError::InsufficientFunds
-                        })?;
-                    if account.balance < U256::from(req_funds) {
+                    let req_funds = max_cost.checked_add(value).ok_or_else(|| {
+                        debug!(target: "backend", "[{:?}] cost too high", tx.hash());
+                        InvalidTransactionError::InsufficientFunds
+                    })?;
+                    if account.balance < req_funds {
                         debug!(target: "backend", "[{:?}] insufficient balance={}, required={} account={:?}", tx.hash(), account.balance, req_funds, *pending.sender());
                         return Err(InvalidTransactionError::InsufficientFunds);
                     }

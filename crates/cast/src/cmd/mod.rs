@@ -11,7 +11,7 @@ use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
 use eyre::Result;
 use foundry_cli::{
-    json::print_scalar,
+    json::{print_json_success, print_scalar},
     opts::RpcOpts,
     utils::{LoadConfig, get_provider, load_config_from_provider},
 };
@@ -57,6 +57,11 @@ pub(crate) fn print_json_or(json: Value, plain: impl Display) -> Result<()> {
         sh_println!("{plain}")?;
     }
     Ok(())
+}
+
+/// Prints `json` in a success envelope in JSON mode, `plain` otherwise.
+pub(crate) fn print_json_success_or(json: Value, plain: impl Display) -> Result<()> {
+    if shell::is_json() { print_json_success(json) } else { sh_println!("{plain}") }
 }
 
 /// Prints the primary result of a command: a JSON envelope in `--json` mode, otherwise a raw line

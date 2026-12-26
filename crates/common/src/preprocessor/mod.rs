@@ -105,6 +105,17 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
             return Ok(());
         }
 
+        let mut parser_paths = paths.clone();
+        parser_paths.include_paths.extend(input.cli_settings.include_paths.iter().cloned());
+
+        // External functions of the generated interface take `memory` parameters, which Solidity
+        // supports since 0.6.9. Older sources stay native and can embed any of their imports.
+        if input.version < semver::Version::new(0, 6, 9) {
+            trace!(version = %input.version, "compiler does not support dynamic test linking");
+            track_native_imports(&parser_paths, &input.input.sources, mocks, preprocessor_state);
+            return Ok(());
+        }
+
         let constructor_context = ConstructorContext {
             abi_coder_v2: input.version >= semver::Version::new(0, 8, 0),
             // Without an explicit target, preserve native validation rather than guessing the
@@ -114,6 +125,8 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
                 .settings
                 .evm_version
                 .is_some_and(|version| version >= EvmVersion::Constantinople),
+            // A generated free function encodes the constructor arguments.
+            supports_free_functions: input.version >= semver::Version::new(0, 7, 1),
         };
         // Avoid the via-IR address-return stack error with uint160, retaining canonical ABI checks.
         // Keep this compatibility workaround scoped to the verified compiler releases.
@@ -127,8 +140,6 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
             );
         let original_sources = input.input.sources.clone();
         let mut updates = Updates::default();
-        let mut parser_paths = paths.clone();
-        parser_paths.include_paths.extend(input.cli_settings.include_paths.iter().cloned());
         let mut compiler =
             foundry_compilers::resolver::parse::SolParser::new(parser_paths.with_language_ref())
                 .into_compiler();
@@ -205,13 +216,12 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
                 warn!("dynamic test linking analysis failed; using native bytecode");
             }
             input.input.sources = original_sources;
-            let dependencies = native_import_dependencies(&parser_paths, &input.input.sources);
-            let affected = dependencies.len();
-            for (path, state) in dependencies {
-                if preprocessor_state.update(path.clone(), Some(state)) {
-                    mocks.remove(&path);
-                }
-            }
+            let affected = track_native_imports(
+                &parser_paths,
+                &input.input.sources,
+                mocks,
+                preprocessor_state,
+            );
             if affected > 0 {
                 let reason = reason
                     .as_deref()
@@ -349,7 +359,25 @@ impl Preprocessor<MultiCompiler> for DynamicTestLinkingPreprocessor {
     }
 }
 
-/// Tracks transitive imports of unmodified tests and scripts after analysis fails.
+/// Records transitive imports of unmodified tests and scripts, so that they compile again when an
+/// import changes. Returns the number of tests and scripts.
+fn track_native_imports(
+    paths: &ProjectPathsConfig<SolcLanguage>,
+    sources: &foundry_compilers::artifacts::Sources,
+    mocks: &mut HashSet<PathBuf>,
+    preprocessor_state: &mut PreprocessorState,
+) -> usize {
+    let dependencies = native_import_dependencies(paths, sources);
+    let affected = dependencies.len();
+    for (path, state) in dependencies {
+        if preprocessor_state.update(path.clone(), Some(state)) {
+            mocks.remove(&path);
+        }
+    }
+    affected
+}
+
+/// Returns transitive imports of unmodified tests and scripts.
 fn native_import_dependencies(
     paths: &ProjectPathsConfig<SolcLanguage>,
     sources: &foundry_compilers::artifacts::Sources,
@@ -1031,6 +1059,48 @@ mod tests {
                 if workaround { 0 } else { 8 }
             );
             assert_eq!(source.matches("payable(address(").count(), usize::from(workaround));
+        }
+    }
+
+    #[test]
+    fn rewriting_requires_compiler_support() {
+        // External functions accept `memory` parameters since 0.6.9, which the generated interface
+        // needs, and free functions, which encode constructor arguments, exist since 0.7.1.
+        for (version, rewrites, rewrites_arguments) in [
+            ("0.4.26", false, false),
+            ("0.5.17", false, false),
+            ("0.6.8", false, false),
+            ("0.6.9", true, false),
+            ("0.7.0", true, false),
+            ("0.7.1", true, true),
+        ] {
+            let (_root, paths, mut input) = input();
+            input.version = version.parse().unwrap();
+            input.input.sources = [
+                ("src/Dep.sol", "contract Dep {}"),
+                ("src/Args.sol", "contract Args { constructor(uint256 n) public {} }"),
+                (
+                    "test/Deploy.sol",
+                    "pragma experimental ABIEncoderV2; import '../src/Dep.sol'; import '../src/Args.sol'; contract Deploy { function deploy() public returns (bytes memory) { new Dep(); new Args(7); return type(Dep).creationCode; } }",
+                ),
+            ]
+            .into_iter()
+            .map(|(path, source)| (PathBuf::from(path), Source::new(source)))
+            .collect();
+            let original = input.input.sources.clone();
+            <DynamicTestLinkingPreprocessor as Preprocessor<SolcCompiler>>::preprocess(
+                &DynamicTestLinkingPreprocessor::default(),
+                &SolcCompiler::default(),
+                &mut input,
+                &paths,
+                &mut HashSet::new(),
+            )
+            .unwrap();
+            let source = &input.input.sources[&PathBuf::from("test/Deploy.sol")].content;
+            assert_eq!(!source.contains("new Dep()"), rewrites, "{version}");
+            assert_eq!(!source.contains("type(Dep).creationCode"), rewrites, "{version}");
+            assert_eq!(!source.contains("new Args(7)"), rewrites_arguments, "{version}");
+            assert_eq!(input.input.sources != original, rewrites, "{version}");
         }
     }
 

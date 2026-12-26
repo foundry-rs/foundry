@@ -79,17 +79,13 @@ impl ConfigurableContractArtifact {
 
     /// Looks for all link references in deployment and runtime bytecodes
     pub fn all_link_references(&self) -> BTreeMap<String, BTreeMap<String, Vec<Offsets>>> {
-        let mut links = BTreeMap::new();
-        if let Some(bcode) = &self.bytecode {
-            links.extend(bcode.link_references.clone());
-        }
-
-        if let Some(d_bcode) = &self.deployed_bytecode
-            && let Some(bcode) = &d_bcode.bytecode
-        {
-            links.extend(bcode.link_references.clone());
-        }
-        links
+        crate::contract::merge_link_references(
+            self.bytecode.as_ref().map(|code| &code.link_references),
+            self.deployed_bytecode
+                .as_ref()
+                .and_then(|code| code.bytecode.as_ref())
+                .map(|code| &code.link_references),
+        )
     }
 
     /// Returns the source file of this artifact's contract
@@ -242,6 +238,10 @@ impl<'de> Deserialize<'de> for DirectAbi {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
+                fn push_named<T>(items: &mut BTreeMap<String, Vec<T>>, name: String, item: T) {
+                    items.entry(name).or_insert_with(|| Vec::with_capacity(1)).push(item);
+                }
+
                 let mut abi = JsonAbi::new();
                 while let Some(raw) = seq.next_element::<&serde_json::value::RawValue>()? {
                     let tag = Tag::deserialize(raw).map_err(serde::de::Error::custom)?;
@@ -258,26 +258,17 @@ impl<'de> Deserialize<'de> for DirectAbi {
                         "function" => {
                             let value = DirectFunction::deserialize(raw)
                                 .map_err(serde::de::Error::custom)?;
-                            abi.functions
-                                .entry(value.name.clone())
-                                .or_insert_with(|| Vec::with_capacity(1))
-                                .push(value);
+                            push_named(&mut abi.functions, value.name.clone(), value);
                         }
                         "event" => {
                             let value =
                                 DirectEvent::deserialize(raw).map_err(serde::de::Error::custom)?;
-                            abi.events
-                                .entry(value.name.clone())
-                                .or_insert_with(|| Vec::with_capacity(1))
-                                .push(value);
+                            push_named(&mut abi.events, value.name.clone(), value);
                         }
                         "error" => {
                             let value =
                                 DirectError::deserialize(raw).map_err(serde::de::Error::custom)?;
-                            abi.errors
-                                .entry(value.name.clone())
-                                .or_insert_with(|| Vec::with_capacity(1))
-                                .push(value);
+                            push_named(&mut abi.errors, value.name.clone(), value);
                         }
                         "fallback" => {
                             let value = alloy_json_abi::Fallback::deserialize(raw)
