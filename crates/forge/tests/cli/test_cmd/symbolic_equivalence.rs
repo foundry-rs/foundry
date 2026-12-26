@@ -1093,10 +1093,10 @@ fn equivalence_follows_amsterdam_ether_rules(prj: _, cmd: _) {
         "0x61dead3b600247101715600e57005b5f5f5f5f600261dead5af15000",
     ];
     // Creates a contract with 1 wei that self-destructs to itself, and returns its balance against
-    // zero.
+    // zero. If the creation fails, both return the balance of the zero address.
     let kept = [
         "0x47600557005b6130ff5f526002601e6001f0315f5260205ff3",
-        "0x47600557005b6130ff5f526002601e6001f0505f5f5260205ff3",
+        "0x47600557005b6130ff5f526002601e6001f080159031025f5260205ff3",
     ];
     // Calls unknown code before against after 1 wei goes to a new contract, which sends it back.
     let bounced = [
@@ -1113,6 +1113,7 @@ fn equivalence_follows_amsterdam_ether_rules(prj: _, cmd: _) {
     equivalence(&mut cmd, routed[0], routed[1], &args).assert_failure().stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x
   sender [..], value 0, block 0, timestamp 0
+  slot number 0
   code-a: returned no data
   code-b: returned no data
   code-a logs:
@@ -1128,6 +1129,7 @@ Explored [..]
     equivalence(&mut cmd, split[0], split[1], &args).assert_failure().stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x
   sender [..], value 0, block 0, timestamp 0
+  slot number 0
   code-a: returned no data
   code-b: returned no data
   code-a logs:
@@ -1142,6 +1144,7 @@ Explored [..]
     equivalence(&mut cmd, kept[0], kept[1], &args).assert_failure().stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x
   sender [..], value 0, block 0, timestamp 0
+  slot number 0
   code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
   code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
 Explored [..]
