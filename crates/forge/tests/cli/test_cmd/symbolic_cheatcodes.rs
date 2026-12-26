@@ -11407,7 +11407,7 @@ contract SymbolicHooksSinglePath is Test {
         assert(target.pingEmpty());
     }
 
-    // The created contract is assumed not to be at the target, whose address the run did not hash.
+    // The created contract is assumed not to be at the target, which another hash placed.
     function checkCreatedContractMeetsOwnHookOnly(bytes32 salt) public {
         MockCallbackTarget mockImpl = new MockCallbackTarget();
         address created = address(new Peer{salt: salt}());
@@ -11423,8 +11423,12 @@ contract SymbolicHooksSinglePath is Test {
 contract SymbolicStartPrankStatefulFollowup is Test {
     LazyPrankTarget target;
     Peer fundedPeer;
+    address saltedPeer;
 
     function setUp() public {
+        saltedPeer = vm.computeCreate2Address(
+            bytes32(uint256(5)), keccak256(type(Peer).creationCode), address(this)
+        );
         target = new LazyPrankTarget();
         fundedPeer = new Peer();
         vm.deal(address(fundedPeer), 5);
@@ -11618,6 +11622,14 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         assert(!ok);
     }
 
+    // Salt 5 puts the contract there, but the run does not know the input of a hash from `setUp`.
+    function checkCreatedContractReachesExpectCallOnComputedAddress(bytes32 salt) public {
+        address created = address(new Peer{salt: salt}());
+        vm.expectCall(saltedPeer, "", 0);
+        (bool ok,) = created.call("");
+        assert(!ok);
+    }
+
     function checkCountedExpectCallsOnOneAccountConflict(address first, address second) public {
         vm.expectCall(first, "", 0);
         vm.expectCall(second, "", 0);
@@ -11744,8 +11756,9 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 29 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: vm.expectCall: counted expected calls can only bet set once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedExpectCallsOnOneAccountConflict(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkCreatedContractReachesExpectCallOnComputedAddress(bytes32) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 3 times, but was called 2 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallsOnOneAccountAdd(address) ([METRICS])
@@ -11773,7 +11786,7 @@ Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnknownTargetBesideExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkUnknownTargetReachesMockFunction(address) ([METRICS])
 [FAIL: expected call to 0x00000000000000000000000000000000000A11cE with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrittenTargetReachesExpectCallOnUnknownAccount(address) ([METRICS])
-Suite result: FAILED. 3 passed; 25 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 26 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

@@ -4725,11 +4725,7 @@ impl SymbolicWorld {
     /// Returns the condition under which the callee `word` of a mock or an expected call names the
     /// account at `address`.
     fn callee_condition(&self, cx: &mut SymCx, word: &SymExpr, address: Address) -> SymBoolExpr {
-        // Like reads of a concrete address, a concrete callee does not see a contract created at a
-        // symbolic one, unless the run computed the callee as a hash.
-        let unseen = self.created_accounts.contains(&address)
-            && word.as_const().is_some_and(|word| cx.concrete_keccak_with_address(word).is_none());
-        if unseen || self.symbolic_word_for_address(address).is_none() {
+        if self.symbolic_word_for_address(address).is_none() {
             return word.address_match_condition(cx, address);
         }
         self.symbolic_address_condition(cx, word, address)
