@@ -543,14 +543,14 @@ fn bv_query(cx: &SymCx, vars: &SymbolicVars, constraints: &[SymBoolExpr]) -> Str
         out.push_str("(define-fun ");
         binding.write_definition_header(&mut out, idx);
         match binding {
-            SmtBinding::Expr(expr) => writer.write_expr(&mut out, expr, Some(idx), None),
-            SmtBinding::Bool(expr) => writer.write_bool(&mut out, expr, None, Some(idx)),
+            SmtBinding::Expr(expr) => writer.write_expr_kind(&mut out, expr),
+            SmtBinding::Bool(expr) => writer.write_bool_kind(&mut out, expr),
         }
         out.push_str(")\n");
     }
     for constraint in constraints {
         out.push_str("(assert ");
-        writer.write_bool(&mut out, constraint, None, None);
+        writer.write_bool(&mut out, constraint);
         out.push_str(")\n");
     }
     out
