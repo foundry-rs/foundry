@@ -467,11 +467,6 @@ impl SymbolicExecutor {
             if let Some(idx) = matched {
                 let (addr_a, _) = unmatched_a.remove(idx);
                 state_b.world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
-                if let Some(logs) = &mut state_b.recorded_logs {
-                    for log in logs {
-                        log.remap_emitter(addr_b, addr_a);
-                    }
-                }
                 for call in &mut state_b.unknown_calls {
                     if call.caller == addr_b {
                         call.caller = addr_a;
@@ -1405,10 +1400,13 @@ fn union<T: PartialEq>(mut left: Vec<T>, right: Vec<T>) -> Vec<T> {
 fn log_mismatch(cx: &mut SymCx, log_a: &SymbolicLog, log_b: &SymbolicLog) -> SymBoolExpr {
     let (topics_a, len_a, data_a, emitter_a) = log_a.clone().into_parts();
     let (topics_b, len_b, data_b, emitter_b) = log_b.clone().into_parts();
-    if emitter_a != emitter_b || topics_a.len() != topics_b.len() {
+    if topics_a.len() != topics_b.len() {
         return SymBoolExpr::constant(cx, true);
     }
-    let mut diffs = vec![bytes_mismatch(cx, (&len_a, &data_a), (&len_b, &data_b))];
+    let mut diffs = vec![
+        SymBoolExpr::eq(cx, emitter_a, emitter_b).not(cx),
+        bytes_mismatch(cx, (&len_a, &data_a), (&len_b, &data_b)),
+    ];
     // Unknown code may emit logs too, so calls into it before or after a log differ.
     if let (Some(left), Some(right)) = (&log_a.unknown_world, &log_b.unknown_world) {
         diffs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()).not(cx));

@@ -2107,10 +2107,10 @@ impl SymExpr {
         Self::binop(cx, SymBinOp::Shl, base, shift)
     }
 
-    /// Returns the word whose 32 big-endian bytes start `bytes`, either extracted from one
+    /// Returns the word whose low `len` big-endian bytes start `bytes`, either extracted from one
     /// word or all constant, so a comparison of those bytes can compare one word instead.
-    pub(crate) fn word_of_bytes(cx: &mut SymCx, bytes: &[Self]) -> Option<Self> {
-        let bytes = bytes.get(..32)?;
+    pub(crate) fn word_of_bytes(cx: &mut SymCx, bytes: &[Self], len: usize) -> Option<Self> {
+        let bytes = bytes.get(..len)?;
         if let Some(constant) = bytes
             .iter()
             .map(|byte| byte.as_const().and_then(|value| u8::try_from(value).ok()))
@@ -2118,15 +2118,20 @@ impl SymExpr {
         {
             return Some(Self::constant(cx, U256::from_be_slice(&constant)));
         }
-        let source = bytes[0].extracted_shifted_byte_source(0)?;
+        let first = 32 - len;
+        let source = bytes[0].extracted_shifted_byte_source(first)?;
         bytes
             .iter()
-            .enumerate()
+            .zip(first..)
             .skip(1)
-            .all(|(index, byte)| {
+            .all(|(byte, index)| {
                 byte.extracted_shifted_byte_source(index).as_ref() == Some(&source)
             })
-            .then(|| Self::shifted_word_source(cx, source.0, source.1))
+            .then(|| {
+                let word = Self::shifted_word_source(cx, source.0, source.1);
+                let mask = Self::constant(cx, U256::MAX >> (first * 8));
+                Self::binop(cx, SymBinOp::And, word, mask)
+            })
     }
 
     pub(crate) fn strip_low_byte_mask(&self) -> &Self {
@@ -2733,6 +2738,23 @@ pub(crate) fn create2_address_word(
     Ok((word, address))
 }
 
+/// Returns the address of the contract that `creator` creates with CREATE at `nonce`.
+pub(crate) fn create_address_word(
+    cx: &mut SymCx,
+    state: &mut PathState,
+    creator: Address,
+    nonce: u64,
+) -> (SymExpr, Address) {
+    // A creator at a symbolic address deploys from that address, not from its placeholder.
+    let deployer = state
+        .world
+        .placeholder_word(creator)
+        .unwrap_or_else(|| SymExpr::constant(cx, address_word(creator)));
+    let word = create_hash_address_word(cx, &deployer, nonce);
+    let address = state.world.create2_symbolic_address_slot(word.clone());
+    (word, address)
+}
+
 /// Returns the CREATE2 address of concrete `initcode`, recording the preimages of its init code
 /// hash and, for a concrete salt, of the address for comparisons.
 pub(crate) fn concrete_initcode_create2_address_word(
@@ -2787,11 +2809,13 @@ pub(crate) fn compute_create_address_word(
     let deployer_concrete = state.constrained_word(cx, &deployer).map(word_to_address);
     let nonce_concrete = state.constrained_word(cx, &nonce);
 
-    if let (Some(deployer), Some(nonce)) = (deployer_concrete, nonce_concrete) {
+    if let Some(nonce) = nonce_concrete {
         let Ok(nonce) = u64::try_from(nonce) else {
             return Err(SymbolicError::Unsupported("symbolic vm.computeCreateAddress nonce"));
         };
-        return Ok(SymExpr::constant(cx, address_word(deployer.create(nonce))));
+        let deployer = deployer_concrete
+            .map_or(deployer, |deployer| SymExpr::constant(cx, address_word(deployer)));
+        return Ok(create_hash_address_word(cx, &deployer, nonce));
     }
 
     let deployer_identity = deployer_identity(deployer_concrete, &deployer);
@@ -2842,6 +2866,29 @@ fn create2_hash_address_word(
     let hash = keccak_word(cx, bytes);
     let mask = SymExpr::constant(cx, (U256::ONE << 160) - U256::ONE);
     SymExpr::binop(cx, SymBinOp::And, hash, mask)
+}
+
+/// Builds `keccak256(rlp([deployer, nonce]))` cut to an address, recording the preimage of a
+/// concrete one for comparisons.
+pub(crate) fn create_hash_address_word(cx: &mut SymCx, deployer: &SymExpr, nonce: u64) -> SymExpr {
+    // RLP writes a number as its bytes behind their count, but a single byte below 0x80 as is.
+    let mut nonce = U256::from(nonce).to_be_bytes_trimmed_vec();
+    if !matches!(nonce[..], [0..=0x7f]) {
+        nonce.insert(0, 0x80 + nonce.len() as u8);
+    }
+    let header = [0xc0 + 21 + nonce.len() as u8, 0x80 + 20];
+    let mut bytes = Vec::with_capacity(22 + nonce.len());
+    bytes.extend(header.map(|byte| SymExpr::constant(cx, U256::from(byte))));
+    bytes.extend((12..32).map(|index| byte_expr(cx, index, deployer)));
+    bytes.extend(nonce.into_iter().map(|byte| SymExpr::constant(cx, U256::from(byte))));
+    let hash = if let Ok(concrete) = concrete_expr_bytes(&bytes, "symbolic CREATE address") {
+        let hash = keccak256(concrete).into();
+        cx.record_derived_address_preimage(hash, bytes.into());
+        SymExpr::constant(cx, hash)
+    } else {
+        keccak_word(cx, bytes)
+    };
+    hash.address_operand(cx)
 }
 
 /// Identifies a deployer in a stable address symbol name.

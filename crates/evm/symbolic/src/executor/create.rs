@@ -184,10 +184,7 @@ impl SymbolicExecutor {
 
         // A create that fails before this point leaves no address behind.
         let (created_word, created) = match kind {
-            CreateKind::Create => {
-                let address = creator.create(nonce);
-                (SymExpr::constant(&mut self.cx, address_word(address)), address)
-            }
+            CreateKind::Create => create_address_word(&mut self.cx, state, creator, nonce),
             CreateKind::Create2 => create2_address_word(
                 &mut self.cx,
                 state,
@@ -222,6 +219,7 @@ impl SymbolicExecutor {
             executor,
             &created_word,
             created,
+            matches!(kind, CreateKind::Create).then_some(creator),
         )?;
         let mut failures = Vec::new();
         let mut collides = false;
@@ -231,11 +229,11 @@ impl SymbolicExecutor {
             let mut failure = state.clone();
             failure.constraints.push(collision);
             if self.is_sat_with_state(state, &failure.constraints)? {
-                // A CREATE2 succeeds at an account that holds only a balance or storage and keeps
+                // A creation succeeds at an account that holds only a balance or storage and keeps
                 // it, which the created account does not model.
                 if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
                     self.defer_incomplete(
-                        "CREATE2 at an address that may already hold a balance or storage",
+                        "creation at an address that may already hold a balance or storage",
                     );
                     continue;
                 }
@@ -313,7 +311,8 @@ impl SymbolicExecutor {
         for mut outcome in outcomes {
             // Forge records a CREATE as the reverter only when it reverts, not when it halts, such
             // as on the runtime code checks below.
-            let failed_callee = matches!(outcome.status, CallStatus::Revert).then_some(created);
+            let failed_callee =
+                matches!(outcome.status, CallStatus::Revert).then(|| created_word.clone());
             let runtime = &outcome.state.frame.return_data;
             let spec_id = executor.spec_id;
             if matches!(outcome.status, CallStatus::Success)
@@ -336,7 +335,7 @@ impl SymbolicExecutor {
                 state,
                 &failure_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 None,
             )? {
                 JoinedCallOutcome::Failure(mut parent) => {
