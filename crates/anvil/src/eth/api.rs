@@ -4218,10 +4218,20 @@ impl EthApi<FoundryNetwork> {
     /// Handler for ETH RPC call: `eth_newFilter`
     pub async fn new_filter(&self, filter: Filter) -> Result<String> {
         rpc_info!("eth_newFilter");
+        // Mining publishes a block and notifies its listeners under the mining lock. Take the
+        // listener and the head under that lock, so a block mined during this call is neither
+        // lost nor reported twice: the historic query covers the blocks up to `best` and the
+        // listener reports each later block. The historic query runs without the lock and reads
+        // the local blocks by height, so a reorg, rollback or `evm_revert` during this call is
+        // not covered.
+        let (blocks, best) = {
+            let _mining = self.backend.lock_mining().await;
+            (self.new_block_notifications(), self.backend.best_number())
+        };
         // Valid future ranges have no historic logs to seed yet.
         let historic = match filter.block_option.get_from_block() {
             Some(BlockNumber::Number(from))
-                if *from > self.backend.best_number()
+                if *from > best
                     && filter.block_option.get_to_block().is_none_or(|to| {
                         to.is_latest() || to.as_number().is_some_and(|to| to >= *from)
                     }) =>
@@ -4234,11 +4244,11 @@ impl EthApi<FoundryNetwork> {
             {
                 vec![]
             }
-            Some(_) => self.backend.logs(filter.clone()).await?,
+            Some(_) => self.backend.logs_at(filter.clone(), best).await?,
             None => vec![],
         };
         let filter = EthFilter::Logs(Box::new(LogsFilter {
-            blocks: self.new_block_notifications(),
+            blocks,
             storage: self.storage_info(),
             filter: FilteredParams::new(Some(filter)),
             historic: Some(historic),
@@ -6608,6 +6618,30 @@ mod tests {
         let initial = crate::eth::fees::INITIAL_BASE_FEE;
         assert_eq!(api.backend.evm_env().read().block_env.basefee, initial);
         assert_eq!(api.base_fee().unwrap(), Some(U256::from(initial)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_filter_waits_for_active_mining() {
+        let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+        let from = handle.dev_accounts().next().unwrap();
+        // The init code is `PUSH1 0 PUSH1 0 LOG0 STOP`, so the block has one log.
+        let tx = TransactionRequest::default().from(from).with_deploy_code(bytes!("60006000a000"));
+        api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+        // Model an in-flight miner that publishes its block before completing. The filter must
+        // wait for it: a listener taken before the block also gets the block that the historic
+        // query covers, and a head read before the block loses it.
+        let mining = api.backend.lock_mining().await;
+        let mut install = std::pin::pin!(api.new_filter(Filter::new().from_block(0)));
+        assert!(futures::poll!(install.as_mut()).is_pending());
+        api.mine_one_locked(false).await.unwrap();
+        drop(mining);
+
+        let id = install.await.unwrap();
+        let logs = api.logs(Filter::new().from_block(0)).await.unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(api.get_filter_changes(&id).await, ResponseResult::success(logs));
+        assert_eq!(api.get_filter_changes(&id).await, ResponseResult::success(Vec::<Log>::new()));
     }
 
     // Gas estimation runs the call at the highest gas limit, then once per step of a binary
