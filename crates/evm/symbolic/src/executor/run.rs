@@ -812,8 +812,9 @@ impl SymbolicExecutor {
                         let random_returns = eval_returns(&state.random_returns)?;
                         // Symbolic keys with conflicting assignments replay without their
                         // values, leaving replay to reject the counterexample if it depends on
-                        // them. Storage the test itself made arbitrary was concrete when the call
-                        // started, so replay does not set it either.
+                        // them. Storage that an SVM helper made arbitrary was concrete when the
+                        // call started, and replay answers the helper without a change to it, so
+                        // replay does not set it either.
                         let generic =
                             matches!(self.config.storage_layout, SymbolicStorageLayout::Generic);
                         let executor = &input.executor;
@@ -825,6 +826,7 @@ impl SymbolicExecutor {
                             .into_iter()
                             .filter(|assignment| {
                                 generic
+                                    || assignment.marked_in_test
                                     || executor
                                         .arbitrary_storage_targets
                                         .iter()

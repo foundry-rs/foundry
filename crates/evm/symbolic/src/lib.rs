@@ -385,6 +385,10 @@ pub struct SymbolicStorageAssignment {
     pub slot: U256,
     /// Concrete value extracted from the solver model.
     pub value: U256,
+    /// Whether the test itself makes the storage of the account arbitrary, so the value is only
+    /// what Forge draws for the slot from then on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked_in_test: bool,
 }
 
 /// Outcome of bounded symbolic invariant execution.

@@ -2260,6 +2260,26 @@ impl SymbolicExecutor {
                 state.link_slot_symbols();
                 Ok(CheatcodeOutcome::Continue(vec![value]))
             }
+            setArbitraryStorage_0Call::SELECTOR | setArbitraryStorage_1Call::SELECTOR => {
+                let target =
+                    read_address(&mut self.cx, 0, "symbolic vm.setArbitraryStorage target")?;
+                let overwrite = selector == setArbitraryStorage_1Call::SELECTOR
+                    && !read_abi_constrained_word_arg(
+                        &mut self.cx,
+                        state,
+                        args_offset,
+                        1,
+                        "symbolic vm.setArbitraryStorage overwrite flag",
+                    )?
+                    .is_zero();
+                if !state.world.mark_arbitrary_storage(target, overwrite) {
+                    return Err(SymbolicError::Unsupported(
+                        "symbolic vm.setArbitraryStorage of storage that is already arbitrary or \
+                         was read at a symbolic key, or after vm.cool, not modeled",
+                    ));
+                }
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
             getNonce_0Call::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let nonce = state.world.nonce_word(&mut self.cx, executor, target)?;
@@ -2945,6 +2965,9 @@ impl SymbolicExecutor {
                         "symbolic vm.cool, vm.coolSlot, or vm.accessList with arbitrary storage \
                          not modeled",
                     ));
+                }
+                if selector != accessListCall::SELECTOR {
+                    state.world.mark_cooled_slots();
                 }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
