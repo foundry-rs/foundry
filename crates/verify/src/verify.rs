@@ -1002,7 +1002,7 @@ impl VerifyArgs {
                     .bail(!dynamic_test_linking)
                     .dynamic_test_linking(dynamic_test_linking)
                     .compile(&project)?;
-                // Rewritten sources can fail where native ones compile, such as on old solc.
+                // Rewritten sources can fail where native ones compile.
                 if dynamic_test_linking && output.has_compiler_errors() {
                     continue;
                 }
