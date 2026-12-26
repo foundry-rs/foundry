@@ -471,6 +471,7 @@ impl CreateArgs {
             constructor_args,
             constructor_args_path: None,
             no_auto_detect: false,
+            no_dynamic_test_linking: false,
             use_solc: None,
             num_of_optimizations: None,
             etherscan: EtherscanOpts {
@@ -787,6 +788,7 @@ impl CreateArgs {
             constructor_args,
             constructor_args_path: None,
             no_auto_detect: false,
+            no_dynamic_test_linking: false,
             use_solc: None,
             num_of_optimizations,
             etherscan: EtherscanOpts { key: self.eth.etherscan.key(), chain: Some(chain) },

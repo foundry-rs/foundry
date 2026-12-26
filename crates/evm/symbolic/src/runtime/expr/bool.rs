@@ -101,6 +101,10 @@ impl SymBoolExpr {
             }
         }
 
+        if let Some(value) = Self::keccak_cmp_small_constant(op, &left, &right) {
+            return Self::constant(cx, value);
+        }
+
         match op {
             SymCmpOp::Eq => {
                 if let Some(condition) = Self::ite_eq_arm(cx, &left, &right)
@@ -422,6 +426,25 @@ impl SymBoolExpr {
         let known = cx.concrete_keccak_with_address(other)?;
         let known = SymExpr::constant(cx, known);
         Some(Self::eq(cx, hash, known))
+    }
+
+    /// Decides an unsigned comparison of a Keccak hash with a constant below `2^64`. No hash is
+    /// assumed to be that small, as for the address bits of a hash.
+    fn keccak_cmp_small_constant(op: SymCmpOp, left: &SymExpr, right: &SymExpr) -> Option<bool> {
+        if matches!(op, SymCmpOp::Slt | SymCmpOp::Sgt) {
+            return None;
+        }
+        let is_small = |value: &U256| *value < U256::ONE << 64;
+        // Each hash compares with such a constant as the largest word does.
+        match (left.kind(), right.kind()) {
+            (SymExprKind::Keccak { .. }, SymExprKind::Const(value)) if is_small(value) => {
+                Some(op.eval(U256::MAX, *value))
+            }
+            (SymExprKind::Const(value), SymExprKind::Keccak { .. }) if is_small(value) => {
+                Some(op.eval(*value, U256::MAX))
+            }
+            _ => None,
+        }
     }
 
     /// Computes a conservative upper bound for the unfolded Boolean result without interning it.
