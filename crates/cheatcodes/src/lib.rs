@@ -31,7 +31,7 @@ pub use config::CheatsConfig;
 pub use error::{Error, ErrorKind, Result};
 pub use inspector::{
     BroadcastableTransaction, BroadcastableTransactions, Cheatcodes, CheatcodesExecutor,
-    StorageHook, decode_cheatcode_call, message_result, revert_frame,
+    StorageHook, apply_pure_cheatcode, decode_cheatcode_call, message_result, revert_frame,
 };
 pub use spec::{CheatcodeDef, Vm};
 
@@ -72,7 +72,7 @@ mod script;
 pub use script::{Wallets, WalletsInner};
 
 mod state;
-pub use state::CheatcodesCore;
+pub use state::{CheatcodesCore, SymbolicReplay};
 
 mod string;
 pub use string::parse_value;

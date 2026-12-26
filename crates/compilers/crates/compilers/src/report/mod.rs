@@ -25,7 +25,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -41,7 +41,6 @@ thread_local! {
     };
 }
 
-static EXISTS: AtomicBool = AtomicBool::new(false);
 static SCOPED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The global reporter: unset until [`set_global_reporter`] succeeds, then set for the rest of the
@@ -305,7 +304,6 @@ impl State {
     #[inline]
     fn set_scoped(new_report: Report) -> ScopeGuard {
         let prior = CURRENT_STATE.try_with(|state| state.scoped.replace(Some(new_report))).ok();
-        EXISTS.store(true, Ordering::Release);
         SCOPED_COUNT.fetch_add(1, Ordering::Release);
         ScopeGuard(prior)
     }

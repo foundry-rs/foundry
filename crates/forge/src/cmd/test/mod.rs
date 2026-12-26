@@ -9,13 +9,13 @@ use crate::{
     },
     mutation::{MutationRunConfig, run_mutation_testing},
     result::{
-        SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA, SuiteResult, SymbolicCounterexampleArtifact,
-        SymbolicReplayStatus, TestKind, TestKindReport, TestOutcome, TestResult, TestStatus,
+        SuiteResult, SymbolicCounterexampleArtifact, SymbolicReplayStatus, TestKind,
+        TestKindReport, TestOutcome, TestResult, TestStatus,
     },
     runner::{effective_test_function_kind, inline_config_for},
     symbolic_regression::{
         SymbolicRegression, SymbolicRegressionConfig, attach_symbolic_regressions_to_suites,
-        collect_symbolic_artifacts_from_suites, emit_symbolic_regressions,
+        check_artifact_schema, collect_symbolic_artifacts_from_suites, emit_symbolic_regressions,
     },
     traces::{
         CallTraceDecoder, CallTraceDecoderBuilder, InternalTraceMode, TraceKind,
@@ -83,13 +83,14 @@ use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Once, mpsc::channel},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use tokio::task::JoinHandle;
 
 #[cfg(feature = "base")]
 use foundry_evm::core::evm::BaseEvmNetwork;
@@ -887,7 +888,7 @@ pub struct TestArgs {
     #[arg(long, env = "FOUNDRY_SYMBOLIC_REGRESSION_OVERWRITE", requires = "emit_regression")]
     pub regression_overwrite: bool,
 
-    /// Run fuzz tests symbolically and persist non-failing concrete inputs to the fuzz corpus.
+    /// Run fuzz tests symbolically and persist the concrete inputs found to the fuzz corpus.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_SEED_CORPUS")]
     pub symbolic_seed_corpus: bool,
 
@@ -1543,23 +1544,7 @@ impl TestArgs {
         let value = fs::read_json_file::<serde_json::Value>(path).wrap_err_with(|| {
             format!("failed to read symbolic counterexample artifact {display}")
         })?;
-        let schema_version =
-            value.get("schema_version").and_then(serde_json::Value::as_u64).ok_or_else(|| {
-                eyre::eyre!(
-                    "symbolic counterexample artifact {display} is missing numeric schema_version"
-                )
-            })?;
-        if schema_version != 1 {
-            bail!(
-                "unsupported symbolic counterexample artifact schema version {schema_version} in {display}"
-            );
-        }
-        let schema = value.get("schema").and_then(serde_json::Value::as_str).ok_or_else(|| {
-            eyre::eyre!("symbolic counterexample artifact {display} is missing string schema")
-        })?;
-        if schema != SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA {
-            bail!("unsupported symbolic counterexample artifact schema `{schema}` in {display}");
-        }
+        check_artifact_schema(&value, path)?;
         let artifact = serde_json::from_value::<SymbolicCounterexampleArtifact>(value)
             .wrap_err_with(|| {
                 format!("failed to parse symbolic counterexample artifact {display}")
@@ -1993,6 +1978,9 @@ impl TestArgs {
             Some(inline_config) => inline_config,
             None => Arc::new(InlineConfig::new_parsed(&output, &config)?),
         };
+        for warning in inline_config.warnings() {
+            sh_warn!("{warning}")?;
+        }
 
         // The types of the internal functions come from Solar's lowering of the sources.
         let mut output = output;
@@ -2274,7 +2262,7 @@ impl TestArgs {
                     // A green baseline that ran zero non-skipped tests would report every
                     // compileable mutant as `Alive`, so hard-error instead of producing a
                     // misleading report.
-                    if outcome.successes().next().is_none() {
+                    if outcome.passed() == 0 {
                         bail!(
                             "Mutation testing requires at least one passing baseline test; the \
                              current filter/path selection matched zero non-skipped tests. Loosen \
@@ -2695,7 +2683,13 @@ impl TestArgs {
         let serialize_json =
             self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json();
         if serialize_json || self.junit {
-            let mut results = runner.test_collect(filter)?;
+            // Rayon runs a single test on the calling thread, so leave the main thread, whose stack
+            // is smaller than that of the threads for EVM execution.
+            let handle = tokio::task::spawn_blocking({
+                let filter = filter.clone();
+                move || runner.test_collect(&filter).map(|results| (runner, results))
+            });
+            let (runner, mut results) = join_blocking(handle).await?;
             if serialize_json {
                 prepare_results_for_json(
                     &mut results,
@@ -2858,6 +2852,14 @@ impl TestArgs {
                     sh_println!("{}", result.short_result_with_suite(name, &contract_name))?;
                     for artifact in &result.counterexample_artifacts {
                         sh_warn!("Counterexample artifact: {}", artifact.path.display())?;
+                    }
+                    // The fuzz campaign decides the status of an invariant whose symbolic run is
+                    // incomplete, so its pass would look like a proof.
+                    if result.status.is_success()
+                        && let Some(symbolic) = &result.symbolic
+                        && let Some(incomplete) = &symbolic.incomplete
+                    {
+                        sh_warn!("{name} is not proven: {}", incomplete.reason)?;
                     }
 
                     if let TestKind::Invariant { metrics, .. } = &result.kind
@@ -3040,16 +3042,8 @@ impl TestArgs {
         let json_results_rx = self.json_file.is_some().then_some(rx);
 
         // Reattach the task.
-        match handle.await {
-            Ok(result) => {
-                let runner = result?;
-                outcome.known_contracts = Some(runner.known_contracts);
-            }
-            Err(e) => match e.try_into_panic() {
-                Ok(payload) => std::panic::resume_unwind(payload),
-                Err(e) => return Err(e.into()),
-            },
-        }
+        let runner = join_blocking(handle).await?;
+        outcome.known_contracts = Some(runner.known_contracts);
 
         // Include suites that completed after fail-fast stopped console output in the JSON file.
         if let Some(rx) = json_results_rx {
@@ -3105,6 +3099,17 @@ impl TestArgs {
 /// Returns the names of the enabled flags.
 fn enabled_flags<const N: usize>(flags: [(bool, &'static str); N]) -> Vec<&'static str> {
     flags.into_iter().filter_map(|(enabled, name)| enabled.then_some(name)).collect()
+}
+
+/// Waits for a blocking task, continuing its panic if it panicked.
+async fn join_blocking<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
+    match handle.await {
+        Ok(result) => result,
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(e) => Err(e.into()),
+        },
+    }
 }
 
 fn prepare_results_for_json(
@@ -3582,13 +3587,17 @@ fn merge_suite_results(
     other: BTreeMap<String, SuiteResult>,
 ) {
     for (suite_id, other_suite) in other {
-        if let Some(base_suite) = base.get_mut(&suite_id) {
-            base_suite.test_results.extend(other_suite.test_results);
-            base_suite.warnings.extend(other_suite.warnings);
-            base_suite.blocked_tests.extend(other_suite.blocked_tests);
-            base_suite.duration = base_suite.duration.max(other_suite.duration);
-        } else {
-            base.insert(suite_id, other_suite);
+        match base.entry(suite_id) {
+            Entry::Occupied(mut entry) => {
+                let base_suite = entry.get_mut();
+                base_suite.test_results.extend(other_suite.test_results);
+                base_suite.warnings.extend(other_suite.warnings);
+                base_suite.blocked_tests.extend(other_suite.blocked_tests);
+                base_suite.duration = base_suite.duration.max(other_suite.duration);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(other_suite);
+            }
         }
     }
 }
