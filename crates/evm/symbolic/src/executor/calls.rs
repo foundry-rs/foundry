@@ -13,6 +13,12 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
+        // Forge applies a prank by the caller of a message, which a DELEGATECALL inherits.
+        if matches!(kind, CallKind::DelegateCall)
+            && (state.prank.has_active() || !state.root_pranks.is_empty())
+        {
+            self.observe_caller(state);
+        }
         let is_cheatcode_call = self.equivalence.is_none()
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
             && state
@@ -48,8 +54,7 @@ impl SymbolicExecutor {
         let pre_call_state = (!state.function_mocks.is_empty()
             || !free_write_targets.is_empty()
             || !state.expected_calls.is_empty()
-            || !state.call_mocks.is_empty()
-            || (state.is_static && matches!(kind, CallKind::Call)))
+            || !state.call_mocks.is_empty())
         .then(|| state.clone());
         let call_pc = state.pc.saturating_sub(1);
         // A word the fork decides in place leaves the remaining words to decide.
@@ -87,6 +92,19 @@ impl SymbolicExecutor {
         let in_size = state.stack.peek(in_offset_idx + 1)?.clone();
         let out_offset = state.stack.peek(in_offset_idx + 2)?.clone();
         let out_size = state.stack.peek(in_offset_idx + 3)?.clone();
+        // evm2 rejects a value in a static frame before memory expands, so the memory guards cannot
+        // drop that halt as out of gas.
+        if state.is_static && matches!(kind, CallKind::Call) {
+            let value = state.stack.peek(2)?.clone();
+            self.ensure_gas_modeled(&value)?;
+            let no_value = match state.constrained_word(&mut self.cx, &value) {
+                Some(value) => SymBoolExpr::constant(&mut self.cx, value.is_zero()),
+                None => SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO),
+            };
+            if let Some(outcome) = self.apply_memory_access_guard(state, worklist, no_value)? {
+                return Ok(outcome);
+            }
+        }
         if let Some(outcome) =
             self.guard_memory_range(executor, state, worklist, &in_offset, &in_size)?
         {
@@ -137,50 +155,13 @@ impl SymbolicExecutor {
         in_size.expand_memory(&mut self.cx, &mut state.memory, in_offset.clone());
         out_size.expand_memory(&mut self.cx, &mut state.memory, out_offset.clone());
 
-        if state.is_static && matches!(kind, CallKind::Call) {
-            let halts = match state.constrained_word(&mut self.cx, &value) {
-                Some(value) => !value.is_zero(),
-                None => {
-                    let zero = SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO);
-                    let (zero_constraints, zero_sat) =
-                        self.constraints_with_condition(state, zero.clone())?;
-                    let nonzero = zero.not(&mut self.cx);
-                    let (nonzero_constraints, nonzero_sat) =
-                        self.constraints_with_condition(state, nonzero)?;
-                    match (zero_sat, nonzero_sat) {
-                        (zero_sat, true) => {
-                            if zero_sat {
-                                let mut zero_state = pre_call_state
-                                    .as_ref()
-                                    .expect("static calls preserve pre-call state")
-                                    .clone();
-                                zero_state.pc = call_pc;
-                                zero_state.constraints = zero_constraints;
-                                worklist.push_back(zero_state);
-                            }
-                            state.constraints = nonzero_constraints;
-                            true
-                        }
-                        (true, false) => {
-                            state.constraints = zero_constraints;
-                            false
-                        }
-                        (false, false) => return Ok(StepOutcome::AssumeRejected),
-                    }
-                }
-            };
-            if halts {
-                state.return_data = SymReturnData::empty(&mut self.cx);
-                return Ok(StepOutcome::ExceptionalHalt);
-            }
-        }
-
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         // Gas is not modeled, so calldata derived from `GAS` / `gasleft()` must fail closed instead
         // of handing the callee a fabricated gas value.
         if !self.symbolic_gas() && call_input.contains_gasleft(&mut self.cx) {
             return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
         }
+        let call_input = in_size.calldata(&mut self.cx, call_input);
 
         if let Some(to) = target_address {
             let code_address = if self.function_mock_may_match(executor, state, to, &call_input)? {
@@ -382,25 +363,33 @@ impl SymbolicExecutor {
         callee: Address,
         value: Option<U256>,
         gas: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<bool, SymbolicError> {
         if state.expected_calls.is_empty() {
             return Ok(true);
         }
         // Like Forge, the call counts for every expectation it matches.
         let mut observed = true;
-        for idx in 0..state.expected_calls.len() {
-            if let Some(constraints) = self.expected_call_match_constraints(
-                state,
-                &state.expected_calls[idx],
-                callee,
-                value,
-                gas,
-                calldata,
-            )? {
+        let mut matched = Vec::<ExpectedCall>::new();
+        for mut expected in std::mem::take(&mut state.expected_calls) {
+            if let Some(constraints) = self
+                .expected_call_match_constraints(state, &expected, callee, value, gas, calldata)?
+            {
                 state.constraints = constraints;
-                observed &= state.expected_calls[idx].observe();
+                observed &= expected.observe();
+                // A call that matches two expectations with data of the same length shows that both
+                // have the same callee and data, which Forge registers as one.
+                if let Some(first) =
+                    matched.iter().find(|first| first.data.len() == expected.data.len())
+                {
+                    expected.callee = first.callee.clone();
+                    expected.data = first.data.clone();
+                    register_expected_call(&mut state.expected_calls, &mut self.cx, expected);
+                    continue;
+                }
+                matched.push(expected.clone());
             }
+            state.expected_calls.push(expected);
         }
         Ok(observed)
     }
@@ -410,7 +399,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         callee: Address,
         value: Option<U256>,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<CallMockOutcome>, SymbolicError> {
         let Some((idx, constraints)) = self.select_call_mock(state, callee, value, calldata)?
         else {
@@ -431,7 +420,7 @@ impl SymbolicExecutor {
         state: &PathState,
         callee: Address,
         value: Option<U256>,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<(usize, Vec<SymBoolExpr>)>, SymbolicError> {
         let mut best = None;
         for (idx, mock) in state.call_mocks.iter().enumerate() {
@@ -453,7 +442,7 @@ impl SymbolicExecutor {
         state: &PathState,
         callee: Address,
         value: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<bool, SymbolicError> {
         let value = state.constrained_word(&mut self.cx, value);
         Ok(self
@@ -479,14 +468,21 @@ impl SymbolicExecutor {
         &mut self,
         state: &mut PathState,
         callee: Address,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<Address>, SymbolicError> {
-        for idx in function_mock_order(state, calldata) {
-            if let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-                && let Some(constraints) = self.constraints_for_condition(state, condition)?
+        for idx in function_mock_order(state) {
+            if let Some(condition) = state.function_mocks[idx].match_condition(
+                &mut self.cx,
+                &state.world,
+                callee,
+                calldata,
+            ) && let Some(constraints) = self.constraints_for_condition(state, condition)?
             {
                 state.constraints = constraints;
+                // The code would log, revert, and create contracts as the representative account.
+                if state.world.stands_for_free_address(callee) {
+                    self.defer_incomplete("symbolic vm.mockFunction callee");
+                }
                 return Ok(Some(state.function_mocks[idx].target()));
             }
         }
@@ -500,7 +496,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         to: Address,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<bool, SymbolicError> {
         if state.function_mocks.is_empty() {
             return Ok(false);
@@ -509,6 +505,7 @@ impl SymbolicExecutor {
         for idx in 0..state.function_mocks.len() {
             if let Some(condition) = state.function_mocks[idx].code_match_condition(
                 &mut self.cx,
+                &state.world,
                 &code_address,
                 calldata,
             ) && self.constraints_with_condition(state, condition)?.1
@@ -557,9 +554,9 @@ impl SymbolicExecutor {
         callee: Address,
         value: Option<U256>,
         gas: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<Vec<SymBoolExpr>>, SymbolicError> {
-        match expected.match_condition(&mut self.cx, callee, value, gas, calldata)? {
+        match expected.match_condition(&mut self.cx, &state.world, callee, value, gas, calldata)? {
             Some(condition) => self.constraints_for_condition(state, condition),
             None => Ok(None),
         }
@@ -571,9 +568,9 @@ impl SymbolicExecutor {
         mock: &CallMock,
         callee: Address,
         value: Option<U256>,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<Vec<SymBoolExpr>>, SymbolicError> {
-        match mock.match_condition(&mut self.cx, callee, value, calldata) {
+        match mock.match_condition(&mut self.cx, &state.world, callee, value, calldata) {
             Some(condition) => self.constraints_for_condition(state, condition),
             None => Ok(None),
         }
@@ -584,7 +581,7 @@ impl SymbolicExecutor {
         &mut self,
         state: &mut PathState,
         expected: &ExpectedRevert,
-        reverter: Option<Address>,
+        reverter: Option<&SymExpr>,
         return_data: &SymReturnData,
     ) -> Result<bool, SymbolicError> {
         let Some(condition) = expected.match_condition(&mut self.cx, reverter, return_data) else {
@@ -635,8 +632,9 @@ impl SymbolicExecutor {
             && state.check_expected_emit_after_call(kind);
         let assumption = state.assume_no_revert_next_call.take();
         let assumed_revert = status == CallStatus::Revert && assumption.is_some();
+        let reverter_word = state.world.word_for_address(&mut self.cx, reverter);
         if status == CallStatus::Revert {
-            state.first_reverted_callee.get_or_insert(reverter);
+            state.first_reverted_callee.get_or_insert_with(|| reverter_word.clone());
             state.reverter.get_or_insert(reverter);
         }
         if let Some(assumption) = &assumption
@@ -644,7 +642,7 @@ impl SymbolicExecutor {
             && self.assume_no_revert_matches(
                 state,
                 assumption,
-                assumption.reverted_by.unwrap_or(reverter),
+                assumption.reverted_by.as_ref().unwrap_or(&reverter_word),
                 &return_data,
             )?
         {
@@ -666,8 +664,10 @@ impl SymbolicExecutor {
             } else {
                 // Like Forge, the reverter is the first call that failed since `vm.expectRevert`,
                 // which is this call unless an earlier one failed.
-                let first_failed_callee = state.first_failed_callee.or(Some(reverter));
-                let reverter = expected.reverted_by(Some(reverter), first_failed_callee);
+                let callee = Some(&reverter_word);
+                let first_failed_callee = state.first_failed_callee.clone();
+                let reverter =
+                    expected.reverted_by(callee, first_failed_callee.as_ref().or(callee));
                 if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                     return Ok(StepOutcome::Failure);
                 }
@@ -680,7 +680,7 @@ impl SymbolicExecutor {
         } else if !success && !assumed_revert {
             // Like Forge, a failure not consumed here can be the reverter of a pending
             // `vm.expectRevert`.
-            state.first_failed_callee.get_or_insert(reverter);
+            state.first_failed_callee.get_or_insert(reverter_word);
         }
         // Like Forge, the failure is a bare string; `classify_revert` reads it from the pending
         // expectation when the revert reaches the top frame.
@@ -701,7 +701,7 @@ impl SymbolicExecutor {
         &mut self,
         state: &PathState,
         assumption: &AssumeNoRevert,
-        reverter: Address,
+        reverter: &SymExpr,
         return_data: &SymReturnData,
     ) -> Result<bool, SymbolicError> {
         let Some(filters) = &assumption.filters else {
@@ -1231,7 +1231,6 @@ impl SymbolicExecutor {
                         revert_cheatcode_call(&mut self.cx, state, out_offset, &out_size, ret)?;
                         return Ok(StepOutcome::Continue);
                     }
-                    CheatcodeOutcome::Failure => return Ok(StepOutcome::Failure),
                     CheatcodeOutcome::Fork { mut passing, revert } => {
                         // The cheatcode only read memory, so the passing branch gets the caller's.
                         passing.memory = state.memory.clone();
@@ -1346,7 +1345,9 @@ impl SymbolicExecutor {
             };
             state.return_data = match &error {
                 Some(error) => {
-                    state.first_failed_callee.get_or_insert(HARDHAT_CONSOLE_ADDRESS);
+                    let console =
+                        SymExpr::constant(&mut self.cx, address_word(HARDHAT_CONSOLE_ADDRESS));
+                    state.first_failed_callee.get_or_insert(console);
                     SymReturnData::from_concrete_bytes(
                         &mut self.cx,
                         error.abi_encode_revert().into(),
@@ -1360,24 +1361,19 @@ impl SymbolicExecutor {
         }
 
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.
-        let function_mock = if self.function_mock_may_match(executor, state, to, &call_input)? {
+        let function_mock = if self.function_mock_may_match(executor, state, to, &calldata)? {
             let callee = self.call_code_account(executor, state, to)?;
-            self.function_mock_target(state, callee, &call_input)?
+            self.function_mock_target(state, callee, &calldata)?
         } else {
             None
         };
         let code_address = function_mock.unwrap_or(to);
         if !state.expected_calls.is_empty() {
             let concrete_value = self.transfer_value(state, kind, &value);
-            if !self.observe_expected_call(
-                state,
-                code_address,
-                concrete_value,
-                &gas,
-                &call_input,
-            )? {
+            if !self.observe_expected_call(state, code_address, concrete_value, &gas, &calldata)? {
                 return Ok(StepOutcome::Failure);
             }
         }
@@ -1396,7 +1392,7 @@ impl SymbolicExecutor {
         };
         if matches!(kind, CallKind::Call | CallKind::CallCode) {
             let call_caller = call_context.as_ref().expect("value calls have a call context").0;
-            if isolated && !self.has_call_mock(state, code_address, &value, &call_input)? {
+            if isolated && !self.has_call_mock(state, code_address, &value, &calldata)? {
                 state.world.increment_nonce(executor, call_caller)?;
             }
             if let Some(outcome) = self.prepare_value_transfer(
@@ -1416,7 +1412,7 @@ impl SymbolicExecutor {
         if !state.call_mocks.is_empty() {
             let concrete_value = self.transfer_value(state, kind, &value);
             if let Some(mock) =
-                self.take_call_mock(state, code_address, concrete_value, &call_input)?
+                self.take_call_mock(state, code_address, concrete_value, &calldata)?
             {
                 let (return_data, reverts) = mock.into_parts();
                 if !reverts && let Some((call_caller, _, _)) = call_context {
@@ -1491,6 +1487,24 @@ impl SymbolicExecutor {
                     constrained_bytes_at(&mut self.cx, state, &bytes, 0, len)
                         .map(|pinned| (pinned, symbolic))
                 });
+            if pinned_input.is_none()
+                && let Some(number @ 6..=8) = number
+            {
+                return self.execute_bn254_precompile_call(
+                    executor,
+                    state,
+                    worklist,
+                    kind,
+                    to,
+                    call_caller,
+                    value,
+                    out_offset,
+                    &out_size,
+                    number,
+                    input,
+                    input_len,
+                );
+            }
             let outcome = match &pinned_input {
                 Some((pinned, _)) => {
                     execute_precompile(&mut self.cx, code_address, pinned, spec_id, gas)?
@@ -1510,7 +1524,10 @@ impl SymbolicExecutor {
                 let sized = SymBytes::sized(&mut self.cx, input.clone(), input_len.clone(), 128);
                 let malformed =
                     ecrecover_signature_well_formed(&mut self.cx, &sized).not(&mut self.cx);
-                if malformed.as_const().is_none() {
+                // The parts of a signature from `vm.sign` are well formed.
+                if malformed.as_const().is_none()
+                    && symbolic_signer(&mut self.cx, &sized)?.is_none()
+                {
                     state.witness_preferences.push(malformed);
                 }
             }
@@ -1575,7 +1592,12 @@ impl SymbolicExecutor {
 
         // Like the concrete inspector, a mock target's own delegation is not resolved.
         let code_address = match function_mock {
-            Some(mock) => mock,
+            Some(mock) => {
+                // The mocked function uses the storage of `to`, which may have no code itself.
+                let account = SymExpr::constant(&mut self.cx, address_word(to));
+                self.observe_account_storage(executor, state, account)?;
+                mock
+            }
             None => self.call_code_account(executor, state, to)?,
         };
         if self.equivalence.is_some()
@@ -1616,7 +1638,6 @@ impl SymbolicExecutor {
             );
         }
 
-        let calldata = in_size.calldata(&mut self.cx, call_input);
         let callee_address_word = state
             .world
             .symbolic_word_for_address(to)
@@ -1682,7 +1703,7 @@ impl SymbolicExecutor {
         let mut child = state.child(frame);
         child.prank.inherited = inherited_prank;
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
         }
         if let Some((origin, origin_word)) = pranked_origin {
@@ -1698,18 +1719,18 @@ impl SymbolicExecutor {
         let assume_no_revert = state.assume_no_revert_next_call.take();
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
-            let failed_callee =
-                (!matches!(outcome.status, CallStatus::Success)).then_some(outcome.state.address);
+            let callee = outcome.state.address_word.clone();
             if matches!(outcome.status, CallStatus::Revert) {
-                outcome.state.first_reverted_callee.get_or_insert(outcome.state.address);
+                outcome.state.first_reverted_callee.get_or_insert_with(|| callee.clone());
                 outcome.state.reverter.get_or_insert(outcome.state.address);
             }
+            let failed_callee = (!matches!(outcome.status, CallStatus::Success)).then_some(callee);
             let (mut parent, success) = match self.join_call_outcome(
                 executor,
                 state,
                 &original_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 assume_no_revert.as_ref(),
             )? {
                 JoinedCallOutcome::Failure(parent) => {
@@ -1734,7 +1755,7 @@ impl SymbolicExecutor {
                 JoinedCallOutcome::Success { mut parent, child, unmet_expected_revert } => {
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&original_world);
+                        parent.world.end_isolated_transaction(&original_world);
                     }
                     let unmet_expected_emit = unmet_expected_revert.is_none()
                         && parent.check_expected_emit_after_call(kind);
@@ -1814,22 +1835,19 @@ impl SymbolicExecutor {
                 if failure_sat {
                     let mut failure = state.clone();
                     failure.constraints = failure_constraints;
-                    match self.apply_precompile_outcome(
+                    if let Some(outcome) = self.queue_failed_precompile_call(
                         executor,
-                        &mut failure,
+                        state,
+                        worklist,
+                        failure,
                         kind,
                         to,
                         call_caller,
                         value.clone(),
                         out_offset.clone(),
                         out_size,
-                        None,
                     )? {
-                        StepOutcome::Continue => worklist.push_back(failure),
-                        outcome => {
-                            *state = failure;
-                            return Ok(outcome);
-                        }
+                        return Ok(outcome);
                     }
                 }
                 state.constraints = success_constraints;
@@ -1852,6 +1870,110 @@ impl SymbolicExecutor {
             out_size,
             outcome,
         )
+    }
+
+    /// Calls the BN254 precompile `number` with symbolic input, which forks into a successful and
+    /// a failed call.
+    #[expect(clippy::too_many_arguments)]
+    fn execute_bn254_precompile_call(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        kind: CallKind,
+        to: Address,
+        call_caller: Address,
+        value: SymExpr,
+        out_offset: SymExpr,
+        out_size: &BoundedCopySize,
+        number: u8,
+        input: SymBytes,
+        input_len: SymExpr,
+    ) -> Result<StepOutcome, SymbolicError> {
+        let mut output = None;
+        if let Some(call) = symbolic_bn254_precompile(&mut self.cx, number, input, input_len)? {
+            let (success_constraints, success_sat) =
+                self.constraints_with_condition(state, call.succeeds.clone())?;
+            let fails = call.succeeds.not(&mut self.cx);
+            let (failure_constraints, failure_sat) =
+                self.constraints_with_condition(state, fails)?;
+
+            let mut failure = state.clone();
+            failure.constraints = failure_constraints;
+            // A point that the solver only assumes to be off its curve may be on it in replay.
+            failure.witness_preferences.push(call.in_field.not(&mut self.cx));
+            if success_sat {
+                if failure_sat
+                    && let Some(outcome) = self.queue_failed_precompile_call(
+                        executor,
+                        state,
+                        worklist,
+                        failure,
+                        kind,
+                        to,
+                        call_caller,
+                        value.clone(),
+                        out_offset.clone(),
+                        out_size,
+                    )?
+                {
+                    return Ok(outcome);
+                }
+                state.constraints = success_constraints;
+                output = Some(call.output);
+            } else {
+                *state = failure;
+            }
+        }
+        self.apply_precompile_outcome(
+            executor,
+            state,
+            kind,
+            to,
+            call_caller,
+            value,
+            out_offset,
+            out_size,
+            output,
+        )
+    }
+
+    /// Queues `failure`, the path on which the precompile call of `state` fails. If that path ends
+    /// at the call, it replaces `state` instead, and this returns its outcome.
+    #[expect(clippy::too_many_arguments)]
+    fn queue_failed_precompile_call(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        mut failure: PathState,
+        kind: CallKind,
+        to: Address,
+        call_caller: Address,
+        value: SymExpr,
+        out_offset: SymExpr,
+        out_size: &BoundedCopySize,
+    ) -> Result<Option<StepOutcome>, SymbolicError> {
+        match self.apply_precompile_outcome(
+            executor,
+            &mut failure,
+            kind,
+            to,
+            call_caller,
+            value,
+            out_offset,
+            out_size,
+            None,
+        )? {
+            StepOutcome::Continue => {
+                worklist.push_back(failure);
+                Ok(None)
+            }
+            outcome => {
+                *state = failure;
+                Ok(Some(outcome))
+            }
+        }
     }
 
     /// Returns the gas a `gasleft()` call gives a precompile, with the value transfer stipend when
@@ -2172,10 +2294,18 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
 
+        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         let mut parents = VecDeque::new();
         if outside_sat {
             let mut branch = state.clone();
             branch.constraints = outside_constraints;
+
+            // The codeless call answers no mock and counts for no expected call.
+            let hooked = branch.call_hook_condition(&mut self.cx, &target, &calldata);
+            if self.constraints_with_condition(&branch, hooked)?.1 {
+                self.defer_incomplete("mocked or expected symbolic CALL target");
+            }
 
             if matches!(kind, CallKind::DelegateCall) && branch.prank.has_active() {
                 return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
@@ -2303,18 +2433,25 @@ impl SymbolicExecutor {
             }
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         if let Some(cheatcode_condition) = cheatcode_condition {
             let mut cheatcode_branch = state.clone();
             cheatcode_branch.constraints.push(cheatcode_condition);
             if self.is_sat_with_state(&cheatcode_branch, &cheatcode_branch.constraints)? {
-                // The decoder error only depends on the selector, except for shorter calldata.
+                // The decoder error only depends on the selector, except for shorter calldata, so a
+                // symbolic size must cover the bytes decoded here.
                 let input = if call_input.len() < 4 {
                     call_input.clone()
                 } else {
                     call_input.slice_concrete(&mut self.cx, 0, 4)
                 };
                 let input = input.concrete_bytes(&mut self.cx, "symbolic cheatcode selector")?;
+                if !self.proves_expr_at_least(
+                    &cheatcode_branch,
+                    &calldata.size_word(),
+                    input.len(),
+                )? {
+                    return Err(SymbolicError::Unsupported("symbolic cheatcode CALL input size"));
+                }
                 if let Ok(selector) = <[u8; 4]>::try_from(input.as_slice())
                     && VmCalls::signature_by_selector(selector).is_some()
                 {
@@ -2362,13 +2499,7 @@ impl SymbolicExecutor {
 
             // Decide mock matches before executing either the mocked or real call.
             for mut branch in self.split_symbolic_target_candidate(
-                executor,
-                branch,
-                kind,
-                to,
-                &value,
-                &gas,
-                &call_input,
+                executor, branch, kind, to, &value, &gas, &calldata,
             )? {
                 let mut branch_worklist = VecDeque::new();
                 match self.call_concrete_target(
@@ -2413,7 +2544,7 @@ impl SymbolicExecutor {
         to: Address,
         value: &SymExpr,
         gas: &SymExpr,
-        call_input: &SymBytes,
+        call_input: &SymCalldata,
     ) -> Result<Vec<PathState>, SymbolicError> {
         let callee = if self.function_mock_may_match(executor, &mut branch, to, call_input)? {
             Some(self.call_code_account(executor, &mut branch, to)?)
@@ -2510,12 +2641,17 @@ impl SymbolicExecutor {
         &mut self,
         state: &PathState,
         callee: Address,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Vec<SymBoolExpr> {
-        function_mock_order(state, calldata)
+        function_mock_order(state)
             .into_iter()
             .filter_map(|idx| {
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
+                state.function_mocks[idx].match_condition(
+                    &mut self.cx,
+                    &state.world,
+                    callee,
+                    calldata,
+                )
             })
             .collect()
     }
@@ -2526,7 +2662,7 @@ impl SymbolicExecutor {
         state: &PathState,
         code_address: Address,
         gas: &SymExpr,
-        call_input: &SymBytes,
+        call_input: &SymCalldata,
     ) -> Result<Vec<U256>, SymbolicError> {
         let mut candidates = BTreeSet::new();
         for expected in &state.expected_calls {
@@ -2570,13 +2706,18 @@ impl SymbolicExecutor {
         code_address: Address,
         value: Option<U256>,
         gas: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Vec<SymBoolExpr>, SymbolicError> {
         let mut conditions = Vec::new();
         for expected in &state.expected_calls {
-            if let Some(condition) =
-                expected.match_condition(&mut self.cx, code_address, value, gas, calldata)?
-            {
+            if let Some(condition) = expected.match_condition(
+                &mut self.cx,
+                &state.world,
+                code_address,
+                value,
+                gas,
+                calldata,
+            )? {
                 conditions.push(condition);
             }
         }
@@ -2586,9 +2727,13 @@ impl SymbolicExecutor {
             (std::cmp::Reverse(len), std::cmp::Reverse(has_value), std::cmp::Reverse(*idx))
         });
         for idx in mocks {
-            if let Some(condition) =
-                state.call_mocks[idx].match_condition(&mut self.cx, code_address, value, calldata)
-            {
+            if let Some(condition) = state.call_mocks[idx].match_condition(
+                &mut self.cx,
+                &state.world,
+                code_address,
+                value,
+                calldata,
+            ) {
                 conditions.push(condition);
             }
         }
@@ -2810,15 +2955,10 @@ fn constrained_bytes_at(
 
 /// Indices of the function mocks in match-precedence order: the latest first, mocks of the full
 /// calldata before mocks of the selector.
-fn function_mock_order(state: &PathState, calldata: &SymBytes) -> Vec<usize> {
-    [calldata.len(), 4]
-        .into_iter()
-        .flat_map(|len| {
-            (0..state.function_mocks.len())
-                .rev()
-                .filter(move |&idx| state.function_mocks[idx].calldata_len() == len)
-        })
-        .collect()
+fn function_mock_order(state: &PathState) -> Vec<usize> {
+    let mut order = (0..state.function_mocks.len()).rev().collect::<Vec<_>>();
+    order.sort_by_key(|&idx| state.function_mocks[idx].matches_selector());
+    order
 }
 
 fn constrained_byte(cx: &mut SymCx, state: &PathState, byte: &SymExpr) -> Option<u8> {

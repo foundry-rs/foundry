@@ -203,10 +203,13 @@ impl TestOutcome {
         )?;
 
         let test_word = if failures == 1 { "test" } else { "tests" };
-        sh_println!(
-            "\nTip: Run {} to retry only the {failures} failed {test_word}",
-            "`forge test --rerun`".cyan()
-        )?;
+        // Without the flag, `check*` and `prove*` functions are not tests.
+        let rerun = if self.failures().any(|(_, result)| result.symbolic.is_some()) {
+            "`forge test --symbolic --rerun`"
+        } else {
+            "`forge test --rerun`"
+        };
+        sh_println!("\nTip: Run {} to retry only the {failures} failed {test_word}", rerun.cyan())?;
         if self.failed_tests_are_debuggable() {
             sh_println!(
                 "Tip: Run {} to inspect one failing test in the debugger",
@@ -2391,6 +2394,24 @@ mod tests {
         expected.sort();
         actual.sort();
         assert_eq!(actual, expected);
+
+        // A failing invariant has a call sequence instead of a counterexample here, so the schema
+        // of a failure must not require one.
+        let config = SymbolicConfig::default();
+        let sequence = SymbolicResult::fail_counterexample_sequence(
+            &config,
+            SymbolicStats::default(),
+            SymbolicCallTrace::none(),
+        );
+        let sequence = serde_json::to_value(sequence).unwrap();
+        assert!(sequence["counterexample"].is_null());
+        let failure = result_schema["allOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["if"]["properties"]["status"]["const"] == sequence["status"])
+            .unwrap();
+        assert!(failure["then"]["properties"].get("counterexample").is_none());
     }
 
     fn outcome_with_results(test_results: Vec<TestResult>) -> TestOutcome {

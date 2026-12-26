@@ -347,9 +347,8 @@ impl GasMetering {
 
     /// Reset gas to limit.
     pub fn reset(&mut self) {
-        self.paused = false;
+        self.resume();
         self.reset = true;
-        self.paused_frames.clear();
     }
 
     /// Preserves the receipt gas of an isolated transaction for gas snapshots.
@@ -2341,11 +2340,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
 
             let account = interp.message().destination;
-            let mapping_hook_active = self.active_storage_hook.is_none()
-                && self
-                    .mapping_storage_store_hooks
-                    .get(&account)
-                    .is_some_and(|hooks| !hooks.is_empty());
+            let mapping_hook_active =
+                self.active_storage_hook.is_none() && self.has_mapping_storage_store_hooks(account);
             if mapping_hook_active {
                 mapping_step(&mut self.storage_hook_mapping_slots, interp);
             }
@@ -2468,10 +2464,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
             // Storage hooks resolve only mapping entries, whose slots are 64-byte hashes.
             if pending.size == 0x40
-                && self
-                    .mapping_storage_store_hooks
-                    .get(&pending.address)
-                    .is_some_and(|hooks| !hooks.is_empty())
+                && self.has_mapping_storage_store_hooks(pending.address)
                 && self.active_storage_hook.is_none()
             {
                 record_mapping_hash(&mut self.storage_hook_mapping_slots, interp, pending);
@@ -3201,7 +3194,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         if expected_revert.actual_count < expected_revert.count {
                             // Reset so the next iteration's innermost CREATE wins again.
                             expected_revert.reverted_by = None;
-                            self.expected_revert = Some(expected_revert.clone());
+                            self.expected_revert = Some(expected_revert);
                         }
 
                         if !succeeded {
@@ -3716,17 +3709,16 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// Records storage slots reads and writes.
     #[cold]
     fn record_accesses(&mut self, interp: &InterpreterFor<'_, '_, FEN>) {
-        let access = &mut self.accesses;
-        match interp.opcode() {
-            op::SLOAD => {
-                let key = try_or_return!(interp.stack().peek(0));
-                access.record_read(interp.message().destination, key);
-            }
-            op::SSTORE => {
-                let key = try_or_return!(interp.stack().peek(0));
-                access.record_write(interp.message().destination, key);
-            }
-            _ => {}
+        let opcode = interp.opcode();
+        if !matches!(opcode, op::SLOAD | op::SSTORE) {
+            return;
+        }
+        let key = try_or_return!(interp.stack().peek(0));
+        let target = interp.message().destination;
+        if opcode == op::SSTORE {
+            self.accesses.record_write(target, key);
+        } else {
+            self.accesses.record_read(target, key);
         }
     }
 
@@ -3802,48 +3794,26 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 });
             }
 
-            op::SLOAD => {
+            op::SLOAD | op::SSTORE => {
                 let Some(last) = account_accesses.last_mut() else { return };
 
                 let key = try_or_return!(interp.stack().peek(0));
-
-                // Try to include present value for informational purposes, otherwise assume
-                // it's not set (zero value). The read does not warm the slot for the actual
-                // SLOAD opcode.
-                let present_value = interp
-                    .host()
-                    .state_mut()
-                    .storage_slot_untracked(&accessor, &key)
-                    .unwrap_or_default();
-                let access = crate::Vm::StorageAccess {
-                    account: accessor,
-                    slot: key.into(),
-                    isWrite: false,
-                    previousValue: present_value.into(),
-                    newValue: present_value.into(),
-                    reverted: false,
-                };
-                append_storage_access(last, access, depth);
-            }
-            op::SSTORE => {
-                let Some(last) = account_accesses.last_mut() else { return };
-
-                let key = try_or_return!(interp.stack().peek(0));
-                let value = try_or_return!(interp.stack().peek(1));
-                // Try to load the slot's previous value, otherwise, assume it's not set (zero
-                // value). The read does not warm the slot for the actual SSTORE opcode.
+                let is_write = opcode == op::SSTORE;
+                let new_value =
+                    if is_write { Some(try_or_return!(interp.stack().peek(1))) } else { None };
+                // Try to load the slot's present value, otherwise assume it's not set (zero
+                // value). The read does not warm the slot for the actual opcode.
                 let previous_value = interp
                     .host()
                     .state_mut()
                     .storage_slot_untracked(&accessor, &key)
                     .unwrap_or_default();
-
                 let access = crate::Vm::StorageAccess {
                     account: accessor,
                     slot: key.into(),
-                    isWrite: true,
+                    isWrite: is_write,
                     previousValue: previous_value.into(),
-                    newValue: value.into(),
+                    newValue: new_value.unwrap_or(previous_value).into(),
                     reverted: false,
                 };
                 append_storage_access(last, access, depth);
@@ -4127,12 +4097,88 @@ const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<
     T::CHEATCODE
 }
 
-const fn cheatcode_id(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.id
-}
-
-const fn cheatcode_signature(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.signature
+/// Applies `calls` if its result depends on nothing but its arguments, and returns `None` for any
+/// other cheatcode.
+///
+/// The list is explicit because cheatcodes that need no context may still access host state.
+pub fn apply_pure_cheatcode(calls: &Vm::VmCalls) -> Option<Result> {
+    macro_rules! apply {
+        ($($variant:ident),* $(,)?) => {
+            match calls {
+                $(Vm::VmCalls::$variant(cheat) => cheat
+                    .apply_context_free()
+                    .map_err(|error| error.with_cheatcode_name(cheatcode_of(cheat))),)*
+                _ => return None,
+            }
+        };
+    }
+    Some(apply!(
+        signP256,
+        publicKeyP256,
+        sort,
+        keyExists,
+        keyExistsJson,
+        parseJsonKeys,
+        parseJsonArrayLength,
+        parseJsonUint_0,
+        parseJsonUint_1,
+        parseJsonUintArray_0,
+        parseJsonUintArray_1,
+        parseJsonInt_0,
+        parseJsonInt_1,
+        parseJsonIntArray_0,
+        parseJsonIntArray_1,
+        parseJsonBool_0,
+        parseJsonBool_1,
+        parseJsonBoolArray_0,
+        parseJsonBoolArray_1,
+        parseJsonAddress_0,
+        parseJsonAddress_1,
+        parseJsonAddressArray_0,
+        parseJsonAddressArray_1,
+        parseJsonString_0,
+        parseJsonString_1,
+        parseJsonStringArray_0,
+        parseJsonStringArray_1,
+        parseJsonBytes_0,
+        parseJsonBytes_1,
+        parseJsonBytesArray_0,
+        parseJsonBytesArray_1,
+        parseJsonBytes32_0,
+        parseJsonBytes32_1,
+        parseJsonBytes32Array_0,
+        parseJsonBytes32Array_1,
+        keyExistsToml,
+        parseTomlKeys,
+        parseTomlUint_0,
+        parseTomlUint_1,
+        parseTomlUintArray_0,
+        parseTomlUintArray_1,
+        parseTomlInt_0,
+        parseTomlInt_1,
+        parseTomlIntArray_0,
+        parseTomlIntArray_1,
+        parseTomlBool_0,
+        parseTomlBool_1,
+        parseTomlBoolArray_0,
+        parseTomlBoolArray_1,
+        parseTomlAddress_0,
+        parseTomlAddress_1,
+        parseTomlAddressArray_0,
+        parseTomlAddressArray_1,
+        parseTomlString_0,
+        parseTomlString_1,
+        parseTomlStringArray_0,
+        parseTomlStringArray_1,
+        parseTomlBytes_0,
+        parseTomlBytes_1,
+        parseTomlBytesArray_0,
+        parseTomlBytesArray_1,
+        parseTomlBytes32_0,
+        parseTomlBytes32_1,
+        parseTomlBytes32Array_0,
+        parseTomlBytes32Array_1,
+    ))
 }
 
 /// Decodes a cheatcode call, reporting an unknown selector as a `Vm` interface mismatch.
@@ -4166,11 +4212,11 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     }
     let cheat = vm_calls!(get_cheatcode);
 
-    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheatcode_id(cheat)).entered();
-    trace!(target: "cheatcodes", cheat = %cheatcode_signature(cheat), "applying");
+    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.func.id).entered();
+    trace!(target: "cheatcodes", cheat = %cheat.func.signature, "applying");
 
     if let spec::Status::Deprecated(replacement) = cheat.status {
-        ccx.state.deprecated.insert(cheatcode_signature(cheat), replacement);
+        ccx.state.deprecated.insert(cheat.func.signature, replacement);
     }
     ccx.state.unrepeatable |= !repeat::is_repeatable(calls, cheat);
 

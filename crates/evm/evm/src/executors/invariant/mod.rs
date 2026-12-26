@@ -1438,6 +1438,9 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                             if let Err(error) =
                                 &invariant_test.targeted_contracts.collect_created_contracts(
                                     state_changeset.account_changes(),
+                                    |code_hash| {
+                                        current_run.executor.backend().code_by_hash(code_hash)
+                                    },
                                     project_contracts,
                                     setup_contracts,
                                     &campaign_seed.artifact_filters,
@@ -2561,6 +2564,7 @@ pub fn execute_tx_and_register_created<FEN: FoundryEvmNetwork>(
 ) -> Result<()> {
     let call_result = execute_and_commit_tx(executor, tx)?;
     dynamic_target_ctx.collect_created(
+        executor,
         targeted_contracts,
         &call_result.state_changeset,
         created_contracts,

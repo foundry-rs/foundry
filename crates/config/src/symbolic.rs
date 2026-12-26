@@ -52,8 +52,9 @@ pub struct SymbolicConfig {
     /// Whether to run fuzz tests symbolically and persist the concrete inputs found to the fuzz
     /// corpus.
     ///
-    /// Non-failing concrete inputs from the symbolic run seed later fuzz campaigns. This requires
-    /// `fuzz.corpus_dir`; without it, seeding is skipped with a warning.
+    /// The concrete input seeds this and later fuzz campaigns. It is one that fails the test if
+    /// the symbolic run finds one. This requires `fuzz.corpus_dir`; without it, seeding is skipped
+    /// with a warning.
     pub seed_corpus: bool,
     /// Whether to run fuzz tests symbolically, using existing fuzz corpus entries as
     /// path-priority hints.
@@ -221,10 +222,11 @@ pub struct SymbolicConfig {
     /// tests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test
     /// before it falls back to fuzzing. Once the solver leaves a branch of a stateless test
     /// undecided, which makes the test incomplete, it also bounds the rest of that test, starting
-    /// from the first undecided query. When a stateless test reaches `max_paths` and is rerun with
-    /// merged loop exits, the rerun takes one more timeout, or what is left of the running one; in
-    /// `forge equivalence`, both passes share the configured timeout. A timeout makes the result
-    /// incomplete. `0` removes these limits, except for `live`, where it disables assistance.
+    /// from the first undecided query, or once a path reaches `max_depth`, starting there. When a
+    /// stateless test reaches `max_paths` and is rerun with merged loop exits, the rerun takes one
+    /// more timeout, or what is left of the running one; in `forge equivalence`, both passes share
+    /// the configured timeout. A timeout makes the result incomplete. `0` removes these limits,
+    /// except for `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
@@ -243,7 +245,8 @@ pub struct SymbolicConfig {
     pub width: Option<u32>,
     /// Maximum number of opcodes to execute along one symbolic path.
     ///
-    /// Reaching it makes the result incomplete. `depth` overrides it when set.
+    /// A path that reaches it is dropped, which makes the result incomplete unless another path
+    /// has a counterexample. `depth` overrides it when set.
     pub max_depth: u32,
     /// Maximum number of symbolic paths to explore per test.
     ///

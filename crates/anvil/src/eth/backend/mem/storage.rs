@@ -378,6 +378,18 @@ impl<N: Network> BlockchainStorage<N> {
         }
     }
 
+    /// Sets the state root of the genesis block, which changes the genesis hash.
+    ///
+    /// The genesis block must be the only block.
+    pub fn set_genesis_state_root(&mut self, state_root: B256) {
+        let Some(mut block) = self.blocks.remove(&self.genesis_hash) else { return };
+        match &mut block.header {
+            FoundryHeader::Tempo(header) => header.inner.state_root = state_root,
+            FoundryHeader::Ethereum(header) => header.state_root = state_root,
+        }
+        self.best_hash = self.insert_block(block);
+    }
+
     /// Unwind the chain state back to the given block in storage.
     ///
     /// The block identified by `block_number` and `block_hash` is __non-inclusive__, i.e. it will

@@ -77,7 +77,10 @@ fn symbolic_live_two_step(prj: _, cmd: _) {
     assert_eq!(failures[0]["name"], "invariant_z");
     assert_eq!(failures[0]["counterexample"]["Sequence"][1].as_array().unwrap().len(), 2);
     // Persisted failures must replay through the ordinary invariant path without the worker.
-    prj.update_config(|config| config.invariant.runs = 0);
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.invariant.timeout = None;
+    });
     let output = cmd
         .forge_fuse()
         .args(["test", "--json", "--threads", "1"])
@@ -94,7 +97,7 @@ fn symbolic_live_two_step(prj: _, cmd: _) {
 // instead of rejecting the frontier.
 #[forgetest_init]
 fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
-    prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
+    prj.add_test("LiveTwoStep.t.sol", &single_predicate(TWO_STEP));
     prj.update_config(|config| {
         live_config(config, 2);
         config.invariant.max_time_delay = Some(3600);
@@ -108,7 +111,7 @@ fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
 
 #[forgetest_init]
 fn symbolic_live_parallel_random_depth(prj: _, cmd: _) {
-    prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
+    prj.add_test("LiveTwoStep.t.sol", &single_predicate(TWO_STEP));
     prj.update_config(|config| {
         live_config(config, 2);
         config.invariant.min_depth = 1;
@@ -159,7 +162,7 @@ fn symbolic_live_wide_target(prj: _, cmd: _) {
         &format!("    uint256 public stage;\n    uint256 public counter;\n{handlers}"),
         1,
     );
-    prj.add_test("LiveWide.t.sol", &source);
+    prj.add_test("LiveWide.t.sol", &single_predicate(&source));
     prj.update_config(|config| {
         live_config(config, 100);
     });
@@ -197,7 +200,7 @@ fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
         )
         .replacen("assertLt(target.stage(), 2)", "assertLt(target.stage(), 3)", 1);
     assert!(source.contains("stage++") && source.contains("stage(), 3"));
-    prj.add_test("LiveSharedGate.t.sol", &source);
+    prj.add_test("LiveSharedGate.t.sol", &single_predicate(&source));
     prj.update_config(|config| {
         live_config(config, 3);
         config.invariant.min_depth = 1;
@@ -276,8 +279,15 @@ const fn live_config(config: &mut Config, depth: u32) {
     config.symbolic.timeout = Some(10);
 }
 
+/// Returns `source` without the no-op predicate, so that a campaign ends at its first failure.
+fn single_predicate(source: &str) -> String {
+    let single = source.replacen("    function invariant_a() public pure { }\n\n", "", 1);
+    assert_ne!(single, source);
+    single
+}
+
 /// Runs the seeded campaign on `threads` threads, requires it to fail, and returns the
-/// `invariant_a()` result.
+/// `invariant_z()` result.
 fn failing_live_campaign(cmd: &mut TestCommand, threads: &str) -> Value {
     let output = cmd
         .args(["test", "--json", "--threads", threads, "--fuzz-seed", "0x1234"])
@@ -285,5 +295,5 @@ fn failing_live_campaign(cmd: &mut TestCommand, threads: &str) -> Value {
         .get_output()
         .stdout
         .clone();
-    json_test_result(&output, "invariant_a()")
+    json_test_result(&output, "invariant_z()")
 }

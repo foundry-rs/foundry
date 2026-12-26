@@ -149,6 +149,33 @@ impl SymbolicExecutor {
         Ok(MappingStorageProvenance::None)
     }
 
+    /// Ends the path where the account at a symbolic address whose storage the frame accesses may
+    /// be one of `hooked`, the accounts with a storage hook for such an access. The hook would not
+    /// run, since the placeholder account of that address has none.
+    fn reject_hooked_placeholder<'a>(
+        &mut self,
+        state: &PathState,
+        hooked: impl Iterator<Item = &'a Address>,
+    ) -> Result<(), SymbolicError> {
+        let mut hooked = hooked.peekable();
+        if !state.storage_hook_active
+            && hooked.peek().is_some()
+            && let Some(word) = state.world.placeholder_word(state.storage_address)
+        {
+            let conditions = hooked
+                .map(|&account| {
+                    let account = SymExpr::constant(&mut self.cx, address_word(account));
+                    word.same_address_condition(&mut self.cx, &account)
+                })
+                .collect();
+            let condition = SymBoolExpr::or(&mut self.cx, conditions);
+            if self.constraints_for_condition(state, condition)?.is_some() {
+                return Err(SymbolicError::Unsupported("storage hook at a symbolic address"));
+            }
+        }
+        Ok(())
+    }
+
     fn storage_hook_calldata(
         &mut self,
         selector: [u8; 4],
@@ -191,7 +218,7 @@ impl SymbolicExecutor {
         }
 
         let callvalue = SymExpr::zero(&mut self.cx);
-        let frame = CallFrame::new(
+        let mut frame = CallFrame::new(
             &mut self.cx,
             hook.callback_target,
             hook.callback_target,
@@ -200,6 +227,7 @@ impl SymbolicExecutor {
             false,
             calldata,
         );
+        frame.address_word = state.world.word_for_address(&mut self.cx, hook.callback_target);
         let child = state.storage_hook_child(frame);
         let outcomes = self.execute_external_call(executor, child, &code, used_paths)?;
         if outcomes.is_empty() {
@@ -337,7 +365,7 @@ impl SymbolicExecutor {
         self.guard_memory_access(state, worklist, valid_access)
     }
 
-    fn apply_memory_access_guard(
+    pub(super) fn apply_memory_access_guard(
         &mut self,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
@@ -458,11 +486,21 @@ impl SymbolicExecutor {
             offset.clone(),
             size.clone(),
         );
+        // Only an empty range fits at an offset past the limit. The path then knows the size, so
+        // no copy computes the end of the range, which may not fit into a host word.
+        let past_limit = offset.as_const().is_some_and(|offset| {
+            !usize::try_from(offset)
+                .is_ok_and(|offset| expanded_memory_fits(offset, 1, memory_limit))
+        });
         let memory_limit = SymExpr::constant(&mut self.cx, U256::from(memory_limit));
         let local_fits = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ule, local_size, memory_limit);
         let nonzero_valid =
             SymBoolExpr::and(&mut self.cx, vec![size_fits, offset_fits, local_fits]);
-        let valid_access = SymBoolExpr::or(&mut self.cx, vec![zero_size, nonzero_valid]);
+        let valid_access = if past_limit {
+            zero_size
+        } else {
+            SymBoolExpr::or(&mut self.cx, vec![zero_size, nonzero_valid])
+        };
         let outcome = self.guard_memory_access(state, worklist, valid_access)?;
         if outcome.is_none() {
             state.memory.expand_range(&mut self.cx, offset.clone(), size.clone());
@@ -573,8 +611,11 @@ impl SymbolicExecutor {
                 } else {
                     decode_stack_immediate(immediate).map(|n| (0, n))
                 };
-                let Some((n, m)) = decoded else {
-                    return Ok(StepOutcome::ExceptionalHalt);
+                // The immediate gives the depth, so the stack check above does not cover it.
+                let height = state.stack.len();
+                let fits = |m| if op == opcode::DUPN { m <= height } else { m < height };
+                let Some((n, m)) = decoded.filter(|&(_, m)| fits(m)) else {
+                    return Ok(self.exceptional_halt(state));
                 };
                 if op == opcode::DUPN {
                     let value = state.stack.peek(m - 1)?.clone();
@@ -726,6 +767,12 @@ impl SymbolicExecutor {
             opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
                 return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
+            opcode::BLOCKHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_block_hashes = true;
+                let number = state.stack.pop()?;
+                let hash = state.block.unknown_block_hash_word(&mut self.cx, number);
+                state.stack.push(hash)?;
+            }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
                 let hash = state.block.block_hash_word(&mut self.cx, executor, number)?;
@@ -781,7 +828,7 @@ impl SymbolicExecutor {
                                 offset,
                                 max_size,
                             )?;
-                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes)?;
+                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     }
                 }
@@ -844,14 +891,13 @@ impl SymbolicExecutor {
                                 size,
                                 max_size,
                                 calldata,
-                            )?;
+                            );
                         }
                     },
                 }
             }
             opcode::CODESIZE => {
-                let value = SymExpr::constant(&mut self.cx, U256::from(code.len()));
-                state.stack.push(value)?;
+                state.stack.push(code.size_word())?;
             }
             opcode::CODECOPY => {
                 if let Some(outcome) =
@@ -864,7 +910,7 @@ impl SymbolicExecutor {
                 let size = state.stack.pop()?;
                 let max_limit = self.config.max_calldata_bytes as usize;
                 let code_len = code.len();
-                let code_size = |cx: &mut SymCx| SymExpr::constant(cx, U256::from(code_len));
+                let code_size = |_: &mut SymCx| code.size_word();
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size))
                         if size > max_limit
@@ -896,7 +942,7 @@ impl SymbolicExecutor {
                         Some(0) => {}
                         Some(max_size) => {
                             let bytes = code.read_bytes_offset(&mut self.cx, offset, max_size);
-                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes)?;
+                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     },
                 }
@@ -906,12 +952,14 @@ impl SymbolicExecutor {
                 state.stack.push(size)?;
             }
             opcode::RETURNDATACOPY => {
+                // evm2 checks the return data range before memory expands, so the memory guard
+                // cannot drop an out-of-bounds copy as out of gas.
+                if let Some(outcome) = self.guard_returndata_copy_range(state, worklist)? {
+                    return Ok(outcome);
+                }
                 if let Some(outcome) =
                     self.guard_stack_memory_range(executor, state, worklist, 0, 2)?
                 {
-                    return Ok(outcome);
-                }
-                if let Some(outcome) = self.guard_returndata_copy_range(state, worklist)? {
                     return Ok(outcome);
                 }
                 let dest = state.stack.pop()?;
@@ -983,9 +1031,10 @@ impl SymbolicExecutor {
                 }
             }
             opcode::SLOAD => {
+                self.reject_hooked_placeholder(state, state.storage_load_hooks.keys())?;
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
-                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
+                self.resolve_folded_slot(state, Some(state.storage_address), &key);
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
                 let value = state.world.sload(
                     &mut self.cx,
@@ -1017,9 +1066,15 @@ impl SymbolicExecutor {
                     }
                     return Ok(self.exceptional_halt(state));
                 }
+                let mapping_hooks = state.mapping_storage_store_hooks.keys();
+                let hooked = state
+                    .storage_store_hooks
+                    .keys()
+                    .chain(mapping_hooks.map(|(account, _)| account));
+                self.reject_hooked_placeholder(state, hooked)?;
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
-                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
+                self.resolve_folded_slot(state, Some(state.storage_address), &key);
                 let hook = (!state.storage_hook_active)
                     .then(|| state.storage_store_hooks.get(&state.storage_address).copied())
                     .flatten();
@@ -1093,6 +1148,9 @@ impl SymbolicExecutor {
                 }
             }
             opcode::TLOAD => {
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
+                }
                 let key = state.stack.pop()?;
                 let value = state.world.tload(&mut self.cx, state.storage_address, key);
                 state.stack.push(value)?;
@@ -1100,6 +1158,9 @@ impl SymbolicExecutor {
             opcode::TSTORE => {
                 if state.is_static {
                     return Ok(self.exceptional_halt(state));
+                }
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
                 }
                 let key = state.stack.pop()?;
                 let value = state.stack.pop()?;
@@ -1271,7 +1332,7 @@ impl SymbolicExecutor {
                 let size = state.stack.pop()?;
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
-                        state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size)?;
+                        state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size);
                     }
                     Some(Err(_)) => return Ok(StepOutcome::Revert),
                     None => {
@@ -1284,7 +1345,7 @@ impl SymbolicExecutor {
                                 src,
                                 size,
                                 max_size,
-                            )?;
+                            );
                         }
                     }
                 }
@@ -1350,6 +1411,21 @@ impl SymbolicExecutor {
                     state.settle_fixed_addresses(&mut self.cx, executor)?;
                 }
                 let spec_id = executor.spec_id;
+                let deletes = spec_id < SpecId::CANCUN
+                    || state.world.was_created_in_current_transaction(state.address);
+                if self.equivalence.is_some() {
+                    let beneficiary = state.stack.pop()?;
+                    state.world.equivalence_selfdestruct(
+                        &mut self.cx,
+                        executor,
+                        state.address,
+                        &beneficiary,
+                        deletes,
+                    )?;
+                    state.link_account_constraints();
+                    state.return_data = SymReturnData::empty(&mut self.cx);
+                    return Ok(StepOutcome::Halt);
+                }
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
                 let beneficiary_pre_state = state.clone();
@@ -1385,9 +1461,7 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
-                if spec_id < SpecId::CANCUN
-                    || state.world.was_created_in_current_transaction(state.address)
-                {
+                if deletes {
                     state.world.selfdestruct_legacy(
                         &mut self.cx,
                         executor,
@@ -1402,7 +1476,6 @@ impl SymbolicExecutor {
                         beneficiary,
                     )?;
                 }
-                state.link_account_constraints();
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
@@ -1427,9 +1500,13 @@ impl SymbolicExecutor {
             | opcode::SLOTNUM => {
                 let value = match op {
                     opcode::ADDRESS => &state.address_word,
-                    opcode::CALLER => &state.caller_word,
+                    opcode::CALLER => {
+                        self.observe_caller(state);
+                        &state.caller_word
+                    }
                     opcode::ORIGIN => {
                         state.reads_origin = true;
+                        self.observe_sender(&state.origin_word);
                         &state.origin_word
                     }
                     opcode::CALLVALUE => &state.callvalue,
@@ -1445,6 +1522,16 @@ impl SymbolicExecutor {
                 }
                 .clone();
                 state.stack.push(value)?;
+            }
+            opcode::BLOBHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_blob_hashes = true;
+                let index = state.stack.pop()?;
+                let hash = if mode.unknown_transaction {
+                    unknown_function_word(&mut self.cx, "blobhash", vec![index])
+                } else {
+                    SymExpr::zero(&mut self.cx)
+                };
+                state.stack.push(hash)?;
             }
             opcode::BLOBHASH => {
                 let index = state.stack.pop()?;
@@ -1507,12 +1594,11 @@ impl SymbolicExecutor {
                     self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
-                return self.handle_log(
-                    executor,
-                    state,
-                    worklist,
-                    SymbolicLog::new(log_topics, data_len, data, state.address),
-                );
+                let emitter = state.address_word.clone().address_operand(&mut self.cx);
+                let mut log = SymbolicLog::new(log_topics, data_len, data, emitter);
+                log.unknown_world =
+                    self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
+                return self.handle_log(executor, state, worklist, log);
             }
             _ => return Err(SymbolicError::UnsupportedOpcode(op)),
         };
@@ -1684,6 +1770,18 @@ impl SymbolicExecutor {
         let size = &state.stack.peek(2)?.clone();
         self.ensure_gas_modeled(offset)?;
         self.ensure_gas_modeled(size)?;
+        // A size beyond the host word runs out of gas before the range is checked.
+        if state.upper_bound_usize(&mut self.cx, size).is_none() {
+            let size_fits = SymBoolExpr::cmp_word_const(
+                &mut self.cx,
+                SymCmpOp::Ule,
+                size,
+                U256::from(usize::MAX),
+            );
+            if let Some(outcome) = self.guard_memory_access(state, worklist, size_fits)? {
+                return Ok(Some(outcome));
+            }
+        }
         let return_data_len = state.return_data.len_word.clone();
         let offset_in_bounds = SymBoolExpr::cmp_word_expr(
             &mut self.cx,
@@ -1709,7 +1807,7 @@ impl SymbolicExecutor {
         let size = state.stack.pop()?;
         match state.constrained_usize_checked(&mut self.cx, &size) {
             Some(Ok(size)) => {
-                state.return_data = state.memory.return_data(&mut self.cx, offset, size)?;
+                state.return_data = state.memory.return_data(&mut self.cx, offset, size);
             }
             Some(Err(_)) => return Ok(StepOutcome::Revert),
             None => {
@@ -1717,7 +1815,7 @@ impl SymbolicExecutor {
                     if is_revert { "symbolic REVERT size" } else { "symbolic RETURN size" };
                 let max_size = self.calldata_size_bound(state, &size, reason)?;
                 state.return_data =
-                    state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size)?;
+                    state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size);
             }
         }
         if is_revert { self.classify_revert(executor, state) } else { Ok(StepOutcome::Halt) }
@@ -1736,7 +1834,7 @@ impl SymbolicExecutor {
             && self.assume_no_revert_matches(
                 state,
                 &assumption,
-                assumption.reverted_by.unwrap_or(state.address),
+                assumption.reverted_by.as_ref().unwrap_or(&state.address_word),
                 &state.return_data,
             )?
         {
@@ -1774,10 +1872,10 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Failure);
             }
             // A revert of the test frame itself has the test contract as its reverter.
-            let reverter = expected.reverted_by(
-                Some(state.address),
-                state.first_failed_callee.or(Some(state.address)),
-            );
+            let callee = state.address_word.clone();
+            let first_failed_callee = state.first_failed_callee.clone();
+            let reverter =
+                expected.reverted_by(Some(&callee), first_failed_callee.as_ref().or(Some(&callee)));
             let return_data = state.return_data.clone();
             if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                 return Ok(StepOutcome::Failure);
@@ -1851,19 +1949,21 @@ impl SymbolicExecutor {
     }
 
     /// Registers the folded nested mapping preimages needed to compare `key` with the storage
-    /// written in `world`, only with writes to `address` when given: that of a constant `key`
-    /// itself, and that of a constant chain root two mapping levels shallower than a chain it is
-    /// compared with, such as the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)`
-    /// against a write to `values[k1][k2][id]`.
+    /// written in `state`, only with writes to `address` when given: those of the constant slots
+    /// that `key` or a later key may name, and that of a constant chain root two mapping levels
+    /// shallower than a chain it is compared with, such as the folded `C = values[7][9]` of
+    /// `values[7][9][id] = keccak(id . C)` against a write to `values[k1][k2][id]`.
     pub(super) fn resolve_folded_slot(
         &mut self,
-        world: &SymbolicWorld,
+        state: &PathState,
         address: Option<Address>,
         key: &SymExpr,
     ) {
-        if let Some(slot) = key.as_const()
-            && !self.folded_slots.resolve_nested(&mut self.cx, slot, false, self.deadline)
-        {
+        // The storage cached from `setUp` treats a constant without a preimage as a possible alias
+        // of every symbolic key, and a hook needs the mapping of the constant slot itself.
+        let eager = self.config.storage_layout == SymbolicStorageLayout::ZeroInit
+            || !state.mapping_storage_store_hooks.is_empty();
+        if !self.folded_slots.resolve_accessed(&mut self.cx, key, eager, self.deadline) {
             self.defer_incomplete("folded mapping slot search incomplete");
             return;
         }
@@ -1874,7 +1974,7 @@ impl SymbolicExecutor {
         // The search only finds roots folded from two mapping levels, as level-one roots are
         // registered up front, so only chains two levels apart can alias through one.
         let mut roots = Vec::new();
-        for write in world.written_storage_keys(address) {
+        for write in state.world.written_storage_keys(address) {
             if let Some((write_root, write_depth)) = write.storage_mapping_root(&mut self.cx)
                 && write_root != root
                 && write_depth.abs_diff(depth) == 2
