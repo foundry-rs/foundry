@@ -645,23 +645,6 @@ fn array_type_comment_before_bracket_is_idempotent() {
 }
 
 #[test]
-fn yul_for_comment_stays_after_the_body() {
-    let source = r#"contract C {
-    function f() internal pure {
-        assembly {
-            for {} byte(n, s) {
-                n := add(n, 1)
-            } {} // Scan for zero.
-            for {} lt(i, n) {} {} // Empty.
-            mstore(result, n)
-        }
-    }
-}
-"#;
-    assert_eq!(format(source, Path::new("test.sol"), Default::default()), source);
-}
-
-#[test]
 fn yul_assignment_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external pure returns (uint256 x) {
@@ -685,6 +668,43 @@ fn yul_assignment_comment_is_idempotent() {
         format(source, Path::new("test.sol"), Arc::new(FormatterConfig::default())),
         expected
     );
+}
+
+#[test]
+fn yul_for_comment_stays_after_the_body() {
+    let source = r#"contract C {
+    function f() internal pure {
+        assembly {
+            for {} byte(n, s) {
+                n := add(n, 1)
+            } {} // Scan for zero.
+            for {} lt(i, n) {} {} // Empty.
+            mstore(result, n)
+        }
+    }
+}
+"#;
+    assert_eq!(format(source, Path::new("test.sol"), Default::default()), source);
+}
+
+#[test]
+fn yul_switch_trailing_comment_stays_with_last_case() {
+    let expected = r#"contract C {
+    function f() external {
+        assembly {
+            switch x
+            case 0 {}
+            default {} // Other values.
+        }
+    }
+}
+"#;
+    for stmt in ["switch x case 0 {} default {}", "switch x\ncase 0 {} default {}"] {
+        let source = format!(
+            "contract C {{ function f() external {{ assembly {{\n{stmt} // Other values.\n}} }} }}"
+        );
+        assert_eq!(format(&source, Path::new("test.sol"), Default::default()), expected);
+    }
 }
 
 #[test]
