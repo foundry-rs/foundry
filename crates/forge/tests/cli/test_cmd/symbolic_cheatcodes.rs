@@ -2343,6 +2343,19 @@ contract EtchedHelper {
     }
 }
 
+contract EtchedImmutable {
+    uint256 public immutable stored;
+
+    constructor(uint256 value) {
+        stored = value;
+    }
+
+    // Makes the code longer than `max_dynamic_length`.
+    function text() external pure returns (string memory) {
+        return "The code that a constructor with a symbolic argument returns contains that argument as an immutable";
+    }
+}
+
 contract SymbolicEtch is Test {
     function checkEtch(uint256) public {
         address target = address(0xBEEF);
@@ -2371,6 +2384,16 @@ contract SymbolicEtch is Test {
         assertEq(copied[0], bytes1(0x60));
         assertEq(copied[1], bytes1(value));
         assertEq(copied[2], bytes1(0x00));
+    }
+
+    // Runs a constructor at a chosen address, as forge-std's `deployCodeTo` does.
+    function checkEtchSymbolicImmutable(uint256 value) public {
+        address target = address(0xF00D);
+        vm.etch(target, abi.encodePacked(type(EtchedImmutable).creationCode, abi.encode(value)));
+        (bool ok, bytes memory runtime) = target.call("");
+        assert(ok && runtime.length > 256);
+        vm.etch(target, runtime);
+        assertEq(EtchedImmutable(target).stored(), value);
     }
 
     // PUSH1 4; JUMP; op; JUMPDEST; STOP. A PUSH1 `op` turns the JUMPDEST into push data, so the
@@ -2662,11 +2685,12 @@ Ran 18 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkWrappingMessageLength(uint256) ([METRICS])
 Suite result: FAILED. 5 passed; 13 failed; 0 skipped; [ELAPSED]
 
-Ran 3 tests for test/SymbolicEtch.t.sol:SymbolicEtch
+Ran 4 tests for test/SymbolicEtch.t.sol:SymbolicEtch
 [PASS] checkEtch(uint256) ([METRICS])
 [PASS] checkEtchSymbolicBytes(uint8) ([METRICS])
+[PASS] checkEtchSymbolicImmutable(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bytecode jump table] checkEtchSymbolicJumpTable(bytes1) ([METRICS])
-Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 
 Ran 3 tests for test/SymbolicEtchEip7702.t.sol:SymbolicEtchEip7702
 [PASS] checkEtchAllowsLegacyPrefix() ([METRICS])

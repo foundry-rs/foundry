@@ -2291,7 +2291,7 @@ impl SymbolicExecutor {
                         &format!("vm.etch: cannot use precompile {target} as an argument"),
                     )));
                 }
-                // Constant code of any length is read whole; only symbolic code is bounded.
+                // Constant code is read whole. Other code is never longer than the input.
                 let code = if let Ok(code) = read_abi_dynamic_bytes_arg(
                     &mut self.cx,
                     &state.memory,
@@ -2307,7 +2307,7 @@ impl SymbolicExecutor {
                         state,
                         args_offset,
                         1,
-                        self.config.max_dynamic_length as usize,
+                        in_size,
                         "symbolic vm.etch",
                     )?;
                     SymCode::from_byte_exprs(&mut self.cx, code)
