@@ -286,8 +286,8 @@ impl SuiteResult {
             warnings.push(warning);
         }
 
-        // A symbolic pass says nothing about other lengths, so name the tests that only covered
-        // the built-in default.
+        // A symbolic pass says nothing about other lengths, so name the tests in which a value only
+        // had the built-in default.
         let default_length = SymbolicConfig::default().default_dynamic_length;
         let default_length_tests = test_results
             .iter()
@@ -302,7 +302,7 @@ impl SuiteResult {
             .collect::<Vec<_>>();
         if !default_length_tests.is_empty() {
             warnings.push(format!(
-                "symbolic execution covered `bytes`, `string` and array values only at length {default_length} in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:\n  {}",
+                "symbolic execution covered some `bytes`, `string` or array values only at length {default_length} in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:\n  {}",
                 default_length_tests.join("\n  ")
             ));
         }
