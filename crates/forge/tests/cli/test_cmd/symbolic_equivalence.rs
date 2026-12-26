@@ -526,6 +526,14 @@ fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
     assert!(out.contains("code-a: ran out of gas"), "{out}");
     let ignore_oog = ["--ignore-out-of-gas"];
     assert_equivalent(&mut cmd, touch_memory, "0x00", &ignore_oog);
+    // Returning `mload(32 MiB) + 1` differs from returning 0, but the replay can't pay for it.
+    let distant_word = "0x6302000000516001015f5260205ff3";
+    equivalence(&mut cmd, distant_word, "0x5f5f5260205ff3", &ignore_oog)
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it runs out of gas
+
+"#]]);
 
     // EIP-3860 halts `create(0, type(uint256).max, size)` for initcode above the limit before
     // the out-of-range offset runs out of gas, so the halt still counts modulo gas.

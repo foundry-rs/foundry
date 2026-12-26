@@ -887,7 +887,9 @@ equivalent. Addresses that may be equal, such as two arguments, share one
 balance where they are. Running out of memory gas is modeled, so a code that
 runs out of gas where the other doesn't is not equivalent;
 `--ignore-out-of-gas` leaves those inputs out, which compares the codes modulo
-gas as hevm and the Solidity optimizer do.
+gas as hevm and the Solidity optimizer do. The check admits more memory than
+the gas of the replay below can pay for, so with the flag a counterexample that
+runs out of gas there reports incomplete.
 
 With that flag, inputs on which an opcode halts for another reason before memory
 expands, such as a `RETURNDATACOPY` beyond the return data or a `CALL` that
