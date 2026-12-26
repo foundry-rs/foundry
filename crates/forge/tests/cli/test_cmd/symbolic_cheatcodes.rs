@@ -8311,6 +8311,101 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Like Forge's ABI decoding, cheatcodes that compare an address take the low 160 bits of its word.
+#[forgetest_init]
+fn symbolic_vm_compared_addresses_ignore_higher_bits(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicAddressWord.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {}
+
+contract Target {
+    event Hit();
+
+    uint256 public value = 1;
+
+    function hit() external {
+        emit Hit();
+    }
+
+    function fail() external pure {
+        revert();
+    }
+
+    function create() external {
+        new Child();
+    }
+}
+
+contract SymbolicAddressWord is Test {
+    event Hit();
+
+    uint256 constant HIGH_BIT = 1 << 200;
+
+    Target target = new Target();
+    uint256 word = HIGH_BIT + uint160(address(target));
+    bytes data = abi.encodeWithSignature("value()");
+
+    function cheat(bytes memory input) internal returns (bytes memory output) {
+        bool ok;
+        (ok, output) = address(vm).call(input);
+        assertTrue(ok);
+    }
+
+    function checkExpectations() public {
+        cheat(abi.encodeWithSignature("expectCall(address,bytes)", word, data));
+        target.value();
+        cheat(abi.encodeWithSignature("expectEmit(address)", word));
+        emit Hit();
+        target.hit();
+        cheat(abi.encodeWithSignature("expectRevert(address)", word));
+        target.fail();
+        cheat(abi.encodeWithSignature("expectCreate(bytes,address)", type(Child).runtimeCode, word));
+        target.create();
+    }
+
+    function checkForbiddenCall() public {
+        cheat(abi.encodeWithSignature("expectCall(address,bytes,uint64)", word, data, 0));
+        target.value();
+    }
+
+    function checkMocks() public {
+        cheat(abi.encodeWithSignature("mockCall(address,bytes,bytes)", word, data, abi.encode(2)));
+        assertEq(target.value(), 2);
+        bytes[] memory values = new bytes[](1);
+        values[0] = abi.encode(3);
+        cheat(abi.encodeWithSignature("mockCalls(address,bytes,bytes[])", word, data, values));
+        assertEq(target.value(), 3);
+    }
+
+    function checkAccesses(address account) public {
+        vm.assume(account == address(target));
+        vm.record();
+        target.value();
+        bytes memory slots = cheat(abi.encodeWithSignature("accesses(address)", HIGH_BIT + uint160(account)));
+        (bytes32[] memory reads,) = abi.decode(slots, (bytes32[], bytes32[]));
+        assertEq(reads.length, 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicAddressWord$")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicAddressWord.t.sol:SymbolicAddressWord
+[PASS] checkAccesses(address) ([METRICS])
+[PASS] checkExpectations() ([METRICS])
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x3fa4f245 to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkForbiddenCall() ([METRICS])
+[PASS] checkMocks() ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_record_accesses_tracks_symbolic_slots(prj: _, cmd: _) {
     prj.add_test(
@@ -10672,6 +10767,366 @@ Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// An account at a symbolic address emits logs, reverts, creates contracts, and accesses storage as
+// that address, so an expectation, a query, or a storage hook for a concrete address must not miss
+// that where the two addresses are equal.
+#[forgetest_init]
+fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicActor.t.sol",
+        r#"
+import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
+
+contract Child {}
+
+contract Actor {
+    event Acted();
+
+    uint256 public value;
+    mapping(uint256 => uint256) values;
+
+    function act() external {
+        emit Acted();
+    }
+
+    function create() external returns (address) {
+        return address(new Child());
+    }
+
+    function create2() external returns (address) {
+        return address(new Child{salt: 0}());
+    }
+
+    function deployCode() external returns (address) {
+        return Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).deployCode("SymbolicActor.t.sol:Child");
+    }
+
+    function fail() external pure {
+        revert("failed");
+    }
+
+    function set() external {
+        values[0] = 1;
+    }
+}
+
+contract Failing {
+    constructor(Actor actor) {
+        actor.fail();
+    }
+}
+
+// The storage hooks that it registers call its fallback.
+contract Observer is TestBase {
+    uint256 public calls;
+    address public self;
+
+    fallback() external {
+        calls++;
+        self = address(this);
+    }
+
+    function observeLoads(address account) external {
+        vm.registerSloadHook(account, 0);
+    }
+
+    function observeStores(address account) external {
+        vm.registerSstoreHook(account, 0);
+    }
+
+    function observeValues(address account) external {
+        vm.registerMappingSstoreHook(account, bytes32(uint256(1)), 0);
+    }
+}
+
+contract SymbolicActor is Test {
+    event Acted();
+
+    address constant KNOWN = address(0x12345678);
+
+    bytes code = type(Actor).runtimeCode;
+    // Computed before the run, which does not know that the address is a hash.
+    address predicted =
+        vm.computeCreate2Address(bytes32(uint256(5)), keccak256(type(Actor).creationCode), address(this));
+
+    function etched(address account) internal returns (Actor) {
+        // Not a precompile or an account that the run knows.
+        vm.assume(uint160(account) > type(uint16).max && uint160(account) < type(uint64).max);
+        vm.etch(account, code);
+        return Actor(account);
+    }
+
+    function checkExpectedEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.expectEmit(account);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.expectEmit(KNOWN, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkRecordedEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        assert(vm.getRecordedLogs()[0].emitter != KNOWN);
+    }
+
+    function knownLogsJson() internal pure returns (string memory) {
+        return string.concat(
+            '[{"topics":["',
+            vm.toString(Acted.selector),
+            '"],"data":"0x","emitter":"',
+            vm.toString(KNOWN),
+            '"}]'
+        );
+    }
+
+    function checkRecordedEmitterJson(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        assert(keccak256(bytes(vm.getRecordedLogsJson())) != keccak256(bytes(knownLogsJson())));
+    }
+
+    function checkRecordedEmitterJsonFixedLater(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        vm.assume(account == KNOWN);
+        assert(keccak256(bytes(vm.getRecordedLogsJson())) == keccak256(bytes(knownLogsJson())));
+    }
+
+    // No hash is as small as KNOWN.
+    function checkCreatedEmitter(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(address(actor));
+        emit Acted();
+        actor.act();
+        vm.expectEmit(KNOWN, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenCreatedEmitter(bytes32 salt) public {
+        bytes32 codeHash = keccak256(type(Actor).creationCode);
+        address known = vm.computeCreate2Address(bytes32(uint256(5)), codeHash, address(this));
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(known, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenPredictedEmitter(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(predicted, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkCreate(address account) public {
+        Actor actor = etched(account);
+        assert(actor.create() == vm.computeCreateAddress(account, 0));
+        assert(actor.create() == address(uint160(uint256(keccak256(abi.encodePacked(hex"d694", account, hex"01"))))));
+        vm.setNonce(account, 0x80);
+        assert(actor.create() == address(uint160(uint256(keccak256(abi.encodePacked(hex"d794", account, hex"8180"))))));
+    }
+
+    function checkCreateKnown(address account) public {
+        assert(etched(account).create() != vm.computeCreateAddress(KNOWN, 0));
+    }
+
+    function checkCreate2Known(address account) public {
+        etched(account).create2();
+        address known = vm.computeCreate2Address(0, keccak256(type(Child).creationCode), KNOWN);
+        assert(known.code.length == 0);
+    }
+
+    function checkDeployCodeKnown(address account) public {
+        assert(etched(account).deployCode() != vm.computeCreateAddress(KNOWN, 0));
+    }
+
+    function checkExpectedReverter(address account) public {
+        Actor actor = etched(account);
+        vm.expectRevert(account);
+        actor.fail();
+        vm.expectRevert(account);
+        new Failing(actor);
+    }
+
+    function checkExpectedCreatedReverter(bytes32 salt) public {
+        bytes32 codeHash = keccak256(abi.encodePacked(type(Failing).creationCode, uint256(0)));
+        vm.expectRevert(vm.computeCreate2Address(salt, codeHash, address(this)));
+        new Failing{salt: salt}(Actor(address(0)));
+    }
+
+    // A run that `vm.assumeNoRevert` rejects sees other revert data.
+    function checkAssumedReverter(address account) public {
+        Actor actor = etched(account);
+        vm.assumeNoRevert(VmSafe.PotentialRevert(KNOWN, false, "failed"));
+        (, bytes memory data) = address(actor).call(abi.encodeCall(Actor.fail, ()));
+        assert(keccak256(data) == keccak256(abi.encodeWithSignature("Error(string)", "failed")));
+    }
+
+    function checkAssumedReverterFixedLater(address account) public {
+        Actor other = new Actor();
+        Actor actor = etched(account);
+        vm.assumeNoRevert(VmSafe.PotentialRevert(KNOWN, false, "failed"));
+        try new Failing(actor) {} catch {}
+        vm.assume(account == KNOWN);
+        (, bytes memory data) = address(other).call(abi.encodeCall(Actor.fail, ()));
+        assert(keccak256(data) == keccak256(abi.encodeWithSignature("Error(string)", "failed")));
+    }
+
+    function deployFailing(Actor actor) external {
+        vm.expectRevert(KNOWN);
+        vm.deployCode("SymbolicActor.t.sol:Failing", abi.encode(actor));
+    }
+
+    function checkReverterMessage(address account) public {
+        Actor actor = etched(account);
+        try this.deployFailing(actor) {} catch (bytes memory data) {
+            string memory message = string.concat(
+                "Reverter != expected reverter: ", vm.toString(address(1 << 20)), " != ", vm.toString(KNOWN)
+            );
+            assert(keccak256(data) != keccak256(abi.encodeWithSignature("CheatcodeError(string)", message)));
+        }
+    }
+
+    function checkExpectedDeployer(address account) public {
+        Actor actor = etched(account);
+        vm.expectCreate(type(Child).runtimeCode, account);
+        actor.create();
+    }
+
+    function checkExpectedCreatedDeployer(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectCreate2(type(Child).runtimeCode, address(actor));
+        actor.create2();
+    }
+
+    // Each creation meets the expectation at one of the two addresses.
+    function checkExpectedEitherDeployer(address deployer) public {
+        Actor first = new Actor();
+        Actor second = new Actor();
+        vm.assume((deployer == address(first)) != (deployer == address(second)));
+        vm.expectCreate(type(Child).runtimeCode, deployer);
+        first.create();
+        second.create();
+        assert(deployer != address(first));
+    }
+
+    function checkAccesses(address account) public {
+        Actor actor = etched(account);
+        vm.record();
+        actor.value();
+        (bytes32[] memory reads,) = vm.accesses(account);
+        assert(reads.length == 1);
+        vm.assume(account == KNOWN);
+        (reads,) = vm.accesses(KNOWN);
+        assert(reads.length == 1);
+    }
+
+    function checkAccessesKnown(address account) public {
+        Actor actor = etched(account);
+        vm.record();
+        actor.value();
+        (bytes32[] memory reads,) = vm.accesses(KNOWN);
+        assert(reads.length == 0);
+    }
+
+    function checkLoadHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeLoads(KNOWN);
+        etched(account).value();
+        assert(observer.calls() == 0);
+    }
+
+    function checkStoreHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeStores(KNOWN);
+        etched(account).set();
+        assert(observer.calls() == 0);
+    }
+
+    function checkMappingStoreHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeValues(KNOWN);
+        etched(account).set();
+        assert(observer.calls() == 0);
+    }
+
+    // Neither a hook for stores nor one of another contract observes the load.
+    function checkUnobservedLoad(bytes32 salt) public {
+        Observer observer = new Observer();
+        observer.observeStores(predicted);
+        observer.observeLoads(address(new Actor()));
+        new Actor{salt: salt}().value();
+        assert(observer.calls() == 0);
+    }
+
+    function checkHookCallback(address account) public {
+        Actor actor = new Actor();
+        Actor other = new Actor();
+        etched(account);
+        vm.etch(account, type(Observer).runtimeCode);
+        Observer observer = Observer(account);
+        observer.observeLoads(address(actor));
+        observer.observeStores(address(actor));
+        observer.observeValues(address(other));
+        actor.value();
+        assert(observer.self() == account);
+        vm.assume(account == KNOWN);
+        actor.value();
+        actor.set();
+        other.set();
+        assert(observer.calls() == 4);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
+...
+Ran 27 tests for test/SymbolicActor.t.sol:SymbolicActor
+[PASS] checkAccesses(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x58f9aead0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAccessesKnown(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.assumeNoRevert match] checkAssumedReverter(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xb8a9ccdc0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAssumedReverterFixedLater(address) ([METRICS])
+[PASS] checkCreate(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: created address that may equal an account's address without a hashed preimage] checkCreate2Known(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x59c31a080000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkCreateKnown(address) ([METRICS])
+[PASS] checkCreatedEmitter(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode creator] checkDeployCodeKnown(address) ([METRICS])
+[PASS] checkExpectedCreatedDeployer(bytes32) ([METRICS])
+[PASS] checkExpectedCreatedReverter(bytes32) ([METRICS])
+[PASS] checkExpectedDeployer(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xd19b12aa0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkExpectedEitherDeployer(address) ([METRICS])
+[PASS] checkExpectedEmitter(address) ([METRICS])
+[PASS] checkExpectedReverter(address) ([METRICS])
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xd91f9d7e0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkForbiddenEmitter(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkForbiddenPredictedEmitter(bytes32) ([METRICS])
+[PASS] checkHookCallback(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkLoadHookKnown(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkMappingStoreHookKnown(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x51f616ae0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkRecordedEmitter(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
+[PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert mismatch data] checkReverterMessage(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkStoreHookKnown(address) ([METRICS])
+[PASS] checkUnobservedLoad(bytes32) ([METRICS])
+Suite result: FAILED. 11 passed; 16 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
 // fails with a reason that says so, while a `setUp` that fails without calling one keeps its
 // reason.
@@ -11341,7 +11796,7 @@ contract SymbolicHooksSinglePath is Test {
         assert(target.pingEmpty());
     }
 
-    // The created contract is assumed not to be at the target, whose address the run did not hash.
+    // The created contract is assumed not to be at the target, which another hash placed.
     function checkCreatedContractMeetsOwnHookOnly(bytes32 salt) public {
         MockCallbackTarget mockImpl = new MockCallbackTarget();
         address created = address(new Peer{salt: salt}());
@@ -11357,8 +11812,12 @@ contract SymbolicHooksSinglePath is Test {
 contract SymbolicStartPrankStatefulFollowup is Test {
     LazyPrankTarget target;
     Peer fundedPeer;
+    address saltedPeer;
 
     function setUp() public {
+        saltedPeer = vm.computeCreate2Address(
+            bytes32(uint256(5)), keccak256(type(Peer).creationCode), address(this)
+        );
         target = new LazyPrankTarget();
         fundedPeer = new Peer();
         vm.deal(address(fundedPeer), 5);
@@ -11552,6 +12011,14 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         assert(!ok);
     }
 
+    // Salt 5 puts the contract there, but the run does not know the input of a hash from `setUp`.
+    function checkCreatedContractReachesExpectCallOnComputedAddress(bytes32 salt) public {
+        address created = address(new Peer{salt: salt}());
+        vm.expectCall(saltedPeer, "", 0);
+        (bool ok,) = created.call("");
+        assert(!ok);
+    }
+
     function checkCountedExpectCallsOnOneAccountConflict(address first, address second) public {
         vm.expectCall(first, "", 0);
         vm.expectCall(second, "", 0);
@@ -11678,8 +12145,9 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 29 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: vm.expectCall: counted expected calls can only bet set once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedExpectCallsOnOneAccountConflict(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkCreatedContractReachesExpectCallOnComputedAddress(bytes32) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 3 times, but was called 2 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallsOnOneAccountAdd(address) ([METRICS])
@@ -11707,7 +12175,7 @@ Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnknownTargetBesideExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkUnknownTargetReachesMockFunction(address) ([METRICS])
 [FAIL: expected call to 0x00000000000000000000000000000000000A11cE with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrittenTargetReachesExpectCallOnUnknownAccount(address) ([METRICS])
-Suite result: FAILED. 3 passed; 25 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 26 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

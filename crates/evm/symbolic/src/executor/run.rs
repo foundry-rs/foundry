@@ -2,6 +2,9 @@ use super::*;
 use foundry_evm::executors::should_ignore_revert;
 use std::cmp::Reverse;
 
+/// How many nonces of each account the search for the contracts it created in setup tries.
+const MAX_SETUP_CREATE_NONCES: u64 = 1_000;
+
 impl SymbolicExecutor {
     /// Creates a symbolic executor from Foundry's symbolic configuration.
     ///
@@ -75,6 +78,25 @@ impl SymbolicExecutor {
             let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
             let input = input.collect::<Vec<_>>();
             keccak_word(&mut self.cx, input);
+        }
+        // Record also those of the contracts that setup created with CREATE, found by trying the
+        // nonces of each account, and of the default caller, the hash of a name, which created the
+        // test contract. Where the bounded search misses one, a comparison with it can end
+        // incomplete.
+        let caller = b"foundry default caller";
+        let preimage =
+            caller.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte))).collect();
+        self.cx.record_derived_address_preimage(keccak256(caller).into(), preimage);
+        let mut accounts = executor.account_addresses.clone();
+        accounts.sort_unstable();
+        for &creator in &accounts {
+            let nonce = executor.backend.basic(creator)?.map_or(0, |info| info.nonce);
+            for nonce in 0..nonce.min(MAX_SETUP_CREATE_NONCES) {
+                if accounts.binary_search(&creator.create(nonce)).is_ok() {
+                    let creator = SymExpr::constant(&mut self.cx, address_word(creator));
+                    create_hash_address_word(&mut self.cx, &creator, nonce);
+                }
+            }
         }
         self.solver.check_available()
     }

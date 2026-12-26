@@ -466,11 +466,6 @@ impl SymbolicExecutor {
             if let Some(idx) = matched {
                 let (addr_a, _) = unmatched_a.remove(idx);
                 state_b.world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
-                if let Some(logs) = &mut state_b.recorded_logs {
-                    for log in logs {
-                        log.remap_emitter(addr_b, addr_a);
-                    }
-                }
                 for call in &mut state_b.unknown_calls {
                     if call.caller == addr_b {
                         call.caller = addr_a;
@@ -654,9 +649,10 @@ impl SymbolicExecutor {
             }
             let (topics_a, len_a, data_a, emitter_a) = log_a.into_parts();
             let (topics_b, len_b, data_b, emitter_b) = log_b.into_parts();
-            if emitter_a != emitter_b || topics_a.len() != topics_b.len() {
+            if topics_a.len() != topics_b.len() {
                 return Ok(SymBoolExpr::constant(&mut self.cx, true));
             }
+            diffs.push(SymBoolExpr::eq(&mut self.cx, emitter_a, emitter_b).not(&mut self.cx));
             for (topic_a, topic_b) in topics_a.iter().zip(topics_b.iter()) {
                 let same = SymBoolExpr::eq(&mut self.cx, topic_a.clone(), topic_b.clone());
                 diffs.push(same.not(&mut self.cx));

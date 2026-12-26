@@ -573,11 +573,10 @@ impl SymbolicExecutor {
         let inherited_prank = state.callers();
         state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
         let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
-        if creator != state.address
-            && state.constrained_word(&mut self.cx, &creator_word).map(word_to_address)
-                != Some(creator)
+        // The address below derives from a concrete creator.
+        if state.constrained_word(&mut self.cx, &creator_word).map(word_to_address) != Some(creator)
         {
-            return Err(SymbolicError::Unsupported("symbolic vm.deployCode prank"));
+            return Err(SymbolicError::Unsupported("symbolic vm.deployCode creator"));
         }
         let initcode = if let Some(args) = constructor_args.as_concrete_slice() {
             SymCode::concrete(&mut self.cx, [artifact.as_slice(), args].concat())
@@ -694,10 +693,10 @@ impl SymbolicExecutor {
             // settles a `vm.expectRevert`, and the failed cheatcode call for an outer one.
             let failed_callee = match outcome.status {
                 CallStatus::Success => None,
-                CallStatus::Revert if rejected_runtime.is_none() => Some(created),
+                CallStatus::Revert if rejected_runtime.is_none() => Some(created_word.clone()),
                 _ if expects_revert => None,
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
-                    Some(CHEATCODE_ADDRESS)
+                    Some(SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS)))
                 }
             };
             // The status and data Forge matches against the expectation, when it can tell them.
@@ -714,7 +713,7 @@ impl SymbolicExecutor {
                 state,
                 &failure_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 None,
             );
             let joined = match joined? {
@@ -729,7 +728,8 @@ impl SymbolicExecutor {
                         return Err(SymbolicError::Unsupported(REASON));
                     }
                     let retdata = return_data.read_concrete(&mut self.cx, REASON)?.into();
-                    let reverter = expected.reverted_by(failed_callee, parent.first_failed_callee);
+                    let reverter = expected
+                        .reverted_by(failed_callee.as_ref(), parent.first_failed_callee.as_ref());
                     let no_contracts = None;
                     let known_contracts = executor
                         .cheatcodes
@@ -834,10 +834,11 @@ impl SymbolicExecutor {
                         // Like Forge, the failed cheatcode call is the reverter for
                         // `vm.assumeNoRevert` unless a call reverted earlier, also for an
                         // assumption this frame set.
-                        parent.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
+                        let vm = SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS));
+                        parent.first_reverted_callee.get_or_insert_with(|| vm.clone());
                         parent.reverter.get_or_insert(CHEATCODE_ADDRESS);
                         if let Some(assumption) = &mut parent.assume_no_revert_next_call {
-                            assumption.reverted_by.get_or_insert(CHEATCODE_ADDRESS);
+                            assumption.reverted_by.get_or_insert(vm);
                         }
                         parent.expected_revert.clone_from(&state.expected_revert);
                         // The constructor ran a frame deeper, so a revert of this frame can meet
@@ -871,11 +872,12 @@ impl SymbolicExecutor {
         if state.expected_creates.is_empty() {
             return Ok(vec![state]);
         }
+        let deployer = state.world.word_for_address(&mut self.cx, deployer);
         // An unrelated deployment may have symbolic immutable bytes in its runtime code.
         let conditions = state
             .expected_creates
             .iter()
-            .filter_map(|expected| expected.deployer_match_condition(&mut self.cx, deployer, kind))
+            .filter_map(|expected| expected.deployer_match_condition(&mut self.cx, &deployer, kind))
             .collect::<Vec<_>>();
         let condition = SymBoolExpr::or(&mut self.cx, conditions);
         let (_, match_sat) = self.constraints_with_condition(&state, condition)?;
@@ -887,7 +889,7 @@ impl SymbolicExecutor {
         for idx in 0..state.expected_creates.len() {
             let Some(condition) = state.expected_creates[idx].match_condition(
                 &mut self.cx,
-                deployer,
+                &deployer,
                 kind,
                 &bytecode,
             ) else {
@@ -1443,10 +1445,6 @@ impl SymbolicExecutor {
             return Ok(None);
         };
         let target = read_abi_word_arg(&mut self.cx, &state.memory, in_offset + 4, 0)?;
-        if target.as_const().is_some() {
-            return Ok(None);
-        }
-
         let addresses = record.addresses();
         if addresses.is_empty() {
             return Ok(None);
@@ -1455,7 +1453,8 @@ impl SymbolicExecutor {
         let mut branches = VecDeque::new();
         let mut matched_conditions = Vec::new();
         for address in addresses {
-            let condition = target.address_match_condition(&mut self.cx, address);
+            let account = state.world.word_for_address(&mut self.cx, address);
+            let condition = target.same_address_condition(&mut self.cx, &account);
             matched_conditions.push(condition.clone());
             if let Some(constraints) = self.constraints_for_condition(state, condition)? {
                 let mut branch = state.clone();
@@ -1495,17 +1494,14 @@ impl SymbolicExecutor {
             return Ok(accesses_return_data(&mut self.cx, None, Address::ZERO));
         };
 
-        if let Some(target) = target.as_const() {
-            return Ok(accesses_return_data(&mut self.cx, Some(&record), word_to_address(target)));
-        }
-
         let addresses = record.addresses();
         if addresses.is_empty() {
             return Ok(accesses_return_data(&mut self.cx, Some(&record), Address::ZERO));
         }
 
         for address in addresses {
-            let condition = target.address_match_condition(&mut self.cx, address);
+            let account = state.world.word_for_address(&mut self.cx, address);
+            let condition = target.same_address_condition(&mut self.cx, &account);
             let (match_constraints, match_sat) =
                 self.constraints_with_condition(state, condition.clone())?;
             let mismatch_condition = condition.not(&mut self.cx);
@@ -1795,7 +1791,7 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::ContinueData(if selector == getRecordedLogsCall::SELECTOR {
                     recorded_logs_return_data(&mut self.cx, logs)
                 } else {
-                    recorded_logs_json_return_data(&mut self.cx, logs)?
+                    recorded_logs_json_return_data(&mut self.cx, state, logs)?
                 }))
             }
             expectRevert_0Call::SELECTOR
@@ -1912,7 +1908,7 @@ impl SymbolicExecutor {
             | expectCall_5Call::SELECTOR
             | expectCallMinGas_0Call::SELECTOR
             | expectCallMinGas_1Call::SELECTOR => {
-                let callee = read_word(&mut self.cx, 0)?;
+                let callee = read_word(&mut self.cx, 0)?.address_operand(&mut self.cx);
                 let mut value = None;
                 let mut gas = None;
                 let mut data = None;
@@ -1990,7 +1986,7 @@ impl SymbolicExecutor {
                 let message =
                     if revert { "symbolic vm.mockCallRevert" } else { "symbolic vm.mockCall" };
                 let params = vm_params(selector);
-                let callee = read_word(&mut self.cx, 0)?;
+                let callee = read_word(&mut self.cx, 0)?.address_operand(&mut self.cx);
                 let value = (params[1] == DynSolType::Uint(256))
                     .then(|| read_concrete_word(&mut self.cx, 1, message))
                     .transpose()?;
@@ -2020,7 +2016,7 @@ impl SymbolicExecutor {
                 } else {
                     (None, 1, 2)
                 };
-                let callee = read_word(&mut self.cx, 0)?;
+                let callee = read_word(&mut self.cx, 0)?.address_operand(&mut self.cx);
                 let data = read_symbolic_bytes(
                     &mut self.cx,
                     data_idx,
