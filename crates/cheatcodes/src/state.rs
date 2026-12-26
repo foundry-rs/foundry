@@ -193,6 +193,44 @@ impl CheatcodesCore {
     pub fn mock_call_sequence_exhausted(&self, callee: Address) -> Option<bool> {
         self.mocked_calls.get(&callee).map(|mocks| mocks.values().any(|queue| queue.len() < 2))
     }
+
+    /// Returns whether earlier cheatcodes leave the next call alone. See
+    /// [`Cheatcodes::is_inert`](crate::Cheatcodes::is_inert).
+    pub(crate) fn is_inert(&self) -> bool {
+        let Self {
+            // Change how the next call executes.
+            mocked_calls,
+            mocked_functions,
+            expected_calls,
+            access_list,
+            intercept_next_create_call,
+            arbitrary_storage,
+            // Only record what executed, or are read only by cheatcodes that are not repeatable.
+            analysis: _,
+            labels: _,
+            test_context: _,
+            fs_commit: _,
+            serialized_jsons: _,
+            test_runner: _,
+            wallets: _,
+            private_key_signers: _,
+            record_symbolic_setup: _,
+            create2_deployments: _,
+            setup_keccak_preimages: _,
+            mapping_slots: _,
+            recorded_logs: _,
+            recorded_logs_generation: _,
+            // Fixed for all calls of an executor.
+            config: _,
+            symbolic_helper_revert: _,
+        } = self;
+        mocked_calls.is_empty()
+            && mocked_functions.is_empty()
+            && expected_calls.is_empty()
+            && access_list.is_none()
+            && !intercept_next_create_call
+            && arbitrary_storage.is_none()
+    }
 }
 
 /// Contains additional, test specific resources that should be kept for the duration of the test
@@ -206,13 +244,6 @@ pub struct TestContext {
 impl Clone for TestContext {
     fn clone(&self) -> Self {
         Default::default()
-    }
-}
-
-impl TestContext {
-    /// Clears the context.
-    pub fn clear(&mut self) {
-        self.opened_read_files.clear();
     }
 }
 

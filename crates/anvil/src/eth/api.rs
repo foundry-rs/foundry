@@ -553,6 +553,9 @@ impl<N: Network> EthApi<N> {
             )
             .into());
         }
+        // Mining replaces the base fee when it publishes a block. Under this lock no block is
+        // being mined, so the value applies to the next block.
+        let _mining = self.backend.lock_mining().await;
         self.backend.set_base_fee(basefee.saturating_to());
         // A lower base fee may make waiting transactions mineable.
         self.miner.retry_ready_transactions(Duration::ZERO);
@@ -1139,6 +1142,14 @@ impl<N: Network> EthApi<N> {
         Ok(self.net_listening)
     }
 
+    /// Returns the number of peers connected to the node, which is always zero.
+    ///
+    /// Handler for ETH RPC call: `net_peerCount`
+    pub fn net_peer_count(&self) -> Result<U64> {
+        rpc_info!("net_peerCount");
+        Ok(U64::ZERO)
+    }
+
     /// Returns the current gas price
     fn eth_gas_price(&self) -> Result<U256> {
         rpc_info!("eth_gasPrice");
@@ -1677,7 +1688,10 @@ impl<N: Network> EthApi<N> {
         let block_id = block_id.unwrap_or_default();
         let block_request = self.trace_block_request(block_id).await?;
         let fees = FeeDetails::for_call(&request)?;
-        self.backend.trace_call(request, fees, trace_types, block_request, block_id).await
+        self.on_blocking_task(|this| async move {
+            this.backend.trace_call(request, fees, trace_types, block_request, block_id).await
+        })
+        .await
     }
 
     /// Returns traces for the transaction hash via parity's tracing endpoint
@@ -1953,9 +1967,12 @@ impl EthApi<FoundryNetwork> {
         let pending_transaction = new_pending_transaction(transaction)?;
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
-        self.backend
-            .trace_raw_transaction(pending_transaction, trace_types, Some(block_request))
-            .await
+        self.on_blocking_task(|this| async move {
+            this.backend
+                .trace_raw_transaction(pending_transaction, trace_types, Some(block_request))
+                .await
+        })
+        .await
     }
 
     /// Increases the balance of an account.
@@ -2383,6 +2400,7 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthChainId(_) => self.eth_chain_id().to_rpc_result(),
             EthRequest::EthNetworkId(_) => self.network_id().to_rpc_result(),
             EthRequest::NetListening(_) => self.net_listening().to_rpc_result(),
+            EthRequest::NetPeerCount(_) => self.net_peer_count().to_rpc_result(),
             EthRequest::EthHashrate(()) => self.hashrate().to_rpc_result(),
             EthRequest::EthGasPrice(_) => self.eth_gas_price().to_rpc_result(),
             EthRequest::EthBaseFee(_) => self.base_fee().to_rpc_result(),
@@ -3917,29 +3935,35 @@ impl EthApi<FoundryNetwork> {
         }
 
         self.backend.prefetch_impersonated_configurable_accounts([request.from]).await;
-        self.backend
-            .with_database_at_and_context(Some(block_request), |state, block_env, monad_context| {
-                let mut cache_db = CacheDB::new(&*state);
-                if let Some(state_override) = state_override {
-                    apply_state_overrides(state_override, &mut cache_db)?;
-                }
+        self.on_blocking_task(|this| async move {
+            this.backend
+                .with_database_at_and_context(
+                    Some(block_request),
+                    |state, block_env, monad_context| {
+                        let mut cache_db = CacheDB::new(&*state);
+                        if let Some(state_override) = state_override {
+                            apply_state_overrides(state_override, &mut cache_db)?;
+                        }
 
-                let (exit, gas_used, access_list) =
-                    self.backend.build_access_list_with_state_and_context(
-                        &cache_db,
-                        typed_request,
-                        block_env,
-                        monad_context,
-                        deadline,
-                    )?;
+                        let (exit, gas_used, access_list) =
+                            this.backend.build_access_list_with_state_and_context(
+                                &cache_db,
+                                typed_request,
+                                block_env,
+                                monad_context,
+                                deadline,
+                            )?;
 
-                Ok(AccessListResult {
-                    access_list,
-                    gas_used: U256::from(gas_used),
-                    error: execution_error(exit),
-                })
-            })
-            .await
+                        Ok(AccessListResult {
+                            access_list,
+                            gas_used: U256::from(gas_used),
+                            error: execution_error(exit),
+                        })
+                    },
+                )
+                .await
+        })
+        .await
     }
 
     /// Estimate gas needed for execution of given contract.
@@ -4178,6 +4202,10 @@ impl EthApi<FoundryNetwork> {
             self.backend.convert_block_number_at(filter.block_option.get_to_block().copied(), best);
         if to_block > best {
             return Err(BlockchainError::BlockOutOfRange(best, to_block));
+        }
+        if filter.block_option.get_to_block().is_some_and(BlockNumber::is_pending) {
+            let transactions = self.pool.ready_transactions().collect();
+            return self.backend.logs_with_pending_block(filter, transactions).await;
         }
         self.backend.logs(filter).await
     }
@@ -4470,7 +4498,10 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("debug_traceCall");
         let block_request = self.block_request(block_number).await?;
         let fees = FeeDetails::for_call(&request)?;
-        self.backend.call_with_tracing(request, fees, Some(block_request), opts).await
+        self.on_blocking_task(|this| async move {
+            this.backend.call_with_tracing(request, fees, Some(block_request), opts).await
+        })
+        .await
     }
 
     /// Traces calls sequentially on top of the same block.
@@ -4484,7 +4515,10 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("trace_callMany");
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
-        self.backend.trace_call_many(calls, Some(block_request)).await
+        self.on_blocking_task(|this| async move {
+            this.backend.trace_call_many(calls, Some(block_request)).await
+        })
+        .await
     }
 }
 

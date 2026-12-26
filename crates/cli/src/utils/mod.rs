@@ -1,8 +1,15 @@
 use alloy_json_abi::JsonAbi;
 use alloy_primitives::{Address, U256, init_keccak_cache, map::HashMap};
-use alloy_provider::{Network, Provider, RootProvider, network::AnyNetwork};
+use alloy_provider::{
+    Network, Provider, RootProvider, network::AnyNetwork, transport::TransportError,
+};
 use eyre::{ContextCompat, Result, WrapErr};
-use foundry_common::{provider::ProviderBuilder, shell, tempo::active_tempo_hardfork};
+use foundry_common::{
+    FoundryTransactionBuilder,
+    provider::ProviderBuilder,
+    shell,
+    tempo::{active_tempo_hardfork, estimate_sponsored_gas},
+};
 use foundry_config::{Chain, Config};
 use foundry_evm::hardforks::{FoundryHardfork, TempoHardfork};
 use itertools::Itertools;
@@ -92,8 +99,6 @@ fn apply_capped_gas_estimate_multiplier(
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
 /// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
-///
-/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,
@@ -110,6 +115,36 @@ pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
         return Some(resolved.into());
     }
     active_tempo_hardfork(provider).await.ok().map(Into::into)
+}
+
+/// Estimates the gas of `request` and returns it with the hardfork that caps its margin, see
+/// [`gas_cap_hardfork`], for [`apply_gas_estimate_multiplier`].
+///
+/// A transaction a Tempo fee payer signs afterwards, when `sponsored`, is estimated for the fee
+/// token `sponsor` pays with, when known, see [`estimate_sponsored_gas`]. Otherwise the estimate
+/// and the hardfork are read concurrently, and a failed estimate returns without the hardfork.
+pub async fn estimate_gas_and_cap_hardfork<N: Network, P: Provider<N>>(
+    provider: &P,
+    request: N::TransactionRequest,
+    chain_id: Option<u64>,
+    multiplier: Option<u64>,
+    sponsored: bool,
+    sponsor: Option<Address>,
+) -> Result<(u64, Option<FoundryHardfork>), TransportError>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    if sponsored {
+        // The sponsored estimate reads the hardfork, which the cap reuses.
+        let (estimated, resolved) =
+            estimate_sponsored_gas(provider, request, sponsor, None).await?;
+        Ok((estimated, gas_cap_hardfork(provider, chain_id, multiplier, resolved).await))
+    } else {
+        let estimate = async { provider.estimate_gas(request).await };
+        let cap_hardfork =
+            async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
+        tokio::try_join!(estimate, cap_hardfork)
+    }
 }
 
 fn unix_timestamp() -> u64 {

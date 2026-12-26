@@ -997,6 +997,38 @@ Warning: Contract code is empty
 "#]]);
 }
 
+// The empty code check must read the code at the block of the call.
+#[casttest]
+async fn cast_call_checks_code_at_call_block(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    let target = "0x00000000000000000000000000000000000000c0";
+
+    // The target has code at block 1, but not at block 0. Runtime: STOP.
+    api.mine_one().await.unwrap();
+    api.anvil_set_code(target.parse().unwrap(), bytes!("0x00")).await.unwrap();
+
+    cmd.args(["call", target, "--block", "0", "--rpc-url", &endpoint])
+        .assert_success()
+        .stdout_eq(str![[r#"
+0x
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: Contract code is empty
+
+"#]]);
+
+    cmd.cast_fuse()
+        .args(["call", target, "--rpc-url", &endpoint])
+        .assert_success()
+        .stdout_eq(str![[r#"
+0x
+
+"#]])
+        .stderr_eq(str![""]);
+}
+
 // tests that cast call properly applies state diff override
 // <https://github.com/foundry-rs/foundry/issues/10930>
 #[casttest]

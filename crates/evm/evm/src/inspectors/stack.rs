@@ -1645,6 +1645,14 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.in_isolation_context = false;
             cheats.isolation_env = None;
             cheats.root_call_target = root_call_target;
+            // The running transaction only loads what is still warm of the nested one, so not the
+            // slots that only reverted calls accessed.
+            cheats.unrepeatable |= executed.as_ref().map_or(true, |executed| {
+                executed
+                    .pending_state
+                    .account_changes()
+                    .any(|account| account.storage.slots.values().any(|slot| !slot.is_warm))
+            });
         }
 
         // Other errors, such as a nonce overflow, also reject transactions without value. Custom
@@ -2477,6 +2485,10 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         if let Some(outcome) =
             handle_hyperevm_read_precompile::<FEN>(interp, message, self.backend.backend())
         {
+            // The endpoint answers from its latest state, and is asked again after a rejection.
+            if let Some(cheats) = self.cheatcodes.as_deref_mut() {
+                cheats.unrepeatable = true;
+            }
             return Some(outcome);
         }
 

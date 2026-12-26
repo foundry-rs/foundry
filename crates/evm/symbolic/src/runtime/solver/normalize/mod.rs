@@ -901,19 +901,10 @@ impl ConstraintContext {
                 let bound = context.signed_upper_bounds.entry(value.clone()).or_insert(max);
                 *bound = (*bound).min(max);
             }
-            let (small, large) = match fact.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
-                    context.strict_order_facts.insert((left.clone(), right.clone()));
-                    (left, right)
-                }
-                SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => (left, right),
-                SymBoolExprKind::Not(inner)
-                    if let SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) = inner.kind() =>
-                {
-                    (right, left)
-                }
-                _ => continue,
-            };
+            let Some((small, large, strict)) = literal_order(fact) else { continue };
+            if strict {
+                context.strict_order_facts.insert((small.clone(), large.clone()));
+            }
             context.order_facts.entry(small.clone()).or_default().push(large.clone());
         }
         // A bounded number of rounds closes ordinary order chains. Relational propagation keeps
@@ -1971,16 +1962,10 @@ impl ConstraintContext {
     /// large`. Unlike [`Self::asserted_upper_bounds`], this ignores the closure over order chains,
     /// which a comparison being rewritten may take part in.
     fn literally_asserts_at_most(&self, small: &SymExpr, large: &SymExpr) -> bool {
-        self.facts.iter().any(|fact| match fact.kind() {
-            SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => {
-                left == small && right == large
-            }
-            SymBoolExprKind::Not(inner) => matches!(
-                inner.kind(),
-                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) if left == large && right == small
-            ),
-            _ => false,
-        })
+        self.facts
+            .iter()
+            .filter_map(literal_order)
+            .any(|(left, right, _)| left == small && right == large)
     }
 
     /// Orders the subtrahend and the other operand of `a - b < c`, `c < a - b`, and their `<=`
@@ -2396,6 +2381,20 @@ fn signed_non_negative_lower_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr
             SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => {
                 right.as_const().filter(|bound| *bound <= SIGNED_MAX).map(|bound| (left, bound))
             }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns the smaller and larger side of a literal `a < b`, `a <= b`, or `!(b < a)` fact, and
+/// whether it is strict. Other forms, such as the strict `!(b <= a)`, are not matched.
+fn literal_order(fact: &SymBoolExpr) -> Option<(&SymExpr, &SymExpr, bool)> {
+    match fact.kind() {
+        SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => Some((left, right, true)),
+        SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => Some((left, right, false)),
+        SymBoolExprKind::Not(inner) => match inner.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => Some((right, left, false)),
             _ => None,
         },
         _ => None,

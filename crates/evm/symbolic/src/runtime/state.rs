@@ -361,13 +361,7 @@ fn asserted_order(cond: &SymBoolExpr, holds: bool) -> Option<(&SymExpr, &SymExpr
 
 fn masked_eq_pair<'a>(expr: &'a SymExpr, candidate: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
     let SymExprKind::BinOp(SymBinOp::And, left, right) = candidate.kind() else { return None };
-    if left == expr {
-        right.as_const().map(|mask| (expr, mask))
-    } else if right == expr {
-        left.as_const().map(|mask| (expr, mask))
-    } else {
-        None
-    }
+    if left == expr { right.as_const().map(|mask| (expr, mask)) } else { None }
 }
 
 fn collect_forced_vars(
@@ -1901,8 +1895,8 @@ impl PathState {
                     }
                 }
             }
-            // The word names its own representative, a real account such as the default sender,
-            // so the state written on it is already where it belongs.
+            // The word names its own representative, a real account such as one a CREATE2
+            // collided with, so the state written on it is already where it belongs.
             if account == representative {
                 self.world.settle_symbolic_address(&word, representative, Some(representative));
                 continue;
