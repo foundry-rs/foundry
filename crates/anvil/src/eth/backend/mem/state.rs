@@ -50,6 +50,41 @@ pub(crate) fn record_dirty_changes(
     }
 }
 
+/// Marks the accounts and storage slots of `accounts` that differ from `previous`.
+pub(crate) fn record_dirty_diff(
+    dirty: &mut AddressMap<DirtyAccount>,
+    accounts: &AddressMap<DbAccount>,
+    previous: &AddressMap<DbAccount>,
+) {
+    // Removed accounts can return before the caches are used again, without their old storage.
+    for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
+        dirty.entry(*address).or_default().reset_storage = true;
+    }
+    for (address, account) in accounts {
+        // New and recreated accounts have no storage left to update.
+        let Some(previous) = previous.get(address).filter(|previous| {
+            previous.account_state != AccountState::NotExisting
+                || account.account_state == AccountState::NotExisting
+        }) else {
+            dirty.entry(*address).or_default().reset_storage = true;
+            continue;
+        };
+        if previous.account_state != account.account_state || previous.info != account.info {
+            dirty.entry(*address).or_default();
+        }
+        for (slot, value) in &account.storage {
+            if previous.storage.get(slot) != Some(value) {
+                dirty.entry(*address).or_default().storage.insert(*slot);
+            }
+        }
+        for slot in previous.storage.keys() {
+            if !account.storage.contains_key(slot) {
+                dirty.entry(*address).or_default().storage.insert(*slot);
+            }
+        }
+    }
+}
+
 impl StateRootCache {
     /// Records changes that will be committed to the database.
     pub fn record_changes(&mut self, changes: &BlockStateAccumulator) {
@@ -113,34 +148,7 @@ impl StateRootCache {
         accounts: &AddressMap<DbAccount>,
         previous: &AddressMap<DbAccount>,
     ) {
-        for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
-            self.record_account(*address);
-        }
-        for (address, account) in accounts {
-            // New and recreated accounts have no storage trie left to update.
-            let Some(previous) = previous
-                .get(address)
-                .filter(|previous| previous.account_state != AccountState::NotExisting)
-            else {
-                if account.account_state != AccountState::NotExisting {
-                    self.dirty.entry(*address).or_default().reset_storage = true;
-                }
-                continue;
-            };
-            if previous.account_state != account.account_state || previous.info != account.info {
-                self.record_account(*address);
-            }
-            for (slot, value) in &account.storage {
-                if previous.storage.get(slot) != Some(value) {
-                    self.record_storage(*address, *slot);
-                }
-            }
-            for slot in previous.storage.keys() {
-                if !account.storage.contains_key(slot) {
-                    self.record_storage(*address, *slot);
-                }
-            }
-        }
+        record_dirty_diff(&mut self.dirty, accounts, previous);
     }
 
     /// Invalidates the trie after wholesale database replacement or clearing.
