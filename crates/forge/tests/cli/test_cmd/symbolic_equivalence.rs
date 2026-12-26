@@ -610,6 +610,17 @@ fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
 }
 
 #[forgetest]
+fn equivalence_loop_bound_ignores_constant_loops(prj: _, cmd: _) {
+    prj.update_config(|config| config.symbolic.loop_bound = Some(1));
+
+    // Stops if `calldataload(4)` is zero. Otherwise, counts down from three and then returns the
+    // word plus one or, in the other code, the word or'ed with one.
+    let [add_one, or_one] = ["01", "17"]
+        .map(|op| format!("0x60043580600857005b60035b6001900380600b57506001{op}60005260206000f3"));
+    not_equivalent(&mut cmd, &add_one, &or_one, &[]);
+}
+
+#[forgetest]
 fn equivalence_compares_inputs_beside_an_endless_path(cmd: _) {
     // For x = calldataload(0), both loop forever if x == 1 and otherwise return x == 7 vs 0.
     let seven = "0x5f35806001146012576007145f5260205ff35b601256";
