@@ -780,6 +780,27 @@ An invariant predicate or `afterInvariant` that reads `tx.origin` or calls
 `vm.readCallers` counts too, since Forge can give it the origin of an earlier
 handler call that left a prank active.
 
+A call to an account with an EIP-7702 delegation runs the code of the delegate
+with the address and storage of the account, as a nested call does. A delegate
+that the path does not fix makes the run incomplete.
+
+Mocks and `vm.expectCall` also apply to the call of a handler, a predicate, or
+`afterInvariant` itself, and to that of a stateless test. If a precompile runs
+for such a call, that path ends, and the run is incomplete unless another path
+has a counterexample.
+
+A `vm.expectRevert` that is still pending when a call of the sequence ends is
+settled as in Forge. A revert or halt that meets it counts as a success without
+effects, and a repeat count that is left stays pending for the next call.
+Otherwise the expectation ends with the call, unless `vm.assumeNoRevert` handled
+the revert. Unmet `vm.expectCall`, `vm.expectCreate`, and `vm.expectEmit`
+expectations stay pending for the next call. A handler call that returns with an
+unmet expectation counts as reverted, but its writes stay. One that itself ends
+in `INVALID`, the failed `assert` of Solidity before 0.8, fails an assertion
+unless an expectation is still pending. An unmet expectation fails the next
+check of an invariant, which Forge makes after a reverted call only with
+`afterInvariant` or a `check_interval` other than 1.
+
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its
 condition. If the assumption could reject a reachable state, symbolic execution

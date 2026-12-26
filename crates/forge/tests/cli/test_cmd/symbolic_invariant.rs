@@ -3170,6 +3170,211 @@ Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 "#]]);
 }
 
+// A handler call to an account with an EIP-7702 delegation runs the code of the delegate with the
+// address and storage of the account, as a nested call does.
+#[forgetest_init]
+fn symbolic_invariant_runs_delegated_target(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantDelegatedTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract DelegatedCounter {
+    address immutable self = address(this);
+    uint256 public count;
+
+    function bump(uint256 key) external {
+        uint256 size;
+        assembly {
+            size := codesize()
+        }
+        bool delegated = address(this) != self && address(this).code.length == 23;
+        if (key == 7 && delegated && size == self.code.length) count++;
+    }
+}
+
+contract SymbolicInvariantDelegatedTarget is Test {
+    DelegatedCounter account = DelegatedCounter(address(0xB0B));
+
+    function setUp() public {
+        address delegate = address(new DelegatedCounter());
+        vm.etch(address(account), abi.encodePacked(hex"ef0100", delegate));
+        string[] memory artifacts = new string[](1);
+        artifacts[0] = "DelegatedCounter";
+        targetInterface(FuzzInterface({addr: address(account), artifacts: artifacts}));
+        targetContract(address(account));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_countZero() public view {
+        assertEq(account.count(), 0);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_countZero", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+// Mocks and `vm.expectCall` also apply to the call of a handler, a predicate, `afterInvariant` or a
+// stateless test itself.
+#[forgetest_init]
+fn symbolic_root_calls_apply_mocks(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicRootCallMocks.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MockedTarget {
+    uint256 public value;
+    uint256 public ticks;
+    bool public redirected;
+
+    function set(uint256 x) external {
+        value = x;
+    }
+
+    function tick() external returns (uint256) {
+        ticks++;
+        return 0;
+    }
+
+    function redirect() external virtual {}
+}
+
+contract MockedTargetImpl is MockedTarget {
+    function redirect() external override {
+        redirected = true;
+    }
+}
+
+contract SymbolicRootCallMocks is Test {
+    MockedTarget target = new MockedTarget();
+    uint256 reads;
+    uint256 read;
+
+    function setUp() public {
+        targetContract(address(target));
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = this.readTick.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+        targetSender(address(0x1234));
+
+        vm.mockCall(address(target), abi.encodeCall(MockedTarget.set, (5)), "");
+        vm.mockFunction(address(target), address(new MockedTargetImpl()), abi.encodeCall(MockedTarget.redirect, ()));
+        bytes[] memory ticks = new bytes[](2);
+        (ticks[0], ticks[1]) = (abi.encode(1), abi.encode(2));
+        vm.mockCalls(address(target), abi.encodeCall(MockedTarget.tick, ()), ticks);
+        vm.mockCallRevert(address(this), abi.encodeCall(this.invariant_reverted, ()), "");
+        bytes memory panic = abi.encodeWithSignature("Panic(uint256)", 1);
+        vm.mockCallRevert(address(this), abi.encodePacked(this.checkPanicked.selector), panic);
+        vm.expectCall(address(this), abi.encodeCall(this.invariant_counted, ()), 0);
+    }
+
+    function readTick() external {
+        reads++;
+        read = target.tick();
+    }
+
+    function invariant_mocked() public view {
+        assertNotEq(target.value(), 5);
+        assertEq(target.ticks(), 0);
+    }
+
+    function invariant_redirected() public view {
+        assertFalse(target.redirected());
+    }
+
+    function invariant_queued() public view {
+        assertTrue(reads != 1 || read == 1);
+    }
+
+    function invariant_reverted() public pure {}
+
+    function invariant_counted() public pure {}
+
+    function checkPanicked(uint256) public pure {}
+}
+
+contract SymbolicAfterInvariantMock is Test {
+    function setUp() public {
+        targetContract(address(new MockedTarget()));
+        targetSender(address(0x1234));
+        vm.mockCallRevert(address(this), abi.encodeCall(this.afterInvariant, ()), "");
+        // No call can match this expectation, so none needs its gas.
+        vm.expectCallMinGas(address(0x1234), 0, 1, "", 0);
+    }
+
+    function invariant_after() public pure {}
+
+    function afterInvariant() public pure {}
+}
+
+// The nested call exceeds the count, which reverts the handler and then the predicate.
+contract SymbolicExceededCount is Test {
+    MockedTarget target = new MockedTarget();
+
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(0x1234));
+        vm.expectCall(address(target), abi.encodeCall(MockedTarget.tick, ()), 0);
+    }
+
+    function exceed() external {
+        target.tick();
+    }
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_exceeded() public pure {}
+}
+
+// The mock runs a precompile, which rejects the input.
+contract SymbolicPrecompileMock is Test {
+    function setUp() public {
+        address target = address(new MockedTarget());
+        targetContract(target);
+        targetSender(address(0x1234));
+        vm.mockFunction(target, address(9), abi.encodeCall(MockedTarget.redirect, ()));
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_precompile() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(["test", "--symbolic", "--json"]).assert_failure().get_output().stdout.clone();
+    for (signature, status, replay) in [
+        ("invariant_redirected()", "fail_counterexample", "confirmed"),
+        ("invariant_mocked()", "pass", "not_required"),
+        ("invariant_queued()", "fail_counterexample", "confirmed"),
+        ("invariant_reverted()", "fail_counterexample", "confirmed"),
+        ("invariant_counted()", "fail_counterexample", "confirmed"),
+        ("invariant_after()", "fail_counterexample", "confirmed"),
+        ("invariant_exceeded()", "fail_counterexample", "confirmed"),
+        ("invariant_precompile()", "incomplete", "not_required"),
+        ("checkPanicked(uint256)", "fail_counterexample", "confirmed"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], status, "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], replay, "{signature}: {result}");
+    }
+}
+
 #[forgetest_init]
 fn symbolic_predicate_assumptions_report_incomplete(prj: _, cmd: _) {
     prj.update_config(|config| {
@@ -3653,6 +3858,231 @@ contract SymbolicHandlerUnmetExpectRevert is Test {
 }
 "#]],
     );
+}
+
+// As in Forge's invariant campaign, a pending `vm.expectRevert` is settled when a call of the
+// sequence ends, also by a revert or a halt, and `vm.assumeNoRevert` ends with the call. Other
+// unmet expectations stay pending for the next call.
+#[forgetest_init]
+fn symbolic_invariant_settles_pending_expectations(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicPendingExpectations.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PendingCallee {
+    function fails() external pure returns (uint256) {
+        revert();
+    }
+}
+
+abstract contract PendingBase is Test {
+    event Ping();
+
+    PendingCallee callee = new PendingCallee();
+    bool reached;
+
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(0x1234));
+    }
+
+    // The block number that `leave` sets survives its revert. The caught revert would meet an
+    // expectation that is still pending.
+    function go() external virtual {
+        if (block.number == 42) {
+            try callee.fails() {} catch { reached = true; }
+        }
+    }
+
+    // The caught reverts meet an expectation that is still pending, which else fails this check.
+    function check() internal view {
+        try callee.fails() {} catch {}
+        try callee.fails() {} catch {}
+        assertFalse(reached);
+    }
+}
+
+// The revert does not meet the expectation, which ends with it.
+contract DroppedExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert(uint64(2));
+        revert();
+    }
+
+    function invariant_dropped() public view {
+        check();
+    }
+}
+
+// The revert is the second of three expected ones.
+contract KeptExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert(uint64(3));
+        callee.fails();
+        revert();
+    }
+
+    function go() external override {
+        if (block.number == 42) {
+            callee.fails();
+            reached = true;
+        }
+    }
+
+    function invariant_kept() public view {
+        check();
+    }
+}
+
+// A revert that meets the expectation is a success without effects, also in a predicate.
+contract MetExpectation is PendingBase {
+    function leave() external {
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        reached = true;
+        revert();
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_met() public {
+        assertFalse(reached);
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        revert();
+    }
+
+    function afterInvariant() public {
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        revert();
+    }
+}
+
+// Only one value meets the expectation and leaves a count, which fails the invariant.
+contract AmbiguousExpectation is PendingBase {
+    error Reason(uint256);
+
+    function leave(uint256 x) external {
+        vm.expectRevert(abi.encodeWithSelector(Reason.selector, 1), uint64(3));
+        this.failWith(1);
+        failWith(x);
+    }
+
+    function failWith(uint256 x) public pure {
+        revert Reason(x);
+    }
+
+    function invariant_ambiguous() public pure {}
+}
+
+// A call that returns without meeting the expectation reverts, but Forge keeps its writes.
+contract ReturnedExpectation is PendingBase {
+    function leave() external {
+        vm.expectRevert();
+        reached = true;
+    }
+
+    function invariant_returned() public view {
+        assertFalse(reached);
+    }
+}
+
+contract RejectedAssumption is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert();
+        vm.assume(false);
+    }
+
+    function invariant_rejected() public view {
+        check();
+    }
+}
+
+// An `INVALID` fails an assertion only without a pending expectation.
+contract HaltedExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert();
+        assembly { invalid() }
+    }
+
+    function go() external override {
+        if (block.number == 42) assembly { invalid() }
+    }
+
+    function invariant_halted() public view {
+        check();
+    }
+}
+
+contract EndedAssumption is PendingBase {
+    function leave() external {
+        if (!reached) vm.assumeNoRevert();
+        reached = true;
+    }
+
+    function go() external override {
+        if (reached) callee.fails();
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_ended() public pure {}
+}
+
+contract UnmetEmit is PendingBase {
+    function leave() external {
+        vm.expectEmit();
+        emit Ping();
+        revert();
+    }
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_unmet() public pure {}
+}
+
+// Unlike a revert, an exceptional halt ends an expectation that no log is emitted.
+contract HaltedEmit is PendingBase {
+    function leave() external {
+        vm.expectEmit(address(this), 0);
+        emit Ping();
+        assembly { returndatacopy(0, 0, 1000) }
+    }
+
+    /// forge-config: default.invariant.check_interval = 2
+    function invariant_haltedEmit() public {
+        emit Ping();
+    }
+}
+"#,
+    );
+
+    let output =
+        cmd.args(["test", "--symbolic", "--json"]).assert_failure().get_output().stdout.clone();
+    for (signature, status, replay) in [
+        ("invariant_dropped()", "fail_counterexample", "confirmed"),
+        ("invariant_kept()", "fail_counterexample", "confirmed"),
+        ("invariant_met()", "pass", "not_required"),
+        ("invariant_ambiguous()", "incomplete", "not_required"),
+        ("invariant_returned()", "fail_counterexample", "confirmed"),
+        ("invariant_rejected()", "fail_counterexample", "confirmed"),
+        ("invariant_halted()", "fail_counterexample", "confirmed"),
+        ("invariant_ended()", "fail_counterexample", "confirmed"),
+        ("invariant_unmet()", "fail_counterexample", "confirmed"),
+        ("invariant_haltedEmit()", "pass", "not_required"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], status, "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], replay, "{signature}: {result}");
+    }
 }
 
 #[forgetest_init]

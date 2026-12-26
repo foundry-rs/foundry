@@ -622,7 +622,7 @@ impl SymbolicExecutor {
             root.apply_executor_env(&mut self.cx, &input.executor)?;
             root.world.set_storage_layout(self.config.storage_layout);
             root.world.clear_transaction_scoped_state(&mut self.cx, &input.executor);
-            roots.push(root);
+            roots.extend(self.apply_root_call_hooks(&input.executor, root)?);
         }
         order_roots_by_corpus_seed_count(&mut roots, self.config.exploration_order);
         let mut worklist = roots.into_iter().collect::<VecDeque<_>>();
@@ -661,6 +661,8 @@ impl SymbolicExecutor {
                 worklist_size = worklist.len(),
                 "exploring symbolic path"
             );
+            let mocked_code = state.mocked_code.clone();
+            let code = mocked_code.as_ref().unwrap_or(&code);
 
             loop {
                 self.check_timeout()?;
@@ -677,12 +679,15 @@ impl SymbolicExecutor {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
                         self.bounded_step(
                             &input.executor,
-                            &code,
+                            code,
                             &mut state,
                             &mut worklist,
                             *completed_paths,
                             op,
                         )?
+                    }
+                    None if state.mock_reverts => {
+                        self.classify_revert(&input.executor, &mut state)?
                     }
                     None => StepOutcome::Halt,
                 };
@@ -753,7 +758,7 @@ impl SymbolicExecutor {
                         pending_skips.clear();
                         break;
                     }
-                    StepOutcome::Halt if state.expectations_satisfied() => {
+                    StepOutcome::Halt if state.settle_expectations() => {
                         let candidate = self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
                             input.function,
@@ -1234,6 +1239,7 @@ impl SymbolicExecutor {
                                     )?;
                                 }
 
+                                let failed = outcome.failed();
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
                                         return self.invariant_counterexample(
@@ -1244,7 +1250,7 @@ impl SymbolicExecutor {
                                         );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
-                                        if input.fail_on_revert {
+                                        if input.fail_on_revert && failed {
                                             return self.invariant_counterexample(
                                                 SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
@@ -1252,10 +1258,10 @@ impl SymbolicExecutor {
                                                 *completed_paths,
                                             );
                                         }
-                                        // A reverted top-level call cannot change persistent
-                                        // state, but it still consumes one invariant sequence
-                                        // step. Preserve the pre-call world together with the
-                                        // reverted branch constraints so end-only and periodic
+                                        // A top-level call that itself reverts cannot change
+                                        // persistent state, but it still consumes one invariant
+                                        // sequence step. Preserve the pre-call world together with
+                                        // the reverted branch constraints so end-only and periodic
                                         // invariant checks observe the same call schedule as the
                                         // concrete campaign.
                                         let mut reverted_state = sequence.state.clone();
@@ -1272,17 +1278,27 @@ impl SymbolicExecutor {
                                     }
                                     CallStatus::Success => outcome.state,
                                 };
-                                if symbolic_invariant_should_check(
-                                    steps.len(),
-                                    input.depth,
-                                    input.check_interval,
-                                ) {
+                                // With `check_interval = 1`, Forge checks no invariant after a
+                                // failed call. An expectation that the call left unmet would fail
+                                // the check.
+                                let after_invariant = after_invariant_for(steps.len());
+                                let skip_check = failed
+                                    && input.check_interval == 1
+                                    && after_invariant.is_none()
+                                    && !post_state.clone().settle_expectations();
+                                if !skip_check
+                                    && symbolic_invariant_should_check(
+                                        steps.len(),
+                                        input.depth,
+                                        input.check_interval,
+                                    )
+                                {
                                     let checks = self.execute_invariant_check(
                                         &input.executor,
                                         &post_state,
                                         input.invariant_address,
                                         input.invariant,
-                                        after_invariant_for(steps.len()),
+                                        after_invariant,
                                         completed_paths,
                                     )?;
                                     unchecked |= checks.is_empty();

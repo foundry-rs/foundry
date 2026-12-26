@@ -735,6 +735,14 @@ contract MockCall {
     }
 }
 
+contract MockFailed {
+    bool public failed;
+    function checkMockFailed(uint256) public {
+        failed = true;
+        cheats.mockCall(address(this), abi.encodeCall(this.failed, ()), abi.encode(false));
+    }
+}
+
 contract ExpectCall {
     function ping() external pure {}
     function failed() public view returns (bool) { this.ping(); return true; }
@@ -837,6 +845,7 @@ contract LegacyInvariant is Test {
         "ReadState",
         "RestoredState",
         "RolledBlock",
+        "MockFailed",
     ] {
         let result = check(name);
         assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{name}: {result}");
@@ -931,6 +940,7 @@ contract SymbolicLegacyForkBlockhash {
 // Solidity before 0.8 compiles a failed `assert` to `INVALID`. As in Forge's invariant campaign, a
 // handler call that itself ends in one breaks the invariant whatever `fail_on_revert` says, while
 // an `INVALID` in a callee, or one that leaves an expectation unmet, only reverts the handler call.
+// The campaign does not check the invariant then, so the expectation does not fail it either.
 #[forgetest_init]
 fn symbolic_invariant_handler_invalid_opcode(prj: _, cmd: _) {
     prj.update_config(|config| {

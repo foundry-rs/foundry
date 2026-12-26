@@ -1894,32 +1894,19 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");
-        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` settles on the
-        // test frame's revert, before the revert data is read as an assumption or a skip. A
-        // failed assertion that only set the fail slot fails the test first; one that reverted
-        // is the revert the expectation catches.
-        if state.root_calldata.is_some()
-            && !assumed
-            && let Some(expected) = state.expected_revert.take()
-        {
+        // Like Forge's `call_end` for the root call, a pending `vm.expectRevert` settles on the
+        // root frame's revert, before the revert data is read as an assumption, a skip or a failed
+        // assertion. A failed assertion that only set the fail slot fails the test first; one that
+        // reverted is the revert the expectation catches.
+        if !assumed && let Some(expected) = state.expected_revert.take() {
+            if state.root_calldata.is_none() {
+                self.settle_sequence_revert(executor, state, expected)?;
+                return Ok(StepOutcome::Revert);
+            }
             if state.assertion_failed && !executor.assertions_revert {
                 return Ok(StepOutcome::Failure);
             }
-            // Outside internal `expectRevert` mode, Forge requires the revert to come from a
-            // deeper call: "call didn't revert at a lower depth than cheatcode call depth".
-            if !executor.internal_expect_revert
-                && !expected.deeper_frame_ran()
-                && !expected.matched_any()
-            {
-                return Ok(StepOutcome::Failure);
-            }
-            // A revert of the test frame itself has the test contract as its reverter.
-            let callee = state.address_word.clone();
-            let first_failed_callee = state.first_failed_callee.clone();
-            let reverter =
-                expected.reverted_by(Some(&callee), first_failed_callee.as_ref().or(Some(&callee)));
-            let return_data = state.return_data.clone();
-            if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+            if !self.root_revert_matches(executor, state, &expected)? {
                 return Ok(StepOutcome::Failure);
             }
             // Like Forge's `call_end_hook`, which returns once the revert settles, the test call

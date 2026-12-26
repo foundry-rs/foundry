@@ -1313,7 +1313,10 @@ Ran 3 tests for test/CeloPrecompiles.t.sol:CeloPrecompiles
 // caller but the token.
 #[forgetest_init]
 fn symbolic_invariant_reports_network_precompile(prj: _, cmd: _) {
-    prj.update_config(|config| config.invariant.runs = 0);
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
     prj.add_test(
         "CeloInvariant.t.sol",
         r#"
@@ -1323,24 +1326,40 @@ interface ITransfer {
     function transfer(address from, address to, uint256 value) external;
 }
 
+contract Buggy {
+    bool public broken;
+
+    function breakIt(uint256 x) external {
+        if (x == 7) broken = true;
+    }
+}
+
 contract CeloInvariant is Test {
+    Buggy buggy = new Buggy();
+
     function setUp() public {
         string[] memory artifacts = new string[](1);
         artifacts[0] = "ITransfer";
         targetInterface(FuzzInterface(address(0xfd), artifacts));
+        targetContract(address(buggy));
         targetSender(address(1234));
     }
 
     /// forge-config: default.invariant.fail_on_revert = true
     function invariant_transferSucceeds() public {}
+
+    // The calls to the precompile do not hide the counterexample of another target.
+    function invariant_notBroken() public view {
+        assertFalse(buggy.broken());
+    }
 }
 "#,
     );
 
     let output = cmd
-        .args(symbolic_test_json("invariant_transferSucceeds"))
+        .args(symbolic_test_json("^invariant_"))
         .arg("--celo")
-        .assert_success()
+        .assert_failure()
         .get_output()
         .stdout
         .clone();
@@ -1350,6 +1369,9 @@ contract CeloInvariant is Test {
         "unsupported symbolic execution feature: network precompile not modeled",
         "{result}"
     );
+    let result = json_test_result(&output, "invariant_notBroken()");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
 // Base runs Ethereum's precompiles as well, and one for each token address, which it does not list.
