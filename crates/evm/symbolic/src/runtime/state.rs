@@ -5576,12 +5576,16 @@ impl SymbolicWorld {
     /// earlier read at a symbolic key has the symbol that a draw would get.
     pub(crate) fn mark_arbitrary_storage(&mut self, address: Address, overwrite: bool) -> bool {
         if self.may_have_arbitrary_storage(address)
-            || self.arbitrary_storage_copies.values().any(|source| *source == address)
             || self.symbolic_base_read_accounts.contains(&address)
             || self.cooled_slots
         {
             return false;
         }
+        self.insert_test_arbitrary_storage(address, overwrite);
+        true
+    }
+
+    fn insert_test_arbitrary_storage(&mut self, address: Address, overwrite: bool) {
         // Forge draws nothing for a slot that is still warm from an earlier access, except for an
         // `SLOAD` with `overwrite`. A write of this world already gives the slot its value.
         let warm = self
@@ -5598,11 +5602,6 @@ impl SymbolicWorld {
         for slot in warm {
             self.mark_untracked_slot(address, slot);
         }
-        self.insert_test_arbitrary_storage(address, overwrite);
-        true
-    }
-
-    fn insert_test_arbitrary_storage(&mut self, address: Address, overwrite: bool) {
         self.enable_arbitrary_storage(address, overwrite);
         let state = Arc::make_mut(&mut self.state);
         state.arbitrary_storage_test_accounts.insert(address);
@@ -5754,13 +5753,15 @@ impl SymbolicWorld {
                 self.record_replay_symbolic_storage_key(*symbol, *address, key);
             }
         }
+        // Slots that only the reverted call loaded are cold again, so Forge draws for them in
+        // storage that the call made arbitrary. Record their loads after its marks.
+        self.keep_concrete_slot_symbols_from(&other.state);
         // What a reverted call loaded as its own transaction does not count for this one.
         for (address, slot, transaction) in &other.loaded_slots {
             if transaction.is_none_or(|transaction| transaction == self.transaction) {
                 self.record_loaded_slot_by(*address, slot, *transaction);
             }
         }
-        self.keep_concrete_slot_symbols_from(&other.state);
         for (word, account) in &other.symbolic_code_accounts {
             self.record_symbolic_code_account(word.clone(), *account);
         }

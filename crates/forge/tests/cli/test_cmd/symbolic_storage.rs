@@ -3281,6 +3281,7 @@ interface Vm {
     function setArbitraryStorage(address target, bool overwrite) external;
     function snapshotState() external returns (uint256);
     function store(address target, bytes32 slot, bytes32 value) external;
+    function warmSlot(address target, bytes32 slot) external;
 }
 
 contract Counter {
@@ -3374,6 +3375,13 @@ contract SymbolicStorageMarkPass is SymbolicStorageMark {
         vm.setArbitraryStorage(address(counter));
         if (a == b) assert(counter.balances(a) == counter.balances(b));
     }
+
+    // `vm.warmSlot` does nothing for a slot that nothing loaded.
+    function checkUnloadedWarmSlot() public {
+        vm.warmSlot(address(counter), 0);
+        vm.setArbitraryStorage(address(counter), true);
+        assert(uint256(vm.load(address(counter), 0)) == counter.count());
+    }
 }
 
 contract SymbolicStorageMarkIncomplete is SymbolicStorageMark {
@@ -3412,6 +3420,20 @@ contract SymbolicStorageMarkIncomplete is SymbolicStorageMark {
         vm.setArbitraryStorage(address(counter), true);
         uint256 value = uint256(vm.load(address(counter), 0));
         assert(counter.count() == value);
+    }
+
+    // The slot stays warm when the call reverts, but without the value that the call wrote.
+    function checkWarmSlotAfterRevert() public {
+        counter.count();
+        try this.setMarkAndRevert() {} catch {}
+        uint256 value = uint256(vm.load(address(counter), 0));
+        assert(counter.count() == value);
+    }
+
+    function setMarkAndRevert() external {
+        counter.set(1);
+        vm.setArbitraryStorage(address(counter), true);
+        revert();
     }
 
     function checkWarmSlotOfNewContract() public {
@@ -3461,26 +3483,28 @@ Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkPass
+Ran 5 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkPass
 [PASS] checkEarlierStore(uint256) ([METRICS])
 [PASS] checkEarlierWrite(uint256) ([METRICS])
 [PASS] checkLaterWrite(uint256) ([METRICS])
 [PASS] checkOneValuePerSlot(address,address) ([METRICS])
-Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkUnloadedWarmSlot() ([METRICS])
+Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
     assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicStorageMarkIncomplete")))
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 6 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
+Ran 7 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkCooledSlot() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkReadBefore(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkRevertedReadBefore(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkSecondMark() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlot() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlotAfterRevert() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlotOfNewContract() ([METRICS])
-Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
