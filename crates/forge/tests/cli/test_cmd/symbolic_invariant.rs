@@ -1408,7 +1408,7 @@ Encountered 1 failing test in test/SymbolicRevertBranchInvariant.t.sol:SymbolicR
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -1901,7 +1901,7 @@ Encountered 2 failing tests in test/SymbolicSetupMappingStorageInvariant.t.sol:S
 
 Encountered a total of 2 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 2 failed tests
+Tip: Run `forge test --symbolic --rerun` to retry only the 2 failed tests
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -1922,7 +1922,7 @@ Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicH
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -1942,7 +1942,7 @@ Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicR
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -1965,7 +1965,7 @@ Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicS
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -1985,7 +1985,7 @@ Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicR
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -2006,7 +2006,7 @@ Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicC
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -2204,7 +2204,7 @@ Encountered 1 failing test in test/SymbolicInvariantHardArithmetic.t.sol:Symboli
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
@@ -2287,7 +2287,7 @@ Encountered 1 failing test in test/SymbolicOverlayCodeInvariant.t.sol:SymbolicOv
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 

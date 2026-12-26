@@ -16344,7 +16344,13 @@ contract SymbolicRerun {
 "#,
     );
 
-    cmd.args(["test", "--symbolic"]).assert_failure();
+    cmd.args(["test", "--symbolic"]).assert_failure().stdout_eq(str![[r#"
+...
+Encountered a total of 1 failing tests, 2 tests succeeded
+
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
+
+"#]]);
     assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--rerun"]))
         .failure()
         .stdout_eq(str![[r#"

@@ -3897,7 +3897,7 @@ Encountered 4 failing tests in test/BoundedCallOutputMload.t.sol:ShortReturnSoun
 
 Encountered a total of 4 failing tests, 2 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 4 failed tests
+Tip: Run `forge test --symbolic --rerun` to retry only the 4 failed tests
 
 "#]]);
 }
