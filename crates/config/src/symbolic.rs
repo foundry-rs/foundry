@@ -325,12 +325,13 @@ pub struct SymbolicConfig {
     /// Generated calldata larger than this, and symbolic-size data copies above it during
     /// execution, are unsupported and make the result incomplete.
     pub max_calldata_bytes: u32,
-    /// Whether a symbolic call target may be an address other than a known contract.
+    /// Whether a symbolic call target may always be an address other than a known contract.
     ///
     /// Concrete call targets, and symbolic targets constrained to known deployed contracts or
-    /// active precompiles, are always supported. By default, a symbolic target that may be any
-    /// other address makes the result incomplete. When enabled, that case is modeled as a
-    /// successful call to an empty account with no code, including the value transfer for `CALL`;
+    /// active precompiles, are always supported. A symbolic target that may be any other address
+    /// is modeled as a successful call to an empty account with no code. By default, it makes the
+    /// result incomplete if the call sends value, a fork is active, or the chain is an Arbitrum
+    /// chain. When enabled, it is modeled there as well, including the value transfer for `CALL`;
     /// arbitrary unknown code is still not modeled.
     pub symbolic_call_targets: bool,
     /// Whether to print each SMT-LIB query to standard error before invoking the solver.

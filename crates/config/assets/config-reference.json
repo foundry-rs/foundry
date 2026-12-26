@@ -2096,7 +2096,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_SYMBOLIC_CALL_TARGETS"
       ],
-      "description": "Whether a symbolic call target may be an address other than a known contract.\n\nConcrete call targets, and symbolic targets constrained to known deployed contracts or\nactive precompiles, are always supported. By default, a symbolic target that may be any\nother address makes the result incomplete. When enabled, that case is modeled as a\nsuccessful call to an empty account with no code, including the value transfer for `CALL`;\narbitrary unknown code is still not modeled."
+      "description": "Whether a symbolic call target may always be an address other than a known contract.\n\nConcrete call targets, and symbolic targets constrained to known deployed contracts or\nactive precompiles, are always supported. A symbolic target that may be any other address\nis modeled as a successful call to an empty account with no code. By default, it makes the\nresult incomplete if the call sends value, a fork is active, or the chain is an Arbitrum\nchain. When enabled, it is modeled there as well, including the value transfer for `CALL`;\narbitrary unknown code is still not modeled."
     },
     {
       "key": "symbolic.dump_smt",

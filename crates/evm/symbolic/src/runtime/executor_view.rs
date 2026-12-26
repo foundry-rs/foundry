@@ -6,6 +6,7 @@ use evm2::{
     interpreter::Message,
 };
 use foundry_common::contracts::ContractsByArtifact;
+use foundry_config::Chain;
 use foundry_evm::{
     core::{
         backend::Backend,
@@ -117,6 +118,8 @@ pub struct ExecutorView<'a> {
     /// BSC's `P256VERIFY` in `precompiles`, as [`bsc_p256`] describes it. No other precompile that
     /// is modeled depends on the chain or the time.
     pub(crate) bsc_p256: Option<Option<bool>>,
+    /// Whether calls run on an Arbitrum chain, where Forge itself answers calls to ArbSys.
+    pub(crate) arbitrum: bool,
     pub(crate) chain_id: u64,
     pub(crate) memory_limit: u64,
     /// Gas limit of the calls and deployments the executor runs.
@@ -243,6 +246,7 @@ impl<'a> ExecutorView<'a> {
             network_precompiles,
             unlisted_precompiles,
             bsc_p256: bsc_p256(evm_env.chain_id(), block.timestamp.saturating_to()),
+            arbitrum: Chain::from_id(evm_env.chain_id()).is_arbitrum(),
             chain_id: overrides
                 .and_then(|overrides| overrides.chain_id)
                 .unwrap_or(evm_env.chain_id()),
@@ -366,6 +370,17 @@ impl<'a> ExecutorView<'a> {
     /// pre-Spurious Dragon forks where the EVM imposed no code-size limit.
     pub(crate) fn max_symbolic_code_size(&self) -> Option<usize> {
         (self.spec_id >= SpecId::SPURIOUS_DRAGON).then(|| Version::new(self.spec_id).max_code_size)
+    }
+
+    /// Returns whether an account that the run does not know and that is no precompile is empty in
+    /// a concrete run. A fork may have code there, and Arbitrum has ArbSys. `chain_id` is the
+    /// path's chain ID, which `vm.chainId` changes for later calls.
+    pub(crate) fn unknown_accounts_are_empty(&self, chain_id: &SymExpr) -> bool {
+        self.active_fork_id.is_none()
+            && !self.arbitrum
+            && chain_id
+                .as_const()
+                .is_some_and(|chain_id| !Chain::from_id(chain_id.saturating_to()).is_arbitrum())
     }
 
     /// Returns the inputs of the 32- and 64-byte Keccak hashes setup computed, by hash.
