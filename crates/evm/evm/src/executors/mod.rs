@@ -679,10 +679,12 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         self.call_tx_with_init(evm_env, tx, ext, None, self.inspector().clone())
     }
 
-    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance inspectors.
+    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance and line coverage
+    /// inspectors.
     ///
-    /// The call collects no edge coverage, comparison operands, or dictionary values, so use it
-    /// for calls whose instrumentation output is discarded, such as invariant predicate checks.
+    /// The call collects no edge or line coverage, comparison operands, or dictionary values, so
+    /// use it for calls whose instrumentation output is discarded, such as invariant predicate
+    /// checks.
     pub fn call_raw_without_fuzz_instrumentation(
         &self,
         from: Address,
@@ -2942,6 +2944,24 @@ mod tests {
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
         assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+    }
+
+    #[test]
+    fn calls_without_fuzz_instrumentation_collect_no_line_coverage() {
+        let mut executor = eth_executor(
+            ExecutorBuilder::default()
+                .inspectors(|stack| stack.line_coverage(true))
+                .gas_limit(1 << 24),
+        );
+        let target = Address::repeat_byte(0x11);
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x00]))).unwrap();
+
+        let call = executor.call_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
+        assert_eq!(call.line_coverage.unwrap().len(), 1);
+        let call = executor
+            .call_raw_without_fuzz_instrumentation(CALLER, target, Bytes::new(), U256::ZERO)
+            .unwrap();
+        assert!(call.line_coverage.is_none());
     }
 
     #[test]
