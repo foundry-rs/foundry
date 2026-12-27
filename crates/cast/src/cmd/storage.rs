@@ -1644,4 +1644,24 @@ contract Pinned {
             format!("{clone:#x}").to_lowercase()
         );
     }
+
+    #[tokio::test]
+    async fn proxy_implementation_without_code_is_rejected() {
+        use alloy_provider::{ProviderBuilder, mock::Asserter};
+
+        let proxy = Address::repeat_byte(0xbb);
+        let implementation = Address::with_last_byte(0xcc);
+        let proxy_code = forward_from(&EIP1967_IMPLEMENTATION_SLOT.0);
+
+        let asserter = Asserter::new();
+        asserter.push_success(&implementation.into_word());
+        asserter.push_success(&Bytes::new());
+
+        let provider =
+            ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter.clone());
+        let err = resolve_layout_source(&provider, proxy, Bytes::from(proxy_code), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("has no deployed code"), "{err}");
+    }
 }
