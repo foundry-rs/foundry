@@ -3332,6 +3332,35 @@ test = "test/integration"
 }
 
 #[forgetest]
+fn test_gas_snapshot_conflict_across_tests(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Snapshots.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+contract Snapshots is Test {
+    function testA() public { vm.snapshotValue("Core", "deposit", 2); }
+    function testZ() public { vm.snapshotValue("Core", "deposit", 1); }
+}
+"#,
+    );
+    let error = "Error: conflicting gas snapshot [Core][deposit] across tests: 2 and 1\n";
+    cmd.args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"]).assert_success();
+    cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(error);
+    assert!(!prj.root().join("snapshots/Core.json").exists());
+
+    let baseline = r#"{"deposit":"1"}"#;
+    let path = prj.create_file("snapshots/Core.json", baseline);
+    for emit in ["--gas-snapshot-emit=true", "--gas-snapshot-emit=false"] {
+        cmd.forge_fuse()
+            .args(["test", "--gas-snapshot-check=true", emit])
+            .assert_failure()
+            .stderr_eq(error);
+        assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    }
+}
+
+#[forgetest]
 fn test_gas_snapshot_across_networks(prj: _, cmd: _) {
     prj.update_config(|config| config.snapshots = "missing/../snapshots".into());
     prj.insert_utils();
