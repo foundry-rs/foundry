@@ -2146,8 +2146,8 @@ contract SymbolicCheatWritesSurviveRevert is Test {
         if (who != TARGET) assertEq(TARGET.balance, 3);
     }
 
-    // Must not pass: the deal of zero changes nothing in the restored state, but sets the balance
-    // again once the failed call returns to the state that holds 5.
+    // Fails: the deal of zero changes nothing in the restored state, but sets the balance again
+    // once the failed call returns to the state that holds 5.
     function checkUnchangedWriteAfterSnapshotRestoreDropped(address who) public {
         uint256 snapshot = vm.snapshotState();
         vm.deal(who, 5);
@@ -2398,11 +2398,11 @@ Ran 19 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWrites
 [FAIL: assertion failed: [..] != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRolledBackDealFails(uint256) ([METRICS])
 [PASS] checkSymbolicTargetWriteSurvivesRestore(address,uint256) ([METRICS])
 [PASS] checkSymbolicTargetWriteSurvivesRevert(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkUnchangedWriteAfterSnapshotRestoreDropped(address) ([METRICS])
+[FAIL: assertion failed: 0 != 5; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnchangedWriteAfterSnapshotRestoreDropped(address) ([METRICS])
 [PASS] checkUnchangedWritesAfterRestoreSurviveRevert(address) ([METRICS])
 [PASS] checkUnchangedWritesSurviveRevert(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkWriteAfterSnapshotRestoreMissesTarget(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkWriteBeforeSnapshotRestoreMissesTarget(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call with vm.deal through a symbolic address that may name an account it reached later] checkWriteAfterSnapshotRestoreMissesTarget(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call with vm.deal through a symbolic address that may name an account it reached later] checkWriteBeforeSnapshotRestoreMissesTarget(address) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWritesAfterSnapshotRestoreDropped() ([METRICS])
 [PASS] checkWritesAfterSnapshotRestoreSetValues() ([METRICS])
 [PASS] checkWritesAroundSnapshotRestoreSurvive() ([METRICS])
@@ -2461,6 +2461,68 @@ contract SymbolicForkBalance is Test {
     .stdout_eq(str![[r#"
 ...
 [FAIL: incomplete symbolic execution (Error): backend error: failed to get account for 0x000000000000000000000000000000000000bEEF: server returned an error response: error code -32000: account unavailable] checkForkBalance() (block: 0) ([METRICS])
+...
+"#]]);
+}
+// A payment through a free address adds to what the account it names already holds on the fork.
+#[forgetest_init]
+async fn symbolic_fork_payment_adds_to_late_balance(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let account = address!("0x000000000000000000000000000000000000bEEF");
+    api.anvil_set_balance(account, U256::from(100)).await.unwrap();
+
+    prj.add_test(
+        "SymbolicForkPayment.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicForkPayment is Test {
+    address constant LATE = address(0xBEEF);
+
+    function ping() external {}
+
+    function pay(address who) internal returns (bool ok) {
+        vm.prank(who);
+        this.ping();
+        (ok,) = who.call{value: 1}("");
+    }
+
+    // Fails: `LATE` held 100 wei before the payment.
+    function checkForkPayment(address who) public {
+        bool ok = pay(who);
+        assert(!ok || LATE.balance != 101);
+    }
+
+    function checkForkBalance(address who) public {
+        bool ok = pay(who);
+        assert(LATE.balance == (ok && who == LATE ? 101 : 100));
+    }
+
+    // Fails: `vm.deal` replaces what `LATE` held.
+    function checkForkDeal(address who) public {
+        vm.deal(who, 5);
+        assert(LATE.balance != 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--fork-url",
+        &handle.http_endpoint(),
+        "--match-contract",
+        "SymbolicForkPayment",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicForkPayment.t.sol:SymbolicForkPayment
+[PASS] checkForkBalance(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkForkDeal(address) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkForkPayment(address) (block: 0) ([METRICS])
+Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -5362,7 +5424,7 @@ Ran 8 tests for test/SymbolicAddressAlias.t.sol:SymbolicAddressAlias
 Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
 
 Ran 16 tests for test/SymbolicPrankedAddress.t.sol:SymbolicPrankedAddress
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkDealtBalanceBeforeDeployment(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceBeforeDeployment(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceOnceFixed(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceThroughOtherDirtyWord(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceThroughOtherWord(address,uint256) ([METRICS])
@@ -5661,8 +5723,9 @@ Suite result: FAILED. 4 passed; 15 failed; 0 skipped; [ELAPSED]
 
 // State that cheatcodes wrote through a free address lands on the account the path later fixes
 // the address to.
-// A read of an account's empty code does not keep state written through a free address from
-// settling onto it, while a read of state that the written state would change still does.
+// A read of an account's empty code or balance does not keep state written through a free address
+// from settling onto it, while a read of other state that the written state would change still
+// does.
 #[forgetest_init]
 fn symbolic_fixed_address_and_reverted_cheatcode_state(prj: _, cmd: _) {
     prj.add_test(
@@ -5832,8 +5895,7 @@ contract SymbolicSettleAfterRead is Test {
         if (who == recipient) assert(who.balance != 5);
     }
 
-    // The balance read saw 0 where `who == 0xB0B` holds 5, so the call that settles `who`
-    // would hide the failure.
+    // Fails: the balance read saw the 5 wei that 0xB0B holds where `who` names it.
     function checkBalanceRead(address who) public {
         address recipient = address(0xB0B);
         vm.deal(who, 5);
@@ -5845,7 +5907,7 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
-    // A reverted read still saw 0 where `who == 0xB0B` holds 5.
+    // Fails: so did a reverted read.
     function checkBalanceReadReverted(address who) public {
         address recipient = address(0xB0B);
         vm.deal(who, 5);
@@ -5866,7 +5928,7 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
-    // A read in a failed frame still saw 0 where `who == 0xB0B` holds 5.
+    // Fails: so did a read in a failed frame.
     function checkBalanceReadInFailedCall(address who) public {
         vm.deal(who, 5);
         uint256 seen;
@@ -5910,7 +5972,7 @@ contract SymbolicSettleAfterRead is Test {
         } catch {}
     }
 
-    // The nested create saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    // Fails: 0xB0B can pay the nested create where `who` names it.
     function checkNestedCreatePay(address who) public {
         vm.deal(who, 5);
         require(address(0xB0B).code.length == 0);
@@ -5921,7 +5983,7 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
-    // The nested call saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    // Fails: 0xB0B can pay the nested call where `who` names it.
     function checkNestedPay(address who) public {
         vm.deal(who, 5);
         require(address(0xB0B).code.length == 0);
@@ -5953,7 +6015,7 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
-    // The code hash read saw no account where `who == 0xB0B` exists with 5 wei.
+    // Fails: 0xB0B exists, with 5 wei, where `who` names it.
     function checkCodehashRead(address who) public {
         vm.deal(who, 5);
         bytes32 seen = address(0xB0B).codehash;
@@ -6018,7 +6080,7 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
-    // Temporary code at 0xB0B returned its `SELFBALANCE` of 0 where `who == 0xB0B` holds 5.
+    // Fails: temporary code at 0xB0B returned a `SELFBALANCE` of 5 where `who` names it.
     function checkSelfBalanceRead(address who) public {
         vm.deal(who, 5);
         require(address(0xB0B).code.length == 0);
@@ -6250,20 +6312,20 @@ Ran 11 tests for test/SymbolicFixedAddress.t.sol:SymbolicFixedAddress
 Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
 
 Ran 16 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceRead(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadInFailedCall(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadReverted(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkBalanceRead(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkBalanceReadInFailedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkBalanceReadReverted(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCachedRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeReadAfterEtch(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodehashRead(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCodehashRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCreateNonce(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedCreatePay(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedPay(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNestedCreatePay(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNestedPay(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceGuard(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkPersistentRead(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkSelfBalanceRead(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSelfBalanceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkTemporaryCode(address) ([METRICS])
 Suite result: FAILED. 0 passed; 16 failed; 0 skipped; [ELAPSED]
@@ -6284,6 +6346,153 @@ Ran 12 tests for test/SymbolicRevertKeepsCheatcodes.t.sol:SymbolicRevertKeepsChe
 Suite result: FAILED. 2 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]].unordered());
+}
+
+// An account the run comes to know after `vm.deal` or a payment through a free address starts from
+// the balance written through the address where the address names it.
+#[forgetest_init]
+fn symbolic_late_accounts_keep_the_balance_of_a_free_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLateBalance.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Sink {
+    constructor() payable {}
+
+    receive() external payable {}
+}
+
+contract Reverter {
+    fallback() external payable {
+        revert();
+    }
+}
+
+contract SymbolicLateBalance is Test {
+    address constant LATE = address(0xBEEF);
+
+    // Fails: the first read of an account sees the balance dealt through the address.
+    function checkFirstRead(address who) public {
+        vm.deal(who, 5);
+        assert(LATE.balance != 5);
+    }
+
+    // Fails: a new contract keeps the balance its address already had.
+    function checkDeployment(address who) public {
+        vm.deal(who, 5);
+        Sink sink = new Sink{value: 1}();
+        assert(address(sink).balance != 6);
+    }
+
+    // Fails: the payment reaches the account that got a balance of its own since.
+    function checkPaymentThroughAddress(address who) public {
+        vm.deal(who, 5);
+        vm.deal(LATE, 2);
+        (bool ok,) = who.call{value: 1}("");
+        assert(!ok || LATE.balance != 3);
+    }
+
+    // Fails: the call runs the contract deployed since.
+    function checkCallThroughAddress(address who) public {
+        vm.deal(who, 5);
+        Reverter reverter = new Reverter();
+        (bool ok,) = who.call("");
+        assert(ok || who != address(reverter));
+    }
+
+    // Fails: an account that pays itself keeps its balance.
+    function checkSelfPayment(address who) public {
+        vm.deal(who, 5);
+        vm.prank(who);
+        (bool ok,) = LATE.call{value: 3}("");
+        assert(!ok || LATE.balance != 5);
+    }
+
+    // Fails: `other` exists where `who` names the same account.
+    function checkCodehashThroughOtherAddress(address who, address other) public {
+        vm.deal(who, 5);
+        bytes32 hash = other.codehash;
+        assert(who != LATE || other != LATE || hash == 0);
+    }
+
+    function checkBalances(address who) public {
+        vm.deal(who, 5);
+        Sink sink = new Sink{value: 1}();
+        assert(address(sink).balance == (who == address(sink) ? 6 : 1));
+        assert(who != address(sink) || who.balance == 6);
+        vm.prank(who);
+        (bool ok,) = address(sink).call{value: 3}("");
+        assert(ok);
+        assert(address(sink).balance == (who == address(sink) ? 6 : 4));
+    }
+
+    function dealAndRevert(address who) external {
+        vm.deal(who, 7);
+        revert();
+    }
+
+    // Fails: the balance survives the failed call that dealt it.
+    function checkDealInFailedCall(address who) public {
+        try this.dealAndRevert(who) {} catch {}
+        assert(LATE.balance != 7);
+    }
+
+    // Must not pass: the failed call also sets the balance that `LATE` got of its own since.
+    function checkDealInFailedCallAfterOwnBalance(address who) public {
+        vm.deal(who, 5);
+        vm.deal(LATE, 1);
+        try this.dealAndRevert(who) {} catch {}
+        if (who == LATE) assert(LATE.balance != 7);
+    }
+
+    function dealRestoreAndRevert(address who, uint256 snapshot) external {
+        vm.deal(who, 7);
+        vm.revertToState(snapshot);
+        revert();
+    }
+
+    // Must not pass: the balance survives, but the snapshot does not know the address.
+    function checkDealBeforeRestoreInFailedCall(address who) public {
+        uint256 snapshot = vm.snapshotState();
+        try this.dealRestoreAndRevert(who, snapshot) {} catch {}
+        assert(LATE.balance != 7);
+    }
+
+    function restoreDealAndRevert(address who, uint256 snapshot) external {
+        vm.revertToState(snapshot);
+        vm.deal(who, 7);
+        revert();
+    }
+
+    // Must not pass: the restored snapshot does not know `other`, which may name the same account.
+    function checkDealAfterRestoreInFailedCall(address who, address other) public {
+        uint256 snapshot = vm.snapshotState();
+        vm.deal(other, 5);
+        try this.restoreDealAndRevert(who, snapshot) {} catch {}
+        if (who == LATE && other == LATE) assert(other.balance != 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLateBalance"))).failure().stdout_eq(str![[r#"
+...
+Ran 11 tests for test/SymbolicLateBalance.t.sol:SymbolicLateBalance
+[PASS] checkBalances(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkCallThroughAddress(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 0x000000000000000000000000000000000000bEEF]] checkCodehashThroughOtherAddress(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call that restored a snapshot from before a symbolic address was used] checkDealAfterRestoreInFailedCall(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call that restored a snapshot from before a symbolic address was used] checkDealBeforeRestoreInFailedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkDealInFailedCall(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call with vm.deal through a symbolic address that may name an account it reached later] checkDealInFailedCallAfterOwnBalance(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkDeployment(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkFirstRead(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkPaymentThroughAddress(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkSelfPayment(address) ([METRICS])
+Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.

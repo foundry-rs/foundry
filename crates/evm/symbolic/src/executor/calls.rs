@@ -1711,6 +1711,7 @@ impl SymbolicExecutor {
                 let (return_data, reverts) = mock.into_parts();
                 // Unlike the EVM, Forge emits no log for the ether it moves in a mocked call.
                 if !reverts && matches!(kind, CallKind::Call | CallKind::CallCode) {
+                    let value = state.moved_value(&mut self.cx, call_caller, transfer_to, value);
                     state.world.transfer(
                         &mut self.cx,
                         executor,
@@ -2389,6 +2390,7 @@ impl SymbolicExecutor {
             CallKind::CallCode => state.address,
             CallKind::DelegateCall | CallKind::StaticCall => return Ok(()),
         };
+        let value = state.moved_value(&mut self.cx, from, to, value);
         state.world.transfer(&mut self.cx, executor, from, to, value.clone(), true)?;
         self.log_transfer(executor, state, from, to, value)
     }
@@ -2685,9 +2687,8 @@ impl SymbolicExecutor {
         // only because the stateless-prank fast path deferred concrete caller resolution; allow
         // them even when `symbolic_call_targets` is false so callbacks and refunds to a pranked
         // caller keep working (at the cost of candidate fan-out at the callback site rather than
-        // at the outer call). Any other target needs the option where the codeless call below is
-        // not exact: where an unknown account may answer it, and where the call sends value, which
-        // the balance of an account the run first reads later does not show.
+        // at the outer call). Any other target needs the option where an unknown account may answer
+        // the codeless call below, and where the call sends value.
         if !self.config.symbolic_call_targets
             && !pranked_target
             && self.equivalence.is_none()
