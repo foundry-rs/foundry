@@ -353,6 +353,10 @@ fn write_expr_structural_key(out: &mut String, expr: &SymExpr) {
             let _ = write!(out, "4:{}:{algorithm}:", name.id());
             write_exprs_structural_key(out, bytes);
         }
+        SymExprKind::ArraySelect { array, index, is_byte } => {
+            let _ = write!(out, "8:{}:{}:", array.id(), u8::from(*is_byte));
+            write_expr_structural_key(out, index);
+        }
         SymExprKind::Not(value) => {
             out.push_str("5:");
             write_expr_structural_key(out, value);
@@ -2195,6 +2199,9 @@ impl ConstraintContext {
     fn structural_interval(&self, expr: &SymExpr, walk: &mut IntervalWalk) -> Option<WordInterval> {
         match expr.kind() {
             SymExprKind::Const(value) => Some(WordInterval::exact(*value)),
+            SymExprKind::ArraySelect { is_byte: true, .. } => {
+                Some(WordInterval { min: U256::ZERO, max: U256::from(0xff) })
+            }
             // `~x == MAX - x`, which reverses unsigned order.
             SymExprKind::Not(value) => {
                 let value = self.interval_cached(value, walk)?;
@@ -3573,10 +3580,12 @@ impl ConstraintContext {
 
         let bits = match expr.kind() {
             SymExprKind::Const(value) => value.bit_len().max(1),
+            SymExprKind::ArraySelect { is_byte: true, .. } => 8,
             SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
             | SymExprKind::Keccak { .. }
             | SymExprKind::Hash { .. }
+            | SymExprKind::ArraySelect { is_byte: false, .. }
             | SymExprKind::Not(_) => 256,
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
                 if let Some(mask) = right.as_const() {

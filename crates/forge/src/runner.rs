@@ -16,10 +16,10 @@ use crate::{
         SymbolicCorpusSeedRef, SymbolicCounterexample, SymbolicCounterexampleArtifact,
         SymbolicCounterexampleArtifactKind, SymbolicCounterexampleCall,
         SymbolicCounterexampleMinimization, SymbolicCounterexampleReplaySemantics,
-        SymbolicCounterexampleTestIdentity, SymbolicInvariantArtifactFailure,
-        SymbolicInvariantFailureSite, SymbolicReplayMetadata, SymbolicReplayStatus, SymbolicResult,
-        TestKind, TestResult, TestSetup, TestStatus, invariant_campaign_display_name,
-        invariant_kind,
+        SymbolicCounterexampleTestIdentity, SymbolicInductivePhase,
+        SymbolicInvariantArtifactFailure, SymbolicInvariantFailureSite, SymbolicReplayMetadata,
+        SymbolicReplayStatus, SymbolicResult, TestKind, TestResult, TestSetup, TestStatus,
+        invariant_campaign_display_name, invariant_kind,
     },
     symbolic_minimizer::{
         MinimizedSequence, minimize_sequence_counterexample, minimize_single_call_counterexample,
@@ -27,6 +27,7 @@ use crate::{
 };
 use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
+use alloy_network::TransactionBuilder;
 use alloy_primitives::{
     Address, B256, Bytes, I256, Selector, U256, address, hex, keccak256,
     map::{Entry, HashMap, HashSet},
@@ -47,7 +48,7 @@ use foundry_config::{
 };
 use foundry_evm::{
     constants::{CALLER, MAGIC_ASSUME},
-    core::evm::FoundryEvmNetwork,
+    core::evm::{BlockEnvFor, FoundryEvmNetwork},
     decode::{RevertDecoder, SkipReason},
     executors::{
         CallResult, DynamicTargetCtx, EvmError, Executor, ITest, InvariantReplayOptions,
@@ -83,11 +84,12 @@ use foundry_evm::{
 use foundry_evm_networks::NetworkVariant;
 use foundry_evm_symbolic::{
     ExecutorView, SNAPSHOT_STORAGE_SELECTOR, SYMBOLIC_VM_COMPAT_ADDRESS, SymbolicBranchTarget,
-    SymbolicConcreteInput, SymbolicExecutor, SymbolicInvariantCandidateInput,
-    SymbolicInvariantCounterexampleKind, SymbolicInvariantRunInput, SymbolicInvariantRunResult,
-    SymbolicInvariantStep, SymbolicInvariantSuiteRunInput, SymbolicInvariantTarget,
-    SymbolicRunInput, SymbolicRunResult, SymbolicStats, SymbolicStopReason,
-    SymbolicStorageAssignment, is_symbolic_failure_revert, symbolic_vm_selectors,
+    SymbolicConcreteInput, SymbolicExecutor, SymbolicInductivePrestate,
+    SymbolicInvariantCandidateInput, SymbolicInvariantCounterexampleKind,
+    SymbolicInvariantRunInput, SymbolicInvariantRunResult, SymbolicInvariantStep,
+    SymbolicInvariantSuiteRunInput, SymbolicInvariantTarget, SymbolicRunInput, SymbolicRunResult,
+    SymbolicStats, SymbolicStopReason, SymbolicStorageAssignment, is_symbolic_failure_revert,
+    symbolic_vm_selectors,
 };
 use itertools::Itertools;
 use proptest::test_runner::{RngAlgorithm, TestError, TestRng, TestRunner};
@@ -99,7 +101,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::signal;
 use tracing::Span;
@@ -107,6 +109,9 @@ use tracing::Span;
 const FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v1";
 const STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v2";
 const FUZZ_BRANCH_FRONTIER_FILE: &str = "branch-frontiers.json";
+
+/// Longest time spent minimizing a counterexample of a symbolic run with a wall-clock deadline.
+const MAX_SYMBOLIC_MINIMIZE_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 struct FuzzBranchFrontierArtifact {
@@ -420,12 +425,15 @@ fn can_merge_invariant_suite(
     };
     let anchor_config = match inline_config_for(config, inline_config, contract_name, Some(anchor))
     {
-        Ok(config) if !config.symbolic.enabled => config.invariant,
+        Ok(config) if !config.symbolic.enabled && !config.symbolic.inductive => config.invariant,
         _ => return false,
     };
     rest.iter().all(|func| {
-        inline_config_for(config, inline_config, contract_name, Some(func))
-            .is_ok_and(|config| !config.symbolic.enabled && config.invariant == anchor_config)
+        inline_config_for(config, inline_config, contract_name, Some(func)).is_ok_and(|config| {
+            !config.symbolic.enabled
+                && !config.symbolic.inductive
+                && config.invariant == anchor_config
+        })
     })
 }
 
@@ -444,6 +452,7 @@ struct SymbolicInvariantSuiteBucket<'a> {
 /// one symbolic handler exploration.
 fn symbolic_invariant_suite_key(config: &Config) -> Option<Config> {
     if !config.symbolic.enabled
+        || !SymbolicExecutor::shares_invariant_exploration(&config.symbolic)
         || config.symbolic.live
         || config.symbolic.use_fuzz_frontiers
         || config.symbolic.check_invariant_frontiers
@@ -814,13 +823,14 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             trace!("calling setUp");
             // `setUp` runs concretely, where the `svm.*` helpers have no code, so a call to one
             // reverts with an explanation.
-            let svm_revert = self.config.symbolic.enabled.then(|| {
-                let data = CheatcodeError::encode(
-                    "svm.* symbolic helpers do not work in setUp, which runs concretely; \
+            let svm_revert =
+                (self.config.symbolic.enabled || self.config.symbolic.inductive).then(|| {
+                    let data = CheatcodeError::encode(
+                        "svm.* symbolic helpers do not work in setUp, which runs concretely; \
                      call them in a check* or prove* test instead",
-                );
-                (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
-            });
+                    );
+                    (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
+                });
             if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
                 cheats.core.symbolic_helper_revert = svm_revert;
             }
@@ -1438,6 +1448,8 @@ struct SequenceReplay<'a> {
     target_invariant: &'a Function,
     assertion_failure: bool,
     storage: &'a [SymbolicStorageAssignment],
+    inductive_prestate: Option<&'a SymbolicInductivePrestate>,
+    inductive_step: bool,
     campaign_failure: Option<(CheckSequenceFailureSite, &'a RawFailure)>,
     /// Invariants that the campaign did not check after any call of the failing sequence.
     unchecked_invariants: &'a [String],
@@ -1450,6 +1462,7 @@ struct SequenceArtifactSpec<'a> {
     file_name: &'a str,
     fail_on_revert: bool,
     failure: Option<SymbolicInvariantArtifactFailure>,
+    inductive_phase: Option<SymbolicInductivePhase>,
 }
 
 /// Failure reasons of replaying an original sequence and its minimized form.
@@ -1584,6 +1597,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
     }
 
     /// Persists a replay-confirmed stateful counterexample as a sequence artifact.
+    #[expect(clippy::too_many_arguments)]
     fn persist_sequence_artifact(
         &self,
         test_name: &str,
@@ -1591,9 +1605,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         calls: Vec<SymbolicCounterexampleCall>,
         fail_on_revert: bool,
         storage: &[SymbolicStorageAssignment],
+        inductive_prestate: Option<&SymbolicInductivePrestate>,
         failure: Option<SymbolicInvariantArtifactFailure>,
+        inductive_phase: Option<SymbolicInductivePhase>,
     ) -> Option<SymbolicArtifactRef> {
-        if calls.is_empty() || !self.config.symbolic.enabled {
+        if calls.is_empty() || (!self.config.symbolic.enabled && !self.config.symbolic.inductive) {
             return None;
         }
         let symbolic = SymbolicResult::incomplete(
@@ -1615,8 +1631,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         if !storage.is_empty() {
             artifact = artifact.with_storage(storage.to_vec());
         }
+        if let Some(prestate) = inductive_prestate {
+            artifact = artifact.with_inductive_prestate(prestate.clone());
+        }
         if let Some(failure) = failure {
             artifact = artifact.with_invariant_failure(failure);
+        }
+        if let Some(phase) = inductive_phase {
+            artifact = artifact.with_inductive_phase(phase);
         }
         self.write_symbolic_artifact(file_name, &artifact)
     }
@@ -1640,16 +1662,21 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
     /// Replays a single call with its failure identity recorded and checks that it fails, the
     /// same way as `expected_identity` when given, see [`RawCallResult::failure_identity`]. A
-    /// replay that runs out of gas only counts when it does so at the modeled memory halt.
+    /// replay that runs out of gas only counts when it does so at the modeled memory halt. The
+    /// replay is cancelled at `deadline`, if set.
     fn replay_confirmed_symbolic_single_call(
         &self,
         call: &SymbolicCounterexampleCall,
         expected_identity: Option<B256>,
         memory_halt_pc: Option<usize>,
+        deadline: Option<Instant>,
     ) -> Result<(RawCallResult<FEN>, Option<String>), String> {
         let mut executor = self
             .clone_single_call_replay_executor(&call.svm_returns, &call.random_returns, &[])
             .map_err(|err| err.to_string())?;
+        if let Some(deadline) = deadline {
+            executor.inspector_mut().set_execution_deadline(self.tcfg.early_exit.clone(), deadline);
+        }
         executor.inspector_mut().collect_failure_identity(true);
         let raw = execute_tx(&mut executor, &call.to_basic_tx_details())
             .map_err(|err| err.to_string())?;
@@ -1753,7 +1780,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let ReplayErrorResult { counterexample_sequence: call_sequence, fork_block_number, .. } =
             self.replay_error(
                 replay_config,
-                self.clone_executor_with_symbolic_storage(replay.storage)?,
+                self.clone_executor_for_replay(replay)?,
                 replay_calls,
                 inner_sequence,
                 replay.assertion_failure,
@@ -1777,7 +1804,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     calls,
                     artifact.fail_on_revert,
                     replay.storage,
+                    replay.inductive_prestate,
                     artifact.failure,
+                    artifact.inductive_phase,
                 ),
                 None,
             ),
@@ -1788,7 +1817,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     minimization.original_calls.clone(),
                     artifact.fail_on_revert,
                     replay.storage,
+                    replay.inductive_prestate,
                     artifact.failure.clone(),
+                    artifact.inductive_phase,
                 );
                 let minimized = self.persist_sequence_artifact(
                     &test_name,
@@ -1796,7 +1827,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     calls,
                     artifact.fail_on_revert,
                     replay.storage,
+                    replay.inductive_prestate,
                     artifact.failure,
+                    artifact.inductive_phase,
                 );
                 // Schema v1 cannot persist an empty sequence; retain the confirmed original
                 // artifact.
@@ -1904,7 +1937,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             identified_contracts,
             replay.invariant_config.show_solidity,
         ));
-        let Ok(mut executor) = self.clone_executor_with_symbolic_storage(replay.storage) else {
+        let Ok(mut executor) = self.clone_executor_for_replay(replay) else {
             return SequenceMinimization::KeepOriginal;
         };
         // Candidate replays must not add steps to the debugger's recording.
@@ -2060,6 +2093,67 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         candidates
     }
 
+    /// Verifies concretely on `revm` that the pre-state (and any intermediate states for
+    /// `k > 1`) of an inductive-step counterexample satisfies the target invariant predicate.
+    fn verify_inductive_prestate(
+        &self,
+        replay: SequenceReplay<'_>,
+        calls: &[SymbolicCounterexampleCall],
+    ) -> Result<(), &'static str> {
+        let pre_executor = self
+            .clone_executor_with_inductive_prestate(replay.storage, replay.inductive_prestate)
+            .map_err(|_| "failed to apply inductive pre-state")?;
+        let pre_outcome = check_sequence(
+            pre_executor.clone(),
+            &[],
+            &[],
+            replay.invariant_contract.address,
+            replay.target_invariant.selector().into(),
+            CheckSequenceOptions {
+                accumulate_warp_roll: false,
+                fail_on_revert: false,
+                expect_assertion_failure: false,
+                call_after_invariant: false,
+                rd: Some(self.revert_decoder()),
+            },
+        )
+        .map_err(|_| "inductive counterexample pre-state check errored")?;
+        if !pre_outcome.success {
+            return Err("inductive counterexample pre-state did not satisfy invariant");
+        }
+
+        if calls.len() > 1 {
+            let txes = calls
+                .iter()
+                .map(SymbolicCounterexampleCall::to_basic_tx_details)
+                .collect::<Vec<_>>();
+            for prefix_len in 1..txes.len() {
+                let sequence = (0..prefix_len).collect::<Vec<_>>();
+                let outcome = check_sequence(
+                    pre_executor.clone(),
+                    &txes[..prefix_len],
+                    &sequence,
+                    replay.invariant_contract.address,
+                    replay.target_invariant.selector().into(),
+                    CheckSequenceOptions {
+                        accumulate_warp_roll: false,
+                        fail_on_revert: true,
+                        expect_assertion_failure: false,
+                        call_after_invariant: false,
+                        rd: Some(self.revert_decoder()),
+                    },
+                )
+                .map_err(|_| "inductive counterexample intermediate check errored")?;
+                if !outcome.success {
+                    return Err(
+                        "inductive counterexample intermediate state did not satisfy invariant",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Replays `calls` concretely and returns the outcome if the sequence still fails, with the
     /// provenance of the failing call.
     fn symbolic_sequence_failure(
@@ -2070,7 +2164,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let txes =
             calls.iter().map(SymbolicCounterexampleCall::to_basic_tx_details).collect::<Vec<_>>();
         let sequence = (0..txes.len()).collect::<Vec<_>>();
-        let mut executor = self.clone_executor_with_symbolic_storage(replay.storage).ok()?;
+        let mut executor = self.clone_executor_for_replay(replay).ok()?;
         executor.inspector_mut().collect_failure_provenance(true);
         if let Some(deadline) = replay.shrink_deadline {
             executor.inspector_mut().set_execution_deadline(self.tcfg.early_exit.clone(), deadline);
@@ -2343,7 +2437,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         if self.evm_opts.deny_native_value
             && (kind.is_symbolic_test()
                 || (kind.is_invariant_test()
-                    && self.config.symbolic.enabled
+                    && (self.config.symbolic.enabled || self.config.symbolic.inductive)
                     && !is_optimization_invariant(func)))
         {
             self.result.single_fail(Some(
@@ -2841,6 +2935,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             ..self.symbolic_run_input(func, self.sender, false, corpus_seeds, None)
         };
         let mut result = symbolic.run(input);
+        let run_deadline = symbolic.deadline();
 
         let (status, reason, counterexample, symbolic_result) = match result {
             SymbolicRunResult::Safe { stats, .. } => {
@@ -2879,7 +2974,12 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             ),
             SymbolicRunResult::Counterexample { ref mut fallback, .. } => {
                 let fallback = fallback.take().map(|fallback| (*fallback, self.result.clone()));
-                let replayed = self.replay_symbolic_counterexample(func, result, &symbolic_config);
+                let replayed = self.replay_symbolic_counterexample(
+                    func,
+                    result,
+                    &symbolic_config,
+                    run_deadline,
+                );
                 // The engine preferred this candidate to one that needs nonzero unwritten
                 // storage, which may still replay where this one does not.
                 match fallback {
@@ -2887,7 +2987,12 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         if replayed.3.replay.status != SymbolicReplayStatus::Confirmed =>
                     {
                         self.result = before;
-                        self.replay_symbolic_counterexample(func, fallback, &symbolic_config)
+                        self.replay_symbolic_counterexample(
+                            func,
+                            fallback,
+                            &symbolic_config,
+                            run_deadline,
+                        )
                     }
                     _ => replayed,
                 }
@@ -2926,12 +3031,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
     }
 
     /// Replays a symbolic counterexample concretely, minimizing and persisting it when it
-    /// reproduces. `counterexample` must be a [`SymbolicRunResult::Counterexample`].
+    /// reproduces. `counterexample` must be a [`SymbolicRunResult::Counterexample`], and
+    /// `run_deadline` is the wall-clock deadline of the run that found it, if it had one.
     fn replay_symbolic_counterexample(
         &mut self,
         func: &Function,
         counterexample: SymbolicRunResult,
         symbolic_config: &SymbolicConfig,
+        run_deadline: Option<Instant>,
     ) -> (TestStatus, Option<String>, Option<CounterExample>, SymbolicResult) {
         let SymbolicRunResult::Counterexample {
             args,
@@ -2941,6 +3048,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             memory_halt_pc,
             mut storage,
             test_frame_failure,
+            from_loop_invariant,
             stats,
             ..
         } = counterexample
@@ -3069,7 +3177,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             // report the mismatch as an incomplete run instead.
             let call_trace = SymbolicCallTrace::test_result_traces(raw.traces.is_some());
             self.result.extend(raw);
-            let reason = if rejected_by_assume {
+            let reason = if from_loop_invariant {
+                "loop invariant violation (or body assertion failure from havoc'd loop state) did \
+                 not concretely replay from initial state; strengthen the loop invariant or fix \
+                 the loop body"
+            } else if rejected_by_assume {
                 "symbolic counterexample did not replay: rejected by `vm.assume`"
             } else if replay_diverged {
                 "symbolic counterexample did not replay: diverged from the recorded values"
@@ -3103,6 +3215,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let mut final_raw = raw;
         let mut final_reason = reason;
         let mut minimization = None;
+        let minimize_deadline = symbolic_minimize_deadline(symbolic_config, run_deadline);
         // Recording the identity skips cheatcodes with host effects, so it uses its own replay,
         // which must reproduce the reported failure. Storage is keyed by concrete slots that a
         // smaller input can move off, leaving it to read fresh arbitrary values, so a
@@ -3110,7 +3223,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         if final_reason.is_some()
             && storage.is_empty()
             && let Some(identity) = self
-                .replay_confirmed_symbolic_single_call(&original_call, None, memory_halt_pc)
+                .replay_confirmed_symbolic_single_call(&original_call, None, memory_halt_pc, None)
                 .ok()
                 .filter(|(_, reason)| *reason == final_reason)
                 .and_then(|(raw, _)| raw.failure_identity)
@@ -3118,11 +3231,13 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 func,
                 &original_call,
                 self.tcfg.config.invariant.shrink_run_limit as usize,
+                minimize_deadline,
                 |candidate| {
                     self.replay_confirmed_symbolic_single_call(
                         candidate,
                         Some(identity),
                         memory_halt_pc,
+                        minimize_deadline,
                     )
                     .is_ok()
                 },
@@ -3133,6 +3248,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     &candidate.minimized_call,
                     Some(identity),
                     memory_halt_pc,
+                    None,
                 ) {
                     Ok((raw, reason)) => {
                         final_call = candidate.minimized_call.clone();
@@ -3374,15 +3490,45 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             return Ok(());
                         }
                     };
-                let artifact_executor =
-                    match self.clone_executor_with_symbolic_storage(&artifact.storage) {
-                        Ok(executor) => executor,
-                        Err(err) => {
-                            self.result.counterexample =
-                                Some(CounterExample::Sequence(calls.len(), calls));
-                            return Err(err.to_string());
-                        }
-                    };
+                let is_inductive_step_artifact =
+                    artifact.inductive_phase == Some(SymbolicInductivePhase::InductiveStep);
+                let artifact_executor = match if is_inductive_step_artifact {
+                    self.clone_executor_with_inductive_prestate(
+                        &artifact.storage,
+                        artifact.inductive_prestate.as_ref(),
+                    )
+                } else {
+                    self.clone_executor_with_symbolic_storage(&artifact.storage)
+                } {
+                    Ok(executor) => executor,
+                    Err(err) => {
+                        self.result.counterexample =
+                            Some(CounterExample::Sequence(calls.len(), calls));
+                        return Err(err.to_string());
+                    }
+                };
+                if is_inductive_step_artifact {
+                    let pre_ok = check_sequence(
+                        artifact_executor.clone(),
+                        &[],
+                        &[],
+                        self.setup.address,
+                        invariant.selector().into(),
+                        CheckSequenceOptions {
+                            accumulate_warp_roll: false,
+                            fail_on_revert: false,
+                            expect_assertion_failure: false,
+                            call_after_invariant: false,
+                            rd: Some(self.revert_decoder()),
+                        },
+                    )
+                    .map_err(|err| format!("inductive artifact pre-state check failed: {err}"))?;
+                    if !pre_ok.success {
+                        return Err(
+                            "inductive artifact pre-state did not satisfy invariant".to_string()
+                        );
+                    }
+                }
 
                 let dynamic_target_ctx = evm.dynamic_target_ctx();
                 let mut validation_executor =
@@ -4944,10 +5090,12 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 self.sequence_calls(&call_sequence),
                 self.config.invariant.fail_on_revert,
                 &storage,
+                None,
                 Some(SymbolicInvariantArtifactFailure::Predicate {
                     name: replay_invariant.name.clone(),
                     site: Some(confirmed_failure_site),
                 }),
+                None,
             ) {
                 self.result.add_counterexample_artifact(artifact);
             }
@@ -5036,11 +5184,13 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         let confirmed_anchor_failure =
             replayed_predicate_failures.iter().any(|(name, ..)| name == &anchor.name);
+        // A proof mode that an early exit skipped must not leave the campaign's result as a pass.
+        let requires_proof = self.config.symbolic.inductive || self.config.symbolic.unbounded;
         // Do not record a symbolic PASS for an anchor already confirmed to fail concretely.
-        if self.config.symbolic.enabled
+        if (self.config.symbolic.enabled || self.config.symbolic.inductive)
             && !is_optimization
             && !confirmed_anchor_failure
-            && !self.cr.tcfg.early_exit.should_stop()
+            && (requires_proof || !self.cr.tcfg.early_exit.should_stop())
         {
             let anchor_fail_on_revert = invariant_contract.invariant_fns[anchor_idx].1;
             let after_invariant = call_after_invariant
@@ -5073,6 +5223,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             let mut symbolic_invariant_config = invariant_config.clone();
             symbolic_invariant_config.fail_on_revert = anchor_fail_on_revert;
             let symbolic_config = self.config.symbolic.clone();
+            let is_inductive = symbolic_config.inductive;
             let incomplete = |kind, reason: &str, stats, replay| {
                 SymbolicResult::incomplete(
                     &symbolic_config,
@@ -5132,6 +5283,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
                             InvariantDepthMode::Random => *invariant_config.run_depths().start(),
                         } as usize,
+                        inductive: is_inductive,
+                        inductive_k: symbolic_config.inductive_k as usize,
                         check_interval: invariant_config.check_interval,
                         fail_on_revert: anchor_fail_on_revert,
                         ffi_enabled: self.config.ffi,
@@ -5142,58 +5295,164 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             };
             match sym_result {
                 SymbolicInvariantRunResult::Safe(stats) => {
-                    self.result.record_symbolic(match unsupported_domain_reason {
-                        Some(reason) => incomplete(
-                            SymbolicStopReason::Stuck,
-                            reason,
-                            stats,
-                            SymbolicReplayMetadata::not_required(),
-                        ),
-                        None => {
-                            match &precomputed_unused {
-                                Some(unused) => self.warn_unused_length_keys_iter(
-                                    anchor,
-                                    unused.iter().map(String::as_str),
-                                ),
-                                None => self.warn_unused_length_keys(anchor, &symbolic),
+                    if is_inductive {
+                        match unsupported_domain_reason {
+                            Some(reason) => {
+                                let symbolic_result = incomplete(
+                                    SymbolicStopReason::Stuck,
+                                    reason,
+                                    stats,
+                                    SymbolicReplayMetadata::not_required(),
+                                );
+                                self.result.symbolic_result(
+                                    TestStatus::Failure,
+                                    Some(format!(
+                                        "incomplete symbolic execution ({:?}): {reason}",
+                                        SymbolicStopReason::Stuck
+                                    )),
+                                    None,
+                                    symbolic_result,
+                                );
+                                return self.result;
                             }
-                            SymbolicResult::pass(&symbolic_config, stats)
+                            None if replayed_predicate_failures.is_empty()
+                                && persisted_handler_failures.is_empty() =>
+                            {
+                                self.warn_unused_length_keys(anchor, &symbolic);
+                                self.result.symbolic_result(
+                                    TestStatus::Success,
+                                    None,
+                                    None,
+                                    SymbolicResult::pass(&symbolic_config, stats),
+                                );
+                                return self.result;
+                            }
+                            None => {
+                                self.warn_unused_length_keys(anchor, &symbolic);
+                                self.result
+                                    .record_symbolic(SymbolicResult::pass(&symbolic_config, stats));
+                            }
                         }
-                    });
+                    } else {
+                        match unsupported_domain_reason {
+                            Some(reason) if symbolic_config.unbounded => {
+                                let symbolic_result = incomplete(
+                                    SymbolicStopReason::Stuck,
+                                    reason,
+                                    stats,
+                                    SymbolicReplayMetadata::not_required(),
+                                );
+                                self.result.symbolic_result(
+                                    TestStatus::Failure,
+                                    Some(format!(
+                                        "incomplete symbolic execution ({:?}): {reason}",
+                                        SymbolicStopReason::Stuck
+                                    )),
+                                    None,
+                                    symbolic_result,
+                                );
+                                return self.result;
+                            }
+                            Some(reason) => self.result.record_symbolic(incomplete(
+                                SymbolicStopReason::Stuck,
+                                reason,
+                                stats,
+                                SymbolicReplayMetadata::not_required(),
+                            )),
+                            None => {
+                                match &precomputed_unused {
+                                    Some(unused) => self.warn_unused_length_keys_iter(
+                                        anchor,
+                                        unused.iter().map(String::as_str),
+                                    ),
+                                    None => self.warn_unused_length_keys(anchor, &symbolic),
+                                }
+                                self.result
+                                    .record_symbolic(SymbolicResult::pass(&symbolic_config, stats));
+                            }
+                        }
+                    }
                 }
                 SymbolicInvariantRunResult::Incomplete { kind, reason, stats } => {
-                    self.result.record_symbolic(incomplete(
-                        kind,
-                        &reason,
-                        stats,
-                        SymbolicReplayMetadata::not_required(),
-                    ));
+                    let symbolic_result =
+                        incomplete(kind, &reason, stats, SymbolicReplayMetadata::not_required());
+                    if is_inductive || symbolic_config.unbounded {
+                        self.result.symbolic_result(
+                            TestStatus::Failure,
+                            Some(format!("incomplete symbolic execution ({kind:?}): {reason}")),
+                            None,
+                            symbolic_result,
+                        );
+                        return self.result;
+                    }
+                    self.result.record_symbolic(symbolic_result);
                 }
                 SymbolicInvariantRunResult::Counterexample {
                     kind,
                     sequence,
                     storage,
+                    inductive_prestate,
+                    inductive_step,
+                    from_loop_invariant,
                     stats,
                 } => 'counterexample: {
                     let is_handler = matches!(kind, SymbolicInvariantCounterexampleKind::Handler);
+                    let inductive_phase = is_inductive.then_some(if inductive_step {
+                        SymbolicInductivePhase::InductiveStep
+                    } else {
+                        SymbolicInductivePhase::BaseCase
+                    });
                     let symbolic_calls = symbolic_invariant_counterexample_calls(
                         &sequence,
                         identified_contracts,
                         invariant_config.show_solidity,
                     );
+                    if inductive_step {
+                        // Preserve the exact confirmed inductive transition sequence during replay.
+                        symbolic_invariant_config.shrink_run_limit = 0;
+                    }
                     let check = SequenceReplay {
                         invariant_config: &symbolic_invariant_config,
                         invariant_contract: &invariant_contract,
                         target_invariant: anchor,
                         assertion_failure: false,
                         storage: &storage,
+                        inductive_prestate: inductive_prestate.as_deref(),
+                        inductive_step,
                         campaign_failure: None,
                         unchecked_invariants: &[],
                         shrink_deadline: None,
                     };
+                    if inductive_step
+                        && let Err(reason) = self.verify_inductive_prestate(check, &symbolic_calls)
+                    {
+                        let res = incomplete(
+                            SymbolicStopReason::Error,
+                            reason,
+                            stats,
+                            SymbolicReplayMetadata::mismatch(reason.to_string()),
+                        );
+                        self.result.symbolic_result(
+                            TestStatus::Failure,
+                            Some(format!(
+                                "incomplete symbolic execution ({:?}): {reason}",
+                                SymbolicStopReason::Error
+                            )),
+                            None,
+                            res,
+                        );
+                        return self.result;
+                    }
+                    let replay_mismatch_reason = if from_loop_invariant {
+                        "loop invariant violation (or body assertion/revert from havoc'd loop \
+                         state) did not concretely replay from initial state; strengthen the loop \
+                         invariant or fix the loop body"
+                    } else {
+                        "symbolic invariant counterexample did not replay"
+                    };
                     let replayed = self
                         .symbolic_sequence_failure(check, &symbolic_calls)
-                        .ok_or("symbolic invariant counterexample did not replay")
+                        .ok_or(replay_mismatch_reason)
                         .and_then(|failure| {
                             let handler_site = match failure.failure_site {
                                 Some(CheckSequenceFailureSite::SequenceCall {
@@ -5212,12 +5471,25 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     let (failure, handler_site) = match replayed {
                         Ok(replayed) => replayed,
                         Err(reason) => {
-                            self.result.record_symbolic(incomplete(
+                            let res = incomplete(
                                 SymbolicStopReason::Error,
                                 reason,
                                 stats,
                                 SymbolicReplayMetadata::mismatch(reason.to_string()),
-                            ));
+                            );
+                            if is_inductive || symbolic_config.unbounded {
+                                self.result.symbolic_result(
+                                    TestStatus::Failure,
+                                    Some(format!(
+                                        "incomplete symbolic execution ({:?}): {reason}",
+                                        SymbolicStopReason::Error
+                                    )),
+                                    None,
+                                    res,
+                                );
+                                return self.result;
+                            }
+                            self.result.record_symbolic(res);
                             break 'counterexample;
                         }
                     };
@@ -5266,6 +5538,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             file_name: &artifact_file_name,
                             fail_on_revert: is_handler || anchor_fail_on_revert,
                             failure: Some(artifact_failure),
+                            inductive_phase,
                         },
                         progress.as_ref(),
                         Some((1, 1)),
@@ -5273,12 +5546,25 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         Ok(replayed) => replayed,
                         Err(err) => {
                             let reason = format!("symbolic invariant replay failed: {err}");
-                            self.result.record_symbolic(incomplete(
+                            let res = incomplete(
                                 SymbolicStopReason::Error,
                                 &reason,
                                 stats,
                                 SymbolicReplayMetadata::error(reason.clone()),
-                            ));
+                            );
+                            if is_inductive || symbolic_config.unbounded {
+                                self.result.symbolic_result(
+                                    TestStatus::Failure,
+                                    Some(format!(
+                                        "incomplete symbolic execution ({:?}): {reason}",
+                                        SymbolicStopReason::Error
+                                    )),
+                                    None,
+                                    res,
+                                );
+                                return self.result;
+                            }
+                            self.result.record_symbolic(res);
                             break 'counterexample;
                         }
                     };
@@ -5294,23 +5580,70 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         stats,
                         SymbolicCallTrace::test_result_traces(!self.result.traces.is_empty()),
                     );
+                    if let Some(phase) = inductive_phase {
+                        symbolic_result = symbolic_result.with_inductive_phase(phase);
+                    }
                     if let Some(artifact) = artifact.clone() {
                         symbolic_result = symbolic_result.with_artifact(artifact);
                     }
                     if let Some(minimization) = minimization.clone() {
                         symbolic_result = symbolic_result.with_minimization(minimization);
                     }
-                    let reason = minimized_reason(failure.reason, reasons).unwrap_or_else(|| {
-                        if is_handler {
-                            "symbolic handler counterexample".to_string()
-                        } else {
-                            "symbolic invariant counterexample".to_string()
-                        }
-                    });
+                    let base_reason =
+                        minimized_reason(failure.reason, reasons).unwrap_or_else(|| {
+                            if is_handler {
+                                "symbolic handler counterexample".to_string()
+                            } else {
+                                "symbolic invariant counterexample".to_string()
+                            }
+                        });
+                    let reason = if inductive_step {
+                        format!(
+                            "inductive step counterexample (from arbitrary invariant-satisfying \
+                             pre-state): {base_reason}"
+                        )
+                    } else {
+                        base_reason
+                    };
 
                     if let Some((reverter, selector, fingerprint)) = handler_site {
                         let call_sequence =
                             call_sequence.iter().map(base_counterexample_to_tx).collect::<Vec<_>>();
+                        if inductive_step {
+                            let handler_name = invariant_handler_failure_name(
+                                identified_contracts,
+                                reverter,
+                                selector,
+                            );
+                            let counterexample = (!call_sequence.is_empty()).then(|| {
+                                CounterExample::Sequence(
+                                    original_sequence_len,
+                                    base_counterexamples(
+                                        &call_sequence,
+                                        identified_contracts,
+                                        invariant_config.show_solidity,
+                                    ),
+                                )
+                            });
+                            self.result.invariant_result(
+                                invariant_kind(1, failure.calls_count, failure.reverts),
+                                InvariantOutcome {
+                                    fork_block_number,
+                                    handler_failures: vec![InvariantFailure::Handler {
+                                        name: handler_name,
+                                        reverter,
+                                        selector,
+                                        reason,
+                                        counterexample,
+                                        artifact,
+                                    }],
+                                    invariant_count,
+                                    ..Default::default()
+                                },
+                            );
+                            self.result.record_symbolic(symbolic_result);
+                            return self.result;
+                        }
                         symbolic_handler_storage.insert(
                             (reverter, selector, fingerprint),
                             SymbolicHandlerReplayStorage {
@@ -5335,16 +5668,18 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         break 'counterexample;
                     }
 
-                    record_invariant_failure(
-                        &primary_failure_file,
-                        &call_sequence,
-                        &current_settings,
-                        false,
-                        &storage,
-                        failure_site,
-                        None,
-                        setup_fork_block,
-                    );
+                    if !inductive_step {
+                        record_invariant_failure(
+                            &primary_failure_file,
+                            &call_sequence,
+                            &current_settings,
+                            false,
+                            &storage,
+                            failure_site,
+                            None,
+                            setup_fork_block,
+                        );
+                    }
                     let mut invariant_failures = vec![InvariantFailure::Predicate {
                         name: anchor.name.clone(),
                         reason,
@@ -5401,7 +5736,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             fork_block_number,
                             failures: invariant_failures,
                             predicate_results: invariant_predicate_results,
-                            failure_dir: Some(failure_dir),
+                            failure_dir: (!inductive_step).then_some(failure_dir),
                             invariant_count,
                             ..Default::default()
                         },
@@ -5653,6 +5988,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             target_invariant: invariant,
                             assertion_failure: case_data.assertion_failure,
                             storage,
+                            inductive_prestate: None,
+                            inductive_step: false,
                             campaign_failure: case_data
                                 .campaign_failure
                                 .as_ref()
@@ -5668,6 +6005,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             file_name: &signature,
                             fail_on_revert: self.config.invariant.fail_on_revert,
                             failure: artifact_failure,
+                            inductive_phase: None,
                         },
                         progress.as_ref(),
                         Some((position, total_broken)),
@@ -5824,12 +6162,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     self.sequence_calls(&calls),
                     true,
                     symbolic_storage,
+                    None,
                     Some(SymbolicInvariantArtifactFailure::Handler {
                         name: Some(name.clone()),
                         reverter,
                         selector,
                         fingerprint: failure.edge_fingerprint,
                     }),
+                    None,
                 );
                 // Preserve pre-shrink length for `(original: N, shrunk: M)` rendering.
                 let counterexample = (!calls.is_empty())
@@ -6068,7 +6408,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 sender,
                 address,
             );
-            minimize_single_call_counterexample(func, &call, shrink_run_limit, |candidate| {
+            minimize_single_call_counterexample(func, &call, shrink_run_limit, None, |candidate| {
                 still_fails(&candidate.calldata)
             })
             .filter(|minimized| minimized.changed())
@@ -6323,6 +6663,31 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let mut executor = self.clone_invariant_executor();
         apply_symbolic_storage(&mut executor, storage)?;
         Ok(executor)
+    }
+
+    /// Clones the invariant executor with inductive pre-state storage, ETH balances, and block
+    /// environment applied directly to the backend so replay evaluates the exact arbitrary
+    /// pre-state model.
+    fn clone_executor_with_inductive_prestate(
+        &self,
+        storage: &[SymbolicStorageAssignment],
+        prestate: Option<&SymbolicInductivePrestate>,
+    ) -> Result<Executor<FEN>> {
+        let mut executor = self.clone_invariant_executor();
+        apply_inductive_storage(&mut executor, storage)?;
+        if let Some(prestate) = prestate {
+            apply_inductive_prestate(&mut executor, prestate)?;
+        }
+        Ok(executor)
+    }
+
+    /// Clones the invariant executor with the appropriate storage mode for `replay`.
+    fn clone_executor_for_replay(&self, replay: SequenceReplay<'_>) -> Result<Executor<FEN>> {
+        if replay.inductive_step {
+            self.clone_executor_with_inductive_prestate(replay.storage, replay.inductive_prestate)
+        } else {
+            self.clone_executor_with_symbolic_storage(replay.storage)
+        }
     }
 
     fn build_fuzz_state(&self, invariant: bool, func: Option<&Function>) -> EvmFuzzState {
@@ -6619,6 +6984,24 @@ fn base_counterexample_to_tx(seq: &BaseCounterExample) -> BasicTxDetails {
     }
 }
 
+/// Returns when to stop minimizing a single-call counterexample.
+///
+/// A run with a wall-clock deadline leaves minimization at most the time that remains, capped at
+/// [`MAX_SYMBOLIC_MINIMIZE_TIME`]. Any other run gets one more `symbolic.timeout`, if set.
+fn symbolic_minimize_deadline(
+    config: &SymbolicConfig,
+    run_deadline: Option<Instant>,
+) -> Option<Instant> {
+    let now = Instant::now();
+    match run_deadline {
+        Some(deadline) => Some(deadline.min(now + MAX_SYMBOLIC_MINIMIZE_TIME)),
+        None => config
+            .timeout
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| now + Duration::from_secs(seconds.into())),
+    }
+}
+
 fn symbolic_invariant_counterexample_calls(
     steps: &[SymbolicInvariantStep],
     identified_contracts: &ContractsByAddress,
@@ -6737,6 +7120,104 @@ fn apply_symbolic_storage<FEN: FoundryEvmNetwork>(
             );
         } else {
             executor.set_storage_slot(assignment.address, assignment.slot, assignment.value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies the pre-state storage assignments of an inductive-step counterexample directly to the
+/// concrete backend, and also seeds arbitrary-storage replay values when `setUp()` enabled
+/// `vm.setArbitraryStorage` on that account.
+fn apply_inductive_storage<FEN: FoundryEvmNetwork>(
+    executor: &mut Executor<FEN>,
+    storage: &[SymbolicStorageAssignment],
+) -> Result<()> {
+    for assignment in storage {
+        executor.set_storage_slot(assignment.address, assignment.slot, assignment.value)?;
+        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut()
+            && (cheats.has_arbitrary_storage(&assignment.address)
+                || cheats.is_arbitrary_storage_copy(&assignment.address))
+        {
+            cheats.set_arbitrary_storage_replay_value(
+                assignment.address,
+                assignment.slot,
+                assignment.value,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Applies the pre-state balance, nonce, and block/transaction environment overrides of an
+/// inductive-step counterexample directly to the concrete executor.
+fn apply_inductive_prestate<FEN: FoundryEvmNetwork>(
+    executor: &mut Executor<FEN>,
+    prestate: &SymbolicInductivePrestate,
+) -> Result<()> {
+    for &(address, balance) in &prestate.balances {
+        executor.set_balance(address, balance)?;
+    }
+    for &(address, nonce) in &prestate.nonces {
+        executor.set_account_nonce(address, nonce)?;
+    }
+    if let Some(chain_id) = prestate.chain_id {
+        let chain_id = u64::try_from(chain_id)
+            .map_err(|_| eyre::eyre!("inductive prestate chain_id exceeds u64::MAX"))?;
+        executor.evm_env_mut().set_chain_id(chain_id);
+        let active_fork_id = executor.backend().active_fork_id();
+        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut() {
+            cheats.env_overrides.update(active_fork_id, |o| o.chain_id = Some(chain_id));
+        }
+    }
+    if let Some(gas_price) = prestate.gas_price {
+        let gas_price = u128::try_from(gas_price)
+            .map_err(|_| eyre::eyre!("inductive prestate gas_price exceeds u128::MAX"))?;
+        executor.tx_mut().set_gas_price(gas_price);
+        let active_fork_id = executor.backend().active_fork_id();
+        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut() {
+            cheats.env_overrides.update(active_fork_id, |o| o.gas_price = Some(gas_price));
+        }
+    }
+    let has_block_override = prestate.block_timestamp.is_some()
+        || prestate.block_number.is_some()
+        || prestate.block_basefee.is_some()
+        || prestate.block_prevrandao.is_some()
+        || prestate.block_gaslimit.is_some()
+        || prestate.block_coinbase.is_some()
+        || prestate.block_blob_basefee.is_some();
+    if has_block_override {
+        let apply_block = |block: &mut BlockEnvFor<FEN>| {
+            if let Some(timestamp) = prestate.block_timestamp {
+                block.timestamp = timestamp;
+            }
+            if let Some(number) = prestate.block_number {
+                block.number = number;
+            }
+            if let Some(basefee) = prestate.block_basefee {
+                block.basefee = basefee;
+            }
+            if let Some(prevrandao) = prestate.block_prevrandao {
+                block.difficulty = prevrandao;
+                block.prevrandao = prevrandao;
+            }
+            if let Some(gaslimit) = prestate.block_gaslimit {
+                block.gas_limit = gaslimit;
+            }
+            if let Some(coinbase) = prestate.block_coinbase {
+                block.beneficiary = coinbase;
+            }
+            if let Some(blob_basefee) = prestate.block_blob_basefee {
+                block.blob_basefee = blob_basefee;
+            }
+        };
+        apply_block(&mut executor.evm_env_mut().block);
+        let updated_block = executor.evm_env().block;
+        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut() {
+            if let Some(block) = cheats.block.as_mut() {
+                apply_block(block);
+            } else {
+                cheats.block = Some(updated_block);
+            }
         }
     }
     Ok(())

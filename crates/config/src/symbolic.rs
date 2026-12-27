@@ -232,11 +232,14 @@ pub struct SymbolicConfig {
     /// the whole wall-clock exploration of a symbolic invariant test before it falls back to
     /// fuzzing. Once the solver leaves a branch of a stateless test undecided, which makes the
     /// test incomplete, it also bounds the rest of that test, starting from the first undecided
-    /// query, or once a path reaches `max_depth`, starting there. When a stateless test reaches
-    /// `max_paths` and is rerun with merged loop exits, the rerun takes one more timeout, or what
-    /// is left of the running one; in `forge equivalence`, both passes share the configured
-    /// timeout. A timeout makes the result incomplete. `0` removes these limits, except for
-    /// `live`, where it disables assistance.
+    /// query, or once a path reaches `max_depth`, starting there. With `unbounded`,
+    /// `unbounded_dynamic_lengths` or `cse`, it bounds the whole wall-clock run of a stateless
+    /// test from the start, including counterexample minimization, which then takes at most five
+    /// seconds; otherwise minimization takes at most one more timeout. When a stateless test
+    /// reaches `max_paths` and is rerun with merged loop exits, the rerun takes one more timeout,
+    /// or what is left of the running one; in `forge equivalence`, both passes share the
+    /// configured timeout. A timeout makes the result incomplete. `0` removes these limits, except
+    /// for `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
@@ -273,8 +276,32 @@ pub struct SymbolicConfig {
     /// Maximum number of calls in a bounded symbolic invariant sequence.
     ///
     /// A `PASS` covers only sequences up to this length; deeper sequences are not explored and
-    /// not reported as incomplete.
+    /// not reported as incomplete. Ignored when `inductive` is enabled.
     pub invariant_depth: u32,
+    /// Whether to prove stateful invariants unboundedly by `k`-induction.
+    ///
+    /// When enabled, `invariant*` and `statefulFuzz*` functions run a 2-phase inductive proof:
+    /// a concrete base case covering depths `0..inductive_k - 1` from `setUp()`, followed by a
+    /// `k`-step inductive step starting from an arbitrary invariant-satisfying symbolic pre-state.
+    /// A `PASS` proves the invariant holds for all transaction counts within the modeled EVM
+    /// surface and configured path, depth, solver-query, and calldata bounds. The
+    /// `--symbolic-inductive` flag also enables this.
+    #[serde(default)]
+    pub inductive: bool,
+    /// Induction depth `k` used when `inductive` is enabled.
+    ///
+    /// `1` proves 1-inductive invariants (base case at depth `0`, 1-step inductive transition).
+    /// Larger values verify bounded depths `0..k - 1` from `setUp()` and assume the invariant
+    /// holds across `k` consecutive transitions from an arbitrary pre-state. Values below `1`
+    /// report an incomplete run. The `--symbolic-inductive-k` flag also sets this.
+    ///
+    /// Block environment fields, such as the timestamp and number, are symbolic in the pre-state
+    /// and stay fixed across the `k` transitions unless a call changes them with a cheatcode, as
+    /// in a concrete campaign without `max_time_delay` or `max_block_delay`. Results with `k >= 2`
+    /// list this as the `fixed_block_env` semantic assumption, which does not make them
+    /// incomplete.
+    #[serde(default = "default_inductive_k")]
+    pub inductive_k: u32,
     /// Order in which pending symbolic paths are explored.
     ///
     /// It only changes which queued path runs next, not path or solver limits or portfolio
@@ -331,10 +358,23 @@ pub struct SymbolicConfig {
     /// `default_dynamic_length` apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_bytes_lengths: Vec<u32>,
+    /// Whether dynamic ABI inputs use symbolic lengths instead of fixed-length expansion.
+    ///
+    /// When enabled, top-level dynamic `bytes`, `string`, and 1D dynamic primitive arrays
+    /// (`uint256[]`, `address[]`, `bytes32[]`, and similar) are modeled as a single
+    /// symbolic-length calldata shape backed by SMT arrays, instead of eagerly expanding
+    /// `default_dynamic_length` or `array_lengths`. `max_calldata_bytes` caps the calldata size
+    /// unless `unbounded` is also enabled, which leaves only the 64-bit range of ABI lengths and
+    /// offsets as a limit. Explicit per-argument `dynamic_lengths`, `default_array_lengths`,
+    /// `default_bytes_lengths`, and `array_lengths` overrides still take precedence when set. The
+    /// `--symbolic-unbounded-abi` flag also enables this.
+    #[serde(default)]
+    pub unbounded_dynamic_lengths: bool,
     /// Maximum size of symbolic calldata, in bytes.
     ///
     /// Generated calldata larger than this, and symbolic-size data copies above it during
-    /// execution, are unsupported and make the result incomplete.
+    /// execution, are unsupported and make the result incomplete. It does not cap inputs that
+    /// `unbounded_dynamic_lengths` models with symbolic lengths when `unbounded` is also enabled.
     pub max_calldata_bytes: u32,
     /// Whether a symbolic call target may always be an address other than a known contract.
     ///
@@ -362,6 +402,28 @@ pub struct SymbolicConfig {
     ///
     /// Proofs that involve unknown existing storage hold only under the selected layout.
     pub storage_layout: SymbolicStorageLayout,
+    /// Whether to enforce strict unbounded proof mode.
+    ///
+    /// When enabled, `PASS` is only reported when no execution path was silently truncated by
+    /// `loop`, scoped to fixed dynamic ABI or helper lengths, bounded by `invariant_depth`, or
+    /// modeled with unsound fallbacks such as empty-account unknown external call targets. Any
+    /// such soundness boundary reports `Incomplete` instead of `PASS`, while confirmed
+    /// counterexamples are still reported normally. The `--symbolic-unbounded` flag also enables
+    /// this.
+    #[serde(default)]
+    pub unbounded: bool,
+    /// Whether to summarize callees once and reuse symbolic summaries at call sites.
+    ///
+    /// When enabled, external calls (`CALL`, `STATICCALL`, `DELEGATECALL`, and `CALLCODE`) to
+    /// known concrete contracts with a concrete 4-byte selector and concrete calldata length run
+    /// inline the first time. The second matching call summarizes the callee into an exact
+    /// transition relation over its bytecode, which that call and every later one instantiate.
+    /// Callees that cannot be cleanly summarized (for example, because they use cheatcodes,
+    /// contract creation, selfdestruct, un-summarized external calls, or exceed exploration
+    /// bounds) fall back to inline symbolic execution. The `--symbolic-cse` flag also enables
+    /// this.
+    #[serde(default)]
+    pub cse: bool,
 }
 
 impl Default for SymbolicConfig {
@@ -390,6 +452,8 @@ impl Default for SymbolicConfig {
             max_depth: 100_000,
             max_paths: 1_024,
             invariant_depth: 10,
+            inductive: false,
+            inductive_k: default_inductive_k(),
             exploration_order: SymbolicExplorationOrder::default(),
             max_solver_queries: 10_000,
             default_dynamic_length: 2,
@@ -398,10 +462,13 @@ impl Default for SymbolicConfig {
             dynamic_lengths: BTreeMap::new(),
             default_array_lengths: Vec::new(),
             default_bytes_lengths: Vec::new(),
+            unbounded_dynamic_lengths: false,
             max_calldata_bytes: 4_096,
             symbolic_call_targets: false,
             dump_smt: false,
             storage_layout: SymbolicStorageLayout::Solidity,
+            unbounded: false,
+            cse: false,
         }
     }
 }
@@ -422,6 +489,10 @@ impl SymbolicConfig {
     pub fn path_width(&self) -> u32 {
         self.width.unwrap_or(self.max_paths)
     }
+}
+
+const fn default_inductive_k() -> u32 {
+    1
 }
 
 #[cfg(test)]
@@ -460,5 +531,10 @@ mod tests {
         assert_eq!(config.exploration_order, SymbolicExplorationOrder::Bfs);
         assert_eq!(config.integer_encoding, SymbolicIntegerEncoding::Auto);
         assert!(!config.live);
+        assert!(!config.unbounded);
+        assert!(!config.unbounded_dynamic_lengths);
+        assert!(!config.inductive);
+        assert_eq!(config.inductive_k, 1);
+        assert!(!config.cse);
     }
 }

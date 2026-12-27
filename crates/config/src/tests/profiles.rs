@@ -392,6 +392,7 @@ fn test_standalone_sections_env() {
         jail.set_env("FOUNDRY_INVARIANT_MUTATION_WEIGHT_CMP", "7");
         jail.set_env("FOUNDRY_SYMBOLIC_MAX_PATHS", "64");
         jail.set_env("FOUNDRY_SYMBOLIC_DUMP_SMT", "true");
+        jail.set_env("FOUNDRY_SYMBOLIC_UNBOUNDED", "true");
 
         let config = Config::load().unwrap();
         assert_eq!(config.etherscan_api_key.as_deref(), Some("ABC"));
@@ -414,6 +415,7 @@ fn test_standalone_sections_env() {
         assert_eq!(config.invariant.corpus.mutation_weights.mutation_weight_cmp, 7);
         assert_eq!(config.symbolic.max_paths, 64);
         assert!(config.symbolic.dump_smt);
+        assert!(config.symbolic.unbounded);
 
         // Case variants of the variable merge their tables field by field. Windows treats
         // them as one variable, so it sets the whole table at once.

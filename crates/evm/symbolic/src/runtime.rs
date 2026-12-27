@@ -27,7 +27,8 @@ pub(crate) use folded_slots::*;
 pub(crate) use memory::*;
 pub(crate) use precompiles::*;
 pub(crate) use solver::{
-    BranchFeasibility, SmtLibSubprocessSolver, SolverCacheSnapshot, SolverSession,
+    BranchFeasibility, ChcBadQuery, ChcProblem, ChcResult, ChcTransition, SmtLibSubprocessSolver,
+    SolverCacheSnapshot, SolverSession,
 };
 pub(crate) use state::*;
 pub(crate) use symbols::*;
@@ -148,6 +149,15 @@ pub enum SymbolicError {
     /// The solver model failed path constraints that rely on the symbolic Keccak heuristic.
     #[error("solver model does not satisfy path constraints involving symbolic Keccak heuristic")]
     InvalidKeccakModel,
+    /// The materialized witness for an unbounded dynamic input exceeded
+    /// `MAX_UNBOUNDED_REPLAY_BYTES`.
+    #[error("unsupported symbolic execution feature: {0}")]
+    ReplayLengthLimit(&'static str),
+    /// A failing path's `UnboundedString` witness requires invalid UTF-8 bytes.
+    #[error(
+        "unsupported symbolic execution feature: symbolic string counterexample is not valid UTF-8"
+    )]
+    InvalidUtf8StringModel,
 }
 
 impl SymbolicError {
@@ -159,7 +169,9 @@ impl SymbolicError {
             | Self::SolverQueryLimit(_)
             | Self::DepthLimit(_)
             | Self::PathLimit(_)
-            | Self::InvalidKeccakModel => SymbolicStopReason::Stuck,
+            | Self::InvalidKeccakModel
+            | Self::ReplayLengthLimit(_)
+            | Self::InvalidUtf8StringModel => SymbolicStopReason::Stuck,
             Self::SolverUnknown | Self::Timeout(_) => SymbolicStopReason::Timeout,
             Self::Solver(_)
             | Self::MissingAccount(_)

@@ -1,15 +1,55 @@
 //! Query-level SMT-LIB assertion emission with common-subexpression bindings.
 
 use super::{normalize::ConstraintContext, *};
+use std::cell::Cell;
 
 mod int;
 
 pub(super) use int::{has_nonlinear_arithmetic, write_int_query};
 
+/// Lightweight periodic wall-clock deadline checker for SMT-LIB query construction.
+pub(super) struct SmtDeadline {
+    deadline: Option<Instant>,
+    timeout_secs: u32,
+    checks: Cell<u32>,
+}
+
+impl SmtDeadline {
+    pub(super) const fn new(deadline: Option<Instant>, timeout_secs: u32) -> Self {
+        Self { deadline, timeout_secs, checks: Cell::new(0) }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn none() -> Self {
+        Self::new(None, 0)
+    }
+
+    pub(super) fn check(&self) -> Result<(), SymbolicError> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        let next = self.checks.get().wrapping_add(1);
+        self.checks.set(next);
+        if (next & 63) == 0 && Instant::now() >= deadline {
+            return Err(SymbolicError::Timeout(self.timeout_secs));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_now(&self) -> Result<(), SymbolicError> {
+        if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(SymbolicError::Timeout(self.timeout_secs));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn write_smt_assertions(
     cx: &SymCx,
     out: &mut String,
     constraints: &[SymBoolExpr],
+    deadline: Option<Instant>,
+    timeout_secs: u32,
 ) -> Result<(), SymbolicError> {
     if constraints.is_empty() {
         return Ok(());
@@ -18,7 +58,10 @@ pub(super) fn write_smt_assertions(
         return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
     }
 
-    let plan = SmtCsePlan::new(constraints, narrow_division_widths(constraints));
+    let smt_deadline = SmtDeadline::new(deadline, timeout_secs);
+    smt_deadline.check_now()?;
+    let narrow = narrow_division_widths(constraints, &smt_deadline)?;
+    let plan = SmtCsePlan::try_new(constraints, narrow, &smt_deadline)?;
     let writer = SmtCseWriter { cx, plan: &plan };
     // define binding_0 = term_0
     // ...
@@ -27,6 +70,7 @@ pub(super) fn write_smt_assertions(
     // ...
     // assert constraint_n
     for (idx, binding) in plan.bindings.iter().enumerate() {
+        smt_deadline.check()?;
         out.push_str("(define-fun ");
         binding.write_definition_header(out, idx);
         match binding {
@@ -36,10 +80,12 @@ pub(super) fn write_smt_assertions(
         out.push_str(")\n");
     }
     for constraint in constraints {
+        smt_deadline.check()?;
         out.push_str("(assert ");
         writer.write_bool(out, constraint);
         out.push_str(")\n");
     }
+    smt_deadline.check_now()?;
     Ok(())
 }
 
@@ -70,7 +116,17 @@ struct SmtCsePlan {
 }
 
 impl SmtCsePlan {
+    #[cfg(test)]
     fn new(constraints: &[SymBoolExpr], narrow_divisions: HashMap<SymExpr, usize>) -> Self {
+        Self::try_new(constraints, narrow_divisions, &SmtDeadline::none())
+            .expect("unbounded SmtCsePlan cannot time out")
+    }
+
+    fn try_new(
+        constraints: &[SymBoolExpr],
+        narrow_divisions: HashMap<SymExpr, usize>,
+        deadline: &SmtDeadline,
+    ) -> Result<Self, SymbolicError> {
         let mut plan = Self {
             expr_visits: HashMap::default(),
             bool_visits: HashMap::default(),
@@ -79,45 +135,55 @@ impl SmtCsePlan {
         };
         for bind in [false, true] {
             for constraint in constraints {
-                plan.walk_bool(constraint, bind);
+                plan.walk_bool(constraint, bind, deadline)?;
             }
         }
-        plan
+        Ok(plan)
     }
 
     /// Walks `expr` once per pass: the counting pass counts its occurrences, and the binding pass
     /// binds each repeated one after its operands, so definitions precede their uses.
-    fn walk_expr(&mut self, expr: &SymExpr, bind: bool) {
+    fn walk_expr(
+        &mut self,
+        expr: &SymExpr,
+        bind: bool,
+        deadline: &SmtDeadline,
+    ) -> Result<(), SymbolicError> {
+        deadline.check()?;
         if !self.expr_visits.entry(expr.clone()).or_default().first(bind) {
-            return;
+            return Ok(());
         }
-        ensure_sufficient_stack(|| match expr.kind() {
-            SymExprKind::Const(_)
-            | SymExprKind::Var(_)
-            | SymExprKind::GasLeft(_)
-            | SymExprKind::Keccak { .. }
-            | SymExprKind::Hash { .. } => {}
-            SymExprKind::Not(value) => self.walk_expr(value, bind),
-            SymExprKind::BinOp(op, left, right) => {
-                self.walk_expr(left, bind);
-                self.walk_expr(right, bind);
-                // Narrow unsigned division emits the divisor again for its zero case.
-                if *op == SymBinOp::UDiv && self.narrow_divisions.contains_key(expr) {
-                    self.walk_expr(right, bind);
+        ensure_sufficient_stack(|| -> Result<(), SymbolicError> {
+            match expr.kind() {
+                SymExprKind::Const(_)
+                | SymExprKind::Var(_)
+                | SymExprKind::GasLeft(_)
+                | SymExprKind::Keccak { .. }
+                | SymExprKind::Hash { .. } => {}
+                SymExprKind::ArraySelect { index, .. } => self.walk_expr(index, bind, deadline)?,
+                SymExprKind::Not(value) => self.walk_expr(value, bind, deadline)?,
+                SymExprKind::BinOp(op, left, right) => {
+                    self.walk_expr(left, bind, deadline)?;
+                    self.walk_expr(right, bind, deadline)?;
+                    // Narrow unsigned division emits the divisor again for its zero case.
+                    if *op == SymBinOp::UDiv && self.narrow_divisions.contains_key(expr) {
+                        self.walk_expr(right, bind, deadline)?;
+                    }
+                }
+                SymExprKind::TernOp(_, left, right, modulus) => {
+                    self.walk_expr(modulus, bind, deadline)?;
+                    self.walk_expr(left, bind, deadline)?;
+                    self.walk_expr(right, bind, deadline)?;
+                    self.walk_expr(modulus, bind, deadline)?;
+                }
+                SymExprKind::Ite(cond, left, right) => {
+                    self.walk_bool(cond, bind, deadline)?;
+                    self.walk_expr(left, bind, deadline)?;
+                    self.walk_expr(right, bind, deadline)?;
                 }
             }
-            SymExprKind::TernOp(_, left, right, modulus) => {
-                self.walk_expr(modulus, bind);
-                self.walk_expr(left, bind);
-                self.walk_expr(right, bind);
-                self.walk_expr(modulus, bind);
-            }
-            SymExprKind::Ite(cond, left, right) => {
-                self.walk_bool(cond, bind);
-                self.walk_expr(left, bind);
-                self.walk_expr(right, bind);
-            }
-        });
+            Ok(())
+        })?;
         if bind
             && Self::expr_can_bind(expr)
             && let Some(visit) = self.expr_visits.get_mut(expr)
@@ -126,25 +192,35 @@ impl SmtCsePlan {
             visit.binding = Some(self.bindings.len());
             self.bindings.push(SmtBinding::Expr(expr.clone()));
         }
+        Ok(())
     }
 
-    fn walk_bool(&mut self, expr: &SymBoolExpr, bind: bool) {
+    fn walk_bool(
+        &mut self,
+        expr: &SymBoolExpr,
+        bind: bool,
+        deadline: &SmtDeadline,
+    ) -> Result<(), SymbolicError> {
+        deadline.check()?;
         if !self.bool_visits.entry(expr.clone()).or_default().first(bind) {
-            return;
+            return Ok(());
         }
-        ensure_sufficient_stack(|| match expr.kind() {
-            SymBoolExprKind::Const(_) => {}
-            SymBoolExprKind::Not(value) => self.walk_bool(value, bind),
-            SymBoolExprKind::And(values) => {
-                for value in values.iter() {
-                    self.walk_bool(value, bind);
+        ensure_sufficient_stack(|| -> Result<(), SymbolicError> {
+            match expr.kind() {
+                SymBoolExprKind::Const(_) => {}
+                SymBoolExprKind::Not(value) => self.walk_bool(value, bind, deadline)?,
+                SymBoolExprKind::And(values) => {
+                    for value in values.iter() {
+                        self.walk_bool(value, bind, deadline)?;
+                    }
+                }
+                SymBoolExprKind::Cmp(_, left, right) => {
+                    self.walk_expr(left, bind, deadline)?;
+                    self.walk_expr(right, bind, deadline)?;
                 }
             }
-            SymBoolExprKind::Cmp(_, left, right) => {
-                self.walk_expr(left, bind);
-                self.walk_expr(right, bind);
-            }
-        });
+            Ok(())
+        })?;
         if bind
             && expr.as_const().is_none()
             && let Some(visit) = self.bool_visits.get_mut(expr)
@@ -153,6 +229,7 @@ impl SmtCsePlan {
             visit.binding = Some(self.bindings.len());
             self.bindings.push(SmtBinding::Bool(expr.clone()));
         }
+        Ok(())
     }
 
     fn expr_can_bind(expr: &SymExpr) -> bool {
@@ -204,6 +281,22 @@ impl SmtCseWriter<'_> {
             | SymExprKind::GasLeft(symbol)
             | SymExprKind::Keccak { name: symbol, .. }
             | SymExprKind::Hash { name: symbol, .. } => out.push_str(self.cx.symbol_name(*symbol)),
+            SymExprKind::ArraySelect { array, index, is_byte } => {
+                let name = self.cx.symbol_name(*array);
+                if *is_byte {
+                    out.push_str("((_ zero_extend 248) (select ");
+                    out.push_str(name);
+                    out.push(' ');
+                    self.write_expr(out, index);
+                    out.push_str("))");
+                } else {
+                    out.push_str("(select ");
+                    out.push_str(name);
+                    out.push(' ');
+                    self.write_expr(out, index);
+                    out.push(')');
+                }
+            }
             SymExprKind::Not(value) => {
                 out.push_str("(bvnot ");
                 self.write_expr(out, value);
@@ -339,11 +432,20 @@ impl SmtCseWriter<'_> {
 
 /// Returns the bit width each unsigned division can run at once the constraints bound both
 /// operands, so the solver bit-blasts a narrow divider instead of a 256-bit one.
-fn narrow_division_widths(constraints: &[SymBoolExpr]) -> HashMap<SymExpr, usize> {
+fn narrow_division_widths(
+    constraints: &[SymBoolExpr],
+    deadline: &SmtDeadline,
+) -> Result<HashMap<SymExpr, usize>, SymbolicError> {
     let context = ConstraintContext::new(constraints);
     let mut widths = HashMap::default();
+    let mut timed_out = None;
     for constraint in constraints {
+        deadline.check()?;
         let _ = constraint.visit_exprs(&mut |expr| {
+            if let Err(err) = deadline.check() {
+                timed_out = Some(err);
+                return ControlFlow::Break(());
+            }
             if let SymExprKind::BinOp(SymBinOp::UDiv | SymBinOp::URem, left, right) = expr.kind() {
                 let width = context.unsigned_bits(left).max(context.unsigned_bits(right));
                 if width < 256 {
@@ -352,6 +454,9 @@ fn narrow_division_widths(constraints: &[SymBoolExpr]) -> HashMap<SymExpr, usize
             }
             ControlFlow::<()>::Continue(())
         });
+        if let Some(err) = timed_out {
+            return Err(err);
+        }
     }
-    widths
+    Ok(widths)
 }

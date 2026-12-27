@@ -1291,6 +1291,11 @@ interface Vm {
     #[cheatcode(group = Testing, safety = Safe)]
     function assume(bool condition) external pure;
 
+    /// Declares an inductive loop invariant for symbolic execution.
+    /// In concrete execution, asserts that `condition` holds.
+    #[cheatcode(group = Testing, safety = Safe)]
+    function loopInvariant(bool condition) external pure;
+
     /// Discard this run's fuzz inputs and generate new ones if next call reverted.
     #[cheatcode(group = Testing, safety = Safe)]
     function assumeNoRevert() external pure;

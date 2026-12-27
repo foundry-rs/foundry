@@ -8,6 +8,7 @@
   "required": [
     "schema_version",
     "status",
+    "unbounded",
     "incomplete",
     "bounds",
     "solver",
@@ -24,6 +25,9 @@
     "status": {
       "type": "string",
       "enum": ["pass", "fail_counterexample", "incomplete"]
+    },
+    "unbounded": {
+      "type": "boolean"
     },
     "incomplete": {
       "oneOf": [
@@ -61,6 +65,9 @@
     },
     "minimization": {
       "$ref": "#/$defs/minimization"
+    },
+    "inductive_phase": {
+      "$ref": "#/$defs/inductive_phase"
     }
   },
   "allOf": [
@@ -299,6 +306,13 @@
           "type": "integer",
           "minimum": 0
         },
+        "inductive": {
+          "type": "boolean"
+        },
+        "inductive_k": {
+          "type": "integer",
+          "minimum": 0
+        },
         "exploration_order": {
           "type": "string",
           "enum": ["bfs", "dfs"]
@@ -334,6 +348,9 @@
           "type": "array",
           "items": { "type": "integer", "minimum": 0 }
         },
+        "unbounded_dynamic_lengths": {
+          "type": "boolean"
+        },
         "max_calldata_bytes": {
           "type": "integer",
           "minimum": 0
@@ -344,6 +361,9 @@
         "storage_layout": {
           "type": "string",
           "enum": ["solidity", "generic", "zero_init"]
+        },
+        "unbounded": {
+          "type": "boolean"
         }
       }
     },
@@ -394,7 +414,12 @@
         "smt_input_bytes": { "type": "integer", "minimum": 0 },
         "smt_max_query_bytes": { "type": "integer", "minimum": 0 },
         "smt_build_time_ms": { "type": "integer", "minimum": 0 },
-        "smt_max_query_time_ms": { "type": "integer", "minimum": 0 }
+        "smt_max_query_time_ms": { "type": "integer", "minimum": 0 },
+        "int_encoding_races": { "type": "integer", "minimum": 0 },
+        "int_encoding_unsat": { "type": "integer", "minimum": 0 },
+        "unbounded": { "type": "boolean" },
+        "summaries_built": { "type": "integer", "minimum": 0 },
+        "summary_hits": { "type": "integer", "minimum": 0 }
       }
     },
     "assumption": {
@@ -404,6 +429,10 @@
       "properties": {
         "kind": {
           "type": "string"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["semantic_assumption", "soundness_gap"]
         },
         "description": {
           "type": "string"
@@ -576,6 +605,10 @@
           "minimum": 0
         }
       }
+    },
+    "inductive_phase": {
+      "type": "string",
+      "enum": ["base_case", "inductive_step"]
     }
   }
 }

@@ -235,7 +235,7 @@ impl SymbolicExecutor {
         state.link_account_constraints();
 
         let mut failure_world = state.world.clone();
-        failure_world.increment_nonce(executor, creator)?;
+        failure_world.increment_nonce(&mut self.cx, executor, creator)?;
 
         if failure_world.has_code_or_nonce(&mut self.cx, executor, created)? {
             state.world = failure_world;

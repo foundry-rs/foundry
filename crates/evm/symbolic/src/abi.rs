@@ -5,8 +5,11 @@ pub(super) struct SymbolicCalldata {
     bytes: SymBytes,
     inputs: Vec<SymbolicAbiValue>,
     constraints: Vec<SymBoolExpr>,
-    /// Symbolic length of the calldata, at most `bytes.len()`, when it is not fixed.
+    witness_preferences: Vec<SymBoolExpr>,
+    /// Symbolic length of the calldata when it is not fixed.
     size: Option<SymExpr>,
+    /// Whether any dynamic ABI parameter or fallback payload was eagerly bounded to fixed lengths.
+    bounded_dynamic_length: bool,
 }
 
 impl SymbolicCalldata {
@@ -16,7 +19,14 @@ impl SymbolicCalldata {
         constraints: Vec<SymBoolExpr>,
         size: Option<SymExpr>,
     ) -> Self {
-        Self { bytes, inputs: Vec::new(), constraints, size }
+        Self {
+            bytes,
+            inputs: Vec::new(),
+            constraints,
+            witness_preferences: Vec::new(),
+            size,
+            bounded_dynamic_length: false,
+        }
     }
 
     pub(super) fn variants(
@@ -83,6 +93,7 @@ impl SymbolicCalldata {
                 let path = AbiInputPath { halmos: abi_name.clone(), legacy: abi_name };
                 Ok((format!("{prefix}_{idx}"), path, ty))
             }),
+            true,
         )?;
 
         // Positional ABI length config must be consumed by at least one expanded variant.
@@ -96,18 +107,117 @@ impl SymbolicCalldata {
             )));
         }
 
+        let max_calldata = config.max_calldata_bytes as usize;
+        let uncapped_unbounded = config.unbounded && config.unbounded_dynamic_lengths;
         variants
             .into_iter()
-            .map(|(state, inputs)| {
+            .map(|(mut state, inputs)| {
                 let selector = SymBytes::concrete(builder.cx, function.selector().to_vec());
                 let encoded = encode_sequence(builder.cx, &inputs);
                 let bytes = SymBytes::concat(builder.cx, [selector, encoded]);
-                if bytes.len() > config.max_calldata_bytes as usize {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic calldata size exceeds configured max",
-                    ));
+                if bytes.has_symbolic_len() {
+                    let total_size = bytes.len_expr(builder.cx);
+                    if uncapped_unbounded {
+                        // In strict unbounded proof mode with unbounded dynamic ABI lengths, do
+                        // not impose an artificial `max_calldata_bytes` cap. Keep only real EVM
+                        // ABI 64-bit length/offset non-overflow bounds so 32-byte padding and
+                        // word scaling cannot wrap.
+                        let max_abi_bytes = U256::from(u64::MAX - 32);
+                        let max_abi_words = U256::from(u64::MAX / 32);
+                        for input in &inputs {
+                            match input {
+                                SymbolicAbiValue::UnboundedBytes { len, .. }
+                                | SymbolicAbiValue::UnboundedString { len, .. } => {
+                                    state.constraints.push(SymBoolExpr::cmp_word_const(
+                                        builder.cx,
+                                        SymCmpOp::Ule,
+                                        len,
+                                        max_abi_bytes,
+                                    ));
+                                }
+                                SymbolicAbiValue::UnboundedArray { len, .. } => {
+                                    state.constraints.push(SymBoolExpr::cmp_word_const(
+                                        builder.cx,
+                                        SymCmpOp::Ule,
+                                        len,
+                                        max_abi_words,
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        state.constraints.push(SymBoolExpr::cmp_word_const(
+                            builder.cx,
+                            SymCmpOp::Ule,
+                            &total_size,
+                            U256::from(u64::MAX),
+                        ));
+                    } else {
+                        let head_size: usize = inputs.iter().map(SymbolicAbiValue::head_size).sum();
+                        let min_static_size = 4usize.saturating_add(head_size).saturating_add(
+                            inputs.iter().map(SymbolicAbiValue::min_tail_bytes).sum::<usize>(),
+                        );
+                        if min_static_size > max_calldata {
+                            return Err(SymbolicError::Unsupported(
+                                "symbolic calldata size exceeds configured max",
+                            ));
+                        }
+                        let max_payload_bytes = max_calldata - min_static_size;
+                        for input in &inputs {
+                            match input {
+                                SymbolicAbiValue::UnboundedBytes { len, .. }
+                                | SymbolicAbiValue::UnboundedString { len, .. } => {
+                                    state.constraints.push(SymBoolExpr::cmp_word_const(
+                                        builder.cx,
+                                        SymCmpOp::Ule,
+                                        len,
+                                        U256::from(max_payload_bytes),
+                                    ));
+                                }
+                                SymbolicAbiValue::UnboundedArray { len, .. } => {
+                                    state.constraints.push(SymBoolExpr::cmp_word_const(
+                                        builder.cx,
+                                        SymCmpOp::Ule,
+                                        len,
+                                        U256::from(max_payload_bytes / 32),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        state.constraints.push(SymBoolExpr::cmp_word_const(
+                            builder.cx,
+                            SymCmpOp::Ule,
+                            &total_size,
+                            U256::from(max_calldata),
+                        ));
+                        if config.unbounded {
+                            state.bounded_dynamic_length = true;
+                        }
+                    }
+                    Ok(Self {
+                        bytes,
+                        inputs,
+                        constraints: state.constraints,
+                        witness_preferences: state.witness_preferences,
+                        size: Some(total_size),
+                        bounded_dynamic_length: state.bounded_dynamic_length,
+                    })
+                } else {
+                    if bytes.len() > max_calldata {
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic calldata size exceeds configured max",
+                        ));
+                    }
+                    Ok(Self {
+                        bytes,
+                        inputs,
+                        constraints: state.constraints,
+                        witness_preferences: state.witness_preferences,
+                        size: None,
+                        bounded_dynamic_length: state.bounded_dynamic_length,
+                    })
                 }
-                Ok(Self { bytes, inputs, constraints: state.constraints, size: None })
             })
             .collect()
     }
@@ -146,7 +256,8 @@ impl SymbolicCalldata {
             );
             state.constraints.push(selector.not(cx));
         }
-        let fallback = Self::unstructured(bytes, state.constraints, None);
+        let mut fallback = Self::unstructured(bytes, state.constraints, None);
+        fallback.bounded_dynamic_length = true;
 
         let mut variants = vec![empty, fallback];
         for (idx, function) in abi.functions().enumerate() {
@@ -169,6 +280,9 @@ impl SymbolicCalldata {
 
     pub(super) fn call_data(&self, cx: &mut SymCx) -> SymCalldata {
         match &self.size {
+            Some(size) if self.bytes.has_symbolic_len() => {
+                SymCalldata::with_symbolic_bytes(self.bytes.clone(), size.clone())
+            }
             Some(size) => SymCalldata::with_size_word(self.bytes.clone(), size.clone()),
             None => SymCalldata::from_bytes(cx, self.bytes.clone()),
         }
@@ -176,10 +290,8 @@ impl SymbolicCalldata {
 
     /// Returns this calldata ABI-encoded as a single `bytes` value.
     pub(super) fn abi_encoded_bytes(&self, cx: &mut SymCx) -> SymBytes {
-        let value = SymbolicAbiValue::Bytes {
-            len: SymExpr::constant(cx, U256::from(self.bytes.len())),
-            bytes: self.bytes.clone(),
-        };
+        let len = self.size.clone().unwrap_or_else(|| self.bytes.len_expr(cx));
+        let value = SymbolicAbiValue::Bytes { len, bytes: self.bytes.clone() };
         encode_sequence(cx, [&value])
     }
 
@@ -188,9 +300,118 @@ impl SymbolicCalldata {
         &self.constraints
     }
 
+    /// Returns preferred witness constraints (e.g. small symbolic dynamic lengths).
+    pub(super) fn witness_preferences(&self) -> &[SymBoolExpr] {
+        &self.witness_preferences
+    }
+
     /// Consumes this symbolic calldata into its constraints.
     pub(super) fn into_constraints(self) -> Vec<SymBoolExpr> {
         self.constraints
+    }
+
+    /// Returns whether any dynamic ABI parameter or fallback payload was bounded to fixed lengths.
+    pub(super) const fn has_bounded_dynamic_length(&self) -> bool {
+        self.bounded_dynamic_length
+    }
+
+    /// Returns `(len_expr, elem_bytes)` pairs for every unbounded dynamic ABI input
+    /// (`elem_bytes = 1` for `bytes`/`string`, `32` for word-indexed dynamic arrays).
+    pub(super) fn unbounded_input_lengths(&self) -> Vec<(SymExpr, usize)> {
+        let mut lengths = Vec::new();
+        for input in &self.inputs {
+            match input {
+                SymbolicAbiValue::UnboundedBytes { len, .. }
+                | SymbolicAbiValue::UnboundedString { len, .. } => {
+                    lengths.push((len.clone(), 1));
+                }
+                SymbolicAbiValue::UnboundedArray { len, .. } => {
+                    lengths.push((len.clone(), 32));
+                }
+                _ => {}
+            }
+        }
+        lengths
+    }
+
+    /// Returns constraints bounding each unbounded dynamic ABI input to fit within
+    /// `MAX_UNBOUNDED_REPLAY_BYTES`, used to prefer concretely replayable witnesses when short
+    /// witness preferences are unsatisfiable.
+    pub(super) fn replay_length_limit_constraints(&self, cx: &mut SymCx) -> Vec<SymBoolExpr> {
+        let mut constraints = Vec::new();
+        for input in &self.inputs {
+            match input {
+                SymbolicAbiValue::UnboundedBytes { len, .. }
+                | SymbolicAbiValue::UnboundedString { len, .. } => {
+                    constraints.push(SymBoolExpr::cmp_word_const(
+                        cx,
+                        SymCmpOp::Ule,
+                        len,
+                        U256::from(MAX_UNBOUNDED_REPLAY_BYTES),
+                    ));
+                }
+                SymbolicAbiValue::UnboundedArray { len, .. } => {
+                    constraints.push(SymBoolExpr::cmp_word_const(
+                        cx,
+                        SymCmpOp::Ule,
+                        len,
+                        U256::from(MAX_UNBOUNDED_REPLAY_BYTES / 32),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        constraints
+    }
+
+    /// Returns UTF-8 refinement constraint sets (ASCII-only first, then full UTF-8) for any
+    /// `UnboundedString` input whose bytes under `model` are not valid UTF-8.
+    pub(super) fn unbounded_string_utf8_refinements(
+        &self,
+        cx: &mut SymCx,
+        model: &(impl SymbolicModelLookup + ?Sized),
+    ) -> Result<Option<[Vec<SymBoolExpr>; 2]>, SymbolicError> {
+        let mut needs_refinement = false;
+        let mut ascii_constraints = Vec::new();
+        let mut utf8_constraints = Vec::new();
+        for input in &self.inputs {
+            let SymbolicAbiValue::UnboundedString { len, array } = input else { continue };
+            let concrete_len = len.eval_model(model)?;
+            let concrete_len = usize::try_from(concrete_len)
+                .ok()
+                .filter(|len| *len <= MAX_UNBOUNDED_REPLAY_BYTES)
+                .ok_or(SymbolicError::ReplayLengthLimit(
+                    "symbolic dynamic string length exceeds replay materialization limit",
+                ))?;
+            let raw: Vec<u8> = (0..concrete_len)
+                .map(|idx| {
+                    model.array_value(*array, U256::from(idx)).unwrap_or(U256::ZERO).to::<u8>()
+                })
+                .collect();
+            if std::str::from_utf8(&raw).is_ok() {
+                continue;
+            }
+            needs_refinement = true;
+            let len_pin = SymBoolExpr::eq_word_const(cx, len, U256::from(concrete_len));
+            ascii_constraints.push(len_pin.clone());
+            utf8_constraints.push(len_pin);
+            let byte_exprs: Vec<SymExpr> = (0..concrete_len)
+                .map(|idx| {
+                    let idx_expr = SymExpr::constant(cx, U256::from(idx));
+                    SymExpr::array_select_byte(cx, *array, idx_expr)
+                })
+                .collect();
+            for byte in &byte_exprs {
+                ascii_constraints.push(SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Ult,
+                    byte,
+                    U256::from(0x80),
+                ));
+            }
+            utf8_constraints.extend(utf8_conditions(cx, &byte_exprs, None));
+        }
+        Ok(needs_refinement.then_some([ascii_constraints, utf8_constraints]))
     }
 
     pub(super) fn model_to_args(
@@ -245,7 +466,9 @@ impl SymbolicCalldata {
 #[derive(Clone, Debug, Default)]
 pub(super) struct SymbolicAbiState {
     constraints: Vec<SymBoolExpr>,
+    witness_preferences: Vec<SymBoolExpr>,
     positional_dynamic_index: usize,
+    bounded_dynamic_length: bool,
 }
 
 #[derive(Debug)]
@@ -302,6 +525,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         name: String,
         path: AbiInputPath,
         ty: &DynSolType,
+        top_level: bool,
     ) -> Result<Vec<(SymbolicAbiState, SymbolicAbiValue)>, SymbolicError> {
         let limit = calldata_variant_limit(self.config);
         let mut variants = Vec::new();
@@ -309,6 +533,23 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             DynSolType::Bytes | DynSolType::String => {
                 let is_string = matches!(ty, DynSolType::String);
                 let kind = if is_string { DynamicKind::String } else { DynamicKind::Bytes };
+                if top_level && self.use_unbounded_dynamic(&state, &name, &path, kind) {
+                    let len = self.fresh_word(&format!("{name}_len"));
+                    let array = self.cx.intern(&format!("{name}_arr"));
+                    state.witness_preferences.push(SymBoolExpr::cmp_word_const(
+                        self.cx,
+                        SymCmpOp::Ule,
+                        &len,
+                        U256::from(UNBOUNDED_BYTES_WITNESS_PREF_LEN),
+                    ));
+                    let value = if is_string {
+                        SymbolicAbiValue::UnboundedString { len, array }
+                    } else {
+                        SymbolicAbiValue::UnboundedBytes { len, array }
+                    };
+                    push_variant(&mut variants, (state, value), limit)?;
+                    return Ok(variants);
+                }
                 for len in self.next_dynamic_length_options(&mut state, &name, &path, kind)? {
                     let mut state = state.clone();
                     let bytes = (0..len as usize)
@@ -327,12 +568,41 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 }
             }
             DynSolType::Array(inner) => {
+                if top_level
+                    && self.use_unbounded_dynamic(&state, &name, &path, DynamicKind::Array)
+                    && let Some(elem_kind) = primitive_word_element_kind(inner)
+                {
+                    let len = self.fresh_word(&format!("{name}_len"));
+                    let array = self.cx.intern(&format!("{name}_arr"));
+                    state.witness_preferences.push(SymBoolExpr::cmp_word_const(
+                        self.cx,
+                        SymCmpOp::Ule,
+                        &len,
+                        U256::from(UNBOUNDED_ARRAY_WITNESS_PREF_LEN),
+                    ));
+                    push_variant(
+                        &mut variants,
+                        (
+                            state,
+                            SymbolicAbiValue::UnboundedArray {
+                                elem_ty: (**inner).clone(),
+                                elem_kind,
+                                len,
+                                array,
+                            },
+                        ),
+                        limit,
+                    )?;
+                    return Ok(variants);
+                }
                 let lengths =
                     self.next_dynamic_length_options(&mut state, &name, &path, DynamicKind::Array)?;
                 for len in lengths {
                     let elements = (0..len as usize)
                         .map(|idx| Ok((format!("{name}_{idx}"), path.element(idx), &**inner)));
-                    for (state, elements) in self.elements_variants(state.clone(), elements)? {
+                    for (state, elements) in
+                        self.elements_variants(state.clone(), elements, false)?
+                    {
                         push_variant(
                             &mut variants,
                             (state, SymbolicAbiValue::Array { elements }),
@@ -345,7 +615,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 let elements =
                     (0..*len).map(|idx| Ok((format!("{name}_{idx}"), path.element(idx), &**inner)));
                 return Ok(self
-                    .elements_variants(state, elements)?
+                    .elements_variants(state, elements, false)?
                     .into_iter()
                     .map(|(state, elements)| (state, SymbolicAbiValue::FixedArray { elements }))
                     .collect());
@@ -356,7 +626,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                     .enumerate()
                     .map(|(idx, ty)| Ok((format!("{name}_{idx}"), path.member(idx), ty)));
                 return Ok(self
-                    .elements_variants(state, elements)?
+                    .elements_variants(state, elements, false)?
                     .into_iter()
                     .map(|(state, elements)| (state, SymbolicAbiValue::Tuple { elements }))
                     .collect());
@@ -369,12 +639,32 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         Ok(variants)
     }
 
+    fn use_unbounded_dynamic(
+        &self,
+        state: &SymbolicAbiState,
+        name: &str,
+        path: &AbiInputPath,
+        kind: DynamicKind,
+    ) -> bool {
+        if !self.config.unbounded_dynamic_lengths {
+            return false;
+        }
+        let has_named = std::iter::once(name)
+            .chain(path.halmos.as_deref())
+            .chain(path.legacy.as_deref())
+            .any(|name| self.config.dynamic_lengths.contains_key(name));
+        !has_named
+            && kind.default_lengths(self.config).is_none()
+            && state.positional_dynamic_index >= self.config.array_lengths.len()
+    }
+
     /// Expands the variants of a sequence of values, each named, keyed, and typed by an item of
     /// `items`.
     fn elements_variants<T: std::borrow::Borrow<DynSolType>>(
         &mut self,
         state: SymbolicAbiState,
         items: impl IntoIterator<Item = Result<(String, AbiInputPath, T), SymbolicError>>,
+        top_level: bool,
     ) -> Result<Vec<(SymbolicAbiState, Vec<SymbolicAbiValue>)>, SymbolicError> {
         let limit = calldata_variant_limit(self.config);
         let mut variants = vec![(state, Vec::new())];
@@ -383,7 +673,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             let mut next_variants = Vec::new();
             for (state, elements) in variants {
                 for (state, value) in
-                    self.value_variants(state, name.clone(), path.clone(), ty.borrow())?
+                    self.value_variants(state, name.clone(), path.clone(), ty.borrow(), top_level)?
                 {
                     let mut elements = elements.clone();
                     elements.push(value);
@@ -412,6 +702,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         path: &AbiInputPath,
         kind: DynamicKind,
     ) -> Result<Vec<u32>, SymbolicError> {
+        state.bounded_dynamic_length = true;
         // The Halmos path wins over the legacy one.
         let named_lengths = std::iter::once(name)
             .chain(path.halmos.as_deref())
@@ -535,16 +826,54 @@ impl AbiInputPath {
 
 #[derive(Clone, Debug)]
 pub(super) enum SymbolicAbiValue {
-    Bool { word: SymExpr },
-    Uint { bits: usize, word: SymExpr },
-    Int { bits: usize, word: SymExpr },
-    FixedBytes { bytes: SymBytes, size: usize },
-    Address { word: SymExpr },
-    Bytes { len: SymExpr, bytes: SymBytes },
-    String { bytes: SymBytes },
-    Array { elements: Vec<Self> },
-    FixedArray { elements: Vec<Self> },
-    Tuple { elements: Vec<Self> },
+    Bool {
+        word: SymExpr,
+    },
+    Uint {
+        bits: usize,
+        word: SymExpr,
+    },
+    Int {
+        bits: usize,
+        word: SymExpr,
+    },
+    FixedBytes {
+        bytes: SymBytes,
+        size: usize,
+    },
+    Address {
+        word: SymExpr,
+    },
+    Bytes {
+        len: SymExpr,
+        bytes: SymBytes,
+    },
+    String {
+        bytes: SymBytes,
+    },
+    UnboundedBytes {
+        len: SymExpr,
+        array: Symbol,
+    },
+    UnboundedString {
+        len: SymExpr,
+        array: Symbol,
+    },
+    UnboundedArray {
+        elem_ty: DynSolType,
+        elem_kind: SymWordElementKind,
+        len: SymExpr,
+        array: Symbol,
+    },
+    Array {
+        elements: Vec<Self>,
+    },
+    FixedArray {
+        elements: Vec<Self>,
+    },
+    Tuple {
+        elements: Vec<Self>,
+    },
 }
 
 impl SymbolicAbiValue {
@@ -556,10 +885,36 @@ impl SymbolicAbiValue {
             | Self::Int { .. }
             | Self::FixedBytes { .. }
             | Self::Address { .. } => false,
-            Self::Bytes { .. } | Self::String { .. } | Self::Array { .. } => true,
+            Self::Bytes { .. }
+            | Self::String { .. }
+            | Self::UnboundedBytes { .. }
+            | Self::UnboundedString { .. }
+            | Self::UnboundedArray { .. }
+            | Self::Array { .. } => true,
             Self::FixedArray { elements } | Self::Tuple { elements } => {
                 elements.iter().any(Self::is_dynamic)
             }
+        }
+    }
+
+    /// Returns the minimum byte size of the tail body for this value (0 for static values).
+    fn min_tail_bytes(&self) -> usize {
+        match self {
+            Self::UnboundedBytes { .. }
+            | Self::UnboundedString { .. }
+            | Self::UnboundedArray { .. } => 32,
+            Self::Bytes { bytes, .. } | Self::String { bytes } => {
+                32 + bytes.len().next_multiple_of(32)
+            }
+            Self::Array { elements } => {
+                32 + elements.iter().map(Self::head_size).sum::<usize>()
+                    + elements.iter().map(Self::min_tail_bytes).sum::<usize>()
+            }
+            Self::FixedArray { elements } | Self::Tuple { elements } if self.is_dynamic() => {
+                elements.iter().map(Self::head_size).sum::<usize>()
+                    + elements.iter().map(Self::min_tail_bytes).sum::<usize>()
+            }
+            _ => 0,
         }
     }
 
@@ -612,6 +967,56 @@ impl SymbolicAbiValue {
                 })?;
                 DynSolValue::String(value)
             }
+            Self::UnboundedBytes { len, array } => {
+                let len = len.eval_model(model)?;
+                let len = usize::try_from(len)
+                    .ok()
+                    .filter(|len| *len <= MAX_UNBOUNDED_REPLAY_BYTES)
+                    .ok_or(SymbolicError::ReplayLengthLimit(
+                        "symbolic dynamic bytes length exceeds replay materialization limit",
+                    ))?;
+                let bytes = (0..len)
+                    .map(|idx| {
+                        model.array_value(*array, U256::from(idx)).unwrap_or(U256::ZERO).to::<u8>()
+                    })
+                    .collect();
+                DynSolValue::Bytes(bytes)
+            }
+            Self::UnboundedString { len, array } => {
+                let len = len.eval_model(model)?;
+                let len = usize::try_from(len)
+                    .ok()
+                    .filter(|len| *len <= MAX_UNBOUNDED_REPLAY_BYTES)
+                    .ok_or(SymbolicError::ReplayLengthLimit(
+                        "symbolic dynamic string length exceeds replay materialization limit",
+                    ))?;
+                let bytes = (0..len)
+                    .map(|idx| {
+                        model.array_value(*array, U256::from(idx)).unwrap_or(U256::ZERO).to::<u8>()
+                    })
+                    .collect();
+                let value = String::from_utf8(bytes).map_err(|err| {
+                    SymbolicError::Solver(format!("invalid symbolic string model: {err}"))
+                })?;
+                DynSolValue::String(value)
+            }
+            Self::UnboundedArray { elem_ty, elem_kind, len, array } => {
+                let len = len.eval_model(model)?;
+                let len = usize::try_from(len)
+                    .ok()
+                    .filter(|len| *len <= MAX_UNBOUNDED_REPLAY_BYTES / 32)
+                    .ok_or(SymbolicError::ReplayLengthLimit(
+                        "symbolic dynamic array length exceeds replay materialization limit",
+                    ))?;
+                let values = (0..len)
+                    .map(|idx| {
+                        let raw = model.array_value(*array, U256::from(idx)).unwrap_or(U256::ZERO);
+                        let word = elem_kind.normalize_u256(raw);
+                        primitive_word_to_dyn_sol(elem_ty, word)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                DynSolValue::Array(values)
+            }
             Self::Array { elements } | Self::FixedArray { elements } | Self::Tuple { elements } => {
                 let values = elements
                     .iter()
@@ -661,6 +1066,36 @@ impl SymbolicAbiValue {
             (Self::String { bytes }, DynSolValue::String(value)) => {
                 seed_model_bytes(cx, model, bytes, value.as_bytes())
             }
+            (Self::UnboundedBytes { len, array }, DynSolValue::Bytes(value)) => {
+                let entries = value
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &byte)| (U256::from(idx), U256::from(byte)))
+                    .collect();
+                model.insert_array(*array, SymbolicArrayModel { default: U256::ZERO, entries });
+                len.assign_model_value(model, U256::from(value.len()))
+            }
+            (Self::UnboundedString { len, array }, DynSolValue::String(value)) => {
+                let entries = value
+                    .as_bytes()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &byte)| (U256::from(idx), U256::from(byte)))
+                    .collect();
+                model.insert_array(*array, SymbolicArrayModel { default: U256::ZERO, entries });
+                len.assign_model_value(model, U256::from(value.len()))
+            }
+            (Self::UnboundedArray { elem_ty, len, array, .. }, DynSolValue::Array(values)) => {
+                let mut entries = HashMap::default();
+                for (idx, value) in values.iter().enumerate() {
+                    let Some(word) = dyn_sol_to_primitive_word(elem_ty, value) else {
+                        return false;
+                    };
+                    entries.insert(U256::from(idx), word);
+                }
+                model.insert_array(*array, SymbolicArrayModel { default: U256::ZERO, entries });
+                len.assign_model_value(model, U256::from(values.len()))
+            }
             (Self::Array { elements }, DynSolValue::Array(values))
             | (Self::FixedArray { elements }, DynSolValue::FixedArray(values))
             | (Self::Tuple { elements }, DynSolValue::Tuple(values)) => {
@@ -708,14 +1143,15 @@ pub(super) fn encode_sequence<'a>(
     let head_size = values.iter().map(|value| value.head_size()).sum::<usize>();
     let mut head = Vec::with_capacity(values.len());
     let mut tail = Vec::new();
-    let mut tail_len = 0usize;
+    let mut tail_len = SymExpr::zero(cx);
 
     for value in values {
         if value.is_dynamic() {
-            let offset = SymExpr::constant(cx, U256::from(head_size + tail_len));
+            let offset = SymExpr::add_const(cx, tail_len.clone(), U256::from(head_size));
             head.push(offset.into_bytes(cx));
             let body = encode_value(cx, value);
-            tail_len += body.len();
+            let body_len = body.len_expr(cx);
+            tail_len = SymExpr::binop(cx, SymBinOp::Add, tail_len, body_len);
             tail.push(body);
         } else {
             head.push(encode_value(cx, value));
@@ -743,6 +1179,18 @@ fn encode_value(cx: &mut SymCx, value: &SymbolicAbiValue) -> SymBytes {
             let len = SymExpr::constant(cx, U256::from(bytes.len()));
             encode_packed_bytes_with_len(cx, len, bytes)
         }
+        SymbolicAbiValue::UnboundedBytes { len, array }
+        | SymbolicAbiValue::UnboundedString { len, array } => {
+            let padded_len = round_up_32_expr(cx, len);
+            let len_bytes = len.clone().into_bytes(cx);
+            let body = SymBytes::byte_array(cx, *array, len.clone(), padded_len);
+            SymBytes::concat(cx, [len_bytes, body])
+        }
+        SymbolicAbiValue::UnboundedArray { elem_kind, len, array, .. } => {
+            let len_bytes = len.clone().into_bytes(cx);
+            let body = SymBytes::word_array(cx, *array, len.clone(), *elem_kind);
+            SymBytes::concat(cx, [len_bytes, body])
+        }
         SymbolicAbiValue::Array { elements } => {
             let len = SymExpr::constant(cx, U256::from(elements.len())).into_bytes(cx);
             let elements = encode_sequence(cx, elements);
@@ -755,10 +1203,62 @@ fn encode_value(cx: &mut SymCx, value: &SymbolicAbiValue) -> SymBytes {
 }
 
 fn encode_packed_bytes_with_len(cx: &mut SymCx, len: SymExpr, bytes: &SymBytes) -> SymBytes {
+    if bytes.has_symbolic_len() {
+        let len_word = len.into_bytes(cx);
+        return SymBytes::concat(cx, [len_word, bytes.clone()]);
+    }
     let padded_len = bytes.len().next_multiple_of(32);
     let len = len.into_bytes(cx);
     let padding = SymBytes::concrete(cx, vec![0; padded_len - bytes.len()]);
     SymBytes::concat(cx, [len, bytes.clone(), padding])
+}
+
+/// Computes `(len + 31) & !31`, matching Solidity ABI 32-byte word padding.
+fn round_up_32_expr(cx: &mut SymCx, len: &SymExpr) -> SymExpr {
+    let added = SymExpr::add_const(cx, len.clone(), U256::from(31));
+    let mask = SymExpr::constant(cx, !U256::from(31));
+    SymExpr::binop(cx, SymBinOp::And, added, mask)
+}
+
+/// Maps a primitive word-sized `DynSolType` to its `SymWordElementKind`.
+const fn primitive_word_element_kind(ty: &DynSolType) -> Option<SymWordElementKind> {
+    match ty {
+        DynSolType::Bool => Some(SymWordElementKind::Uint(1)),
+        DynSolType::Address => Some(SymWordElementKind::Uint(160)),
+        DynSolType::Uint(256) | DynSolType::Int(256) | DynSolType::FixedBytes(32) => {
+            Some(SymWordElementKind::Raw)
+        }
+        DynSolType::Uint(bits) => Some(SymWordElementKind::Uint(*bits)),
+        DynSolType::Int(bits) => Some(SymWordElementKind::Int(*bits)),
+        DynSolType::FixedBytes(size) => Some(SymWordElementKind::FixedBytes(*size)),
+        _ => None,
+    }
+}
+
+fn primitive_word_to_dyn_sol(ty: &DynSolType, word: U256) -> Result<DynSolValue, SymbolicError> {
+    Ok(match ty {
+        DynSolType::Bool => DynSolValue::Bool(!word.is_zero()),
+        DynSolType::Uint(bits) => DynSolValue::Uint(mask_bits(word, *bits), *bits),
+        DynSolType::Int(bits) => DynSolValue::Int(I256::from_raw(word), *bits),
+        DynSolType::Address => DynSolValue::Address(word_to_address(word)),
+        DynSolType::FixedBytes(size) => DynSolValue::FixedBytes(B256::from(word), *size),
+        _ => return Err(SymbolicError::UnsupportedAbi(ty.to_string())),
+    })
+}
+
+fn dyn_sol_to_primitive_word(ty: &DynSolType, value: &DynSolValue) -> Option<U256> {
+    match (ty, value) {
+        (DynSolType::Bool, DynSolValue::Bool(v)) => Some(U256::from(*v as u8)),
+        (DynSolType::Uint(bits), DynSolValue::Uint(v, v_bits)) if bits == v_bits => Some(*v),
+        (DynSolType::Int(bits), DynSolValue::Int(v, v_bits)) if bits == v_bits => {
+            Some(v.into_raw())
+        }
+        (DynSolType::Address, DynSolValue::Address(v)) => Some(address_word(*v)),
+        (DynSolType::FixedBytes(size), DynSolValue::FixedBytes(v, v_size)) if size == v_size => {
+            Some(U256::from_be_bytes(v.0))
+        }
+        _ => None,
+    }
 }
 
 /// Returns the conditions under which `bytes` are well-formed UTF-8, the strings Forge

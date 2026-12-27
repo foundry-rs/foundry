@@ -1927,7 +1927,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_TIMEOUT"
       ],
-      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, all their checks of whether an iteration counts for `loop`, frontier solving, and\nthe whole wall-clock exploration of a symbolic invariant test before it falls back to\nfuzzing. Once the solver leaves a branch of a stateless test undecided, which makes the\ntest incomplete, it also bounds the rest of that test, starting from the first undecided\nquery, or once a path reaches `max_depth`, starting there. When a stateless test reaches\n`max_paths` and is rerun with merged loop exits, the rerun takes one more timeout, or what\nis left of the running one; in `forge equivalence`, both passes share the configured\ntimeout. A timeout makes the result incomplete. `0` removes these limits, except for\n`live`, where it disables assistance."
+      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, all their checks of whether an iteration counts for `loop`, frontier solving, and\nthe whole wall-clock exploration of a symbolic invariant test before it falls back to\nfuzzing. Once the solver leaves a branch of a stateless test undecided, which makes the\ntest incomplete, it also bounds the rest of that test, starting from the first undecided\nquery, or once a path reaches `max_depth`, starting there. With `unbounded`,\n`unbounded_dynamic_lengths` or `cse`, it bounds the whole wall-clock run of a stateless\ntest from the start, including counterexample minimization, which then takes at most five\nseconds; otherwise minimization takes at most one more timeout. When a stateless test\nreaches `max_paths` and is rerun with merged loop exits, the rerun takes one more timeout,\nor what is left of the running one; in `forge equivalence`, both passes share the\nconfigured timeout. A timeout makes the result incomplete. `0` removes these limits, except\nfor `live`, where it disables assistance."
     },
     {
       "key": "symbolic.loop",
@@ -1993,7 +1993,29 @@
       "env": [
         "FOUNDRY_SYMBOLIC_INVARIANT_DEPTH"
       ],
-      "description": "Maximum number of calls in a bounded symbolic invariant sequence.\n\nA `PASS` covers only sequences up to this length; deeper sequences are not explored and\nnot reported as incomplete."
+      "description": "Maximum number of calls in a bounded symbolic invariant sequence.\n\nA `PASS` covers only sequences up to this length; deeper sequences are not explored and\nnot reported as incomplete. Ignored when `inductive` is enabled."
+    },
+    {
+      "key": "symbolic.inductive",
+      "section": "symbolic",
+      "type": "boolean",
+      "table": false,
+      "default": "false",
+      "env": [
+        "FOUNDRY_SYMBOLIC_INDUCTIVE"
+      ],
+      "description": "Whether to prove stateful invariants unboundedly by `k`-induction.\n\nWhen enabled, `invariant*` and `statefulFuzz*` functions run a 2-phase inductive proof:\na concrete base case covering depths `0..inductive_k - 1` from `setUp()`, followed by a\n`k`-step inductive step starting from an arbitrary invariant-satisfying symbolic pre-state.\nA `PASS` proves the invariant holds for all transaction counts within the modeled EVM\nsurface and configured path, depth, solver-query, and calldata bounds. The\n`--symbolic-inductive` flag also enables this."
+    },
+    {
+      "key": "symbolic.inductive_k",
+      "section": "symbolic",
+      "type": "integer",
+      "table": false,
+      "default": "1",
+      "env": [
+        "FOUNDRY_SYMBOLIC_INDUCTIVE_K"
+      ],
+      "description": "Induction depth `k` used when `inductive` is enabled.\n\n`1` proves 1-inductive invariants (base case at depth `0`, 1-step inductive transition).\nLarger values verify bounded depths `0..k - 1` from `setUp()` and assume the invariant\nholds across `k` consecutive transitions from an arbitrary pre-state. Values below `1`\nreport an incomplete run. The `--symbolic-inductive-k` flag also sets this.\n\nBlock environment fields, such as the timestamp and number, are symbolic in the pre-state\nand stay fixed across the `k` transitions unless a call changes them with a cheatcode, as\nin a concrete campaign without `max_time_delay` or `max_block_delay`. Results with `k >= 2`\nlist this as the `fixed_block_env` semantic assumption, which does not make them\nincomplete."
     },
     {
       "key": "symbolic.exploration_order",
@@ -2088,6 +2110,17 @@
       "description": "Set of lengths for ABI `bytes` and `string` values without a `dynamic_lengths` entry.\n\nEach length becomes a separate calldata shape. When empty, `array_lengths` and then\n`default_dynamic_length` apply."
     },
     {
+      "key": "symbolic.unbounded_dynamic_lengths",
+      "section": "symbolic",
+      "type": "boolean",
+      "table": false,
+      "default": "false",
+      "env": [
+        "FOUNDRY_SYMBOLIC_UNBOUNDED_DYNAMIC_LENGTHS"
+      ],
+      "description": "Whether dynamic ABI inputs use symbolic lengths instead of fixed-length expansion.\n\nWhen enabled, top-level dynamic `bytes`, `string`, and 1D dynamic primitive arrays\n(`uint256[]`, `address[]`, `bytes32[]`, and similar) are modeled as a single\nsymbolic-length calldata shape backed by SMT arrays, instead of eagerly expanding\n`default_dynamic_length` or `array_lengths`. `max_calldata_bytes` caps the calldata size\nunless `unbounded` is also enabled, which leaves only the 64-bit range of ABI lengths and\noffsets as a limit. Explicit per-argument `dynamic_lengths`, `default_array_lengths`,\n`default_bytes_lengths`, and `array_lengths` overrides still take precedence when set. The\n`--symbolic-unbounded-abi` flag also enables this."
+    },
+    {
       "key": "symbolic.max_calldata_bytes",
       "section": "symbolic",
       "type": "integer",
@@ -2096,7 +2129,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_CALLDATA_BYTES"
       ],
-      "description": "Maximum size of symbolic calldata, in bytes.\n\nGenerated calldata larger than this, and symbolic-size data copies above it during\nexecution, are unsupported and make the result incomplete."
+      "description": "Maximum size of symbolic calldata, in bytes.\n\nGenerated calldata larger than this, and symbolic-size data copies above it during\nexecution, are unsupported and make the result incomplete. It does not cap inputs that\n`unbounded_dynamic_lengths` models with symbolic lengths when `unbounded` is also enabled."
     },
     {
       "key": "symbolic.symbolic_call_targets",
@@ -2135,6 +2168,28 @@
         "FOUNDRY_SYMBOLIC_STORAGE_LAYOUT"
       ],
       "description": "How symbolic tests model storage they have not written.\n\n- `solidity`: reads at concrete slots use the existing state; a read of an unwritten slot\n  at a symbolic key returns any slot the account already has, such as those `setUp` wrote,\n  or else an unknown value.\n- `generic`: every storage read may return an arbitrary value, as if\n  `vm.setArbitraryStorage` applied to every account.\n- `zero_init`: like `solidity`, but a read of an unwritten slot at a symbolic key returns\n  zero. Use it for aggregate ghost variables that start from zero.\n\nProofs that involve unknown existing storage hold only under the selected layout."
+    },
+    {
+      "key": "symbolic.unbounded",
+      "section": "symbolic",
+      "type": "boolean",
+      "table": false,
+      "default": "false",
+      "env": [
+        "FOUNDRY_SYMBOLIC_UNBOUNDED"
+      ],
+      "description": "Whether to enforce strict unbounded proof mode.\n\nWhen enabled, `PASS` is only reported when no execution path was silently truncated by\n`loop`, scoped to fixed dynamic ABI or helper lengths, bounded by `invariant_depth`, or\nmodeled with unsound fallbacks such as empty-account unknown external call targets. Any\nsuch soundness boundary reports `Incomplete` instead of `PASS`, while confirmed\ncounterexamples are still reported normally. The `--symbolic-unbounded` flag also enables\nthis."
+    },
+    {
+      "key": "symbolic.cse",
+      "section": "symbolic",
+      "type": "boolean",
+      "table": false,
+      "default": "false",
+      "env": [
+        "FOUNDRY_SYMBOLIC_CSE"
+      ],
+      "description": "Whether to summarize callees once and reuse symbolic summaries at call sites.\n\nWhen enabled, external calls (`CALL`, `STATICCALL`, `DELEGATECALL`, and `CALLCODE`) to\nknown concrete contracts with a concrete 4-byte selector and concrete calldata length run\ninline the first time. The second matching call summarizes the callee into an exact\ntransition relation over its bytecode, which that call and every later one instantiate.\nCallees that cannot be cleanly summarized (for example, because they use cheatcodes,\ncontract creation, selfdestruct, un-summarized external calls, or exceed exploration\nbounds) fall back to inline symbolic execution. The `--symbolic-cse` flag also enables\nthis."
     },
     {
       "key": "coverage",

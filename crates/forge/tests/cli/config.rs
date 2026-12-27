@@ -291,15 +291,20 @@ timeout = 30
 max_depth = 100000
 max_paths = 1024
 invariant_depth = 10
+inductive = false
+inductive_k = 1
 exploration_order = "bfs"
 max_solver_queries = 10000
 default_dynamic_length = 2
 max_dynamic_length = 256
 array_lengths = []
+unbounded_dynamic_lengths = false
 max_calldata_bytes = 4096
 symbolic_call_targets = false
 dump_smt = false
 storage_layout = "solidity"
+unbounded = false
+cse = false
 
 [coverage]
 report = ["summary"]
@@ -427,6 +432,8 @@ fn can_extract_config_values(prj: _, cmd: _) {
             max_depth: 123,
             max_paths: 456,
             invariant_depth: 5,
+            inductive: true,
+            inductive_k: 2,
             exploration_order: SymbolicExplorationOrder::Dfs,
             max_solver_queries: 789,
             default_dynamic_length: 3,
@@ -435,10 +442,13 @@ fn can_extract_config_values(prj: _, cmd: _) {
             dynamic_lengths: std::collections::BTreeMap::from([("data".to_string(), vec![4, 5])]),
             default_array_lengths: vec![6, 7],
             default_bytes_lengths: vec![8, 9],
+            unbounded_dynamic_lengths: true,
             max_calldata_bytes: 2048,
             symbolic_call_targets: true,
             dump_smt: true,
             storage_layout: SymbolicStorageLayout::Generic,
+            unbounded: false,
+            cse: true,
         },
         coverage: Default::default(),
         mutation: Default::default(),
@@ -2553,15 +2563,20 @@ fn test_default_config(prj: _, cmd: _) {
     "max_depth": 100000,
     "max_paths": 1024,
     "invariant_depth": 10,
+    "inductive": false,
+    "inductive_k": 1,
     "exploration_order": "bfs",
     "max_solver_queries": 10000,
     "default_dynamic_length": 2,
     "max_dynamic_length": 256,
     "array_lengths": [],
+    "unbounded_dynamic_lengths": false,
     "max_calldata_bytes": 4096,
     "symbolic_call_targets": false,
     "dump_smt": false,
-    "storage_layout": "solidity"
+    "storage_layout": "solidity",
+    "unbounded": false,
+    "cse": false
   },
   "coverage": {
     "report": [

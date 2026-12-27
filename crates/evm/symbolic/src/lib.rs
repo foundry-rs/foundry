@@ -80,6 +80,7 @@ enum SymbolicVmCheatcode {
     CreateUint,
     CreateUintBits(usize),
     EnableSymbolicStorage,
+    LoopInvariant,
     SnapshotStorage,
     SnapshotState,
 }
@@ -116,6 +117,7 @@ impl SymbolicVmCheatcode {
             SymbolicVm::createUintCall::SELECTOR => Self::CreateUint,
             SymbolicVm::enableSymbolicStorageCall::SELECTOR
             | Vm::setArbitraryStorage_0Call::SELECTOR => Self::EnableSymbolicStorage,
+            SymbolicVm::loopInvariantCall::SELECTOR => Self::LoopInvariant,
             SymbolicVm::snapshotStorageCall::SELECTOR => Self::SnapshotStorage,
             Vm::snapshotStateCall::SELECTOR => Self::SnapshotState,
             _ => {
@@ -140,6 +142,7 @@ impl SymbolicVmCheatcode {
             | Self::CreateBytesSized
             | Self::CreateStringSized
             | Self::EnableSymbolicStorage
+            | Self::LoopInvariant
             | Self::SnapshotStorage => 1,
             Self::CreateCalldata { target, view_flag } => target.words() + view_flag as usize,
             Self::CreateAddress
@@ -231,6 +234,9 @@ pub enum SymbolicRunResult {
         /// path with no failed `vm.expectEmit` pending, so a replay that reverts must revert with
         /// data that [`is_symbolic_failure_revert`] recognizes.
         test_frame_failure: bool,
+        /// Whether this failing path passed through a havoc'd `vm.loopInvariant` body, whose
+        /// inductive state may not be concretely reachable from `setUp()`.
+        from_loop_invariant: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
         /// An earlier counterexample whose model needs nonzero unwritten storage, which replay
@@ -363,6 +369,10 @@ pub struct SymbolicInvariantRunInput<'a> {
     /// Minimum number of calls after which a run can end. The checks at the end of a run apply to
     /// every sequence of at least this many calls, and always to those of `depth` calls.
     pub min_depth: usize,
+    /// Whether to prove the invariant unboundedly via 2-phase `k`-induction.
+    pub inductive: bool,
+    /// Induction depth `k` when [`Self::inductive`] is enabled (must be at least 1).
+    pub inductive_k: usize,
     /// Concrete invariant check interval. `0` means only check at sequence end.
     pub check_interval: u32,
     /// Whether ordinary target-call reverts should be reported as failures.
@@ -436,6 +446,62 @@ pub struct SymbolicStorageAssignment {
     pub marked_in_test: bool,
 }
 
+/// Concrete balance, nonce, and block/transaction environment pre-state overrides required to
+/// replay an inductive-step invariant counterexample.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolicInductivePrestate {
+    /// Concrete pre-state ETH balances for accounts whose balance was read symbolically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub balances: Vec<(Address, U256)>,
+    /// Concrete pre-state account nonces for accounts whose nonce was read symbolically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nonces: Vec<(Address, u64)>,
+    /// Concrete pre-state `block.timestamp`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_timestamp: Option<U256>,
+    /// Concrete pre-state `block.number`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_number: Option<U256>,
+    /// Concrete pre-state `block.basefee`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_basefee: Option<U256>,
+    /// Concrete pre-state `block.prevrandao` / `block.difficulty`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_prevrandao: Option<U256>,
+    /// Concrete pre-state `block.gaslimit`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_gaslimit: Option<U256>,
+    /// Concrete pre-state `block.coinbase`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_coinbase: Option<Address>,
+    /// Concrete pre-state `block.blobbasefee`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_blob_basefee: Option<U256>,
+    /// Concrete pre-state `block.chainid`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<U256>,
+    /// Concrete pre-state `tx.gasprice`, when read symbolically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<U256>,
+}
+
+impl SymbolicInductivePrestate {
+    /// Returns whether no balance, nonce, or environment pre-state overrides are recorded.
+    pub const fn is_empty(&self) -> bool {
+        self.balances.is_empty()
+            && self.nonces.is_empty()
+            && self.block_timestamp.is_none()
+            && self.block_number.is_none()
+            && self.block_basefee.is_none()
+            && self.block_prevrandao.is_none()
+            && self.block_gaslimit.is_none()
+            && self.block_coinbase.is_none()
+            && self.block_blob_basefee.is_none()
+            && self.chain_id.is_none()
+            && self.gas_price.is_none()
+    }
+}
+
 /// Outcome of bounded symbolic invariant execution.
 #[derive(Clone, Debug)]
 pub enum SymbolicInvariantRunResult {
@@ -449,6 +515,13 @@ pub enum SymbolicInvariantRunResult {
         sequence: Vec<SymbolicInvariantStep>,
         /// Concrete setup-storage values needed for replay.
         storage: Vec<SymbolicStorageAssignment>,
+        /// Concrete balance and block environment pre-state overrides for inductive-step replay.
+        inductive_prestate: Option<Box<SymbolicInductivePrestate>>,
+        /// Whether this counterexample came from the inductive step (starting from an arbitrary
+        /// invariant-satisfying pre-state) rather than from concrete `setUp()`.
+        inductive_step: bool,
+        /// Whether this failing path passed through a havoc'd `vm.loopInvariant` body.
+        from_loop_invariant: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
     },
@@ -676,6 +749,15 @@ pub struct SymbolicStats {
     /// `symbolic.default_dynamic_length`, because no other setting covers it.
     #[serde(skip)]
     pub used_default_length: bool,
+    /// Whether strict unbounded proof mode was active during the run.
+    #[serde(default)]
+    pub unbounded: bool,
+    /// Number of compositional function summaries constructed during the run.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub summaries_built: usize,
+    /// Number of external calls resolved using a cached compositional function summary.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub summary_hits: usize,
 }
 
 impl SymbolicStats {
@@ -698,6 +780,9 @@ impl SymbolicStats {
             int_encoding_races: self.int_encoding_races.saturating_add(other.int_encoding_races),
             int_encoding_unsat: self.int_encoding_unsat.saturating_add(other.int_encoding_unsat),
             used_default_length: self.used_default_length || other.used_default_length,
+            unbounded: self.unbounded || other.unbounded,
+            summaries_built: self.summaries_built.saturating_add(other.summaries_built),
+            summary_hits: self.summary_hits.saturating_add(other.summary_hits),
         }
     }
 }
@@ -724,12 +809,17 @@ pub struct SymbolicExecutor {
     /// Unknown calls recorded on side A's current completed path, available for side B to reuse
     /// when a call's inputs and ordinal provably match.
     equivalence_side_a_calls: Option<Arc<[runtime::UnknownCall]>>,
+    loop_invariant: executor::LoopInvariantState,
     loop_merge: executor::LoopMerge,
     /// The paths that `symbolic.loop` dropped.
     cut_loops: Vec<runtime::CutLoop>,
     /// Time spent on asking the solver which iterations that `symbolic.loop` counts really forked.
     /// All of these checks share one timeout, which bounds none of the other exploration.
     loop_fork_check_time: Duration,
+    /// Run-scoped cache of compositional function summaries (`symbolic.cse`).
+    summary_cache: executor::SummaryCache,
+    /// Active summary extraction context while building a compositional function summary.
+    summary_extraction: Option<executor::SummaryExtractionCtx>,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,

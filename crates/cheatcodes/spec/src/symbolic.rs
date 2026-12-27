@@ -17,6 +17,7 @@ sol! {
         function createString(uint256 len, string calldata name) external returns (string memory value);
         function createUint(uint256 bits, string calldata name) external returns (uint256 value);
         function enableSymbolicStorage(address target) external;
+        function loopInvariant(bool condition) external pure;
         function snapshotStorage(address target) external returns (uint256 id);
 
         function createUint8(string calldata name) external returns (uint8 value);

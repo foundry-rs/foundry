@@ -31,6 +31,23 @@ impl SymbolicExecutor {
         selector: [u8; 4],
         args_offset: Option<usize>,
     ) -> Result<CheatcodeOutcome, SymbolicError> {
+        // In inductive pre-state/intermediate assumption mode, an uncaught assertion at the
+        // predicate root constrains the assumed state directly instead of forking a failing
+        // counterexample branch whose revert message payload is discarded.
+        if state.invariant_assume && state.call_depth == 0 && state.expected_revert.is_none() {
+            return Ok(match pass.as_const() {
+                Some(true) => CheatcodeOutcome::Continue(Vec::new()),
+                Some(false) => {
+                    state.assertion_failed = true;
+                    CheatcodeOutcome::Revert(SymReturnData::empty(&mut self.cx))
+                }
+                None => {
+                    state.constraints.push(pass);
+                    state.defer_feasibility_check();
+                    CheatcodeOutcome::Continue(Vec::new())
+                }
+            });
+        }
         let fail = pass.clone().not(&mut self.cx);
         match fail.as_const() {
             Some(true) => {
@@ -630,7 +647,7 @@ impl SymbolicExecutor {
         }
 
         let mut failure_world = state.world.clone();
-        failure_world.increment_nonce(executor, creator)?;
+        failure_world.increment_nonce(&mut self.cx, executor, creator)?;
         // Like Forge, an address collision fails the CREATE after the nonce bump.
         if failure_world.has_code_or_nonce(&mut self.cx, executor, created)? {
             state.world = failure_world;
@@ -2328,6 +2345,7 @@ impl SymbolicExecutor {
             getNonce_0Call::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let nonce = state.world.nonce_word(&mut self.cx, executor, target)?;
+                state.link_account_constraints();
                 Ok(CheatcodeOutcome::Continue(vec![nonce]))
             }
             computeCreateAddressCall::SELECTOR => {
@@ -2465,6 +2483,69 @@ impl SymbolicExecutor {
             setNonceCall::SELECTOR | setNonceUnsafeCall::SELECTOR => {
                 let target =
                     read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
+                if state.world.inductive_nonces() || state.world.has_symbolic_nonce(target) {
+                    let nonce_word =
+                        read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
+                    let max = U256::from(u64::MAX);
+                    let fits =
+                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ule, &nonce_word, max);
+                    let Some(fits_constraints) = self.constraints_for_condition(state, fits)?
+                    else {
+                        return Err(SymbolicError::Unsupported("symbolic vm.setNonce nonce"));
+                    };
+                    let over =
+                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ugt, &nonce_word, max);
+                    if self.constraints_for_condition(state, over)?.is_some() {
+                        return Err(SymbolicError::Unsupported("symbolic vm.setNonce nonce"));
+                    }
+                    state.constraints = fits_constraints;
+                    if selector == setNonceCall::SELECTOR {
+                        let prev =
+                            state.world.nonce_word_for_address(&mut self.cx, executor, target)?;
+                        state.link_account_constraints();
+                        let ge =
+                            SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Uge, nonce_word.clone(), prev);
+                        let lt = ge.clone().not(&mut self.cx);
+                        let ge_constraints = self.constraints_for_condition(state, ge)?;
+                        let lt_constraints = self.constraints_for_condition(state, lt)?;
+                        match (ge_constraints, lt_constraints) {
+                            (Some(ge_c), Some(lt_c)) => {
+                                let mut passing = state.clone();
+                                passing.constraints = ge_c;
+                                passing.set_persistent_symbolic_nonce(
+                                    &mut self.cx,
+                                    executor,
+                                    target,
+                                    nonce_word,
+                                )?;
+                                state.constraints = lt_c;
+                                return Ok(CheatcodeOutcome::Fork {
+                                    passing: Box::new(passing),
+                                    revert: Some(error_string_return_data(
+                                        &mut self.cx,
+                                        "vm.setNonce: new nonce must be greater than or equal to current nonce",
+                                    )),
+                                });
+                            }
+                            (Some(ge_c), None) => {
+                                state.constraints = ge_c;
+                            }
+                            (None, _) => {
+                                return Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                                    &mut self.cx,
+                                    "vm.setNonce: new nonce must be greater than or equal to current nonce",
+                                )));
+                            }
+                        }
+                    }
+                    state.set_persistent_symbolic_nonce(
+                        &mut self.cx,
+                        executor,
+                        target,
+                        nonce_word,
+                    )?;
+                    return Ok(CheatcodeOutcome::Continue(Vec::new()));
+                }
                 let nonce = read_abi_constrained_word_arg(
                     &mut self.cx,
                     state,
@@ -2512,7 +2593,17 @@ impl SymbolicExecutor {
                     code.is_empty()
                 };
                 let nonce = if is_eoa { 0 } else { 1 };
-                state.set_persistent_nonce(executor, target, nonce)?;
+                if state.world.inductive_nonces() || state.world.has_symbolic_nonce(target) {
+                    let nonce_expr = SymExpr::constant(&mut self.cx, U256::from(nonce));
+                    state.set_persistent_symbolic_nonce(
+                        &mut self.cx,
+                        executor,
+                        target,
+                        nonce_expr,
+                    )?;
+                } else {
+                    state.set_persistent_nonce(executor, target, nonce)?;
+                }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             allowCheatcodesCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),
@@ -3713,6 +3804,11 @@ impl SymbolicExecutor {
             }
             SymbolicVmCheatcode::CreateBytes | SymbolicVmCheatcode::CreateString => {
                 self.cx.used_default_length = true;
+                if self.config.unbounded {
+                    self.defer_incomplete(
+                        "bounded svm.createBytes/createString length in unbounded proof mode",
+                    );
+                }
                 let bytes =
                     state.fresh_bytes(&mut self.cx, self.config.default_dynamic_length as usize);
                 Ok(abi_bytes_return(&mut self.cx, bytes))
@@ -3746,6 +3842,9 @@ impl SymbolicExecutor {
                     read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
                 state.world.set_arbitrary_storage(&self.cx, target);
                 Ok(SymReturnData::empty(&mut self.cx))
+            }
+            SymbolicVmCheatcode::LoopInvariant => {
+                unreachable!("loopInvariant is intercepted in call_concrete_target")
             }
             SymbolicVmCheatcode::SnapshotStorage => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
@@ -3829,6 +3928,9 @@ impl SymbolicExecutor {
             )?
             .is_zero();
 
+        if self.config.unbounded {
+            self.defer_incomplete("bounded svm.createCalldata length in unbounded proof mode");
+        }
         let id = state.next_symbol;
         state.next_symbol += 1;
         // Positional `array_lengths` entries size the test function's own parameters.

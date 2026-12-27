@@ -8,6 +8,7 @@ impl SymbolicExecutor {
     pub(super) fn call(
         &mut self,
         executor: &ExecutorView<'_>,
+        code: &SymCode,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
@@ -240,9 +241,11 @@ impl SymbolicExecutor {
             }
             return self.call_concrete_target(
                 executor,
+                code,
                 state,
                 worklist,
                 used_paths,
+                call_pc,
                 kind,
                 to,
                 Some(target),
@@ -258,9 +261,11 @@ impl SymbolicExecutor {
 
         self.call_symbolic_target(
             executor,
+            code,
             state,
             worklist,
             used_paths,
+            call_pc,
             kind,
             target,
             symbolic_call_pre_state.as_ref(),
@@ -287,6 +292,11 @@ impl SymbolicExecutor {
         let size = match state.constrained_usize_checked(&mut self.cx, &size) {
             Some(Ok(size)) => BoundedCopySize::Concrete(size),
             Some(Err(_)) => return Ok(None),
+            None if self.config.unbounded_dynamic_lengths
+                || state.memory.has_symbolic_len_writes() =>
+            {
+                BoundedCopySize::UnboundedSymbolic(size)
+            }
             None => {
                 let max_limit = self.config.max_calldata_bytes as usize;
                 let max_size = self.solver_upper_bound_usize(state, &size, max_limit, reason)?;
@@ -673,7 +683,8 @@ impl SymbolicExecutor {
     ///
     /// The console rejects an unknown selector whatever follows it. Symbolic arguments of a known
     /// function are assumed to be encoded correctly, so zeros stand for their symbolic bytes, which
-    /// decode unless the input is too short for the function.
+    /// decode unless the input is too short for the function. Zeros stand for all arguments of an
+    /// input with an unbounded length.
     fn concrete_console_input(
         &mut self,
         state: &mut PathState,
@@ -682,6 +693,16 @@ impl SymbolicExecutor {
     ) -> Result<Vec<u8>, SymbolicError> {
         let mut concrete = match input.concrete_bytes(&mut self.cx, "symbolic console input") {
             Ok(input) => input,
+            // The decoder below cannot read a buffer without a bound, so only its selector counts.
+            Err(_) if input.has_symbolic_len() => {
+                let selector = input.right_aligned_word(&mut self.cx, 0, 4);
+                let Some(selector) = self.constrained_word_with_solver(state, &selector)? else {
+                    return Err(SymbolicError::Unsupported("symbolic console selector"));
+                };
+                let mut concrete = vec![0; 4 + MAX_CONSOLE_ARGS * 32];
+                concrete[..4].copy_from_slice(&selector.to_be_bytes::<32>()[28..]);
+                concrete
+            }
             Err(_) => {
                 // The size decides below how much of the input the console sees.
                 let input = input.without_size();
@@ -724,7 +745,8 @@ impl SymbolicExecutor {
         };
         // `input` is padded up to the bound of a symbolic size. The console accepts it from the
         // shortest size that it decodes, and the path follows the revert of a shorter one.
-        if let BoundedCopySize::Symbolic { size, .. } = size
+        if let BoundedCopySize::Symbolic { size, .. } | BoundedCopySize::UnboundedSymbolic(size) =
+            size
             && let Some(min_size) = (0..=concrete.len())
                 .find(|&size| console::hh::ConsoleCalls::abi_decode(&concrete[..size]).is_ok())
         {
@@ -1050,6 +1072,12 @@ impl SymbolicExecutor {
                     .collect();
                 let forks = loops.forks[jumps.first_forks..].to_vec();
                 self.cut_loops.push(CutLoop { forks, first_step, untaken_arms });
+                if let Some(ctx) = &mut self.summary_extraction {
+                    ctx.loop_truncated = true;
+                }
+                if self.config.unbounded && self.deferred_path_is_feasible(state)? {
+                    self.defer_incomplete("loop bound exceeded in unbounded proof mode");
+                }
                 return Ok(false);
             }
         }
@@ -1257,9 +1285,11 @@ impl SymbolicExecutor {
     fn call_concrete_target(
         &mut self,
         executor: &ExecutorView<'_>,
+        code: &SymCode,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
+        call_pc: usize,
         kind: CallKind,
         to: Address,
         target_word: Option<SymExpr>,
@@ -1293,6 +1323,9 @@ impl SymbolicExecutor {
                 None => true,
             };
         if (reaches_cheatcodes && to == CHEATCODE_ADDRESS) || compatibility_cheatcode {
+            if let Some(ctx) = &mut self.summary_extraction {
+                return Err(ctx.abort("cheatcode CALL in callee summary"));
+            }
             let prev_deferred = self.deferred_incomplete;
             let prev_deadline = self.deadline;
             let prev_stateless_retry_safe = self.stateless_retry_safe;
@@ -1507,6 +1540,19 @@ impl SymbolicExecutor {
                 } else {
                     (in_offset, concrete_in_offset)
                 };
+                if selector == Vm::loopInvariantCall::SELECTOR {
+                    let args_offset = concrete_in_offset
+                        .ok_or(SymbolicError::Unsupported("symbolic loopInvariant input offset"))?
+                        + 4;
+                    let cond_word = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
+                    if let Some(memory) = caller_memory {
+                        state.memory = memory;
+                    }
+                    return self.handle_loop_invariant_call(
+                        executor, code, state, worklist, used_paths, call_pc, cond_word,
+                        out_offset, &out_size,
+                    );
+                }
                 let outcome = if to == CHEATCODE_ADDRESS {
                     self.handle_foundry_cheatcode(
                         executor,
@@ -1603,8 +1649,7 @@ impl SymbolicExecutor {
             // A fork reruns the call from `pre_state`, so the attempt leaves nothing behind.
             let restore = |this: &mut Self, worklist: &mut VecDeque<PathState>| {
                 this.deferred_incomplete = prev_deferred;
-                this.deadline = prev_deadline;
-                this.cx.set_deadline(prev_deadline);
+                this.set_deadline(prev_deadline);
                 this.stateless_retry_safe = prev_stateless_retry_safe;
                 this.cut_loops.truncate(prev_cut_loops_len);
                 worklist.truncate(prev_worklist_len);
@@ -1648,6 +1693,9 @@ impl SymbolicExecutor {
             && to == HARDHAT_CONSOLE_ADDRESS
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
         {
+            if let Some(ctx) = &mut self.summary_extraction {
+                return Err(ctx.abort("console CALL in callee summary"));
+            }
             // Forge's console inspector reverts a call it cannot decode.
             let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
             let input = self.concrete_console_input(state, &input, &in_size)?;
@@ -1680,6 +1728,7 @@ impl SymbolicExecutor {
             }
         }
         let delegates = matches!(kind, CallKind::DelegateCall);
+        let (pranked_caller, pranked_origin) = state.next_call_prank_words(&mut self.cx, delegates);
         let (call_caller, call_caller_word, callee_pranks) =
             state.prank_next_call(&mut self.cx, delegates);
         // An isolated CALL is its own transaction, so it bumps the caller's nonce even when the
@@ -1693,8 +1742,14 @@ impl SymbolicExecutor {
             to
         };
         if matches!(kind, CallKind::Call | CallKind::CallCode) {
+            if let Some(ctx) = &mut self.summary_extraction
+                && state.constrained_word(&mut self.cx, &value) != Some(U256::ZERO)
+            {
+                return Err(ctx.abort("value-bearing nested CALL in callee summary"));
+            }
             if isolated && !self.has_call_mock(state, code_address, &value, &calldata)? {
-                state.world.increment_nonce(executor, call_caller)?;
+                state.world.increment_nonce(&mut self.cx, executor, call_caller)?;
+                state.link_account_constraints();
             }
             if let Some(outcome) = self.prepare_value_transfer(
                 executor,
@@ -1758,6 +1813,9 @@ impl SymbolicExecutor {
         }
 
         let runs_precompile = executor.precompiles.contains(code_address);
+        if runs_precompile && let Some(ctx) = &mut self.summary_extraction {
+            return Err(ctx.abort("precompile CALL in callee summary"));
+        }
         // An equivalence check abstracts a precompile that is not modeled as unknown code below.
         if self.equivalence.is_none() {
             if runs_precompile && !is_ethereum_precompile(code_address) {
@@ -1771,6 +1829,11 @@ impl SymbolicExecutor {
         if runs_precompile && is_ethereum_precompile(code_address) {
             let input_len = in_size.size_word(&mut self.cx);
             let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
+            if input.has_symbolic_len() {
+                return Err(SymbolicError::Unsupported(
+                    "unbounded symbolic-length precompile input",
+                ));
+            }
             let number = precompile_number(code_address);
             if number == Some(10) {
                 let input_bytes = input.materialize(&mut self.cx);
@@ -1941,8 +2004,67 @@ impl SymbolicExecutor {
             );
         }
 
+        if self.equivalence.is_none() && state.world.is_unknown_code_placeholder(code_address) {
+            if let Some(ctx) = &mut self.summary_extraction {
+                return Err(ctx.abort("symbolic CALL target in callee summary"));
+            }
+            let is_pranked = |target: &SymExpr| {
+                state.world.is_pranked_address(target)
+                    || pranked_caller
+                        .iter()
+                        .chain(&pranked_origin)
+                        .any(|word| target.symbolic_address_equivalent(word))
+            };
+            let pranked_target = target_word.as_ref().is_some_and(is_pranked)
+                || state.world.placeholder_word(code_address).is_some_and(|word| is_pranked(&word));
+            if self.config.unbounded {
+                self.defer_incomplete(
+                    "symbolic CALL target may reach unknown external code in unbounded proof mode",
+                );
+                return Ok(StepOutcome::AssumeRejected);
+            }
+            // Without a fork, an account that the run does not know is codeless in a concrete run
+            // too, so only the calls that `call_symbolic_target` also refuses need the check.
+            let sends_value = matches!(kind, CallKind::Call | CallKind::CallCode)
+                && state.constrained_word(&mut self.cx, &value).is_none_or(|word| !word.is_zero());
+            if !self.config.symbolic_call_targets
+                && !pranked_target
+                && (sends_value || !executor.unknown_accounts_are_empty(&state.block.chain_id))
+            {
+                let observed_size = target_word
+                    .as_ref()
+                    .and_then(|word| state.world.observed_extcodesize(word))
+                    .or_else(|| {
+                        state
+                            .world
+                            .placeholder_word(code_address)
+                            .and_then(|word| state.world.observed_extcodesize(&word))
+                    });
+                let observed_codeless = if let Some(size) = observed_size {
+                    if state.constrained_word(&mut self.cx, &size) == Some(U256::ZERO) {
+                        true
+                    } else {
+                        let nonzero = SymBoolExpr::eq_word_const(&mut self.cx, &size, U256::ZERO)
+                            .not(&mut self.cx);
+                        let mut check = state.constraints.clone();
+                        check.push(nonzero);
+                        !self.is_sat_with_state(state, &check)?
+                    }
+                } else {
+                    false
+                };
+                if !observed_codeless {
+                    self.defer_incomplete("symbolic CALL target has unknown code");
+                    return Ok(StepOutcome::AssumeRejected);
+                }
+            }
+        }
+
         let child_code = state.world.extcode(&mut self.cx, executor, code_address)?;
         if child_code.is_empty() {
+            if let Some(ctx) = &mut self.summary_extraction {
+                return Err(ctx.abort("codeless external CALL in callee summary"));
+            }
             self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
             let return_data = SymReturnData::empty(&mut self.cx);
             return self.finish_codeless_call(
@@ -2026,7 +2148,23 @@ impl SymbolicExecutor {
             child.call_depth_base = child.call_depth;
         }
         self.apply_call_value_transfer(executor, &mut child, kind, to, call_caller, value)?;
-        let outcomes = self.execute_external_call(executor, child, &child_code, used_paths)?;
+        let outcomes = if let Some(summary_outcomes) = self.try_apply_summary(
+            executor,
+            state,
+            &child,
+            &child_code,
+            &call_input,
+            &in_size,
+            kind,
+            code_address,
+            used_paths,
+        )? {
+            summary_outcomes
+        } else if let Some(ctx) = &mut self.summary_extraction {
+            return Err(ctx.abort("un-summarized nested CALL in callee summary"));
+        } else {
+            self.execute_external_call(executor, child, &child_code, used_paths)?
+        };
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -2034,6 +2172,7 @@ impl SymbolicExecutor {
         let assume_no_revert = state.assume_no_revert_next_call.take();
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
+            let child_summary_trace = outcome.state.summary_trace.clone();
             let callee = outcome.state.address_word.clone();
             if matches!(outcome.status, CallStatus::Revert) {
                 outcome.state.first_reverted_callee.get_or_insert_with(|| callee.clone());
@@ -2053,6 +2192,11 @@ impl SymbolicExecutor {
                     return Ok(StepOutcome::Failure);
                 }
                 JoinedCallOutcome::ExceptionalHalt(mut parent) => {
+                    if let (Some(parent_trace), Some(child_trace)) =
+                        (&mut parent.summary_trace, &child_summary_trace)
+                    {
+                        parent_trace.merge_pre_reads_from(child_trace);
+                    }
                     parent.return_data = if parent.check_expected_emit_after_call(kind) {
                         self.unmet_expected_emit_return_data()
                     } else {
@@ -2061,6 +2205,11 @@ impl SymbolicExecutor {
                     (parent, false)
                 }
                 JoinedCallOutcome::ExpectedRevert(mut parent) => {
+                    if let (Some(parent_trace), Some(child_trace)) =
+                        (&mut parent.summary_trace, &child_summary_trace)
+                    {
+                        parent_trace.merge_pre_reads_from(child_trace);
+                    }
                     parent.return_data = SymReturnData::from_concrete_bytes(
                         &mut self.cx,
                         DUMMY_CALL_OUTPUT.to_vec(),
@@ -2068,6 +2217,9 @@ impl SymbolicExecutor {
                     (parent, true)
                 }
                 JoinedCallOutcome::Success { mut parent, child, unmet_expected_revert } => {
+                    if child.summary_trace.is_some() {
+                        parent.summary_trace = child.summary_trace;
+                    }
                     parent.world = child.world;
                     if isolated {
                         parent.world.end_isolated_transaction(&original_world);
@@ -2082,6 +2234,11 @@ impl SymbolicExecutor {
                     (parent, unmet_expected_revert.is_none() && !unmet_expected_emit)
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {
+                    if let (Some(parent_trace), Some(child_trace)) =
+                        (&mut parent.summary_trace, &child.summary_trace)
+                    {
+                        parent_trace.merge_pre_reads_from(child_trace);
+                    }
                     parent.return_data = child.frame.return_data;
                     (parent, false)
                 }
@@ -2566,9 +2723,11 @@ impl SymbolicExecutor {
     fn call_symbolic_target(
         &mut self,
         executor: &ExecutorView<'_>,
+        code: &SymCode,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
+        call_pc: usize,
         kind: CallKind,
         target: SymExpr,
         symbolic_call_pre_state: Option<&PathState>,
@@ -2579,6 +2738,9 @@ impl SymbolicExecutor {
         out_offset: SymExpr,
         out_size: BoundedCopySize,
     ) -> Result<StepOutcome, SymbolicError> {
+        if let Some(ctx) = &mut self.summary_extraction {
+            return Err(ctx.abort("symbolic CALL target in callee summary"));
+        }
         if state.world.in_legacy_failed_call() {
             return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
@@ -2704,11 +2866,20 @@ impl SymbolicExecutor {
         {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
+        // In unbounded proof mode, never silently model an unknown external target as an empty
+        // no-code account: defer `Incomplete` and skip the empty-account outside branch while
+        // still checking known contract candidates for counterexamples.
+        let model_outside = outside_sat && (self.equivalence.is_some() || !self.config.unbounded);
+        if outside_sat && !model_outside {
+            self.defer_incomplete(
+                "symbolic CALL target may reach unknown external code in unbounded proof mode",
+            );
+        }
 
         let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         let mut parents = VecDeque::new();
-        if outside_sat {
+        if model_outside {
             self.defer_unlisted_precompile(executor, state, &target)?;
             let mut branch = state.clone();
             branch.constraints = outside_constraints;
@@ -2721,7 +2892,8 @@ impl SymbolicExecutor {
 
             let (call_caller, _, _) = branch.prank_next_call(&mut self.cx, delegates);
             if matches!(kind, CallKind::Call) && branch.starts_isolated_transaction(executor) {
-                branch.world.increment_nonce(executor, call_caller)?;
+                branch.world.increment_nonce(&mut self.cx, executor, call_caller)?;
+                branch.link_account_constraints();
             }
             let mut outcome = None;
             if branch.at_call_depth_limit() {
@@ -2845,6 +3017,9 @@ impl SymbolicExecutor {
             let mut cheatcode_branch = state.clone();
             cheatcode_branch.constraints.push(cheatcode_condition);
             if self.is_sat_with_state(&cheatcode_branch, &cheatcode_branch.constraints)? {
+                if call_input.has_symbolic_len() {
+                    return Err(SymbolicError::Unsupported("symbolic cheatcode CALL target"));
+                }
                 // The decoder error only depends on the selector, except for shorter calldata, so a
                 // symbolic size must cover the bytes decoded here.
                 let input = if call_input.len() < 4 {
@@ -2893,8 +3068,11 @@ impl SymbolicExecutor {
             if self.equivalence.is_none()
                 && to == SYMBOLIC_VM_COMPAT_ADDRESS
                 && matches!(kind, CallKind::Call | CallKind::StaticCall)
-                && call_input.len() >= 4
+                && (call_input.has_symbolic_len() || call_input.len() >= 4)
             {
+                if call_input.has_symbolic_len() {
+                    return Err(SymbolicError::Unsupported("symbolic cheatcode CALL target"));
+                }
                 let selector = call_input
                     .slice_concrete(&mut self.cx, 0, 4)
                     .concrete_bytes(&mut self.cx, "symbolic compatibility selector")?;
@@ -2912,9 +3090,11 @@ impl SymbolicExecutor {
                 let mut branch_worklist = VecDeque::new();
                 match self.call_concrete_target(
                     executor,
+                    code,
                     &mut branch,
                     &mut branch_worklist,
                     used_paths.saturating_add(parents.len()),
+                    call_pc,
                     kind,
                     to,
                     None,
@@ -3221,6 +3401,8 @@ impl SymbolicExecutor {
     }
 }
 
+/// The most arguments that a console function takes.
+const MAX_CONSOLE_ARGS: usize = 4;
 const KZG_POINT_EVALUATION_INPUT_LEN: usize = 192;
 const KZG_VERSIONED_HASH_OFFSET: usize = 0;
 const KZG_Z_OFFSET: usize = 32;

@@ -131,11 +131,7 @@ impl EnvOverrideState {
     }
 
     /// Updates the overrides for `fork_id`, inserting an empty entry first if absent.
-    pub(crate) fn update(
-        &mut self,
-        fork_id: Option<LocalForkId>,
-        f: impl FnOnce(&mut EnvOverrides),
-    ) {
+    pub fn update(&mut self, fork_id: Option<LocalForkId>, f: impl FnOnce(&mut EnvOverrides)) {
         f(self.by_fork.entry(fork_id).or_default());
         self.refresh_any_set();
     }

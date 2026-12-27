@@ -962,6 +962,9 @@ fn collect_bool_hard_arith_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
 }
 
 pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
+    if constraints.iter().any(SymBoolExpr::contains_array_select) {
+        return None;
+    }
     let mut vars = SymbolicVars::default();
     for constraint in constraints {
         constraint.collect_vars(&mut vars);
@@ -1073,7 +1076,9 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
 /// Unsupported expressions and exhausted search return `None`, leaving the external solver as the
 /// authoritative fallback.
 pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
-    if constraints.iter().any(SymBoolExpr::contains_hard_arith) {
+    if constraints.iter().any(SymBoolExpr::contains_hard_arith)
+        || constraints.iter().any(SymBoolExpr::contains_array_select)
+    {
         return None;
     }
 
@@ -1113,6 +1118,7 @@ pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<Symb
 fn hard_arith_search_applies(constraints: &[SymBoolExpr]) -> bool {
     constraints.iter().any(SymBoolExpr::contains_hard_arith)
         && !constraints.iter().any(SymBoolExpr::contains_symbolic_hash)
+        && !constraints.iter().any(SymBoolExpr::contains_array_select)
 }
 
 /// Returns the distinct constants of `constraints` in ascending order.
