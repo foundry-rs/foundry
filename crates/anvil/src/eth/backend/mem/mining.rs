@@ -857,6 +857,8 @@ where
             self.time.mark_block_created();
             // Queue the block for all listeners before readers can observe it, so a filter polled
             // after the block's receipt has it in its queue and a filter created after it doesn't.
+            // A block filter or subscription created between here and `drop(storage)` misses it,
+            // which is fine: the next read of the chain waits for the lock and includes the block.
             self.notify_on_new_block(header.inner().clone(), block_hash);
             drop(storage);
             drop(db_guard);
