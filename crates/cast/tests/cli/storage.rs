@@ -1320,46 +1320,49 @@ Warning: Storage layout inferred from bytecode; variable names are unavailable.
 async fn storage_inferred_layout_proxy_chain(cmd: _) {
     let (api, handle) = anvil::spawn(NodeConfig::test()).await;
     let rpc = handle.http_endpoint();
-    let outer = Address::with_last_byte(0xaa);
-    let inner = Address::with_last_byte(0xbb);
-    let implementation = Address::with_last_byte(0xcc);
-    for (proxy, target) in [(outer, inner), (inner, implementation)] {
-        api.anvil_set_code(proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
-        api.anvil_set_storage_at(
-            proxy,
-            U256::from_str(EIP1967_IMPLEMENTATION_SLOT).unwrap(),
-            target.into_word(),
-        )
-        .await
-        .unwrap();
-    }
+    let clone = Address::with_last_byte(0xaa);
+    let proxy = Address::repeat_byte(0x11);
+    let implementation = Address::repeat_byte(0x22);
+    // An EIP-1167 clone delegates to an EIP-1967 proxy. Delegatecalls keep the
+    // clone's storage, so the proxy reads its implementation slot from the clone.
+    let clone_code =
+        format!("0x363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3", hex::encode(proxy));
+    api.anvil_set_code(clone, Bytes::from_str(&clone_code).unwrap()).await.unwrap();
+    api.anvil_set_code(proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        clone,
+        U256::from_str(EIP1967_IMPLEMENTATION_SLOT).unwrap(),
+        implementation.into_word(),
+    )
+    .await
+    .unwrap();
     api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
     api.anvil_set_storage_at(
-        outer,
+        clone,
         U256::ZERO,
         B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
             .unwrap(),
     )
     .await
     .unwrap();
-    api.anvil_set_storage_at(outer, U256::from(1), B256::with_last_byte(42)).await.unwrap();
-    api.anvil_set_storage_at(outer, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(clone, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(clone, U256::from(3), B256::with_last_byte(2)).await.unwrap();
     api.anvil_set_storage_at(
-        outer,
+        clone,
         U256::from(4),
         B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
             .unwrap(),
     )
     .await
     .unwrap();
-    api.anvil_set_storage_at(outer, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+    api.anvil_set_storage_at(clone, U256::from(5), B256::with_last_byte(18)).await.unwrap();
 
     cast_cmd(&mut cmd)
-        .args(["storage", &outer.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .args(["storage", &clone.to_string(), "--infer-layout", "--rpc-url", &rpc])
         .assert_success()
         .stderr_eq(str![[r#"
-Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000AA to its implementation 0x00000000000000000000000000000000000000bb
-Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000bb to its implementation 0x00000000000000000000000000000000000000cc
+Following an EIP-1167 minimal proxy at 0x00000000000000000000000000000000000000AA to its implementation 0x1111111111111111111111111111111111111111
+Following an EIP-1967 proxy at 0x1111111111111111111111111111111111111111 to its implementation 0x2222222222222222222222222222222222222222
 Warning: Storage layout inferred from bytecode; variable names are unavailable.
 
 "#]])
@@ -1371,22 +1374,17 @@ async fn storage_inferred_layout_max_hops(cmd: _) {
     let (api, handle) = anvil::spawn(NodeConfig::test()).await;
     let rpc = handle.http_endpoint();
     let proxies = [
-        Address::with_last_byte(0xaa),
-        Address::with_last_byte(0xbb),
-        Address::with_last_byte(0xcc),
-        Address::with_last_byte(0xdd),
+        Address::repeat_byte(0x11),
+        Address::repeat_byte(0x22),
+        Address::repeat_byte(0x33),
+        Address::repeat_byte(0x44),
     ];
-    let implementation = Address::with_last_byte(0xee);
+    let implementation = Address::repeat_byte(0x55);
     for (i, proxy) in proxies.iter().enumerate() {
         let target = proxies.get(i + 1).copied().unwrap_or(implementation);
-        api.anvil_set_code(*proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
-        api.anvil_set_storage_at(
-            *proxy,
-            U256::from_str(EIP1967_IMPLEMENTATION_SLOT).unwrap(),
-            target.into_word(),
-        )
-        .await
-        .unwrap();
+        let code =
+            format!("0x363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3", hex::encode(target));
+        api.anvil_set_code(*proxy, Bytes::from_str(&code).unwrap()).await.unwrap();
     }
     api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
 
@@ -1394,10 +1392,10 @@ async fn storage_inferred_layout_max_hops(cmd: _) {
         .args(["storage", &proxies[0].to_string(), "--infer-layout", "--rpc-url", &rpc])
         .assert_failure()
         .stderr_eq(str![[r#"
-Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000AA to its implementation 0x00000000000000000000000000000000000000bb
-Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000bb to its implementation 0x00000000000000000000000000000000000000cc
-Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000cc to its implementation 0x00000000000000000000000000000000000000dd
-Error: Contract at 0x00000000000000000000000000000000000000dd is still an EIP-1967 proxy after following 3 proxies; cannot infer its storage layout
+Following an EIP-1167 minimal proxy at 0x1111111111111111111111111111111111111111 to its implementation 0x2222222222222222222222222222222222222222
+Following an EIP-1167 minimal proxy at 0x2222222222222222222222222222222222222222 to its implementation 0x3333333333333333333333333333333333333333
+Following an EIP-1167 minimal proxy at 0x3333333333333333333333333333333333333333 to its implementation 0x4444444444444444444444444444444444444444
+Error: Contract at 0x4444444444444444444444444444444444444444 is still an EIP-1167 minimal proxy after following 3 proxies; cannot infer its storage layout
 
 "#]]);
 }
@@ -1488,4 +1486,44 @@ local = {{ key = "test", url = "{url}/api" }}
 "#]]);
 
     server.abort();
+}
+
+#[casttest]
+async fn storage_inferred_layout_unsupported_explorer_chain(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let address = Address::with_last_byte(0xaa);
+    api.anvil_set_code(address, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        address,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(address, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(address, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        address,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(address, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    // Anvil's chain id has no Etherscan deployment: an unrelated ETHERSCAN_API_KEY
+    // must not block bytecode inference.
+    let cmd = cast_cmd(&mut cmd);
+    cmd.env("ETHERSCAN_API_KEY", "test");
+    cmd.args(["storage", &address.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: Could not initialize explorer client: Chain anvil-hardhat not supported
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
 }

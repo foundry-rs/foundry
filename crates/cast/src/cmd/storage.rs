@@ -181,11 +181,15 @@ impl StorageArgs {
 
         let chain = utils::get_chain(config.chain, &provider).await?;
         let client = match config.get_etherscan_config_with_chain(Some(chain))? {
-            Some(etherscan_config) => {
-                Some(etherscan_config.into_client_with_no_proxy(config.eth_rpc_no_proxy)?)
-            }
+            Some(etherscan_config) => explorer_client(
+                etherscan_config.into_client_with_no_proxy(config.eth_rpc_no_proxy),
+                self.infer_layout,
+            )?,
             None => match self.etherscan.key() {
-                Some(api_key) => Some(foundry_block_explorers::Client::new(chain, api_key)?),
+                Some(api_key) => explorer_client(
+                    foundry_block_explorers::Client::new(chain, api_key),
+                    self.infer_layout,
+                )?,
                 None if self.infer_layout => None,
                 None => {
                     eyre::bail!(
@@ -224,6 +228,25 @@ impl StorageArgs {
 /// Returns whether the artifact contains a non-empty storage layout.
 fn has_storage_layout(artifact: &ConfigurableContractArtifact) -> bool {
     artifact.storage_layout.as_ref().is_some_and(|layout| !layout.storage.is_empty())
+}
+
+/// Returns the explorer client, or `None` when initialization fails and layout inference can
+/// fall back to the bytecode.
+fn explorer_client(
+    result: std::result::Result<
+        foundry_block_explorers::Client,
+        foundry_block_explorers::errors::EtherscanError,
+    >,
+    infer_layout: bool,
+) -> Result<Option<foundry_block_explorers::Client>> {
+    match result {
+        Ok(client) => Ok(Some(client)),
+        Err(err) if infer_layout => {
+            sh_warn!("Could not initialize explorer client: {err:#}")?;
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Fetches and compiles the verified source for `source_address` from Etherscan.
@@ -813,49 +836,49 @@ fn detect_proxy(code: &[u8]) -> Option<(ProxyKind, Option<ProxySource>)> {
     if sources.is_empty() {
         return None;
     }
-
+    // Several forwarding sources mean the probe found more than one possible
+    // destination (e.g. two literal addresses, or a literal fallback next to a
+    // per-selector facet lookup). Following just one would report a partial
+    // layout, so treat the proxy as having no single implementation.
+    if sources.len() > 1 {
+        let kind = if sources.iter().any(|source| matches!(source, ProxySource::PerSelector)) {
+            ProxyKind::Diamond
+        } else {
+            ProxyKind::Delegatecall
+        };
+        return Some((kind, None));
+    }
+    let source = &sources[0];
     // A standard implementation slot names the kind outright.
-    for source in &sources {
-        if let ProxySource::Storage(storage) = source
-            && storage.size == 20
-            && let Some(kind) = proxy_kind_for_slot(&storage.slot)
-        {
-            return Some((kind, Some(source.clone())));
-        }
+    if let ProxySource::Storage(storage) = source
+        && storage.size == 20
+        && let Some(kind) = proxy_kind_for_slot(&storage.slot)
+    {
+        return Some((kind, Some(source.clone())));
     }
     // A beacon: another contract, asked `implementation()` with no arguments.
-    for source in &sources {
-        if let ProxySource::Call { selector: Some(selector), args, .. } = source
-            && *selector == BEACON_IMPLEMENTATION_SELECTOR
-            && args.is_empty()
-        {
-            return Some((ProxyKind::Beacon, Some(source.clone())));
-        }
+    if let ProxySource::Call { selector: Some(selector), args, .. } = source
+        && *selector == BEACON_IMPLEMENTATION_SELECTOR
+        && args.is_empty()
+    {
+        return Some((ProxyKind::Beacon, Some(source.clone())));
     }
-    for source in &sources {
-        if matches!(source, ProxySource::Address(_)) {
-            let kind = if minimal_proxy_implementation(code).is_some() {
-                ProxyKind::Minimal
-            } else {
-                ProxyKind::Delegatecall
-            };
-            return Some((kind, Some(source.clone())));
-        }
+    if matches!(source, ProxySource::Address(_)) {
+        let kind = if minimal_proxy_implementation(code).is_some() {
+            ProxyKind::Minimal
+        } else {
+            ProxyKind::Delegatecall
+        };
+        return Some((kind, Some(source.clone())));
     }
-    for source in &sources {
-        if matches!(source, ProxySource::Storage(_)) {
-            return Some((ProxyKind::Delegatecall, Some(source.clone())));
-        }
+    if matches!(source, ProxySource::Storage(_)) {
+        return Some((ProxyKind::Delegatecall, Some(source.clone())));
     }
-    for source in &sources {
-        if matches!(source, ProxySource::Eip7702(_)) {
-            return Some((ProxyKind::Eip7702, Some(source.clone())));
-        }
+    if matches!(source, ProxySource::Eip7702(_)) {
+        return Some((ProxyKind::Eip7702, Some(source.clone())));
     }
-    for source in &sources {
-        if matches!(source, ProxySource::PerSelector) {
-            return Some((ProxyKind::Diamond, None));
-        }
+    if matches!(source, ProxySource::PerSelector) {
+        return Some((ProxyKind::Diamond, None));
     }
     // A lookup the probe cannot name still forwards.
     Some((ProxyKind::Delegatecall, None))
@@ -870,9 +893,12 @@ fn address_from_storage_ref(word: B256, storage: &StorageRef) -> Option<Address>
 }
 
 /// Resolves the implementation address a proxy forwards to, reading chain state when needed.
+///
+/// `storage_address` is the account whose storage the proxy code runs against: the
+/// original address across delegatecall hops, since delegatecall keeps its storage.
 async fn resolve_proxy_target<P: Provider<AnyNetwork>>(
     provider: &P,
-    proxy: Address,
+    storage_address: Address,
     source: &ProxySource,
     block: Option<BlockId>,
 ) -> Result<Option<Address>> {
@@ -883,7 +909,7 @@ async fn resolve_proxy_target<P: Provider<AnyNetwork>>(
         }
         ProxySource::Storage(storage) => {
             let word = provider
-                .get_storage_at(proxy, B256::from(storage.slot).into())
+                .get_storage_at(storage_address, B256::from(storage.slot).into())
                 .block_id(block_id)
                 .await?;
             Ok(address_from_storage_ref(word.into(), storage))
@@ -895,7 +921,7 @@ async fn resolve_proxy_target<P: Provider<AnyNetwork>>(
                 ProxyValue::Constant(address) => Address::from(*address),
                 ProxyValue::Storage(storage) => {
                     let word = provider
-                        .get_storage_at(proxy, B256::from(storage.slot).into())
+                        .get_storage_at(storage_address, B256::from(storage.slot).into())
                         .block_id(block_id)
                         .await?;
                     let Some(beacon) = address_from_storage_ref(word.into(), storage) else {
@@ -927,45 +953,54 @@ async fn resolve_proxy_target<P: Provider<AnyNetwork>>(
 /// Follows proxies starting at `address` and returns the code to infer the layout from.
 async fn resolve_layout_source<P: Provider<AnyNetwork>>(
     provider: &P,
-    mut address: Address,
+    address: Address,
     mut code: Bytes,
     block: Option<BlockId>,
 ) -> Result<Bytes> {
+    // Delegatecalls keep the storage of the account whose code started the chain, so
+    // every hop reads implementation and beacon slots from the original address while
+    // the code is fetched from each target in turn.
+    let storage_address = address;
+    let mut code_address = address;
     for hop in 0..=MAX_PROXY_HOPS {
         let Some((kind, source)) = detect_proxy(&code) else {
             return Ok(code);
         };
         let Some(source) = source else {
             eyre::bail!(
-                "Contract at {address} looks like {}, but it has no single implementation to \
+                "Contract at {code_address} looks like {}, but it has no single implementation to \
                  follow; cannot infer its storage layout",
                 kind.description()
             );
         };
         if hop == MAX_PROXY_HOPS {
             eyre::bail!(
-                "Contract at {address} is still {} after following {MAX_PROXY_HOPS} proxies; \
+                "Contract at {code_address} is still {} after following {MAX_PROXY_HOPS} proxies; \
                  cannot infer its storage layout",
                 kind.description()
             );
         }
-        let Some(target) = resolve_proxy_target(provider, address, &source, block).await? else {
+        let Some(target) = resolve_proxy_target(provider, storage_address, &source, block).await?
+        else {
             eyre::bail!(
-                "Contract at {address} looks like {}, but its implementation could not be \
+                "Contract at {code_address} looks like {}, but its implementation could not be \
                  resolved; cannot infer its storage layout",
                 kind.description()
             );
         };
-        sh_status!("Following {} at {address} to its implementation {target}", kind.description())?;
+        sh_status!(
+            "Following {} at {code_address} to its implementation {target}",
+            kind.description()
+        )?;
         let target_code = provider.get_code_at(target).block_id(block.unwrap_or_default()).await?;
         if target_code.is_empty() {
             eyre::bail!(
-                "Contract at {address} looks like {}, but its implementation {target} has no \
+                "Contract at {code_address} looks like {}, but its implementation {target} has no \
                  deployed code; cannot infer its storage layout",
                 kind.description()
             );
         }
-        address = target;
+        code_address = target;
         code = target_code;
     }
     unreachable!("the loop returns or bails on the last hop")
@@ -1525,5 +1560,88 @@ contract Pinned {
     fn plain_code_is_not_a_proxy() {
         assert_eq!(detect_proxy(&hex!("5f5ff3")), None);
         assert_eq!(detect_proxy(&[]), None);
+    }
+
+    /// Branches on a storage read between two forwarding sources: the probe forks on the
+    /// outside value and reports both destinations.
+    fn ambiguous_proxy_code(second: &str) -> Vec<u8> {
+        let mut code = hex!("600054602757").to_vec();
+        code.extend_from_slice(&hex!(
+            "731111111111111111111111111111111111111111365f5f375f5f365f845af4005b"
+        ));
+        code.extend_from_slice(&hex::decode(second).unwrap());
+        code
+    }
+
+    #[test]
+    fn rejects_ambiguous_proxy_sources() {
+        let two_literals = ambiguous_proxy_code(
+            "732222222222222222222222222222222222222222365f5f375f5f365f845af400",
+        );
+        let (kind, source) = detect_proxy(&two_literals).unwrap();
+        assert_eq!(kind, ProxyKind::Delegatecall);
+        assert!(source.is_none());
+
+        let literal_and_diamond = ambiguous_proxy_code(
+            "5f3563ffffffff60e01b165f52600160205260405f2054365f5f375f5f365f845af400",
+        );
+        let (kind, source) = detect_proxy(&literal_and_diamond).unwrap();
+        assert_eq!(kind, ProxyKind::Diamond);
+        assert!(source.is_none());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_proxy_sources_reject_layout_inference() {
+        use alloy_provider::{ProviderBuilder, mock::Asserter};
+
+        let asserter = Asserter::new();
+        let provider =
+            ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter.clone());
+        let code = ambiguous_proxy_code(
+            "732222222222222222222222222222222222222222365f5f375f5f365f845af400",
+        );
+        let err = resolve_layout_source(&provider, Address::ZERO, Bytes::from(code), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no single implementation to follow"), "{err}");
+        assert!(asserter.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proxy_chain_reads_storage_from_the_original_address() {
+        use alloy_provider::{ProviderBuilder, mock::Asserter};
+
+        let clone = Address::with_last_byte(0xaa);
+        let proxy = Address::repeat_byte(0xbb);
+        let implementation = Address::with_last_byte(0xcc);
+
+        // An EIP-1167 clone delegates to an EIP-1967 proxy. Delegatecalls keep the
+        // clone's storage, so the proxy reads its implementation slot from the clone.
+        let mut clone_code = hex!("363d3d373d3d3d363d73").to_vec();
+        clone_code.extend_from_slice(proxy.as_slice());
+        clone_code.extend_from_slice(&hex!("5af43d82803e903d91602b57fd5bf3"));
+        let proxy_code = forward_from(&EIP1967_IMPLEMENTATION_SLOT.0);
+        let implementation_code = hex!("5f5ff3").to_vec();
+
+        let asserter = Asserter::new();
+        asserter.push_success(&Bytes::from(proxy_code));
+        asserter.push_success(&implementation.into_word());
+        asserter.push_success(&Bytes::from(implementation_code.clone()));
+
+        let provider =
+            ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter.clone());
+        let resolved =
+            resolve_layout_source(&provider, clone, Bytes::from(clone_code), None).await.unwrap();
+        assert_eq!(resolved, Bytes::from(implementation_code));
+
+        let requests = asserter.take_requests();
+        let storage_request =
+            requests.iter().find(|request| request.method() == "eth_getStorageAt").unwrap();
+        let params: serde_json::Value =
+            serde_json::from_str(storage_request.params().unwrap().get()).unwrap();
+        assert_eq!(
+            params[0].as_str().unwrap().to_lowercase(),
+            format!("{clone:#x}").to_lowercase()
+        );
     }
 }
