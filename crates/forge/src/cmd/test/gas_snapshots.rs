@@ -28,6 +28,11 @@ impl TestArgs {
         other_outcomes: &[TestOutcome],
     ) -> Result<()> {
         let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
+        let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
+        if !check && !emit {
+            return Ok(());
+        }
+
         let mut test_conflicts = BTreeMap::new();
         let mut outcomes = std::iter::once(outcome).chain(other_outcomes);
         let mut passes = Vec::new();
@@ -53,7 +58,6 @@ impl TestArgs {
         if passes.iter().all(BTreeMap::is_empty) {
             return Ok(());
         }
-        let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
         if check {
             // With missing/../snapshots, lookup misses the baseline until the writer creates
             // missing/. Make the prefix traversable before checking the file we would overwrite.
