@@ -480,15 +480,17 @@ pub(crate) trait ToRpcResponseResult {
     fn to_rpc_result(self) -> ResponseResult;
 }
 
-/// Converts one of anvil's response types into a `ResponseResult`.
+/// Converts the response of an RPC method into a `ResponseResult`.
 ///
 /// Unlike [`serde_json::value::to_raw_value`], this does not parse the JSON again to validate it,
 /// which takes a large part of the time for responses such as full blocks.
 pub(crate) fn to_rpc_result<T: Serialize>(val: T) -> ResponseResult {
     match serde_json::to_string(&val) {
         // SAFETY: `serde_json` wrote `json` without surrounding whitespace. It is a single
-        // well-formed value because anvil's response types write a value for every key. Debug
-        // builds assert this.
+        // well-formed value because the `Serialize` implementations of the response types, most of
+        // which come from alloy, evm2-inspectors and tempo, write a value for every key and leave
+        // the private tokens of `serde_json` to its own `RawValue` and `Number`. Debug builds
+        // assert this.
         Ok(json) => ResponseResult::Success(unsafe { RawValue::from_string_unchecked(json) }),
         Err(err) => {
             error!(%err, "Failed serialize rpc response");
