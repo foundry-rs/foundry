@@ -1,11 +1,13 @@
 use crate::opts::parse_slot;
+use alloy_chains::Chain;
 use alloy_ens::NameOrAddress;
-use alloy_network::AnyNetwork;
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_network::{AnyNetwork, TransactionBuilder};
+use alloy_primitives::{Address, B256, Bytes, U256, b256, hex, keccak256};
 use alloy_provider::Provider;
-use alloy_rpc_types::BlockId;
+use alloy_rpc_types::{BlockId, TransactionRequest};
 use clap::Parser;
-use eyre::Result;
+use evmole::{ContractInfoArgs, ProxySource, ProxyValue, StorageRecord, StorageRef};
+use eyre::{Context, Result};
 use foundry_block_explorers::contract::Metadata as ContractMetadata;
 use foundry_cli::{
     opts::{BuildOpts, EtherscanOpts, RpcOpts},
@@ -15,6 +17,7 @@ use foundry_cli::{
 use foundry_common::{
     abi::find_source,
     compile::{ProjectCompiler, add_storage_layout_output, etherscan_project},
+    constants::EIP1967_IMPLEMENTATION_SLOT,
     has_metadata_hash, shell,
 };
 use foundry_compilers::{
@@ -36,6 +39,20 @@ use std::{collections::BTreeSet, path::Path, str::FromStr};
 /// <https://github.com/ethereum/solidity/blob/develop/Changelog.md#065-2020-04-06>
 const MIN_SOLC: Version = Version::new(0, 6, 5);
 
+/// `keccak256("PROXIABLE")`, the EIP-1822 implementation slot.
+const EIP1822_IMPLEMENTATION_SLOT: B256 =
+    b256!("0xc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7");
+
+/// `keccak256("org.zeppelinos.proxy.implementation")`, OpenZeppelin's pre-EIP-1967 slot.
+const OPENZEPPELIN_IMPLEMENTATION_SLOT: B256 =
+    b256!("0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3");
+
+/// `implementation()`, the selector a beacon answers with its implementation address.
+const BEACON_IMPLEMENTATION_SELECTOR: [u8; 4] = [0x5c, 0x60, 0xda, 0x1b];
+
+/// The maximum number of proxies followed when inferring a storage layout.
+const MAX_PROXY_HOPS: usize = 3;
+
 /// CLI arguments for `cast storage`.
 #[derive(Clone, Debug, Parser)]
 pub struct StorageArgs {
@@ -54,6 +71,15 @@ pub struct StorageArgs {
     /// The known proxy address. If provided, the storage layout is retrieved from this address.
     #[arg(long,value_parser = NameOrAddress::from_str)]
     proxy: Option<NameOrAddress>,
+
+    /// Fall back to a storage layout inferred from the deployed bytecode when no verified source
+    /// is available.
+    ///
+    /// Inferred layouts have no variable names: each row shows the slot, byte offset, width and
+    /// kind (scalar, map, dyn_array or bytes). Proxies are followed to their implementation, and
+    /// values are always read from the given address.
+    #[arg(long)]
+    infer_layout: bool,
 
     /// The block height to query at.
     ///
@@ -145,37 +171,82 @@ impl StorageArgs {
                 config.dynamic_test_linking,
             )?
         {
-            return fetch_and_print_storage(provider, address, block, &artifact).await;
+            if has_storage_layout(&artifact) || !self.infer_layout {
+                return fetch_and_print_storage(provider, address, block, &artifact).await;
+            }
+            sh_warn!(
+                "Local storage layout is empty; falling back to verified source or inferred layout."
+            )?;
         }
 
         let chain = utils::get_chain(config.chain, &provider).await?;
         let client = match config.get_etherscan_config_with_chain(Some(chain))? {
             Some(etherscan_config) => {
-                etherscan_config.into_client_with_no_proxy(config.eth_rpc_no_proxy)?
+                Some(etherscan_config.into_client_with_no_proxy(config.eth_rpc_no_proxy)?)
             }
-            None => {
-                let api_key = self.etherscan.key().ok_or_else(|| {
-                    eyre::eyre!("You must provide an Etherscan API key if you're fetching a remote contract's storage.")
-                })?;
-                foundry_block_explorers::Client::new(chain, api_key)?
-            }
+            None => match self.etherscan.key() {
+                Some(api_key) => Some(foundry_block_explorers::Client::new(chain, api_key)?),
+                None if self.infer_layout => None,
+                None => {
+                    eyre::bail!(
+                        "You must provide an Etherscan API key if you're fetching a remote contract's storage."
+                    )
+                }
+            },
         };
-        // Etherscan may report `source_address` as a proxy itself, in which case the sources come
-        // from its current implementation.
-        let (source_address, source) = find_source(client, source_address).await?;
-        let metadata = source.items.first().unwrap();
-        if metadata.is_vyper() {
-            eyre::bail!("Contract at provided address is not a valid Solidity contract");
+
+        if let Some(client) = client {
+            match fetch_etherscan_storage_layout(client, source_address, chain, self.solc_version)
+                .await
+            {
+                Ok(artifact) => {
+                    if has_storage_layout(&artifact) || !self.infer_layout {
+                        return fetch_and_print_storage(provider, address, block, &artifact).await;
+                    }
+                    sh_warn!(
+                        "Verified storage layout is empty; falling back to a layout inferred from bytecode."
+                    )?;
+                }
+                Err(err) if self.infer_layout => {
+                    sh_warn!("Could not fetch verified source: {err:#}")?;
+                }
+                Err(err) => return Err(err),
+            }
         }
 
-        let artifact = compile_etherscan_storage_layout(
-            metadata,
-            source_address,
-            Config::foundry_etherscan_chain_cache_dir(chain).as_deref(),
-            self.solc_version,
-        )?;
-        fetch_and_print_storage(provider, address, block, &artifact).await
+        let layout_code =
+            resolve_layout_source(&provider, source_address, source_code, block).await?;
+        sh_warn!("Storage layout inferred from bytecode; variable names are unavailable.")?;
+        fetch_and_print_inferred_storage(provider, address, block, &layout_code).await
     }
+}
+
+/// Returns whether the artifact contains a non-empty storage layout.
+fn has_storage_layout(artifact: &ConfigurableContractArtifact) -> bool {
+    artifact.storage_layout.as_ref().is_some_and(|layout| !layout.storage.is_empty())
+}
+
+/// Fetches and compiles the verified source for `source_address` from Etherscan.
+async fn fetch_etherscan_storage_layout(
+    client: foundry_block_explorers::Client,
+    source_address: Address,
+    chain: Chain,
+    solc_version: Option<Version>,
+) -> Result<ConfigurableContractArtifact> {
+    // Etherscan may report `source_address` as a proxy itself, in which case the sources come
+    // from its current implementation.
+    let (source_address, source) = find_source(client, source_address).await?;
+    let metadata = source.items.first().unwrap();
+    if metadata.is_vyper() {
+        eyre::bail!("Contract at provided address is not a valid Solidity contract");
+    }
+
+    compile_etherscan_storage_layout(
+        metadata,
+        source_address,
+        Config::foundry_etherscan_chain_cache_dir(chain).as_deref(),
+        solc_version,
+    )
 }
 
 /// Compiles the verified sources fetched from `source_address` and returns the contract's
@@ -455,6 +526,449 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
     }
     sh_println!("\n{table}\n")?;
     Ok(())
+}
+
+/// The kind of a storage variable inferred from bytecode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InferredKind {
+    /// A value type packed into one slot (integers, addresses, booleans, fixed bytes).
+    Scalar,
+    /// A mapping, reported at its base slot.
+    Map,
+    /// A dynamic array, reported at its length slot.
+    DynArray,
+    /// `bytes` or `string`.
+    Bytes,
+}
+
+impl InferredKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Map => "map",
+            Self::DynArray => "dyn_array",
+            Self::Bytes => "bytes",
+        }
+    }
+}
+
+/// A storage variable inferred from bytecode, with its value read from the target address.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InferredStorageSlot {
+    /// The 32-byte slot, as 0x-prefixed hex.
+    slot: String,
+    /// Byte offset within the slot, counted from the least significant byte.
+    offset: u8,
+    /// Width in bytes.
+    width: u8,
+    /// What the variable holds.
+    kind: InferredKind,
+    /// The value read from the slot, with the variable's bytes extracted.
+    value: B256,
+}
+
+/// The inferred storage layout report printed with `--json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InferredStorageReport {
+    inferred: bool,
+    storage: Vec<InferredStorageSlot>,
+}
+
+/// Returns the kind and width in bytes of an evmole storage record.
+fn inferred_kind_and_width(record: &StorageRecord) -> (InferredKind, u8) {
+    let raw_type = record.r#type.trim();
+    if raw_type.starts_with("mapping(") {
+        return (InferredKind::Map, 32);
+    }
+    if raw_type.ends_with("[]") {
+        return (InferredKind::DynArray, 32);
+    }
+    if raw_type == "bytes" || raw_type == "string" {
+        return (InferredKind::Bytes, 32);
+    }
+    if raw_type == "bool" {
+        return (InferredKind::Scalar, 1);
+    }
+    if raw_type == "address" {
+        return (InferredKind::Scalar, 20);
+    }
+    if let Some(n) = raw_type.strip_prefix("bytes").and_then(|rest| rest.parse::<u8>().ok())
+        && (1..=32).contains(&n)
+    {
+        return (InferredKind::Scalar, n);
+    }
+    if let Some(rest) = raw_type.strip_prefix("uint").or_else(|| raw_type.strip_prefix("int")) {
+        if rest.is_empty() {
+            return (InferredKind::Scalar, 32);
+        }
+        if let Ok(bits) = rest.parse::<u16>()
+            && (8..=256).contains(&bits)
+            && bits % 8 == 0
+        {
+            return (InferredKind::Scalar, (bits / 8) as u8);
+        }
+    }
+    (InferredKind::Scalar, 32)
+}
+
+/// Filters out dynamic array element slots from evmole's storage records.
+///
+/// evmole reports `keccak256(slot) + index` as a plain slot when a function pushes to a dynamic
+/// array whose length is unknown during symbolic execution. Declared variables at hashed slots,
+/// such as ERC-7201 namespaces or unstructured storage, are not derived from another record's
+/// slot and are kept.
+fn filter_inferred_records(records: Vec<StorageRecord>) -> Vec<StorageRecord> {
+    const MAX_ARRAY_INDEX: u64 = 1024;
+    let base_slots = records.iter().map(|record| record.slot).collect::<Vec<_>>();
+    records
+        .into_iter()
+        .filter(|record| {
+            let slot = U256::from_be_bytes(record.slot);
+            !base_slots.iter().any(|base| {
+                let hash = U256::from_be_bytes(keccak256(base).0);
+                slot.checked_sub(hash).is_some_and(|index| index <= U256::from(MAX_ARRAY_INDEX))
+            })
+        })
+        .collect()
+}
+
+/// Formats a 32-byte slot as minimal 0x-prefixed hex, dropping leading zeros.
+fn short_slot(slot: &str) -> String {
+    let hex = slot.trim_start_matches("0x").trim_start_matches('0');
+    if hex.is_empty() { "0x0".to_string() } else { format!("0x{hex}") }
+}
+
+async fn fetch_and_print_inferred_storage<P: Provider<AnyNetwork>>(
+    provider: P,
+    address: Address,
+    block: Option<BlockId>,
+    code: &Bytes,
+) -> Result<()> {
+    let storage = std::panic::catch_unwind(|| {
+        evmole::contract_info(ContractInfoArgs::new(code).with_storage()).storage
+    })
+    .map_err(|_| eyre::eyre!("Failed to infer a storage layout from the bytecode"))?
+    .unwrap_or_default();
+    let records = filter_inferred_records(storage);
+    if records.is_empty() {
+        sh_warn!("No storage variables found in the bytecode.")?;
+        if shell::is_json() {
+            let report = InferredStorageReport { inferred: true, storage: Vec::new() };
+            sh_println!("{}", serde_json::to_string_pretty(&serde_json::to_value(report)?)?)?;
+        }
+        return Ok(());
+    }
+
+    let entries = records
+        .into_iter()
+        .map(|record| {
+            let (kind, width) = inferred_kind_and_width(&record);
+            let (offset, width) = if kind == InferredKind::Scalar {
+                let offset = record.offset.min(31);
+                (offset, width.min(32 - offset).max(1))
+            } else {
+                (0, 32)
+            };
+            (B256::from(record.slot), offset, width, kind)
+        })
+        .collect::<Vec<_>>();
+
+    let values =
+        futures::future::try_join_all(entries.iter().map(|(slot, offset, width, _)| async {
+            let raw = provider
+                .get_storage_at(address, (*slot).into())
+                .block_id(block.unwrap_or_default())
+                .await?;
+            Ok::<_, eyre::Report>(slot_value(
+                raw.into(),
+                i64::from(*offset),
+                Some(usize::from(*width)),
+            ))
+        }))
+        .await?;
+
+    let slots = entries
+        .into_iter()
+        .zip(values)
+        .map(|((slot, offset, width, kind), value)| InferredStorageSlot {
+            slot: slot.to_string(),
+            offset,
+            width,
+            kind,
+            value,
+        })
+        .collect::<Vec<_>>();
+
+    if shell::is_json() {
+        let report = InferredStorageReport { inferred: true, storage: slots };
+        sh_println!("{}", serde_json::to_string_pretty(&serde_json::to_value(report)?)?)?;
+        return Ok(());
+    }
+
+    let mut table = shell::table();
+    table.set_header(["Slot", "Offset", "Width", "Kind", "Value", "Hex Value"]);
+    for slot in &slots {
+        let slot_text = short_slot(&slot.slot);
+        let offset = slot.offset.to_string();
+        let width = slot.width.to_string();
+        let value = Into::<U256>::into(slot.value).to_string();
+        let hex_value = slot.value.to_string();
+        table.add_row([
+            slot_text.as_str(),
+            offset.as_str(),
+            width.as_str(),
+            slot.kind.as_str(),
+            value.as_str(),
+            hex_value.as_str(),
+        ]);
+    }
+    sh_println!("\n{table}\n")?;
+    Ok(())
+}
+
+/// The kind of proxy detected in bytecode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyKind {
+    Minimal,
+    Eip1967,
+    Eip1822,
+    OpenZeppelin,
+    Beacon,
+    Eip7702,
+    Diamond,
+    Delegatecall,
+}
+
+impl ProxyKind {
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Minimal => "an EIP-1167 minimal proxy",
+            Self::Eip1967 => "an EIP-1967 proxy",
+            Self::Eip1822 => "an EIP-1822 proxy",
+            Self::OpenZeppelin => "an OpenZeppelin (pre-EIP-1967) proxy",
+            Self::Beacon => "an EIP-1967 beacon proxy",
+            Self::Eip7702 => "an EIP-7702 delegation",
+            Self::Diamond => "a diamond-style proxy",
+            Self::Delegatecall => "a delegatecall proxy",
+        }
+    }
+}
+
+/// Returns the implementation address of an EIP-1167 minimal proxy, if `code` is one.
+fn minimal_proxy_implementation(code: &[u8]) -> Option<&[u8]> {
+    const CLASSIC: ([u8; 9], [u8; 9], [u8; 4]) =
+        (hex!("363d3d373d3d3d363d"), hex!("5af43d82803e903d91"), hex!("57fd5bf3"));
+    const PUSH0: ([u8; 8], [u8; 7], [u8; 8]) =
+        (hex!("365f5f375f5f365f"), hex!("5af43d5f5f3e60"), hex!("573d5ffd5b3d5ff3"));
+    fn take_address(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (&push, rest) = rest.split_first()?;
+        let n = usize::from(push.checked_sub(0x5f)?);
+        ((1..=20).contains(&n) && rest.len() >= n).then(|| rest.split_at(n))
+    }
+    if let Some(rest) = code.strip_prefix(&CLASSIC.0)
+        && let Some((address, rest)) = take_address(rest)
+        && let Some(rest) = rest.strip_prefix(&CLASSIC.1)
+        && let Some((&push, rest)) = rest.split_first()
+        && let Some((&jump, rest)) = rest.split_first()
+        && push == 0x60
+        && rest.starts_with(&CLASSIC.2)
+        && usize::from(jump) + (20 - address.len()) == 0x2b
+    {
+        return Some(address);
+    }
+    if let Some(rest) = code.strip_prefix(&PUSH0.0)
+        && let Some((address, rest)) = take_address(rest)
+        && let Some(rest) = rest.strip_prefix(&PUSH0.1)
+        && let Some((&jump, rest)) = rest.split_first()
+        && rest.starts_with(&PUSH0.2)
+        && usize::from(jump) + (20 - address.len()) == 0x29
+    {
+        return Some(address);
+    }
+    None
+}
+
+fn proxy_kind_for_slot(slot: &[u8; 32]) -> Option<ProxyKind> {
+    let slot = B256::from(*slot);
+    if slot == EIP1967_IMPLEMENTATION_SLOT {
+        Some(ProxyKind::Eip1967)
+    } else if slot == EIP1822_IMPLEMENTATION_SLOT {
+        Some(ProxyKind::Eip1822)
+    } else if slot == OPENZEPPELIN_IMPLEMENTATION_SLOT {
+        Some(ProxyKind::OpenZeppelin)
+    } else {
+        None
+    }
+}
+
+/// Detects whether `code` forwards its calls to another contract and where the target comes from.
+fn detect_proxy(code: &[u8]) -> Option<(ProxyKind, Option<ProxySource>)> {
+    let sources = std::panic::catch_unwind(|| {
+        evmole::contract_info(ContractInfoArgs::new(code).with_proxy()).proxy
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    if sources.is_empty() {
+        return None;
+    }
+
+    // A standard implementation slot names the kind outright.
+    for source in &sources {
+        if let ProxySource::Storage(storage) = source
+            && storage.size == 20
+            && let Some(kind) = proxy_kind_for_slot(&storage.slot)
+        {
+            return Some((kind, Some(source.clone())));
+        }
+    }
+    // A beacon: another contract, asked `implementation()` with no arguments.
+    for source in &sources {
+        if let ProxySource::Call { selector: Some(selector), args, .. } = source
+            && *selector == BEACON_IMPLEMENTATION_SELECTOR
+            && args.is_empty()
+        {
+            return Some((ProxyKind::Beacon, Some(source.clone())));
+        }
+    }
+    for source in &sources {
+        if matches!(source, ProxySource::Address(_)) {
+            let kind = if minimal_proxy_implementation(code).is_some() {
+                ProxyKind::Minimal
+            } else {
+                ProxyKind::Delegatecall
+            };
+            return Some((kind, Some(source.clone())));
+        }
+    }
+    for source in &sources {
+        if matches!(source, ProxySource::Storage(_)) {
+            return Some((ProxyKind::Delegatecall, Some(source.clone())));
+        }
+    }
+    for source in &sources {
+        if matches!(source, ProxySource::Eip7702(_)) {
+            return Some((ProxyKind::Eip7702, Some(source.clone())));
+        }
+    }
+    for source in &sources {
+        if matches!(source, ProxySource::PerSelector) {
+            return Some((ProxyKind::Diamond, None));
+        }
+    }
+    // A lookup the probe cannot name still forwards.
+    Some((ProxyKind::Delegatecall, None))
+}
+
+/// Extracts an address from a storage word at the given offset from its low end.
+fn address_from_storage_ref(word: B256, storage: &StorageRef) -> Option<Address> {
+    let end = 32usize.checked_sub(usize::from(storage.offset))?;
+    let start = end.checked_sub(20)?;
+    let address = Address::from_slice(&word[start..end]);
+    (!address.is_zero()).then_some(address)
+}
+
+/// Resolves the implementation address a proxy forwards to, reading chain state when needed.
+async fn resolve_proxy_target<P: Provider<AnyNetwork>>(
+    provider: &P,
+    proxy: Address,
+    source: &ProxySource,
+    block: Option<BlockId>,
+) -> Result<Option<Address>> {
+    let block_id = block.unwrap_or_default();
+    match source {
+        ProxySource::Address(address) | ProxySource::Eip7702(address) => {
+            Ok(Some(Address::from(*address)))
+        }
+        ProxySource::Storage(storage) => {
+            let word = provider
+                .get_storage_at(proxy, B256::from(storage.slot).into())
+                .block_id(block_id)
+                .await?;
+            Ok(address_from_storage_ref(word.into(), storage))
+        }
+        ProxySource::Call { address, selector: Some(selector), args }
+            if *selector == BEACON_IMPLEMENTATION_SELECTOR && args.is_empty() =>
+        {
+            let beacon = match address {
+                ProxyValue::Constant(address) => Address::from(*address),
+                ProxyValue::Storage(storage) => {
+                    let word = provider
+                        .get_storage_at(proxy, B256::from(storage.slot).into())
+                        .block_id(block_id)
+                        .await?;
+                    let Some(beacon) = address_from_storage_ref(word.into(), storage) else {
+                        return Ok(None);
+                    };
+                    beacon
+                }
+            };
+            if beacon.is_zero() {
+                return Ok(None);
+            }
+            let tx = TransactionRequest::default()
+                .with_to(beacon)
+                .with_input(Bytes::copy_from_slice(&BEACON_IMPLEMENTATION_SELECTOR));
+            let output =
+                provider.call(tx.into()).block(block_id).await.wrap_err_with(|| {
+                    format!("failed to call implementation() on beacon {beacon}")
+                })?;
+            let Some(word) = output.get(..32) else {
+                return Ok(None);
+            };
+            let address = Address::from_slice(&word[12..32]);
+            Ok((!address.is_zero()).then_some(address))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Follows proxies starting at `address` and returns the code to infer the layout from.
+async fn resolve_layout_source<P: Provider<AnyNetwork>>(
+    provider: &P,
+    mut address: Address,
+    mut code: Bytes,
+    block: Option<BlockId>,
+) -> Result<Bytes> {
+    for hop in 0..=MAX_PROXY_HOPS {
+        let Some((kind, source)) = detect_proxy(&code) else {
+            return Ok(code);
+        };
+        let Some(source) = source else {
+            eyre::bail!(
+                "Contract at {address} looks like {}, but it has no single implementation to \
+                 follow; cannot infer its storage layout",
+                kind.description()
+            );
+        };
+        if hop == MAX_PROXY_HOPS {
+            eyre::bail!(
+                "Contract at {address} is still {} after following {MAX_PROXY_HOPS} proxies; \
+                 cannot infer its storage layout",
+                kind.description()
+            );
+        }
+        let Some(target) = resolve_proxy_target(provider, address, &source, block).await? else {
+            eyre::bail!(
+                "Contract at {address} looks like {}, but its implementation could not be \
+                 resolved; cannot infer its storage layout",
+                kind.description()
+            );
+        };
+        sh_status!("Following {} at {address} to its implementation {target}", kind.description())?;
+        let target_code = provider.get_code_at(target).block_id(block.unwrap_or_default()).await?;
+        if target_code.is_empty() {
+            eyre::bail!(
+                "Contract at {address} looks like {}, but its implementation {target} has no \
+                 deployed code; cannot infer its storage layout",
+                kind.description()
+            );
+        }
+        address = target;
+        code = target_code;
+    }
+    unreachable!("the loop returns or bails on the last hop")
 }
 
 #[cfg(test)]
@@ -854,5 +1368,162 @@ contract Pinned {
             .map(|slot| slot.label)
             .collect::<Vec<_>>();
         assert_eq!(labels, ["value"]);
+    }
+
+    fn storage_record(slot: [u8; 32], offset: u8, ty: &str) -> StorageRecord {
+        StorageRecord { slot, offset, r#type: ty.to_string(), reads: vec![], writes: vec![] }
+    }
+
+    #[test]
+    fn inferred_kind_and_width_maps_evmole_types() {
+        let cases = [
+            ("uint256", InferredKind::Scalar, 32),
+            ("uint8", InferredKind::Scalar, 1),
+            ("uint160", InferredKind::Scalar, 20),
+            ("int16", InferredKind::Scalar, 2),
+            ("bool", InferredKind::Scalar, 1),
+            ("address", InferredKind::Scalar, 20),
+            ("bytes32", InferredKind::Scalar, 32),
+            ("bytes4", InferredKind::Scalar, 4),
+            ("bytes", InferredKind::Bytes, 32),
+            ("string", InferredKind::Bytes, 32),
+            ("mapping(address => uint256)", InferredKind::Map, 32),
+            ("mapping(address => mapping(address => uint256))", InferredKind::Map, 32),
+            ("uint256[]", InferredKind::DynArray, 32),
+            ("string[]", InferredKind::DynArray, 32),
+            ("unknown", InferredKind::Scalar, 32),
+        ];
+        for (ty, kind, width) in cases {
+            let record = storage_record([0; 32], 0, ty);
+            assert_eq!(inferred_kind_and_width(&record), (kind, width), "type {ty}");
+        }
+    }
+
+    #[test]
+    fn filters_dynamic_array_element_slots() {
+        let base = [0u8; 32];
+        let mut array_slot = [0u8; 32];
+        array_slot[31] = 1;
+        let element_slot =
+            (U256::from_be_bytes(keccak256(array_slot).0) + U256::from(1)).to_be_bytes();
+        let namespaced = [0x12; 32];
+        let records = vec![
+            storage_record(base, 0, "uint256[]"),
+            storage_record(array_slot, 0, "mapping(uint256 => uint256)"),
+            storage_record(element_slot, 0, "uint256"),
+            storage_record(namespaced, 0, "uint256"),
+        ];
+        let filtered = filter_inferred_records(records);
+        let slots = filtered.iter().map(|record| record.slot).collect::<Vec<_>>();
+        assert_eq!(slots, [base, array_slot, namespaced]);
+    }
+
+    #[test]
+    fn short_slot_drops_leading_zeros() {
+        assert_eq!(short_slot(&B256::ZERO.to_string()), "0x0");
+        assert_eq!(short_slot(&B256::with_last_byte(1).to_string()), "0x1");
+        let hashed = B256::repeat_byte(0xab).to_string();
+        assert_eq!(short_slot(&hashed), hashed);
+    }
+
+    #[test]
+    fn address_from_storage_ref_extracts_address() {
+        let address = Address::with_last_byte(0xaa);
+        let storage = StorageRef { slot: [0; 32], offset: 0, size: 20 };
+        assert_eq!(address_from_storage_ref(address.into_word(), &storage), Some(address));
+
+        let mut shifted = [0u8; 32];
+        shifted[0..20].copy_from_slice(address.as_slice());
+        let storage = StorageRef { slot: [0; 32], offset: 12, size: 20 };
+        assert_eq!(address_from_storage_ref(B256::from(shifted), &storage), Some(address));
+
+        let storage = StorageRef { slot: [0; 32], offset: 0, size: 20 };
+        assert_eq!(address_from_storage_ref(B256::ZERO, &storage), None);
+    }
+
+    fn forward_from(slot: &[u8; 32]) -> Vec<u8> {
+        let mut code = vec![0x7f];
+        code.extend_from_slice(slot);
+        code.push(0x54);
+        code.extend_from_slice(&hex!("365f5f375f5f365f845af400"));
+        code
+    }
+
+    #[test]
+    fn detects_standard_proxy_slots() {
+        for (slot, kind) in [
+            (EIP1967_IMPLEMENTATION_SLOT.0, ProxyKind::Eip1967),
+            (EIP1822_IMPLEMENTATION_SLOT.0, ProxyKind::Eip1822),
+            (OPENZEPPELIN_IMPLEMENTATION_SLOT.0, ProxyKind::OpenZeppelin),
+        ] {
+            let (detected, source) = detect_proxy(&forward_from(&slot)).unwrap();
+            assert_eq!(detected, kind);
+            assert!(matches!(source, Some(ProxySource::Storage(storage)) if storage.slot == slot));
+        }
+
+        let (kind, source) = detect_proxy(&forward_from(&[0; 32])).unwrap();
+        assert_eq!(kind, ProxyKind::Delegatecall);
+        assert!(matches!(source, Some(ProxySource::Storage(_))));
+    }
+
+    #[test]
+    fn detects_minimal_proxies() {
+        let address = [0x11; 20];
+        let mut code = hex!("363d3d373d3d3d363d73").to_vec();
+        code.extend_from_slice(&address);
+        code.extend_from_slice(&hex!("5af43d82803e903d91602b57fd5bf3"));
+        let (kind, source) = detect_proxy(&code).unwrap();
+        assert_eq!(kind, ProxyKind::Minimal);
+        assert!(matches!(source, Some(ProxySource::Address(a)) if a == address));
+
+        let mut code = hex!("365f5f375f5f365f73").to_vec();
+        code.extend_from_slice(&address);
+        code.extend_from_slice(&hex!("5af43d5f5f3e6029573d5ffd5b3d5ff3"));
+        let (kind, source) = detect_proxy(&code).unwrap();
+        assert_eq!(kind, ProxyKind::Minimal);
+        assert!(matches!(source, Some(ProxySource::Address(a)) if a == address));
+    }
+
+    #[test]
+    fn detects_eip7702_delegation() {
+        let address = [0x22; 20];
+        let mut code = hex!("ef0100").to_vec();
+        code.extend_from_slice(&address);
+        let (kind, source) = detect_proxy(&code).unwrap();
+        assert_eq!(kind, ProxyKind::Eip7702);
+        assert!(matches!(source, Some(ProxySource::Eip7702(a)) if a == address));
+    }
+
+    #[test]
+    fn detects_beacon_proxy() {
+        let beacon = [0x33; 20];
+        let mut code = hex!("635c60da1b60e01b608052602060806004608073").to_vec();
+        code.extend_from_slice(&beacon);
+        code.extend_from_slice(&hex!("5afa50365f5f375f5f365f6080515af400"));
+        let (kind, source) = detect_proxy(&code).unwrap();
+        assert_eq!(kind, ProxyKind::Beacon);
+        assert!(matches!(
+            source,
+            Some(ProxySource::Call {
+                address: ProxyValue::Constant(a),
+                selector: Some(selector),
+                args,
+            }) if a == beacon && selector == BEACON_IMPLEMENTATION_SELECTOR && args.is_empty()
+        ));
+    }
+
+    #[test]
+    fn detects_diamond_proxy() {
+        // Forwards to `sload(keccak256(msg.sig . 1))`, a target per selector.
+        let code = hex!("5f3563ffffffff60e01b165f52600160205260405f2054365f5f375f5f365f845af400");
+        let (kind, source) = detect_proxy(&code).unwrap();
+        assert_eq!(kind, ProxyKind::Diamond);
+        assert!(source.is_none());
+    }
+
+    #[test]
+    fn plain_code_is_not_a_proxy() {
+        assert_eq!(detect_proxy(&hex!("5f5ff3")), None);
+        assert_eq!(detect_proxy(&[]), None);
     }
 }

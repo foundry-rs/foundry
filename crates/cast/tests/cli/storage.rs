@@ -3,7 +3,7 @@
 use super::*;
 use alloy_primitives::map::HashMap;
 use axum::{Json, Router, extract::Query, routing::get};
-use foundry_test_utils::util::SOLC_VERSION;
+use foundry_test_utils::{TestCommand, util::SOLC_VERSION};
 
 // test that `cast impl` works correctly for both the implementation slot and the beacon slot
 #[casttest]
@@ -839,5 +839,653 @@ local = {{ key = "test", url = "{url}/api" }}
 
 
 "#]]);
+    server.abort();
+}
+
+// Runtime bytecode of a contract with packed and dynamic storage variables.
+// Slot 0: address owner (offset 0, width 20), bool paused (offset 20, width 1).
+// Slot 1: uint256 total.
+// Slot 2: mapping(address => uint256) balances.
+// Slot 3: uint256[] values.
+// Slot 4: string name.
+// Slot 5: uint8 decimals.
+const VAULT_RUNTIME: &str = "0x608060405234801561000f575f5ffd5b50600436106100b1575f3560e01c80635c975abb1161006e5780635c975abb146101845780635e383d21146101a75780637a1395aa146101ba5780638da5cb5b146101de578063b6b55f2514610208578063c47f00271461021b575f5ffd5b806306fdde03146100b557806313af4035146100d357806316c38b3c1461010457806327e235e31461012f5780632ddbd13a1461015c578063313ce56714610165575b5f5ffd5b6100bd61022e565b6040516100ca9190610358565b60405180910390f35b6101026100e136600461038d565b5f80546001600160a01b0319166001600160a01b0392909216919091179055565b005b6101026101123660046103ba565b5f8054911515600160a01b0260ff60a01b19909216919091179055565b61014e61013d36600461038d565b60026020525f908152604090205481565b6040519081526020016100ca565b61014e60015481565b6005546101729060ff1681565b60405160ff90911681526020016100ca565b5f5461019790600160a01b900460ff1681565b60405190151581526020016100ca565b61014e6101b53660046103d9565b6102ba565b6101026101c83660046103f0565b6005805460ff191660ff92909216919091179055565b5f546101f0906001600160a01b031681565b6040516001600160a01b0390911681526020016100ca565b6101026102163660046103d9565b6102d9565b610102610229366004610410565b610346565b6004805461023b9061047e565b80601f01602080910402602001604051908101604052809291908181526020018280546102679061047e565b80156102b25780601f10610289576101008083540402835291602001916102b2565b820191905f5260205f20905b81548152906001019060200180831161029557829003601f168201915b505050505081565b600381815481106102c9575f80fd5b5f91825260209091200154905081565b8060015f8282546102ea91906104b6565b9091555050335f908152600260205260408120805483929061030d9084906104b6565b9091555050600380546001810182555f919091527fc2575a0e9e593c00f959f8c92f12db2869c3395a3b0502d05e2516446f71f85b0155565b6004610353828483610545565b505050565b602081525f82518060208401528060208501604085015e5f604082850101526040601f19601f83011684010191505092915050565b5f6020828403121561039d575f5ffd5b81356001600160a01b03811681146103b3575f5ffd5b9392505050565b5f602082840312156103ca575f5ffd5b813580151581146103b3575f5ffd5b5f602082840312156103e9575f5ffd5b5035919050565b5f60208284031215610400575f5ffd5b813560ff811681146103b3575f5ffd5b5f5f60208385031215610421575f5ffd5b823567ffffffffffffffff811115610437575f5ffd5b8301601f81018513610447575f5ffd5b803567ffffffffffffffff81111561045d575f5ffd5b85602082840101111561046e575f5ffd5b6020919091019590945092505050565b600181811c9082168061049257607f821691505b6020821081036104b057634e487b7160e01b5f52602260045260245ffd5b50919050565b808201808211156104d557634e487b7160e01b5f52601160045260245ffd5b92915050565b634e487b7160e01b5f52604160045260245ffd5b601f821115610353578282111561035357805f5260205f20601f840160051c602085101561051a57505f5b90810190601f840160051c035f5b8181101561053d575f83820155600101610528565b505050505050565b67ffffffffffffffff83111561055d5761055d6104db565b6105718361056b835461047e565b836104ef565b5f601f8411600181146105a2575f851561058b5750838201355b5f19600387901b1c1916600186901b1783556105f9565b5f83815260208120601f198716915b828110156105d157868501358255602094850194600190920191016105b1565b50868210156105ed575f1960f88860031b161c19848701351681555b505060018560011b0183555b505050505056fea26469706673582212205a560240f319df50b8f2bb73d006163ccfda98c3cf2207eaee8b5821ce621b6264736f6c63430008260033";
+
+// Runtime bytecode of an EIP-1967 proxy that reads the implementation slot and delegatecalls.
+const EIP1967_PROXY_RUNTIME: &str = "0x60806040527f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc54365f5f375f5f365f845af490503d5f5f3e80603f573d5ffd5b503d5ff3fea264697066735822122016a6e80affed57a5578d246ac5ff5af5b67bff690d5922a0756c552d04a5d7b964736f6c63430008260033";
+
+// Runtime bytecode of an EIP-1967 beacon proxy that calls implementation() on the beacon slot.
+const BEACON_PROXY_RUNTIME: &str = "0x60806040527fa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d5054635c60da1b60e01b6080526020608060046080845afa9050806046575f5ffd5b50608051365f5f375f5f365f845af490503d5f5f3e806063573d5ffd5b503d5ff3fea2646970667358221220520783cf78952b265e2bbfcd0951b2bde44fc163b604f16bffb88d2d9baeb70c64736f6c63430008260033";
+
+const EIP1967_IMPLEMENTATION_SLOT: &str =
+    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+const EIP1967_BEACON_SLOT: &str =
+    "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+
+fn cast_cmd(cmd: &mut TestCommand) -> &mut TestCommand {
+    let cmd = cmd.cast_fuse();
+    for var in ["CHAIN", "ETHERSCAN_API_KEY", "FOUNDRY_CONFIG", "FOUNDRY_ETHERSCAN_API_KEY"] {
+        cmd.unset_env(var);
+    }
+    cmd
+}
+
+const VAULT_TABLE: &str = r#"
+╭------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------╮
+| Slot | Offset | Width | Kind      | Value                                                                         | Hex Value                                                          |
++========================================================================================================================================================================================+
+| 0x0  | 0      | 20    | scalar    | 1                                                                             | 0x0000000000000000000000000000000000000000000000000000000000000001 |
+|------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------|
+| 0x0  | 20     | 1     | scalar    | 1                                                                             | 0x0000000000000000000000000000000000000000000000000000000000000001 |
+|------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------|
+| 0x1  | 0      | 32    | scalar    | 42                                                                            | 0x000000000000000000000000000000000000000000000000000000000000002a |
+|------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------|
+| 0x2  | 0      | 32    | map       | 0                                                                             | 0x0000000000000000000000000000000000000000000000000000000000000000 |
+|------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------|
+| 0x3  | 0      | 32    | dyn_array | 2                                                                             | 0x0000000000000000000000000000000000000000000000000000000000000002 |
+|------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------|
+| 0x4  | 0      | 32    | bytes     | 47226055194461434745431958897357469009552817079588419131632412154350433992708 | 0x6869000000000000000000000000000000000000000000000000000000000004 |
+|------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------|
+| 0x5  | 0      | 1     | scalar    | 18                                                                            | 0x0000000000000000000000000000000000000000000000000000000000000012 |
+╰------+--------+-------+-----------+-------------------------------------------------------------------------------+--------------------------------------------------------------------╯
+
+"#;
+
+#[casttest]
+async fn storage_inferred_layout(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let address = Address::with_last_byte(0xaa);
+    api.anvil_set_code(address, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    // Slot 0: owner = 0x...01 at offset 0, paused = true at offset 20.
+    api.anvil_set_storage_at(
+        address,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(address, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(address, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        address,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(address, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    // Without the flag, the existing behavior is unchanged.
+    cast_cmd(&mut cmd)
+        .args(["storage", &address.to_string(), "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: You must provide an Etherscan API key if you're fetching a remote contract's storage.
+
+"#]]);
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &address.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &address.to_string(), "--infer-layout", "--json", "--rpc-url", &rpc])
+        .assert_json_stdout(str![[r#"
+{
+  "inferred": true,
+  "storage": [
+    {
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "offset": 0,
+      "width": 20,
+      "kind": "scalar",
+      "value": "0x0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "offset": 20,
+      "width": 1,
+      "kind": "scalar",
+      "value": "0x0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "offset": 0,
+      "width": 32,
+      "kind": "scalar",
+      "value": "0x000000000000000000000000000000000000000000000000000000000000002a"
+    },
+    {
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000002",
+      "offset": 0,
+      "width": 32,
+      "kind": "map",
+      "value": "0x0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000003",
+      "offset": 0,
+      "width": 32,
+      "kind": "dyn_array",
+      "value": "0x0000000000000000000000000000000000000000000000000000000000000002"
+    },
+    {
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000004",
+      "offset": 0,
+      "width": 32,
+      "kind": "bytes",
+      "value": "0x6869000000000000000000000000000000000000000000000000000000000004"
+    },
+    {
+      "slot": "0x0000000000000000000000000000000000000000000000000000000000000005",
+      "offset": 0,
+      "width": 1,
+      "kind": "scalar",
+      "value": "0x0000000000000000000000000000000000000000000000000000000000000012"
+    }
+  ]
+}
+"#]]);
+}
+
+#[casttest]
+async fn storage_inferred_layout_proxy(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let proxy = Address::with_last_byte(0xaa);
+    let implementation = Address::with_last_byte(0xbb);
+    api.anvil_set_code(proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        proxy,
+        U256::from_str(EIP1967_IMPLEMENTATION_SLOT).unwrap(),
+        implementation.into_word(),
+    )
+    .await
+    .unwrap();
+    // Values live at the proxy address.
+    api.anvil_set_storage_at(
+        proxy,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        proxy,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &proxy.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000AA to its implementation 0x00000000000000000000000000000000000000bb
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+}
+
+#[casttest]
+async fn storage_inferred_layout_unresolved_proxy(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let proxy = Address::with_last_byte(0xaa);
+    api.anvil_set_code(proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &proxy.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Contract at 0x00000000000000000000000000000000000000AA looks like an EIP-1967 proxy, but its implementation could not be resolved; cannot infer its storage layout
+
+"#]]);
+}
+
+#[casttest]
+async fn storage_inferred_layout_minimal_proxy(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let clone = Address::with_last_byte(0xaa);
+    let implementation = Address::repeat_byte(0xbb);
+    let clone_code = format!(
+        "0x363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
+        hex::encode(implementation)
+    );
+    api.anvil_set_code(clone, Bytes::from_str(&clone_code).unwrap()).await.unwrap();
+    api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        clone,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(clone, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(clone, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        clone,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(clone, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &clone.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Following an EIP-1167 minimal proxy at 0x00000000000000000000000000000000000000AA to its implementation 0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+}
+
+#[casttest]
+async fn storage_inferred_layout_beacon_proxy(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let proxy = Address::with_last_byte(0xaa);
+    let beacon = Address::with_last_byte(0xbb);
+    let implementation = Address::with_last_byte(0xcc);
+    api.anvil_set_code(proxy, Bytes::from_str(BEACON_PROXY_RUNTIME).unwrap()).await.unwrap();
+    // The beacon returns its implementation address for any call.
+    let beacon_code = format!("0x73{}60005260206000f3", hex::encode(implementation));
+    api.anvil_set_code(beacon, Bytes::from_str(&beacon_code).unwrap()).await.unwrap();
+    api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        proxy,
+        U256::from_str(EIP1967_BEACON_SLOT).unwrap(),
+        beacon.into_word(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(
+        proxy,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        proxy,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &proxy.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Following an EIP-1967 beacon proxy at 0x00000000000000000000000000000000000000AA to its implementation 0x00000000000000000000000000000000000000cc
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+}
+
+#[casttest]
+async fn storage_inferred_layout_proxy_flag(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let proxy = Address::with_last_byte(0xaa);
+    let implementation = Address::with_last_byte(0xbb);
+    api.anvil_set_code(proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        proxy,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        proxy,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(proxy, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args([
+            "storage",
+            &proxy.to_string(),
+            "--proxy",
+            &implementation.to_string(),
+            "--infer-layout",
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+}
+
+#[casttest]
+async fn storage_inferred_layout_etherscan_unverified(prj: _, cmd: _) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api",
+        get(|| async {
+            Json(json!({
+                "status": "0",
+                "message": "NOTOK",
+                "result": "Contract source code not verified"
+            }))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::write(
+        prj.root().join("foundry.toml"),
+        format!(
+            r#"[profile.default]
+etherscan_api_key = "local"
+eth_rpc_no_proxy = true
+
+[etherscan]
+local = {{ key = "test", url = "{url}/api" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let address = Address::with_last_byte(0xaa);
+    api.anvil_set_code(address, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        address,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(address, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(address, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        address,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(address, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    // Without the flag, the Etherscan error is returned as before.
+    cast_cmd(&mut cmd)
+        .current_dir(prj.root())
+        .args(["storage", &address.to_string(), "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Contract source code not verified: 0x00000000000000000000000000000000000000AA
+
+"#]]);
+
+    cast_cmd(&mut cmd)
+        .current_dir(prj.root())
+        .args(["storage", &address.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: Could not fetch verified source: Contract source code not verified: 0x00000000000000000000000000000000000000AA
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+
+    server.abort();
+}
+
+#[casttest]
+async fn storage_inferred_layout_eip7702(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let account = Address::with_last_byte(0xaa);
+    let implementation = Address::with_last_byte(0xbb);
+    let delegation = format!("0xef0100{}", hex::encode(implementation));
+    api.anvil_set_code(account, Bytes::from_str(&delegation).unwrap()).await.unwrap();
+    api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    // Values live at the delegating account.
+    api.anvil_set_storage_at(
+        account,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(account, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(account, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        account,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(account, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &account.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Following an EIP-7702 delegation at 0x00000000000000000000000000000000000000AA to its implementation 0x00000000000000000000000000000000000000bb
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+}
+
+#[casttest]
+async fn storage_inferred_layout_proxy_chain(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let outer = Address::with_last_byte(0xaa);
+    let inner = Address::with_last_byte(0xbb);
+    let implementation = Address::with_last_byte(0xcc);
+    for (proxy, target) in [(outer, inner), (inner, implementation)] {
+        api.anvil_set_code(proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
+        api.anvil_set_storage_at(
+            proxy,
+            U256::from_str(EIP1967_IMPLEMENTATION_SLOT).unwrap(),
+            target.into_word(),
+        )
+        .await
+        .unwrap();
+    }
+    api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+    api.anvil_set_storage_at(
+        outer,
+        U256::ZERO,
+        B256::from_str("0x0000000000000000000000010000000000000000000000000000000000000001")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(outer, U256::from(1), B256::with_last_byte(42)).await.unwrap();
+    api.anvil_set_storage_at(outer, U256::from(3), B256::with_last_byte(2)).await.unwrap();
+    api.anvil_set_storage_at(
+        outer,
+        U256::from(4),
+        B256::from_str("0x6869000000000000000000000000000000000000000000000000000000000004")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    api.anvil_set_storage_at(outer, U256::from(5), B256::with_last_byte(18)).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &outer.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000AA to its implementation 0x00000000000000000000000000000000000000bb
+Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000bb to its implementation 0x00000000000000000000000000000000000000cc
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
+}
+
+#[casttest]
+async fn storage_inferred_layout_max_hops(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let proxies = [
+        Address::with_last_byte(0xaa),
+        Address::with_last_byte(0xbb),
+        Address::with_last_byte(0xcc),
+        Address::with_last_byte(0xdd),
+    ];
+    let implementation = Address::with_last_byte(0xee);
+    for (i, proxy) in proxies.iter().enumerate() {
+        let target = proxies.get(i + 1).copied().unwrap_or(implementation);
+        api.anvil_set_code(*proxy, Bytes::from_str(EIP1967_PROXY_RUNTIME).unwrap()).await.unwrap();
+        api.anvil_set_storage_at(
+            *proxy,
+            U256::from_str(EIP1967_IMPLEMENTATION_SLOT).unwrap(),
+            target.into_word(),
+        )
+        .await
+        .unwrap();
+    }
+    api.anvil_set_code(implementation, Bytes::from_str(VAULT_RUNTIME).unwrap()).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &proxies[0].to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000AA to its implementation 0x00000000000000000000000000000000000000bb
+Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000bb to its implementation 0x00000000000000000000000000000000000000cc
+Following an EIP-1967 proxy at 0x00000000000000000000000000000000000000cc to its implementation 0x00000000000000000000000000000000000000dd
+Error: Contract at 0x00000000000000000000000000000000000000dd is still an EIP-1967 proxy after following 3 proxies; cannot infer its storage layout
+
+"#]]);
+}
+
+#[casttest]
+async fn storage_inferred_layout_empty(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let address = Address::with_last_byte(0xaa);
+    api.anvil_set_code(address, Bytes::from_static(&[0x00])).await.unwrap();
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &address.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+Warning: No storage variables found in the bytecode.
+
+"#]])
+        .stdout_eq("");
+
+    cast_cmd(&mut cmd)
+        .args(["storage", &address.to_string(), "--infer-layout", "--json", "--rpc-url", &rpc])
+        .assert_json_stdout(str![[r#"
+{
+  "inferred": true,
+  "storage": []
+}
+"#]]);
+}
+
+#[casttest]
+async fn storage_inferred_layout_etherscan_verified(prj: _, cmd: _) {
+    let address = Address::random();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let sources = json!({
+        "Token.sol": { "content": format!("pragma solidity ={SOLC_VERSION}; contract Token {{ uint256 value; }}") }
+    });
+    let response = json!({
+        "status": "1", "message": "OK", "result": [{
+            "SourceCode": sources.to_string(), "ABI": "[]", "ContractName": "Token",
+            "CompilerVersion": format!("v{SOLC_VERSION}"), "OptimizationUsed": "0",
+            "Runs": "200", "EVMVersion": "Default", "Proxy": "0"
+        }]
+    });
+    let app = Router::new().route(
+        "/api",
+        get(move || {
+            let response = response.clone();
+            async move { Json(response) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::write(
+        prj.root().join("foundry.toml"),
+        format!(
+            r#"[profile.default]
+etherscan_api_key = "local"
+eth_rpc_no_proxy = true
+
+[etherscan]
+local = {{ key = "test", url = "{url}/api" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    api.anvil_set_code(address, Bytes::from_static(&[0x00])).await.unwrap();
+    api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(42)).await.unwrap();
+
+    // A verified layout takes precedence over inference even with the flag.
+    cast_cmd(&mut cmd)
+        .current_dir(prj.root())
+        .args(["storage", &address.to_string(), "--infer-layout", "--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+
+╭-------+---------+------+--------+-------+-------+--------------------------------------------------------------------+-----------------╮
+| Name  | Type    | Slot | Offset | Bytes | Value | Hex Value                                                          | Contract        |
++========================================================================================================================================+
+| value | uint256 | 0    | 0      | 32    | 42    | 0x000000000000000000000000000000000000000000000000000000000000002a | Token.sol:Token |
+╰-------+---------+------+--------+-------+-------+--------------------------------------------------------------------+-----------------╯
+
+
+"#]]);
+
     server.abort();
 }
