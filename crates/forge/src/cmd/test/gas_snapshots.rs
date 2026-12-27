@@ -27,7 +27,7 @@ impl TestArgs {
         outcome: &TestOutcome,
         other_outcomes: &[TestOutcome],
     ) -> Result<()> {
-        let mut outcomes = std::iter::once(outcome).chain(other_outcomes);
+        let outcomes = std::iter::once(outcome).chain(other_outcomes);
         let mut passes = Vec::new();
         for outcome in outcomes.clone() {
             let mut groups = BTreeMap::<String, Snapshots>::new();
@@ -58,8 +58,8 @@ impl TestArgs {
                 || filter.rerun_failures().is_some()
                 || self.build.skip.is_some()
                 || filter.has_selection_override
-                // Failed tests may not reach their measurements, so keep existing baselines.
-                || outcomes.any(|outcome| outcome.failures().next().is_some());
+                // Failed or skipped tests may not reach their measurements, so keep existing baselines.
+                || outcomes.flat_map(TestOutcome::tests).any(|(_, test)| !test.status.is_success());
             let mut passes = passes.into_iter();
             let mut groups = passes.next().unwrap_or_default();
             let mut conflicts = BTreeMap::<_, BTreeSet<_>>::new();
