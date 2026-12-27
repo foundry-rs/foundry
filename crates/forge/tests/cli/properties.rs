@@ -405,6 +405,22 @@ Warning: 4 failing test(s) used something that Forge blocks (ffi, environment, n
     );
 }
 
+#[forgetest_init]
+fn properties_rejects_overflowing_timeout_before_launch(prj: _, cmd: _) {
+    prj.add_source("Fee.sol", FEE);
+    let marker = prj.root().join("launched");
+    let args = properties_args(&prj, &format!("touch '{}'", marker.display()));
+    cmd.args(args)
+        .args(["--agents", "1", "--timeout", &u64::MAX.to_string()])
+        .assert_failure()
+        .stdout_eq(str![""])
+        .stderr_eq(str![[r#"
+Error: --timeout is too large
+
+"#]]);
+    assert!(!marker.exists());
+}
+
 // At the timeout, Forge ends the agent's whole process group and runs the tests that it wrote. An
 // agent that exits with an error fails the run, but its tests still count.
 #[forgetest_init]

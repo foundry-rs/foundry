@@ -45,7 +45,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 mod matcher;
@@ -448,6 +448,12 @@ impl PropertiesArgs {
             "--seed values must be distinct"
         );
         ensure!(self.agents > 0, "--agents must be greater than zero");
+        if let Some(timeout) = self.timeout {
+            ensure!(
+                Instant::now().checked_add(Duration::from_secs(timeout)).is_some(),
+                "--timeout is too large"
+            );
+        }
         let quorum = self.quorum.unwrap_or(self.agents.min(DEFAULT_QUORUM));
         ensure!((1..=self.agents).contains(&quorum), "--quorum must be between 1 and --agents");
         ensure!(self.focus.len() <= self.agents, "--focus can be given at most --agents times");
