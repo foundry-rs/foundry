@@ -469,3 +469,52 @@ contract ShowmapCounterTest {
     let stdout = String::from_utf8(result.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("corpus directory not found: empty_corpus"), "{stdout}");
 }
+
+#[forgetest]
+fn snapshot_showmap_preserves_baseline(prj: _, cmd: _) {
+    prj.add_test("C.t.sol", "contract C { function testFuzz_value(uint256) public pure {} }");
+    write_stateless_corpus_entry(prj.root(), "entry.json", &format!("0x4c39e060{:064x}", 1));
+    let baseline = "C:testFuzz_value(uint256) (runs: 1, μ: 100, ~: 100)";
+    let path = prj.create_file(".gas-snapshot", baseline);
+
+    let args = ["snapshot", "--showmap-out", "map", "--showmap-corpus-dir", "entry.json"];
+    let trial = ["--showmap-trial", "t1"];
+    cmd.args(args).args(trial).assert_success();
+    let dir = find_approach_dir(&prj.root().join("map"), "C__testFuzz_value");
+    assert!(!showmap_counts(&dir.join("t1.txt")).is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), baseline.as_bytes());
+
+    // Reusing the trial id must still fail.
+    cmd.assert_code(1);
+    cmd.arg("--allow-failure").assert_success();
+
+    // Report the trial collision without appending a text summary to either document.
+    let expected = r#"{"test/C.t.sol:C": {
+        "test_results": {"testFuzz_value(uint256)": {
+            "status": "Failure",
+            "reason": "failed to create showmap file [..]t1.txt: [..]; pick a different --showmap-trial[..]",
+            "...": "{...}"
+        }},
+        "...": "{...}"
+    }}"#;
+    cmd.forge_fuse()
+        .args(args)
+        .args(trial)
+        .arg("--json")
+        .assert_json_stdout_with_status(false, expected)
+        .code(1);
+    cmd.forge_fuse().args(args).args(trial).arg("--junit").assert_code(1).stdout_eq(str![[r#"
+<?xml version="1.0" encoding="UTF-8"?>
+...
+            <failure message="failed to create showmap file [..]t1.txt: [..]; pick a different --showmap-trial[..]"/>
+...
+</testsuites>
+
+
+"#]]);
+    assert_eq!(std::fs::read(path).unwrap(), baseline.as_bytes());
+
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(args).arg(flag).assert_code(2);
+    }
+}

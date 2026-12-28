@@ -121,9 +121,8 @@ impl GasSnapshotArgs {
         if self.test.list || self.test.debug || self.test.mutate.is_some() {
             return Ok(());
         }
-        // Showmap replay reports coverage instead of gas, but can still fail.
         if self.test.showmap_out.is_some() {
-            return outcome.ensure_ok(false);
+            return outcome.ensure_ok(self.test.junit || shell::is_json());
         }
         if !shell::is_quiet()
             && !outcome.allow_failure

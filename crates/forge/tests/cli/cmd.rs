@@ -1702,28 +1702,6 @@ fn snapshot_debug_preserves_baseline(prj: _, cmd: _) {
 }
 
 #[forgetest]
-fn snapshot_showmap_preserves_baseline(prj: _, cmd: _) {
-    prj.add_test("Replay.t.sol", "contract Replay { function testGas(uint256) public pure {} }");
-    prj.update_config(|config| {
-        config.fuzz.runs = 1;
-        config.fuzz.corpus.corpus_dir = Some("corpus".into());
-    });
-    cmd.arg("snapshot").assert_success();
-    let path = prj.root().join(".gas-snapshot");
-    let baseline = read_string(&path);
-
-    let args = ["snapshot", "--showmap-out", "map", "--showmap-trial", "t1"];
-    cmd.forge_fuse().args(args).assert_success();
-    assert_eq!(read_string(path), baseline);
-
-    // Reusing the trial must fail because the first replay wrote its coverage file.
-    cmd.forge_fuse().args(args).assert_code(1);
-    for flag in ["--check", "--diff"] {
-        cmd.forge_fuse().args(args).arg(flag).assert_code(2);
-    }
-}
-
-#[forgetest]
 fn snapshot_no_matching_tests(prj: _, cmd: _) {
     prj.add_test("Bench.t.sol", "contract Bench { function testGas() public pure {} }");
     let path = prj.root().join(".gas-snapshot");

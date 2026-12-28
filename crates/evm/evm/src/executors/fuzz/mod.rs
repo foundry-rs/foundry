@@ -288,9 +288,15 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         // the debug recorder and the shown case runs again with it.
         let recorder = self.executor_f.inspector_mut().debug_recorder.take();
         // Minimization replays the counterexample and needs to know whether it failed where the
-        // campaign did.
+        // campaign did. On a fork, the replay can read other remote state or fail to load it.
         if minimize.is_some() {
-            self.executor_f.inspector_mut().collect_failure_provenance(true);
+            let forked = self.executor_f.backend().is_forked_mode();
+            let inspector = self.executor_f.inspector_mut();
+            if forked {
+                inspector.collect_failure_provenance(true);
+            } else {
+                inspector.collect_campaign_failure_provenance();
+            }
         }
 
         let worker_ids = self.worker_ids();
