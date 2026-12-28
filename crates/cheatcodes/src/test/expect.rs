@@ -130,7 +130,7 @@ pub struct ExpectedCreate {
     pub create_scheme: CreateScheme,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreateScheme {
     Create,
     Create2,
@@ -153,15 +153,6 @@ impl From<MessageKind> for CreateScheme {
             // `MessageKind` is non-exhaustive, and call messages never reach the create hooks.
             _ => Self::Create,
         }
-    }
-}
-
-impl CreateScheme {
-    pub const fn eq(&self, create_scheme: Self) -> bool {
-        matches!(
-            (self, create_scheme),
-            (Self::Create, Self::Create) | (Self::Create2, Self::Create2 { .. })
-        )
     }
 }
 
@@ -760,10 +751,8 @@ pub(crate) fn observe_call(
     // Match every partial/full calldata.
     for ((calldata, expected_scheme), (expected, actual_count)) in expected_calls_for_target {
         // Increment actual times seen if all of the following hold.
-        // The calldata is at most as big as this call's input.
-        if calldata.len() <= input.len() &&
-            // Both calldata match, taking the length of the assumed smaller one (which will have at least the selector).
-            input.get(..calldata.len()) == Some(calldata.as_ref()) &&
+        // This call's input starts with the expected calldata.
+        if input.starts_with(calldata) &&
             // The value matches, if provided.
             expected.value.is_none_or(|expected_value| Some(expected_value) == value) &&
             // The gas matches, if provided.
@@ -934,7 +923,7 @@ pub(crate) fn observe_create(
 ) {
     if let Some((index, _)) = expected_creates.iter().find_position(|expected_create| {
         expected_create.deployer == deployer
-            && expected_create.create_scheme.eq(create_scheme())
+            && expected_create.create_scheme == create_scheme()
             && expected_create.bytecode == *bytecode
     }) {
         expected_creates.swap_remove(index);

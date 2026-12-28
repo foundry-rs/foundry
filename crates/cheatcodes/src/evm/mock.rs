@@ -199,7 +199,7 @@ pub(crate) fn find_mock_returns<'a, T>(
     mocks
         .range_mut(ctx..)
         .find(|(mock, _)| {
-            input.get(..mock.calldata.len()) == Some(&mock.calldata[..])
+            input.starts_with(&mock.calldata)
                 && mock.value.is_none_or(|mock_value| Some(mock_value) == value)
         })
         .map(|(_, v)| v)

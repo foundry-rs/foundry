@@ -144,18 +144,14 @@ fn breakpoint<FEN: FoundryEvmNetwork>(
 
 /// Gets chain information for the given alias.
 fn get_chain(state: &mut CheatcodesCore, chain_alias: &str) -> Result {
-    // Parse the chain alias - works for both chain names and IDs
+    // Parse the chain alias, which works for both chain names and IDs. Unknown chain IDs parse as
+    // unnamed chains.
     let alloy_chain = AlloyChain::from_str(chain_alias)
-        .map_err(|_| fmt_err!("invalid chain alias: {chain_alias}"))?;
+        .ok()
+        .filter(|chain| chain.is_named())
+        .ok_or_else(|| fmt_err!("invalid chain alias: {chain_alias}"))?;
     let chain_name = alloy_chain.to_string();
     let chain_id = alloy_chain.id();
-
-    // Check if this is an unknown chain ID by comparing the name to the chain ID
-    // When a numeric ID is passed for an unknown chain, alloy_chain.to_string() will return the ID
-    // So if they match, it's likely an unknown chain ID
-    if chain_name == chain_id.to_string() {
-        return Err(fmt_err!("invalid chain alias: {chain_alias}"));
-    }
 
     // Try to retrieve RPC URL and chain alias from user's config in foundry.toml.
     let (rpc_url, chain_alias) = if let Some(rpc_url) =

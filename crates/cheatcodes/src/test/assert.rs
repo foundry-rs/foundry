@@ -559,30 +559,24 @@ fn assert_approx_eq_rel<T: AssertNum>(
     right: T,
     max_delta: U256,
 ) -> Result<(), EqRelAssertionError<T>> {
-    if right.is_zero() {
+    let real_delta = if right.is_zero() {
         if left.is_zero() {
             return Ok(());
         }
-        return Err(EqRelAssertionError::Failure(Box::new(EqRelAssertionFailure {
-            left,
-            right,
-            max_delta,
-            real_delta: EqRelDelta::Undefined,
-        })));
-    }
-
-    let delta = calc_delta_full::<T>(left.delta(right), right.magnitude())?;
-
-    if delta <= max_delta {
-        Ok(())
+        EqRelDelta::Undefined
     } else {
-        Err(EqRelAssertionError::Failure(Box::new(EqRelAssertionFailure {
-            left,
-            right,
-            max_delta,
-            real_delta: EqRelDelta::Defined(delta),
-        })))
-    }
+        let delta = calc_delta_full::<T>(left.delta(right), right.magnitude())?;
+        if delta <= max_delta {
+            return Ok(());
+        }
+        EqRelDelta::Defined(delta)
+    };
+    Err(EqRelAssertionError::Failure(Box::new(EqRelAssertionFailure {
+        left,
+        right,
+        max_delta,
+        real_delta,
+    })))
 }
 
 /// Records the failed assertions and frames of a call by value-independent call sites, so a

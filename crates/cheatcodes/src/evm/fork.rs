@@ -239,9 +239,7 @@ impl Cheatcode for eth_getLogsCall {
             bail!("blocks in block range must be less than 2^64")
         };
 
-        if topics.len() > 4 {
-            bail!("topics array must contain at most 4 elements")
-        }
+        ensure!(topics.len() <= 4, "topics array must contain at most 4 elements");
 
         let provider = active_fork_provider(ccx)?;
         let mut filter = Filter::new().address(*target).from_block(from_block).to_block(to_block);
