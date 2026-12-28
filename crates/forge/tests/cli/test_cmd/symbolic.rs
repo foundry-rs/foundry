@@ -16816,7 +16816,7 @@ contract SymbolicIntegerEncoding {
 
 // The race skips queries the integer encoding cannot express, such as a product masked by a
 // symbolic word, a linear query z3 decides quickly on bit-vectors, a configured portfolio, which
-// keeps its own policy, and `integer_encoding = "off"`.
+// explicitly chooses the solvers to run, and `integer_encoding = "off"`.
 #[forgetest_init]
 fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
     prj.add_test(

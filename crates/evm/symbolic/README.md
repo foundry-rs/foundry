@@ -1126,7 +1126,7 @@ such as comparisons of differences of 256-bit words. The first `sat` or `unsat`
 wins and cancels the other, after validating any model it returns, and an
 `unsat` after an invalid integer model fails the query. The race uses `z3` from `PATH`, is skipped when `z3` is
 not installed, and is ignored with `symbolic.solver_command` or
-`symbolic.solver_portfolio`, which keep their own policy. The
+`symbolic.solver_portfolio`, which explicitly choose the solvers to run. The
 `int_encoding_races` and `int_encoding_unsat` solver stats count raced queries
 and `unsat` answers that came from the integer encoding.
 
@@ -1134,10 +1134,11 @@ and `unsat` answers that came from the integer encoding.
 the first entry starts immediately, the second starts shortly after if the query
 is still unresolved, and later entries are treated as rescue solvers. If a solver
 finishes without a decisive result and no other solver is running, the next
-pending entry starts immediately. The first `sat` response wins after its model
-is validated for model-producing queries. `unsat` responses are used only after
-all configured solvers that were needed to rule out `sat` have finished, and
-`unknown` results only win if no configured solver returns a decisive response.
+pending entry starts immediately. The first `sat` or `unsat` response wins and cancels the remaining solvers,
+after validating any model it returns for model-producing queries; if an earlier
+solver returned an invalid `sat` model, a contradicting `unsat` fails the query
+unless another solver returns a valid `sat` model. `unknown` results only win if
+no configured solver returns a decisive response.
 A nonempty `symbolic.solver_command` overrides both
 `symbolic.solver_portfolio` and `symbolic.solver`; otherwise a nonempty
 portfolio overrides `symbolic.solver`. Portfolio entries without whitespace,

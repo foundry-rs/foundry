@@ -194,8 +194,8 @@ pub(crate) struct SmtLibSubprocessSolver {
 impl SmtLibSubprocessSolver {
     /// Constructs a subprocess solver from Foundry symbolic config.
     pub(crate) fn from_config(config: &SymbolicConfig) -> Self {
-        // A configured portfolio keeps its own policy of trusting `unsat` only once every solver
-        // finished, so the race only joins the single configured solver.
+        // A configured portfolio or custom command explicitly chooses the solvers to run, so the
+        // automatic integer-encoding race only joins a single named solver.
         let race_int_encoding = config.integer_encoding == SymbolicIntegerEncoding::Auto
             && config.solver_command.as_deref().is_none_or(str::is_empty)
             && config.solver_portfolio.is_empty();
@@ -1293,7 +1293,7 @@ impl SmtLibSubprocessSolver {
                 let timeout = timeout.filter(|timeout| *timeout > 0).map(|timeout| {
                     Duration::from_secs(timeout.into()).saturating_sub(started.elapsed())
                 });
-                run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
+                run_solver_commands(cx, &commands, &texts, timeout, validation_constraints)
             }
         };
         result.delivered.extend(capped_bytes);
@@ -1706,12 +1706,16 @@ impl PortfolioScheduler {
         ordered_commands: &[(usize, SolverCommand)],
         summaries: &[SolverRunSummary],
     ) {
+        let winner_run_index =
+            summaries.iter().find(|summary| summary.winner).and_then(|summary| summary.index);
         for summary in summaries {
             let Some(run_index) = summary.index else { continue };
             let Some((configured_index, _)) = ordered_commands.get(run_index) else { continue };
             let Some(history) = self.history.get_mut(*configured_index) else { continue };
             let signal = PortfolioSchedulerSignal::from_summary(summary);
-            if matches!(signal, PortfolioSchedulerSignal::Neutral) {
+            // Decay stale wins for a solver that started ahead of the winner and was overtaken.
+            let overtaken = winner_run_index.is_some_and(|winner| run_index < winner);
+            if matches!(signal, PortfolioSchedulerSignal::Neutral) && !overtaken {
                 continue;
             }
             history.push_back(signal);
@@ -1943,16 +1947,16 @@ impl SolverRunSummary {
 /// Runs one or more solver commands, each on its query in `texts`, and returns the first decisive
 /// SMT-LIB response.
 ///
-/// A `sat` wins at once, after validating its model when `model_constraints` is set. An `unsat`
-/// wins at once with `first_unsat`, as in the integer encoding race, and otherwise only after
-/// every solver finished without a winning `sat`.
+/// The first `sat` or `unsat` wins and cancels the remaining solvers, after validating any model it
+/// returns when `model_constraints` is set; if an earlier solver already returned an invalid `sat`
+/// model, a contradicting `unsat` does not win and fails the query unless another solver finds a
+/// valid `sat` model.
 fn run_solver_commands(
     cx: &SymCx,
     commands: &[SolverCommand],
     texts: &[&str],
     timeout: Option<Duration>,
     model_constraints: Option<&[SymBoolExpr]>,
-    first_unsat: bool,
 ) -> SolverCommandRun {
     if commands.is_empty() {
         return SolverCommandRun {
@@ -2108,16 +2112,16 @@ fn run_solver_commands(
                 SolverProcessOutcome::Output(output) if first_line(&output) == "unsat" => {
                     let summary = summary(display, SolverOutcome::Unsat);
                     // After an invalid model the solvers disagree, and the query fails below.
-                    if first_unsat && !saw_invalid_sat_model {
+                    if saw_invalid_sat_model {
+                        summaries.push(summary);
+                        saw_unsat = true;
+                    } else {
                         summaries.push(summary.winner());
                         decisive = Some(output);
                         cancel.store(true, Ordering::SeqCst);
                         while let Some(solver) = pending.pop_front() {
                             summaries.push(summary_for_unstarted_solver(solver));
                         }
-                    } else {
-                        summaries.push(summary);
-                        saw_unsat = true;
                     }
                 }
                 SolverProcessOutcome::Output(output) if first_line(&output) == "unknown" => {
@@ -2148,14 +2152,6 @@ fn run_solver_commands(
             }
         }
 
-        if decisive.is_none()
-            && saw_unsat
-            && let Some(summary) =
-                summaries.iter_mut().find(|summary| summary.outcome == SolverOutcome::Unsat)
-        {
-            summary.winner = true;
-        }
-
         let output = if let Some(output) = decisive {
             Ok(output)
         } else if saw_invalid_sat_model {
@@ -2179,8 +2175,6 @@ fn run_solver_commands(
                 }
                 _ => Err(SymbolicError::Solver(errors.join("; "))),
             }
-        } else if saw_unsat {
-            Ok("unsat\n".to_string())
         } else if saw_unknown {
             Err(SymbolicError::SolverUnknown)
         } else {
