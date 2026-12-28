@@ -30,7 +30,7 @@ use mpp::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    env, fmt, io,
+    env, fmt, fs, io,
     io::IsTerminal,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task,
@@ -413,6 +413,7 @@ impl PaymentProvider for LazyAccountsProvider {
             return Ok(Some(challenge.clone()));
         }
         let _login = LOGIN_LOCK.lock().await;
+        let _login_file = lock_login_file().await?;
         if !Self::needs_access_key(challenge)? {
             return Ok(None);
         }
@@ -801,6 +802,25 @@ fn with_accept_payment(
         headers.entry("accept-payment").or_insert(value);
     }
     headers
+}
+
+async fn lock_login_file() -> Result<Option<fs::File>, MppError> {
+    let Some(store) = crate::tempo::tempo_accounts_store_path() else { return Ok(None) };
+    let path = store.with_file_name("login.lock");
+    let shown = path.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+        file.lock()?;
+        io::Result::Ok(Some(file))
+    })
+    .await
+    .map_err(|error| MppError::InvalidConfig(error.to_string()))?
+    .map_err(|error| {
+        MppError::InvalidConfig(format!("failed to lock the Tempo ID login at {shown}: {error}"))
+    })
 }
 
 fn lock_map<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1532,6 +1552,26 @@ mod tests {
             "Spending limit exceeded for : limit is , need server returned an error response: \
              error code 3: execution reverted, data: \"0x8a9e71ea\""
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_file_lock_waits_for_the_other_login() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let first = lock_login_file().await.unwrap();
+        let second = tokio::spawn(lock_login_file());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let waited = !second.is_finished();
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), second).await;
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+
+        assert!(waited);
+        assert!(second.unwrap().unwrap().unwrap().is_some());
+        assert!(directory.path().join("foundry/login.lock").exists());
     }
 
     #[test]
