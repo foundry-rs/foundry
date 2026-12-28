@@ -338,3 +338,80 @@ curl -X POST -H 'Content-Type: application/json' --data-raw '{"method":"eth_esti
 
 "#]]);
 }
+
+// On an OP-stack chain the cost includes the L1 data and operator fees of the gas price oracle.
+#[cfg(feature = "optimism")]
+#[casttest]
+async fn estimate_cost_includes_op_stack_fees(cmd: _) {
+    let oracle = address!("0x420000000000000000000000000000000000000F");
+    // `getL1Fee(bytes)` returns 1e12 wei per byte of its argument, and `getOperatorFee(uint256)`
+    // returns 1e9 wei per unit of gas.
+    let oracle_code = bytes!(
+        "0x5f3560e01c" // Load the selector.
+        "8063275aedd214601b57" // Jump to `getOperatorFee` at 0x1b.
+        "6349948e0e14602b57" // Jump to `getL1Fee` at 0x2b.
+        "5f5ffd" // Revert on any other selector.
+        "5b600435633b9aca00025f5260205ff3" // Return `_gasUsed * 1e9`.
+        "5b60243564e8d4a51000025f5260205ff3" // Return `_data.length * 1e12`.
+    );
+    // Reverts on `getOperatorFee(uint256)`, like an oracle deployed before Isthmus.
+    let pre_isthmus_oracle_code = bytes!(
+        "0x5f3560e01c"
+        "8063275aedd214601b57"
+        "6349948e0e14601f57" // Jump to `getL1Fee` at 0x1f.
+        "5f5ffd"
+        "5b5f5ffd" // Revert on `getOperatorFee`.
+        "5b60243564e8d4a51000025f5260205ff3"
+    );
+    let args = [
+        "estimate",
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "--from",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "--cost",
+        "--rpc-url",
+    ];
+
+    let (api, handle) = anvil::spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(10u64))
+            .with_networks(foundry_evm_networks::NetworkConfigs::with_optimism()),
+    )
+    .await;
+    // Without an oracle the cost is the execution fee alone, with a warning.
+    cmd.args(args).arg(handle.http_endpoint()).assert_success().stdout_eq(str![[r#"
+0.000042
+
+"#]]).stderr_eq(str![[r#"
+Warning: no GasPriceOracle at 0x420000000000000000000000000000000000000F, so the cost includes only the execution fee
+
+"#]]);
+    api.anvil_set_code(oracle, oracle_code.clone()).await.unwrap();
+    cmd.cast_fuse()
+        .args(args)
+        .arg(handle.http_endpoint())
+        .assert_success()
+        .stdout_eq(str![[r#"
+0.0001
+
+"#]])
+        .stderr_eq(str![""]);
+    api.anvil_set_code(oracle, pre_isthmus_oracle_code).await.unwrap();
+    cmd.cast_fuse()
+        .args(args)
+        .arg(handle.http_endpoint())
+        .assert_success()
+        .stdout_eq(str![[r#"
+0.000079
+
+"#]])
+        .stderr_eq(str![""]);
+
+    // Other networks leave the oracle out.
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    api.anvil_set_code(oracle, oracle_code).await.unwrap();
+    cmd.cast_fuse().args(args).arg(handle.http_endpoint()).assert_success().stdout_eq(str![[r#"
+0.000042
+
+"#]]);
+}
