@@ -1,4 +1,4 @@
-use crate::{CallData, HitMap, HitMaps, ends_block, next_pc};
+use crate::{CallData, HitMap, HitMaps, ends_block};
 use alloy_primitives::{B256, U256};
 use evm2::{
     EvmTypesHost, Inspector, InspectorConfig,
@@ -80,7 +80,7 @@ impl<T: EvmTypesHost> Inspector<T> for LineCoverageCollector {
         map.record_entry(0);
         // The instruction failed, or a message it made stopped the frame.
         if runs_on && !stopped {
-            map.stop_before(next_pc(pc, opcode));
+            map.stop_before(map.next_pc(pc, opcode));
         }
     }
 
@@ -303,19 +303,27 @@ pub(crate) mod tests {
             op::REVERT,
         ][..];
         // Calls itself with one byte of input and all but 1/64 of its gas, then creates a contract
-        // whose code fails, and calls it.
+        // whose init code fails.
         let mut nested = vec![op::CALLDATASIZE, op::PUSH1, 0, op::JUMPI];
         nested.extend([op::PUSH0, op::PUSH0, op::PUSH1, 1, op::PUSH0, op::PUSH0, op::ADDRESS]);
         nested.extend([op::GAS, op::CALL, op::POP, op::JUMPDEST]);
         nested.extend([op::PUSH1, op::ADD, op::PUSH0, op::MSTORE8]);
         nested.extend([op::PUSH1, 1, op::PUSH0, op::PUSH0, op::CREATE, op::POP, op::MSIZE]);
         nested[2] = nested.iter().position(|&opcode| opcode == op::JUMPDEST).unwrap() as u8;
+        // Calls itself with one byte of input, which jumps to the `JUMPDEST` that is the immediate
+        // of the failing `DUPN` the outer frame then runs into.
+        let mut immediate = vec![op::CALLDATASIZE, op::PUSH1, 0, op::JUMPI];
+        immediate.extend([op::PUSH0, op::PUSH0, op::PUSH1, 1, op::PUSH0, op::PUSH0, op::ADDRESS]);
+        immediate.extend([op::GAS, op::CALL, op::POP, op::DUPN, op::JUMPDEST]);
+        immediate.extend([op::PUSH0, op::PUSH0, op::RETURN]);
+        immediate[2] = immediate.iter().position(|&opcode| opcode == op::JUMPDEST).unwrap() as u8;
 
         let mut stops = 0;
         for code in [
             BRANCH,
             count_down,
             &nested,
+            &immediate,
             // Falls through to the implicit `STOP`.
             &[op::PUSH0, op::PUSH0, op::JUMPI],
             // The push data continues past the end of the code.
