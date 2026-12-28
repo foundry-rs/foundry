@@ -190,7 +190,8 @@ mod tests {
         cache.accounts().write().insert(address, Default::default());
         cache.storage().write().insert(address, [(zero, zero)].into_iter().collect());
         cache.block_hashes().write().insert(zero, B256::ZERO);
-        let mut fork = ForkDb::new(SharedBackend::spawn_backend_thread(provider, cache, None), 1);
+        let mut fork =
+            ForkDb::new(SharedBackend::spawn_backend_thread(provider, cache, None), 1, None);
 
         let cancellation = Arc::new(TestCancellation::default());
         let _guard = CancellationGuard::new(Some(cancellation.clone()));
