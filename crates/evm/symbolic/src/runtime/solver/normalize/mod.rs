@@ -1,6 +1,7 @@
 //! Constraint and expression normalization for solver queries.
 
 use super::{reasoning::remove_implied_monotonic_constraints, *};
+use std::cell::RefCell;
 
 mod mul_div;
 mod polynomial;
@@ -138,7 +139,8 @@ fn normalize_contextually(
         retained.iter().copied(),
         retained.len(),
         false,
-    );
+    )
+    .sealed();
     let normalized_len = normalized.len();
     let normalized = normalize_constraint_batch(
         normalized.into_iter().map(|constraint| {
@@ -759,6 +761,12 @@ pub(super) struct ConstraintContext {
     strict_order_facts: HashSet<(SymExpr, SymExpr)>,
     /// The least signed upper bound each word is asserted to have, by a `<s` conjunct.
     signed_upper_bounds: HashMap<SymExpr, I256>,
+    /// Whether the context is complete, so [`Self::interval`] may reuse its results.
+    sealed: bool,
+    /// What [`Self::interval`] returned for each word once the context was sealed. Each call
+    /// starts a fresh walk with the full budget, so its result depends only on the context and
+    /// the word.
+    intervals: RefCell<HashMap<SymExpr, Option<WordInterval>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -899,7 +907,13 @@ impl SignedInterval {
 
 impl ConstraintContext {
     pub(super) fn new(constraints: &[SymBoolExpr]) -> Self {
-        Self::from_constraints(constraints.iter(), constraints.len())
+        Self::from_constraints(constraints.iter(), constraints.len()).sealed()
+    }
+
+    /// Marks the context complete, so no later change can invalidate a cached interval.
+    const fn sealed(mut self) -> Self {
+        self.sealed = true;
+        self
     }
 
     /// Decides whether `predicate` is implied true or false by the facts in this context.
@@ -977,7 +991,7 @@ impl ConstraintContext {
         for constraint in supporting {
             context.record_scaled_zero_fact(cx, constraint);
         }
-        context
+        context.sealed()
     }
 
     /// Builds a context for refuting the whole conjunction, which also learns the products that
@@ -987,9 +1001,9 @@ impl ConstraintContext {
     /// stays asserted. This context must not justify removing or rewriting a conjunct; use
     /// [`Self::for_rewrite`] for that.
     pub(super) fn for_refutation(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> Self {
-        let mut context = Self::new(constraints);
+        let mut context = Self::from_constraints(constraints.iter(), constraints.len());
         context.record_non_wrapping_products(cx, constraints.iter());
-        context
+        context.sealed()
     }
 
     fn from_constraints_with_lower_bounds<'a>(
@@ -2148,8 +2162,15 @@ impl ConstraintContext {
     }
 
     fn interval(&self, expr: &SymExpr) -> Option<WordInterval> {
-        let mut walk = IntervalWalk::new();
-        self.interval_cached(expr, &mut walk)
+        if !self.sealed {
+            return self.interval_cached(expr, &mut IntervalWalk::new());
+        }
+        if let Some(interval) = self.intervals.borrow().get(expr) {
+            return *interval;
+        }
+        let interval = self.interval_cached(expr, &mut IntervalWalk::new());
+        self.intervals.borrow_mut().insert(expr.clone(), interval);
+        interval
     }
 
     fn interval_cached(&self, expr: &SymExpr, walk: &mut IntervalWalk) -> Option<WordInterval> {
