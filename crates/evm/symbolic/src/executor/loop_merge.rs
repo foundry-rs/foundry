@@ -37,6 +37,9 @@ pub(crate) struct LoopMerge {
     /// failed only in one context, such as a nearly used path budget, so its loop then forks as
     /// without merging.
     failed: HashSet<(SymBytes, usize)>,
+    /// How many regions the run explored. Exploring one can record facts in `SymCx`, such as hash
+    /// preimages, that later simplifications of the same path read.
+    explored_regions: usize,
 }
 
 impl LoopMerge {
@@ -51,6 +54,10 @@ impl LoopMerge {
 
     pub(super) const fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+
+    pub(super) const fn explored_regions(&self) -> usize {
+        self.explored_regions
     }
 }
 
@@ -185,6 +192,7 @@ impl SymbolicExecutor {
             checked_constraints: 0,
             escapes: Vec::new(),
         };
+        self.loop_merge.explored_regions += 1;
         let Some(joined) = self.explore_region_fork(
             executor,
             code,

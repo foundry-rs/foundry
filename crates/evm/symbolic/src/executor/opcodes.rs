@@ -1247,6 +1247,12 @@ impl SymbolicExecutor {
                         }
                     }
                     None => {
+                        // The checks that left `decided` open stay open while neither `state` nor
+                        // the facts in `self.cx` change: resolving a constant destination records
+                        // nothing, and a loop merge that returns `false` only leaves facts behind
+                        // when it explored a region.
+                        let undecided = cached_true_cond.is_some() && dest.as_const().is_some();
+                        let explored_regions = self.loop_merge.explored_regions();
                         let true_cond = cached_true_cond
                             .unwrap_or_else(|| cond.clone().nonzero_bool(&mut self.cx));
                         let dest = match self.resolve_jump_destination(
@@ -1282,10 +1288,13 @@ impl SymbolicExecutor {
                         // path. A pending branch target may constrain the comparisons they run.
                         // A condition the constraints already fix forks, so the arm that cannot
                         // run is dropped instead of counted against the depth limit.
+                        let undecided =
+                            undecided && explored_regions == self.loop_merge.explored_regions();
                         if dest > op_pc
                             && state.satisfies_branch_target()
-                            && state.constrained_word(&mut self.cx, &cond).is_none()
-                            && state.constrained_bool(&mut self.cx, &true_cond).is_none()
+                            && (undecided
+                                || (state.constrained_word(&mut self.cx, &cond).is_none()
+                                    && state.constrained_bool(&mut self.cx, &true_cond).is_none()))
                             && self.try_merge_jumpi_diamond(
                                 executor, code, state, used_paths, &true_cond, dest,
                             )
