@@ -17,6 +17,7 @@ use evm2_macros::instruction;
 use std::{
     cell::{Cell, RefCell},
     fmt,
+    marker::PhantomData,
     sync::Arc,
 };
 
@@ -56,6 +57,8 @@ thread_local! {
 pub struct CancellationGuard {
     /// The cancellation of the surrounding execution, which is suspended meanwhile.
     surrounding: Option<Running>,
+    /// Keeps the guard on its thread, whose surrounding cancellation it restores.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl CancellationGuard {
@@ -63,7 +66,7 @@ impl CancellationGuard {
     pub fn new(cancellation: Option<Arc<impl Cancellation + 'static>>) -> Self {
         COUNTDOWN.set(POLL_INTERVAL);
         let running = cancellation.map(|cancellation| Running { cancellation, cancelled: false });
-        Self { surrounding: RUNNING.replace(running) }
+        Self { surrounding: RUNNING.replace(running), _not_send: PhantomData }
     }
 
     /// Returns whether the cancellation stopped a frame.
