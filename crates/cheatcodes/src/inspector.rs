@@ -2236,7 +2236,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if self.origin_override.is_some() || self.gas_price.is_some() {
             steps = steps.union(opcodes([op::ORIGIN, op::GASPRICE]));
         }
-        if self.has_active_env_overrides() {
+        if self.env_overrides.is_any_set() {
             steps = steps.union(opcodes([op::BASEFEE, op::GASPRICE, op::CHAINID, op::BLOBHASH]));
         }
         // `expectRevert` gives back the gas of a call that halts, which `step_end_hook` records.
@@ -2286,11 +2286,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     #[inline(always)]
     pub fn has_log_hooks(&self) -> bool {
         !self.expected_emits.is_empty() || self.core.recorded_logs.is_some()
-    }
-
-    #[inline(always)]
-    const fn has_active_env_overrides(&self) -> bool {
-        self.env_overrides.is_any_set()
     }
 
     /// Called after a frame interpreter has been initialized.
@@ -2574,15 +2569,19 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
     /// Called when a log is emitted.
     pub fn log_hook(&mut self, log: &Log) {
-        if !self.expected_emits.is_empty()
-            && let Some(reason) = crate::expected_emit::observe_log(&mut self.expected_emits, log)
-        {
+        if let Some(reason) = crate::expected_emit::observe_log(&mut self.expected_emits, log) {
             // The emitting frame reverts once its `LOG` instruction finishes.
             self.pending_emit_failure = Some(reason);
         }
 
         // `recordLogs`
-        record_logs(&mut self.core.recorded_logs, log);
+        if let Some(recorded_logs) = &mut self.core.recorded_logs {
+            recorded_logs.push(Vm::Log {
+                topics: log.data.topics().to_vec(),
+                data: log.data.data.clone(),
+                emitter: log.address,
+            });
+        }
     }
 
     /// Records `writes` the frame at `depth` just made to `state`, see
@@ -2730,11 +2729,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .filter(|&(depth, _)| depth == curr_depth && call.is_static())
             .map(|(_, gas)| gas);
         self.replay_persistent_writes(interp, curr_depth, outcome.is_success());
-        // Depth at which the caller resumes and applies the region snapshot correction.
-        let isolated_snapshot_gas_used = self.gas_metering.take_isolated_snapshot_gas_used(
-            self.deploy_code_caller_depth(curr_depth),
-            &outcome.gas,
-        );
+        // Depth at which the caller resumes, applies the region snapshot correction and settles
+        // expected reverts.
+        let caller_depth = self.deploy_code_caller_depth(curr_depth);
+        let isolated_snapshot_gas_used =
+            self.gas_metering.take_isolated_snapshot_gas_used(caller_depth, &outcome.gas);
         if self.is_storage_hook_callback(call) {
             return;
         }
@@ -2808,7 +2807,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // so it settles the expectation like a create.
         let create2_redirect =
             self.pending_create2_redirects.last().is_some_and(|(depth, ..)| *depth == call.depth);
-        let caller_depth = self.deploy_code_caller_depth(curr_depth);
         if let Some(expected_revert) = &mut self.expected_revert {
             // Record current reverter address and call scheme before processing the expect revert
             // if call reverted.
@@ -3616,9 +3614,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
     fn capture_storage_hook(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         self.pending_storage_hook = None;
-        if self.active_storage_hook.is_some() {
-            return;
-        }
         let account = interp.message().destination;
         match interp.opcode() {
             op::SLOAD => {
@@ -4114,17 +4109,6 @@ const fn recorded_call_state_account<E>(call: &MessageExt<E>) -> Address {
     match call.kind {
         MessageKind::DelegateCall | MessageKind::CallCode => call.call_target,
         _ => call.destination,
-    }
-}
-
-/// Records a log into the recorded logs vector, if it exists.
-fn record_logs(recorded_logs: &mut Option<Vec<Vm::Log>>, log: &Log) {
-    if let Some(storage_recorded_logs) = recorded_logs {
-        storage_recorded_logs.push(Vm::Log {
-            topics: log.data.topics().to_vec(),
-            data: log.data.data.clone(),
-            emitter: log.address,
-        });
     }
 }
 
