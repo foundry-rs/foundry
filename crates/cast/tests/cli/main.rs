@@ -45,6 +45,7 @@ mod erc20;
 mod erc4626;
 mod erc721;
 mod keychain;
+mod permit2;
 mod post_quantum;
 mod read_networks;
 mod remote_trace;
