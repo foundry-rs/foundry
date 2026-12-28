@@ -8,7 +8,7 @@ use super::{
 use crate::{
     constants::{CALLER, SYSTEM_PRECOMPILE_STUB, TEST_CONTRACT_ADDRESS},
     edgecov,
-    tempo::{PATH_USD_ADDRESS, initialize_tempo_test_genesis_inner},
+    tempo::{PATH_USD_ADDRESS, initialize_tempo_test_genesis_inner, install_fork_zone_contracts},
 };
 use alloy_consensus::{SignableTransaction, transaction::Recovered};
 use alloy_eips::Typed2718;
@@ -19,9 +19,11 @@ use alloy_primitives::{Address, Bytes};
 use evm2::{
     Evm, EvmConfig, ExecutionConfig, OpcodeConfig, SpecId, TxResult, Version,
     bytecode::Bytecode,
-    evm::{AccountInfo, precompile::PrecompileProvider},
+    evm::{AccountInfo, CacheDB, DynDatabase, precompile::PrecompileProvider},
     registry::TxRegistry,
 };
+use foundry_common::sh_warn;
+use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::TEMPO_PRECOMPILE_ADDRESSES;
 use std::sync::Arc;
 use tempo_alloy::{TempoNetwork, primitives::TEMPO_TX_TYPE_ID};
@@ -257,6 +259,22 @@ impl FoundryEvmFactory for TempoEvmFactory {
         });
         result.expect("tempo genesis initialization failed");
         evm.state_mut().commit_transaction();
+    }
+
+    fn upgrade_fork(
+        &self,
+        db: &mut CacheDB<Box<dyn DynDatabase + '_>>,
+        spec: TempoHardfork,
+        fork_hardfork: Option<FoundryHardfork>,
+    ) {
+        // The node already installed the contracts of the fork's own hardfork, so only a later one
+        // reads them from the fork.
+        if matches!(fork_hardfork, Some(FoundryHardfork::Tempo(active)) if active >= spec) {
+            return;
+        }
+        if let Err(err) = install_fork_zone_contracts(db, spec) {
+            let _ = sh_warn!("could not install the zone contracts of {spec:?} on the fork: {err}");
+        }
     }
 }
 

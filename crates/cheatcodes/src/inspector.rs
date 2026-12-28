@@ -2028,9 +2028,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         slot: U256,
         value: U256,
     ) {
-        if let Some(storage) = &mut self.core.arbitrary_storage {
-            storage.replay_values.insert((address, slot), value);
-        }
+        self.core.arbitrary_storage().replay_values.insert((address, slot), value);
     }
 
     /// Draws a value for a slot of an arbitrary-storage address or copied target: its replay

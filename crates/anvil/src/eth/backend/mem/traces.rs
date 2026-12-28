@@ -354,23 +354,15 @@ impl<N: Network> Backend<N> {
         .map(Some)
     }
 
-    /// Keep the parent state locked during replay, upgrading only for a disk lookup.
+    /// Calls `replay` with the state before `block`, see [`Self::with_block_state`].
     pub(super) fn with_parent_state<T>(
         &self,
         block: &Block,
         replay: impl FnOnce(&StateDb) -> Result<T, BlockchainError>,
     ) -> Result<T, BlockchainError> {
-        let hash = &block.header.parent_hash;
-        let states = self.states.upgradable_read();
-        if let Some(state) = states.get_state(hash) {
-            return replay(state);
-        }
-
-        let mut states = RwLockUpgradableReadGuard::upgrade(states);
-        let state = states
-            .get_on_disk_state(hash)
-            .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-        replay(state)
+        self.with_block_state(&block.header.parent_hash, |state| {
+            replay(state.ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?)
+        })
     }
 
     /// Replays the transactions of a mined block on the parent state and traces each of them.

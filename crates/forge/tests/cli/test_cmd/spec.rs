@@ -1,6 +1,15 @@
+use alloy_network::ReceiptResponse;
+use alloy_primitives::keccak256;
 use foundry_compilers::artifacts::EvmVersion;
-use foundry_evm::hardforks::{FoundryHardfork, TempoHardfork};
+use foundry_evm::{
+    core::tempo::PATH_USD_ADDRESS,
+    hardforks::{FoundryHardfork, TempoHardfork},
+};
 use foundry_test_utils::{rpc, util::OTHER_SOLC_VERSION};
+use tempo_contracts::precompiles::{
+    INITIAL_FACTORY_OWNER, IZoneFactory, ZONE_FACTORY_ADDRESS, t14_zone_factory_state,
+    t15_zone_factory_state,
+};
 
 #[cfg(feature = "monad")]
 use alloy_primitives::{Address, B256};
@@ -2662,6 +2671,186 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test for test/TempoZone.t.sol:TempoZoneTest
 [PASS] test_create_zone_and_deposit() ([GAS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A fork that runs at a later hardfork than its chain has the zone contracts of that hardfork, as
+// if its next block activated it, and keeps the chain's zones and factory owner.
+#[forgetest_init]
+async fn test_tempo_fork_zone_contracts(prj: _, cmd: _) {
+    let (_api, origin) = anvil::spawn(
+        anvil::NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into())),
+    )
+    .await;
+    let (_api, before_zones) =
+        anvil::spawn(anvil::NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T9.into())))
+            .await;
+    let owner = origin.dev_accounts().next().unwrap();
+    let factory = IZoneFactory::new(ZONE_FACTORY_ADDRESS, origin.http_provider());
+    let receipt = factory
+        .createZone(IZoneFactory::CreateZoneParams {
+            initialToken: PATH_USD_ADDRESS,
+            accessMode: false,
+            gatewayMode: false,
+            allowedAccounts: vec![],
+            zoneGateways: vec![],
+            admin: owner,
+            sequencers: vec![owner],
+            threshold: 1,
+            rpcUrl: String::new(),
+        })
+        .from(owner)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+    let zone = factory.zones(1).call().await.unwrap().portal;
+    let [t14_portal, t15_portal] = [t14_zone_factory_state(owner), t15_zone_factory_state(owner)]
+        .map(|[_factory, portal, ..]| keccak256(portal.code));
+
+    let origin = origin.http_endpoint();
+    let source = r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface IZoneFactory {
+    function owner() external view returns (address);
+    function nextZoneId() external view returns (uint32);
+}
+
+interface IZonePortal {
+    function zoneId() external view returns (uint32);
+    // Added by the T15 portal.
+    function isIdentityEnforced() external view returns (bool);
+}
+
+abstract contract TempoZoneForkBase is Test {
+    IZoneFactory constant FACTORY = IZoneFactory(0x5aF2000000000000000000000000000000000000);
+    address constant PORTAL_IMPL = 0x5AD1000000000000000000000000000000000000;
+    bytes32 constant T14_PORTAL = T14_PORTAL_HASH;
+    bytes32 constant T15_PORTAL = T15_PORTAL_HASH;
+    IZonePortal constant ZONE = IZonePortal(ZONE_ADDRESS);
+
+    function assertFork(bytes32 portal, uint32 nextZoneId) internal view {
+        assertEq(PORTAL_IMPL.codehash, portal);
+        assertEq(FACTORY.owner(), OWNER_ADDRESS);
+        assertEq(FACTORY.nextZoneId(), nextZoneId);
+    }
+}
+
+contract TempoZoneActiveForkTest is TempoZoneForkBase {
+    function setUp() public view {
+        assertFork(T14_PORTAL, 2);
+    }
+
+    function test_active_hardfork() public {
+        assertFork(T14_PORTAL, 2);
+        assertEq(ZONE.zoneId(), 1);
+        vm.expectRevert();
+        ZONE.isIdentityEnforced();
+    }
+
+    /// forge-config: default.hardfork = "tempo:T15"
+    function test_later_function_hardfork() public view {
+        assertFork(T15_PORTAL, 2);
+        assertEq(ZONE.zoneId(), 1);
+        assertFalse(ZONE.isIdentityEnforced());
+    }
+}
+
+contract TempoZoneLaterForkTest is TempoZoneForkBase {
+    function test_active_fork() public view {
+        assertFork(T15_PORTAL, 2);
+        assertEq(ZONE.zoneId(), 1);
+        assertFalse(ZONE.isIdentityEnforced());
+    }
+
+    function test_cheatcode_forks() public {
+        vm.selectFork(vm.createFork("ORIGIN_URL"));
+        assertFork(T15_PORTAL, 2);
+        assertFalse(ZONE.isIdentityEnforced());
+
+        vm.rollFork(uint256(0));
+        assertFork(T15_PORTAL, 1);
+
+        vm.createSelectFork("ORIGIN_URL", 1);
+        assertFork(T15_PORTAL, 2);
+    }
+
+    function test_cheatcode_transaction_forks() public {
+        vm.createSelectFork("ORIGIN_URL", CREATE_ZONE_TX);
+        assertFork(T15_PORTAL, 1);
+        vm.transact(CREATE_ZONE_TX);
+        assertFork(T15_PORTAL, 2);
+        assertFalse(ZONE.isIdentityEnforced());
+
+        // The first use of this fork is a transaction that runs while it is inactive.
+        uint256 inactive = vm.createFork("ORIGIN_URL", CREATE_ZONE_TX);
+        vm.transact(inactive, CREATE_ZONE_TX);
+        vm.selectFork(inactive);
+        assertFork(T15_PORTAL, 2);
+        assertFalse(ZONE.isIdentityEnforced());
+
+        vm.selectFork(vm.createFork("ORIGIN_URL"));
+        vm.rollFork(CREATE_ZONE_TX);
+        assertFork(T15_PORTAL, 1);
+    }
+
+    function test_fork_from_before_zones() public {
+        vm.createSelectFork("BEFORE_ZONES_URL");
+        assertEq(PORTAL_IMPL.codehash, T15_PORTAL);
+        assertEq(FACTORY.owner(), INITIAL_OWNER_ADDRESS);
+        assertEq(FACTORY.nextZoneId(), 1);
+    }
+}
+   "#;
+    let source = [
+        ("T14_PORTAL_HASH", t14_portal.to_string()),
+        ("T15_PORTAL_HASH", t15_portal.to_string()),
+        ("ZONE_ADDRESS", zone.to_string()),
+        ("INITIAL_OWNER_ADDRESS", INITIAL_FACTORY_OWNER.to_string()),
+        ("OWNER_ADDRESS", owner.to_string()),
+        ("CREATE_ZONE_TX", format!("bytes32({})", receipt.transaction_hash)),
+        ("ORIGIN_URL", origin.clone()),
+        ("BEFORE_ZONES_URL", before_zones.http_endpoint()),
+    ]
+    .into_iter()
+    .fold(source.to_string(), |source, (name, value)| source.replace(name, &value));
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test("TempoZoneFork.t.sol", &source);
+
+    cmd.args(["test", "--fork-url", &origin, "--mc", "TempoZoneActiveForkTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/TempoZoneFork.t.sol:TempoZoneActiveForkTest
+[PASS] test_active_hardfork() ([GAS])
+[PASS] test_later_function_hardfork() ([GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    prj.update_config(|config| {
+        config.hardfork = Some(TempoHardfork::T15.into());
+    });
+    cmd.forge_fuse()
+        .args(["test", "--fork-url", &origin, "--mc", "TempoZoneLaterForkTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/TempoZoneFork.t.sol:TempoZoneLaterForkTest
+[PASS] test_active_fork() ([GAS])
+[PASS] test_cheatcode_forks() ([GAS])
+[PASS] test_cheatcode_transaction_forks() ([GAS])
+[PASS] test_fork_from_before_zones() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

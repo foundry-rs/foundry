@@ -152,7 +152,7 @@ fn normalize_bounded_comparisons(
             simplified.clone()
         } else {
             let simplified = normalize_bounded_group(cx, group.clone());
-            if cache.groups.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            if cache.groups.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out() {
                 cache.groups.insert(group, simplified.clone());
             }
             simplified

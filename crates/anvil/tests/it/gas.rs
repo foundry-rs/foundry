@@ -734,6 +734,34 @@ async fn test_estimation_with_print_traces() {
     assert_eq!(results[0], results[1]);
 }
 
+// The estimate is the lowest gas limit that succeeds, which is above the gas used if the call earns
+// a refund or forwards only part of its gas to a nested call.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_estimate_gas_is_lowest_sufficient_limit() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let from = handle.dev_accounts().next().unwrap();
+    let [store, clear, nested] = [0x41, 0x42, 0x43].map(Address::repeat_byte);
+    // Sets slot 0 to 1.
+    api.anvil_set_code(store, bytes!("60015f5500")).await.unwrap();
+    // Clears slot 0.
+    api.anvil_set_code(clear, bytes!("5f5f5500")).await.unwrap();
+    api.anvil_set_storage_at(clear, U256::ZERO, B256::with_last_byte(1)).await.unwrap();
+    // Calls `store` with all its gas and reverts if that fails.
+    let code = bytes!("5f5f5f5f5f7341414141414141414141414141414141414141415af16022575f5ffd5b00");
+    api.anvil_set_code(nested, code).await.unwrap();
+
+    for (name, contract) in [("store", store), ("clear", clear), ("nested", nested)] {
+        let mut request =
+            WithOtherFields::new(TransactionRequest::default().with_from(from).with_to(contract));
+        let gas = api.estimate_gas(request.clone(), None, Default::default()).await.unwrap().to();
+
+        request.gas = Some(gas);
+        assert!(api.call(request.clone(), None, Default::default()).await.is_ok(), "{name}");
+        request.gas = Some(gas - 1);
+        assert!(api.call(request, None, Default::default()).await.is_err(), "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn zero_fee_calls_observe_zero_base_fee() {
     let (api, handle) = spawn(NodeConfig::test()).await;
@@ -1264,12 +1292,18 @@ async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
     let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
+    // The deployment is only valid after all of these.
+    for nonce in 0..8 {
+        let transfer =
+            TransactionRequest::default().with_from(from).with_to(from).with_nonce(nonce);
+        api.send_transaction(WithOtherFields::new(transfer)).await.unwrap();
+    }
     // Deploys code that sets slot 0 to 1.
     let deploy = TransactionRequest::default()
         .with_from(from)
-        .with_nonce(0)
+        .with_nonce(8)
         .with_deploy_code(bytes!("6006600c60003960066000f3600160005500"));
-    let call = TransactionRequest::default().with_from(from).with_to(from.create(0));
+    let call = TransactionRequest::default().with_from(from).with_to(from.create(8));
 
     let deploy = api.send_transaction(WithOtherFields::new(deploy)).await.unwrap();
     let call = api.send_transaction(WithOtherFields::new(call)).await.unwrap();

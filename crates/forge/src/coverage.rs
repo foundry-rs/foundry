@@ -552,6 +552,7 @@ impl CoverageReporter for BytecodeReporter {
                 .unwrap_or(&no_source_elements);
 
             let ops = InstIter::new(hits.bytecode()).with_pc();
+            let hits = hits.instruction_hits();
             for ((pc, inst), source_element) in std::iter::zip(ops, source_elements) {
                 let hits =
                     hits.get(pc as u32).map(|h| format!("[{h:03}]")).unwrap_or("     ".to_owned());

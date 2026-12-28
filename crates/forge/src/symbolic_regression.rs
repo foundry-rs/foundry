@@ -58,6 +58,14 @@ pub(crate) fn emit_symbolic_regressions(
             )?;
             continue;
         }
+        if artifact.storage.iter().any(|assignment| assignment.marked_in_test) {
+            sh_warn!(
+                "Skipping regression test for {}: a Solidity test cannot choose the values of \
+                 storage that the test makes arbitrary",
+                artifact.test.test
+            )?;
+            continue;
+        }
         // A mocked `svm.*` call is an ordinary call, which uses up a pending prank or expectation.
         if artifact
             .calls

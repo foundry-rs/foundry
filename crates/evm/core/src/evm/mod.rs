@@ -18,8 +18,10 @@ use alloy_network::Network;
 use alloy_primitives::Signature;
 use alloy_rlp::Decodable;
 use evm2::{
-    Evm, EvmTypes, EvmTypesHost, ExecutionConfig, TxResult, Version, env::BlockEnv,
-    evm::precompile::PrecompileProvider, registry::TxRegistry,
+    Evm, EvmTypes, EvmTypesHost, ExecutionConfig, TxResult, Version,
+    env::BlockEnv,
+    evm::{CacheDB, DynDatabase, precompile::PrecompileProvider},
+    registry::TxRegistry,
 };
 use foundry_common::{FoundryReceiptResponse, FoundryTransactionBuilder, fmt::UIfmt};
 use foundry_evm_hardforks::{ExecutionSpec, FoundryHardfork};
@@ -162,6 +164,21 @@ pub trait FoundryEvmFactory: Clone + Debug + Default + Send + Sync + 'static {
     /// Seeds network state into a newly created EVM, such as Tempo genesis or Base sentinels.
     fn initialize_evm(&self, _evm: &mut Evm<'_, Self::Types>, _is_forked: bool) {}
 
+    /// Applies the state changes that the network makes when `spec` activates to the accepted state
+    /// `db` of a fork whose remote state is at `fork_hardfork`, if known, such as the zone
+    /// contracts of a later Tempo hardfork.
+    ///
+    /// Called when a fork is seeded, after [`Self::initialize_evm`], and when the spec of a seeded
+    /// fork changes, so it must leave state that is already at `spec` or later unchanged. It must
+    /// not be called for a local context.
+    fn upgrade_fork(
+        &self,
+        _db: &mut CacheDB<Box<dyn DynDatabase + '_>>,
+        _spec: SpecOf<Self>,
+        _fork_hardfork: Option<FoundryHardfork>,
+    ) {
+    }
+
     /// Creates a Foundry-configured EVM without an inspector.
     fn create_evm<'a>(
         &self,
@@ -170,9 +187,13 @@ pub trait FoundryEvmFactory: Clone + Debug + Default + Send + Sync + 'static {
     ) -> Evm<'a, Self::Types> {
         let factory = self.configure_for(&db, &env);
         let is_forked = db.is_forked_mode();
+        let fork_hardfork = db.active_fork_hardfork();
         let ext = factory.evm_ext(&env);
         let mut evm = factory.new_evm_with_ext(db, env, ext);
         factory.initialize_evm(&mut evm, is_forked);
+        if is_forked {
+            factory.upgrade_fork(evm.overlay_db_mut(), env.spec, fork_hardfork);
+        }
         evm
     }
 

@@ -133,6 +133,13 @@ impl<T> Pool<T> {
         self.inner.read().ready_transactions(self.base_fee())
     }
 
+    /// Returns the ready transactions from `sender`, in no particular order.
+    ///
+    /// Unlike [`Self::ready_transactions`], this neither copies nor ranks the rest of the pool.
+    pub fn ready_transactions_by_sender(&self, sender: Address) -> Vec<Arc<PoolTransaction<T>>> {
+        self.inner.read().ready_transactions_by_sender(sender)
+    }
+
     /// Returns the ready transactions that can pay the next block's fees, in mining order.
     ///
     /// A transaction whose fee cap is below the next block's base fee or blob base fee waits in
@@ -507,13 +514,12 @@ impl<T> PoolInner<T> {
             .transactions()
             .filter(move |tx| tx.pending_transaction.sender().eq(&sender));
 
-        let ready_txs = self
-            .ready_transactions
-            // Only membership matters here, so the ranking base fee is irrelevant.
-            .get_transactions(0)
-            .filter(move |tx| tx.pending_transaction.sender().eq(&sender));
+        pending_txs.chain(self.ready_transactions_by_sender(sender))
+    }
 
-        pending_txs.chain(ready_txs)
+    /// Returns the ready transactions from `sender`, in no particular order.
+    fn ready_transactions_by_sender(&self, sender: Address) -> Vec<Arc<PoolTransaction<T>>> {
+        self.ready_transactions.select(|tx| *tx.pending_transaction.sender() == sender)
     }
 
     /// Returns true if this pool already contains the transaction
