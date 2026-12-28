@@ -543,6 +543,44 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         self.forks.context_mut(active).expect("active context exists")
     }
 
+    /// Sets the environment that fork `id`, or the local context for `None`, resumes with.
+    ///
+    /// With another spec, a seeded fork gets the state changes of its activation, so the accepted
+    /// state of a fork is always at the spec of its environment. Use it on the active context
+    /// between executions only.
+    pub fn set_context_env(&mut self, id: Option<U256>, env: EvmEnv<F::Types>) {
+        let Some(context) = self.forks.context_mut(id) else { return };
+        let changed = context.env.spec != env.spec;
+        context.env = env;
+        if changed {
+            self.upgrade_fork(id);
+        }
+    }
+
+    /// Applies the state changes that the network makes when the spec of fork `id` activates to
+    /// the fork's accepted state, see [`FoundryEvmFactory::upgrade_fork`].
+    ///
+    /// Does nothing for the local context and for a fork that is not seeded yet, whose seeding
+    /// applies them.
+    pub fn upgrade_fork(&mut self, id: Option<U256>) {
+        let Some(context) = self.forks.context_mut(id) else { return };
+        let Some(accepted) = &mut context.cache else { return };
+        if context.needs_init || !context.db.is_forked_mode() {
+            return;
+        }
+        // Collects the changes over a view, so that networks without any leave a shared accepted
+        // state uncopied.
+        let view =
+            AcceptedView { cache: Arc::clone(accepted), backing: context.db.clone_backing() };
+        let mut db: CacheDB<Box<dyn DynDatabase>> = CacheDB::new(Box::new(view));
+        self.factory.upgrade_fork(&mut db, context.env.spec, context.db.active_fork_hardfork());
+        let changes = mem::take(&mut db.cache);
+        drop(db);
+        if !changes.accounts.is_empty() {
+            Arc::make_mut(accepted).merge(changes);
+        }
+    }
+
     /// Records `value` as the accepted value of a slot the running transaction restored the
     /// original of when it resumed the active context, such as after refreshing the slot from the
     /// remote, so that a revert leaving the context keeps it.
@@ -1189,12 +1227,16 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let factory = self.factory.configure_for(&db, &env);
         // A context that never ran gets its network genesis before the transaction.
         let is_forked = db.is_forked_mode();
+        let fork_hardfork = db.active_fork_hardfork();
         let mut executor = factory.new_evm_with_ext(db, env, ext);
         if let Some(cache) = &context.cache {
             executor.state_mut().overlay_db_mut().cache = Cache::clone(cache);
         }
         if context.cache.is_none() || context.needs_init {
             factory.initialize_evm(&mut executor, is_forked);
+            if is_forked {
+                factory.upgrade_fork(executor.overlay_db_mut(), env.spec, fork_hardfork);
+            }
         }
 
         // Carry the running transaction's accepted and in-flight persistent accounts over.
@@ -1315,7 +1357,6 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let overlay = state.overlay_db_mut();
         let local = mem::take(&mut overlay.cache);
         overlay.db = Box::new(backing);
-        self.store_env(evm_env(evm));
         let ext = evm.ext().clone();
         let context = self.active_mut();
         let cache = match (is_view, context.cache.take()) {
@@ -1328,6 +1369,8 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         context.cache = Some(Arc::clone(&cache));
         context.switched.clear();
         context.ext = StoredExt::new(&ext);
+        self.store_env(evm_env(evm));
+        let context = self.active();
         Suspended {
             cache,
             loaded: context.loaded.clone(),
@@ -1435,7 +1478,11 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         self.apply_env(&factory, evm, env, phase);
         evm.warm_precompiles();
         if fresh {
-            factory.initialize_evm(evm, db.is_forked_mode());
+            let is_forked = db.is_forked_mode();
+            factory.initialize_evm(evm, is_forked);
+            if is_forked {
+                factory.upgrade_fork(evm.overlay_db_mut(), env.spec, db.active_fork_hardfork());
+            }
         }
         // After the network initialization, which can commit the overlay.
         self.active_mut().switched = restore_originals(evm.state_mut(), &originals);
@@ -1507,13 +1554,15 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     /// A fork keeps the chain ID it was created or rolled with: a running change such as
     /// `vm.chainId` does not follow the fork to its next selection. The executor carries such a
     /// change to its next transaction instead.
+    ///
+    /// Call it after storing the context's accepted state, which a new spec can change, see
+    /// [`Self::set_context_env`].
     fn store_env(&mut self, mut env: EvmEnv<F::Types>) {
-        let is_fork = self.forks.active().is_some();
-        let context = self.active_mut();
-        if is_fork {
-            env.set_chain_id(context.env.chain_id());
+        let active = self.forks.active();
+        if active.is_some() {
+            env.set_chain_id(self.active().env.chain_id());
         }
-        context.env = env;
+        self.set_context_env(active, env);
     }
 
     /// Returns the warm slots of persistent accounts the last fork switch carried into the next

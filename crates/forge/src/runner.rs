@@ -3265,11 +3265,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     &self.cr.mcr.known_contracts,
                     self.cr.num_invariant_campaign_anchors,
                 );
-                if let Err(err) = evm.select_contract_artifacts(self.address) {
-                    self.result.invariant_setup_fail(err);
-                    return Ok(());
-                }
-                let (sender_filters, targeted) =
+                let (sender_filters, targeted, _) =
                     match evm.select_contracts_and_senders(self.address) {
                         Ok(selected) => selected,
                         Err(err) => {
@@ -4433,11 +4429,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         // Select the per-test targets once; the campaign, replay and symbolic paths all need the
         // same selection and settings.
-        if let Err(e) = evm.select_contract_artifacts(self.address) {
-            self.result.invariant_setup_fail(e);
-            return self.result;
-        }
-        let (sender_filters, targeted) = match evm.select_contracts_and_senders(self.address) {
+        let selection = evm.select_contracts_and_senders(self.address);
+        let (sender_filters, targeted, dynamic_targets) = match selection {
             Ok(selected) => selected,
             Err(e) => {
                 self.result.invariant_setup_fail(e);
@@ -4449,6 +4442,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
         let current_settings = InvariantSettings::new(
             &targeted.targets(),
+            dynamic_targets,
             &sender_filters,
             invariant_config.fail_on_revert,
         );
@@ -6180,7 +6174,8 @@ fn persisted_call_sequence(
     current_settings: &InvariantSettings,
 ) -> Option<InvariantPersistedFailure> {
     let persisted = foundry_common::fs::read_json_file::<InvariantPersistedFailure>(path).ok()?;
-    if let Some(diff) = persisted.settings.diff(current_settings) {
+    let targets = persisted.call_sequence.iter().filter_map(|call| call.addr);
+    if let Some(diff) = persisted.settings.diff(current_settings, targets) {
         let _ = sh_warn!(
             "Failure from {path:?} file was ignored because invariant test settings have changed: {diff}"
         );
@@ -6397,7 +6392,8 @@ fn apply_symbolic_storage<FEN: FoundryEvmNetwork>(
 ) -> Result<()> {
     for assignment in storage {
         if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut()
-            && (cheats.has_arbitrary_storage(&assignment.address)
+            && (assignment.marked_in_test
+                || cheats.has_arbitrary_storage(&assignment.address)
                 || cheats.is_arbitrary_storage_copy(&assignment.address))
         {
             cheats.set_arbitrary_storage_replay_value(

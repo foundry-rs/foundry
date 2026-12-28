@@ -26,7 +26,7 @@ use anvil_core::eth::transaction::PendingTransaction;
 use evm2::{
     Evm, EvmFeatures, EvmTypesHost, Inspector, PrecompileError,
     env::BlockEnv as NetBlockEnv,
-    evm::{PendingState, TxResult, TxResultExt, precompile::PrecompileProvider},
+    evm::{PendingState, PrewarmSet, TxResult, TxResultExt, precompile::PrecompileProvider},
     interpreter::{GasTracker, Message},
     precompiles::{MovePrecompileError, PrecompileId, PrecompileResult},
 };
@@ -826,6 +826,20 @@ impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
         addresses
     }
 
+    /// Warms [`Self::addresses`] without collecting them, because every transaction does this.
+    fn warm_addresses(&self, warm: &mut PrewarmSet) {
+        if self.removed.is_empty() {
+            self.inner.warm_addresses(warm);
+            for address in self.extra.keys() {
+                warm.warm(address);
+            }
+        } else {
+            for address in self.addresses() {
+                warm.warm(&address);
+            }
+        }
+    }
+
     fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
         let mut ids = self
             .inner
@@ -975,6 +989,7 @@ mod tests {
     use super::*;
     use alloy_consensus::{Transaction, TxEip1559};
     use alloy_primitives::Signature;
+    use evm2::{BaseEvmTypes, precompiles::Precompiles};
 
     #[test]
     fn ethereum_execution_shares_transaction_input() {
@@ -986,5 +1001,22 @@ mod tests {
         let converted = EthEvmNetwork::transaction_envelope(&envelope).unwrap();
         assert_eq!(converted, decode_envelope::<EthEvmNetwork>(&envelope).unwrap());
         assert!(std::ptr::eq(converted.input().as_ptr(), envelope.input().as_ptr()));
+    }
+
+    #[test]
+    fn warms_every_precompile_address() {
+        for bsc_p256 in [None, Some(None), Some(Some(true))] {
+            let opts = EvmOptions { celo_transfer: true, bsc_p256, ..Default::default() };
+            let inner = Precompiles::<BaseEvmTypes>::base(SpecId::OSAKA);
+            let precompiles = AnvilPrecompiles::new(Box::new(inner), &opts);
+
+            let mut expected = PrewarmSet::new();
+            for address in precompiles.addresses() {
+                expected.warm(&address);
+            }
+            let mut warm = PrewarmSet::new();
+            precompiles.warm_addresses(&mut warm);
+            assert_eq!(warm, expected);
+        }
     }
 }

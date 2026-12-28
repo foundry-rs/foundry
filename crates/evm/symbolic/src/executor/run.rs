@@ -29,8 +29,10 @@ impl SymbolicExecutor {
             equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
             cut_loops: Vec::new(),
+            loop_fork_check_time: Duration::ZERO,
             unwritten_storage_counterexample: None,
             unobserved_sender: None,
+            lenient_fuzz_target: None,
         }
     }
 
@@ -53,8 +55,10 @@ impl SymbolicExecutor {
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
         self.cut_loops.clear();
+        self.loop_fork_check_time = Duration::ZERO;
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
+        self.lenient_fuzz_target = None;
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
         self.cx.set_deadline(self.deadline);
     }
@@ -103,12 +107,17 @@ impl SymbolicExecutor {
         self.solver.check_available()
     }
 
-    /// Returns the deadline one configured timeout from now, if a timeout is configured.
-    pub(super) fn timeout_deadline(&self) -> Option<Instant> {
+    /// Returns the configured timeout, if there is one.
+    pub(super) fn timeout(&self) -> Option<Duration> {
         self.config
             .timeout
             .filter(|seconds| *seconds > 0)
-            .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
+            .map(|seconds| Duration::from_secs(seconds.into()))
+    }
+
+    /// Returns the deadline one configured timeout from now, if a timeout is configured.
+    pub(super) fn timeout_deadline(&self) -> Option<Instant> {
+        self.timeout().map(|timeout| Instant::now() + timeout)
     }
 
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
@@ -598,6 +607,8 @@ impl SymbolicExecutor {
         let bytecode = account.code.ok_or(SymbolicError::MissingCode(input.target))?;
         let code = SymCode::from_bytecode(&mut self.cx, &bytecode);
         self.folded_slots = FoldedSlots::register(&mut self.cx, &input.executor, self.deadline);
+        self.lenient_fuzz_target =
+            (input.fuzz_fail_on_revert == Some(false)).then_some(input.target);
         let mut roots = Vec::new();
         for calldata in SymbolicCalldata::variants(input.function, &self.config, &mut self.cx)? {
             let corpus_seed_models = input
@@ -618,7 +629,7 @@ impl SymbolicExecutor {
             root.apply_executor_env(&mut self.cx, &input.executor)?;
             root.world.set_storage_layout(self.config.storage_layout);
             root.world.clear_transaction_scoped_state(&mut self.cx, &input.executor);
-            roots.push(root);
+            roots.extend(self.apply_root_call_hooks(&input.executor, root)?);
         }
         order_roots_by_corpus_seed_count(&mut roots, self.config.exploration_order);
         let mut worklist = roots.into_iter().collect::<VecDeque<_>>();
@@ -646,21 +657,6 @@ impl SymbolicExecutor {
                 );
                 return Err(SymbolicError::PathLimit(path_limit));
             }
-            if std::mem::take(&mut state.pending_storage_hook_revert) {
-                // A fuzz test fails on a revert, which this path does not attribute to a reverter.
-                if input.fuzz_fail_on_revert.is_some() {
-                    self.defer_incomplete("symbolic fuzz test revert in a storage hook");
-                }
-                self.collect_branch_candidate(
-                    branch_candidates.as_deref_mut(),
-                    input.function,
-                    &state,
-                )?;
-                *completed_paths += 1;
-                reverted_paths += 1;
-                pending_skips.clear();
-                continue;
-            }
             let _path_span = trace_span!(
                 "symbolic_path",
                 completed_paths = *completed_paths,
@@ -672,6 +668,8 @@ impl SymbolicExecutor {
                 worklist_size = worklist.len(),
                 "exploring symbolic path"
             );
+            let mocked_code = state.mocked_code.clone();
+            let code = mocked_code.as_ref().unwrap_or(&code);
 
             loop {
                 self.check_timeout()?;
@@ -688,12 +686,15 @@ impl SymbolicExecutor {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
                         self.bounded_step(
                             &input.executor,
-                            &code,
+                            code,
                             &mut state,
                             &mut worklist,
                             *completed_paths,
                             op,
                         )?
+                    }
+                    None if state.mock_reverts => {
+                        self.classify_revert(&input.executor, &mut state)?
                     }
                     None => StepOutcome::Halt,
                 };
@@ -746,7 +747,7 @@ impl SymbolicExecutor {
                     | StepOutcome::ExceptionalHalt
                     | StepOutcome::Failure
                     | StepOutcome::Revert
-                        if fuzz_reverter_ignored(input, &state) =>
+                        if self.fuzz_reverter_ignored(&input.executor, &state) =>
                     {
                         *completed_paths += 1;
                         normal_paths += 1;
@@ -764,7 +765,7 @@ impl SymbolicExecutor {
                         pending_skips.clear();
                         break;
                     }
-                    StepOutcome::Halt if state.expectations_satisfied() => {
+                    StepOutcome::Halt if state.settle_expectations() => {
                         let candidate = self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
                             input.function,
@@ -823,8 +824,9 @@ impl SymbolicExecutor {
                         let random_returns = eval_returns(&state.random_returns)?;
                         // Symbolic keys with conflicting assignments replay without their
                         // values, leaving replay to reject the counterexample if it depends on
-                        // them. Storage the test itself made arbitrary was concrete when the call
-                        // started, so replay does not set it either.
+                        // them. Storage that an SVM helper made arbitrary was concrete when the
+                        // call started, and replay answers the helper without a change to it, so
+                        // replay does not set it either.
                         let generic =
                             matches!(self.config.storage_layout, SymbolicStorageLayout::Generic);
                         let executor = &input.executor;
@@ -836,6 +838,7 @@ impl SymbolicExecutor {
                             .into_iter()
                             .filter(|assignment| {
                                 generic
+                                    || assignment.marked_in_test
                                     || executor
                                         .arbitrary_storage_targets
                                         .iter()
@@ -856,7 +859,8 @@ impl SymbolicExecutor {
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
                             // A failure in a call or create the test made can be caught, and a
-                            // failed `vm.expectEmit` fails the path whatever the test reverts with.
+                            // failed `vm.expectEmit` or `vm.expectRevert` fails the path whatever
+                            // the test reverts with.
                             test_frame_failure: !matches!(
                                 op,
                                 Some(
@@ -867,7 +871,7 @@ impl SymbolicExecutor {
                                         | opcode::CREATE
                                         | opcode::CREATE2
                                 )
-                            ) && !state.expected_emit_failed(),
+                            ) && !state.expectation_failed(),
                             stats: self.stats_with_paths(*completed_paths + 1),
                             fallback: None,
                         };
@@ -1242,6 +1246,7 @@ impl SymbolicExecutor {
                                     )?;
                                 }
 
+                                let failed = outcome.failed();
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
                                         return self.invariant_counterexample(
@@ -1252,7 +1257,7 @@ impl SymbolicExecutor {
                                         );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
-                                        if input.fail_on_revert {
+                                        if input.fail_on_revert && failed {
                                             return self.invariant_counterexample(
                                                 SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
@@ -1260,10 +1265,10 @@ impl SymbolicExecutor {
                                                 *completed_paths,
                                             );
                                         }
-                                        // A reverted top-level call cannot change persistent
-                                        // state, but it still consumes one invariant sequence
-                                        // step. Preserve the pre-call world together with the
-                                        // reverted branch constraints so end-only and periodic
+                                        // A top-level call that itself reverts cannot change
+                                        // persistent state, but it still consumes one invariant
+                                        // sequence step. Preserve the pre-call world together with
+                                        // the reverted branch constraints so end-only and periodic
                                         // invariant checks observe the same call schedule as the
                                         // concrete campaign.
                                         let mut reverted_state = sequence.state.clone();
@@ -1280,17 +1285,27 @@ impl SymbolicExecutor {
                                     }
                                     CallStatus::Success => outcome.state,
                                 };
-                                if symbolic_invariant_should_check(
-                                    steps.len(),
-                                    input.depth,
-                                    input.check_interval,
-                                ) {
+                                // With `check_interval = 1`, Forge checks no invariant after a
+                                // failed call. An expectation that the call left unmet would fail
+                                // the check.
+                                let after_invariant = after_invariant_for(steps.len());
+                                let skip_check = failed
+                                    && input.check_interval == 1
+                                    && after_invariant.is_none()
+                                    && !post_state.clone().settle_expectations();
+                                if !skip_check
+                                    && symbolic_invariant_should_check(
+                                        steps.len(),
+                                        input.depth,
+                                        input.check_interval,
+                                    )
+                                {
                                     let checks = self.execute_invariant_check(
                                         &input.executor,
                                         &post_state,
                                         input.invariant_address,
                                         input.invariant,
-                                        after_invariant_for(steps.len()),
+                                        after_invariant,
                                         completed_paths,
                                     )?;
                                     unchecked |= checks.is_empty();
@@ -1420,6 +1435,19 @@ impl SymbolicExecutor {
         let (kind, reason) = self.incomplete_reason(err);
         SymbolicRunResult::Incomplete { kind, reason, stats: self.stats_with_paths(paths) }
     }
+
+    /// Returns whether Forge's `fail_on_revert` rule ignores the first reverting callee of the
+    /// running fuzz test on `state`, which makes the test pass however the path ends. A failure
+    /// then only reverts its call, because the other paths of the call can still fail the test.
+    pub(super) fn fuzz_reverter_ignored(
+        &self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+    ) -> bool {
+        self.lenient_fuzz_target.is_some_and(|target| {
+            should_ignore_revert(false, target, state.reverter, executor.extra_cheatcode_addresses)
+        })
+    }
 }
 
 fn order_roots_by_corpus_seed_count(roots: &mut [PathState], order: SymbolicExplorationOrder) {
@@ -1447,17 +1475,4 @@ const fn symbolic_invariant_should_check(
 ) -> bool {
     sequence_len == depth
         || (check_interval != 0 && sequence_len.is_multiple_of(check_interval as usize))
-}
-
-/// Returns whether Forge's `fail_on_revert` rule ignores the first reverting callee of the fuzz
-/// test of `input` on `state`, which makes the test pass.
-fn fuzz_reverter_ignored(input: &SymbolicRunInput<'_>, state: &PathState) -> bool {
-    input.fuzz_fail_on_revert.is_some_and(|fail_on_revert| {
-        should_ignore_revert(
-            fail_on_revert,
-            input.target,
-            Some(state.reverter.unwrap_or(input.target)),
-            input.executor.extra_cheatcode_addresses,
-        )
-    })
 }

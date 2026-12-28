@@ -130,6 +130,7 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | startSnapshotGas_0Call::SELECTOR
         | stopSnapshotGas_1Call::SELECTOR
         | coolCall::SELECTOR
+        | setArbitraryStorage_0Call::SELECTOR
         | isContextCall::SELECTOR
         | assertTrue_0Call::SELECTOR
         | assertTrue_1Call::SELECTOR
@@ -224,7 +225,8 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | assertNotEq_27Call::SELECTOR
         | randomUint_1Call::SELECTOR
         | registerSloadHookCall::SELECTOR
-        | registerSstoreHookCall::SELECTOR => Some(abi_static_input_size(2)),
+        | registerSstoreHookCall::SELECTOR
+        | setArbitraryStorage_1Call::SELECTOR => Some(abi_static_input_size(2)),
         expectRevert_10Call::SELECTOR
         | deriveKey_1Call::SELECTOR
         | deriveKey_2Call::SELECTOR
