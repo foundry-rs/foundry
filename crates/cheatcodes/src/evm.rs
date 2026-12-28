@@ -389,11 +389,8 @@ impl Cheatcode for loadAllocsCall {
         // Let's first assume we're reading a file with only the allocs.
         let allocs: BTreeMap<Address, GenesisAccount> = match read_json_file(path) {
             Ok(allocs) => allocs,
-            Err(_) => {
-                // Let's try and read from a genesis file, and extract allocs.
-                let genesis = read_json_file::<Genesis>(path)?;
-                genesis.alloc
-            }
+            // Let's try and read from a genesis file, and extract allocs.
+            Err(_) => read_json_file::<Genesis>(path)?.alloc,
         };
 
         // Then, load the allocs into the database.
@@ -1238,19 +1235,15 @@ impl Cheatcode for getStorageSlotsCall {
 
         if storage_type.encoding == ENCODING_MAPPING || storage_type.encoding == ENCODING_DYN_ARRAY
         {
-            return Err(fmt_err!(
-                "cannot get storage slots for variables with mapping or dynamic array types"
-            ));
+            bail!("cannot get storage slots for variables with mapping or dynamic array types");
         }
 
         let slot = U256::from_str(&storage.slot).map_err(|_| {
             fmt_err!("invalid slot {} format for variable {variableName}", storage.slot)
         })?;
 
-        let mut slots = Vec::new();
-
         // Always push the base slot
-        slots.push(slot);
+        let mut slots = vec![slot];
 
         if storage_type.encoding == ENCODING_INPLACE {
             // For inplace encoding, calculate the number of slots needed
@@ -1271,25 +1264,20 @@ impl Cheatcode for getStorageSlotsCall {
             }
         }
 
-        if storage_type.encoding == ENCODING_BYTES {
-            // Try to check if it's a long bytes/string by reading the current storage
-            // value
-            if let Ok(value) =
+        // Try to check if it's a long bytes/string (LSB is 1) by reading the current storage value
+        if storage_type.encoding == ENCODING_BYTES
+            && let Ok(value) =
                 warm_storage_slot(ccx.evm.state_mut(), target, slot).map(|s| s.current())
-            {
-                // Check if it's a long bytes/string (LSB is 1)
-                if is_long_string(value) {
-                    // Calculate data slots for long bytes/string
-                    let length: U256 = value >> 1;
-                    let length = usize::try_from(length)
-                        .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
-                    let num_data_slots = length.div_ceil(32);
-                    let data_start = solidity_dynamic_data_slot(slot);
+            && is_long_string(value)
+        {
+            // Calculate data slots for long bytes/string
+            let length: U256 = value >> 1;
+            let length = usize::try_from(length)
+                .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
+            let data_start = solidity_dynamic_data_slot(slot);
 
-                    for i in 0..num_data_slots {
-                        slots.push(data_start + U256::from(i));
-                    }
-                }
+            for i in 0..string_chunks(length) {
+                slots.push(data_start + U256::from(i));
             }
         }
 
@@ -1343,7 +1331,6 @@ impl Cheatcode for broadcastRawTransactionCall {
 
         let sender =
             tx.recover_signer().map_err(|err| fmt_err!("failed to recover signer: {err}"))?;
-        let from = sender;
         let contract_address = if tx.kind().is_create() {
             Some(sender.create(warm_account_nonce(ccx.evm.state_mut(), sender)?))
         } else {
@@ -1393,7 +1380,7 @@ impl Cheatcode for broadcastRawTransactionCall {
         if ccx.state.broadcast.is_some() {
             ccx.state.broadcastable_transactions.push_back(BroadcastableTransaction {
                 rpc: ccx.active_fork_url(),
-                transaction: TransactionMaybeSigned::Signed { tx, from },
+                transaction: TransactionMaybeSigned::Signed { tx, from: sender },
                 contract_address,
             });
         }
@@ -1417,8 +1404,9 @@ impl Cheatcode for setBlockhashCall {
         let current_block = ccx.block_number();
         if ccx.spec().into() >= SpecId::PRAGUE
             && (history_window_start(current_block)..current_block).contains(&blockNumber)
+            && has_eip2935_history(ccx.evm.state_mut())?
         {
-            set_eip2935_blockhash(ccx.evm.state_mut(), blockNumber, blockHash)?;
+            write_eip2935_blockhash(ccx.evm.state_mut(), blockNumber, blockHash)?;
         }
 
         Ok(Default::default())
@@ -1534,9 +1522,9 @@ impl Cheatcode for startDebugTraceRecordingCall {
             bail!("debug trace recording was already started");
         }
 
-        let mut info = RecordDebugStepInfo {
-            // will be updated later
-            start_node_idx: 0,
+        let info = RecordDebugStepInfo {
+            // track where the recording starts
+            start_node_idx: tracer.traces().nodes().last().map_or(0, |n| n.idx),
             // keep the original config to revert back later
             original_tracer_config: *tracer.config(),
         };
@@ -1544,11 +1532,6 @@ impl Cheatcode for startDebugTraceRecordingCall {
         // turn on tracer debug configuration for recording
         *tracer.config_mut() =
             TraceRequirements::none().with_debug(true).into_config().expect("cannot be None");
-
-        // track where the recording starts
-        if let Some(last_node) = tracer.traces().nodes().last() {
-            info.start_node_idx = last_node.idx;
-        }
 
         ccx.state.record_debug_steps_info = Some(info);
         Ok(Default::default())
@@ -1954,20 +1937,6 @@ fn warm_storage_slot<'s, 'db>(
     let mut slot = state.storage_slot(address, key)?;
     slot.warm();
     Ok(slot)
-}
-
-/// Writes `block_hash` to the EIP-2935 history storage, if the history contract is deployed.
-///
-/// Writes do not warm the history account or slot.
-fn set_eip2935_blockhash(
-    state: &mut State<'_>,
-    block_number: U256,
-    block_hash: B256,
-) -> Result<()> {
-    if has_eip2935_history(state)? {
-        write_eip2935_blockhash(state, block_number, block_hash)?;
-    }
-    Ok(())
 }
 
 /// Returns whether the EIP-2935 history contract is deployed.
