@@ -109,8 +109,10 @@ impl GasSnapshotArgs {
 
     pub async fn run(mut self) -> Result<()> {
         // Default to a static fuzz seed so gas snapshots are deterministic,
-        // but allow the user to override it via `--fuzz-seed`.
-        if self.test.fuzz_seed.is_none() {
+        // but allow the user to override it via `--fuzz-seed` or `FOUNDRY_FUZZ_SEED`.
+        if self.test.fuzz_seed.is_none()
+            && std::env::var_os("FOUNDRY_FUZZ_SEED").is_none_or(|seed| seed.is_empty())
+        {
             self.test.fuzz_seed = Some(U256::from_be_bytes(STATIC_FUZZ_SEED));
         }
 

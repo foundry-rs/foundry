@@ -794,9 +794,6 @@ Compiler run successful!
 Ran 5 tests for test/StateDiffProxy.t.sol:StateDiffProxyTest
 [PASS] test_adminAndBeaconSlots() ([GAS])
 Logs:
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
@@ -806,6 +803,9 @@ Logs:
   - state diff:
   @ 0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50 (eip1967.proxy.beacon, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000bEaC0
   @ 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103 (eip1967.proxy.admin, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000A11cE
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
 
 [PASS] test_createdProxy() ([GAS])
@@ -819,21 +819,21 @@ Logs:
       minted (uint256): 0 → 5
   @ 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc (eip1967.proxy.implementation, address): 0x0000000000000000000000000000000000000000 → 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
   
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  contract: test/StateDiffProxy.t.sol:MintLib
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  contract: test/StateDiffProxy.t.sol:MintLib
+  - nonce diff: 0 → 1
   
 
 [PASS] test_disjointFacets() ([GAS])
 Logs:
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
   contract: test/StateDiffProxy.t.sol:Router
@@ -850,20 +850,20 @@ Logs:
   @ 0x0000000000000000000000000000000000000000000000000000000000000000 (target, address): 0x0000000000000000000000000000000000000000 → 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
   @ 0x0000000000000000000000000000000000000000000000000000000000000001 (value, uint256): 0 → 3
   
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
 
 [PASS] test_upgradedProxy() ([GAS])
 Logs:
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
   contract: test/StateDiffProxy.t.sol:ERC1967Proxy
@@ -898,10 +898,6 @@ Compiler run successful!
 Ran 1 test for test/StateDiffProxy.t.sol:StateDiffProxyTest
 [PASS] test_createdProxy() ([GAS])
 Logs:
-  0x2e1240EA8e27065e6D1E90D85f94A80aA545799F
-  contract: test/StateDiffProxy.t.sol:MintLib
-  - nonce diff: 0 → 1
-  
   0x2e234DAe75C793f67A35089C9d99245E1C58470b
   contract: test/StateDiffProxy.t.sol:ERC1967Proxy
   - nonce diff: 0 → 1
@@ -913,6 +909,10 @@ Logs:
   
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xEcf409D3202F9C14Ad68524d737c4aa63bA94bB2
+  contract: test/StateDiffProxy.t.sol:MintLib
+  - nonce diff: 0 → 1
   
 
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
@@ -9603,6 +9603,199 @@ contract PreviousCreationForkTest {
 [PASS] testForkCreatedInSetUpIsNotCreatedAfterRevert() ([GAS])
 [PASS] testForkCreatedInSetUpIsNotCreatedAfterRevertAndSwitch() ([GAS])
 [PASS] testForkCreatedInSetUpIsNotCreatedAfterSwitchBackRevertAndRoll() ([GAS])
+...
+"#]];
+    cmd.args(["test"]).assert_success().stdout_eq(output.clone());
+    cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
+}
+
+// What the test loaded stays loaded across an isolated call that switches or rolls forks.
+#[forgetest]
+async fn fork_copy_storage_isolated_call(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let forked = Address::with_last_byte(0xF0);
+    api.anvil_set_code(forked, Bytes::from_static(&[0x00])).await.unwrap();
+    api.anvil_set_storage_at(forked, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+
+    prj.add_test(
+        "IsolatedCopy.t.sol",
+        &r#"
+interface Vm {
+    function createFork(string calldata url) external returns (uint256);
+    function selectFork(uint256 forkId) external;
+    function rollFork(uint256 blockNumber) external;
+    function makePersistent(address account) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 snapshotId) external returns (bool);
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract Value {
+    uint256 value = 5;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract IsolatedCopyTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    Value constant FORKED = Value(<forked>);
+    uint256 first;
+    uint256 second;
+    uint256 afterSetUp;
+    Value source;
+    Value target;
+
+    function setUp() public {
+        first = vm.createFork("<url>");
+        second = vm.createFork("<url>");
+        vm.selectFork(first);
+        source = new Value();
+        target = new Value();
+        vm.makePersistent(address(target));
+        loadForked();
+        afterSetUp = this.snapshot();
+    }
+
+    function snapshot() external returns (uint256) {
+        return vm.snapshotState();
+    }
+
+    function loadForked() internal view {
+        require(vm.load(address(FORKED), 0) == bytes32(uint256(7)), "not loaded");
+    }
+
+    function copy() public {
+        vm.copyStorage(address(source), address(target));
+    }
+
+    function switchForks() public {
+        vm.selectFork(second);
+        vm.selectFork(first);
+    }
+
+    function switchForksAndCopy() external {
+        switchForks();
+        copy();
+    }
+
+    function copyOnOtherFork() external {
+        vm.selectFork(second);
+        copy();
+    }
+
+    function rollAndCopy() external {
+        vm.rollFork(1);
+        copy();
+    }
+
+    function restoreAndCopy() external {
+        uint256 snapshot = vm.snapshotState();
+        source.set(9);
+        vm.revertToState(snapshot);
+        copy();
+    }
+
+    modifier copies() {
+        source.set(7);
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(7)), "not copied");
+    }
+
+    function testCopyAfterSwitch() public copies {
+        this.switchForks();
+        copy();
+    }
+
+    function testSwitchAndCopy() public copies {
+        this.switchForksAndCopy();
+    }
+
+    function testCopyPersistentOnOtherFork() public copies {
+        vm.makePersistent(address(source));
+        this.copyOnOtherFork();
+    }
+
+    function testRollAndCopyPersistent() public copies {
+        vm.makePersistent(address(source));
+        this.rollAndCopy();
+    }
+
+    modifier copiesNothing() {
+        source = FORKED;
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(5)), "copied");
+    }
+
+    // The slot was only loaded before the roll.
+    function testRollAndCopyForked() public copiesNothing {
+        loadForked();
+        this.rollAndCopy();
+    }
+
+    // The slot was only loaded in `setUp`.
+    function testRestoreSetUpAndCopy() public copiesNothing {
+        vm.revertToState(afterSetUp);
+        source = FORKED;
+        copy();
+    }
+
+    function testRestoreAndCopy() public copies {
+        this.restoreAndCopy();
+    }
+
+    function balanceCost(address account) internal view returns (uint256 cost) {
+        assembly {
+            cost := gas()
+            let value := balance(account) // solc removes a popped read
+            cost := sub(cost, gas())
+        }
+    }
+
+    function rollTwice() external {
+        vm.rollFork(1);
+        uint256 cost = balanceCost(address(0xBEEF));
+        vm.rollFork(2);
+        require(balanceCost(address(0xCAFE)) == cost, "warmed by the second roll");
+    }
+
+    // An isolated call pays for what only the test accessed, also after several rolls.
+    function testRollTwice() public {
+        balanceCost(address(0xBEEF));
+        balanceCost(address(0xCAFE));
+        this.rollTwice();
+    }
+
+    function accessAndRevert() external view {
+        balanceCost(address(0xBEEF));
+        revert();
+    }
+
+    function testRollKeepsColdAccount() public {
+        try this.accessAndRevert() {} catch {}
+        vm.rollFork(1);
+        require(balanceCost(address(0xBEEF)) == balanceCost(address(0xCAFE)), "warmed by the roll");
+    }
+}
+"#
+        .replace("<forked>", &forked.to_checksum(None))
+        .replace("<url>", &handle.http_endpoint()),
+    );
+
+    let output = str![[r#"
+...
+[PASS] testCopyAfterSwitch() ([GAS])
+[PASS] testCopyPersistentOnOtherFork() ([GAS])
+[PASS] testRestoreAndCopy() ([GAS])
+[PASS] testRestoreSetUpAndCopy() ([GAS])
+[PASS] testRollAndCopyForked() ([GAS])
+[PASS] testRollAndCopyPersistent() ([GAS])
+[PASS] testRollKeepsColdAccount() ([GAS])
+[PASS] testRollTwice() ([GAS])
+[PASS] testSwitchAndCopy() ([GAS])
 ...
 "#]];
     cmd.args(["test"]).assert_success().stdout_eq(output.clone());

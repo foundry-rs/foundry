@@ -747,3 +747,46 @@ fn supplied_compiler_project_preserves_artifacts_and_compilation_settings() {
     assert_eq!(fs::read_to_string(artifact).unwrap(), "existing artifact");
     assert_eq!(fs::read_to_string(cache).unwrap(), "existing cache");
 }
+
+#[test]
+fn restrictions_cover_inputs_and_imports() {
+    let directory = tempdir().unwrap();
+    let mut config = Config::with_root(directory.path()).sanitized();
+    config.remappings = vec![Remapping::from_str("@test/=test/../test/").unwrap().into()];
+    let lib = config.root.join("lib/dep");
+    for (file, source) in [
+        (config.src.join("Foo.sol"), "import '../lib/dep/Used.sol';"),
+        (config.test.join("Foo.t.sol"), "import '../src/Foo.sol'; import '@test/Util.sol';"),
+        (config.test.join("Util.sol"), "contract Util {}"),
+        (lib.join("Used.sol"), "contract Used {}"),
+        (lib.join("Unused.sol"), "contract Unused {}"),
+    ] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    let foo = config.src.join("Foo.sol");
+    let used = lib.join("Used.sol");
+    // The remapping makes the import another source than the input file.
+    let imported = config.root.join("test/../test/Util.sol");
+    let [test, util] = ["Foo.t.sol", "Util.sol"].map(|file| config.test.join(file));
+    let compiler = MultiCompiler::new(None, None).unwrap();
+
+    for (globs, expected) in [
+        (&["src/**"][..], &[&foo][..]),
+        (&["src/Foo.sol", "./src/F*.sol"], &[&foo]),
+        (&["lib/**"], &[&used]),
+        (&["src/**", "lib/**"], &[&used, &foo]),
+        // A file name matches in every directory.
+        (&["Used.sol"], &[&used]),
+        (&["src/Missing.sol"], &[]),
+        (&["test/**"], &[&imported, &test, &util]),
+    ] {
+        config.compilation_restrictions = globs
+            .iter()
+            .map(|glob| toml::from_str(&format!("paths = '{glob}'\nvia_ir = true")).unwrap())
+            .collect();
+        let project =
+            config.create_project_with_compiler(|| Ok(compiler.clone()), false, true).unwrap();
+        assert!(project.restrictions.keys().eq(expected.iter().copied()), "{globs:?}");
+    }
+}

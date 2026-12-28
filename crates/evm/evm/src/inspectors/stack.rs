@@ -31,7 +31,7 @@ use foundry_evm_core::{
         FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork, FoundryExecutionHooks,
         FoundryTxConversion, InterpreterFor, MessageFor, MessageResultFor, PersistentWrite,
         PreparedTx, SnapshotRestores, TransactionRequestFor, TxFor, TxResultFor, TypesFor,
-        destructed_accounts, evm_env, merge_pending_changes,
+        destructed_accounts, evm_env, loaded_slots, merge_pending_changes,
         merge_untracked_pending_changes_with_warmth, put_transient, release_inspector,
         take_transient, warm_accounts, warm_set,
     },
@@ -250,7 +250,6 @@ impl<BLOCK: Clone> InspectorStackBuilder<BLOCK> {
             let mut cheatcodes = Cheatcodes::new(config);
             cheatcodes.set_extra_cheatcode_addresses(self.extra_cheatcode_addresses);
             if let Some(analysis) = self.analysis {
-                stack.set_analysis(analysis.clone());
                 cheatcodes.core.set_analysis(CheatcodeAnalysis::new(analysis));
             }
             if let Some(wallets) = self.wallets {
@@ -327,7 +326,7 @@ macro_rules! changed {
 /// The collected results of [`InspectorStack`].
 pub struct InspectorData<FEN: FoundryEvmNetwork> {
     pub logs: Vec<Log>,
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     pub traces: Option<SparsedTraceArena>,
     pub line_coverage: Option<HitMaps>,
     pub edge_coverage: Option<EdgeCoverage>,
@@ -422,9 +421,6 @@ struct PendingCallTrace {
 /// See [`InspectorStack`].
 #[derive(Default, Clone, Debug)]
 pub struct InspectorStackInner {
-    /// Solar compiler instance, to grant syntactic and semantic analysis capabilities.
-    pub analysis: Option<Analysis>,
-
     // Inspectors.
     // These are boxed to reduce the size of the struct and slightly improve performance of the
     // `if let Some` checks.
@@ -736,12 +732,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         Self { cheatcodes: None, inner: InspectorStackInner::default() }
     }
 
-    /// Set the solar compiler instance.
-    #[inline]
-    pub fn set_analysis(&mut self, analysis: Analysis) {
-        self.analysis = Some(analysis);
-    }
-
     /// Set the cancellation state checked during EVM execution.
     #[inline]
     pub(crate) fn set_early_exit(&mut self, early_exit: EarlyExit) {
@@ -868,11 +858,13 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         self.inner.edgecov_opcode = yes;
     }
 
-    /// Drops the inspectors that only feed fuzz guidance: edge coverage, the fuzzer value
-    /// collector, and sancov collection. Calls whose coverage and collected values are never
-    /// merged back, such as invariant predicate checks, run faster without them.
+    /// Drops the inspectors that only feed fuzz guidance and coverage reports: edge and line
+    /// coverage, the fuzzer value collector, and sancov collection. Calls whose coverage and
+    /// collected values are never merged back, such as invariant predicate checks, run faster
+    /// without them.
     #[inline]
     pub fn disable_fuzz_instrumentation(&mut self) {
+        self.line_coverage = None;
         self.edge_coverage = None;
         self.fuzzer = None;
         self.sancov_edges = false;
@@ -1139,8 +1131,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
             labels: {
                 let mut labels =
                     cheatcodes.as_ref().map(|c| c.core.labels.clone()).unwrap_or_default();
-                if let Some(tempo_labels) = tempo_labels {
-                    labels.extend(tempo_labels.labels);
+                if let Some(tempo_labels) = tempo_labels
+                    && !tempo_labels.labels.is_empty()
+                {
+                    Arc::make_mut(&mut labels).extend(tempo_labels.labels);
                 }
                 labels
             },
@@ -1543,9 +1537,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let resumed =
             backend.backend().lifecycle().resumed_created().copied().collect::<AddressSet>();
         let state = evm.state_mut();
-        let loaded = state.loaded_accounts().map(|(address, _)| *address).collect::<Vec<_>>();
+        let loaded = loaded_slots(state);
         let held = loaded
-            .into_iter()
+            .iter()
+            .map(|(address, _)| *address)
             .filter(|address| {
                 resumed.contains(address)
                     || state.account(address).is_ok_and(|account| account.is_created())
@@ -1574,6 +1569,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             let previous = cheats.origin_override.take();
             cheats.in_isolation_context = true;
             cheats.isolation_env = Some(outer_env);
+            cheats.isolation_loaded = loaded;
             let root_call_target = mem::replace(
                 &mut cheats.root_call_target,
                 (!is_create).then_some(message.destination),
@@ -1631,6 +1627,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let restored = self.cheatcodes.as_deref_mut().zip(snapshot_restores).is_some_and(
             |(cheats, restores)| mem::replace(&mut cheats.snapshot_restores, restores).kept(),
         );
+        let isolation_loaded = self
+            .cheatcodes
+            .as_deref_mut()
+            .map(|cheats| mem::take(&mut cheats.isolation_loaded))
+            .unwrap_or_default();
         if let (Some(cheats), Some((previous, root_call_target, tx_warm_addresses))) =
             (self.cheatcodes.as_deref_mut(), previous_cheats)
         {
@@ -1639,8 +1640,24 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.in_isolation_context = false;
             cheats.isolation_env = None;
             cheats.root_call_target = root_call_target;
+            // The running transaction only loads what is still warm of the nested one, so not the
+            // slots that only reverted calls accessed.
+            cheats.unrepeatable |= executed.as_ref().map_or(true, |executed| {
+                executed
+                    .pending_state
+                    .account_changes()
+                    .any(|account| account.storage.slots.values().any(|slot| !slot.is_warm))
+            });
         }
 
+        // Other errors, such as a nonce overflow, also reject transactions without value. Custom
+        // handlers report their payment rejections as external errors.
+        if let Err(err @ (HandlerError::InsufficientFunds { .. } | HandlerError::External(_))) =
+            &executed
+            && let Some(cheats) = self.cheatcodes.as_deref_mut()
+        {
+            cheats.record_payment_failure(message, err);
+        }
         let executed = match executed {
             Ok(executed) => executed,
             // An underfunded create fails in its frame, without a nonce increment,
@@ -1703,6 +1720,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             child.overlay_db_mut().commit_pending(&executed.pending_state);
             // SAFETY: The nested EVM runs over the lifecycle's owned databases.
             unsafe { backend.backend().lifecycle().end_frame_evm(evm, child) };
+            // The new state does not know what the running transaction loaded before the call.
+            if !isolation_loaded.is_empty() {
+                backend.backend_mut().record_loaded(isolation_loaded);
+            }
             put_transient(evm.state_mut(), transient);
             if let Some(warmth) = warmth {
                 *evm.state_mut().prewarm_set_mut() = warmth;
@@ -1950,8 +1971,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     /// Stops the frame because the execution was cancelled.
     #[cold]
     #[inline(never)]
-    const fn cancel_execution(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+    fn cancel_execution(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         self.inner.execution_cancelled = true;
+        if let Some(line_coverage) = self.line_coverage() {
+            line_coverage.stop_before(interp);
+        }
         interp.set_stop(InstrStop::Stop);
     }
 
@@ -1963,9 +1987,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     fn step_hooks(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         let opcode = interp.opcode();
         if self.inner.hooked_steps.contains(opcode) {
-            // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
-            // what `step_hooks_slow` does for such an opcode. While a storage hook can run, the
-            // cheatcodes step every opcode, so none of them comes here.
+            // Most `JUMPDEST`s and `JUMPI`s that line coverage steps reach only its hook. This
+            // mirrors what `step_hooks_slow` does for such an opcode. While a storage hook can run,
+            // the cheatcodes step every opcode, so none of them comes here.
             let inner = &mut *self.inner;
             if !inner.line_coverage_slow_steps.contains(opcode)
                 && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
@@ -2085,8 +2109,25 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             && let Some((cheats, backend, inner)) = self.cheats_and_backend()
         {
             crate::utils::cold_path();
+            let ran = interp.result().is_ok();
             cheats.step_end_hook(interp, backend, inner);
+            // A failed `expectEmit` or storage hook stops the frame after the instruction, when
+            // the interpreter is already at the next one.
+            if ran
+                && interp.result().is_err()
+                && let Some(line_coverage) = self.line_coverage()
+            {
+                line_coverage.stop_before(interp);
+            }
         }
+    }
+
+    /// Returns the line coverage inspector if it covers the running frame, which it does not for
+    /// the frames that a storage hook runs.
+    fn line_coverage(&mut self) -> Option<&mut LineCoverageCollector> {
+        let storage_hook_active =
+            self.cheatcodes.as_deref().is_some_and(Cheatcodes::is_storage_hook_active);
+        self.inner.line_coverage.as_deref_mut().filter(|_| !storage_hook_active)
     }
 
     /// Reads the opcodes the cheatcodes and the other step inspectors step again.
@@ -2295,6 +2336,12 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         self.step_end_inlined(interp);
     }
 
+    fn frame_end(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+        if let Some(line_coverage) = self.line_coverage() {
+            Inspector::<TypesFor<FEN>>::frame_end(line_coverage, interp);
+        }
+    }
+
     fn log(&mut self, log: &Log, host: &mut FoundryEvmFor<'_, FEN>) {
         let inner = &mut *self.inner;
         // Network transaction hooks emit logs outside any frame, such as Tempo's 2D nonce
@@ -2463,6 +2510,10 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         if let Some(outcome) =
             handle_hyperevm_read_precompile::<FEN>(interp, message, self.backend.backend())
         {
+            // The endpoint answers from its latest state, and is asked again after a rejection.
+            if let Some(cheats) = self.cheatcodes.as_deref_mut() {
+                cheats.unrepeatable = true;
+            }
             return Some(outcome);
         }
 
@@ -2711,6 +2762,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
                 host,
             )
         });
+        if let Some(cheats) = self.cheatcodes.as_deref_mut() {
+            cheats.selfdestruct_hook(contract, target, value);
+        }
     }
 }
 

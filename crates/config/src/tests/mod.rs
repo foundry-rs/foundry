@@ -1289,6 +1289,89 @@ fn empty_foundry_env_does_not_override_toml() {
 }
 
 #[test]
+fn options_override_environment_variables() {
+    for profile in ["default", "ci"] {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                "[profile.default]\noptimizer_runs = 1\ngas_limit = 1\n[profile.ci]\n",
+            )?;
+            jail.set_env("FOUNDRY_PROFILE", profile);
+            jail.set_env("FOUNDRY_OPTIMIZER_RUNS", "2");
+            jail.set_env("FOUNDRY_FUZZ_RUNS", "2");
+            jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "env");
+            jail.set_env("DAPP_TEST_GAS_LIMIT", "2");
+
+            let values = |config: Config| {
+                (
+                    config.optimizer_runs,
+                    config.fuzz.runs,
+                    config.etherscan_api_key,
+                    config.gas_limit.0,
+                )
+            };
+            let config = Config::load().unwrap();
+            assert_eq!(values(config), (Some(2), 2, Some("env".to_string()), 2));
+
+            let option = |key: &str, value: Value| Serialized::default(key, value).profile(profile);
+            let figment = Config::figment()
+                .merge(option("optimizer_runs", 3.into()))
+                .merge(option("fuzz.runs", 3.into()))
+                .merge(option("etherscan_api_key", "option".into()))
+                .merge(option("gas_limit", 3.into()));
+            let config = Config::from_provider(figment).unwrap();
+            assert_eq!(values(config), (Some(3), 3, Some("option".to_string()), 3));
+
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn option_env_fallbacks_rank_below_foundry_env() {
+    figment::Jail::expect_with(|jail| {
+        jail.set_env("ETH_RPC_URL", "http://fallback");
+        jail.set_env("CHAIN", "mainnet");
+        jail.set_env("VERIFIER_API_KEY", "fallback");
+        let outranks = || {
+            [
+                Config::option_outranks_env(
+                    "eth_rpc_url",
+                    &"http://fallback".to_string(),
+                    "ETH_RPC_URL",
+                ),
+                Config::option_outranks_env("chain_id", &Chain::mainnet(), "CHAIN"),
+                Config::option_outranks_env(
+                    "etherscan_api_key",
+                    &"fallback".to_string(),
+                    "VERIFIER_API_KEY",
+                ),
+            ]
+        };
+        assert_eq!(outranks(), [true; 3]);
+
+        // This one isn't a `FOUNDRY_` variable either.
+        jail.set_env("ETHERSCAN_API_KEY", "other");
+        assert_eq!(outranks(), [true; 3]);
+
+        jail.set_env("FOUNDRY_ETH_RPC_URL", "http://foundry");
+        jail.set_env("FOUNDRY_CHAIN", "10");
+        jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "foundry");
+        assert_eq!(outranks(), [false; 3]);
+
+        // Any other value was passed on the command line.
+        assert!(Config::option_outranks_env(
+            "eth_rpc_url",
+            &"http://option".to_string(),
+            "ETH_RPC_URL"
+        ));
+        assert!(Config::option_outranks_env("chain_id", &Chain::from_id(137), "CHAIN"));
+
+        Ok(())
+    });
+}
+
+#[test]
 fn empty_foundry_solc_version_keeps_toml_solc() {
     assert_empty_solc_version_keeps_toml_solc("FOUNDRY_SOLC_VERSION");
 }

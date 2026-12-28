@@ -593,20 +593,54 @@ contract PaymentFailureTest is Test {
 Compiler run successful!
 
 Ran 1 test for test/PaymentFailure.t.sol:PaymentFailureTest
-[FAIL: EvmError: Revert] testCantPay() ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: insufficient funds)] testCantPay() ([GAS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 
 Failing tests:
 Encountered 1 failing test in test/PaymentFailure.t.sol:PaymentFailureTest
-[FAIL: EvmError: Revert] testCantPay() ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: insufficient funds)] testCantPay() ([GAS])
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
 Tip: Run `forge test --rerun` to retry only the 1 failed test
 Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
 
+"#]]);
+}
+
+// An isolated call can also fail for reasons that have nothing to do with its value.
+#[forgetest_init]
+fn payment_hint_skips_unrelated_failures(prj: _, cmd: _) {
+    prj.add_test(
+        "PaymentHint.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PaymentHintTest is Test {
+    function testNonceOverflow() public {
+        vm.setNonceUnsafe(address(this), type(uint64).max);
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+    }
+
+    function testUnfunded() public {
+        vm.deal(address(this), 0);
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--isolate"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/PaymentHint.t.sol:PaymentHintTest
+[FAIL: EvmError: Revert] testNonceOverflow() ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: insufficient funds)] testUnfunded() ([GAS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
 "#]]);
 }
 

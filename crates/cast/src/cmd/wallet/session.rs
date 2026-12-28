@@ -137,6 +137,9 @@ impl SessionArgs {
             return command.run().await;
         }
 
+        // The final revoke cannot sign with the key, so the session must not start.
+        tempo::ensure_no_pq_key(&tx.tempo, "cast wallet session")?;
+
         let root_account =
             root_account.ok_or_else(|| eyre::eyre!("cast wallet session requires --root"))?;
         let expires =

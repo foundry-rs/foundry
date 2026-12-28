@@ -3,39 +3,20 @@
 use alloy_primitives::U64;
 use serde::{Deserialize, Deserializer, de};
 
-/// Helper type to parse a `u64` from a JSON number or a hex/decimal string.
-#[derive(Copy, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum Numeric64 {
-    /// A JSON number.
-    Num(u64),
-    /// A hex or decimal string.
-    U64(U64),
-}
-
-impl From<Numeric64> for u64 {
-    fn from(n: Numeric64) -> Self {
-        match n {
-            Numeric64::Num(n) => n,
-            Numeric64::U64(n) => n.to::<Self>(),
-        }
-    }
-}
-
 /// Deserializes an optional integer from a single-element params sequence.
-/// Accepts `[]`, `[null]`, `[n]`, `["0x.."]`.
+/// Accepts `[]`, `[null]`, `[n]`, `["0x.."]`, and decimal strings.
 pub fn deserialize_u64_seq_opt<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let seq = Vec::<Option<Numeric64>>::deserialize(deserializer)?;
+    let seq = Vec::<Option<U64>>::deserialize(deserializer)?;
     if seq.len() > 1 {
         return Err(de::Error::custom(format!(
             "expected params sequence with length 0 or 1 but got {}",
             seq.len()
         )));
     }
-    Ok(seq.into_iter().next().flatten().map(Into::into))
+    Ok(seq.into_iter().next().flatten().map(|n| n.to::<u64>()))
 }
 
 pub mod duration {

@@ -1113,10 +1113,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
                 continue;
             }
 
-            let mut account = accounts.remove(address).unwrap_or_default();
-            account.info = overlay.info.clone();
-            account.account_state = overlay.account_state.clone();
-            account.storage.extend(overlay.storage.clone());
+            let account = merge_overlay(accounts.remove(address).unwrap_or_default(), overlay);
             accounts.insert(*address, account);
         }
         Some(accounts)
@@ -1134,11 +1131,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
             return Some(overlay.clone());
         }
 
-        let mut account = self.db.maybe_full_account(address)?;
-        account.info = overlay.info.clone();
-        account.account_state = overlay.account_state.clone();
-        account.storage.extend(overlay.storage.clone());
-        Some(account)
+        Some(merge_overlay(self.db.maybe_full_account(address)?, overlay))
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -1154,8 +1147,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
 
         for (addr, acc) in &self.cache.accounts {
             account_storage.insert(*addr, acc.storage.clone());
-            if matches!(acc.account_state, AccountState::NotExisting | AccountState::StorageCleared)
-            {
+            if acc.account_state.is_storage_cleared() {
                 account_states.insert(*addr, acc.account_state.clone());
             }
             let mut info = acc.info.clone();
@@ -1195,6 +1187,14 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
         }
         self.cache.block_hashes = block_hashes;
     }
+}
+
+/// Applies a cached account that keeps the underlying storage over `account`.
+fn merge_overlay(mut account: DbAccount, overlay: &DbAccount) -> DbAccount {
+    account.info = overlay.info.clone();
+    account.account_state = overlay.account_state.clone();
+    account.storage.extend(overlay.storage.clone());
+    account
 }
 
 impl MaybeFullDatabase for EmptyDb {

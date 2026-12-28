@@ -68,13 +68,15 @@ use rand::Rng;
 use std::{
     cmp::max,
     collections::{BTreeMap, VecDeque},
-    fmt::Debug,
+    fmt::{Debug, Display},
     ops::Range,
     sync::{Arc, OnceLock, atomic::Ordering},
 };
 
 mod env_overrides;
 pub use env_overrides::EnvOverrideState;
+
+mod repeat;
 
 pub mod analysis;
 pub use analysis::CheatcodeAnalysis;
@@ -345,9 +347,8 @@ impl GasMetering {
 
     /// Reset gas to limit.
     pub fn reset(&mut self) {
-        self.paused = false;
+        self.resume();
         self.reset = true;
-        self.paused_frames.clear();
     }
 
     /// Preserves the receipt gas of an isolated transaction for gas snapshots.
@@ -520,6 +521,7 @@ struct CreatedAccountsFrame {
     kind: CreatedAccountsFrameKind,
     depth: usize,
     checkpoint: usize,
+    unexpected_native_value: bool,
     /// Recorded log count when the frame started.
     recorded_logs: usize,
     /// Recorded log buffer generation when the frame started.
@@ -539,6 +541,7 @@ struct CreatedAccountChange {
 struct CreatedAccountsSnapshot {
     fork_id: Option<LocalForkId>,
     bindings: AddressHashMap<usize>,
+    unexpected_native_value: bool,
 }
 
 /// The gas prices `vm.nextCallGasPrice` set, each scoped to the frame that set it.
@@ -746,6 +749,10 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Unlike the global failure slot, this survives reverts, so callers still see the failure
     /// when the asserting call reverts afterwards.
     pub failed_assertion: Option<String>,
+    /// Failure of the last direct operation with native value, for empty revert diagnostics.
+    pub native_value_revert: Option<String>,
+    /// A successful use of native value that has not been rolled back.
+    pub unexpected_native_value: bool,
     /// Records failures by call site while set, so minimizers can tell failures apart.
     pub failure_trace: Option<FailureTrace>,
     /// Records where each call failed while set, so a replay can check it failed the same way.
@@ -755,6 +762,13 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub skip_host_effects: bool,
     /// Whether a cheatcode with effects outside the EVM was applied or skipped.
     pub had_host_effects: bool,
+    /// Whether the current call may give another result, or has an effect that is lost, if it is
+    /// not run again although nothing it loaded changed.
+    ///
+    /// Set by most cheatcodes, by creating a contract, whose address depends on a nonce, by
+    /// isolated calls whose loads are not all part of the current call's, and by precompiles that
+    /// read state outside of accounts.
+    pub unrepeatable: bool,
 
     /// Gas metering state.
     pub gas_metering: GasMetering,
@@ -802,13 +816,16 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub script_address: Option<Address>,
     /// Signatures identifier for decoding events and functions
     signatures_identifier: OnceLock<Option<SignaturesIdentifier>>,
-    /// Used to determine whether the broadcasted call has dynamic gas limit.
-    pub dynamic_gas_limit: bool,
+    /// Explicit CALL gas before the EIP-150 cap and value transfer stipend.
+    fixed_gas_limit: Option<u64>,
     // Custom execution evm version.
     pub execution_evm_version: Option<SpecFor<FEN>>,
 
     /// Per-fork opcode environment overrides and their state-snapshot copies.
     pub env_overrides: EnvOverrideState,
+
+    /// Whether `vm.setBlockhash` ever ran, after which a `BLOCKHASH` can change within a block.
+    pub block_hashes_set: bool,
 
     /// Per-state-snapshot copies of [`Self::fork_block_number_override`].
     pub fork_block_number_override_snapshots: HashMap<U256, Option<u64>>,
@@ -826,6 +843,12 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The isolated call's own nested transaction pays no fees; transactions that cheatcodes
     /// execute inside it start from this environment instead.
     pub isolation_env: Option<EvmEnvFor<FEN>>,
+
+    /// Accounts and slots that the transaction an isolated call runs in loaded before the call.
+    ///
+    /// The backend only records them once a cheatcode needs them, as that copies a backend shared
+    /// between executions.
+    pub isolation_loaded: Vec<(Address, Vec<U256>)>,
 
     /// Whether a replay is running whose fork-context changes cannot be merged into its parent.
     pub in_replay: bool,
@@ -923,10 +946,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             frame_rollback: Default::default(),
             persistent_write_snapshots: Default::default(),
             failed_assertion: None,
+            native_value_revert: None,
+            unexpected_native_value: false,
             failure_trace: Default::default(),
             failure_provenance: Default::default(),
             skip_host_effects: false,
             had_host_effects: false,
+            unrepeatable: false,
             gas_metering: Default::default(),
             gas_snapshots: Default::default(),
             pc: Default::default(),
@@ -945,12 +971,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             deprecated: Default::default(),
             script_address: Default::default(),
             signatures_identifier: Default::default(),
-            dynamic_gas_limit: Default::default(),
+            fixed_gas_limit: None,
             execution_evm_version: None,
             env_overrides: Default::default(),
+            block_hashes_set: false,
             fork_block_number_override_snapshots: Default::default(),
             in_isolation_context: false,
             isolation_env: None,
+            isolation_loaded: Default::default(),
             in_replay: false,
             deploy_code_depth: None,
             deploy_code_create_state_gas: 0,
@@ -1103,8 +1131,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         fork_id: Option<LocalForkId>,
     ) {
         let bindings = self.created_account_bindings(fork_id);
-        self.created_accounts_snapshots
-            .insert(snapshot_id, CreatedAccountsSnapshot { fork_id, bindings });
+        self.created_accounts_snapshots.insert(
+            snapshot_id,
+            CreatedAccountsSnapshot {
+                fork_id,
+                bindings,
+                unexpected_native_value: self.unexpected_native_value,
+            },
+        );
     }
 
     /// Restores creation ordering from a state snapshot.
@@ -1115,6 +1149,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.created_accounts_snapshots.get(&snapshot_id).cloned()
         };
         if let Some(snapshot) = snapshot {
+            self.unexpected_native_value = snapshot.unexpected_native_value;
             self.created_account_bindings.retain(|(fork_id, _), _| *fork_id != snapshot.fork_id);
             self.created_account_bindings.extend(
                 snapshot
@@ -1146,15 +1181,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.created_account_bindings.clear();
             self.created_account_changes.clear();
             self.created_accounts_frames.clear();
-            // Earlier snapshots contain no creations from the new root transaction.
+            // Earlier snapshots predate the new root transaction.
             for snapshot in self.created_accounts_snapshots.values_mut() {
                 snapshot.bindings.clear();
+                snapshot.unexpected_native_value = false;
             }
         }
         self.created_accounts_frames.push(CreatedAccountsFrame {
             kind,
             depth,
             checkpoint: self.created_account_changes.len(),
+            unexpected_native_value: self.unexpected_native_value,
             recorded_logs: self.core.recorded_logs.as_ref().map_or(0, Vec::len),
             recorded_logs_generation: self.core.recorded_logs_generation,
         });
@@ -1177,6 +1214,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let checkpoint = frame.checkpoint;
         self.created_accounts_frames.pop();
         if !success {
+            self.unexpected_native_value = frame.unexpected_native_value;
             // Logs of a failed frame are reverted. If the buffer was replaced inside the frame,
             // every log it holds was recorded by the frame.
             if let Some(logs) = &mut self.core.recorded_logs {
@@ -1310,10 +1348,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // ensure the caller is allowed to execute cheatcodes,
         // but only if the backend is in forking mode
         let db = backend.backend();
-        db.ensure_cheatcode_access_forking_mode(&caller)?;
-        if interp.message().depth < message.depth {
-            db.ensure_cheatcode_access_forking_mode(&interp.message().code_address)?;
+        let mut access = db.ensure_cheatcode_access_forking_mode(&caller);
+        if access.is_ok() && interp.message().depth < message.depth {
+            access = db.ensure_cheatcode_access_forking_mode(&interp.message().code_address);
         }
+        // The caller can gain access before the call is run again.
+        self.unrepeatable |= access.is_err();
+        access?;
 
         let result = apply_dispatch(
             &decoded,
@@ -1344,6 +1385,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         gas: &mut GasTracker,
     ) -> Result {
         let caller = message.caller;
+        self.unrepeatable = true;
 
         // ensure the caller is allowed to execute cheatcodes,
         // but only if the backend is in forking mode
@@ -1479,6 +1521,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let tx_origin = interp.host().tx_env().origin;
         let curr_depth = usize::from(call.depth);
         let is_root = curr_depth == self.root_depth;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Call, curr_depth);
         if is_root {
             self.root_call_target = Some(call.destination);
@@ -1508,6 +1551,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
         }
 
+        // Consume the CALL operand before a cheatcode can issue a nested call.
+        let fixed_gas_limit = self.fixed_gas_limit.take();
         let target = call.destination;
         // Cheatcodes return the gas they did not spend, as `message_result` does.
         let mut gas = GasTracker::new(call.gas_limit);
@@ -1538,9 +1583,60 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return Some(MessageResultExt { stop, gas, output, ..Default::default() });
         }
 
+        // The precompile's answer depends on the senders of earlier transactions.
+        #[cfg(feature = "monad")]
+        if call.code_address == monad_evm2::reserve_balance::RESERVE_BALANCE_ADDRESS {
+            self.unrepeatable = true;
+        }
+
         if target == HARDHAT_CONSOLE_ADDRESS {
             return None;
         }
+
+        // The symbolic engine treats the `svm.*` helpers as cheatcodes, so a call to one leaves a
+        // pending prank or expectation to the next call.
+        if let Some(replay) = &mut self.core.symbolic_replay
+            && matches!(call.kind, MessageKind::Call | MessageKind::StaticCall)
+        {
+            let input = call.input.to_bytes(interp.memory());
+            if replay.is_helper_call(target, &input) {
+                let state = interp.host().state_mut();
+                let db = backend.backend();
+                let arbitrary = self.core.arbitrary_storage.as_ref();
+                let answer = replay.answer_helper(&input, |account| {
+                    let mut slots = db.lifecycle().loaded_storage(state, &account);
+                    // An isolated call finds the writes of the transaction around it here.
+                    if let Some(outer) = state.overlay_db().cache.storage.get(&account) {
+                        slots.extend(outer.slots.keys());
+                    }
+                    let mut changed = BTreeMap::new();
+                    for slot in slots {
+                        // An arbitrary slot had its value before it was drawn.
+                        let before = match arbitrary.and_then(|it| it.cached_value(account, slot)) {
+                            Some(drawn) => drawn,
+                            None => db.storage(account, slot).ok()?,
+                        };
+                        let value = state.storage_slot_untracked(&account, &slot).ok()?;
+                        if value != before {
+                            changed.insert(slot, value);
+                        }
+                    }
+                    Some(changed)
+                });
+                let (stop, output) = match answer {
+                    Some(data) => (InstrStop::Return, data),
+                    None => (
+                        InstrStop::Revert,
+                        Error::encode("symbolic replay has no value for this call"),
+                    ),
+                };
+                return Some(MessageResultExt { stop, gas, output, ..Default::default() });
+            }
+        }
+
+        // A callee can take or restore a snapshot before returning. Failed frames restore the flag.
+        self.unexpected_native_value |= self.core.config.evm_opts.deny_native_value
+            && transfer_value(call).is_some_and(|value| !value.is_zero());
 
         // `expectRevert`: track max call depth. This is also done in `initialize_interp`, but
         // precompile calls don't create an interpreter frame so we must also track it here.
@@ -1657,11 +1753,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         // Apply our broadcast
         if let Some(broadcast) = &mut self.broadcast {
-            // Additional check as transfers in forge scripts seem to be estimated at 2300
-            // by revm leading to "Intrinsic gas too low" failure when simulated on chain.
-            let is_fixed_gas_limit = call.gas_limit >= 21_000 && !self.dynamic_gas_limit;
-            self.dynamic_gas_limit = false;
-
             // We only apply a broadcast *to a specific depth*.
             //
             // We do this because any subsequent contract calls *must* exist on chain and
@@ -1723,8 +1814,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         .with_input(input)
                         .with_nonce(nonce)
                         .with_chain_id(chain_id);
-                    if is_fixed_gas_limit {
-                        tx_req.set_gas_limit(call.gas_limit)
+                    if let Some(gas_limit) = fixed_gas_limit {
+                        tx_req.set_gas_limit(gas_limit);
                     }
 
                     let active_delegations = std::mem::take(&mut self.active_delegations);
@@ -1937,9 +2028,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         slot: U256,
         value: U256,
     ) {
-        if let Some(storage) = &mut self.core.arbitrary_storage {
-            storage.replay_values.insert((address, slot), value);
-        }
+        self.core.arbitrary_storage().replay_values.insert((address, slot), value);
     }
 
     /// Draws a value for a slot of an arbitrary-storage address or copied target: its replay
@@ -2297,11 +2386,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
 
             let account = interp.message().destination;
-            let mapping_hook_active = self.active_storage_hook.is_none()
-                && self
-                    .mapping_storage_store_hooks
-                    .get(&account)
-                    .is_some_and(|hooks| !hooks.is_empty());
+            let mapping_hook_active =
+                self.active_storage_hook.is_none() && self.has_mapping_storage_store_hooks(account);
             if mapping_hook_active {
                 mapping_step(&mut self.storage_hook_mapping_slots, interp);
             }
@@ -2424,10 +2510,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
             // Storage hooks resolve only mapping entries, whose slots are 64-byte hashes.
             if pending.size == 0x40
-                && self
-                    .mapping_storage_store_hooks
-                    .get(&pending.address)
-                    .is_some_and(|hooks| !hooks.is_empty())
+                && self.has_mapping_storage_store_hooks(pending.address)
                 && self.active_storage_hook.is_none()
             {
                 record_mapping_hash(&mut self.storage_hook_mapping_slots, interp, pending);
@@ -2598,6 +2681,23 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
+    /// Keep the original failure as context without changing the EVM return data.
+    pub fn record_payment_failure(&mut self, call: &MessageFor<FEN>, reason: impl Display) {
+        if !call.value.is_zero()
+            && self.deploy_code_caller_depth(usize::from(call.depth)) == self.root_depth + 1
+            && self.expected_revert.is_none()
+        {
+            self.native_value_revert = Some(reason.to_string());
+        }
+    }
+
+    /// Called after `contract` self-destructs, with the balance it held.
+    pub fn selfdestruct_hook(&mut self, contract: &Address, target: &Address, value: &U256) {
+        // A contract that names itself as the target pays nobody.
+        self.unexpected_native_value |=
+            self.core.config.evm_opts.deny_native_value && contract != target && !value.is_zero();
+    }
+
     /// Called after a call message executes.
     pub fn call_end_hook(
         &mut self,
@@ -2630,6 +2730,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         #[cfg(feature = "monad")]
         let cheatcode_call = cheatcode_call
             || crate::monad::is_monad_cheatcode_call(self.extra_cheatcode_addresses, target);
+        let cheatcode_call = cheatcode_call
+            || self
+                .core
+                .symbolic_replay
+                .as_mut()
+                .is_some_and(|replay| std::mem::take(&mut replay.answered_helper));
         let tx_origin = interp.host().tx_env().origin;
 
         self.finish_created_accounts_frame(
@@ -2641,6 +2747,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // The call hook does not apply overrides to cheatcode calls.
         if !cheatcode_call {
             self.restore_call_overrides(curr_depth, tx_origin);
+            if outcome.stop == InstrStop::OutOfFunds {
+                self.record_payment_failure(call, "insufficient funds");
+            }
         }
 
         // Handle assume no revert cheatcode.
@@ -2882,7 +2991,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let curr_depth = usize::from(input.depth);
         let creator = self.take_create_creator(interp, input);
         let is_root = curr_depth == self.root_depth;
+        self.unrepeatable = true;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Create, curr_depth);
+        self.unexpected_native_value |=
+            self.core.config.evm_opts.deny_native_value && !input.value.is_zero();
         if is_root {
             self.root_call_target = None;
             self.applied_access_list = None;
@@ -3082,6 +3195,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         );
 
         self.restore_call_overrides(curr_depth, tx_origin);
+        if outcome.stop == InstrStop::OutOfFunds {
+            self.record_payment_failure(call, "insufficient funds");
+        }
 
         // Handle expected reverts.
         if let Some(expected_revert) = &mut self.expected_revert {
@@ -3130,7 +3246,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         if expected_revert.actual_count < expected_revert.count {
                             // Reset so the next iteration's innermost CREATE wins again.
                             expected_revert.reverted_by = None;
-                            self.expected_revert = Some(expected_revert.clone());
+                            self.expected_revert = Some(expected_revert);
                         }
 
                         if !succeeded {
@@ -3645,17 +3761,16 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// Records storage slots reads and writes.
     #[cold]
     fn record_accesses(&mut self, interp: &InterpreterFor<'_, '_, FEN>) {
-        let access = &mut self.accesses;
-        match interp.opcode() {
-            op::SLOAD => {
-                let key = try_or_return!(interp.stack().peek(0));
-                access.record_read(interp.message().destination, key);
-            }
-            op::SSTORE => {
-                let key = try_or_return!(interp.stack().peek(0));
-                access.record_write(interp.message().destination, key);
-            }
-            _ => {}
+        let opcode = interp.opcode();
+        if !matches!(opcode, op::SLOAD | op::SSTORE) {
+            return;
+        }
+        let key = try_or_return!(interp.stack().peek(0));
+        let target = interp.message().destination;
+        if opcode == op::SSTORE {
+            self.accesses.record_write(target, key);
+        } else {
+            self.accesses.record_read(target, key);
         }
     }
 
@@ -3731,48 +3846,26 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 });
             }
 
-            op::SLOAD => {
+            op::SLOAD | op::SSTORE => {
                 let Some(last) = account_accesses.last_mut() else { return };
 
                 let key = try_or_return!(interp.stack().peek(0));
-
-                // Try to include present value for informational purposes, otherwise assume
-                // it's not set (zero value). The read does not warm the slot for the actual
-                // SLOAD opcode.
-                let present_value = interp
-                    .host()
-                    .state_mut()
-                    .storage_slot_untracked(&accessor, &key)
-                    .unwrap_or_default();
-                let access = crate::Vm::StorageAccess {
-                    account: accessor,
-                    slot: key.into(),
-                    isWrite: false,
-                    previousValue: present_value.into(),
-                    newValue: present_value.into(),
-                    reverted: false,
-                };
-                append_storage_access(last, access, depth);
-            }
-            op::SSTORE => {
-                let Some(last) = account_accesses.last_mut() else { return };
-
-                let key = try_or_return!(interp.stack().peek(0));
-                let value = try_or_return!(interp.stack().peek(1));
-                // Try to load the slot's previous value, otherwise, assume it's not set (zero
-                // value). The read does not warm the slot for the actual SSTORE opcode.
+                let is_write = opcode == op::SSTORE;
+                let new_value =
+                    if is_write { Some(try_or_return!(interp.stack().peek(1))) } else { None };
+                // Try to load the slot's present value, otherwise assume it's not set (zero
+                // value). The read does not warm the slot for the actual opcode.
                 let previous_value = interp
                     .host()
                     .state_mut()
                     .storage_slot_untracked(&accessor, &key)
                     .unwrap_or_default();
-
                 let access = crate::Vm::StorageAccess {
                     account: accessor,
                     slot: key.into(),
-                    isWrite: true,
+                    isWrite: is_write,
                     previousValue: previous_value.into(),
-                    newValue: value.into(),
+                    newValue: new_value.unwrap_or(previous_value).into(),
                     reverted: false,
                 };
                 append_storage_access(last, access, depth);
@@ -3928,15 +4021,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     #[cold]
     fn set_gas_limit_type(&mut self, interpreter: &InterpreterFor<'_, '_, FEN>) {
         match interpreter.opcode() {
-            // Both creation opcodes forward remaining gas, even when rewritten to factory calls.
-            op::CREATE | op::CREATE2 => self.dynamic_gas_limit = true,
             op::CALL => {
                 // If first element of the stack is close to current remaining gas then assume
                 // dynamic gas limit.
-                self.dynamic_gas_limit = try_or_return!(interpreter.stack().peek(0))
-                    >= U256::from(interpreter.gas().remaining().saturating_sub(100))
+                let gas = interpreter.stack().peek(0).map(|gas| gas.saturating_to());
+                let fixed = 21_000..interpreter.gas().remaining().saturating_sub(100);
+                self.fixed_gas_limit = gas.filter(|gas| fixed.contains(gas));
             }
-            _ => self.dynamic_gas_limit = false,
+            _ => self.fixed_gas_limit = None,
         }
     }
 }
@@ -4057,12 +4149,88 @@ const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<
     T::CHEATCODE
 }
 
-const fn cheatcode_id(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.id
-}
-
-const fn cheatcode_signature(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.signature
+/// Applies `calls` if its result depends on nothing but its arguments, and returns `None` for any
+/// other cheatcode.
+///
+/// The list is explicit because cheatcodes that need no context may still access host state.
+pub fn apply_pure_cheatcode(calls: &Vm::VmCalls) -> Option<Result> {
+    macro_rules! apply {
+        ($($variant:ident),* $(,)?) => {
+            match calls {
+                $(Vm::VmCalls::$variant(cheat) => cheat
+                    .apply_context_free()
+                    .map_err(|error| error.with_cheatcode_name(cheatcode_of(cheat))),)*
+                _ => return None,
+            }
+        };
+    }
+    Some(apply!(
+        signP256,
+        publicKeyP256,
+        sort,
+        keyExists,
+        keyExistsJson,
+        parseJsonKeys,
+        parseJsonArrayLength,
+        parseJsonUint_0,
+        parseJsonUint_1,
+        parseJsonUintArray_0,
+        parseJsonUintArray_1,
+        parseJsonInt_0,
+        parseJsonInt_1,
+        parseJsonIntArray_0,
+        parseJsonIntArray_1,
+        parseJsonBool_0,
+        parseJsonBool_1,
+        parseJsonBoolArray_0,
+        parseJsonBoolArray_1,
+        parseJsonAddress_0,
+        parseJsonAddress_1,
+        parseJsonAddressArray_0,
+        parseJsonAddressArray_1,
+        parseJsonString_0,
+        parseJsonString_1,
+        parseJsonStringArray_0,
+        parseJsonStringArray_1,
+        parseJsonBytes_0,
+        parseJsonBytes_1,
+        parseJsonBytesArray_0,
+        parseJsonBytesArray_1,
+        parseJsonBytes32_0,
+        parseJsonBytes32_1,
+        parseJsonBytes32Array_0,
+        parseJsonBytes32Array_1,
+        keyExistsToml,
+        parseTomlKeys,
+        parseTomlUint_0,
+        parseTomlUint_1,
+        parseTomlUintArray_0,
+        parseTomlUintArray_1,
+        parseTomlInt_0,
+        parseTomlInt_1,
+        parseTomlIntArray_0,
+        parseTomlIntArray_1,
+        parseTomlBool_0,
+        parseTomlBool_1,
+        parseTomlBoolArray_0,
+        parseTomlBoolArray_1,
+        parseTomlAddress_0,
+        parseTomlAddress_1,
+        parseTomlAddressArray_0,
+        parseTomlAddressArray_1,
+        parseTomlString_0,
+        parseTomlString_1,
+        parseTomlStringArray_0,
+        parseTomlStringArray_1,
+        parseTomlBytes_0,
+        parseTomlBytes_1,
+        parseTomlBytesArray_0,
+        parseTomlBytesArray_1,
+        parseTomlBytes32_0,
+        parseTomlBytes32_1,
+        parseTomlBytes32Array_0,
+        parseTomlBytes32Array_1,
+    ))
 }
 
 /// Decodes a cheatcode call, reporting an unknown selector as a `Vm` interface mismatch.
@@ -4096,12 +4264,13 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     }
     let cheat = vm_calls!(get_cheatcode);
 
-    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheatcode_id(cheat)).entered();
-    trace!(target: "cheatcodes", cheat = %cheatcode_signature(cheat), "applying");
+    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.func.id).entered();
+    trace!(target: "cheatcodes", cheat = %cheat.func.signature, "applying");
 
     if let spec::Status::Deprecated(replacement) = cheat.status {
-        ccx.state.deprecated.insert(cheatcode_signature(cheat), replacement);
+        ccx.state.deprecated.insert(cheat.func.signature, replacement);
     }
+    ccx.state.unrepeatable |= !repeat::is_repeatable(calls, cheat);
 
     // Monomorphized dispatch: calls apply_full directly, no trait objects.
     macro_rules! dispatch {

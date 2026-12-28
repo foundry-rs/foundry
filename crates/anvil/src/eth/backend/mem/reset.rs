@@ -51,7 +51,7 @@ impl<N: Network> Backend<N> {
         };
 
         // Sync EVM block.number with genesis for non-fork mode.
-        // Fork mode syncs in setup_fork_db_config() instead.
+        // Fork mode syncs in setup_fork_db_config_for_reset() instead.
         if fork.read().is_none() {
             env.write().block_env.number = U256::from(genesis.number);
 
@@ -84,10 +84,8 @@ impl<N: Network> Backend<N> {
                     .map(|limit| InMemoryBlockStates::new(limit, 0))
                     .unwrap_or_default()
                     .memory_only()
-            } else if max_persisted_states.is_some() {
-                max_persisted_states
-                    .map(|limit| InMemoryBlockStates::new(DEFAULT_HISTORY_LIMIT, limit))
-                    .unwrap_or_default()
+            } else if let Some(limit) = max_persisted_states {
+                InMemoryBlockStates::new(DEFAULT_HISTORY_LIMIT, limit)
             } else {
                 Default::default()
             };
@@ -217,10 +215,6 @@ impl<N: Network> Backend<N> {
             db.insert_account(account, info);
         }
 
-        // insert the new genesis hash to the database so it's available for the next block in
-        // the evm
-        db.insert_block_hash(U256::from(self.best_number()), self.best_hash());
-
         let evm_env = self.evm_env.read().clone();
         if let Some(transitions) = self.ethereum_block_transitions(
             &evm_env,
@@ -228,23 +222,7 @@ impl<N: Network> Backend<N> {
             None,
             BlockExecutionKind::Complete,
         ) {
-            if transitions.hardfork >= EthereumHardfork::Cancun {
-                db.set_code(eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone())?;
-            }
-            if transitions.hardfork >= EthereumHardfork::Prague {
-                db.set_code(
-                    eip2935::HISTORY_STORAGE_ADDRESS,
-                    eip2935::HISTORY_STORAGE_CODE.clone(),
-                )?;
-                db.set_code(
-                    eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
-                    eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_CODE.clone(),
-                )?;
-                db.set_code(
-                    eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
-                    eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_CODE.clone(),
-                )?;
-            }
+            Self::install_system_contracts(&mut **db, &transitions)?;
         }
         // apply the genesis.json alloc
         self.genesis.apply_genesis_json_alloc(&mut **db)?;
@@ -277,6 +255,15 @@ impl<N: Network> Backend<N> {
             })?;
             trace!(target: "backend", "initialized Tempo precompiles and fee tokens for {} accounts", self.genesis.accounts.len());
         }
+
+        // Write the default create2 deployer, if the option is not disabled.
+        if !self.node_config.read().await.disable_default_create2_deployer {
+            self.set_create2_deployer(DEFAULT_CREATE2_DEPLOYER).await?;
+        }
+
+        let mut db = self.db.write().await;
+        Self::seal_genesis(&mut self.blockchain.storage.write(), &mut **db, &self.genesis);
+        drop(db);
 
         trace!(target: "backend", "set genesis balances");
 
@@ -321,10 +308,7 @@ impl<N: Network> Backend<N> {
         }
         let mut genesis_accounts = JoinSet::new();
         for address in self.genesis.accounts.iter().copied() {
-            let task_user = StagedForkDbUser {
-                db: Some(Arc::clone(user.db())),
-                cache_lease: user.cache_lease.clone(),
-            };
+            let task_user = user.clone();
 
             // The fork database can fetch independent accounts concurrently.
             genesis_accounts.spawn(async move {
@@ -490,42 +474,38 @@ impl<N: Network> Backend<N> {
         Ok(())
     }
 
+    /// Completes the genesis block once the genesis state is in `db`.
+    ///
+    /// The genesis header commits to that state. A `genesis.json` header keeps the root of its
+    /// alloc, so that the genesis hash matches other clients. The database then learns the
+    /// genesis hash, so it is available for the next block in the EVM.
+    fn seal_genesis(storage: &mut BlockchainStorage<N>, db: &mut dyn Db, genesis: &GenesisConfig) {
+        if genesis.genesis_init.is_none()
+            && let Some(state_root) = db.maybe_state_root()
+        {
+            storage.set_genesis_state_root(state_root);
+        }
+        db.insert_block_hash(U256::from(storage.genesis_number), storage.genesis_hash);
+    }
+
     /// Populates a detached in-memory database from explicit reset inputs.
     #[allow(clippy::too_many_arguments)]
     fn populate_memory_db(
         db: &mut dyn Db,
         genesis: &GenesisConfig,
         funded_accounts: &HashMap<Address, U256>,
-        hardfork: FoundryHardfork,
+        transitions: Option<EthereumBlockTransitions>,
         chain_id: u64,
         is_tempo: bool,
         tempo_hardfork: Option<TempoHardfork>,
-        genesis_hash: B256,
         install_create2_deployer: bool,
     ) -> Result<(), DatabaseError> {
         for (account, info) in genesis.account_infos() {
             db.insert_account(account, info);
         }
-        db.insert_block_hash(U256::from(genesis.number), genesis_hash);
 
-        if let FoundryHardfork::Ethereum(hardfork) = hardfork {
-            if hardfork >= EthereumHardfork::Cancun {
-                db.set_code(eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone())?;
-            }
-            if hardfork >= EthereumHardfork::Prague {
-                db.set_code(
-                    eip2935::HISTORY_STORAGE_ADDRESS,
-                    eip2935::HISTORY_STORAGE_CODE.clone(),
-                )?;
-                db.set_code(
-                    eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
-                    eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_CODE.clone(),
-                )?;
-                db.set_code(
-                    eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
-                    eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_CODE.clone(),
-                )?;
-            }
+        if let Some(transitions) = &transitions {
+            Self::install_system_contracts(db, transitions)?;
         }
 
         genesis.apply_genesis_json_alloc(db)?;
@@ -557,6 +537,35 @@ impl<N: Network> Backend<N> {
             )?;
         }
 
+        Ok(())
+    }
+
+    /// Installs the Ethereum system contracts that `transitions` activates.
+    fn install_system_contracts(
+        db: &mut dyn Db,
+        transitions: &EthereumBlockTransitions,
+    ) -> Result<(), DatabaseError> {
+        let hardfork = transitions.hardfork;
+        if hardfork >= EthereumHardfork::Prague {
+            db.set_code(eip2935::HISTORY_STORAGE_ADDRESS, eip2935::HISTORY_STORAGE_CODE.clone())?;
+        }
+        if transitions.history_predeploy_only {
+            // Tempo's genesis deploys the history contract with nonce 1, as a CREATE would.
+            return db.set_nonce(eip2935::HISTORY_STORAGE_ADDRESS, 1);
+        }
+        if hardfork >= EthereumHardfork::Cancun {
+            db.set_code(eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone())?;
+        }
+        if hardfork >= EthereumHardfork::Prague {
+            db.set_code(
+                eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+                eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_CODE.clone(),
+            )?;
+            db.set_code(
+                eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+                eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_CODE.clone(),
+            )?;
+        }
         Ok(())
     }
 
@@ -757,15 +766,10 @@ impl<N: Network> Backend<N> {
         drop(staged_fork);
         let (fork_block, staged_storage, tempo_consensus) = match attempt {
             Ok(Some(staged)) => staged,
-            Ok(None) => {
+            attempt => {
                 drop(staged_db);
                 self.rollback_staged_fork_cache(cache_lease, flush_old_cache).await?;
-                return Ok(None);
-            }
-            Err(err) => {
-                drop(staged_db);
-                self.rollback_staged_fork_cache(cache_lease, flush_old_cache).await?;
-                return Err(err);
+                return attempt.map(|_| None);
             }
         };
         let staged_db = match Arc::try_unwrap(staged_db) {
@@ -987,7 +991,7 @@ impl<N: Network> Backend<N> {
 
         let base_fee = staged_fees.is_eip1559().then_some(genesis_base_fee);
         let header = genesis_header(&staged_env, base_fee, genesis_timestamp, genesis_number);
-        let staged_storage =
+        let mut staged_storage =
             BlockchainStorage::new(foundry_header(staged_fees.tempo_hardfork(), header));
 
         // Seed the next block's fee state. Tempo always advances through its hardfork rule, while
@@ -1014,11 +1018,15 @@ impl<N: Network> Backend<N> {
             &mut *staged_db,
             &self.genesis,
             &staged_config.funded_accounts,
-            local_hardfork,
+            self.ethereum_block_transitions(
+                &staged_env,
+                local_hardfork,
+                None,
+                BlockExecutionKind::Complete,
+            ),
             local_chain_id,
             self.networks.is_tempo(),
             local_tempo_hardfork,
-            staged_storage.genesis_hash,
             install_create2_deployer,
         )?;
         #[cfg(feature = "base")]
@@ -1029,6 +1037,7 @@ impl<N: Network> Backend<N> {
             };
             Self::apply_base_genesis(&mut *staged_db, upgrade)?;
         }
+        Self::seal_genesis(&mut staged_storage, &mut *staged_db, &self.genesis);
 
         Ok(StagedMemoryReset {
             node_config: staged_config,

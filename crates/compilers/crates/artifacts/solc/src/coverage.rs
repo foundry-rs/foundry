@@ -13,7 +13,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{Error as _, Unexpected},
-    ser::SerializeSeq,
 };
 
 /// The version of the coverage map this crate reads and writes.
@@ -384,12 +383,7 @@ impl Region {
 
 impl Serialize for Region {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let array = self.to_array();
-        let mut seq = serializer.serialize_seq(Some(array.len()))?;
-        for value in array {
-            seq.serialize_element(&value)?;
-        }
-        seq.end()
+        serializer.collect_seq(self.to_array())
     }
 }
 

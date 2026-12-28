@@ -936,6 +936,33 @@ fn doc_style_conversion_keeps_adjacent_regular_comments() {
     }
 }
 
+#[test]
+fn doc_style_conversion_replaces_line_terminators() {
+    for terminator in ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+        let source = format!(
+            "contract A {{\n    /**\n     * @notice a{terminator}b\n     */\n    function f() external {{}}\n}}\n"
+        );
+        let expected = "contract A {\n    /// @notice a b\n    function f() external {}\n}\n";
+        let config =
+            Arc::new(FormatterConfig { docs_style: DocCommentStyle::Line, ..Default::default() });
+        assert_data_eq!(format(&source, Path::new("test.sol"), config), expected);
+    }
+}
+
+// Multi-byte whitespace before the text of a doc block line used to panic on a byte offset inside
+// that whitespace.
+#[test]
+fn doc_block_line_starting_with_multibyte_whitespace() {
+    for whitespace in ['\u{a0}', '\u{2028}', '\u{3000}'] {
+        let source = format!(
+            "contract A {{\n    /**\n     * a\n{whitespace}b\n     */\n    function f() external {{}}\n}}\n"
+        );
+        let expected =
+            "contract A {\n    /**\n     * a\n     * b\n     */\n    function f() external {}\n}\n";
+        assert_data_eq!(format(&source, Path::new("test.sol"), Default::default()), expected);
+    }
+}
+
 fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
 }
@@ -1398,8 +1425,9 @@ fn for_normalization_is_stable() {
 
 #[test]
 fn existing_condition_layouts_are_preserved() {
-    for source in [
-        r#"contract C {
+    for (source, expected) in [
+        (
+            r#"contract C {
     function f() external {
         if (_sel == this.superchainConfigProxy.selector) _superchainConfigProxy = _addr;
         else if (_sel == this.delayedWethPermissionlessGameProxy.selector) _delayedWethPermissionlessGameProxy = _addr;
@@ -1407,7 +1435,11 @@ fn existing_condition_layouts_are_preserved() {
     }
 }
 "#,
-        r#"contract C {
+            None,
+        ),
+        // The header ends at column 119, so the body does not fit beside it.
+        (
+            r#"contract C {
     function f() external {
         for (uint256 i; i < logs.length; ++i) {
             Vm.Log memory entry = logs[i];
@@ -1417,9 +1449,25 @@ fn existing_condition_layouts_are_preserved() {
     }
 }
 "#,
+            Some(
+                r#"contract C {
+    function f() external {
+        for (uint256 i; i < logs.length; ++i) {
+            Vm.Log memory entry = logs[i];
+            if (entry.emitter != address(hook) || entry.topics.length == 0 || entry.topics[0] != NATIVE_FEE_PAID_TOPIC)
+            {
+                continue;
+            }
+            ++count;
+        }
+    }
+}
+"#,
+            ),
+        ),
     ] {
         let config = Arc::new(FormatterConfig { line_length: 120, ..Default::default() });
-        assert_eq!(format(source, Path::new("test.sol"), config), source);
+        assert_eq!(format(source, Path::new("test.sol"), config), expected.unwrap_or(source));
     }
 }
 

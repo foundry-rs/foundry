@@ -775,6 +775,7 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
         match &expr.kind {
             ExprKind::Assign(..)
             | ExprKind::Unary(..)
+            | ExprKind::Delete(..)
             | ExprKind::Binary(..)
             | ExprKind::Ternary(..) => {
                 self.push_stmt(expr.span);

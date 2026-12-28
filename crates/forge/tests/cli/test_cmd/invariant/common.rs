@@ -1,4 +1,5 @@
 use super::*;
+use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::EvmVersion;
 
 #[forgetest]
@@ -289,6 +290,8 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
     // Test that max_assume_rejects is respected.
     prj.update_config(|config| {
         config.invariant.max_assume_rejects = 1;
+        // Zero is so common that ten calls can be accepted before a second one is rejected.
+        config.invariant.depth = 1000;
     });
 
     assert_invariant(&mut cmd).failure().stdout_eq(str![[r#"
@@ -4482,8 +4485,9 @@ contract InvariantMinimizeTest is Test {
         .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/InvariantMinimize.t.sol:InvariantMinimizeTest
-[FAIL: assertion failed: 1001 != 7]
-	[Sequence] (original: 5, shrunk: 1)
+[FAIL: assertion failed: 5001 != 0]
+	[Sequence] (original: 10, shrunk: 2)
+		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setB(uint256) args=[5001]
 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setA(uint256) args=[1001]
 ...
 "#]]);
@@ -5083,6 +5087,250 @@ contract AfterInvariantRevertTest is Test {
 ...
 [FAIL: always]
 	[Sequence] (original: 1, shrunk: 0)
+...
+"#]]);
+}
+
+// Checks whose result cannot have changed are skipped. A change that is not a write to storage the
+// invariant loaded still has to run it again.
+#[forgetest_init]
+fn invariant_checked_after_change_outside_storage(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 10;
+        config.invariant.shrink_run_limit = 0;
+    });
+    prj.add_test(
+        "Changes.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Value {
+    function get() external pure returns (uint256) { return 1; }
+}
+
+contract OtherValue {
+    function get() external pure returns (uint256) { return 2; }
+}
+
+abstract contract ChangeTest is Test {
+    address constant ACCOUNT = address(0x1234);
+    uint256 steps;
+    Value value = new Value();
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = this.step.selector;
+        targetSelector(FuzzSelector(address(this), selectors));
+    }
+
+    // The invariant held, and nothing changed, for a few calls before the one that breaks it.
+    function step() external {
+        if (++steps == 5) change();
+    }
+
+    function change() internal virtual;
+}
+
+contract BalanceTest is ChangeTest {
+    function change() internal override { vm.deal(ACCOUNT, 1); }
+    function invariant_balance() public view { require(ACCOUNT.balance == 0, "changed"); }
+}
+
+contract ChainIdTest is ChangeTest {
+    function change() internal override { vm.chainId(1); }
+    function invariant_chainId() public view { require(block.chainid != 1, "changed"); }
+}
+
+contract CodeTest is ChangeTest {
+    function change() internal override { vm.etch(address(value), type(OtherValue).runtimeCode); }
+    function invariant_code() public view { require(value.get() == 1, "changed"); }
+}
+
+contract IsolatedCallTest is ChangeTest {
+    uint256 slot;
+    function change() internal override { slot = 1; }
+    function load() external view {
+        uint256 value = slot;
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
+    }
+    // Only a reverted call within the isolated one loads the slot, also while the invariant holds.
+    function tryLoad() external returns (uint256) {
+        (, bytes memory value) = address(this).call(abi.encodeCall(this.load, ()));
+        return abi.decode(value, (uint256));
+    }
+    function invariant_isolatedCall() public { require(this.tryLoad() == 0, "changed"); }
+}
+
+contract MockTest is ChangeTest {
+    function change() internal override {
+        vm.mockCall(address(value), abi.encodeCall(Value.get, ()), abi.encode(2));
+    }
+    function invariant_mock() public view { require(value.get() == 1, "changed"); }
+}
+
+contract NonceTest is ChangeTest {
+    function change() internal override { new Value(); }
+    function invariant_nonce() public {
+        require(address(new Value()) == vm.computeCreateAddress(address(this), 2), "changed");
+    }
+}
+
+contract TimeTest is ChangeTest {
+    function change() internal override { vm.warp(block.timestamp + 1 days); }
+    function invariant_time() public view { require(block.timestamp < 1 days, "changed"); }
+}
+"#,
+    );
+
+    cmd.args(["test", "--fuzz-seed", "1", "-j1"]).assert_failure().stdout_eq(str![[r#"
+...
+Encountered 1 failing test in test/Changes.t.sol:BalanceTest
+[FAIL: changed]
+...
+ invariant_balance() (runs: 1, calls: 5, reverts: 0)
+
+Encountered 1 failing test in test/Changes.t.sol:ChainIdTest
+[FAIL: changed]
+...
+ invariant_chainId() (runs: 1, calls: 5, reverts: 0)
+
+Encountered 1 failing test in test/Changes.t.sol:CodeTest
+[FAIL: changed]
+...
+ invariant_code() (runs: 1, calls: 5, reverts: 0)
+
+Encountered 1 failing test in test/Changes.t.sol:IsolatedCallTest
+[FAIL: changed]
+...
+ invariant_isolatedCall() (runs: 1, calls: 5, reverts: 0)
+
+Encountered 1 failing test in test/Changes.t.sol:MockTest
+[FAIL: changed]
+...
+ invariant_mock() (runs: 1, calls: 5, reverts: 0)
+
+Encountered 1 failing test in test/Changes.t.sol:NonceTest
+[FAIL: changed]
+...
+ invariant_nonce() (runs: 1, calls: 5, reverts: 0)
+
+Encountered 1 failing test in test/Changes.t.sol:TimeTest
+[FAIL: changed]
+...
+ invariant_time() (runs: 1, calls: 5, reverts: 0)
+
+Encountered a total of 7 failing tests, 0 tests succeeded
+...
+"#]]);
+}
+
+// Two blocks of the same chain are two forks with their own state.
+#[forgetest_init]
+async fn invariant_checked_after_fork_switch(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    api.mine_one().await.unwrap();
+    api.anvil_set_balance(address!("0x0000000000000000000000000000000000001234"), U256::from(1))
+        .await
+        .unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 10;
+        config.invariant.shrink_run_limit = 0;
+    });
+    prj.add_test(
+        "ForkSwitch.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ForkSwitchTest is Test {
+    uint256 steps;
+    uint256 changed;
+
+    function setUp() public {
+        string memory url = vm.envString("INVARIANT_RPC_URL");
+        changed = vm.createFork(url, 1);
+        vm.createSelectFork(url, uint256(0));
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = this.step.selector;
+        targetSelector(FuzzSelector(address(this), selectors));
+    }
+
+    function step() external {
+        if (++steps == 5) vm.selectFork(changed);
+    }
+
+    function invariant_balance() public view {
+        require(address(0x1234).balance == 0, "changed");
+    }
+}
+"#,
+    );
+
+    cmd.env("INVARIANT_RPC_URL", handle.http_endpoint());
+    cmd.args(["test", "--fuzz-seed", "1"]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: changed]
+...
+ invariant_balance() (block: 1) (runs: 1, calls: 5, reverts: 0)
+...
+"#]]);
+}
+
+// Only the code of a contract on the fork holds the value that breaks the invariant.
+#[forgetest_init]
+async fn invariant_collects_constants_of_forked_code(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    // Stores 1 in slot 0 if the calldata is 0xc0ffee254729296a.
+    api.anvil_set_code(
+        address!("0x0000000000000000000000000000000000001234"),
+        bytes!("60003567c0ffee254729296a14601157005b600160005500"),
+    )
+    .await
+    .unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 1000;
+        config.invariant.shrink_run_limit = 0;
+    });
+    prj.add_test(
+        "ForkConstants.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Handler {
+    function open(uint256[32] calldata keys) external {
+        for (uint256 i; i < keys.length; i++) {
+            (bool success,) = address(0x1234).call(abi.encode(keys[i]));
+            require(success);
+        }
+    }
+}
+
+contract ForkConstantsTest is Test {
+    function setUp() public {
+        vm.createSelectFork(vm.envString("INVARIANT_RPC_URL"));
+        targetContract(address(new Handler()));
+    }
+
+    function invariant_closed() public view {
+        require(vm.load(address(0x1234), 0) == 0, "opened");
+    }
+}
+"#,
+    );
+
+    cmd.env("INVARIANT_RPC_URL", handle.http_endpoint());
+    cmd.args(["test", "--fuzz-seed", "1"]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: opened]
 ...
 "#]]);
 }

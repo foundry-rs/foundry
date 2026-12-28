@@ -168,7 +168,9 @@ of auxiliary state, document:
 - how fork creation, selection, rolling, reset, and RPC replacement reinitialize it;
 - how `vm.transact`, script simulation, calls, estimates, access lists, traces, and historical replay
   obtain the correct block and transaction context;
-- which caches derive from it and how those caches are invalidated.
+- which caches derive from it and how those caches are invalidated;
+- where contracts can read it outside of accounts. Such a read has to set `Cheatcodes::unrepeatable`,
+  or invariant checks that depend on it are skipped after it changed.
 
 If state must survive a nested execution, implement the transfer explicitly at the factory, context,
 or journal boundary. Do not rely on cloning the ordinary account database to preserve state owned by
@@ -181,6 +183,12 @@ fetch policy, chosen at fork creation, decides whether the fork cache fetches it
 `eth_getAccountInfo` and stores it; Anvil carries it through state dumps, historical states, and its
 `eth_getAccount` and `eth_getAccountInfo` responses. A path that rebuilds accounts from balance,
 nonce, and code alone drops it.
+
+A network upgrade can also change accounts, such as the shared zone contracts that Tempo replaces at
+some hardforks. A fork that executes at a later hardfork than its block's needs those changes, which
+`FoundryEvmFactory::upgrade_fork` applies when the fork is seeded and when its spec changes. They go
+into the fork's accepted state, not the journal, and an earlier spec does not undo them. Anvil
+applies them when it sets up its fork.
 
 Isolated calls, `vm.executeTransaction`, and `vm.transact` run as nested transactions on an EVM
 that [`ExecutionLifecycle::nested_evm`](../../crates/evm/core/src/evm/lifecycle.rs) builds from

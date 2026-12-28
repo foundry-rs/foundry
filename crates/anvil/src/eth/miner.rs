@@ -234,7 +234,7 @@ pub(crate) struct MiningWork<T> {
 }
 
 /// A Mining mode that does nothing
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct MinerInner {
     waker: AtomicWaker,
 }
@@ -247,12 +247,6 @@ impl MinerInner {
 
     fn register(&self, cx: &Context<'_>) {
         self.waker.register(cx.waker());
-    }
-}
-
-impl Default for MinerInner {
-    fn default() -> Self {
-        Self { waker: AtomicWaker::new() }
     }
 }
 
@@ -275,13 +269,7 @@ pub enum MiningMode {
 
 impl MiningMode {
     pub fn instant(max_transactions: usize, listener: Receiver<TxHash>) -> Self {
-        Self::Auto(ReadyTransactionMiner {
-            max_transactions,
-            readiness: Readiness::Pending,
-            rx: listener.fuse(),
-            coalesce_window: INSTANT_COALESCE_WINDOW,
-            retry: None,
-        })
+        Self::Auto(ReadyTransactionMiner::new(max_transactions, listener))
     }
 
     pub fn interval(duration: Duration) -> Self {
@@ -290,13 +278,7 @@ impl MiningMode {
 
     pub fn mixed(max_transactions: usize, listener: Receiver<TxHash>, duration: Duration) -> Self {
         Self::Mixed(
-            ReadyTransactionMiner {
-                max_transactions,
-                readiness: Readiness::Pending,
-                rx: listener.fuse(),
-                coalesce_window: INSTANT_COALESCE_WINDOW,
-                retry: None,
-            },
+            ReadyTransactionMiner::new(max_transactions, listener),
             FixedBlockTimeMiner::new(duration),
         )
     }
@@ -510,6 +492,16 @@ pub struct ReadyTransactionMiner {
 }
 
 impl ReadyTransactionMiner {
+    fn new(max_transactions: usize, listener: Receiver<TxHash>) -> Self {
+        Self {
+            max_transactions,
+            readiness: Readiness::Pending,
+            rx: listener.fuse(),
+            coalesce_window: INSTANT_COALESCE_WINDOW,
+            retry: None,
+        }
+    }
+
     fn poll<T: Transaction>(
         &mut self,
         pool: &Arc<Pool<T>>,

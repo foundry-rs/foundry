@@ -47,9 +47,9 @@ use evm2::{
     Evm, EvmFeatures, EvmTypes, EvmTypesHost, ExecutedTx, Inspector, TxResult, TxResultWithState,
     bytecode::Bytecode,
     evm::{
-        AccountChanges, AccountFlags, AccountHandle, AccountInfo, Cache, CacheDB, DbResult,
-        DynDatabase, EmptyDB, JournalEntry, PendingState, PrewarmSet, State, StateCheckpoint,
-        StateSnapshot,
+        AccountChanges, AccountExtension, AccountFlags, AccountHandle, AccountInfo, Cache, CacheDB,
+        DbResult, DynDatabase, EmptyDB, JournalEntry, PendingState, PrewarmSet, State,
+        StateCheckpoint, StateSnapshot,
     },
 };
 use std::{iter, mem, sync::Arc};
@@ -239,6 +239,8 @@ pub enum PersistentWrite {
     },
     /// Sets an account's code.
     Code(Address, B256, Bytecode),
+    /// Sets an account's extension, such as the configuration of a Tempo configurable account.
+    Extension(Address, AccountExtension),
     /// Wipes an account's storage.
     Wipe(Address),
     /// Sets a storage slot.
@@ -349,6 +351,9 @@ impl PersistentWrite {
             }
             Self::Code(address, code_hash, code) => {
                 state.account(address)?.set_code(*code_hash, code.clone());
+            }
+            Self::Extension(address, extension) => {
+                state.account(address)?.set_extension(extension.clone());
             }
             Self::Wipe(address) => state.storage(address)?.wipe(),
             Self::Slot(address, key, value) => state.storage_slot(address, *key)?.set(*value),
@@ -536,6 +541,44 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     pub fn active_mut(&mut self) -> &mut Parked<F::Types> {
         let active = self.forks.active();
         self.forks.context_mut(active).expect("active context exists")
+    }
+
+    /// Sets the environment that fork `id`, or the local context for `None`, resumes with.
+    ///
+    /// With another spec, a seeded fork gets the state changes of its activation, so the accepted
+    /// state of a fork is always at the spec of its environment. Use it on the active context
+    /// between executions only.
+    pub fn set_context_env(&mut self, id: Option<U256>, env: EvmEnv<F::Types>) {
+        let Some(context) = self.forks.context_mut(id) else { return };
+        let changed = context.env.spec != env.spec;
+        context.env = env;
+        if changed {
+            self.upgrade_fork(id);
+        }
+    }
+
+    /// Applies the state changes that the network makes when the spec of fork `id` activates to
+    /// the fork's accepted state, see [`FoundryEvmFactory::upgrade_fork`].
+    ///
+    /// Does nothing for the local context and for a fork that is not seeded yet, whose seeding
+    /// applies them.
+    pub fn upgrade_fork(&mut self, id: Option<U256>) {
+        let Some(context) = self.forks.context_mut(id) else { return };
+        let Some(accepted) = &mut context.cache else { return };
+        if context.needs_init || !context.db.is_forked_mode() {
+            return;
+        }
+        // Collects the changes over a view, so that networks without any leave a shared accepted
+        // state uncopied.
+        let view =
+            AcceptedView { cache: Arc::clone(accepted), backing: context.db.clone_backing() };
+        let mut db: CacheDB<Box<dyn DynDatabase>> = CacheDB::new(Box::new(view));
+        self.factory.upgrade_fork(&mut db, context.env.spec, context.db.active_fork_hardfork());
+        let changes = mem::take(&mut db.cache);
+        drop(db);
+        if !changes.accounts.is_empty() {
+            Arc::make_mut(accepted).merge(changes);
+        }
     }
 
     /// Records `value` as the accepted value of a slot the running transaction restored the
@@ -1004,10 +1047,11 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         // A snapshot an earlier transaction took holds that transaction in flight, which ended
         // since. Its changes are accepted, and the accounts it created are no longer created ones,
         // which EIP-6780 SELFDESTRUCT would delete, here or when the running transaction resumes
-        // their fork. Its warmth stays.
+        // their fork. What it loaded is no longer loaded either. Its warmth stays.
         let earlier = transaction != self.transactions;
         if earlier {
             context.created.values_mut().for_each(|in_tx| *in_tx = false);
+            context.loaded.clear();
         }
         let active = fork.as_ref().map(|(id, _)| *id);
         // A failing frame needs the replaced state with its logs. Move the live logs into
@@ -1183,12 +1227,16 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let factory = self.factory.configure_for(&db, &env);
         // A context that never ran gets its network genesis before the transaction.
         let is_forked = db.is_forked_mode();
+        let fork_hardfork = db.active_fork_hardfork();
         let mut executor = factory.new_evm_with_ext(db, env, ext);
         if let Some(cache) = &context.cache {
             executor.state_mut().overlay_db_mut().cache = Cache::clone(cache);
         }
         if context.cache.is_none() || context.needs_init {
             factory.initialize_evm(&mut executor, is_forked);
+            if is_forked {
+                factory.upgrade_fork(executor.overlay_db_mut(), env.spec, fork_hardfork);
+            }
         }
 
         // Carry the running transaction's accepted and in-flight persistent accounts over.
@@ -1309,7 +1357,6 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let overlay = state.overlay_db_mut();
         let local = mem::take(&mut overlay.cache);
         overlay.db = Box::new(backing);
-        self.store_env(evm_env(evm));
         let ext = evm.ext().clone();
         let context = self.active_mut();
         let cache = match (is_view, context.cache.take()) {
@@ -1322,6 +1369,8 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         context.cache = Some(Arc::clone(&cache));
         context.switched.clear();
         context.ext = StoredExt::new(&ext);
+        self.store_env(evm_env(evm));
+        let context = self.active();
         Suspended {
             cache,
             loaded: context.loaded.clone(),
@@ -1380,12 +1429,16 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         context.created.extend(persistent_created);
         let created = context.created.clone();
         // A selected context resumes with its own warmth from this
-        // transaction, and a rolled one warms every account the running transaction loaded, with
-        // slots for created and persistent accounts. Persistent accounts keep their warmth.
+        // transaction, and a rolled one keeps every account warm that was, with slots for created
+        // accounts. Loaded accounts can be cold, such as those that only the transaction around an
+        // isolated call accessed. Persistent accounts keep their warmth.
         let mut warm = mem::take(&mut context.warm);
         if carry {
-            for (address, slots) in &source_loaded {
-                warm.entry(*address).or_default().extend(slots);
+            for (address, slots) in &source_warm {
+                let warm = warm.entry(*address).or_default();
+                if created.contains_key(address) {
+                    warm.extend(slots);
+                }
             }
         }
         self.switch_slots.clear();
@@ -1425,7 +1478,11 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         self.apply_env(&factory, evm, env, phase);
         evm.warm_precompiles();
         if fresh {
-            factory.initialize_evm(evm, db.is_forked_mode());
+            let is_forked = db.is_forked_mode();
+            factory.initialize_evm(evm, is_forked);
+            if is_forked {
+                factory.upgrade_fork(evm.overlay_db_mut(), env.spec, db.active_fork_hardfork());
+            }
         }
         // After the network initialization, which can commit the overlay.
         self.active_mut().switched = restore_originals(evm.state_mut(), &originals);
@@ -1497,13 +1554,15 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     /// A fork keeps the chain ID it was created or rolled with: a running change such as
     /// `vm.chainId` does not follow the fork to its next selection. The executor carries such a
     /// change to its next transaction instead.
+    ///
+    /// Call it after storing the context's accepted state, which a new spec can change, see
+    /// [`Self::set_context_env`].
     fn store_env(&mut self, mut env: EvmEnv<F::Types>) {
-        let is_fork = self.forks.active().is_some();
-        let context = self.active_mut();
-        if is_fork {
-            env.set_chain_id(context.env.chain_id());
+        let active = self.forks.active();
+        if active.is_some() {
+            env.set_chain_id(self.active().env.chain_id());
         }
-        context.env = env;
+        self.set_context_env(active, env);
     }
 
     /// Returns the warm slots of persistent accounts the last fork switch carried into the next
@@ -1542,6 +1601,15 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         slots.sort_unstable();
         slots.dedup();
         slots
+    }
+
+    /// Adds what the transaction around an isolated call loaded before the call to what the running
+    /// transaction loaded in the active context, so that snapshots and fork switches include it.
+    pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
+        let context = self.active_mut();
+        for (address, slots) in loaded {
+            context.loaded.entry(address).or_default().extend(slots);
+        }
     }
 
     /// Returns storage keys retained from earlier context visits, attributed to their forks.
@@ -1643,6 +1711,10 @@ pub fn merge_untracked_nested_changes<T: EvmTypesHost>(
                     created: false,
                     replay: Replay::Delta,
                 });
+            }
+            let extension = change.original.map(|info| &*info.extension).unwrap_or_default();
+            if *current.extension != *extension {
+                accepted.push(PersistentWrite::Extension(address, current.extension.clone()));
             }
         }
         accepted.extend(
@@ -2118,6 +2190,11 @@ fn apply_account(
             record(PersistentWrite::Code(address, code_hash, code.clone()));
             account.set_code(code_hash, code);
         }
+        let extension = info.map(|info| info.extension.clone()).unwrap_or_default();
+        if account.get().map(|info| &*info.extension).unwrap_or_default() != &*extension {
+            record(PersistentWrite::Extension(address, extension.clone()));
+            account.set_extension(extension);
+        }
     }
     if wiped {
         record(PersistentWrite::Wipe(address));
@@ -2136,7 +2213,7 @@ fn apply_account(
 }
 
 /// Returns the accounts `state` loaded with their loaded slots.
-fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
+pub fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
     state.loaded_accounts().map(|(address, slots)| (*address, slots.copied().collect())).collect()
 }
 

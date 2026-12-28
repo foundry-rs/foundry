@@ -321,7 +321,9 @@ impl SymbolicExecutor {
             out_of_range,
             &out_offset,
             out_size,
-            |this, reverted| this.bound_revert_data(reverted, &value, min_word, max_word, signed),
+            |this, reverted| {
+                Ok(this.bound_revert_data(reverted, &value, min_word, max_word, signed))
+            },
         )? {
             return Ok(Some(StepOutcome::Continue));
         }

@@ -1383,8 +1383,16 @@ impl CallTraceDecoder {
             Some(decoded.iter().map(|value| self.format_value(value)).collect())
         };
         match func.name.as_str() {
-            "addr" | "createEd25519Key" | "createWallet" | "deriveKey" | "publicKeyEd25519"
-            | "publicKeyP256" | "rememberKey" | "rememberKeys" => Some(vec!["<pk>".to_string()]),
+            "addr"
+            | "createEd25519Key"
+            | "createWallet"
+            | "deriveKey"
+            | "publicKeyEd25519"
+            | "publicKeyMlDsa65"
+            | "publicKeyP256"
+            | "publicKeySlhDsa128s"
+            | "rememberKey"
+            | "rememberKeys" => Some(vec!["<pk>".to_string()]),
             "broadcast" | "startBroadcast" if first_type == Some("uint256") => {
                 Some(vec!["<pk>".to_string()])
             }
@@ -1392,6 +1400,8 @@ impl CallTraceDecoder {
             "sign"
             | "signCompact"
             | "signP256"
+            | "signMlDsa65"
+            | "signSlhDsa128s"
             | "signKeychain"
             | "signKeychainAdmin"
             | "signConfigurableAccount"
@@ -2765,7 +2775,9 @@ mod tests {
             ("deriveKey(string,uint32,string)", vec![], Some(vec!["<pk>".to_string()])),
             ("deriveKey(string,string,uint32,string)", vec![], Some(vec!["<pk>".to_string()])),
             ("publicKeyEd25519(bytes32)", vec![], Some(vec!["<pk>".to_string()])),
+            ("publicKeyMlDsa65(uint256)", vec![], Some(vec!["<pk>".to_string()])),
             ("publicKeyP256(uint256)", vec![], Some(vec!["<pk>".to_string()])),
+            ("publicKeySlhDsa128s(bytes)", vec![], Some(vec!["<pk>".to_string()])),
             ("rememberKey(uint256)", vec![], Some(vec!["<pk>".to_string()])),
             ("rememberKeys(string,string,uint32)", vec![], Some(vec!["<pk>".to_string()])),
             ("rememberKeys(string,string,string,uint32)", vec![], Some(vec!["<pk>".to_string()])),

@@ -181,22 +181,6 @@ fn seaport_order(chain_id: &str) -> TypedData {
     serde_json::from_value(json).unwrap()
 }
 
-// <https://github.com/foundry-rs/foundry/issues/2458>
-#[tokio::test(flavor = "multi_thread")]
-async fn can_sign_typed_data_os() {
-    let (api, _handle) = spawn(NodeConfig::test()).await;
-    let typed_data = seaport_order("1");
-    let signature = api
-        .sign_typed_data_v4(address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"), &typed_data)
-        .await
-        .unwrap();
-
-    assert_eq!(
-      signature,
-      "0xedb0fa55ac67e3ca52b6bd6ee3576b193731adc2aff42151f67826932fa9f6191261ebdecc2c650204ff7625752b033293fb67ef5cfca78e16de359200040b761b".to_string()
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn can_sign_transaction() {
     let (api, handle) = spawn(NodeConfig::test()).await;
@@ -224,44 +208,44 @@ async fn can_sign_transaction() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn rejects_different_chain_id() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap().with_chain_id(Some(1));
-    let provider = http_provider_with_signer(&handle.http_endpoint(), EthereumWallet::from(wallet));
-
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
-    let tx = WithOtherFields::new(tx);
-    let res = provider.send_transaction(tx).await;
-    let err = res.unwrap_err();
-    assert!(err.to_string().contains("does not match the signer's"), "{}", err.to_string());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn rejects_invalid_chain_id() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let wallet = wallet.with_chain_id(Some(99u64));
-    let provider = http_provider_with_signer(&handle.http_endpoint(), EthereumWallet::from(wallet));
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100u64));
-    let tx = WithOtherFields::new(tx);
-    let res = provider.send_transaction(tx).await;
-    let _err = res.unwrap_err();
-}
-
+// <https://github.com/foundry-rs/foundry/issues/2458>
 // <https://github.com/foundry-rs/foundry/issues/3409>
 #[tokio::test(flavor = "multi_thread")]
 async fn can_sign_typed_seaport_data() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
+    for (chain_id, expected) in [
+        (
+            "1",
+            "0xedb0fa55ac67e3ca52b6bd6ee3576b193731adc2aff42151f67826932fa9f6191261ebdecc2c650204ff7625752b033293fb67ef5cfca78e16de359200040b761b",
+        ),
+        (
+            "137",
+            "0xed9afe7f377155ee3a42b25b696d79b55d441aeac7790b97a51b54ad0569b9665ea30bf8e8df12d6ee801c4dcb85ecfb8b23a6f7ae166d5af9acac9befb905451c",
+        ),
+    ] {
+        let signature = api
+            .sign_typed_data_v4(
+                address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
+                &seaport_order(chain_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(signature, expected, "chain id {chain_id}");
+    }
+}
 
-    let typed_data = seaport_order("137");
-    let signature = api
-        .sign_typed_data_v4(address!("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"), &typed_data)
-        .await
-        .unwrap();
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_different_chain_id() {
+    for (chain_id, expected_error) in [(1u64, Some("does not match the signer's")), (99, None)] {
+        let (_api, handle) = spawn(NodeConfig::test()).await;
+        let wallet = handle.dev_wallets().next().unwrap().with_chain_id(Some(chain_id));
+        let provider =
+            http_provider_with_signer(&handle.http_endpoint(), EthereumWallet::from(wallet));
 
-    assert_eq!(
-    signature,
-    "0xed9afe7f377155ee3a42b25b696d79b55d441aeac7790b97a51b54ad0569b9665ea30bf8e8df12d6ee801c4dcb85ecfb8b23a6f7ae166d5af9acac9befb905451c".to_string()
-  );
+        let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
+        let err = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap_err();
+        if let Some(expected_error) = expected_error {
+            assert!(err.to_string().contains(expected_error), "chain id {chain_id}: {err}");
+        }
+    }
 }

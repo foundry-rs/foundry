@@ -50,11 +50,7 @@ where
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<EthSubscriptionResponse>> {
         loop {
             if let Some(log) = self.queued.pop_front() {
-                let params = EthSubscriptionParams {
-                    subscription: self.id.clone(),
-                    result: to_rpc_result(log),
-                };
-                return Poll::Ready(Some(EthSubscriptionResponse::new(params)));
+                return Poll::Ready(Some(subscription_response(&self.id, to_rpc_result(log))));
             }
 
             let Poll::Ready(notification) = self.blocks.poll_next_unpin(cx) else {
@@ -149,6 +145,11 @@ pub struct EthSubscriptionParams {
     result: ResponseResult,
 }
 
+/// Returns the `eth_subscription` event of the subscription `id` carrying `result`.
+fn subscription_response(id: &SubscriptionId, result: ResponseResult) -> EthSubscriptionResponse {
+    EthSubscriptionResponse::new(EthSubscriptionParams { subscription: id.clone(), result })
+}
+
 /// Represents an ethereum Websocket subscription
 pub enum EthSubscription<N: Network> {
     Logs(Box<LogsSubscription<N>>),
@@ -193,11 +194,10 @@ where
                         if let Some(block) = notification.as_new_block()
                             && let Some(block) = storage.eth_block(block.hash)
                         {
-                            let params = EthSubscriptionParams {
-                                subscription: id.clone(),
-                                result: to_rpc_result(block),
-                            };
-                            return Poll::Ready(Some(EthSubscriptionResponse::new(params)));
+                            return Poll::Ready(Some(subscription_response(
+                                id,
+                                to_rpc_result(block),
+                            )));
                         }
                     } else {
                         return Poll::Ready(None);
@@ -207,33 +207,23 @@ where
             Self::PendingTransactions(tx, id) => {
                 let res = ready!(tx.poll_next_unpin(cx))
                     .map(SubscriptionResult::<Transaction>::TransactionHash)
-                    .map(to_rpc_result)
-                    .map(|result| {
-                        let params = EthSubscriptionParams { subscription: id.clone(), result };
-                        EthSubscriptionResponse::new(params)
-                    });
+                    .map(|hash| subscription_response(id, to_rpc_result(hash)));
                 Poll::Ready(res)
             }
             Self::FullPendingTransactions(tx, id) => {
-                let res = ready!(tx.poll_recv(cx)).map(to_rpc_result).map(|result| {
-                    let params = EthSubscriptionParams { subscription: id.clone(), result };
-                    EthSubscriptionResponse::new(params)
-                });
+                let res =
+                    ready!(tx.poll_recv(cx)).map(|tx| subscription_response(id, to_rpc_result(tx)));
                 Poll::Ready(res)
             }
             Self::Syncing(id) => {
                 if let Some(id) = id.take() {
-                    let params =
-                        EthSubscriptionParams { subscription: id, result: to_rpc_result(false) };
-                    return Poll::Ready(Some(EthSubscriptionResponse::new(params)));
+                    return Poll::Ready(Some(subscription_response(&id, to_rpc_result(false))));
                 }
                 Poll::Pending
             }
             Self::TransactionReceipts(receipts, id) => {
-                let res = ready!(receipts.poll_recv(cx)).map(to_rpc_result).map(|result| {
-                    let params = EthSubscriptionParams { subscription: id.clone(), result };
-                    EthSubscriptionResponse::new(params)
-                });
+                let res = ready!(receipts.poll_recv(cx))
+                    .map(|receipts| subscription_response(id, to_rpc_result(receipts)));
                 Poll::Ready(res)
             }
             Self::TempoConsensus(events, id) => {
@@ -277,14 +267,10 @@ impl<N: Network> Stream for EthSubscription<N>
 where
     N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
 {
-    type Item = serde_json::Value;
+    type Item = EthSubscriptionResponse;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let pin = self.get_mut();
-        match ready!(pin.poll_response(cx)) {
-            None => Poll::Ready(None),
-            Some(res) => Poll::Ready(Some(serde_json::to_value(res).expect("can't fail;"))),
-        }
+        self.get_mut().poll_response(cx)
     }
 }
 
@@ -406,7 +392,10 @@ mod tests {
             })
         };
         let response = timeout(Duration::from_secs(1), subscription.next()).await.unwrap().unwrap();
-        assert_eq!(response, expected_response(latest.as_ref().unwrap()));
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            expected_response(latest.as_ref().unwrap())
+        );
         let mut next = subscription.next();
         assert!(futures::poll!(&mut next).is_pending());
 
@@ -416,7 +405,7 @@ mod tests {
         events.send(event.clone()).unwrap();
 
         let response = timeout(Duration::from_secs(1), next).await.unwrap().unwrap();
-        assert_eq!(response, expected_response(&event));
+        assert_eq!(serde_json::to_value(response).unwrap(), expected_response(&event));
         drop(subscription);
         assert_eq!(events.receiver_count(), 0);
 

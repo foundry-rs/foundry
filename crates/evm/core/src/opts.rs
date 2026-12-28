@@ -2,7 +2,7 @@ use crate::{
     constants::DEFAULT_CREATE2_DEPLOYER,
     evm::{
         EvmEnv, EvmEnvFor, EvmFactoryFor, FoundryEvmFactory, FoundryEvmNetwork, SpecFor, SpecOf,
-        TransactionRequestFor, TypesFor,
+        TransactionRequestFor, TypesFor, UNCAPPED_TX_GAS_LIMIT, enforced_tx_gas_limit_cap,
     },
     fork::{CreateFork, Fork},
     utils::{apply_chain_and_block_specific_env_changes_for_chain, block_env_from_header},
@@ -123,6 +123,11 @@ pub struct EvmOpts {
     /// Optional warning shared by all tests in a run that set a nonzero native balance.
     #[serde(skip)]
     pub deal_warning: Option<(&'static str, Arc<Once>)>,
+
+    /// Fail tests that retain a successful call, creation or self-destruct with nonzero native
+    /// value.
+    #[serde(skip)]
+    pub deny_native_value: bool,
 
     /// The address which will be executing all tests.
     pub sender: Address,
@@ -356,6 +361,7 @@ impl Default for EvmOpts {
             initial_balance: U256::default(),
             initial_balance_is_default: false,
             deal_warning: None,
+            deny_native_value: false,
             sender: Address::default(),
             ffi: false,
             no_network: false,
@@ -1227,7 +1233,9 @@ impl EvmOpts {
         // By default do not enforce transaction gas limits imposed by Osaka (EIP-7825) and
         // Amsterdam (EIP-8037).
         // Users can opt-in to enable these limits by setting `enable_tx_gas_limit` to true.
-        if !self.enable_tx_gas_limit {
+        if self.enable_tx_gas_limit {
+            version.tx_gas_limit_cap = enforced_tx_gas_limit_cap(&version);
+        } else {
             version.tx_gas_limit_cap = u64::MAX;
             version.tx_total_gas_cap = u64::MAX;
         }
@@ -1283,7 +1291,9 @@ impl EvmOpts {
 
     /// Returns the gas limit to use
     pub fn gas_limit(&self) -> u64 {
-        self.env.block_gas_limit.unwrap_or(self.env.gas_limit).0
+        let gas_limit = self.env.block_gas_limit.unwrap_or(self.env.gas_limit).0;
+        // Keep a "max" gas limit valid under specs without a cap when caps are enforced.
+        if self.enable_tx_gas_limit { gas_limit.min(UNCAPPED_TX_GAS_LIMIT) } else { gas_limit }
     }
 
     /// Returns the available compute units per second, which will be
@@ -1518,9 +1528,11 @@ mod tests {
     use super::*;
     use crate::evm::EthEvmNetwork;
     use alloy_chains::NamedChain;
+    use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
     use alloy_primitives::bytes;
     use alloy_rpc_types::TransactionRequest;
     use alloy_serde::WithOtherFields;
+    use evm2::SpecId;
     use foundry_evm_hardforks::EthereumHardfork;
     use foundry_test_utils::rpc::{
         spawn_rpc_proxy_internal_error_after, spawn_rpc_proxy_method_not_found_before,
@@ -1534,6 +1546,8 @@ mod tests {
     use crate::evm::MonadEvmNetwork;
     #[cfg(feature = "optimism")]
     use crate::evm::OpEvmNetwork;
+    #[cfg(feature = "optimism")]
+    use op_evm2::OpSpecId;
 
     fn resolved_context(block_number: BlockNumber) -> ForkContext {
         ForkContext {
@@ -2881,5 +2895,63 @@ mod tests {
                 .contains("changed after its block and execution context were resolved"),
             "{error}"
         );
+    }
+
+    /// Returns the EIP-7825 cap of `opts`' local environment after each spec change in `specs`.
+    fn tx_gas_limit_caps<FEN: FoundryEvmNetwork>(
+        opts: &EvmOpts,
+        specs: impl IntoIterator<Item = SpecFor<FEN>>,
+    ) -> Vec<u64> {
+        let mut env = opts.local_evm_env::<FEN>();
+        specs
+            .into_iter()
+            .map(|spec| {
+                env = EvmFactoryFor::<FEN>::default().env_with_spec(env, spec);
+                env.version.tx_gas_limit_cap
+            })
+            .collect()
+    }
+
+    #[test]
+    fn enforced_tx_gas_limit_cap_follows_spec_changes() {
+        let specs = [SpecId::PRAGUE, SpecId::OSAKA, SpecId::CANCUN, SpecId::AMSTERDAM];
+        let mut opts = EvmOpts::default();
+        assert_eq!(tx_gas_limit_caps::<EthEvmNetwork>(&opts, specs), [u64::MAX; 4]);
+
+        opts.enable_tx_gas_limit = true;
+        assert_eq!(
+            tx_gas_limit_caps::<EthEvmNetwork>(&opts, specs),
+            [
+                UNCAPPED_TX_GAS_LIMIT,
+                MAX_TX_GAS_LIMIT_OSAKA,
+                UNCAPPED_TX_GAS_LIMIT,
+                MAX_TX_GAS_LIMIT_OSAKA
+            ]
+        );
+
+        // A "max" gas limit stays valid under specs without a cap.
+        opts.env.gas_limit = u64::MAX.into();
+        assert_eq!(opts.gas_limit(), UNCAPPED_TX_GAS_LIMIT);
+    }
+
+    #[test]
+    #[cfg(feature = "optimism")]
+    fn enforced_tx_gas_limit_cap_applies_to_karst() {
+        // The default OP spec, which the environment is built with, has no cap.
+        let specs = [OpSpecId::KARST, OpSpecId::JOVIAN, OpSpecId::KARST];
+        let mut opts = EvmOpts::default();
+        assert_eq!(tx_gas_limit_caps::<OpEvmNetwork>(&opts, specs), [u64::MAX; 3]);
+
+        opts.enable_tx_gas_limit = true;
+        assert_eq!(
+            tx_gas_limit_caps::<OpEvmNetwork>(&opts, specs),
+            [MAX_TX_GAS_LIMIT_OSAKA, UNCAPPED_TX_GAS_LIMIT, MAX_TX_GAS_LIMIT_OSAKA]
+        );
+
+        // Lifting the cap of such an environment, as `cast call --trace` does, still holds.
+        let mut env = opts.local_evm_env::<OpEvmNetwork>();
+        env.version.tx_gas_limit_cap = u64::MAX;
+        let env = EvmFactoryFor::<OpEvmNetwork>::default().env_with_spec(env, specs[0]);
+        assert_eq!(env.version.tx_gas_limit_cap, u64::MAX);
     }
 }

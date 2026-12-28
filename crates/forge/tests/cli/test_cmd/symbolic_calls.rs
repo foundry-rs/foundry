@@ -1,4 +1,7 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, symbolic_contract};
+use super::symbolic_helpers::{
+    assert_symbolic, assert_symbolic_witness, symbolic_contract, symbolic_test,
+};
+use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 /// Asserts that none of `reasons`, unsupported-feature messages, appear in `stdout`.
@@ -574,11 +577,22 @@ contract SymbolicExternalCall {
         r#"
 import {Helper} from "./SymbolicExternalCall.t.sol";
 
+contract CalldataWord {
+    fallback() external {
+        assembly {
+            calldatacopy(0, 0, 32)
+            return(0, 32)
+        }
+    }
+}
+
 contract SymbolicLowLevelCall {
     Helper helper;
+    CalldataWord calldataWord;
 
     function setUp() public {
         helper = new Helper();
+        calldataWord = new CalldataWord();
     }
 
     function checkLowLevel(uint256 x) public {
@@ -587,6 +601,17 @@ contract SymbolicLowLevelCall {
         require(ok);
         uint256 value = abi.decode(ret, (uint256));
         assert(value != 7);
+    }
+
+    // The callee gets the first 4 bytes of `x` and reads zeros past them.
+    function checkShortCalldata(uint256 x) public {
+        (, bytes memory ret) = address(calldataWord).call(msg.data[4:8]);
+        assert(abi.decode(ret, (uint256)) == (x >> 224) << 224);
+    }
+
+    function checkShortCalldataIsWholeWord(uint256 x) public {
+        (, bytes memory ret) = address(calldataWord).call(msg.data[4:8]);
+        assert(abi.decode(ret, (uint256)) == x);
     }
 }
 "#,
@@ -890,9 +915,11 @@ Ran 1 test for test/SymbolicExternalCall.t.sol:SymbolicExternalCall
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExternal(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test for test/SymbolicLowLevelCall.t.sol:SymbolicLowLevelCall
+Ran 3 tests for test/SymbolicLowLevelCall.t.sol:SymbolicLowLevelCall
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLowLevel(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkShortCalldata(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkShortCalldataIsWholeWord(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicSelectorBackdoor.t.sol:SymbolicSelectorBackdoor
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoBackdoor(bytes4,uint256) ([METRICS])
@@ -913,8 +940,8 @@ Ran 2 tests for test/SymbolicTargetFailureState.t.sol:SymbolicTargetFailureState
 Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicTargetDefaultOff.t.sol:SymbolicTargetDefaultOff
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkTarget(address) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkTarget(address) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 6 tests for test/SymbolicSvmCreateCalldata.t.sol:SymbolicSvmCreateCalldata
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataAddressNoBackdoor() ([METRICS])
@@ -2217,7 +2244,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicNestedPathCount.t.sol:SymbolicNestedPathCount
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkProxiedBranches(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (2)] checkProxiedBranches(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
@@ -2245,4 +2272,425 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     .get_output()
     .stdout_lossy();
     assert!(stdout.contains("(paths: 1,"), "{stdout}");
+}
+
+// With `symbolic_call_targets`, a symbolic CALL target may name a known account without code, such
+// as one `vm.deal` funded: a call that sends value credits that account, and a call that sends none
+// leaves its balance visible through the target. With more such accounts than the cap, a target
+// that can only be a contract, that names none or few of them, or that the solver fixes, still
+// runs, with or without symbolic targets.
+#[forgetest_init]
+fn symbolic_call_target_keeps_known_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCallKnownAccounts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicCallKnownAccounts is Test {
+    address constant ALICE = address(0xA11CE);
+
+    function setUp() public {
+        vm.deal(address(this), 100);
+        vm.deal(ALICE, 2 ** 95);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkValueCallToDealtAccount(address to) public {
+        assumeEmptyAccount(to);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance < 2 ** 90);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkZeroValueCallToDealtAccount(address to) public {
+        assumeEmptyAccount(to);
+        (bool ok,) = to.call("");
+        assert(ok);
+        assert(to.balance < 2 ** 90);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkValueCallCreditsTarget(address to, uint256 value) public {
+        assumeEmptyAccount(to);
+        value %= 50;
+        uint256 before = to.balance;
+        (bool ok,) = to.call{value: value}("");
+        assert(ok);
+        assert(to.balance == before + value);
+    }
+
+    function assumeEmptyAccount(address to) internal view {
+        vm.assume(to != address(this) && to != address(vm) && to != CONSOLE);
+        vm.assume(uint160(to) > 0x1000 && to.code.length == 0);
+    }
+}
+
+contract KnownAccountsReceiver {
+    receive() external payable {}
+}
+
+contract SymbolicCallManyKnownAccounts is Test {
+    KnownAccountsReceiver first;
+    KnownAccountsReceiver second;
+
+    function setUp() public {
+        vm.deal(address(this), 100);
+        for (uint160 i = 0; i < 40; i++) {
+            vm.deal(address(0x10000 + i), 1);
+        }
+        first = new KnownAccountsReceiver();
+        second = new KnownAccountsReceiver();
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkContractTarget(bool useFirst) public {
+        address to = useFirst ? address(first) : address(second);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance == 1);
+    }
+
+    function checkCodeTarget(address to) public {
+        callCodeTarget(to);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkCodeTargetWithSymbolicTargets(address to) public {
+        callCodeTarget(to);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTargetAwayFromKnownAccounts(address to) public {
+        vm.assume(uint160(to) >= 0x20000 && uint160(to) <= type(uint64).max);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok && address(this).balance == 99);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTargetAboveDealtAccounts(address to) public {
+        vm.assume(uint160(to) > 0x200000 && to != address(this) && to != CONSOLE);
+        vm.assume(to.code.length == 0);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSolverFixedTarget(address to) public {
+        vm.assume(uint160(to) >= 0x10005 && uint160(to) <= 0x10005);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance == 2);
+    }
+
+    function callCodeTarget(address to) internal {
+        vm.assume(to.code.length > 0 && to != address(this) && to != address(vm));
+        (bool ok,) = to.call{value: 1}("");
+        assert(address(this).balance == (ok ? 99 : 100));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicCall(Known|ManyKnown)Accounts$")))
+        .failure()
+        .stdout_eq(
+            str![[r#"
+...
+[PASS] checkValueCallCreditsTarget(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValueCallToDealtAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkZeroValueCallToDealtAccount(address) ([METRICS])
+...
+[PASS] checkCodeTarget(address) ([METRICS])
+[PASS] checkCodeTargetWithSymbolicTargets(address) ([METRICS])
+[PASS] checkContractTarget(bool) ([METRICS])
+[PASS] checkSolverFixedTarget(address) ([METRICS])
+[PASS] checkTargetAboveDealtAccounts(address) ([METRICS])
+[PASS] checkTargetAwayFromKnownAccounts(address) ([METRICS])
+...
+"#]]
+            .unordered(),
+        );
+}
+
+// A symbolic CALL or STATICCALL target may name Forge's console, which reverts a call it cannot
+// decode whatever code its address has, and is then the call's reverter. DELEGATECALL runs the
+// console's empty code. The selector alone, or the size of the input, can decide that the console
+// cannot decode a call with symbolic arguments.
+#[forgetest_init]
+fn symbolic_call_target_may_be_the_console(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicConsoleTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
+
+contract Caller {
+    function callBack() external returns (bool ok) {
+        (ok,) = msg.sender.call("");
+    }
+
+    function callThenRevert(address to) external {
+        (bool ok,) = to.call("");
+        assert(!ok);
+        revert("late");
+    }
+}
+
+contract SymbolicConsoleTarget is Test {
+    Caller caller;
+
+    function setUp() public {
+        caller = new Caller();
+    }
+
+    function checkPrankedSender(address sender) public {
+        assumeEmptyAccount(sender);
+        vm.prank(sender);
+        assert(caller.callBack());
+    }
+
+    /// forge-config: default.isolate = false
+    function checkLazyPrankedSender(address sender) public {
+        assumeEmptyAccount(sender);
+        vm.prank(sender);
+        assert(caller.callBack());
+    }
+
+    function checkOtherPrankedSender(address sender) public {
+        assumeEmptyAccount(sender);
+        assumeNotForgeAddress(sender);
+        vm.prank(sender);
+        assert(caller.callBack());
+    }
+
+    function checkEtchedTarget(address target) public {
+        assumeEmptyAccount(target);
+        vm.etch(target, hex"00");
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkStaticTarget(address target) public view {
+        assumeEmptyAccount(target);
+        (bool ok,) = target.staticcall("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkDelegateTarget(address target) public {
+        assumeEmptyAccount(target);
+        (bool ok,) = target.delegatecall("");
+        assert(ok);
+    }
+
+    // No hash is assumed to name the console.
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkHashTarget(bytes32 input) public {
+        address target = address(uint160(uint256(keccak256(abi.encode(input)))));
+        assumeEmptyAccount(target);
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+
+    // The filter names the caller, but the console reverted first.
+    function checkReverter() public {
+        vm.assumeNoRevert(
+            VmSafe.PotentialRevert({
+                reverter: address(caller),
+                partialMatch: false,
+                revertData: abi.encodeWithSignature("Error(string)", "late")
+            })
+        );
+        (, bytes memory err) = address(caller).call(abi.encodeCall(Caller.callThenRevert, (CONSOLE)));
+        assert(keccak256(err) == keccak256("FOUNDRY::ASSUME"));
+    }
+
+    function checkUnknownSelector(uint256 argument) public {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSelector(0x12345678, argument));
+        assert(ok);
+    }
+
+    function checkShortArgument(uint8 argument) public {
+        (bool ok,) = CONSOLE.call(abi.encodePacked(bytes4(keccak256("log(uint256)")), argument));
+        assert(ok);
+    }
+
+    function checkSymbolicSelector(bytes4 selector) public {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSelector(selector, 1));
+        assert(ok);
+    }
+
+    // `log(uint256)` succeeds.
+    function checkSymbolicSelectorReverts(bytes4 selector) public {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSelector(selector, 1));
+        assert(!ok);
+    }
+
+    // `log(uint256)` needs all 36 bytes.
+    function checkSymbolicSize(uint8 size) public {
+        vm.assume(size >= 4 && size <= 36);
+        bytes memory data = abi.encodeWithSignature("log(uint256)", 1);
+        assembly {
+            mstore(data, size)
+        }
+        (bool ok,) = CONSOLE.call(data);
+        assert(ok);
+    }
+
+    // `log(string)` needs all 100 bytes of a short string.
+    function checkSymbolicSizeOfString(uint8 size, bytes3 text) public {
+        vm.assume(size >= 36 && size < 100);
+        bytes memory data = abi.encodeWithSignature("log(string)", string(abi.encodePacked(text)));
+        assembly {
+            mstore(data, size)
+        }
+        (bool ok,) = CONSOLE.call(data);
+        assert(ok);
+    }
+
+    function assumeEmptyAccount(address account) internal view {
+        vm.assume(uint160(account) > 0x1000 && account.code.length == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicConsoleTarget$"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 14 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
+[PASS] checkDelegateTarget(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkEtchedTarget(address) ([METRICS])
+[PASS] checkHashTarget(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkLazyPrankedSender(address) ([METRICS])
+[PASS] checkOtherPrankedSender(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkPrankedSender(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkReverter() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkShortArgument(uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkStaticTarget(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSelector(bytes4) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic console selector] checkSymbolicSelectorReverts(bytes4) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSize(uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSizeOfString(uint8,bytes3) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkUnknownSelector(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 11 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
+}
+
+// Without a fork, a symbolic CALL target that is no account the run knows is an empty account,
+// unless it may be ArbSys on an Arbitrum chain. The run stays incomplete where the call sends it
+// value, which a balance read at a concrete address would miss, and where an expected call or a
+// mock may apply to it.
+#[forgetest_init]
+async fn symbolic_call_target_may_be_an_unknown_account(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnknownTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Registry {
+    mapping(address => bool) public pinged;
+
+    function ping(address account) external returns (bool ok) {
+        (ok,) = account.call("");
+        pinged[account] = ok;
+    }
+}
+
+contract Answer {
+    fallback() external {
+        assembly {
+            return(0, 32)
+        }
+    }
+}
+
+contract SymbolicUnknownTarget is Test {
+    Registry registry = new Registry();
+    Answer answer = new Answer();
+
+    function checkRegistry(address target) public {
+        bool ok = registry.ping(target);
+        assert(registry.pinged(target) == ok);
+    }
+
+    // Some precompiles fail on empty input.
+    function checkCodelessTargetAccepts(address target) public {
+        vm.assume(target.code.length == 0 && target != CONSOLE);
+        assert(registry.ping(target));
+    }
+
+    function checkUnknownAccountAccepts(address target) public {
+        assumeUnknownAccount(target);
+        assert(registry.ping(target));
+    }
+
+    // `ArbSys.arbBlockNumber()` at 0x64.
+    function checkArbitrum(address target) public {
+        vm.chainId(42161);
+        vm.assume(target == address(0x64) || target == address(0xBEEF));
+        (, bytes memory ret) = target.call(hex"a3b1b31d");
+        assert(ret.length == 0);
+    }
+
+    // The target may be 0xBEEF.
+    function checkValue(address target) public {
+        assumeUnknownAccount(target);
+        (bool ok,) = target.call{value: 1}("");
+        assert(!ok || address(0xBEEF).balance == 0);
+    }
+
+    // A call to a known account, such as the sender, would count.
+    function checkExpectedCall(address target) public {
+        vm.assume(target == address(0xBEEF) || target == address(0xCAFE));
+        vm.expectCall(target, "", 0);
+        registry.ping(target);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkMockedFunction(address target) public {
+        assumeUnknownAccount(target);
+        vm.mockFunction(address(0xBEEF), address(answer), hex"01020304");
+        (, bytes memory ret) = target.call(hex"01020304");
+        assert(ret.length == 0);
+    }
+
+    function assumeUnknownAccount(address account) internal view {
+        vm.assume(uint160(account) > 0x1000 && account.code.length == 0 && account != CONSOLE);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicUnknownTarget$"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 7 tests for test/SymbolicUnknownTarget.t.sol:SymbolicUnknownTarget
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkArbitrum(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000009]] checkCodelessTargetAccepts(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkExpectedCall(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkMockedFunction(address) ([METRICS])
+[PASS] checkRegistry(address) ([METRICS])
+[PASS] checkUnknownAccountAccepts(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkValue(address) ([METRICS])
+Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.forge_fuse().args(symbolic_test("checkRegistry")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkRegistry(address) [..]([METRICS])
+...
+"#]]);
 }

@@ -1494,8 +1494,8 @@ contract SymbolicEqualKeys {
         assert(x == y);
     }
 
-    // Each refinement round is a solver query: the proof needs two, so a budget of four stops it.
-    /// forge-config: default.symbolic.max_solver_queries = 4
+    // Each refinement round is a solver query: the proof needs two, so a budget of three stops it.
+    /// forge-config: default.symbolic.max_solver_queries = 3
     function checkIndirectEqualKeysQueryBudget(uint256 a, uint256 b) public view {
         checkIndirectEqualKeys(a, b);
     }
@@ -1532,7 +1532,7 @@ Ran 10 tests for test/SymbolicEqualKeys.t.sol:SymbolicEqualKeys
 [PASS] checkConstantVsSymbolicKey(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkDistinctKeysReplay(uint256,uint256) ([METRICS])
 [PASS] checkIndirectEqualKeys(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (4)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (3)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertToState(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertedCall(uint256,uint256) ([METRICS])
 [PASS] checkSenderKey(uint256,uint256) ([METRICS])
@@ -2134,7 +2134,7 @@ Encountered 3 failing tests in test/SymbolicSLoadUnwrittenMapping.t.sol:Symbolic
 
 Encountered a total of 3 failing tests, 1 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 3 failed tests
+Tip: Run `forge test --symbolic --rerun` to retry only the 3 failed tests
 
 "#]]);
 }
@@ -3131,6 +3131,11 @@ contract Box {
     function set(uint256 value) external {
         val = value;
     }
+
+    // Not `view`, so that a call is a transaction of its own under `isolate`.
+    function read() external returns (uint256) {
+        return val;
+    }
 }
 
 contract SymbolicStorageReplay {
@@ -3142,6 +3147,7 @@ contract SymbolicStorageReplay {
     Box readBox;
     uint256 seen;
     Box loadBox;
+    Box clearedBox;
     Box copySource;
     Box copyTarget;
 
@@ -3160,6 +3166,9 @@ contract SymbolicStorageReplay {
         loadBox = new Box();
         loadBox.set(5);
         vm.setArbitraryStorage(address(loadBox), true);
+
+        clearedBox = new Box();
+        vm.setArbitraryStorage(address(clearedBox), false);
 
         copySource = new Box();
         copyTarget = new Box();
@@ -3188,6 +3197,12 @@ contract SymbolicStorageReplay {
     // `vm.load` keeps a nonzero slot of arbitrary storage, so the assertion cannot fail.
     function checkLoad() public view {
         assert(uint256(vm.load(address(loadBox), bytes32(0))) == 5);
+    }
+
+    // Forge draws a value again in the transaction after the one that left the slot at zero.
+    function checkClearedSlot() public {
+        clearedBox.set(0);
+        assert(clearedBox.read() == 0);
     }
 
     // Both reads use one slot, so they cannot take the values the assertion needs.
@@ -3237,6 +3252,7 @@ contract SymbolicStorageReplay {
     assert_symbolic_witness(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
 ...
 [PASS] checkAliased(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkClearedSlot() ([METRICS])
 [PASS] checkCopyAfterSourceKeys(uint256,uint256) ([METRICS])
 [PASS] checkCopyCrossKey(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCopyWriteBack() ([METRICS])
@@ -3259,7 +3275,370 @@ contract SymbolicStorageReplay {
 ...
 "#]],
     );
-    assert_eq!(replayed, 3);
+    assert_eq!(replayed, 4);
+}
+
+// `vm.setArbitraryStorage` in a test marks storage from there on, as in Forge: slots that the test
+// wrote before keep their values without `overwrite`, and a revert or a restored snapshot does not
+// undo the mark. Where Forge may draw again for a slot that already has a value, the run is
+// incomplete.
+#[forgetest_init]
+fn symbolic_arbitrary_storage_marked_in_test(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageMark.t.sol",
+        r#"
+interface Vm {
+    function computeCreateAddress(address deployer, uint256 nonce) external pure returns (address);
+    function cool(address target) external;
+    function getNonce(address account) external view returns (uint64);
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function revertToState(uint256 id) external returns (bool);
+    function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
+    function snapshotState() external returns (uint256);
+    function store(address target, bytes32 slot, bytes32 value) external;
+    function warmSlot(address target, bytes32 slot) external;
+}
+
+interface Svm {
+    function enableSymbolicStorage(address target) external;
+}
+
+contract Counter {
+    uint256 public count;
+    mapping(address => uint256) public balances;
+    uint256 public limit = 5;
+
+    function set(uint256 value) external {
+        count = value;
+    }
+
+    function setLimit(uint256 value) external {
+        limit = value;
+    }
+
+    // Not `view`, so that a call is a transaction of its own under `isolate`.
+    function read() external returns (uint256) {
+        return count;
+    }
+
+    function readLimit() external returns (uint256) {
+        return limit;
+    }
+
+    function setAndRead(uint256 value) external returns (uint256) {
+        count = value;
+        return count;
+    }
+}
+
+abstract contract SymbolicStorageMark {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    Counter counter;
+
+    function setUp() public {
+        counter = new Counter();
+    }
+
+    function markAndRevert(bool overwrite) external {
+        vm.setArbitraryStorage(address(counter), overwrite);
+        revert();
+    }
+}
+
+contract SymbolicStorageMarkFail is SymbolicStorageMark {
+    function checkValue() public {
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() != 7);
+    }
+
+    function checkMappingValue(address who) public {
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.balances(who) != 7);
+    }
+
+    function checkOverwrittenValue() public {
+        counter.set(5);
+        vm.setArbitraryStorage(address(counter), true);
+        assert(counter.count() != 7);
+    }
+
+    // The mark in the call that reverts also lets `count` be drawn over the stored value.
+    function checkOverwrittenStore() public {
+        vm.store(address(counter), 0, bytes32(uint256(5)));
+        try this.markAndRevert(true) {} catch {}
+        assert(counter.count() != 7);
+    }
+
+    function checkLaterContract() public {
+        address later = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        vm.setArbitraryStorage(later);
+        counter = new Counter();
+        assert(address(counter) == later);
+        assert(counter.count() != 7);
+    }
+
+    function checkMarkSurvivesRevert() public {
+        try this.markAndRevert(false) {} catch {}
+        assert(counter.count() == 0);
+    }
+
+    function checkMarkSurvivesSnapshot() public {
+        uint256 id = vm.snapshotState();
+        vm.setArbitraryStorage(address(counter));
+        vm.revertToState(id);
+        assert(counter.count() == 0);
+    }
+
+    // A later transaction finds the slot cold, so Forge draws again where the write left zero.
+    function checkEarlierWriteInNextCall(uint256 value) public {
+        counter.set(value);
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.read() == value);
+    }
+
+    function checkEarlierStoreInNextCall(uint256 value) public {
+        vm.store(address(counter), 0, bytes32(value));
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.read() == value);
+    }
+
+    function checkLaterWriteInNextCall(uint256 value) public {
+        vm.setArbitraryStorage(address(counter));
+        counter.set(value);
+        assert(counter.read() == value);
+    }
+
+    function checkClearedSlotInNextCall() public {
+        vm.setArbitraryStorage(address(counter));
+        counter.setLimit(0);
+        assert(counter.readLimit() == 0);
+    }
+}
+
+contract SymbolicStorageMarkPass is SymbolicStorageMark {
+    function checkEarlierWrite(uint256 value) public {
+        counter.set(value);
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() == value);
+    }
+
+    function checkEarlierStore(uint256 value) public {
+        vm.store(address(counter), 0, bytes32(value));
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() == value);
+    }
+
+    function checkLaterWrite(uint256 value) public {
+        vm.setArbitraryStorage(address(counter));
+        counter.set(value);
+        assert(counter.count() == value);
+    }
+
+    function checkOneValuePerSlot(address a, address b) public {
+        vm.setArbitraryStorage(address(counter));
+        if (a == b) assert(counter.balances(a) == counter.balances(b));
+    }
+
+    function checkZeroWriteInOneCall() public {
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.setAndRead(0) == 0);
+    }
+
+    function checkExplicitZeroInNextCall() public {
+        vm.setArbitraryStorage(address(counter));
+        vm.store(address(counter), 0, 0);
+        assert(counter.read() == 0);
+    }
+
+    function checkNextCallKeepsDraw() public {
+        counter.set(0);
+        vm.setArbitraryStorage(address(counter));
+        uint256 value = counter.read();
+        assert(counter.count() == value);
+        assert(counter.read() == value);
+    }
+
+    // Forge draws the value that it cached, also with `overwrite`.
+    function checkNextCallDrawsCachedValue(bool overwrite) public {
+        if (overwrite) vm.setArbitraryStorage(address(counter), true);
+        else vm.setArbitraryStorage(address(counter));
+        uint256 value = counter.read();
+        counter.set(0);
+        assert(counter.count() == 0);
+        assert(counter.read() == value);
+    }
+
+    // Forge does not know the storage that only the SVM helper made arbitrary.
+    function checkSvmStorageKeepsZero() public {
+        Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).enableSymbolicStorage(address(counter));
+        counter.set(0);
+        assert(counter.read() == 0);
+    }
+
+    // `vm.warmSlot` does nothing for a slot that nothing loaded.
+    function checkUnloadedWarmSlot() public {
+        vm.warmSlot(address(counter), 0);
+        vm.setArbitraryStorage(address(counter), true);
+        assert(uint256(vm.load(address(counter), 0)) == counter.count());
+    }
+}
+
+contract SymbolicStorageMarkIncomplete is SymbolicStorageMark {
+    function checkSecondMark() public {
+        vm.setArbitraryStorage(address(counter), true);
+        uint256 value = counter.count();
+        vm.setArbitraryStorage(address(counter), true);
+        assert(counter.count() == value);
+    }
+
+    function checkCooledSlot() public {
+        counter.set(0);
+        vm.cool(address(counter));
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() == 0);
+    }
+
+    function checkReadBefore(address who) public {
+        uint256 value = counter.balances(who);
+        vm.setArbitraryStorage(address(counter), true);
+        assert(counter.balances(who) == value);
+    }
+
+    function checkRevertedReadBefore(address who) public {
+        uint256 value;
+        try this.readAndRevert(who) {} catch (bytes memory data) {
+            value = abi.decode(data, (uint256));
+        }
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.balances(who) == value);
+    }
+
+    // `vm.load` draws nothing for the warm slot, but `count` then does.
+    function checkWarmSlot() public {
+        counter.count();
+        vm.setArbitraryStorage(address(counter), true);
+        uint256 value = uint256(vm.load(address(counter), 0));
+        assert(counter.count() == value);
+    }
+
+    // The slot stays warm when the call reverts, but without the value that the call wrote.
+    function checkWarmSlotAfterRevert() public {
+        counter.count();
+        try this.setMarkAndRevert() {} catch {}
+        uint256 value = uint256(vm.load(address(counter), 0));
+        assert(counter.count() == value);
+    }
+
+    // The slot that an earlier transaction wrote is warm in this one.
+    function checkWarmZeroInNextCall() public {
+        counter.set(0);
+        this.readMarkAndRead();
+    }
+
+    function readMarkAndRead() external {
+        counter.count();
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() == 0);
+    }
+
+    function setMarkAndRevert() external {
+        counter.set(1);
+        vm.setArbitraryStorage(address(counter), true);
+        revert();
+    }
+
+    function checkWarmSlotOfNewContract() public {
+        counter = new Counter();
+        checkWarmSlot();
+    }
+
+    function readAndRevert(address who) external view {
+        uint256 value = counter.balances(who);
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicStorageMarkFail")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 11 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkFail
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkClearedSlotInNextCall() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEarlierStoreInNextCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEarlierWriteInNextCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLaterContract() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLaterWriteInNextCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMappingValue(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMarkSurvivesRevert() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMarkSurvivesSnapshot() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOverwrittenStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOverwrittenValue() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValue() ([METRICS])
+Suite result: FAILED. 0 passed; 11 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    let replayed = replay_artifacts(
+        &prj,
+        &mut cmd,
+        "test_SymbolicStorageMark_t_sol_SymbolicStorageMarkFail",
+        str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] check[..] ([GAS])
+...
+"#]],
+    );
+    assert_eq!(replayed, 11);
+
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicStorageMarkPass")))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 10 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkPass
+[PASS] checkEarlierStore(uint256) ([METRICS])
+[PASS] checkEarlierWrite(uint256) ([METRICS])
+[PASS] checkExplicitZeroInNextCall() ([METRICS])
+[PASS] checkLaterWrite(uint256) ([METRICS])
+[PASS] checkNextCallDrawsCachedValue(bool) ([METRICS])
+[PASS] checkNextCallKeepsDraw() ([METRICS])
+[PASS] checkOneValuePerSlot(address,address) ([METRICS])
+[PASS] checkSvmStorageKeepsZero() ([METRICS])
+[PASS] checkUnloadedWarmSlot() ([METRICS])
+[PASS] checkZeroWriteInOneCall() ([METRICS])
+Suite result: ok. 10 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicStorageMarkIncomplete")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkCooledSlot() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkReadBefore(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkRevertedReadBefore(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary or was read at a symbolic key, or after vm.cool, not modeled] checkSecondMark() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlot() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlotAfterRevert() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkWarmSlotOfNewContract() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that a write may have left at zero not modeled] checkWarmZeroInNextCall() ([METRICS])
+Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // A Solidity test would draw random values after the mark.
+    cmd.forge_fuse()
+        .args(["test", "--symbolic", "--emit-regression", "--mt", "checkValue"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkValue(): a Solidity test cannot choose the values of storage that the test makes arbitrary
+...
+"#]]);
 }
 
 // Two members of a struct in a mapping, `keccak(key, slot)` and `keccak(key', slot) + 1`, do not
@@ -3861,6 +4240,138 @@ Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The search for the preimage of a constant slot does not finish with this many literals. It is
+// only needed next to a symbolic key that may name a nested entry, and never for the slot of
+// OpenZeppelin's `ReentrancyGuard`.
+#[forgetest_init]
+fn symbolic_constant_slots_past_search_budget(prj: _, cmd: _) {
+    add_literals(&prj, "ManyLiterals", 700);
+    prj.add_test(
+        "SymbolicConstantSlots.t.sol",
+        r#"
+contract Vault {
+    mapping(address => uint256) public balances;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    // The namespace root `openzeppelin.storage.ReentrancyGuard`.
+    bytes32 private constant GUARD_SLOT =
+        0x9b779b17422d0df92223018b32b4d1fa46e071723d6817e2486d003becc55f00;
+    bytes32 private constant FEE_SLOT =
+        0x5555555555555555555555555555555555555555555555555555555555555555;
+
+    modifier nonReentrant() {
+        bytes32 slot = GUARD_SLOT;
+        uint256 entered;
+        assembly {
+            entered := sload(slot)
+        }
+        require(entered != 2);
+        assembly {
+            sstore(slot, 2)
+        }
+        _;
+        assembly {
+            sstore(slot, 1)
+        }
+    }
+
+    function deposit(address to, uint256 amount) external nonReentrant {
+        balances[to] = amount;
+    }
+
+    function approve(address owner, address spender, uint256 amount) external nonReentrant {
+        allowance[owner][spender] = amount;
+    }
+
+    function depositWithFee(address to, uint256 amount) external {
+        uint256 fee;
+        bytes32 slot = FEE_SLOT;
+        assembly {
+            sstore(slot, 3)
+        }
+        balances[to] = amount;
+        assembly {
+            fee := sload(slot)
+        }
+        balances[to] -= fee;
+    }
+
+    function approveWithFee(address owner, address spender, uint256 amount) external {
+        uint256 fee;
+        bytes32 slot = FEE_SLOT;
+        assembly {
+            sstore(slot, 3)
+        }
+        allowance[owner][spender] = amount;
+        assembly {
+            fee := sload(slot)
+        }
+        allowance[owner][spender] -= fee;
+    }
+}
+
+interface Vm {
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract SymbolicConstantSlots {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    Vault vault = new Vault();
+
+    function checkGuard(address to, uint256 amount) public {
+        vault.deposit(to, amount);
+        assert(vault.balances(to) == amount);
+    }
+
+    function checkGuardNextToNestedEntry(address owner, address spender, uint256 amount) public {
+        vault.approve(owner, spender, amount);
+        assert(vault.allowance(owner, spender) == amount);
+    }
+
+    function checkOtherConstant(address to, uint256 amount) public {
+        if (amount < 3) return;
+        vault.depositWithFee(to, amount);
+        assert(vault.balances(to) == amount - 3);
+    }
+
+    // The entry may be the constant slot, as far as the unfinished search can tell.
+    function checkOtherConstantNextToNestedEntry(address owner, address spender, uint256 amount) public {
+        if (amount < 3) return;
+        vault.approveWithFee(owner, spender, amount);
+        assert(vault.allowance(owner, spender) == amount - 3);
+    }
+
+    // The search starts in a cheatcode call that forks on its slot and runs again for each slot.
+    function checkOtherConstantBeforeForkedLoad(address owner, address spender, uint256 x) public {
+        Vault created = new Vault();
+        created.depositWithFee(address(this), 3);
+        uint256 slot;
+        assembly {
+            slot := eq(x, 7)
+        }
+        vm.load(address(created), bytes32(slot));
+        assert(created.allowance(owner, spender) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicConstantSlots"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 5 tests for test/SymbolicConstantSlots.t.sol:SymbolicConstantSlots
+[PASS] checkGuard(address,uint256) ([METRICS])
+[PASS] checkGuardNextToNestedEntry(address,address,uint256) ([METRICS])
+[PASS] checkOtherConstant(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot search incomplete] checkOtherConstantBeforeForkedLoad(address,address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot search incomplete] checkOtherConstantNextToNestedEntry(address,address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+}
+
 // A diamond-style root compared with a written three-level mapping is searched against every pair
 // of candidate keys. With a few hundred keys, as an unoptimized ERC721 has, that search completes
 // within the root budget, kept apart from the budget of constant slots, so the diamond entry
@@ -4371,4 +4882,113 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 "#]]
             .unordered(),
         );
+}
+
+// Under zero-init, a symbolic mapping key never names a fixed slot that `setUp` wrote, such as
+// solady's `_OWNER_SLOT`, whose top 128 bits are all ones, or the EIP-1967 implementation slot.
+#[forgetest_init]
+fn symbolic_zero_init_fixed_slots_do_not_alias_mapping_entries(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitFixedSlots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract HighSlotOwner {
+    mapping(address => uint256) public bal;
+
+    constructor() {
+        assembly {
+            sstore(0xffffffffffffffffffffffffffffffffffffffffffffffffffffffff74873927, 1)
+        }
+    }
+
+    function depFor(address who, uint256 a) external {
+        bal[who] += a;
+    }
+}
+
+contract ImplementationSlotOwner {
+    mapping(address => uint256) public bal;
+
+    constructor() {
+        assembly {
+            sstore(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc, 1)
+        }
+    }
+
+    function depFor(address who, uint256 a) external {
+        bal[who] += a;
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitFixedSlots is Test {
+    HighSlotOwner high;
+    ImplementationSlotOwner proxy;
+
+    function setUp() public {
+        high = new HighSlotOwner();
+        proxy = new ImplementationSlotOwner();
+    }
+
+    function checkHighSlot(uint256 a, address who) public {
+        a %= 1e30;
+        high.depFor(who, a);
+        assert(high.bal(who) == a);
+    }
+
+    function checkImplementationSlot(uint256 a, address who) public {
+        a %= 1e30;
+        proxy.depFor(who, a);
+        assert(proxy.bal(who) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicZeroInitFixedSlots"))).success().stdout_eq(
+        str![[r#"
+...
+[PASS] checkHighSlot(uint256,address) ([METRICS])
+[PASS] checkImplementationSlot(uint256,address) ([METRICS])
+...
+"#]]
+        .unordered(),
+    );
+}
+
+// Each entry of the mapping is a choice between all entries written before it, so the conditions
+// and words of its zero check share most of their parts.
+#[forgetest_init]
+fn symbolic_checks_zero_of_entry_after_many_moves(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMappingMoves.t.sol",
+        r#"
+contract SymbolicMappingMoves {
+    mapping(uint256 => uint256) values;
+
+    function checkClearsMovedEntry(
+        uint256[24] calldata to,
+        uint256[24] calldata from,
+        uint256 key
+    ) public {
+        for (uint256 i; i < 24; ++i) {
+            values[to[i]] = values[from[i]];
+        }
+        if (values[key] != 0) {
+            values[key] = 0;
+        }
+        assert(values[key] == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicMappingMoves"))).success().stdout_eq(str![
+        [r#"
+...
+[PASS] checkClearsMovedEntry(uint256[24],uint256[24],uint256) ([METRICS])
+...
+"#]
+    ]);
 }

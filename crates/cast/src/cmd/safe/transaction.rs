@@ -51,6 +51,7 @@ impl SafeSendOpts {
         poll_interval: Option<u64>,
     ) -> Result<SafeSendResult> {
         let Self { rpc, wallet, tx } = self;
+        tempo::ensure_no_pq_key(&tx.tempo, "`cast safe create` or `cast safe execute`")?;
         let config = rpc.load_config()?;
         let eth = EthereumOpts { rpc: rpc.rpc, wallet: *wallet, ..Default::default() };
         let (network, _, signer, access_key) =
@@ -115,13 +116,9 @@ impl SafeCall {
         let timeout = self.timeout.unwrap_or(config.transaction_timeout);
         resolve_lane(&mut tx_opts.tempo, &config.root)?;
         tempo::print_expires(tx_opts.tempo.resolve_expires())?;
-        let account = tempo::resolve_configurable_account::<N>(
-            &tx_opts.tempo,
-            &config,
-            &eth.wallet,
-            &mut signer,
-        )
-        .await?;
+        let account =
+            tempo::resolve_account_signer::<N>(&tx_opts.tempo, &config, &eth.wallet, &mut signer)
+                .await?;
         let (from, wallet) = if let Some(account) = &account {
             // The account's owners sign the transaction, not the provider's wallet.
             (account.sender(), EthereumWallet::default())
@@ -145,7 +142,7 @@ impl SafeCall {
         tempo::resolve_and_print_fee_token(fee_provider, &mut request, Some(from)).await?;
 
         let pending = if let Some(account) = &account {
-            let raw_tx = request.sign_with_configurable_account(account).await?;
+            let raw_tx = request.sign_with_tempo_account(account).await?;
             provider.send_raw_transaction(&raw_tx).await?
         } else {
             provider.send_transaction(request).await?

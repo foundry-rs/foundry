@@ -97,28 +97,20 @@ impl ContractBytecode {
 
     /// Looks for all link references in deployment and runtime bytecodes
     pub fn all_link_references(&self) -> BTreeMap<String, BTreeMap<String, Vec<Offsets>>> {
-        let mut links = BTreeMap::new();
-        if let Some(bcode) = &self.bytecode {
-            links.extend(bcode.link_references.clone());
-        }
-
-        if let Some(d_bcode) = &self.deployed_bytecode
-            && let Some(bcode) = &d_bcode.bytecode
-        {
-            links.extend(bcode.link_references.clone());
-        }
-        links
+        merge_link_references(
+            self.bytecode.as_ref().map(|code| &code.link_references),
+            self.deployed_bytecode
+                .as_ref()
+                .and_then(|code| code.bytecode.as_ref())
+                .map(|code| &code.link_references),
+        )
     }
 }
 
 impl From<Contract> for ContractBytecode {
     fn from(c: Contract) -> Self {
-        let (bytecode, deployed_bytecode) = if let Some(evm) = c.evm {
-            (evm.bytecode, evm.deployed_bytecode)
-        } else {
-            (None, None)
-        };
-
+        let (bytecode, deployed_bytecode) =
+            c.evm.map(|evm| (evm.bytecode, evm.deployed_bytecode)).unwrap_or_default();
         Self { abi: c.abi, bytecode, deployed_bytecode }
     }
 }
@@ -142,17 +134,13 @@ pub struct CompactContractBytecode {
 impl CompactContractBytecode {
     /// Looks for all link references in deployment and runtime bytecodes
     pub fn all_link_references(&self) -> BTreeMap<String, BTreeMap<String, Vec<Offsets>>> {
-        let mut links = BTreeMap::new();
-        if let Some(bcode) = &self.bytecode {
-            links.extend(bcode.link_references.clone());
-        }
-
-        if let Some(d_bcode) = &self.deployed_bytecode
-            && let Some(bcode) = &d_bcode.bytecode
-        {
-            links.extend(bcode.link_references.clone());
-        }
-        links
+        merge_link_references(
+            self.bytecode.as_ref().map(|code| &code.link_references),
+            self.deployed_bytecode
+                .as_ref()
+                .and_then(|code| code.bytecode.as_ref())
+                .map(|code| &code.link_references),
+        )
     }
 }
 
@@ -513,17 +501,22 @@ impl<'a> CompactContractRef<'a> {
 
 impl<'a> From<&'a Contract> for CompactContractRef<'a> {
     fn from(c: &'a Contract) -> Self {
-        let (bin, bin_runtime) = if let Some(evm) = &c.evm {
-            (
-                evm.bytecode.as_ref().map(|c| &c.object),
-                evm.deployed_bytecode
-                    .as_ref()
-                    .and_then(|deployed| deployed.bytecode.as_ref().map(|evm| &evm.object)),
-            )
-        } else {
-            (None, None)
-        };
-
-        Self { abi: c.abi.as_ref(), bin, bin_runtime }
+        let evm = c.evm.as_ref();
+        Self {
+            abi: c.abi.as_ref(),
+            bin: evm.and_then(|evm| evm.bytecode.as_ref()).map(|code| &code.object),
+            bin_runtime: evm
+                .and_then(|evm| evm.deployed_bytecode.as_ref())
+                .and_then(|deployed| deployed.bytecode.as_ref())
+                .map(|code| &code.object),
+        }
     }
+}
+
+/// Merges the link references of a creation and a runtime bytecode, letting runtime entries win.
+pub(crate) fn merge_link_references(
+    creation: Option<&BTreeMap<String, BTreeMap<String, Vec<Offsets>>>>,
+    runtime: Option<&BTreeMap<String, BTreeMap<String, Vec<Offsets>>>>,
+) -> BTreeMap<String, BTreeMap<String, Vec<Offsets>>> {
+    creation.into_iter().chain(runtime).flat_map(Clone::clone).collect()
 }

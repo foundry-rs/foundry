@@ -7,7 +7,6 @@ use thiserror::Error;
 
 pub type Result<T, E = SolcError> = std::result::Result<T, E>;
 
-#[allow(unused_macros)]
 #[macro_export]
 macro_rules! format_err {
     ($($tt:tt)*) => {
@@ -15,7 +14,6 @@ macro_rules! format_err {
     };
 }
 
-#[allow(unused_macros)]
 #[macro_export]
 macro_rules! bail {
     ($($tt:tt)*) => { return Err(format_err!($($tt)*)) };

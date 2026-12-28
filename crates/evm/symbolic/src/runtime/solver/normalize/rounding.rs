@@ -4,9 +4,8 @@
 //! They are consumed only where the sign or a non-wrapping product is established.
 
 use super::{
-    ConstraintContext, HashMap, MAX_LOCAL_ANALYSIS_NODES, SymBinOp, SymBoolExpr, SymBoolExprKind,
-    SymCmpOp, SymExpr, SymExprKind, U256, WordInterval, euclidean_sum_dividend,
-    rounded_down_dividend,
+    ConstraintContext, IntervalWalk, SymBinOp, SymBoolExpr, SymBoolExprKind, SymCmpOp, SymExpr,
+    SymExprKind, U256, WordInterval, euclidean_sum_dividend, literal_order, rounded_down_dividend,
 };
 
 /// `anchor - below <= rounded <= anchor + above` over mathematical integers.
@@ -32,16 +31,15 @@ impl ConstraintContext {
         expr: &'a SymExpr,
         anchor: Option<&SymExpr>,
     ) -> Option<RoundingBounds<'a>> {
-        let mut remaining = MAX_LOCAL_ANALYSIS_NODES;
-        self.rounding_bounds_cached(expr, anchor, &mut HashMap::default(), &mut remaining)
+        let mut walk = IntervalWalk::new();
+        self.rounding_bounds_cached(expr, anchor, &mut walk)
     }
 
     fn rounding_bounds_cached<'a>(
         &self,
         expr: &'a SymExpr,
         anchor: Option<&SymExpr>,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> Option<RoundingBounds<'a>> {
         let (dividend, divisor) = Self::rounded_product_operands(expr)?;
         // Euclidean division: q*d = dividend - remainder, 0 <= remainder < d.
@@ -70,7 +68,7 @@ impl ConstraintContext {
         };
         if let Some((anchor, bias, addition)) = offset
             && self
-                .interval_cached(anchor, intervals, remaining)
+                .interval_cached(anchor, walk)
                 .is_some_and(|range| range.max.checked_add(addition).is_some())
         {
             // For dividend = anchor + bias, the error is bias - remainder.
@@ -174,13 +172,10 @@ impl ConstraintContext {
             return self.division_comparison_value(inner).map(|value| !value);
         }
         let SymBoolExprKind::Cmp(op, left, right) = expr.kind() else { return None };
-        let mut intervals = HashMap::default();
-        let mut remaining = MAX_LOCAL_ANALYSIS_NODES;
+        let mut walk = IntervalWalk::new();
         let mut order = |small, large| {
-            self.division_order(small, large, &mut intervals, &mut remaining).or_else(|| {
-                self.asserts_scaled_order(small, large, &mut intervals, &mut remaining)
-                    .then_some(false)
-            })
+            self.division_order(small, large, &mut walk)
+                .or_else(|| self.asserts_scaled_order(small, large, &mut walk).then_some(false))
         };
         if let Some(strict) = order(left, right) {
             return match op {
@@ -209,7 +204,7 @@ impl ConstraintContext {
             SymCmpOp::Ult => (right, left, false),
             _ => return None,
         };
-        self.asserts_quotient_bound(small, large, &mut intervals, &mut remaining).then_some(value)
+        self.asserts_quotient_bound(small, large, &mut walk).then_some(value)
     }
 
     /// Returns whether a division shape proves `small <= large`, and whether the order is strict.
@@ -220,15 +215,14 @@ impl ConstraintContext {
         &self,
         small: &SymExpr,
         large: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> Option<bool> {
         // The overflow rewrite turns a checked `a + b` into `~a < b` before `d != 0` resolves the
         // division guards, so a symbolic divisor's Euclidean sum is not folded to `x`. That sum is
         // `x` and cannot wrap, so `b <= ~a`. Two shares of one whole cannot wrap either.
         if let SymExprKind::Not(base) = large.kind()
             && (euclidean_sum_dividend(base, small).is_some()
-                || self.shares_whole(base, small, None, intervals, remaining).is_some())
+                || self.shares_whole(base, small, None, walk).is_some())
         {
             return Some(false);
         }
@@ -240,19 +234,15 @@ impl ConstraintContext {
         if let Some((product, divisor)) = ceil_div_operands(small)
             && let Some(factor) = product.other_operand(SymBinOp::Mul, large)
             && (matches!(small.kind(), SymExprKind::Ite(..))
-                || self
-                    .interval_cached(product, intervals, remaining)
-                    .is_some_and(|range| !range.min.is_zero()))
-            && self
-                .interval_cached(divisor, intervals, remaining)
-                .is_some_and(|range| !range.min.is_zero())
-            && self.factor_within_divisor(factor, divisor, intervals, remaining)
+                || self.interval_cached(product, walk).is_some_and(|range| !range.min.is_zero()))
+            && self.interval_cached(divisor, walk).is_some_and(|range| !range.min.is_zero())
+            && self.factor_within_divisor(factor, divisor, walk)
         {
             return Some(false);
         }
         // Two shares sum to at most their whole.
         if let SymExprKind::BinOp(SymBinOp::Add, first, second) = small.kind()
-            && self.shares_whole(first, second, Some(large), intervals, remaining).is_some()
+            && self.shares_whole(first, second, Some(large), walk).is_some()
         {
             return Some(false);
         }
@@ -262,11 +252,11 @@ impl ConstraintContext {
         // `k - 1`, which optimized solc emits as `k + MAX`, is exact for the nonzero `k`. The whole
         // dividend is tried first, so an unrounded sum with a `k - 1` product is kept whole.
         if let Some((dividend, divisor)) = small.udiv_operands()
-            && (self.weighted_within(dividend, divisor, large, intervals, remaining)
+            && (self.weighted_within(dividend, divisor, large, walk)
                 || matches!(dividend.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
                 if [(a, b), (b, a)].into_iter().any(|(sum, rounding)| {
                     rounding.constant_difference(divisor) == Some(U256::MAX)
-                        && self.weighted_within(sum, divisor, large, intervals, remaining)
+                        && self.weighted_within(sum, divisor, large, walk)
                 })))
         {
             return Some(false);
@@ -288,13 +278,13 @@ impl ConstraintContext {
                         [(u, v), (v, u)].into_iter().any(|(u, v)| {
                             matches!(v.kind(), SymExprKind::BinOp(SymBinOp::Sub, total, part)
                                 if total == k && part == u)
-                        }) && self.factor_within_divisor(bound, p, intervals, remaining)
-                            && self.factor_within_divisor(bound, q, intervals, remaining)
+                        }) && self.factor_within_divisor(bound, p, walk)
+                            && self.factor_within_divisor(bound, q, walk)
                     })
             })
-            && self.mul_cannot_overflow_256_cached(p1, u1, intervals, remaining)
-            && self.mul_cannot_overflow_256_cached(q1, v1, intervals, remaining)
-            && self.sum_cannot_wrap(first, second, intervals, remaining)
+            && self.mul_cannot_overflow_256_cached(p1, u1, walk)
+            && self.mul_cannot_overflow_256_cached(q1, v1, walk)
+            && self.sum_cannot_wrap(first, second, walk)
         {
             return Some(false);
         }
@@ -310,9 +300,9 @@ impl ConstraintContext {
             && [(p, q), (q, p)].into_iter().any(|(x, scale)| {
                 matches!(scale.kind(), SymExprKind::BinOp(SymBinOp::Add, a, one)
                     if a == large && one.as_const() == Some(U256::ONE))
-                    && self.factor_within_divisor(x, b, intervals, remaining)
+                    && self.factor_within_divisor(x, b, walk)
             })
-            && self.sum_cannot_wrap(b, k, intervals, remaining)
+            && self.sum_cannot_wrap(b, k, walk)
         {
             return Some(false);
         }
@@ -325,14 +315,14 @@ impl ConstraintContext {
                 matches!(multiplier.kind(), SymExprKind::BinOp(SymBinOp::Add, bound, one)
                     if one.as_const() == Some(U256::ONE)
                         && self
-                            .interval_cached(bound, intervals, remaining)
+                            .interval_cached(bound, walk)
                             .is_some_and(|bound| bound.max < U256::MAX)
                         && self.mul_cannot_overflow_256_cached(
-                            multiplier, divisor, intervals, remaining,
+                            multiplier, divisor, walk,
                         )
-                        && (self.weighted_within(small, divisor, bound, intervals, remaining)
-                            || self.share_within(small, bound, divisor, intervals, remaining)
-                            || self.capped_multiple(small, bound, divisor, intervals, remaining)))
+                        && (self.weighted_within(small, divisor, bound, walk)
+                            || self.share_within(small, bound, divisor, walk)
+                            || self.capped_multiple(small, bound, divisor, walk)))
             })
         {
             return Some(true);
@@ -346,17 +336,15 @@ impl ConstraintContext {
             && let Some(divisor) =
                 [(left, right), (right, left)].into_iter().find_map(|(ceiling, divisor)| {
                     let fits = if ceil_div_operands(ceiling) == Some((small, divisor)) {
-                        self.mul_cannot_overflow_256_cached(ceiling, divisor, intervals, remaining)
-                            || self.sum_cannot_wrap(small, divisor, intervals, remaining)
+                        self.mul_cannot_overflow_256_cached(ceiling, divisor, walk)
+                            || self.sum_cannot_wrap(small, divisor, walk)
                     } else {
                         ceil_sum_operands(ceiling) == Some((small, divisor))
-                            && self.sum_cannot_wrap(small, divisor, intervals, remaining)
+                            && self.sum_cannot_wrap(small, divisor, walk)
                     };
                     fits.then_some(divisor)
                 })
-            && self
-                .interval_cached(divisor, intervals, remaining)
-                .is_some_and(|range| !range.min.is_zero())
+            && self.interval_cached(divisor, walk).is_some_and(|range| !range.min.is_zero())
         {
             return Some(false);
         }
@@ -365,10 +353,8 @@ impl ConstraintContext {
         // cannot wrap once `n + d` does not, and `(n + d) / d` is then `q + 1`. SMT's `n / 0` is
         // all ones, so `d` must be nonzero.
         if let Some(divisor) = next_multiple_divisor(large, small)
-            && self
-                .interval_cached(divisor, intervals, remaining)
-                .is_some_and(|range| !range.min.is_zero())
-            && self.sum_cannot_wrap(small, divisor, intervals, remaining)
+            && self.interval_cached(divisor, walk).is_some_and(|range| !range.min.is_zero())
+            && self.sum_cannot_wrap(small, divisor, walk)
         {
             return Some(true);
         }
@@ -398,20 +384,14 @@ impl ConstraintContext {
                 .map(|(n, d)| (n, d, None)),
         };
         if let Some((n, d, addend)) = ceiling
-            && let Some(range) =
-                self.interval_cached(d, intervals, remaining).filter(|range| !range.min.is_zero())
+            && let Some(range) = self.interval_cached(d, walk).filter(|range| !range.min.is_zero())
             && match addend {
-                None => self.sum_cannot_wrap(n, d, intervals, remaining),
+                None => self.sum_cannot_wrap(n, d, walk),
                 Some(e) => {
                     (range.min >= U256::from(2)
-                        || self
-                            .interval_cached(n, intervals, remaining)
-                            .is_some_and(|n| n.max < U256::MAX))
-                        && (self.factor_within_divisor(e, d, intervals, remaining)
-                            || remaining.checked_sub(1).is_some_and(|left| {
-                                *remaining = left;
-                                self.division_order(e, d, intervals, remaining).is_some()
-                            }))
+                        || self.interval_cached(n, walk).is_some_and(|n| n.max < U256::MAX))
+                        && (self.factor_within_divisor(e, d, walk)
+                            || (walk.consume_one() && self.division_order(e, d, walk).is_some()))
                 }
             }
         {
@@ -419,21 +399,19 @@ impl ConstraintContext {
         }
         // A sum minus at most one of its addends is at least the other addend.
         if let SymExprKind::BinOp(SymBinOp::Sub, sum, part) = large.kind()
-            && self
-                .addends_within_difference(sum, part, intervals, remaining)
-                .contains(&Some(small))
+            && self.addends_within_difference(sum, part, walk).contains(&Some(small))
         {
             return Some(false);
         }
         // Linear decay `e <= s - (s - e) * t / d`, as in a Dutch auction price or a descending
         // ramp.
         if let SymExprKind::BinOp(SymBinOp::Sub, start, quotient) = large.kind()
-            && self.offset_within_span(small, start, quotient, intervals, remaining)
+            && self.offset_within_span(small, start, quotient, walk)
         {
             return Some(false);
         }
         let nonzero = |range: Option<WordInterval>| range.is_some_and(|range| !range.min.is_zero());
-        let mut interval = |expr: &SymExpr| self.interval_cached(expr, intervals, remaining);
+        let mut interval = |expr: &SymExpr| self.interval_cached(expr, walk);
         match small.kind() {
             SymExprKind::BinOp(SymBinOp::URem, dividend, divisor) => {
                 if dividend == large {
@@ -464,12 +442,12 @@ impl ConstraintContext {
                 // A checked addition's guard rules out the wrap, as in Uniswap V2's `getAmountOut`.
                 if let Some(other) = dividend.other_operand(SymBinOp::Mul, large)
                     && let Some(rest) = divisor.other_operand(SymBinOp::Add, other)
-                    && self.sum_cannot_wrap(other, rest, intervals, remaining)
-                    && nonzero(self.interval_cached(divisor, intervals, remaining))
+                    && self.sum_cannot_wrap(other, rest, walk)
+                    && nonzero(self.interval_cached(divisor, walk))
                 {
                     return Some(
-                        nonzero(self.interval_cached(large, intervals, remaining))
-                            && nonzero(self.interval_cached(rest, intervals, remaining)),
+                        nonzero(self.interval_cached(large, walk))
+                            && nonzero(self.interval_cached(rest, walk)),
                     );
                 }
                 // Rounding up adds at most `d - 1`, so `(x * y + c) / d <= x` still holds once
@@ -482,26 +460,22 @@ impl ConstraintContext {
                     let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind() else {
                         return None;
                     };
-                    self.interval_cached(divisor, intervals, remaining)
-                        .filter(|range| !range.min.is_zero())?;
-                    if !addend.is_none_or(|addend| {
-                        self.addend_below_divisor(addend, divisor, intervals, remaining)
-                    }) {
+                    self.interval_cached(divisor, walk).filter(|range| !range.min.is_zero())?;
+                    if !addend.is_none_or(|addend| self.addend_below_divisor(addend, divisor, walk))
+                    {
                         return None;
                     }
                     let factors = [(left, right), (right, left)].map(|(factor, other)| {
-                        self.factor_within_divisor(other, divisor, intervals, remaining)
-                            .then_some(factor)
+                        self.factor_within_divisor(other, divisor, walk).then_some(factor)
                     });
                     if factors.contains(&Some(large)) {
                         return Some(false);
                     }
                     factors.into_iter().flatten().find_map(|factor| {
-                        if *remaining <= MAX_LOCAL_ANALYSIS_NODES / 2 {
+                        if walk.remaining() <= walk.half_budget() || !walk.consume_one() {
                             return None;
                         }
-                        *remaining -= 1;
-                        self.division_order(factor, large, intervals, remaining)
+                        self.division_order(factor, large, walk)
                     })
                 };
                 // `round_down(n, t) <= n` (zero when `t == 0`), so a rounded product of `x * y`
@@ -543,8 +517,7 @@ impl ConstraintContext {
                 .into_iter()
                 .any(|(quotient, factor)| {
                     quotient.udiv_operands().is_some_and(|(dividend, divisor)| {
-                        dividend == large
-                            && self.factor_within_divisor(factor, divisor, intervals, remaining)
+                        dividend == large && self.factor_within_divisor(factor, divisor, walk)
                     })
                 })
                 .then_some(false),
@@ -552,9 +525,7 @@ impl ConstraintContext {
             // `x + (cap - x) * bps / k`.
             SymExprKind::BinOp(SymBinOp::Add, x, y) => [(x, y), (y, x)]
                 .into_iter()
-                .any(|(a, quotient)| {
-                    self.offset_within_span(a, large, quotient, intervals, remaining)
-                })
+                .any(|(a, quotient)| self.offset_within_span(a, large, quotient, walk))
                 .then_some(false),
             // A payout minus its fee, `a - b <= a <= large` once `b <= a`, which also keeps the
             // subtraction from wrapping. Each recursion is charged to the budget, because cached
@@ -565,10 +536,8 @@ impl ConstraintContext {
                 // it is at most `d` above `n` once `n + d` cannot wrap, as in Liquity's loss per
                 // unit staked rounded up.
                 if next_multiple_divisor(a, b) == Some(large)
-                    && self
-                        .interval_cached(large, intervals, remaining)
-                        .is_some_and(|range| !range.min.is_zero())
-                    && self.sum_cannot_wrap(b, large, intervals, remaining)
+                    && self.interval_cached(large, walk).is_some_and(|range| !range.min.is_zero())
+                    && self.sum_cannot_wrap(b, large, walk)
                 {
                     return Some(false);
                 }
@@ -576,8 +545,10 @@ impl ConstraintContext {
                     if small == large {
                         return Some(false);
                     }
-                    *remaining = remaining.checked_sub(1)?;
-                    self.division_order(small, large, intervals, remaining)
+                    if !walk.consume_one() {
+                        return None;
+                    }
+                    self.division_order(small, large, walk)
                 };
                 if !self.asserts_less_or_equal(b, a) {
                     order(b, a)?;
@@ -597,26 +568,17 @@ impl ConstraintContext {
         &self,
         small: &SymExpr,
         large: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
-        self.facts.iter().any(|fact| {
-            let (scaled_small, scaled_large) = match fact.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => (left, right),
-                SymBoolExprKind::Not(inner) => match inner.kind() {
-                    SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => (right, left),
-                    _ => return false,
-                },
-                _ => return false,
-            };
+        self.facts.iter().filter_map(literal_order).any(|(scaled_small, scaled_large, _)| {
             let (Some(k), Some(l)) = (
                 scaled_small.other_operand(SymBinOp::Mul, small),
                 scaled_large.other_operand(SymBinOp::Mul, large),
             ) else {
                 return false;
             };
-            self.interval_cached(k, intervals, remaining)
-                .zip(self.interval_cached(l, intervals, remaining))
+            self.interval_cached(k, walk)
+                .zip(self.interval_cached(l, walk))
                 .is_some_and(|(k, l)| !k.min.is_zero() && l.max <= k.min)
                 && self.mul_cannot_overflow_256(small, k)
         })
@@ -636,8 +598,7 @@ impl ConstraintContext {
         &self,
         small: &SymExpr,
         large: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         let bounded = |x: &SymExpr, d: &SymExpr| {
             self.asserted_upper_bounds(x).iter().any(|bound| {
@@ -655,7 +616,7 @@ impl ConstraintContext {
                 || ceil_sum_operands(small).is_some_and(|(x, _)| bounded(x, d))
                 || matches!(dividend.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
                 if [(a, b), (b, a)].into_iter().any(|(x, bias)| {
-                    bounded(x, d) && self.addend_below_divisor(bias, d, intervals, remaining)
+                    bounded(x, d) && self.addend_below_divisor(bias, d, walk)
                 }));
             (rounded.then_some(d), None)
         } else {
@@ -663,8 +624,7 @@ impl ConstraintContext {
         };
         let Some(divisor) = divisor else { return false };
         let mut positive = |expr: &SymExpr| {
-            self.interval_cached(expr, intervals, remaining)
-                .is_some_and(|range| !range.min.is_zero())
+            self.interval_cached(expr, walk).is_some_and(|range| !range.min.is_zero())
         };
         positive(divisor) && nonzero.is_none_or(positive)
     }
@@ -677,8 +637,7 @@ impl ConstraintContext {
         first: &'a SymExpr,
         second: &'a SymExpr,
         whole: Option<&SymExpr>,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> Option<&'a SymExpr> {
         let (first, divisor) = first.udiv_operands()?;
         let (second, other_divisor) = second.udiv_operands()?;
@@ -697,11 +656,11 @@ impl ConstraintContext {
                     (found == other && whole.is_none_or(|whole| whole == found))
                         .then_some((found, a, b))
                 })?;
-        let min = self.interval_cached(divisor, intervals, remaining)?.min;
+        let min = self.interval_cached(divisor, walk)?.min;
         if min.is_zero() {
             return None;
         }
-        self.weights_fit(a, b, divisor, min, intervals, remaining).then_some(found)
+        self.weights_fit(a, b, divisor, min, walk).then_some(found)
     }
 
     /// Returns whether `a + b <= k` over the integers for a divisor `k` at least `min`: from `b`
@@ -713,8 +672,7 @@ impl ConstraintContext {
         b: &SymExpr,
         divisor: &SymExpr,
         min: U256,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         // `a <= k` keeps `k - a` exact, and a mask only lowers it.
         let difference = |u: &SymExpr, v: &SymExpr| {
@@ -727,29 +685,21 @@ impl ConstraintContext {
             matches!(unmasked.kind(), SymExprKind::BinOp(SymBinOp::Sub, total, part)
                 if total == divisor && part == u)
         };
-        if [(a, b), (b, a)].into_iter().any(|(u, v)| {
-            difference(u, v) && self.factor_within_divisor(u, divisor, intervals, remaining)
-        }) {
+        if [(a, b), (b, a)]
+            .into_iter()
+            .any(|(u, v)| difference(u, v) && self.factor_within_divisor(u, divisor, walk))
+        {
             return true;
         }
         // Whether another conjunct asserts `x <= y`, including strict `<`.
         let asserted = |accept: &dyn Fn(&SymExpr, &SymExpr) -> bool| {
-            self.facts.iter().any(|fact| match fact.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => {
-                    accept(left, right)
-                }
-                SymBoolExprKind::Not(inner) => matches!(
-                    inner.kind(),
-                    SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) if accept(right, left)
-                ),
-                _ => false,
-            })
+            self.facts.iter().filter_map(literal_order).any(|(left, right, _)| accept(left, right))
         };
         // `a + b` must not wrap for `a + b <= k` to hold over the integers: from value ranges, or
         // from a checked addition's `b <= ~a` guard, which older compilers write as `b <= MAX - a`.
         let sum_max = self
-            .interval_cached(a, intervals, remaining)
-            .and_then(|a| a.max.checked_add(self.interval_cached(b, intervals, remaining)?.max));
+            .interval_cached(a, walk)
+            .and_then(|a| a.max.checked_add(self.interval_cached(b, walk)?.max));
         let complement = |x: &SymExpr, y: &SymExpr| match y.kind() {
             SymExprKind::Not(inner) => inner == x,
             SymExprKind::BinOp(SymBinOp::Sub, max, inner) => {
@@ -781,8 +731,7 @@ impl ConstraintContext {
         dividend: &SymExpr,
         divisor: &SymExpr,
         bound: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         let SymExprKind::BinOp(SymBinOp::Add, first, second) = dividend.kind() else {
             return false;
@@ -792,7 +741,7 @@ impl ConstraintContext {
         else {
             return false;
         };
-        let Some(k_min) = self.interval_cached(divisor, intervals, remaining).map(|k| k.min) else {
+        let Some(k_min) = self.interval_cached(divisor, walk).map(|k| k.min) else {
             return false;
         };
         if k_min.is_zero() {
@@ -800,9 +749,9 @@ impl ConstraintContext {
         }
         [(p1, u1, q1, v1), (u1, p1, q1, v1), (p1, u1, v1, q1), (u1, p1, v1, q1)].into_iter().any(
             |(p, u, q, v)| {
-                self.factor_within_divisor(p, bound, intervals, remaining)
-                    && self.factor_within_divisor(q, bound, intervals, remaining)
-                    && self.weights_fit(u, v, divisor, k_min, intervals, remaining)
+                self.factor_within_divisor(p, bound, walk)
+                    && self.factor_within_divisor(q, bound, walk)
+                    && self.weights_fit(u, v, divisor, k_min, walk)
             },
         )
     }
@@ -817,18 +766,17 @@ impl ConstraintContext {
         share: &SymExpr,
         bound: &SymExpr,
         scale: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         let SymExprKind::BinOp(SymBinOp::Mul, a, b) = share.kind() else { return false };
-        if !self.interval_cached(scale, intervals, remaining).is_some_and(|k| !k.min.is_zero()) {
+        if !self.interval_cached(scale, walk).is_some_and(|k| !k.min.is_zero()) {
             return false;
         }
         [(a, b), (b, a)].into_iter().any(|(quotient, weight)| {
             quotient.udiv_operands().is_some_and(|(dividend, divisor)| {
                 matches!(dividend.kind(), SymExprKind::BinOp(SymBinOp::Mul, x, y)
                     if (x, y) == (bound, scale) || (x, y) == (scale, bound))
-                    && self.factor_within_divisor(weight, divisor, intervals, remaining)
+                    && self.factor_within_divisor(weight, divisor, walk)
             })
         })
     }
@@ -843,20 +791,16 @@ impl ConstraintContext {
         small: &SymExpr,
         bound: &SymExpr,
         scale: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         let Some((x, multiplier, c, cap)) = Self::capped_multiple_operands(small, bound, scale)
         else {
             return false;
         };
-        self.interval_cached(multiplier, intervals, remaining)
-            .is_some_and(|multiplier| multiplier.max <= cap)
-            && (self
-                .interval_cached(x, intervals, remaining)
-                .is_some_and(|x| x.max.checked_mul(c).is_some())
+        self.interval_cached(multiplier, walk).is_some_and(|multiplier| multiplier.max <= cap)
+            && (self.interval_cached(x, walk).is_some_and(|x| x.max.checked_mul(c).is_some())
                 || matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, base, factor)
-                    if self.mul_cannot_overflow_256_cached(base, factor, intervals, remaining)))
+                    if self.mul_cannot_overflow_256_cached(base, factor, walk)))
     }
 
     /// Returns `(x, m, c, c * k)` when `small` is `x * m` and `bound` is `x * c` for constants `c`
@@ -884,16 +828,15 @@ impl ConstraintContext {
         &self,
         a: &SymExpr,
         b: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         let complement = |x: &SymExpr, y: &SymExpr| {
             self.asserted_upper_bounds(x)
                 .iter()
                 .any(|bound| matches!(bound.kind(), SymExprKind::Not(inner) if inner == y))
         };
-        self.interval_cached(a, intervals, remaining)
-            .zip(self.interval_cached(b, intervals, remaining))
+        self.interval_cached(a, walk)
+            .zip(self.interval_cached(b, walk))
             .is_some_and(|(a, b)| a.max.checked_add(b.max).is_some())
             || complement(a, b)
             || complement(b, a)
@@ -908,17 +851,13 @@ impl ConstraintContext {
         &self,
         sum: &'a SymExpr,
         part: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> [Option<&'a SymExpr>; 2] {
         let SymExprKind::BinOp(SymBinOp::Add, a, b) = sum.kind() else { return [None; 2] };
         [(a, b), (b, a)].map(|(c, y)| {
-            (self.sum_cannot_wrap(c, y, intervals, remaining)
+            (self.sum_cannot_wrap(c, y, walk)
                 && (self.asserted_upper_bounds(part).contains(c)
-                    || remaining.checked_sub(1).is_some_and(|left| {
-                        *remaining = left;
-                        self.division_order(part, c, intervals, remaining).is_some()
-                    })))
+                    || (walk.consume_one() && self.division_order(part, c, walk).is_some())))
             .then_some(y)
         })
     }
@@ -953,19 +892,18 @@ impl ConstraintContext {
         &self,
         factor: &SymExpr,
         divisor: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         factor == divisor
             || self.asserts_less_or_equal(factor, divisor)
             || matches!(divisor.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
-                if (a == factor || b == factor) && self.sum_cannot_wrap(a, b, intervals, remaining))
+                if (a == factor || b == factor) && self.sum_cannot_wrap(a, b, walk))
             || matches!(divisor.kind(), SymExprKind::BinOp(SymBinOp::Sub, sum, part)
-                if self.addends_within_difference(sum, part, intervals, remaining)
+                if self.addends_within_difference(sum, part, walk)
                     .contains(&Some(factor)))
             || self
-                .interval_cached(factor, intervals, remaining)
-                .zip(self.interval_cached(divisor, intervals, remaining))
+                .interval_cached(factor, walk)
+                .zip(self.interval_cached(divisor, walk))
                 .is_some_and(|(factor, divisor)| factor.max <= divisor.min)
     }
 
@@ -975,14 +913,13 @@ impl ConstraintContext {
         &self,
         addend: &SymExpr,
         divisor: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         matches!(addend.kind(), SymExprKind::BinOp(SymBinOp::Sub, value, one)
             if value == divisor && one.as_const() == Some(U256::ONE))
             || self
-                .interval_cached(addend, intervals, remaining)
-                .zip(self.interval_cached(divisor, intervals, remaining))
+                .interval_cached(addend, walk)
+                .zip(self.interval_cached(divisor, walk))
                 .is_some_and(|(addend, divisor)| addend.max < divisor.min)
     }
 
@@ -991,24 +928,23 @@ impl ConstraintContext {
         &self,
         left: &SymExpr,
         right: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> Option<WordInterval> {
-        if let Some(bounds) = self.rounding_bounds_cached(left, Some(right), intervals, remaining)
+        if let Some(bounds) = self.rounding_bounds_cached(left, Some(right), walk)
             && bounds.anchor == right
             && bounds.below.is_zero()
         {
             return Some(WordInterval { min: U256::ZERO, max: bounds.above });
         }
-        if let Some(bounds) = self.rounding_bounds_cached(right, Some(left), intervals, remaining)
+        if let Some(bounds) = self.rounding_bounds_cached(right, Some(left), walk)
             && bounds.anchor == left
             && bounds.above.is_zero()
         {
             return Some(WordInterval { min: U256::ZERO, max: bounds.below });
         }
         // A division shape such as `d - x % d` proves `right <= left`.
-        if self.division_order(right, left, intervals, remaining).is_some()
-            && let Some(left) = self.interval_cached(left, intervals, remaining)
+        if self.division_order(right, left, walk).is_some()
+            && let Some(left) = self.interval_cached(left, walk)
         {
             return Some(WordInterval { min: U256::ZERO, max: left.max });
         }
@@ -1026,8 +962,7 @@ impl ConstraintContext {
         a: &SymExpr,
         c: &SymExpr,
         quotient: &SymExpr,
-        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-        remaining: &mut usize,
+        walk: &mut IntervalWalk,
     ) -> bool {
         let is_span = |factor: &&SymExpr| {
             matches!(factor.kind(), SymExprKind::BinOp(SymBinOp::Sub, end, start)
@@ -1051,9 +986,10 @@ impl ConstraintContext {
         };
         let Some(span) = span else { return false };
         let mut order = |small, large| {
-            let Some(rest) = remaining.checked_sub(1) else { return false };
-            *remaining = rest;
-            self.division_order(small, large, intervals, remaining).is_some()
+            if !walk.consume_one() {
+                return false;
+            }
+            self.division_order(small, large, walk).is_some()
         };
         order(quotient, span) && (a == c || self.asserts_less_or_equal(a, c) || order(a, c))
     }

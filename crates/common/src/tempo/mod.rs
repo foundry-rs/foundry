@@ -14,8 +14,10 @@ use alloy_primitives::{
 use alloy_provider::Provider;
 use alloy_signer::Signer;
 use alloy_sol_types::SolCall;
+use configurable_account::ConfigurableAccountOwnerKey;
 use eyre::{Context, Result};
 use foundry_wallets::{RawWalletOpts, TempoWalletSpec, WalletOpts, WalletSigner};
+use pq::PqSigningKey;
 use std::sync::Arc;
 pub use tempo_alloy::contracts::precompiles::{OUSD_ADDRESS, PATH_USD_ADDRESS};
 use tempo_alloy::{
@@ -30,15 +32,18 @@ use tempo_primitives::{
     transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
 };
 
+mod account_signer;
 mod hardfork;
 mod keystore;
 mod lane;
+pub mod pq;
 mod session;
 mod session_policy;
 #[cfg(test)]
 mod test_utils;
 mod tip20;
 
+pub use account_signer::TempoAccountSigner;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{
@@ -230,15 +235,7 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
             if value.is_empty() {
                 eyre::bail!("env:// {role} requires an environment variable name");
             }
-            let private_key = std::env::var(value).map_err(|err| match err {
-                std::env::VarError::NotPresent => {
-                    eyre::eyre!("environment variable named by env:// is not set")
-                }
-                std::env::VarError::NotUnicode(_) => {
-                    eyre::eyre!("environment variable named by env:// is not valid Unicode")
-                }
-            })?;
-            foundry_wallets::utils::create_private_key_signer(&private_key)
+            foundry_wallets::utils::create_private_key_signer(&signer_env_var(value)?)
         }
         "private-key" => {
             if value.is_empty() {
@@ -294,11 +291,33 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
             } else {
                 "value without a scheme".to_string()
             };
+            let post_quantum = if sponsor { "" } else { "ml-dsa-65://KEY, slh-dsa-128s://KEY, " };
             eyre::bail!(
-                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, or private-key://KEY"
+                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, {post_quantum}or private-key://KEY"
             );
         }
     }
+}
+
+/// Resolves a `--tempo.owner` URI into an owner key: a post-quantum key, or a signer that
+/// [`resolve_tempo_signer`] resolves.
+pub async fn resolve_tempo_owner_key(spec: &str) -> Result<ConfigurableAccountOwnerKey> {
+    if let Some(key) = PqSigningKey::from_uri(spec)? {
+        return Ok(key.into());
+    }
+    resolve_tempo_signer(spec, TempoSignerRole::Owner).await.map(Into::into)
+}
+
+/// Reads the environment variable `name` that a signer URI takes its key from.
+fn signer_env_var(name: &str) -> Result<String> {
+    std::env::var(name).map_err(|err| match err {
+        std::env::VarError::NotPresent => {
+            eyre::eyre!("environment variable named by env:// is not set")
+        }
+        std::env::VarError::NotUnicode(_) => {
+            eyre::eyre!("environment variable named by env:// is not valid Unicode")
+        }
+    })
 }
 
 /// Placeholder rendered by `Debug` impls in place of secret key material.

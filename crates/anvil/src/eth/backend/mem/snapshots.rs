@@ -53,18 +53,15 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let Some((num, hash, fees, time, next_block, replayed_block, gas_limit)) =
-            self.active_state_snapshots.lock().get(&id).map(|snapshot| {
-                (
-                    snapshot.block_number,
-                    snapshot.block_hash,
-                    snapshot.fees,
-                    snapshot.time,
-                    snapshot.next_block,
-                    snapshot.replayed_block,
-                    snapshot.gas_limit,
-                )
-            })
+        let Some(StateSnapshot {
+            block_number: num,
+            block_hash: hash,
+            fees,
+            time,
+            next_block,
+            replayed_block,
+            gas_limit,
+        }) = self.active_state_snapshots.lock().get(&id).copied()
         else {
             return Ok(false);
         };
@@ -116,11 +113,7 @@ impl<N: Network> Backend<N> {
         if let Some((states, accounts)) = proof_state {
             states.write().insert(hash, StateDb::new(SealedAccounts(accounts)));
         }
-        let removed_hashes: Vec<_> = removed_blocks.iter().map(|b| b.header.hash_slow()).collect();
-        self.states.write().remove_block_states(&removed_hashes);
-        if let Some(states) = self.tempo_proof_states() {
-            states.write().remove_block_states(&removed_hashes);
-        }
+        self.remove_block_states(&removed_blocks);
 
         self.time.restore(time);
         self.cheats.restore_next_block_overrides(&next_block);
@@ -253,13 +246,7 @@ where
                 removed_blocks
             };
 
-            // Clean up in-memory and on-disk states for removed blocks
-            let removed_hashes: Vec<_> =
-                removed_blocks.iter().map(|b| b.header.hash_slow()).collect();
-            self.states.write().remove_block_states(&removed_hashes);
-            if let Some(states) = self.tempo_proof_states() {
-                states.write().remove_block_states(&removed_hashes);
-            }
+            self.remove_block_states(&removed_blocks);
 
             // Set environment back to common block
             let mut env = self.evm_env.write();
@@ -355,7 +342,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         let historical_states =
             preserve_historical_states.then(|| self.states.write().serialized_states());
 
-        let state = self
+        let mut state = self
             .db
             .read()
             .await
@@ -366,13 +353,10 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
                 ))
             })?;
         #[cfg(feature = "monad")]
-        let state = {
-            let mut state = state;
+        {
             state.monad_block_participants = monad_block_participants;
             state.monad_block_replay_profiles = monad_block_replay_profiles;
-            state
-        };
-        let mut state = state;
+        }
         state.fork_replayed_blocks = self.fork_replayed_blocks.lock().clone();
         Ok(state)
     }
@@ -561,19 +545,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         }
 
         let next_fees = selected_header.as_ref().map(|header| {
-            let parent_fees = self.fees.get_parent_header_fees(header);
-            let blob_params = self.fees.blob_params();
-            let next_block_excess_blob_gas = self.networks.next_block_blob_excess_gas(
-                blob_params,
-                header.excess_blob_gas().unwrap_or_default(),
-                header.blob_gas_used().unwrap_or_default(),
-                header.base_fee_per_gas().unwrap_or_default(),
-            );
-            let blob_excess_gas_and_price = BlobExcessGasAndPrice::new(
-                next_block_excess_blob_gas,
-                blob_params.update_fraction as u64,
-            );
-            (parent_fees, blob_excess_gas_and_price)
+            (self.fees.get_parent_header_fees(header), self.next_block_blob_fees(header))
         });
 
         // A fork root may live only in the provider cache. Resolve it before taking the commit
