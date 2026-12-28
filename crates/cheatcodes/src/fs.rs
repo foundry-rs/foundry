@@ -202,8 +202,7 @@ impl Cheatcode for copyFileCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { from, to } = self;
         let from = state.config.ensure_path_allowed(from, FsAccessKind::Read)?;
-        let to = state.config.ensure_path_allowed(to, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&to)?;
+        let to = state.config.ensure_path_writable(to)?;
 
         let n = fs::copy(from, to)?;
         Ok(n.abi_encode())
@@ -295,8 +294,7 @@ impl Cheatcode for readLinkCall {
 impl Cheatcode for removeDirCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path, recursive } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_path_writable(path)?;
         if *recursive { fs::remove_dir_all(path) } else { fs::remove_dir(path) }?;
         Ok(Default::default())
     }
@@ -305,8 +303,7 @@ impl Cheatcode for removeDirCall {
 impl Cheatcode for removeFileCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_path_writable(path)?;
 
         // also remove from the set if opened previously
         state.test_context.opened_read_files.remove(&path);
@@ -336,8 +333,7 @@ impl Cheatcode for writeFileBinaryCall {
 impl Cheatcode for writeLineCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path, data: line } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_path_writable(path)?;
 
         if state.fs_commit {
             fs::locked_write_line(path, line)?;
@@ -960,9 +956,7 @@ impl Cheatcode for promptUintCall {
 }
 
 pub(super) fn write_file(state: &CheatcodesCore, path: &Path, contents: &[u8]) -> Result {
-    let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-    // write access to foundry.toml is not allowed
-    state.config.ensure_not_foundry_toml(&path)?;
+    let path = state.config.ensure_path_writable(path)?;
 
     if state.fs_commit {
         fs::locked_write(path, contents)?;

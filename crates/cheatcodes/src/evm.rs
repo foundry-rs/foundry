@@ -55,7 +55,7 @@ use tempo_precompiles::tip20;
 
 mod record_debug_step;
 use foundry_common::fmt::format_token_raw;
-use foundry_config::{ExecutionSpec, evm_spec_id_from_str, fs_permissions::FsAccessKind};
+use foundry_config::{ExecutionSpec, evm_spec_id_from_str};
 use record_debug_step::{convert_call_trace_ctx_to_debug_step, flatten_call_trace};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 
@@ -426,9 +426,7 @@ impl Cheatcode for cloneAccountCall {
 impl Cheatcode for dumpStateCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { pathToStateJson } = self;
-        let path =
-            ccx.state.core.config.ensure_path_allowed(pathToStateJson, FsAccessKind::Write)?;
-        ccx.state.core.config.ensure_not_foundry_toml(&path)?;
+        let path = ccx.state.core.config.ensure_path_writable(pathToStateJson)?;
 
         let fork_id = ccx.active_fork_id();
         let state = ccx.evm.state_mut();

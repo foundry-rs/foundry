@@ -182,11 +182,15 @@ impl CheatsConfig {
             .starts_with(Path::new(&path.as_ref().to_string_lossy().to_lowercase()))
     }
 
-    /// Same as [`Self::is_foundry_toml`] but returns an `Err` if [`Self::is_foundry_toml`] returns
-    /// true
-    pub fn ensure_not_foundry_toml(&self, path: impl AsRef<Path>) -> Result<()> {
-        ensure!(!self.is_foundry_toml(path), "access to `foundry.toml` is not allowed");
-        Ok(())
+    /// Returns an error if `path` may not be written to, that is if it is not allowed for write
+    /// operations (see [`Self::ensure_path_allowed`]) or it is the project's foundry.toml file
+    /// (see [`Self::is_foundry_toml`]).
+    ///
+    /// Returns the normalized version of `path`, see [`CheatsConfig::normalized_path`]
+    pub fn ensure_path_writable(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        let path = self.ensure_path_allowed(path, FsAccessKind::Write)?;
+        ensure!(!self.is_foundry_toml(&path), "access to `foundry.toml` is not allowed");
+        Ok(path)
     }
 
     /// Returns the RPC to use
