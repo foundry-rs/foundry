@@ -34,6 +34,13 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Forked);
             }
         }
+        let parts = [AccountPart::Code, AccountPart::Storage];
+        if !is_cheatcode_call
+            && let Ok(target) = state.stack.peek(1).cloned()
+            && self.fork_on_late_state(executor, state, worklist, &target, &parts)
+        {
+            return Ok(StepOutcome::Forked);
+        }
         let pranked =
             !is_cheatcode_call && state.next_call_prank(&mut self.cx, delegates).is_some();
         let prank_writes = pranked.then(|| {

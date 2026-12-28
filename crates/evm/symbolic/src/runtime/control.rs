@@ -8,6 +8,15 @@ pub(crate) enum CallKind {
     StaticCall,
 }
 
+/// A part of an account's state that a step uses and that a write through a symbolic address does
+/// not show on the accounts the run comes to know later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountPart {
+    Code,
+    Nonce,
+    Storage,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CreateKind {
     Create,

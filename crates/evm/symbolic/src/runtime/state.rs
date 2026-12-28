@@ -2106,8 +2106,9 @@ impl PathState {
     /// when that state was written, so the state moves onto an account the run still does not
     /// know, and is dropped for one that a guarded write already reached. An account the run came
     /// to know since holds state of its own that the earlier writes would precede, which is not
-    /// modeled, except for a balance: the account's own one started from it, see
-    /// [`SymbolicWorld::balance_word_for_address`].
+    /// modeled, except for a balance and a nonce: the account's own balance started from the
+    /// written one, see [`SymbolicWorld::balance_word_for_address`], and the calls that bumped
+    /// its own nonce add to the written one, see [`Self::late_state_condition`].
     pub(crate) fn settle_fixed_addresses(
         &mut self,
         cx: &mut SymCx,
@@ -2166,7 +2167,7 @@ impl PathState {
                 None
             } else if !persistent
                 && !self.persistent_accounts.contains(&account)
-                && self.world.holds_only_balance(representative)
+                && self.world.holds_only_balance_or_nonce(representative)
                 && self.late_deals_can_move(executor, representative, account)?
             {
                 late = true;
@@ -2187,6 +2188,11 @@ impl PathState {
             {
                 let balance = self.world.late_balance(cx, executor, representative, to)?;
                 self.world.set_balance_word(representative, balance);
+            }
+            if late && self.world.has_nonce(representative) {
+                let nonce = self.late_nonce(executor, representative, account)?;
+                self.world.set_nonce(representative, nonce);
+                self.world.set_nonce(account, nonce);
             }
             if self.persistent_accounts.remove(&representative)
                 && let Some(to) = to
@@ -2248,7 +2254,8 @@ impl PathState {
     }
 
     /// Returns whether a failed frame could still replay the `vm.deal` writes on `representative`,
-    /// which holds only a balance, on `account`, which the path fixes its address word to.
+    /// which holds only a balance or a nonce, on `account`, which the path fixes its address word
+    /// to.
     fn late_deals_can_move(
         &self,
         executor: &ExecutorView<'_>,
@@ -2269,6 +2276,77 @@ impl PathState {
         // The writes know neither those on the account itself nor its balance before the run.
         Ok(!writes.iter().any(|write| write.sets_balance(account))
             && executor.backend.basic(account)?.is_none_or(|info| info.balance.is_zero()))
+    }
+
+    /// Returns the nonce of `account`, which the run came to know after it wrote the one on
+    /// `representative`. The run bumped the account's own nonce without comparing the two, while
+    /// any other use of it decides whether they are the same, see [`Self::late_state_condition`].
+    fn late_nonce(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        representative: Address,
+        account: Address,
+    ) -> Result<u64, SymbolicError> {
+        let set = self.persistent_writes.iter().any(
+            |write| matches!(write, PersistentWrite::Nonce { address, .. } if *address == representative),
+        );
+        if set && executor.backend.basic(account)?.is_some_and(|info| info.nonce != 0) {
+            return Err(SymbolicError::Unsupported(
+                "nonce cheatcode through a symbolic address fixed to an account with a nonce",
+            ));
+        }
+        let written = self.world.nonce(executor, representative)?;
+        Ok(self.world.nonce(executor, account)?.saturating_add(written))
+    }
+
+    /// Returns the condition under which a symbolic address names the account at `word`, whose
+    /// `parts` the current step uses, if the run wrote any of them through the address before it
+    /// came to know the account. Returns `None` once the path decides this for every address.
+    ///
+    /// The balance of such an account depends on whether the address names it, which code, a nonce
+    /// and storage cannot. So the step runs again on each side of the condition: on one,
+    /// [`Self::settle_fixed_addresses`] has moved the state onto the account, and on the other, the
+    /// address names another account.
+    ///
+    /// A read of code or storage through a free `word` already compares it with the addresses they
+    /// were written through. A nonce is read from one account, so a free `word` decides the nonce
+    /// of each known one. The nonce that a call bumps shows only once a later step uses it, so the
+    /// bump needs no decision.
+    pub(crate) fn late_state_condition(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
+        parts: &[AccountPart],
+    ) -> Option<SymBoolExpr> {
+        let aliases = self.world.non_created_symbolic_address_aliases();
+        if aliases.is_empty() {
+            return None;
+        }
+        let word = word.clone().address_operand(cx);
+        let fixed = self.constrained_word(cx, &word).map(word_to_address);
+        let (accounts, parts) = match fixed {
+            Some(account) => (vec![account], parts),
+            None if parts.contains(&AccountPart::Nonce) => {
+                (self.world.concrete_alias_candidates(executor), &[AccountPart::Nonce][..])
+            }
+            None => return None,
+        };
+        for (word, representative) in aliases {
+            let address = word.address_operand(cx);
+            for &account in &accounts {
+                let named = SymBoolExpr::eq_word_const(cx, &address, address_word(account));
+                if account != representative
+                    && parts.iter().any(|part| {
+                        self.world.has_unshown_part(representative, account, &named, *part)
+                    })
+                    && self.constrained_bool(cx, &named).is_none()
+                {
+                    return Some(named);
+                }
+            }
+        }
+        None
     }
 
     /// Makes the address word `word` of a creation that collided with the account at `account`
@@ -3078,9 +3156,9 @@ impl PathState {
     /// Rejects the `writes` of a failed frame that a replay cannot model.
     ///
     /// The run no longer knows an address that a restored snapshot does not know, so it neither
-    /// keeps the balances dealt through that address nor compares it with the addresses used
-    /// since. An account with a balance of its own that a symbolic address may name lacks what
-    /// `vm.deal` wrote through the address before the run came to know the account.
+    /// keeps the balances and nonces written through that address nor compares it with the
+    /// addresses used since. An account with a balance of its own that a symbolic address may name
+    /// lacks what `vm.deal` wrote through the address before the run came to know the account.
     fn ensure_replayable_deals(
         &self,
         cx: &mut SymCx,
@@ -3090,7 +3168,15 @@ impl PathState {
             let same = self.world.same_free_account(cx, left, right);
             self.constrained_bool(cx, &same) != Some(false)
         };
-        let dealt = |account| writes.iter().any(|write| write.sets_balance(account));
+        let written_to = |account| {
+            writes.iter().any(|write| {
+                matches!(
+                    write,
+                    PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce { address, .. }
+                        if *address == account
+                )
+            })
+        };
         let aliases = self.world.non_created_symbolic_address_aliases();
         let forgotten = writes.iter().flat_map(|write| match write {
             PersistentWrite::Restore { forgotten } => forgotten.as_slice(),
@@ -3100,7 +3186,7 @@ impl PathState {
             let unreplayable = if self.world.symbolic_word_for_address(account).is_some() {
                 aliases.iter().any(|(_, other)| *other != account && may_be_same(account, *other))
             } else {
-                dealt(account)
+                written_to(account)
             };
             if unreplayable {
                 return Err(SymbolicError::Unsupported(
@@ -3108,16 +3194,27 @@ impl PathState {
                 ));
             }
         }
-        for (word, representative) in aliases {
-            if !dealt(representative) {
-                continue;
-            }
-            let written = writes.iter().filter_map(|write| match write {
-                PersistentWrite::Balance { address, .. } => Some(address),
+        let restored = writes.iter().any(|write| matches!(write, PersistentWrite::Restore { .. }));
+        let written = |writes: &[PersistentWrite]| {
+            let accounts = writes.iter().filter_map(|write| match write {
+                PersistentWrite::Balance { address, .. } => Some(*address),
                 _ => None,
             });
-            let accounts = written.chain(self.world.balances.keys()).copied();
-            for account in accounts.collect::<BTreeSet<_>>() {
+            accounts.collect::<BTreeSet<_>>()
+        };
+        for (word, representative) in aliases {
+            let first = writes.iter().position(|write| write.sets_balance(representative));
+            let Some(first) = first else { continue };
+            let mut accounts = written(writes);
+            if restored {
+                accounts.extend(self.world.balances.keys());
+            } else {
+                // `vm.deal` writes the accounts the run knows before the representative one, and
+                // the run knows them until the frame ends.
+                let known = written(&writes[..first]);
+                accounts.retain(|account| !known.contains(account));
+            }
+            for account in accounts {
                 if self.world.symbolic_word_for_address(account).is_none()
                     && !self.world.is_guarded_against(&word, account)
                     && may_be_same(representative, account)
@@ -5106,16 +5203,50 @@ impl SymbolicWorld {
             || self.arbitrary_storage_accounts.contains_key(&address)
     }
 
-    /// Returns whether the only state that `address` holds is a balance.
-    pub(crate) fn holds_only_balance(&self, address: Address) -> bool {
-        self.has_balance(address)
-            && !self.holds_unguarded_state(address)
+    /// Returns whether the only state that `address` holds is a balance, a nonce, or both.
+    pub(crate) fn holds_only_balance_or_nonce(&self, address: Address) -> bool {
+        (self.has_balance(address) || self.has_nonce(address))
+            && !self.written_code.contains(&address)
+            && !self.arbitrary_storage_accounts.contains_key(&address)
             && !self.storage.iter().any(|write| write.address == address)
     }
 
     /// Returns whether the run gave `address` a balance of its own.
     pub(crate) fn has_balance(&self, address: Address) -> bool {
         self.balances.contains_key(&address)
+    }
+
+    /// Returns whether the run gave `address` a nonce of its own.
+    pub(crate) fn has_nonce(&self, address: Address) -> bool {
+        self.nonces.contains_key(&address)
+    }
+
+    /// Returns whether the run wrote a `part` of the state of `representative`, the account of a
+    /// symbolic address, that does not show on `account` where `named` holds, which is where the
+    /// address names it.
+    fn has_unshown_part(
+        &self,
+        representative: Address,
+        account: Address,
+        named: &SymBoolExpr,
+        part: AccountPart,
+    ) -> bool {
+        match part {
+            AccountPart::Code => self.has_written_code(representative),
+            AccountPart::Nonce => self.has_nonce(representative),
+            AccountPart::Storage => {
+                // Each `vm.store` through the address also writes the accounts known then, where
+                // the address names them.
+                let writes = |address, guard: Option<&SymBoolExpr>| {
+                    self.storage
+                        .iter()
+                        .filter(|write| write.address == address && write.guard.as_ref() == guard)
+                        .count()
+                };
+                self.arbitrary_storage_accounts.contains_key(&representative)
+                    || writes(representative, None) != writes(account, Some(named))
+            }
+        }
     }
 
     /// Returns every aliased address word with its representative account.
@@ -7107,6 +7238,21 @@ impl SymbolicWorld {
         Ok(code)
     }
 
+    /// Runs `read` on `representative`, the placeholder account of a free address word. It is not
+    /// an account the run knows, so the empty code that `read` may cache for it is dropped.
+    fn read_placeholder<T>(
+        &mut self,
+        representative: Address,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let cached = self.code_cache.contains_key(&representative);
+        let value = read(self);
+        if !cached && self.code_cache.contains_key(&representative) {
+            Arc::make_mut(&mut self.state).code_cache.remove(&representative);
+        }
+        value
+    }
+
     /// Returns whether the EIP-2935 history contract holds its code, which is when Forge's
     /// `vm.roll` and `vm.setBlockhash` write its storage.
     pub(crate) fn has_eip2935_history(
@@ -7513,7 +7659,7 @@ impl SymbolicWorld {
                 cx,
                 executor,
                 address_expr,
-                |world, address| world.written_code.contains(&address),
+                |world, address| world.written_code.contains(&address) || world.has_nonce(address),
                 |world, cx, address| known_for(world, cx, executor, address),
             );
         }
@@ -7697,11 +7843,10 @@ impl SymbolicWorld {
         if self.is_unknown_account(cx, executor, representative)? {
             return Err(SymbolicError::Unsupported("EXTCODECOPY of unknown code"));
         }
-        let mut result = self.extcode(cx, executor, representative)?.read_byte_exprs_offset(
-            cx,
-            offset.clone(),
-            size,
-        );
+        let code = self.read_placeholder(representative, |world| {
+            world.extcode(cx, executor, representative)
+        })?;
+        let mut result = code.read_byte_exprs_offset(cx, offset.clone(), size);
         let candidates = self
             .candidate_addresses(executor, |world, address| world.written_code.contains(&address));
         for address in candidates {
@@ -7773,7 +7918,8 @@ impl SymbolicWorld {
         }
 
         let representative = address_expr.representative_symbolic_address();
-        let mut result = value_for(self, cx, representative)?;
+        let mut result =
+            self.read_placeholder(representative, |world| value_for(world, cx, representative))?;
         let mut candidates = self.candidate_addresses(executor, has_state);
         // A known account that a word was not guarded for shows its own state, not the word's.
         candidates.sort_by_cached_key(|address| self.symbolic_word_for_address(*address).is_none());

@@ -949,6 +949,20 @@ fn doc_style_conversion_replaces_line_terminators() {
     }
 }
 
+// Multi-byte whitespace before the text of a doc block line used to panic on a byte offset inside
+// that whitespace.
+#[test]
+fn doc_block_line_starting_with_multibyte_whitespace() {
+    for whitespace in ['\u{a0}', '\u{2028}', '\u{3000}'] {
+        let source = format!(
+            "contract A {{\n    /**\n     * a\n{whitespace}b\n     */\n    function f() external {{}}\n}}\n"
+        );
+        let expected =
+            "contract A {\n    /**\n     * a\n     * b\n     */\n    function f() external {}\n}\n";
+        assert_data_eq!(format(&source, Path::new("test.sol"), Default::default()), expected);
+    }
+}
+
 fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
 }

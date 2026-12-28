@@ -1425,6 +1425,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Erc20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc4626 { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc721 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::Erc1155 { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::ReceivePolicy { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip403 { command }) => command.run().await?,

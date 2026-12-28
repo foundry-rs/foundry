@@ -2917,7 +2917,10 @@ impl EthApi<FoundryNetwork> {
         } else {
             let transaction = self.sign_request(&from, typed_tx)?;
             self.ensure_typed_transaction_supported(&transaction)?;
-            Ok(PendingTransaction::new(transaction)?)
+            // The key of `from` signed the transaction, or `from` is the sender of an unsigned
+            // deposit, so the sender needs no recovery.
+            debug_assert_eq!(transaction.recover().ok(), Some(from));
+            Ok(PendingTransaction::with_sender(transaction.into(), from))
         }
     }
 

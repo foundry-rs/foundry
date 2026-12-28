@@ -102,6 +102,7 @@ impl SymbolicExecutor {
             return Ok(outcome);
         }
 
+        let start = state.world.has_symbolic_address_aliases().then(|| state.clone());
         let value = state.stack.pop()?;
         let offset = state.stack.pop()?;
         let size = state.stack.pop()?;
@@ -182,6 +183,17 @@ impl SymbolicExecutor {
         };
         let size = size.size_word(&mut self.cx);
         let initcode = SymCode::with_size_word(&mut self.cx, bytes, size);
+        if let Some(start) = &start
+            && self.fork_on_late_state(
+                executor,
+                start,
+                worklist,
+                &creator_word,
+                &[AccountPart::Nonce],
+            )
+        {
+            return Ok(StepOutcome::Forked);
+        }
         let nonce = state.world.nonce(executor, creator)?;
         if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
             return Ok(StepOutcome::Continue);
@@ -204,6 +216,15 @@ impl SymbolicExecutor {
                 &initcode,
             )?,
         };
+
+        if let Some(mut start) = start {
+            // The value transfer above may have queued its failure.
+            start.constraints.clone_from(&state.constraints);
+            let parts = [AccountPart::Code, AccountPart::Nonce, AccountPart::Storage];
+            if self.fork_on_late_state(executor, &start, worklist, &created_word, &parts) {
+                return Ok(StepOutcome::Forked);
+            }
+        }
 
         let taken = state.world.has_unknown_code_or_nonce(
             &mut self.cx,
