@@ -589,12 +589,8 @@ fn deploy_code<FEN: FoundryEvmNetwork>(
     }
 
     if let Some(changes) = prank_changes {
-        if let Some(new_origin) = changes.origin {
-            ccx.state.set_origin(ccx.evm.tx_env().origin, new_origin);
-        }
-        if let Some(used) = changes.used {
-            ccx.state.pranks.insert(depth, used);
-        }
+        let tx_origin = ccx.evm.tx_env().origin;
+        ccx.state.apply_prank_origin_and_use(depth, tx_origin, &changes);
     }
 
     let input = Bytes::from(bytecode);

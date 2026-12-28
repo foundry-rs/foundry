@@ -7,7 +7,7 @@ use crate::{
         GasRecord, RecordAccess, append_storage_access, mark_account_accesses_reverted,
         merge_recorded_frame,
         mock::{self, MockCallDataContext, MockCallReturnData},
-        prank::Prank,
+        prank::{Prank, PrankChanges},
         touch_account,
     },
     expected_emit::{self, ExpectedEmitTracker},
@@ -1467,6 +1467,22 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.origin_override = (origin != tx_origin).then_some(origin);
     }
 
+    /// Applies the `tx.origin` that `changes` sets, if any, and records the prank at `depth` as
+    /// used on its first application. Callers apply the caller change themselves.
+    pub(crate) fn apply_prank_origin_and_use(
+        &mut self,
+        depth: usize,
+        tx_origin: Address,
+        changes: &PrankChanges,
+    ) {
+        if let Some(origin) = changes.origin {
+            self.set_origin(tx_origin, origin);
+        }
+        if let Some(used) = changes.used {
+            self.pranks.insert(depth, used);
+        }
+    }
+
     /// Applies the configured `vm.accessList` to the running transaction on every call and
     /// create. Access lists do not exist before Berlin, and nested transactions, such as
     /// isolated calls, keep their own.
@@ -1664,12 +1680,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             {
                 call.destination = prank.new_caller;
                 call.caller = prank.new_caller;
-                if let Some(new_origin) = prank.new_origin {
-                    self.set_origin(tx_origin, new_origin);
-                }
-                if let Some(used) = prank.first_time_applied() {
-                    self.pranks.insert(curr_depth, used);
-                }
+                let changes = PrankChanges {
+                    caller: None,
+                    origin: prank.new_origin,
+                    used: prank.first_time_applied(),
+                };
+                self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
             }
 
             if let Some(changes) = prank.changes_for(curr_depth, call.caller) {
@@ -1678,12 +1694,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     let _ = touch_account(interp.host().state_mut(), new_caller);
                     call.caller = new_caller;
                 }
-                if let Some(new_origin) = changes.origin {
-                    self.set_origin(tx_origin, new_origin);
-                }
-                if let Some(used) = changes.used {
-                    self.pranks.insert(curr_depth, used);
-                }
+                self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
             }
         }
 
@@ -1801,8 +1812,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     };
                     let chain_id = self
                         .env_overrides
-                        .get(backend.backend().active_fork_id())
-                        .and_then(|overrides| overrides.chain_id)
+                        .chain_id(backend.backend().active_fork_id())
                         .unwrap_or(evm.version().chain_id);
                     let rpc = backend.backend().active_fork_url();
 
@@ -1914,8 +1924,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             // Fork switches and `vm.chainId` take effect before the execution version changes.
             let chain_id = self
                 .env_overrides
-                .get(backend.backend().active_fork_id())
-                .and_then(|overrides| overrides.chain_id)
+                .chain_id(backend.backend().active_fork_id())
                 .unwrap_or(evm.version().chain_id);
 
             let kind = match call.kind {
@@ -3052,12 +3061,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 input.caller = new_caller;
                 caller_changed = true;
             }
-            if let Some(new_origin) = changes.origin {
-                self.set_origin(tx_origin, new_origin);
-            }
-            if let Some(used) = changes.used {
-                self.pranks.insert(curr_depth, used);
-            }
+            self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
         }
 
         self.apply_next_call_gas_price(curr_depth);
@@ -3167,8 +3171,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     forkId: backend.backend().active_fork_id().unwrap_or_default(),
                     chainId: self
                         .env_overrides
-                        .get(backend.backend().active_fork_id())
-                        .and_then(|overrides| overrides.chain_id)
+                        .chain_id(backend.backend().active_fork_id())
                         .map(U256::from)
                         .unwrap_or(interp.host().tx_env().chain_id),
                 },
@@ -3801,8 +3804,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let fork_id = backend.backend().active_fork_id();
         let chain_id = self
             .env_overrides
-            .get(fork_id)
-            .and_then(|overrides| overrides.chain_id)
+            .chain_id(fork_id)
             .map(U256::from)
             .unwrap_or(interp.host().tx_env().chain_id);
         let fork_id = fork_id.unwrap_or_default();

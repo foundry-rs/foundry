@@ -494,9 +494,7 @@ fn sync_chain_id_override<FEN: FoundryEvmNetwork>(
     fork_id: Option<LocalForkId>,
 ) {
     let pending = ccx.db().lifecycle().pending_env().map(|env| env.chain_id());
-    if pending.is_none()
-        && !ccx.state.env_overrides.get(fork_id).is_some_and(|o| o.chain_id.is_some())
-    {
+    if pending.is_none() && ccx.state.env_overrides.chain_id(fork_id).is_none() {
         return;
     }
     let chain_id = pending.unwrap_or_else(|| ccx.evm.version().chain_id);
