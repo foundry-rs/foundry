@@ -243,7 +243,7 @@ async fn write_channel(tempo_home: &Path, rpc_url: &str, payee: Address) -> B256
     .unwrap();
     let path = accounts_store_path(tempo_home).with_file_name("channels.db");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let origin = rpc_url.rsplit_once('/').unwrap().0.to_owned();
+    let origin = url::Url::parse(rpc_url).unwrap().origin().ascii_serialization();
     SqliteChannelStore::open(SqliteChannelStoreOptions {
         namespace: origin.clone(),
         path: Some(path),
@@ -460,6 +460,45 @@ async fn tempo_session_close_keeps_channel_when_settlement_rpc_is_another_chain(
         .arg("list")
         .assert_success()
         .stdout_eq(channel_row(&server, channel_id));
+}
+
+#[casttest]
+async fn tempo_session_close_errors_hide_the_rpc_api_key(cmd: _) {
+    let server = MockServer::spawn(Mock::default()).await;
+    // A paid RPC that refuses connections, with an API key in its path and query.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let rpc_url = format!("{origin}/rpc/SECRET_PATH_KEY?key=SECRET_QUERY_KEY");
+    let tempo_home = tempfile::tempdir().unwrap();
+    write_accounts(tempo_home.path(), &[(PAYER, ACCESS_KEY, ACCESS_KEY_PK)]);
+    let channel_id = write_channel(tempo_home.path(), &rpc_url, PAYEE).await;
+
+    let output = session(&mut cmd, tempo_home.path())
+        .args(["close", &channel_id.to_string(), "--rpc-url", &rpc_url])
+        .args(["--settlement-rpc-url", &server.chain_url()])
+        .assert_failure()
+        .stderr_eq(format!(
+            "Error: failed to close channel {channel_id}: [..]\nError: failed to close 1 of 1 \
+             session channels\n"
+        ))
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(output).unwrap();
+    assert!(!stderr.contains("SECRET"), "{stderr}");
+
+    // Nor does a settlement RPC that refuses connections.
+    let settlement_rpc_url = format!("{origin}/chain/SECRET_PATH_KEY?key=SECRET_QUERY_KEY");
+    let output = session(&mut cmd, tempo_home.path())
+        .args(["close", &channel_id.to_string(), "--rpc-url", &rpc_url])
+        .args(["--settlement-rpc-url", &settlement_rpc_url])
+        .assert_failure()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(output).unwrap();
+    assert!(!stderr.contains("SECRET"), "{stderr}");
 }
 
 #[casttest]

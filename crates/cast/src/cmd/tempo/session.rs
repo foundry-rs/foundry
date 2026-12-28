@@ -371,7 +371,9 @@ async fn close_channel(
         .header("accept-payment", "tempo/session")
         .body(PROBE_REQUEST)
         .send()
-        .await?;
+        .await
+        // The URL may hold an API key in its path or query.
+        .map_err(reqwest::Error::without_url)?;
     let mut challenge = None;
     let mut restore_error = None;
     for candidate in session_challenges(&probe) {
@@ -535,7 +537,8 @@ async fn post_close(
         .post(url)
         .header(reqwest::header::AUTHORIZATION, format_authorization(&credential)?)
         .send()
-        .await?)
+        .await
+        .map_err(reqwest::Error::without_url)?)
 }
 
 /// Remove `target` from the store once the chain shows it closed. Returns why it was kept, or
