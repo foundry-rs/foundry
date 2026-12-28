@@ -1996,15 +1996,13 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
     /// format). They will be used to filter contracts after the `setUp`, and more importantly,
     /// during the runs.
     ///
-    /// Returns the explicit filters before excluding artifacts with no mutable functions.
+    /// Also excludes any contract without any mutable functions.
+    /// Returns only the explicit filters for replay.
     ///
     /// Priority:
     ///
     /// targetArtifactSelectors > excludeArtifacts > targetArtifacts
-    pub fn select_contract_artifacts(
-        &mut self,
-        invariant_address: Address,
-    ) -> Result<ArtifactFilters> {
+    fn select_contract_artifacts(&mut self, invariant_address: Address) -> Result<ArtifactFilters> {
         let targeted_artifact_selectors = self
             .executor
             .call_sol_default(invariant_address, &IInvariantTest::targetArtifactSelectorsCall {});
@@ -2034,7 +2032,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         }
 
         // Unrelated read-only artifacts should not invalidate persisted failures.
-        let excluded = self.artifact_filters.excluded.clone();
+        let mut excluded = self.artifact_filters.excluded.clone();
+        excluded.sort_unstable();
 
         // Exclude any artifact without mutable functions.
         for (artifact, contract) in self.project_contracts.iter() {
@@ -2061,7 +2060,12 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             let identifier = self.validate_selected_contract(contract, &[])?;
             self.artifact_filters.targeted.entry(identifier).or_default();
         }
-        Ok(ArtifactFilters { targeted: self.artifact_filters.targeted.clone(), excluded })
+        let mut targeted = self.artifact_filters.targeted.clone();
+        for selectors in targeted.values_mut() {
+            selectors.sort_unstable();
+            selectors.dedup();
+        }
+        Ok(ArtifactFilters { targeted, excluded })
     }
 
     /// Makes sure that the contract exists in the project. If so, it returns its artifact
@@ -2092,10 +2096,12 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 
     /// Selects senders and contracts based on the contract methods `targetSenders() -> address[]`,
     /// `targetContracts() -> address[]` and `excludeContracts() -> address[]`.
+    /// Returns the explicit artifact filters only when dynamic discovery is enabled.
     pub fn select_contracts_and_senders(
-        &self,
+        &mut self,
         to: Address,
-    ) -> Result<(SenderFilters, FuzzRunIdentifiedContracts)> {
+    ) -> Result<(SenderFilters, FuzzRunIdentifiedContracts, Option<ArtifactFilters>)> {
+        let filters = self.select_contract_artifacts(to)?;
         let targeted_senders =
             self.executor.call_sol_default(to, &IInvariantTest::targetSendersCall {});
         let mut excluded_senders =
@@ -2152,7 +2158,9 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             eyre::bail!("No functions to fuzz.");
         }
 
-        Ok((sender_filters, FuzzRunIdentifiedContracts::new(contracts, selected.is_empty())))
+        let targets = FuzzRunIdentifiedContracts::new(contracts, selected.is_empty());
+        let dynamic_targets = targets.is_updatable.then_some(filters);
+        Ok((sender_filters, targets, dynamic_targets))
     }
 
     /// Excludes registered storage-hook callbacks from implicit invariant targets.

@@ -16,7 +16,7 @@ mod call_override;
 pub use call_override::RandomCallGenerator;
 
 mod filters;
-use crate::{BaseCounterExample, BasicTxDetails};
+use crate::BasicTxDetails;
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountChanges, DbResult},
@@ -605,12 +605,11 @@ pub struct InvariantSettings {
 impl InvariantSettings {
     /// Creates new invariant settings from the given components.
     pub fn new(
-        targeted: &FuzzRunIdentifiedContracts,
-        mut artifact_filters: ArtifactFilters,
+        targeted_contracts: &TargetedContracts,
+        dynamic_targets: Option<ArtifactFilters>,
         sender_filters: &SenderFilters,
         fail_on_revert: bool,
     ) -> Self {
-        let targeted_contracts = targeted.targets();
         let mut target_contracts = BTreeMap::new();
         let mut target_selectors = BTreeMap::new();
         for (addr, contract) in &targeted_contracts.inner {
@@ -628,12 +627,6 @@ impl InvariantSettings {
         let mut excluded_contracts = targeted_contracts.excluded.clone();
         excluded_contracts.sort_unstable();
 
-        artifact_filters.excluded.sort_unstable();
-        for selectors in artifact_filters.targeted.values_mut() {
-            selectors.sort_unstable();
-            selectors.dedup();
-        }
-
         Self {
             target_contracts,
             target_selectors,
@@ -641,7 +634,7 @@ impl InvariantSettings {
             excluded_senders,
             excluded_contracts,
             fail_on_revert,
-            dynamic_targets: targeted.is_updatable.then_some(artifact_filters),
+            dynamic_targets,
         }
     }
 
@@ -650,8 +643,9 @@ impl InvariantSettings {
         Some(ArtifactFilters::default())
     }
 
-    /// Describes settings changes that invalidate the persisted call sequence.
-    pub fn diff(&self, other: &Self, calls: &[BaseCounterExample]) -> Option<String> {
+    /// Compares these settings with another and returns a description of what changed.
+    /// Returns `None` if the settings are equivalent for the persisted call targets.
+    pub fn diff(&self, other: &Self, mut targets: impl Iterator<Item = Address>) -> Option<String> {
         let mut changes = Vec::new();
 
         if self.target_contracts != other.target_contracts {
@@ -694,10 +688,7 @@ impl InvariantSettings {
 
         // Dynamic filters cannot affect a sequence that only calls setup targets.
         if self.dynamic_targets != other.dynamic_targets
-            && calls
-                .iter()
-                .filter_map(|call| call.addr)
-                .any(|addr| !self.target_contracts.contains_key(&addr))
+            && targets.any(|addr| !self.target_contracts.contains_key(&addr))
         {
             changes.push("dynamic targets changed".to_string());
         }
