@@ -13,19 +13,21 @@ pub(crate) struct SymBoolExpr {
 /// Facts computed once per expression node.
 #[derive(Default)]
 pub(in crate::runtime) struct SymBoolExprMemo {
-    /// The result of [`SymBoolExpr::contains_udiv`].
-    contains_udiv: bool,
+    /// Structural facts about the word nodes the condition reaches.
+    facts: ExprFacts,
 }
 
 impl SymBoolExprMemo {
     pub(in crate::runtime::expr) fn new(kind: &SymBoolExprKind) -> Self {
-        let contains_udiv = match kind {
-            SymBoolExprKind::Const(_) => false,
-            SymBoolExprKind::Not(value) => value.contains_udiv(),
-            SymBoolExprKind::And(values) => values.iter().any(SymBoolExpr::contains_udiv),
-            SymBoolExprKind::Cmp(_, left, right) => left.contains_udiv() || right.contains_udiv(),
+        let facts = match kind {
+            SymBoolExprKind::Const(_) => ExprFacts::NONE,
+            SymBoolExprKind::Not(value) => value.facts(),
+            SymBoolExprKind::And(values) => {
+                values.iter().fold(ExprFacts::NONE, |facts, value| facts.union(value.facts()))
+            }
+            SymBoolExprKind::Cmp(_, left, right) => left.facts().union(right.facts()),
         };
-        Self { contains_udiv }
+        Self { facts: facts.of_condition() }
     }
 }
 
@@ -592,16 +594,40 @@ impl SymBoolExpr {
         }
     }
 
+    pub(in crate::runtime::expr) fn facts(&self) -> ExprFacts {
+        self.kind.memo().facts
+    }
+
     pub(crate) fn contains_keccak(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::Keccak { .. }))
+        self.facts().contains_keccak()
     }
 
     pub(crate) fn contains_gasleft(&self) -> bool {
-        self.visit_bool(|expr| expr.is_raw_gasleft())
+        self.facts().contains_gasleft()
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.kind.memo().contains_udiv
+        self.facts().contains_udiv()
+    }
+
+    /// Returns whether evaluating this condition depends on any symbolic variable.
+    pub(crate) fn has_eval_vars(&self) -> bool {
+        self.facts().has_eval_vars()
+    }
+
+    /// Like [`SymExpr::contains_var`].
+    pub(in crate::runtime::expr) fn contains_var(&self) -> bool {
+        self.facts().contains_var()
+    }
+
+    /// Returns whether a word node is [`SymExprKind::is_hard_arith`].
+    pub(crate) fn contains_hard_arith(&self) -> bool {
+        self.facts().contains_hard_arith()
+    }
+
+    /// Returns whether a word node is a non-Keccak `Hash`.
+    pub(crate) fn contains_symbolic_hash(&self) -> bool {
+        self.facts().contains_symbolic_hash()
     }
 
     /// Returns whether a conjunct or negated conjunct equates a variable with a nonzero constant,
@@ -727,6 +753,9 @@ impl SymBoolExpr {
         &self,
         model: &M,
     ) -> Result<Option<bool>, SymbolicError> {
+        if let Some(value) = self.as_const() {
+            return Ok(Some(value));
+        }
         let mut vars = SymbolicVars::default();
         self.collect_eval_vars(&mut vars);
         if vars.iter().copied().all(|var| model.contains_name(var)) {
@@ -852,18 +881,24 @@ impl SymBoolExpr {
         Self::not_bool(cx, self)
     }
 
+    /// Adds the variables, `gasleft` values, and hashes of this condition to `vars`, in the order
+    /// of [`visit_unique`]. Subexpressions without them are skipped without being visited.
     pub(crate) fn collect_vars(&self, vars: &mut SymbolicVars) {
-        let _ = self.visit_exprs::<()>(&mut |expr| {
-            vars.extend(expr.kind().get_var());
-            ControlFlow::Continue(())
-        });
+        let _ = visit_unique_nodes::<()>(
+            std::iter::empty(),
+            std::iter::once(self),
+            true,
+            |expr| expr.contains_var() || expr.contains_gasleft(),
+            |expr| expr.contains_var() || expr.contains_gasleft(),
+            |expr| {
+                vars.extend(expr.kind().get_var());
+                ControlFlow::Continue(())
+            },
+        );
     }
 
     pub(crate) fn collect_eval_vars(&self, vars: &mut SymbolicVars) {
-        let _ = self.visit_exprs::<()>(&mut |expr| {
-            vars.extend(expr.kind().get_eval_var());
-            ControlFlow::Continue(())
-        });
+        collect_unique_eval_vars(std::iter::empty(), std::iter::once(self), vars);
     }
 }
 
@@ -949,7 +984,7 @@ pub(crate) fn visit_unique<'a, B>(
     conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
     visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    visit_unique_nodes(words, conditions, true, visitor)
+    visit_unique_nodes(words, conditions, true, |_| true, |_| true, visitor)
 }
 
 /// Like [`visit_unique`], but visits `Keccak` and `Hash` nodes without their preimage bytes, as
@@ -959,13 +994,37 @@ pub(crate) fn visit_unique_solver<'a, B>(
     conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
     visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    visit_unique_nodes(words, conditions, false, visitor)
+    visit_unique_nodes(words, conditions, false, |_| true, |_| true, visitor)
 }
 
+/// Adds the variables that evaluating the expressions reads to `vars`, in the order of
+/// [`visit_unique`]. Subexpressions without such variables are skipped without being visited.
+pub(crate) fn collect_unique_eval_vars<'a>(
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    vars: &mut SymbolicVars,
+) {
+    let _ = visit_unique_nodes::<()>(
+        words,
+        conditions,
+        true,
+        SymExpr::has_eval_vars,
+        SymBoolExpr::has_eval_vars,
+        |expr| {
+            vars.extend(expr.kind().get_eval_var());
+            ControlFlow::Continue(())
+        },
+    );
+}
+
+/// Walks the DAG like [`visit_unique`], skipping nodes, and their operands, for which `enter_word`
+/// or `enter_bool` returns false.
 fn visit_unique_nodes<'a, B>(
     words: impl IntoIterator<Item = &'a SymExpr>,
     conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
     hash_bytes: bool,
+    enter_word: impl Fn(&SymExpr) -> bool,
+    enter_bool: impl Fn(&SymBoolExpr) -> bool,
     mut visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
     enum Node<'a> {
@@ -983,7 +1042,7 @@ fn visit_unique_nodes<'a, B>(
     while let Some(node) = pending.pop() {
         match node {
             Node::Bool(expr) => {
-                if !visited_bools.insert(expr) {
+                if !enter_bool(expr) || !visited_bools.insert(expr) {
                     continue;
                 }
                 match expr.kind() {
@@ -999,7 +1058,7 @@ fn visit_unique_nodes<'a, B>(
                 }
             }
             Node::Word(expr) => {
-                if !visited_words.insert(expr) {
+                if !enter_word(expr) || !visited_words.insert(expr) {
                     continue;
                 }
                 visitor(expr)?;
