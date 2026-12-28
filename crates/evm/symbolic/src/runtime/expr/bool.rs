@@ -720,7 +720,7 @@ impl SymBoolExpr {
         &self,
         model: &M,
     ) -> Result<bool, SymbolicError> {
-        ModelEvaluator::new(model).eval_bool(self)
+        ModelEvaluator::new().eval_bool(model, self)
     }
 
     pub(crate) fn eval_model_if_complete<M: SymbolicModelLookup + ?Sized>(

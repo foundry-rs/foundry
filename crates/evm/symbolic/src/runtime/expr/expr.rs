@@ -1565,7 +1565,7 @@ impl SymExpr {
         &self,
         model: &M,
     ) -> Result<U256, SymbolicError> {
-        ModelEvaluator::new(model).eval_word(self)
+        ModelEvaluator::new().eval_word(model, self)
     }
 
     pub(crate) fn eval_model_if_complete<M: SymbolicModelLookup + ?Sized>(
@@ -1588,23 +1588,24 @@ impl SymExpr {
         cx: &mut SymCx,
         model: &M,
     ) -> Result<U256, SymbolicError> {
-        let mut evaluator = ModelEvaluator::new(model);
-        let value = evaluator.eval_word(self)?;
+        let mut evaluator = ModelEvaluator::new();
+        let value = evaluator.eval_word(model, self)?;
         let hashes = evaluator
             .words
             .iter()
             .filter(|(expr, _)| matches!(expr.kind(), SymExprKind::Keccak { .. }))
-            .map(|(expr, hash)| (expr.clone(), *hash))
+            .map(|(expr, hash)| (*expr, *hash))
             .collect::<Vec<_>>();
         for (expr, hash) in hashes {
             let SymExprKind::Keccak { len, bytes, .. } = expr.kind() else {
                 unreachable!("filtered keccak node")
             };
-            let len = usize::try_from(evaluator.eval_word(len)?).expect("checked keccak length");
+            let len =
+                usize::try_from(evaluator.eval_word(model, len)?).expect("checked keccak length");
             let bytes = bytes[..len]
                 .iter()
                 .map(|byte| {
-                    let byte = evaluator.eval_word(byte)? & U256::from(0xff);
+                    let byte = evaluator.eval_word(model, byte)? & U256::from(0xff);
                     Ok(Self::constant(cx, byte))
                 })
                 .collect::<Result<Arc<[Self]>, SymbolicError>>()?;
