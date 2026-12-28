@@ -267,14 +267,10 @@ impl<N: Network> Stream for EthSubscription<N>
 where
     N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
 {
-    type Item = serde_json::Value;
+    type Item = EthSubscriptionResponse;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let pin = self.get_mut();
-        match ready!(pin.poll_response(cx)) {
-            None => Poll::Ready(None),
-            Some(res) => Poll::Ready(Some(serde_json::to_value(res).expect("can't fail;"))),
-        }
+        self.get_mut().poll_response(cx)
     }
 }
 
@@ -396,7 +392,10 @@ mod tests {
             })
         };
         let response = timeout(Duration::from_secs(1), subscription.next()).await.unwrap().unwrap();
-        assert_eq!(response, expected_response(latest.as_ref().unwrap()));
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            expected_response(latest.as_ref().unwrap())
+        );
         let mut next = subscription.next();
         assert!(futures::poll!(&mut next).is_pending());
 
@@ -406,7 +405,7 @@ mod tests {
         events.send(event.clone()).unwrap();
 
         let response = timeout(Duration::from_secs(1), next).await.unwrap().unwrap();
-        assert_eq!(response, expected_response(&event));
+        assert_eq!(serde_json::to_value(response).unwrap(), expected_response(&event));
         drop(subscription);
         assert_eq!(events.receiver_count(), 0);
 

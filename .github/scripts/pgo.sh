@@ -98,7 +98,7 @@ profile() {
 
 seed=0x00000000000000000000000000000000000000000000000000000000feedface
 forge="$bin_dir/forge"
-# Train cold and warm builds, unit tests, fuzzing, invariants, and formatting.
+# Train cold and warm builds, unit tests, fuzzing, invariants, coverage, and formatting.
 profile forge "$forge" build --root "$corpus" --no-lint -q "${build_paths[@]}"
 profile forge "$forge" build --root "$corpus" --no-lint -q "${build_paths[@]}"
 profile forge "$forge" test --root "$corpus" default/cheats/ExpectEmit.t.sol \
@@ -106,6 +106,14 @@ profile forge "$forge" test --root "$corpus" default/cheats/ExpectEmit.t.sol \
 profile forge "$forge" test --root "$corpus" default/cheats/Parse.t.sol \
   --fuzz-seed "$seed" --fuzz-runs 4096 --threads 4 -q
 profile forge "$forge" test --root "$corpus" default/inline/InvariantInlineConf.t.sol \
+  --fuzz-seed "$seed" --threads 4 -q
+# Train on contracts that spend their time in the EVM, as the tests of real projects do.
+market=default/core/LendingMarket.t.sol
+for isolate in true false; do
+  FOUNDRY_ISOLATE="$isolate" profile forge "$forge" test --root "$corpus" "$market" \
+    --fuzz-seed "$seed" --fuzz-runs 1024 --threads 4 -q
+done
+profile forge "$forge" coverage --root "$corpus" --match-path "$market" \
   --fuzz-seed "$seed" --threads 4 -q
 profile forge "$forge" fmt --root "$corpus" --check
 

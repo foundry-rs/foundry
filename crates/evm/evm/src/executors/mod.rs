@@ -693,10 +693,12 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         self.call_tx_with_init(evm_env, tx, ext, None, self.inspector().clone())
     }
 
-    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance inspectors.
+    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance and line coverage
+    /// inspectors.
     ///
-    /// The call collects no edge coverage, comparison operands, or dictionary values, so use it
-    /// for calls whose instrumentation output is discarded, such as invariant predicate checks.
+    /// The call collects no edge or line coverage, comparison operands, or dictionary values, so
+    /// use it for calls whose instrumentation output is discarded, such as invariant predicate
+    /// checks.
     pub fn call_raw_without_fuzz_instrumentation(
         &self,
         from: Address,
@@ -1436,7 +1438,7 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The logs emitted during the call
     pub logs: Vec<Log>,
     /// The labels assigned to addresses during the call
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     /// The traces of the call
     pub traces: Option<SparsedTraceArena>,
     /// Runtime bytecodes for contracts seen in the trace, used by debug source mapping.
@@ -1535,7 +1537,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             gas_refunded: 0,
             stipend: 0,
             logs: Vec::new(),
-            labels: HashMap::default(),
+            labels: Default::default(),
             traces: None,
             debug_bytecodes: HashMap::default(),
             line_coverage: None,
@@ -2932,6 +2934,7 @@ mod tests {
             Some(Instant::now()),
         );
         executor.inspector_mut().set_execution_cancellation(cancellation);
+        executor.inspector_mut().collect_line_coverage(true);
 
         let target = Address::repeat_byte(0x11);
         executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
@@ -2955,7 +2958,30 @@ mod tests {
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        let result =
+            assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        // Line coverage does not count the call that did not run.
+        let coverage = result.line_coverage.unwrap();
+        let hits = coverage.values().map(|map| map.instruction_hits().iter().collect::<Vec<_>>());
+        assert_eq!(hits.collect::<Vec<_>>(), [(0..7).map(|pc| (pc, 1)).collect::<Vec<_>>()]);
+    }
+
+    #[test]
+    fn calls_without_fuzz_instrumentation_collect_no_line_coverage() {
+        let mut executor = eth_executor(
+            ExecutorBuilder::default()
+                .inspectors(|stack| stack.line_coverage(true))
+                .gas_limit(1 << 24),
+        );
+        let target = Address::repeat_byte(0x11);
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x00]))).unwrap();
+
+        let call = executor.call_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
+        assert_eq!(call.line_coverage.unwrap().len(), 1);
+        let call = executor
+            .call_raw_without_fuzz_instrumentation(CALLER, target, Bytes::new(), U256::ZERO)
+            .unwrap();
+        assert!(call.line_coverage.is_none());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use foundry_evm_core::{Breakpoints, evm::FoundryEvmNetwork};
 use foundry_evm_coverage::HitMaps;
 use foundry_evm_fuzz::{BasicTxDetails, FuzzCase};
 use foundry_evm_traces::SparsedTraceArena;
+use std::sync::Arc;
 
 /// Returned by a single fuzz in the case of a successful run
 #[derive(Debug)]
@@ -14,7 +15,7 @@ pub struct CaseOutcome {
     /// Data of a single fuzz test case.
     pub case: FuzzCase,
     /// Address labels from this call.
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     /// The traces of the call.
     pub traces: Option<SparsedTraceArena>,
     /// Runtime bytecodes for contracts seen in the trace.

@@ -7,7 +7,7 @@ use anvil_rpc::{
 
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use parking_lot::Mutex;
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
     fmt,
@@ -23,8 +23,8 @@ pub trait PubSubRpcHandler: Clone + Send + Sync + Unpin + 'static {
     type Request: DeserializeOwned + Send + Sync + fmt::Debug;
     /// The identifier to use for subscriptions
     type SubscriptionId: Hash + PartialEq + Eq + Send + Sync + fmt::Debug;
-    /// The subscription type this handle may create
-    type Subscription: Stream<Item = serde_json::Value> + Send + Sync + Unpin;
+    /// The subscription type this handle may create, whose items are sent as JSON messages
+    type Subscription: Stream<Item: Serialize> + Send + Sync + Unpin;
 
     /// Invoked when the request was received
     fn on_request(

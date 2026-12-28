@@ -990,6 +990,10 @@ impl SymbolicExecutor {
                     {
                         candidates.push(HARDHAT_CONSOLE_ADDRESS);
                     }
+                    // The run may have come to know accounts since it last forked the address.
+                    if !state.world.alias_was_created(&canonical_target) {
+                        candidates.extend(state.world.concrete_alias_candidates(executor));
+                    }
                     if !candidates.is_empty()
                         && state.constrained_word(&mut self.cx, &address).is_none()
                     {
@@ -2616,6 +2620,7 @@ impl SymbolicExecutor {
                     })
                     .collect::<Vec<_>>();
                 let equivalences = state.world.symbolic_address_equivalences_snapshot();
+                let aliases = state.world.symbolic_address_aliases();
                 let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
                 let restored = state.world.restore_snapshot(id);
                 let success = restored.is_some();
@@ -2639,7 +2644,12 @@ impl SymbolicExecutor {
                     block.p256_changed |= state.block.p256_changed;
                     state.block = block;
                     state.gas_price = gas_price;
-                    state.persistent_writes.push(PersistentWrite::Restore);
+                    let forgotten = aliases
+                        .into_iter()
+                        .filter(|(word, _)| !state.world.has_alias(word))
+                        .map(|(_, account)| account)
+                        .collect();
+                    state.persistent_writes.push(PersistentWrite::Restore { forgotten });
                 }
                 if success
                     && (selector == revertToAndDeleteCall::SELECTOR
