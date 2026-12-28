@@ -1996,12 +1996,15 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
     /// format). They will be used to filter contracts after the `setUp`, and more importantly,
     /// during the runs.
     ///
-    /// Also excludes any contract without any mutable functions.
+    /// Returns the explicit filters before excluding artifacts with no mutable functions.
     ///
     /// Priority:
     ///
     /// targetArtifactSelectors > excludeArtifacts > targetArtifacts
-    pub fn select_contract_artifacts(&mut self, invariant_address: Address) -> Result<()> {
+    pub fn select_contract_artifacts(
+        &mut self,
+        invariant_address: Address,
+    ) -> Result<ArtifactFilters> {
         let targeted_artifact_selectors = self
             .executor
             .call_sol_default(invariant_address, &IInvariantTest::targetArtifactSelectorsCall {});
@@ -2030,6 +2033,9 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             }
         }
 
+        // Unrelated read-only artifacts should not invalidate persisted failures.
+        let excluded = self.artifact_filters.excluded.clone();
+
         // Exclude any artifact without mutable functions.
         for (artifact, contract) in self.project_contracts.iter() {
             if contract
@@ -2055,7 +2061,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             let identifier = self.validate_selected_contract(contract, &[])?;
             self.artifact_filters.targeted.entry(identifier).or_default();
         }
-        Ok(())
+        Ok(ArtifactFilters { targeted: self.artifact_filters.targeted.clone(), excluded })
     }
 
     /// Makes sure that the contract exists in the project. If so, it returns its artifact

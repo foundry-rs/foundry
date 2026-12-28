@@ -4433,10 +4433,13 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         // Select the per-test targets once; the campaign, replay and symbolic paths all need the
         // same selection and settings.
-        if let Err(e) = evm.select_contract_artifacts(self.address) {
-            self.result.invariant_setup_fail(e);
-            return self.result;
-        }
+        let artifact_filters = match evm.select_contract_artifacts(self.address) {
+            Ok(filters) => filters,
+            Err(e) => {
+                self.result.invariant_setup_fail(e);
+                return self.result;
+            }
+        };
         let (sender_filters, targeted) = match evm.select_contracts_and_senders(self.address) {
             Ok(selected) => selected,
             Err(e) => {
@@ -4448,7 +4451,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             evm.executor.set_gas_limit(limit.min(evm.executor.gas_limit()));
         }
         let current_settings = InvariantSettings::new(
-            &targeted.targets(),
+            &targeted,
+            artifact_filters,
             &sender_filters,
             invariant_config.fail_on_revert,
         );
@@ -6180,7 +6184,7 @@ fn persisted_call_sequence(
     current_settings: &InvariantSettings,
 ) -> Option<InvariantPersistedFailure> {
     let persisted = foundry_common::fs::read_json_file::<InvariantPersistedFailure>(path).ok()?;
-    if let Some(diff) = persisted.settings.diff(current_settings) {
+    if let Some(diff) = persisted.settings.diff(current_settings, &persisted.call_sequence) {
         let _ = sh_warn!(
             "Failure from {path:?} file was ignored because invariant test settings have changed: {diff}"
         );

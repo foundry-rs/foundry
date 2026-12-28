@@ -16,7 +16,7 @@ mod call_override;
 pub use call_override::RandomCallGenerator;
 
 mod filters;
-use crate::BasicTxDetails;
+use crate::{BaseCounterExample, BasicTxDetails};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountChanges, DbResult},
@@ -597,15 +597,20 @@ pub struct InvariantSettings {
     pub excluded_contracts: Vec<Address>,
     /// Whether the test should fail on any revert.
     pub fail_on_revert: bool,
+    /// Explicit artifact filters for dynamic targets, or `None` when targets are fixed.
+    #[serde(default = "InvariantSettings::default_dynamic_targets")]
+    pub dynamic_targets: Option<ArtifactFilters>,
 }
 
 impl InvariantSettings {
     /// Creates new invariant settings from the given components.
     pub fn new(
-        targeted_contracts: &TargetedContracts,
+        targeted: &FuzzRunIdentifiedContracts,
+        mut artifact_filters: ArtifactFilters,
         sender_filters: &SenderFilters,
         fail_on_revert: bool,
     ) -> Self {
+        let targeted_contracts = targeted.targets();
         let mut target_contracts = BTreeMap::new();
         let mut target_selectors = BTreeMap::new();
         for (addr, contract) in &targeted_contracts.inner {
@@ -623,6 +628,12 @@ impl InvariantSettings {
         let mut excluded_contracts = targeted_contracts.excluded.clone();
         excluded_contracts.sort_unstable();
 
+        artifact_filters.excluded.sort_unstable();
+        for selectors in artifact_filters.targeted.values_mut() {
+            selectors.sort_unstable();
+            selectors.dedup();
+        }
+
         Self {
             target_contracts,
             target_selectors,
@@ -630,12 +641,17 @@ impl InvariantSettings {
             excluded_senders,
             excluded_contracts,
             fail_on_revert,
+            dynamic_targets: targeted.is_updatable.then_some(artifact_filters),
         }
     }
 
-    /// Compares these settings with another and returns a description of what changed.
-    /// Returns `None` if the settings are equivalent.
-    pub fn diff(&self, other: &Self) -> Option<String> {
+    // Older failures did not record restrictions on dynamic targets.
+    fn default_dynamic_targets() -> Option<ArtifactFilters> {
+        Some(ArtifactFilters::default())
+    }
+
+    /// Describes settings changes that invalidate the persisted call sequence.
+    pub fn diff(&self, other: &Self, calls: &[BaseCounterExample]) -> Option<String> {
         let mut changes = Vec::new();
 
         if self.target_contracts != other.target_contracts {
@@ -674,6 +690,16 @@ impl InvariantSettings {
 
         if self.excluded_contracts != other.excluded_contracts {
             changes.push("excluded contracts changed".to_string());
+        }
+
+        // Dynamic filters cannot affect a sequence that only calls setup targets.
+        if self.dynamic_targets != other.dynamic_targets
+            && calls
+                .iter()
+                .filter_map(|call| call.addr)
+                .any(|addr| !self.target_contracts.contains_key(&addr))
+        {
+            changes.push("dynamic targets changed".to_string());
         }
 
         if self.fail_on_revert != other.fail_on_revert {
