@@ -82,6 +82,7 @@ mod tempo;
 
 mod test;
 pub use test::{
+    assert::FailureProvenance,
     expect::{ExpectedCallTracker, ExpectedCallType},
     revert_handlers::{DUMMY_CALL_OUTPUT, DUMMY_CREATE_ADDRESS, expect_revert_mismatch},
 };
