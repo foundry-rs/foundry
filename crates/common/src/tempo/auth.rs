@@ -624,7 +624,13 @@ mod tests {
     use crate::tempo::{TEMPO_HOME_ENV, read_tempo_accounts_store, test_env_mutex};
     use alloy_primitives::{B256, address};
     use alloy_signer::SignerSync;
-    use axum::{Form, Json, Router, extract::State, http::StatusCode as HttpStatus, routing::post};
+    use axum::{
+        Form, Json, Router,
+        extract::State,
+        http::{StatusCode as HttpStatus, header::LOCATION},
+        response::IntoResponse,
+        routing::post,
+    };
     use p256::ecdsa::signature::hazmat::PrehashSigner;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -1005,6 +1011,81 @@ mod tests {
             assert!(recorded.lock().unwrap().revoked.is_empty());
             assert!(nothing_stored());
         }
+        // SAFETY: serialized by the guard.
+        unsafe { env::remove_var(TEMPO_HOME_ENV) };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_ends_on_a_bad_device_code_response() {
+        let _guard = test_env_mutex().lock().await;
+        let elsewhere_hits = Arc::new(StdMutex::new(0));
+        let hits = elsewhere_hits.clone();
+        let elsewhere = Router::new().fallback(move || {
+            *hits.lock().unwrap() += 1;
+            async { HttpStatus::OK }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere_url = format!("http://{}/device/code", listener.local_addr().unwrap());
+        let elsewhere = tokio::spawn(async move { axum::serve(listener, elsewhere).await });
+        let code = json!({
+            "device_code": "",
+            "user_code": "ZZVF-JWQT",
+            "verification_uri": "https://id.tempo.xyz/device",
+            "expires_in": 600,
+        });
+        for (status, location, body, expected) in [
+            (
+                HttpStatus::BAD_REQUEST,
+                None,
+                json!({ "error": "invalid_client", "error_description": "unknown client" }),
+                "Tempo ID refused the device code request (400 Bad Request): invalid_client: \
+                 unknown client",
+            ),
+            (
+                HttpStatus::OK,
+                None,
+                code,
+                "invalid Tempo ID device code response: missing device code, user code, \
+                 verification URI, or lifetime",
+            ),
+            (
+                HttpStatus::TEMPORARY_REDIRECT,
+                Some(elsewhere_url),
+                Value::Null,
+                "Tempo ID refused the device code request (307 Temporary Redirect): \
+                 redirect_refused",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            // SAFETY: serialized by the guard.
+            unsafe { env::set_var(TEMPO_HOME_ENV, home.path()) };
+            let app = Router::new().route(
+                "/device/code",
+                post(move || async move {
+                    let mut response = (status, Json(body)).into_response();
+                    if let Some(location) = location {
+                        response.headers_mut().insert(LOCATION, location.parse().unwrap());
+                    }
+                    response
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let cfg = EnsureAccessKeyConfig {
+                chain_id: 4217,
+                tokens: vec![PATH_USD_ADDRESS],
+                no_browser: true,
+                tempo_id_url: url,
+                second: Duration::from_millis(5),
+            };
+            let error = ensure_access_key(cfg).await.unwrap_err().to_string();
+            server.abort();
+            assert_eq!(error, expected);
+            assert!(nothing_stored());
+        }
+        elsewhere.abort();
+        assert_eq!(*elsewhere_hits.lock().unwrap(), 0);
         // SAFETY: serialized by the guard.
         unsafe { env::remove_var(TEMPO_HOME_ENV) };
     }
