@@ -20,7 +20,7 @@ use std::{
 use tokio::sync::RwLock;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 
 /// Cache for function, event and error signatures. Used by [`SignaturesIdentifier`].
 #[derive(Debug, Default, Deserialize)]
@@ -137,17 +137,35 @@ impl SignaturesCache {
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
         let tmp = builder.tempfile_in(parent)?;
-        if let Some(metadata) = existing {
+        if let Some(metadata) = &existing {
             eyre::ensure!(metadata.is_file(), "not a regular cache file");
             std::fs::OpenOptions::new().write(true).open(&target)?;
-            tmp.as_file().set_permissions(metadata.permissions())?;
         }
         // Keep the previous cache readable until the entire replacement has been flushed.
         let mut writer = BufWriter::new(tmp);
         serde_json::to_writer(&mut writer, self)?;
+        let tmp = writer.into_inner()?;
+        if let Some(metadata) = existing {
+            let file = tmp.as_file();
+            #[cfg(unix)]
+            {
+                let current = file.metadata()?;
+                let same_owner = (current.uid(), current.gid()) == (metadata.uid(), metadata.gid());
+                let permissions = std::fs::Permissions::from_mode(metadata.mode() & 0o777);
+                // A shared cache may be writable even if we cannot reproduce its ownership or mode.
+                if (!same_owner
+                    && fchown(file, Some(metadata.uid()), Some(metadata.gid())).is_err())
+                    || file.set_permissions(permissions).is_err()
+                {
+                    return Ok(fs::write_json_file(&target, self)?);
+                }
+            }
+            #[cfg(not(unix))]
+            file.set_permissions(metadata.permissions())?;
+        }
         // The cache cannot be replaced while another handle holds it open on Windows, so write
         // it in place.
-        if writer.into_inner()?.persist(&target).is_err() {
+        if tmp.persist(&target).is_err() {
             fs::write_json_file(&target, self)?;
         }
         Ok(())
@@ -510,6 +528,26 @@ mod tests {
             let previous: SignaturesCache = serde_json::from_reader(reader).unwrap();
             assert!(!previous.contains_key(&selector));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_preserves_signature_cache_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signatures");
+        let file = std::fs::File::create(&path).unwrap();
+        // Keep group write access for containers that can change owners but cannot bypass modes.
+        file.set_permissions(std::fs::Permissions::from_mode(0o660)).unwrap();
+        // Exercise replacement of another user's cache when running as root.
+        if file.metadata().unwrap().uid() == 0 {
+            // A restricted container may lack permission to change owners.
+            let _ = fchown(&file, Some(1000), None);
+        }
+        let before = file.metadata().unwrap();
+        SignaturesCache::default().save_atomic(&path).unwrap();
+        let after = path.metadata().unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
     }
 
     #[test]
