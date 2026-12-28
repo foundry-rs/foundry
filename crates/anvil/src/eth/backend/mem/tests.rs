@@ -952,3 +952,24 @@ async fn new_block_is_queued_before_it_is_visible() {
     api.mine_one().await.unwrap();
     assert!(listener.locked.load(Ordering::Relaxed));
 }
+
+// Only one reader at a time gets an upgradable lock, so taking one shows that the state is read
+// under a shared lock.
+#[tokio::test]
+async fn past_states_are_read_under_a_shared_lock() {
+    let (api, _handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let backend = &api.backend;
+    backend.states.write().set_cache_limit(1);
+    for _ in 0..3 {
+        api.mine_one().await.unwrap();
+    }
+    let [old, recent] = [0, 2].map(|number| backend.get_block(number).unwrap().header.hash_slow());
+    assert!(backend.states.read().get_state(&old).is_none());
+
+    for hash in [old, recent] {
+        backend.with_block_state(&hash, |state| {
+            assert!(state.is_some());
+            assert!(backend.states.try_upgradable_read().is_some());
+        });
+    }
+}
