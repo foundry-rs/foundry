@@ -1019,11 +1019,6 @@ contract Target is IRead, IWrite {
 
 #[forgetest_init]
 fn replay_respects_dynamic_target_filters(prj: _, cmd: _) {
-    prj.update_config(|config| {
-        config.invariant.runs = 8;
-        config.invariant.depth = 20;
-        config.invariant.fail_on_revert = true;
-    });
     prj.add_test(
         "DynamicTargets.t.sol",
         r#"
@@ -1045,12 +1040,16 @@ contract DynamicTargets is Test {
         if (vm.envOr("EXCLUDE_CHILD", false)) excludeArtifact("Child");
     }
 
+    /// forge-config: default.invariant.runs = 8
+    /// forge-config: default.invariant.depth = 20
+    /// forge-config: default.invariant.fail_on_revert = true
     function invariant_dynamic_targets() public {}
 }
 "#,
     );
 
-    cmd.args(["test", "-j1"]).assert_failure().stdout_eq(str![[r#"
+    let args = ["test", "-j1", "--fuzz-seed", "1"];
+    cmd.args(args).assert_failure().stdout_eq(str![[r#"
 ...
 [FAIL: unexpected child call]
 ...
@@ -1063,7 +1062,7 @@ Warning: Replayed invariant failure from persisted file.[..]
 
     // Only the factory exists at setup. Each filter rules out the persisted call to the child.
     for filter in ["TARGET_FACTORY", "TARGET_ARTIFACT", "EXCLUDE_CHILD"] {
-        cmd.forge_fuse().args(["test", "-j1"]).env(filter, "true");
+        cmd.forge_fuse().args(args).env(filter, "true");
         cmd.assert_success().stderr_eq(str![[r#"
 Warning: Failure from [..] file was ignored because invariant test settings have changed: dynamic targets changed
 
