@@ -283,9 +283,17 @@ async fn real_solc_recovers_from_busy_executable() {
 
 #[test]
 fn configure_cmd_tunes_allocator() {
-    let cmd = Solc::new_with_version("solc", Version::new(0, 8, 18)).configure_cmd();
+    // A missing compiler keeps the debug version check from running whichever solc is installed.
+    let cmd = Solc::new_with_version("/nonexistent/solc", Version::new(0, 8, 18)).configure_cmd();
     let tunables = cmd.get_envs().find(|(name, _)| *name == "GLIBC_TUNABLES");
-    // Solc inherits a value set by the user.
-    let expected = std::env::var_os("GLIBC_TUNABLES").is_none().then_some(SOLC_GLIBC_TUNABLES);
-    assert_eq!(tunables.and_then(|(_, value)| value), expected.map(AsRef::as_ref));
+    let expected = glibc_tunables(std::env::var_os("GLIBC_TUNABLES"));
+    assert_eq!(tunables.and_then(|(_, value)| value), Some(expected.as_os_str()));
+
+    assert_eq!(glibc_tunables(None), SOLC_GLIBC_TUNABLES);
+    assert_eq!(glibc_tunables(Some("".into())), SOLC_GLIBC_TUNABLES);
+    // The user's settings come last, so glibc applies them over Foundry's.
+    assert_eq!(
+        glibc_tunables(Some("glibc.cpu.hwcaps=-AVX2:glibc.malloc.hugetlb=0".into())),
+        "glibc.malloc.tcache_count=65535:glibc.malloc.hugetlb=1:glibc.cpu.hwcaps=-AVX2:glibc.malloc.hugetlb=0"
+    );
 }
