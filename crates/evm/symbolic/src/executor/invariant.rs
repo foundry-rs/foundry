@@ -33,7 +33,7 @@ impl SymbolicExecutor {
         while let Some(mut outcome) =
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
-            if !matches!(outcome.status, CallStatus::Success) {
+            if outcome.failed() {
                 return Ok(vec![InvariantCheckOutcome { failed: true, state: outcome.state }]);
             }
 
@@ -56,7 +56,7 @@ impl SymbolicExecutor {
             while let Some(after_outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
-                let failed = !matches!(after_outcome.status, CallStatus::Success);
+                let failed = after_outcome.failed();
                 let checked_outcome = InvariantCheckOutcome { failed, state: after_outcome.state };
                 if failed {
                     return Ok(vec![checked_outcome]);
@@ -194,7 +194,7 @@ impl SymbolicExecutor {
                                 break;
                             }
                         };
-                        if !matches!(predicate_outcome.status, CallStatus::Success) {
+                        if predicate_outcome.failed() {
                             candidate_states.push(predicate_outcome.state);
                             continue;
                         }
@@ -228,7 +228,7 @@ impl SymbolicExecutor {
                                 &mut after,
                                 &mut completed_paths,
                             ) {
-                                Ok(Some(outcome)) if outcome.status != CallStatus::Success => {
+                                Ok(Some(outcome)) if outcome.failed() => {
                                     candidate_states.push(outcome.state);
                                 }
                                 Ok(Some(_)) => {}
@@ -288,36 +288,31 @@ impl SymbolicExecutor {
     ) -> Result<SequenceCall, SymbolicError> {
         state.world.clear_transaction_scoped_state(&mut self.cx, executor);
         state.mapping_hook_keccak_preimages.clear();
-        let code = state.world.extcode(&mut self.cx, executor, target)?;
+        let code_address = self.call_code_account(executor, &mut state, target)?;
+        let code = state.world.extcode(&mut self.cx, executor, code_address)?;
         state.call_depth = 0;
         state.call_depth_base = 0;
         // Like a nested call, each sequence call has the full loop bound.
         state.loops = PathLoops::default();
         state.assertion_failed = false;
         state.state_snapshot_failure = false;
-        // Like Forge, expectations end with the root call; only met ones can remain.
-        state.expected_emits.clear();
+        // Like Forge, a `vm.assumeNoRevert` ends with the root call.
+        state.assume_no_revert_next_call = None;
         // Each sequence call runs with a fresh block hash overlay.
         state.block.block_hashes.clear();
-        state.origin = sender;
-        state.origin_word = SymExpr::constant(&mut self.cx, address_word(sender));
-        // Like Forge, a prank applies only to calls from the contract that set it.
-        let prank = std::mem::take(&mut state.prank);
-        if prank.has_active() {
-            state.root_pranks.insert(state.address, prank);
+        // Forge drops an origin that equals the one of the transaction that ran, so whether a
+        // symbolic one still replaces the origin of this call stays open.
+        if state.pranks.origin_override.as_ref().is_some_and(|origin| origin.as_const().is_none()) {
+            return Err(SymbolicError::Unsupported("symbolic tx.origin left by an earlier call"));
         }
-        state.prank = state.root_pranks.remove(&target).unwrap_or_default();
+        state.origin_word = SymExpr::constant(&mut self.cx, address_word(sender));
         let callvalue = SymExpr::zero(&mut self.cx);
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
         state.constraints.extend(constraints);
-        // The call runs the precompile, not the code at its address.
-        if executor.precompiles.contains(target) && !is_ethereum_precompile(target) {
-            self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
-        }
         Ok(SequenceCall {
             code,
-            worklist: VecDeque::from([state]),
+            worklist: self.apply_root_call_hooks(executor, state)?.into(),
             deferred_worklist: VecDeque::new(),
         })
     }

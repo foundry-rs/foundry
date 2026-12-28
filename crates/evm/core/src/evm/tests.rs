@@ -15,7 +15,7 @@ use alloy_sol_types::SolCall;
 use evm2::{
     EvmFeatures, SpecId,
     bytecode::Bytecode,
-    evm::{AccountInfo, DbResult, DynDatabase, InMemoryDB, State},
+    evm::{AccountInfo, DbResult, InMemoryDB, State},
 };
 use foundry_common::tempo::configurable_account::abi_owners;
 use std::num::NonZeroU64;

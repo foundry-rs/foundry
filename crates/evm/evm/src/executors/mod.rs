@@ -187,6 +187,11 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
             }
         }
 
+        // The backend can have been forked before the spec was resolved.
+        if backend.is_forked_mode() {
+            backend.set_spec_id(evm_env.spec);
+        }
+
         Self {
             backend: Arc::new(backend),
             evm_env,
@@ -258,9 +263,14 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         self.evm_env.spec
     }
 
-    /// Sets the EVM spec and updates spec-dependent gas parameters.
+    /// Sets the EVM spec and updates spec-dependent gas parameters. An active fork gets the state
+    /// its network gives the spec, see [`Backend::set_spec_id`].
     pub fn set_spec_id(&mut self, spec_id: SpecFor<FEN>) {
         self.evm_env = EvmFactoryFor::<FEN>::default().env_with_spec(self.evm_env, spec_id);
+        // Clones a shared backend only for a new spec.
+        if self.backend.is_forked_mode() && self.backend.evm_env().spec != spec_id {
+            self.backend_mut().set_spec_id(spec_id);
+        }
     }
 
     /// Returns the gas limit for calls and deployments.
@@ -384,6 +394,9 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
     /// This is used to set up the EVM state based on the prestate trace from
     /// `debug_traceTransaction`, which provides all accounts and storage slots
     /// that will be accessed during transaction execution.
+    ///
+    /// The trace holds the code the node executed with, so a fork running at a later hardfork gets
+    /// that hardfork's contracts again.
     pub fn apply_prestate_trace(
         &mut self,
         prestate: std::collections::BTreeMap<Address, alloy_rpc_types::trace::geth::AccountState>,
@@ -401,6 +414,7 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
                 backend.insert_account_storage(address, slot.into(), value.into());
             }
         }
+        backend.upgrade_fork();
         Ok(())
     }
 
@@ -1425,7 +1439,7 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The logs emitted during the call
     pub logs: Vec<Log>,
     /// The labels assigned to addresses during the call
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     /// The traces of the call
     pub traces: Option<SparsedTraceArena>,
     /// Runtime bytecodes for contracts seen in the trace, used by debug source mapping.
@@ -1528,7 +1542,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             gas_refunded: 0,
             stipend: 0,
             logs: Vec::new(),
-            labels: HashMap::default(),
+            labels: Default::default(),
             traces: None,
             debug_bytecodes: HashMap::default(),
             line_coverage: None,
@@ -2982,6 +2996,7 @@ mod tests {
             Some(Instant::now()),
         );
         executor.inspector_mut().set_execution_cancellation(cancellation);
+        executor.inspector_mut().collect_line_coverage(true);
 
         let target = Address::repeat_byte(0x11);
         executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
@@ -3005,7 +3020,12 @@ mod tests {
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        let result =
+            assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        // Line coverage does not count the instructions of the nested frame, which did not run.
+        let coverage = result.line_coverage.unwrap();
+        let hits = coverage.values().map(|map| map.instruction_hits().iter().collect::<Vec<_>>());
+        assert_eq!(hits.collect::<Vec<_>>(), [(0..9).map(|pc| (pc, 1)).collect::<Vec<_>>()]);
     }
 
     #[test]

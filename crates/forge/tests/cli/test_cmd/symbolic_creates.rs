@@ -2734,7 +2734,7 @@ Ran 6 tests for test/SymbolicCreate2Factory.t.sol:SymbolicCreate2Factory
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkContractPrank(bytes32) ([METRICS])
 [PASS] checkFromContract(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkFromTest(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: prank left active by a returning frame with `always_use_create_2_factory`] checkLeakedPrank(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkLeakedPrank(bytes32) ([METRICS])
 [PASS] checkPrankedContract(bytes32) ([METRICS])
 [PASS] checkStartPrankedContract(bytes32) ([METRICS])
 Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]

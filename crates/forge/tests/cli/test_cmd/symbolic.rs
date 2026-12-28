@@ -1504,13 +1504,28 @@ contract SymbolicLoopBound is Test {
 
     function down(uint256 n) internal pure returns (uint256) {
         if (n == 0) return 0;
-        return down(n - 1);
+        return down(n - 1) + 1;
     }
 
     // A recursive call pushes the same return address again, so the bound still applies.
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBoundLimitsRecursion(uint256 n) public pure {
-        assert(down(n) == 0);
+        assert(down(n) <= 2);
+    }
+
+    // Each condition calls a function for the checked multiplication once more than its loop
+    // iterates. For `n = 5` and `m = 3`, the inner loop iterates twice in the first iteration of
+    // the outer one and not at all in the second.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresCallsInNestedConditions(uint256 n, uint256 m) public pure {
+        uint256 i = 1;
+        uint256 pairs;
+        for (; i * i < n; ++i) {
+            for (uint256 j = i; i * j < m; ++j) {
+                ++pairs;
+            }
+        }
+        assert(i != 3 || pairs != 2);
     }
 
     // The loop always runs five times, and no decoded value or checked addition in it can fail. An
@@ -1582,6 +1597,17 @@ contract SymbolicLoopBound is Test {
         }
     }
 
+    // Only the solver can tell that `n >= 3` does not leave the loop in the fourth iteration, so
+    // for such an `n` only three iterations branch.
+    /// forge-config: default.symbolic.loop = 3
+    function checkLoopBoundIgnoresInfeasibleExit(uint8 n) public pure {
+        if (n > 11) return;
+        uint256 x = uint256(n) + n / 3;
+        uint256 i = 1;
+        while (i + i <= 2 * x) ++i;
+        assert(i != 5);
+    }
+
     // The second loop always runs five times, which says nothing about the first one.
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBoundIgnoresLaterConstantLoop(uint8 n) public pure {
@@ -1590,6 +1616,32 @@ contract SymbolicLoopBound is Test {
         uint256 sum;
         for (uint256 j; j < 5; ++j) sum += j;
         assert(sum == 10);
+    }
+
+    // Asking the solver whether the last iteration of the loop branched starts no timeout for the
+    // other paths, which take longer than that.
+    /// forge-config: default.symbolic.loop = 3
+    /// forge-config: default.symbolic.timeout = 1
+    function checkLoopBoundLeavesTimeToOtherPaths(bool loops, uint8 n, uint8 bits) public pure {
+        if (loops) {
+            if (n > 11) return;
+            uint256 x = uint256(n) + n / 3;
+            uint256 i = 1;
+            while (i + i <= 2 * x) ++i;
+            assert(i < 100);
+        } else {
+            uint256 sum;
+            if (bits & 1 != 0) ++sum;
+            if (bits & 2 != 0) ++sum;
+            if (bits & 4 != 0) ++sum;
+            if (bits & 8 != 0) ++sum;
+            if (bits & 16 != 0) ++sum;
+            if (bits & 32 != 0) ++sum;
+            if (bits & 64 != 0) ++sum;
+            if (bits & 128 != 0) ++sum;
+            for (uint256 i; i < 1000; ++i) sum += i;
+            assert(sum >= 499500);
+        }
     }
 
     // Without a symbolic branch, only the depth limit stops a loop that never ends.
@@ -1607,19 +1659,22 @@ contract SymbolicLoopBound is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 11 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 14 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallsInNestedConditions(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresEarlierBranch(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInfeasibleExit(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
 [PASS] checkLoopBoundIgnoresLaterConstantLoop(uint8) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (500)] checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256) ([METRICS])
+[PASS] checkLoopBoundLeavesTimeToOtherPaths(bool,uint8,uint8) ([METRICS])
 [PASS] checkLoopBoundLimitsRecursion(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsCodeBehindSearch(uint256[4]) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 7 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 5 passed; 9 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -6708,9 +6763,20 @@ contract Counter {
     }
 }
 
+contract Deployed {
+    uint256 number;
+
+    constructor(Reverter reverter, uint256 a) {
+        try reverter.f(a) {
+            if (a > 9) number = a;
+        } catch {}
+    }
+}
+
 contract SymbolicFuzzCorpusReverts is Test {
     Reverter reverter;
     Counter counter;
+    uint256 number;
 
     function setUp() public {
         reverter = new Reverter();
@@ -6726,6 +6792,14 @@ contract SymbolicFuzzCorpusReverts is Test {
             assembly {
                 invalid()
             }
+        }
+    }
+
+    function onStoreCheatcodeError(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) == 9) {
+            try reverter.f(9) {} catch {}
+            vm.expectRevert("expected");
+            reverter.f(9);
         }
     }
 
@@ -6762,10 +6836,36 @@ contract SymbolicFuzzCorpusReverts is Test {
         assertTrue(a != 9);
     }
 
+    // The wrong revert for 9 is ignored, but not that the call succeeds for other inputs.
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevert(uint256 a) public {
+        vm.expectRevert("expected");
+        reverter.f(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevertTransfer(uint256 value) public {
+        vm.expectRevert("expected");
+        (bool success,) = address(0xBEEF).call{value: value}("");
+        assertTrue(success);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevertDeployCode(uint256 a) public {
+        vm.expectRevert("expected");
+        vm.deployCode("SymbolicFuzzCorpusReverts.t.sol:Deployed", abi.encode(reverter, a));
+    }
+
     /// forge-config: default.fuzz.fail_on_revert = false
     function testFuzz_storageHookRevert(uint256 a) public {
         vm.registerSstoreHook(address(counter), this.onStore.selector);
         counter.set(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ownStorageHookRevert(uint256 a) public {
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        number = a;
     }
 
     // Forge names the reverting frame, not a halting callback, so the revert is ignored.
@@ -6773,6 +6873,13 @@ contract SymbolicFuzzCorpusReverts is Test {
     function testFuzz_storageHookHalt(uint256 a) public {
         vm.registerSstoreHook(address(counter), this.onStoreHalt.selector);
         counter.set(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookCheatcodeError(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStoreCheatcodeError.selector);
+        counter.set(a);
+        assertTrue(a != 42);
     }
 
     // The hooked contract, not the callback, is the `vm.assumeNoRevert` reverter.
@@ -6809,9 +6916,16 @@ contract SymbolicFuzzCorpusReverts is Test {
     assert_eq!(status("checkRequire(uint256)"), "pass");
     assert_eq!(status("testFuzz_externalRevert(uint256)"), "pass");
     assert_eq!(status("testFuzz_caughtExternalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_expectRevert(uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_expectRevertTransfer(uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_expectRevertDeployCode(uint256)"), "fail_counterexample");
     assert_eq!(status("testFuzz_storageHookRevert(uint256)"), "fail_counterexample");
     assert_eq!(raw_args("testFuzz_storageHookRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_ownStorageHookRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_ownStorageHookRevert(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookHalt(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookCheatcodeError(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_storageHookCheatcodeError(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookAssumedRevert(uint256)"), "pass");
 }
 
@@ -6967,7 +7081,7 @@ contract SymbolicSoundnessHardening is Test {
         SvmDynamic(SVM_ADDRESS).createInt(300, "too-wide");
     }
 
-    function checkPrankDelegatecallReportsUnsupported() public {
+    function checkPrankDelegatecall() public {
         vm.prank(address(0xB0B));
         (bool ok,) = address(target).delegatecall(abi.encodeWithSignature("noop()"));
         assertTrue(ok);
@@ -6984,9 +7098,9 @@ Ran 5 tests for test/SymbolicSoundnessHardening.t.sol:SymbolicSoundnessHardening
 [PASS] checkConstrainedStorageKeyUsesConcreteSlot(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic svm.create integer bits] checkCreateIntRejectsOversizedBits() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic svm.create integer bits] checkCreateUintRejectsOversizedBits() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic prank delegatecall] checkPrankDelegatecallReportsUnsupported() ([METRICS])
+[PASS] checkPrankDelegatecall() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic randomUint bits] checkRandomUintRejectsOversizedBits() ([METRICS])
-Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

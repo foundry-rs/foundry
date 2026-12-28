@@ -17,6 +17,7 @@ use evm2_macros::instruction;
 use std::{
     cell::{Cell, RefCell},
     fmt,
+    marker::PhantomData,
     sync::Arc,
 };
 
@@ -56,6 +57,8 @@ thread_local! {
 pub struct CancellationGuard {
     /// The cancellation of the surrounding execution, which is suspended meanwhile.
     surrounding: Option<Running>,
+    /// Keeps the guard on its thread, whose surrounding cancellation it restores.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl CancellationGuard {
@@ -63,7 +66,7 @@ impl CancellationGuard {
     pub fn new(cancellation: Option<Arc<impl Cancellation + 'static>>) -> Self {
         COUNTDOWN.set(POLL_INTERVAL);
         let running = cancellation.map(|cancellation| Running { cancellation, cancelled: false });
-        Self { surrounding: RUNNING.replace(running) }
+        Self { surrounding: RUNNING.replace(running), _not_send: PhantomData }
     }
 
     /// Returns whether the cancellation stopped a frame.
@@ -190,7 +193,8 @@ mod tests {
         cache.accounts().write().insert(address, Default::default());
         cache.storage().write().insert(address, [(zero, zero)].into_iter().collect());
         cache.block_hashes().write().insert(zero, B256::ZERO);
-        let mut fork = ForkDb::new(SharedBackend::spawn_backend_thread(provider, cache, None), 1);
+        let mut fork =
+            ForkDb::new(SharedBackend::spawn_backend_thread(provider, cache, None), 1, None);
 
         let cancellation = Arc::new(TestCancellation::default());
         let _guard = CancellationGuard::new(Some(cancellation.clone()));

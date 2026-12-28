@@ -10,7 +10,7 @@ use alloy_serde::WithOtherFields;
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
-use anvil::NodeConfig;
+use anvil::{NodeConfig, eth::pool::transactions::TransactionOrder};
 use foundry_cli::utils::parse_json;
 use foundry_common::{
     provider::ProviderBuilder,
@@ -28,7 +28,7 @@ use tempo_contracts::{
         ICurrentCommittee, IReceivePolicyGuard, IRolesAuth, ITIP20, ITIP20Factory, ITIP403Registry,
         IZoneFactory, NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
         TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
-        ZONE_FACTORY_ADDRESS,
+        ZONE_FACTORY_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
     },
     zones::ZonePortal,
 };
@@ -769,6 +769,126 @@ async fn current_committee_cast_run_decoding(cmd: _) {
         .stdout_lossy();
     assert!(setter_stdout.contains("CurrentCommittee::setCommitteeMembers(1"), "{setter_stdout}");
     assert!(setter_stdout.contains("← [Revert] Unauthorized()"), "{setter_stdout}");
+}
+
+// At a later hardfork than the node's, `cast call --trace` and `cast run` execute its zone
+// contracts, also for the earlier transactions of the replayed block.
+#[casttest]
+async fn trace_hardfork_upgrades_zone_contracts(cmd: _) {
+    let config = NodeConfig::test_tempo()
+        .with_hardfork(Some(TempoHardfork::T14.into()))
+        .with_transaction_order(TransactionOrder::Fifo);
+    let (api, handle) = anvil::spawn(config).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let owner = handle.dev_accounts().next().unwrap();
+    let portal_impl = ZONE_PORTAL_IMPL_ADDRESS.to_string();
+    // Added by the T15 portal.
+    let signature = "isIdentityEnforced()(bool)";
+    let later = ["--hardfork", "tempo:T15"];
+
+    let call = ["call", &portal_impl, signature, "--rpc-url", &rpc, "--trace"];
+    cmd.cast_fuse().args(call).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5AD1000000000000000000000000000000000000::[..]
+    └─ ← [Revert] EvmError: Revert
+
+
+[GAS]
+
+"#]]);
+    cmd.cast_fuse().args(call).args(later).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5AD1000000000000000000000000000000000000::[..]
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    // Mine a block that creates a zone and calls its portal.
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let factory = IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider);
+    let create = factory
+        .createZone(IZoneFactory::CreateZoneParams {
+            initialToken: PATH_USD_ADDRESS,
+            accessMode: false,
+            gatewayMode: false,
+            allowedAccounts: vec![],
+            zoneGateways: vec![],
+            admin: owner,
+            sequencers: vec![owner],
+            threshold: 1,
+            rpcUrl: String::new(),
+        })
+        .from(owner);
+    let zone = create.call().await.unwrap().portal;
+    let create = create.send().await.unwrap();
+    let input = keccak256("isIdentityEnforced()")[..4].to_vec();
+    let mut calls = Vec::new();
+    for portal in [zone, ZONE_PORTAL_IMPL_ADDRESS] {
+        let call = TransactionRequest::default()
+            .from(owner)
+            .to(portal)
+            .with_input(input.clone())
+            .with_gas_limit(1_000_000);
+        calls.push(provider.send_transaction(call.into()).await.unwrap());
+    }
+    api.evm_mine(None).await.unwrap();
+    assert!(create.get_receipt().await.unwrap().status());
+    let mut hashes = Vec::new();
+    for call in calls {
+        let receipt = call.get_receipt().await.unwrap();
+        assert!(!receipt.status());
+        assert_eq!(receipt.block_number, Some(1));
+        hashes.push(receipt.transaction_hash.to_string());
+    }
+
+    // The block's first transaction creates the zone, so this also covers the replayed state.
+    let run = ["run", &hashes[0], "--rpc-url", &rpc];
+    cmd.cast_fuse().args(run).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5ad0000000000000000000000000000000000001::[..]
+    ├─ [..] 0x5AD1000000000000000000000000000000000000::[..] [delegatecall]
+    │   └─ ← [Revert] EvmError: Revert
+    └─ ← [Revert] EvmError: Revert
+
+
+[GAS]
+
+"#]]);
+    cmd.cast_fuse().args(run).args(later).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5ad0000000000000000000000000000000000001::[..]
+    ├─ [..] 0x5AD1000000000000000000000000000000000000::[..] [delegatecall]
+    │   └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    // Without replaying the block.
+    for source in ["--quick", "--prestate-tracer"] {
+        cmd.cast_fuse()
+            .args(["run", &hashes[1], "--rpc-url", &rpc, source])
+            .args(later)
+            .assert_success()
+            .stdout_eq(str![[r#"
+Traces:
+  [..] 0x5AD1000000000000000000000000000000000000::[..]
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+    }
 }
 
 #[casttest]

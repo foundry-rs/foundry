@@ -1160,13 +1160,11 @@ contract SymbolicLongLoop {
         for (uint256 i; i < n; ++i) sum += 2;
     }
 
-    /// forge-config: default.symbolic.max_depth = 100000
     function checkTwice(uint256 n) public pure {
         if (n > 600) return;
         assert(twice(n) == 2 * n);
     }
 
-    /// forge-config: default.symbolic.max_depth = 100000
     function checkTwiceFails(uint256 n) public pure {
         if (n > 600) return;
         assert(twice(n) != 1100);

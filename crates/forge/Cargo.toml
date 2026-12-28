@@ -124,6 +124,7 @@ globset = "0.4"
 similar-asserts.workspace = true
 svm.workspace = true
 tempfile.workspace = true
+tempo-contracts.workspace = true
 
 alloy-signer-local.workspace = true
 base-common-consensus = { workspace = true, features = ["serde", "std"] }
@@ -135,8 +136,9 @@ blst.workspace = true
 commonware-codec.workspace = true
 
 [features]
-default = ["jemalloc", "asm-keccak", "optimism"]
+default = ["jemalloc", "asm-keccak", "keccak-cache-global", "optimism"]
 asm-keccak = ["alloy-primitives/asm-keccak"]
+keccak-cache-global = ["alloy-primitives/keccak-cache-global"]
 jemalloc = ["foundry-cli/jemalloc"]
 mimalloc = ["foundry-cli/mimalloc"]
 tracy-allocator = ["foundry-cli/tracy-allocator"]

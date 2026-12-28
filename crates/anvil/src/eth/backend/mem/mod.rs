@@ -52,7 +52,7 @@ use crate::{
         error::{BlockchainError, ErrDetail, InvalidTransactionError},
         fees::{FeeDetails, FeeManager, FeeSnapshot},
         macros::node_info,
-        pool::transactions::PoolTransaction,
+        pool::transactions::{PoolTransaction, to_marker},
         preserve_simulation_request_fields,
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
@@ -571,6 +571,8 @@ pub struct CallOutcome {
     pub output: Bytes,
     /// Gas consumed by the call, including calldata floors and refunds.
     pub gas_used: u128,
+    /// Gas spent by the call before refunds, including calldata floors.
+    pub gas_spent: u128,
     /// State changes of the call.
     pub state: PendingState,
 }
@@ -580,6 +582,7 @@ impl From<Executed> for CallOutcome {
         Self {
             exit: result.stop,
             gas_used: result.tx_gas_used() as u128,
+            gas_spent: result.total_gas_spent.max(result.floor_gas) as u128,
             output: result.output,
             state,
         }
@@ -3420,8 +3423,9 @@ fn get_pool_transactions_nonce(
     pool_transactions
         .iter()
         .filter(|tx| {
+            // Other nonce lanes provide their own markers and do not advance the account nonce.
             *tx.pending_transaction.sender() == address
-                && !tx.pending_transaction.transaction.as_ref().has_nonzero_tempo_nonce_key()
+                && tx.provides == [to_marker(tx.pending_transaction.nonce(), address)]
         })
         .map(|tx| tx.pending_transaction.nonce())
         .max()

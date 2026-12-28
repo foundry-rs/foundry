@@ -40,10 +40,16 @@ impl SymbolicExecutor {
             // The fork may have fixed a word.
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
-        if state.prank.has_active() {
+        if state.next_call_prank(&mut self.cx, false).is_some() {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
-            state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+            state.resolve_prank_addresses(
+                &mut self.cx,
+                executor,
+                false,
+                true,
+                self.equivalence.is_some(),
+            );
             let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
             if let Some((canonical, existing_words)) = recorded_alias_split {
@@ -126,7 +132,7 @@ impl SymbolicExecutor {
         // not model.
         if matches!(kind, CreateKind::Create2)
             && executor.always_use_create_2_factory
-            && (state.call_depth == 0 || state.prank.has_active())
+            && state.uses_create2_factory()
         {
             return Err(SymbolicError::Unsupported(
                 "CREATE2 through the CREATE2 factory with `always_use_create_2_factory`",
@@ -136,9 +142,14 @@ impl SymbolicExecutor {
         // Like Forge, a prank sets the creator: the constructor's `msg.sender`, the account whose
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
-        let inherited_prank = state.callers();
-        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
-        let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
+        state.resolve_prank_addresses(
+            &mut self.cx,
+            executor,
+            false,
+            true,
+            self.equivalence.is_some(),
+        );
+        let (creator, creator_word, callee_pranks) = state.prank_next_call(&mut self.cx, false);
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
         if creator != state.address
@@ -287,15 +298,11 @@ impl SymbolicExecutor {
         let isolated =
             matches!(kind, CreateKind::Create) && state.starts_isolated_transaction(executor);
         let mut child = state.child(frame);
-        child.prank.inherited = inherited_prank;
+        child.pranks = callee_pranks;
         child.world = failure_world.clone();
         if isolated {
             child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
-        }
-        if let Some((origin, origin_word)) = pranked_origin {
-            child.origin = origin;
-            child.origin_word = origin_word;
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);
@@ -415,11 +422,6 @@ impl SymbolicExecutor {
                 )
             });
         self.cx.restore_recording_concrete_ite_split(saved_ite_split);
-        // The caller drops a prank that the frame leaves active, which Forge may apply to calls of
-        // the sender.
-        if result.iter().flatten().any(|outcome| outcome.state.prank.has_active()) {
-            self.unobserved_sender = None;
-        }
         result
     }
 

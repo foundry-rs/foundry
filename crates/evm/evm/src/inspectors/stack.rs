@@ -252,7 +252,6 @@ impl<BLOCK: Clone> InspectorStackBuilder<BLOCK> {
             let mut cheatcodes = Cheatcodes::new(config);
             cheatcodes.set_extra_cheatcode_addresses(self.extra_cheatcode_addresses);
             if let Some(analysis) = self.analysis {
-                stack.set_analysis(analysis.clone());
                 cheatcodes.core.set_analysis(CheatcodeAnalysis::new(analysis));
             }
             if let Some(wallets) = self.wallets {
@@ -329,7 +328,7 @@ macro_rules! changed {
 /// The collected results of [`InspectorStack`].
 pub struct InspectorData<FEN: FoundryEvmNetwork> {
     pub logs: Vec<Log>,
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     pub traces: Option<SparsedTraceArena>,
     pub line_coverage: Option<HitMaps>,
     pub edge_coverage: Option<EdgeCoverage>,
@@ -406,9 +405,6 @@ struct PendingCallTrace {
 /// See [`InspectorStack`].
 #[derive(Default, Clone, Debug)]
 pub struct InspectorStackInner {
-    /// Solar compiler instance, to grant syntactic and semantic analysis capabilities.
-    pub analysis: Option<Analysis>,
-
     // Inspectors.
     // These are boxed to reduce the size of the struct and slightly improve performance of the
     // `if let Some` checks.
@@ -439,8 +435,6 @@ pub struct InspectorStackInner {
     /// inspector.
     pub instrumented_cmp_log: bool,
     pub enable_isolation: bool,
-    /// Move labels out of disposable cheatcode state when collecting the call result.
-    pub(crate) take_labels: bool,
     /// Whether calls into fork contracts prefetch the remote state they are about to read, see
     /// [`Backend::prefetch_call`](foundry_evm_core::backend::Backend::prefetch_call).
     pub fork_prefetch: bool,
@@ -715,12 +709,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
     #[inline]
     pub fn new() -> Self {
         Self { cheatcodes: None, inner: InspectorStackInner::default() }
-    }
-
-    /// Set the solar compiler instance.
-    #[inline]
-    pub fn set_analysis(&mut self, analysis: Analysis) {
-        self.analysis = Some(analysis);
     }
 
     /// Set the cancellation state checked during EVM execution.
@@ -1083,7 +1071,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                     edge_coverage,
                     log_collector,
                     tempo_labels,
-                    take_labels,
                     tracer,
                     transient_storage_tracer,
                     revert_diag,
@@ -1133,13 +1120,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         InspectorData {
             logs: log_collector.and_then(|logs| logs.into_captured_logs()).unwrap_or_default(),
             labels: {
-                let mut labels = match &mut cheatcodes {
-                    Some(c) if take_labels => std::mem::take(&mut c.core.labels),
-                    Some(c) => c.core.labels.clone(),
-                    None => Default::default(),
-                };
-                if let Some(tempo_labels) = tempo_labels {
-                    labels.extend(tempo_labels.labels);
+                let mut labels =
+                    cheatcodes.as_ref().map(|c| c.core.labels.clone()).unwrap_or_default();
+                if let Some(tempo_labels) = tempo_labels
+                    && !tempo_labels.labels.is_empty()
+                {
+                    Arc::make_mut(&mut labels).extend(tempo_labels.labels);
                 }
                 labels
             },
@@ -1945,9 +1931,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 .recv_timeout(std::time::Duration::from_secs(1));
         }
 
-        // Line coverage steps every opcode, so most of them reach only its hook. This mirrors what
-        // `step_hooks_slow` does for such an opcode. While a storage hook can run, the cheatcodes
-        // step every opcode, so none of them comes here.
+        // Most `JUMPDEST`s and `JUMPI`s that line coverage steps reach only its hook. This mirrors
+        // what `step_hooks_slow` does for such an opcode. While a storage hook can run, the
+        // cheatcodes step every opcode, so none of them comes here.
         let inner = &mut *self.inner;
         if !inner.line_coverage_slow_steps.contains(interp.opcode())
             && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
@@ -2065,8 +2051,25 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             && let Some((cheats, backend, inner)) = self.cheats_and_backend()
         {
             crate::utils::cold_path();
+            let ran = interp.result().is_ok();
             cheats.step_end_hook(interp, backend, inner);
+            // A failed `expectEmit` or storage hook stops the frame after the instruction, when
+            // the interpreter is already at the next one.
+            if ran
+                && interp.result().is_err()
+                && let Some(line_coverage) = self.line_coverage()
+            {
+                line_coverage.stop_before(interp);
+            }
         }
+    }
+
+    /// Returns the line coverage inspector if it covers the running frame, which it does not for
+    /// the frames that a storage hook runs.
+    fn line_coverage(&mut self) -> Option<&mut LineCoverageCollector> {
+        let storage_hook_active =
+            self.cheatcodes.as_deref().is_some_and(Cheatcodes::is_storage_hook_active);
+        self.inner.line_coverage.as_deref_mut().filter(|_| !storage_hook_active)
     }
 
     /// Reads the opcodes the cheatcodes and the other step inspectors step again.
@@ -2263,6 +2266,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         // A recursion can run without a `JUMPDEST`, which would poll.
         if depth > 0 && inner.execution_cancellation.is_some() && cancellation::poll() {
             interp.set_stop(InstrStop::Stop);
+            if let Some(line_coverage) = self.line_coverage() {
+                line_coverage.stop_before(interp);
+            }
         }
     }
 
@@ -2272,6 +2278,12 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
 
     fn step_end(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         self.step_end_inlined(interp);
+    }
+
+    fn frame_end(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+        if let Some(line_coverage) = self.line_coverage() {
+            Inspector::<TypesFor<FEN>>::frame_end(line_coverage, interp);
+        }
     }
 
     fn log(&mut self, log: &Log, host: &mut FoundryEvmFor<'_, FEN>) {
