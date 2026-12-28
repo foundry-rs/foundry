@@ -1435,10 +1435,8 @@ mod tests {
         std::fs::create_dir_all(&paths.sources).unwrap();
         std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
         std::fs::write(&bridge, r#"import "./Lib.sol";"#).unwrap();
-        let sources = Sources::from([(
-            root.clone(),
-            Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol"; import "./Lib.sol";"#),
-        )]);
+        let imports_bridge = r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#;
+        let imports_both = r#"pragma solidity ^0.8.0; import "./Bridge.sol"; import "./Lib.sol";"#;
         let version = Version::new(0, 8, 25);
         let compiler = VersionsOnly(vec![CompilerVersion::Installed(version.clone())]);
         let mut project =
@@ -1446,19 +1444,21 @@ mod tests {
         let mut via_ir = project.settings.clone();
         via_ir.solc.via_ir = Some(true);
         project.additional_settings.insert("via_ir".into(), via_ir);
-        let graph = || {
-            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone()).unwrap()
+        let graph = |source| {
+            let sources = Sources::from([(root.clone(), Source::new(source))]);
+            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap()
         };
 
-        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        let edges = graph(imports_bridge).into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "default")));
 
         project.restrictions.entry(lib).or_default().restrictions.solc.via_ir = Some(true);
-        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        let edges = graph(imports_bridge).into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "via_ir")));
 
         project.restrictions.entry(bridge).or_default().restrictions.solc.via_ir = Some(false);
-        let err = graph().into_sources_by_version(&project).err().unwrap();
+        // An import that the input reaches in two ways is listed once.
+        let err = graph(imports_both).into_sources_by_version(&project).err().unwrap();
         snapbox::assert_data_eq!(
             err.to_string(),
             snapbox::str![[r#"
@@ -1470,7 +1470,7 @@ mod tests {
         );
 
         project.additional_settings.remove("via_ir").unwrap();
-        let err = graph().into_sources_by_version(&project).err().unwrap();
+        let err = graph(imports_bridge).into_sources_by_version(&project).err().unwrap();
         snapbox::assert_data_eq!(
             err.to_string(),
             snapbox::str!["Missing profile satisfying settings restrictions for src/Lib.sol"]
