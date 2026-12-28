@@ -4,8 +4,9 @@
 //! They are consumed only where the sign or a non-wrapping product is established.
 
 use super::{
-    ConstraintContext, IntervalWalk, SymBinOp, SymBoolExpr, SymBoolExprKind, SymCmpOp, SymExpr,
-    SymExprKind, U256, WordInterval, euclidean_sum_dividend, literal_order, rounded_down_dividend,
+    ConstraintContext, HashMap, IntervalWalk, SymBinOp, SymBoolExpr, SymBoolExprKind, SymCmpOp,
+    SymExpr, SymExprKind, U256, WordInterval, euclidean_sum_dividend, literal_order,
+    rounded_down_dividend,
 };
 
 /// `anchor - below <= rounded <= anchor + above` over mathematical integers.
@@ -559,6 +560,26 @@ impl ConstraintContext {
         }
     }
 
+    /// Returns the pairs `(k, large)` of each conjunct that literally asserts `x * k <= large` or
+    /// `x * k < large`, by factor `x`, in the iteration order of `facts`.
+    fn scaled_order_facts(&self) -> &HashMap<SymExpr, Vec<(SymExpr, SymExpr)>> {
+        self.scaled_order_facts.get_or_init(|| {
+            let mut scaled = HashMap::<_, Vec<_>>::default();
+            for (small, large, _) in self.facts.iter().filter_map(literal_order) {
+                if let SymExprKind::BinOp(SymBinOp::Mul, left, right) = small.kind() {
+                    scaled.entry(left.clone()).or_default().push((right.clone(), large.clone()));
+                    if right != left {
+                        scaled
+                            .entry(right.clone())
+                            .or_default()
+                            .push((left.clone(), large.clone()));
+                    }
+                }
+            }
+            scaled
+        })
+    }
+
     /// Returns whether another conjunct asserts `small * k <= large * l` with `l <= k` and a
     /// positive `k`, as in a cross-multiplied collateral check. When `small * k` does not wrap,
     /// `small > large` would give `small * k > large * k >= large * l`, using `k > 0` and
@@ -570,13 +591,9 @@ impl ConstraintContext {
         large: &SymExpr,
         walk: &mut IntervalWalk,
     ) -> bool {
-        self.facts.iter().filter_map(literal_order).any(|(scaled_small, scaled_large, _)| {
-            let (Some(k), Some(l)) = (
-                scaled_small.other_operand(SymBinOp::Mul, small),
-                scaled_large.other_operand(SymBinOp::Mul, large),
-            ) else {
-                return false;
-            };
+        let Some(scaled) = self.scaled_order_facts().get(small) else { return false };
+        scaled.iter().any(|(k, scaled_large)| {
+            let Some(l) = scaled_large.other_operand(SymBinOp::Mul, large) else { return false };
             self.interval_cached(k, walk)
                 .zip(self.interval_cached(l, walk))
                 .is_some_and(|(k, l)| !k.min.is_zero() && l.max <= k.min)

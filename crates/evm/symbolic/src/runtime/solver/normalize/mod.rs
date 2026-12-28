@@ -1,7 +1,7 @@
 //! Constraint and expression normalization for solver queries.
 
 use super::{reasoning::remove_implied_monotonic_constraints, *};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 mod mul_div;
 mod polynomial;
@@ -761,6 +761,10 @@ pub(super) struct ConstraintContext {
     strict_order_facts: HashSet<(SymExpr, SymExpr)>,
     /// The least signed upper bound each word is asserted to have, by a `<s` conjunct.
     signed_upper_bounds: HashMap<SymExpr, I256>,
+    /// For each factor `x` of a product `x * k` that a literal `<=` or `<` conjunct asserts to be
+    /// at most `large`, the pairs `(k, large)` in the iteration order of `facts`, built on first
+    /// use.
+    scaled_order_facts: OnceCell<HashMap<SymExpr, Vec<(SymExpr, SymExpr)>>>,
     /// Whether the context is complete, so [`Self::interval`] may reuse its results.
     sealed: bool,
     /// What [`Self::interval`] returned for each word once the context was sealed. Each call
