@@ -1549,19 +1549,18 @@ async fn cast_run_upstream_tx_through_amsterdam_fork(cmd: _) {
     }
 }
 
-// Under EIP-8037, a gas limit above the EIP-7825 cap is divided into regular gas and the state gas
-// reservoir. `--enable-tx-gas-limit` keeps the cap, so that the replay divides it like the chain.
-#[casttest]
-async fn cast_run_enable_tx_gas_limit_keeps_state_gas_reservoir(prj: _, cmd: _) {
-    let (api, handle) =
-        anvil::spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into())))
-            .await;
-    // Reverts if the regular gas left is over 2^24, the EIP-7825 cap.
-    let probe = Address::with_last_byte(0xaa);
-    api.anvil_set_code(probe, bytes!("0x63010000005a11600b57005b5f5ffd")).await.unwrap();
+// Mines a transaction to `0x..aa` with a gas limit of 26M, above the EIP-7825 cap, on an Anvil at
+// `hardfork`, with `code` at the target. Returns the transaction hash and the Anvil handle.
+async fn mine_above_tx_gas_limit_cap(
+    hardfork: EthereumHardfork,
+    code: Bytes,
+) -> (String, anvil::NodeHandle) {
+    let (api, handle) = anvil::spawn(NodeConfig::test().with_hardfork(Some(hardfork.into()))).await;
+    let target = Address::with_last_byte(0xaa);
+    api.anvil_set_code(target, code).await.unwrap();
     let tx = TransactionRequest::default()
         .with_from(handle.dev_accounts().next().unwrap())
-        .with_to(probe)
+        .with_to(target)
         .with_gas_limit(26_000_000);
     let receipt = handle
         .http_provider()
@@ -1572,30 +1571,19 @@ async fn cast_run_enable_tx_gas_limit_keeps_state_gas_reservoir(prj: _, cmd: _) 
         .await
         .unwrap();
     assert!(receipt.status());
+    (receipt.transaction_hash.to_string(), handle)
+}
 
-    let tx_hash = receipt.transaction_hash.to_string();
-    let endpoint = handle.http_endpoint();
-    let mut run = |args: &[&str]| {
-        cmd.cast_fuse()
-            .current_dir(prj.root())
-            .args(["run", &tx_hash, "--rpc-url", &endpoint])
-            .args(args)
-            .assert_success()
-    };
-    run(&[]).stdout_eq(str![[r#"
-Traces:
-  [..] 0x00000000000000000000000000000000000000AA::fallback()
-    └─ ← [Revert] EvmError: Revert
-
-
-[GAS]
-
-"#]]);
-
-    // The flag and the config each enable the cap on their own.
-    for (configured, args) in [(false, &["--enable-tx-gas-limit"][..]), (true, &[])] {
-        prj.update_config(|config| config.enable_tx_gas_limit = configured);
-        run(args).stdout_eq(str![[r#"
+// Under EIP-8037, a gas limit above the EIP-7825 cap is divided into regular gas and the state gas
+// reservoir, so replays keep the cap to divide it like the chain.
+#[casttest]
+async fn cast_run_keeps_state_gas_reservoir(cmd: _) {
+    // Reverts if the regular gas left is over 2^24, the EIP-7825 cap.
+    let probe = bytes!("0x63010000005a11600b57005b5f5ffd");
+    let (tx_hash, handle) = mine_above_tx_gas_limit_cap(EthereumHardfork::Amsterdam, probe).await;
+    cmd.args(["run", &tx_hash, "--rpc-url", &handle.http_endpoint()])
+        .assert_success()
+        .stdout_eq(str![[r#"
 Traces:
   [..] 0x00000000000000000000000000000000000000AA::fallback()
     └─ ← [Stop]
@@ -1603,6 +1591,45 @@ Traces:
 
 Transaction successfully executed.
 [GAS]
+
+"#]])
+        .stderr_eq("");
+}
+
+// Before EIP-8037 the cap limits the gas limit, which replays lift unless `--enable-tx-gas-limit`
+// or the config keeps it.
+#[casttest]
+async fn cast_run_enable_tx_gas_limit(prj: _, cmd: _) {
+    let (tx_hash, handle) =
+        mine_above_tx_gas_limit_cap(EthereumHardfork::Osaka, bytes!("0x00")).await;
+    let endpoint = handle.http_endpoint();
+    let mut run = |args: &[&str]| {
+        cmd.cast_fuse()
+            .current_dir(prj.root())
+            .args(["run", &tx_hash, "--rpc-url", &endpoint])
+            .args(args)
+            .assert()
+    };
+    run(&[]).success().stdout_eq(str![[r#"
+Traces:
+  [0] 0x00000000000000000000000000000000000000AA::fallback()
+    └─ ← [Stop]
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    // The flag and the config each enable the cap on their own.
+    for (configured, args) in [(false, &["--enable-tx-gas-limit"][..]), (true, &[])] {
+        prj.update_config(|config| config.enable_tx_gas_limit = configured);
+        run(args).failure().stderr_eq(str![[r#"
+Executing previous transactions from the block.
+Error: EVM error
+
+Context:
+- transaction validation error: transaction [GAS_LIMIT] is greater than the cap (16777216)
 
 "#]]);
     }
