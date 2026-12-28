@@ -1052,7 +1052,7 @@ where
 
 /// Estimates the gas limit of `request` the way [`CastTxBuilder`] fills it, for a transaction a
 /// Tempo fee payer signs afterwards.
-pub(crate) async fn estimate_gas_limit<N: Network, P: Provider<N>>(
+pub(crate) async fn estimate_sponsored_gas_limit<N: Network, P: Provider<N>>(
     provider: &P,
     request: N::TransactionRequest,
     multiplier: Option<u64>,
