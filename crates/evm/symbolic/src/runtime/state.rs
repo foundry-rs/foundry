@@ -15,6 +15,7 @@ use foundry_evm::{
     inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
 };
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
@@ -369,10 +370,13 @@ fn masked_eq_pair<'a>(expr: &'a SymExpr, candidate: &'a SymExpr) -> Option<(&'a 
     if left == expr { right.as_const().map(|mask| (expr, mask)) } else { None }
 }
 
+/// Returns the values that `constraints` force on `vars`, reading `facts` only when a variable
+/// is not forced by a single constraint, and building them in that case if they are not built yet.
 fn collect_forced_vars(
     cx: &mut SymCx,
     constraints: &[SymBoolExpr],
     vars: &SymbolicVars,
+    facts: &OnceCell<ConstraintFacts>,
 ) -> SymbolicModel {
     let mut model = SymbolicModel::default();
     let mut missing = Vec::new();
@@ -387,7 +391,7 @@ fn collect_forced_vars(
         }
     }
     if !missing.is_empty() && !constraints.is_empty() {
-        let facts = ConstraintFacts::collect(constraints);
+        let facts = facts.get_or_init(|| ConstraintFacts::collect(constraints));
         for (var, var_expr) in missing {
             if let Some(value) = facts.forced_exprs.get(&var_expr).copied().or_else(|| {
                 facts.forced_exprs.iter().find_map(|(expr, &value)| {
@@ -461,10 +465,11 @@ fn simplify_expr_with_constraints(
     }
     let mut vars = SymbolicVars::default();
     expr.collect_eval_vars(&mut vars);
-    let model = collect_forced_vars(cx, constraints, &vars);
-    let facts = ConstraintFacts::collect(constraints);
+    let facts = OnceCell::new();
+    let model = collect_forced_vars(cx, constraints, &vars, &facts);
+    let facts = facts.get_or_init(|| ConstraintFacts::collect(constraints));
     let mut cache = SimplifyCache::default();
-    simplify_expr_cached(cx, expr, &model, &facts, &mut cache)
+    simplify_expr_cached(cx, expr, &model, facts, &mut cache)
 }
 
 fn simplify_expr_cached(
@@ -1228,7 +1233,8 @@ impl PathState {
         let mut vars = SymbolicVars::default();
         expr.collect_eval_vars(&mut vars);
         let var_count = vars.len();
-        let model = collect_forced_vars(cx, &self.constraints, &vars);
+        let facts = OnceCell::new();
+        let model = collect_forced_vars(cx, &self.constraints, &vars, &facts);
         if model.len() == var_count {
             return expr.eval_model_recording_keccak_preimages(cx, &model).ok();
         }
@@ -1239,9 +1245,9 @@ impl PathState {
         // A free input can still drop out once forced inputs and known branch conditions are
         // substituted, such as `t` in a merged `s != 0 && s <= t` on a path where `s == 0`,
         // or the dead arm of `ite(cond, a, b)` once `cond` or `!cond` is in the constraints.
-        let facts = ConstraintFacts::collect(&self.constraints);
+        let facts = facts.get_or_init(|| ConstraintFacts::collect(&self.constraints));
         let mut cache = SimplifyCache::default();
-        let expr = simplify_expr_cached(cx, expr, &model, &facts, &mut cache);
+        let expr = simplify_expr_cached(cx, expr, &model, facts, &mut cache);
         if expr.has_eval_vars() {
             return None;
         }
@@ -1257,15 +1263,16 @@ impl PathState {
         if self.constraints.is_empty() {
             return None;
         }
-        let facts = ConstraintFacts::collect(&self.constraints);
+        let built_facts = OnceCell::new();
+        let facts = built_facts.get_or_init(|| ConstraintFacts::collect(&self.constraints));
         if let Some(value) = facts.eval_known_bool(cond) {
             return Some(value);
         }
         let mut vars = SymbolicVars::default();
         cond.collect_eval_vars(&mut vars);
-        let model = collect_forced_vars(cx, &self.constraints, &vars);
+        let model = collect_forced_vars(cx, &self.constraints, &vars, &built_facts);
         let mut cache = SimplifyCache::default();
-        let simplified = simplify_bool_cached(cx, cond, &model, &facts, &mut cache);
+        let simplified = simplify_bool_cached(cx, cond, &model, facts, &mut cache);
         facts.eval_known_bool(&simplified)
     }
 
