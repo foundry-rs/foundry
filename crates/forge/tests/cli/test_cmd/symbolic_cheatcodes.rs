@@ -5724,8 +5724,8 @@ Suite result: FAILED. 4 passed; 15 failed; 0 skipped; [ELAPSED]
 // State that cheatcodes wrote through a free address lands on the account the path later fixes
 // the address to.
 // A read of an account's empty code or balance does not keep state written through a free address
-// from settling onto it, while a read of other state that the written state would change still
-// does.
+// from settling onto it, and a read of other state that the written state would change forks on
+// whether the address names the account.
 #[forgetest_init]
 fn symbolic_fixed_address_and_reverted_cheatcode_state(prj: _, cmd: _) {
     prj.add_test(
@@ -6316,19 +6316,19 @@ Ran 16 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkBalanceReadInFailedCall(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkBalanceReadReverted(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCachedRead(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeReadAfterEtch(address) ([METRICS])
+[PASS] checkCodeReadAfterEtch(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCodehashRead(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCreateNonce(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCreateNonce(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNestedCreatePay(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNestedPay(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceGuard(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkPersistentRead(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNonceGuard(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNonceRead(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNonceThenCreate(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPersistentRead(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSelfBalanceRead(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkTemporaryCode(address) ([METRICS])
-Suite result: FAILED. 0 passed; 16 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkStorageRead(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkTemporaryCode(address) ([METRICS])
+Suite result: FAILED. 1 passed; 15 failed; 0 skipped; [ELAPSED]
 
 Ran 12 tests for test/SymbolicRevertKeepsCheatcodes.t.sol:SymbolicRevertKeepsCheatcodes
 [FAIL: expected an emit, but no logs were emitted afterwards. you might have mismatched events or not enough events were emitted; counterexample: 		[SENDER] [SENDER] calldata=0x3e65ad21 args=[]] checkExpectEmitSurvivesRevertingCall() ([METRICS])
@@ -6438,12 +6438,39 @@ contract SymbolicLateBalance is Test {
         assert(LATE.balance != 7);
     }
 
-    // Must not pass: the failed call also sets the balance that `LATE` got of its own since.
+    // Fails: the failed call also sets the balance that `LATE` got of its own since.
     function checkDealInFailedCallAfterOwnBalance(address who) public {
         vm.deal(who, 5);
         vm.deal(LATE, 1);
         try this.dealAndRevert(who) {} catch {}
         if (who == LATE) assert(LATE.balance != 7);
+    }
+
+    function checkDealInFailedCallAfterDeployment(address who) public {
+        vm.deal(who, 1);
+        new Sink();
+        try this.dealAndRevert(who) {} catch {}
+        assert(who.balance == 7);
+    }
+
+    function dealTwiceAndRevert(address who) external {
+        vm.deal(who, 7);
+        vm.deal(LATE, 1);
+        revert();
+    }
+
+    // Must not pass: the failed call dealt through the address before it reached `LATE`.
+    function checkOwnBalanceInFailedCall(address who) public {
+        try this.dealTwiceAndRevert(who) {} catch {}
+        if (who == LATE) assert(LATE.balance != 1);
+    }
+
+    function checkPaymentFromAddress(address who) public {
+        vm.deal(who, 5);
+        vm.prank(who);
+        (bool ok,) = LATE.call{value: 2}("");
+        assert(ok);
+        if (who == LATE) assert(who.balance == 5);
     }
 
     function dealRestoreAndRevert(address who, uint256 snapshot) external {
@@ -6478,19 +6505,264 @@ contract SymbolicLateBalance is Test {
 
     assert_symbolic(cmd.args(symbolic_contract("SymbolicLateBalance"))).failure().stdout_eq(str![[r#"
 ...
-Ran 11 tests for test/SymbolicLateBalance.t.sol:SymbolicLateBalance
+Ran 14 tests for test/SymbolicLateBalance.t.sol:SymbolicLateBalance
 [PASS] checkBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkCallThroughAddress(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 0x000000000000000000000000000000000000bEEF]] checkCodehashThroughOtherAddress(address,address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call that restored a snapshot from before a symbolic address was used] checkDealAfterRestoreInFailedCall(address,address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call that restored a snapshot from before a symbolic address was used] checkDealBeforeRestoreInFailedCall(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkDealInFailedCall(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call with vm.deal through a symbolic address that may name an account it reached later] checkDealInFailedCallAfterOwnBalance(address) ([METRICS])
+[PASS] checkDealInFailedCallAfterDeployment(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkDealInFailedCallAfterOwnBalance(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkDeployment(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkFirstRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call with vm.deal through a symbolic address that may name an account it reached later] checkOwnBalanceInFailedCall(address) ([METRICS])
+[PASS] checkPaymentFromAddress(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkPaymentThroughAddress(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkSelfPayment(address) ([METRICS])
-Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 11 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// An account the run comes to know only after a nonce was written through a symbolic address has
+// that nonce where the address names it.
+#[forgetest_init]
+fn symbolic_late_accounts_keep_the_nonce_of_a_free_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLateNonce.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Empty {
+    function ping() external {}
+}
+
+contract SymbolicLateNonce is Test {
+    address constant LATE = address(0xBEEF);
+
+    // Fails: an account with a nonce exists.
+    function checkCodehash(address who) public {
+        vm.setNonce(who, 4);
+        assert(LATE.codehash == 0);
+    }
+
+    // Fails: `other` exists where `who` names the same account.
+    function checkCodehashThroughOtherAddress(address who, address other) public {
+        vm.setNonce(who, 4);
+        bytes32 hash = other.codehash;
+        assert(who != LATE || other != LATE || hash == 0);
+    }
+
+    // Fails: a creation at an account with a nonce collides.
+    function checkCollision(address who) public {
+        vm.setNonce(who, 4);
+        try new Empty() {} catch {
+            assert(false);
+        }
+    }
+
+    // Fails: the creator's nonce derives the address.
+    function checkCreator(address who) public {
+        vm.setNonce(who, 4);
+        vm.prank(LATE);
+        address created = address(new Empty());
+        assert(created != vm.computeCreateAddress(LATE, 4));
+    }
+
+    function deploy() external {
+        deployCode("SymbolicLateNonce.t.sol:Empty");
+    }
+
+    // Fails: like `checkCollision`.
+    function checkDeployCodeCollision(address who) public {
+        vm.setNonce(who, 4);
+        try this.deploy() {} catch {
+            assert(false);
+        }
+    }
+
+    // Fails: like `checkCreator`.
+    function checkDeployCodeCreator(address who) public {
+        vm.setNonce(who, 4);
+        vm.prank(LATE);
+        address created = deployCode("SymbolicLateNonce.t.sol:Empty");
+        assert(created != vm.computeCreateAddress(LATE, 4));
+    }
+
+    // Fails: the first read of an account sees the nonce written through the address.
+    function checkGetNonce(address who) public {
+        vm.setNonce(who, 4);
+        uint64 nonce = vm.getNonce(LATE);
+        assert(nonce != 4);
+    }
+
+    // Fails: a nonce written to the account shows through the address.
+    function checkResetNonce(address who) public {
+        vm.setNonce(who, 4);
+        vm.resetNonce(LATE);
+        assert(vm.getNonce(who) == 4);
+    }
+
+    // Fails: `vm.setNonce` cannot lower a nonce.
+    function checkSetLowerNonce(address who) public {
+        vm.setNonce(who, 4);
+        (bool ok,) = address(vm).call(abi.encodeCall(vm.setNonce, (LATE, 1)));
+        assert(ok);
+    }
+
+    // Each isolated call bumps the nonce of its caller.
+    function checkCalls(address who) public {
+        Empty target = new Empty();
+        vm.prank(who);
+        target.ping();
+        vm.deal(LATE, 1);
+        vm.prank(LATE);
+        target.ping();
+        assert(vm.getNonce(LATE) == (who == LATE ? 2 : 1));
+        assert(who != LATE || LATE.balance == 1);
+    }
+
+    // Reading the code of `other` does not make it an account that `who` may name.
+    function checkOtherAddress(address who, address other) public {
+        vm.assume(other.code.length == 0 && other != who);
+        vm.setNonce(who, 4);
+        assert(vm.getNonce(other) != 4);
+    }
+
+    function setRestoreAndRevert(address who, uint256 snapshot) external {
+        vm.setNonce(who, 4);
+        vm.revertToState(snapshot);
+        revert();
+    }
+
+    // Must not pass: the nonce survives, but the snapshot does not know the address.
+    function checkRestoreInFailedCall(address who) public {
+        uint256 snapshot = vm.snapshotState();
+        try this.setRestoreAndRevert(who, snapshot) {} catch {}
+        assert(vm.getNonce(LATE) != 4);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLateNonce"))).failure().stdout_eq(str![[r#"
+...
+Ran 12 tests for test/SymbolicLateNonce.t.sol:SymbolicLateNonce
+[PASS] checkCalls(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodehash(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 0x000000000000000000000000000000000000bEEF]] checkCodehashThroughOtherAddress(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkCollision(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCreator(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x2e234DAe75C793f67A35089C9d99245E1C58470b]] checkDeployCodeCollision(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkDeployCodeCreator(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkGetNonce(address) ([METRICS])
+[PASS] checkOtherAddress(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkResetNonce(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: failed call that restored a snapshot from before a symbolic address was used] checkRestoreInFailedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkSetLowerNonce(address) ([METRICS])
+Suite result: FAILED. 2 passed; 10 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Code and storage written through a symbolic address show on an account the run comes to know
+// only later where the address names it.
+#[forgetest_init]
+fn symbolic_late_accounts_keep_the_code_and_storage_of_a_free_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLateCode.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Slot {
+    uint256 public value;
+}
+
+contract SymbolicLateCode is Test {
+    address constant LATE = address(0xBEEF);
+
+    // Fails: `LATE` has the code.
+    function checkCodeSize(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"00");
+        assert(LATE.code.length == 0);
+    }
+
+    // Fails: `LATE` has the code.
+    function checkCodeCopy(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"11");
+        bytes32 code;
+        address late = LATE;
+        assembly {
+            extcodecopy(late, 0, 0, 32)
+            code := mload(0)
+        }
+        assert(code == 0);
+    }
+
+    // Fails: the call runs the code, which returns a word.
+    function checkCall(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"60206000f3");
+        (, bytes memory data) = LATE.call("");
+        assert(data.length == 0);
+    }
+
+    // Fails: a creation at an account with code collides.
+    function checkCollision(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"00");
+        try new Slot() {} catch {
+            assert(false);
+        }
+    }
+
+    // Fails: a creation in the transaction that wrote the slot keeps it.
+    /// forge-config: default.isolate = false
+    function checkCreationKeepsSlot(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.store(who, 0, bytes32(uint256(7)));
+        Slot slot = new Slot();
+        assert(slot.value() == 0);
+    }
+
+    // An isolated creation starts a transaction of its own, which clears the slot.
+    function checkIsolatedCreation(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.store(who, 0, bytes32(uint256(7)));
+        Slot slot = new Slot();
+        assert(slot.value() == 0);
+    }
+
+    function checkLoad(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.store(who, 0, bytes32(uint256(7)));
+        assert((vm.load(LATE, 0) == 0) == (who != LATE));
+    }
+
+    // Fails: `LATE` is persistent where `who` names it.
+    function checkPersistent(address who) public {
+        vm.makePersistent(who);
+        assert(!vm.isPersistent(LATE));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLateCode"))).failure().stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicLateCode.t.sol:SymbolicLateCode
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodeCopy(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodeSize(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkCollision(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkCreationKeepsSlot(address) ([METRICS])
+[PASS] checkIsolatedCreation(address) ([METRICS])
+[PASS] checkLoad(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkPersistent(address) ([METRICS])
+Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -13137,7 +13409,7 @@ contract SimplePingTarget {
 
 // An address that is neither a precompile nor an account of these tests.
 function isUnknown(address who) pure returns (bool) {
-    return uint160(who) > 0xffff && uint160(who) < 2 ** 64;
+    return uint160(who) > 0x100ff && uint160(who) < 2 ** 64;
 }
 
 contract SymbolicLazyPrankSinglePath is Test {

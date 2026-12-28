@@ -386,7 +386,7 @@ impl SymCx {
     }
 
     /// Records the first splittable `Ite` condition encountered in the current scope.
-    pub(in crate::runtime) fn record_concrete_ite_split(&mut self, cond: SymBoolExpr) {
+    pub(crate) fn record_concrete_ite_split(&mut self, cond: SymBoolExpr) {
         if self.is_recording_concrete_ite_split()
             && let Some(slot @ None) = &mut self.pending_concrete_ite_split
         {
