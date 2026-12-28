@@ -133,8 +133,7 @@ fn sign_delegation<FEN: FoundryEvmNetwork>(
     let sig = signer.sign_hash_sync(&auth.signature_hash())?;
     // Attach delegation.
     if attach {
-        let signed_auth = SignedAuthorization::new_unchecked(auth, sig.v() as u8, sig.r(), sig.s());
-        write_delegation(ccx, signed_auth)?;
+        write_delegation(ccx, auth.into_signed(sig))?;
     }
     Ok(SignedDelegation {
         v: sig.v() as u8,

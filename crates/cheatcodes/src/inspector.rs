@@ -1755,7 +1755,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 .state_mut()
                 .account(address)
                 .and_then(|mut account| account.load_code())
-                .is_ok_and(|code| code.original_bytes().is_empty())
+                .is_ok_and(|code| code.is_empty())
         {
             return Some(message_result(call, InstrStop::Revert, data.clone()));
         }
@@ -4244,7 +4244,7 @@ pub fn decode_cheatcode_call(input: &[u8]) -> alloy_sol_types::Result<Vm::VmCall
                  you may have a mismatch between the `Vm` interface (likely in `forge-std`) \
                  and the `forge` version"
             );
-            return alloy_sol_types::Error::Other(std::borrow::Cow::Owned(msg));
+            return alloy_sol_types::Error::custom(msg);
         }
         e
     })
