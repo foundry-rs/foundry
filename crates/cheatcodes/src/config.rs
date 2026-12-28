@@ -186,7 +186,7 @@ impl CheatsConfig {
     /// operations (see [`Self::ensure_path_allowed`]) or it is the project's foundry.toml file
     /// (see [`Self::is_foundry_toml`]).
     ///
-    /// Returns the normalized version of `path`, see [`CheatsConfig::normalized_path`]
+    /// Returns the normalized version of `path`, see [`Self::normalized_path`].
     pub fn ensure_path_writable(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = self.ensure_path_allowed(path, FsAccessKind::Write)?;
         ensure!(!self.is_foundry_toml(&path), "access to `foundry.toml` is not allowed");
