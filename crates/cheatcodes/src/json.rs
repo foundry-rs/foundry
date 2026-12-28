@@ -7,10 +7,7 @@ use alloy_sol_types::SolValue;
 use foundry_common::{fmt::StructDefinitions, fs};
 use foundry_config::fs_permissions::FsAccessKind;
 use serde_json::{Map, Value};
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{borrow::Cow, collections::BTreeSet};
 
 impl Cheatcode for keyExistsCall {
     fn apply_context_free(&self) -> Result {
@@ -633,10 +630,8 @@ fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSo
             } else {
                 // Fallback to alphabetical sorting if no matching struct is found.
                 // See: [#3647](https://github.com/foundry-rs/foundry/pull/3647)
-                let ordered_object: BTreeMap<_, _> = map.iter().collect();
-                ordered_object
-                    .values()
-                    .map(|value| _json_value_to_token(value, defs))
+                keys.iter()
+                    .map(|key| _json_value_to_token(&map[*key], defs))
                     .collect::<Result<_>>()
                     .map(DynSolValue::Tuple)
             }
