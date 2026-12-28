@@ -4,7 +4,7 @@
 //! snapshots and cheatcode policy live in [`ForkRegistry`](super::ForkRegistry) and
 //! [`ExecutionLifecycle`](super::ExecutionLifecycle), not here.
 
-use crate::{eip2935::HISTORY_SERVE_WINDOW, fork::prefetch};
+use crate::fork::prefetch;
 use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, U256, map::B256Map};
 use evm2::{
@@ -140,7 +140,7 @@ impl FoundryDatabase for Box<dyn BackingDb> {
 
 /// How many block hashes of local chains a thread remembers, which includes all that one `vm.roll`
 /// stores in the EIP-2935 history contract.
-const LOCAL_BLOCK_HASHES: usize = HISTORY_SERVE_WINDOW.next_power_of_two();
+const LOCAL_BLOCK_HASHES: usize = crate::eip2935::HISTORY_SERVE_WINDOW.next_power_of_two();
 
 thread_local! {
     /// Blocks of local chains and their hashes, at the index of the block number modulo
