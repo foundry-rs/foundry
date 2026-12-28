@@ -998,6 +998,11 @@ impl ConstraintContext {
         promote_unsigned_bounds: bool,
     ) -> Self {
         let mut context = Self::default();
+        // Each conjunct is a fact, and most bound a word, so the maps would otherwise grow by
+        // rehashing in every context built for a group.
+        context.facts.reserve(constraint_count);
+        context.upper_bounds.reserve(constraint_count);
+        context.lower_bounds.reserve(constraint_count);
         for constraint in constraints.clone() {
             mark_conjuncts(constraint, &mut context.facts);
             context.record_exact_value_constraint(constraint);
@@ -3259,6 +3264,10 @@ impl ConstraintContext {
     /// Learns multiplication safety from a retained successful overflow guard.
     fn record_non_wrapping_product(&mut self, cx: &mut SymCx, constraint: &SymBoolExpr) -> bool {
         let fact = bitwise_bool_word_fact(cx, constraint).unwrap_or_else(|| constraint.clone());
+        // Every guard shape below divides by a factor, and negating a term keeps its words.
+        if !fact.contains_udiv() {
+            return false;
+        }
         let factors = if let Some(factors) = self.checked_product_factors(&fact, None) {
             Some(factors)
         } else if let Some(factors) = Self::division_guard_factors(&fact) {
