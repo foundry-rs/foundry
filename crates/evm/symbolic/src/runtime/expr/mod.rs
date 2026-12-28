@@ -160,36 +160,46 @@ impl<'a> DigestNode<'a> {
 /// Evaluates hash-consed expressions once per model.
 ///
 /// Symbolic expressions form a DAG, so recursively evaluating both operands without caching can
-/// revisit the same node exponentially many times.
-struct ModelEvaluator<'a, M: ?Sized> {
-    model: &'a M,
-    words: HashMap<SymExpr, U256>,
-    bools: HashMap<SymBoolExpr, bool>,
+/// revisit the same node exponentially many times. Callers that mutate or change the model between
+/// evaluations must call [`Self::clear`] before reusing the cache.
+#[derive(Default)]
+pub(crate) struct ModelEvaluator<'e> {
+    words: HashMap<&'e SymExpr, U256>,
+    bools: HashMap<&'e SymBoolExpr, bool>,
 }
 
-impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
-    fn new(model: &'a M) -> Self {
-        Self { model, words: HashMap::default(), bools: HashMap::default() }
+impl<'e> ModelEvaluator<'e> {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    fn eval_word(&mut self, expr: &SymExpr) -> Result<U256, SymbolicError> {
+    pub(crate) fn clear(&mut self) {
+        self.words.clear();
+        self.bools.clear();
+    }
+
+    pub(crate) fn eval_word<M: SymbolicModelLookup + ?Sized>(
+        &mut self,
+        model: &M,
+        expr: &'e SymExpr,
+    ) -> Result<U256, SymbolicError> {
         let kind = expr.kind();
         if let Some(var) = kind.get_eval_var() {
-            if let Some(value) = self.model.value(var).or_else(|| self.words.get(expr).copied()) {
+            if let Some(value) = model.value(var).or_else(|| self.words.get(expr).copied()) {
                 return Ok(value);
             }
             // A SHA256 hash the model leaves free, such as one decided by its known preimage, takes
             // the value of its input.
             if let SymExprKind::Hash { algorithm: "sha256", bytes, .. } = kind
-                && let Ok(len) = usize::try_from(self.eval_word(&bytes[0])?)
+                && let Ok(len) = usize::try_from(self.eval_word(model, &bytes[0])?)
                 && let Some(input) = bytes[1..].get(..len)
             {
                 let input = input
                     .iter()
-                    .map(|byte| Ok(self.eval_word(byte)?.byte(0)))
+                    .map(|byte| Ok(self.eval_word(model, byte)?.byte(0)))
                     .collect::<Result<Vec<_>, SymbolicError>>()?;
                 let value = sha256_word(&input);
-                self.words.insert(expr.clone(), value);
+                self.words.insert(expr, value);
                 return Ok(value);
             }
             return Ok(U256::ZERO);
@@ -201,19 +211,23 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
             return Ok(*value);
         }
 
-        let value = ensure_sufficient_stack(|| self.eval_word_operands(kind))?;
-        self.words.insert(expr.clone(), value);
+        let value = ensure_sufficient_stack(|| self.eval_word_operands(model, kind))?;
+        self.words.insert(expr, value);
         Ok(value)
     }
 
-    fn eval_word_operands(&mut self, kind: &SymExprKind) -> Result<U256, SymbolicError> {
+    fn eval_word_operands<M: SymbolicModelLookup + ?Sized>(
+        &mut self,
+        model: &M,
+        kind: &'e SymExprKind,
+    ) -> Result<U256, SymbolicError> {
         Ok(match kind {
             SymExprKind::Const(_)
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
             | SymExprKind::Hash { .. } => unreachable!("symbolic eval leaf handled above"),
             SymExprKind::Keccak { len, bytes, .. } => {
-                let len = usize::try_from(self.eval_word(len)?)
+                let len = usize::try_from(self.eval_word(model, len)?)
                     .ok()
                     .filter(|len| *len <= bytes.len())
                     .ok_or_else(|| {
@@ -223,28 +237,34 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
                     })?;
                 let input = bytes[..len]
                     .iter()
-                    .map(|byte| Ok(self.eval_word(byte)?.byte(0)))
+                    .map(|byte| Ok(self.eval_word(model, byte)?.byte(0)))
                     .collect::<Result<Vec<_>, SymbolicError>>()?;
                 keccak256(input).into()
             }
-            SymExprKind::Not(value) => !self.eval_word(value)?,
+            SymExprKind::Not(value) => !self.eval_word(model, value)?,
             SymExprKind::BinOp(op, left, right) => {
-                op.eval(self.eval_word(left)?, self.eval_word(right)?)
+                op.eval(self.eval_word(model, left)?, self.eval_word(model, right)?)
             }
-            SymExprKind::TernOp(op, left, right, modulus) => {
-                op.eval(self.eval_word(left)?, self.eval_word(right)?, self.eval_word(modulus)?)
-            }
+            SymExprKind::TernOp(op, left, right, modulus) => op.eval(
+                self.eval_word(model, left)?,
+                self.eval_word(model, right)?,
+                self.eval_word(model, modulus)?,
+            ),
             SymExprKind::Ite(condition, then_expr, else_expr) => {
-                if self.eval_bool(condition)? {
-                    self.eval_word(then_expr)?
+                if self.eval_bool(model, condition)? {
+                    self.eval_word(model, then_expr)?
                 } else {
-                    self.eval_word(else_expr)?
+                    self.eval_word(model, else_expr)?
                 }
             }
         })
     }
 
-    fn eval_bool(&mut self, expr: &SymBoolExpr) -> Result<bool, SymbolicError> {
+    pub(crate) fn eval_bool<M: SymbolicModelLookup + ?Sized>(
+        &mut self,
+        model: &M,
+        expr: &'e SymBoolExpr,
+    ) -> Result<bool, SymbolicError> {
         let kind = expr.kind();
         if let SymBoolExprKind::Const(value) = kind {
             return Ok(*value);
@@ -256,25 +276,29 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
             return Ok(*value);
         }
 
-        let value = ensure_sufficient_stack(|| self.eval_bool_operands(kind))?;
+        let value = ensure_sufficient_stack(|| self.eval_bool_operands(model, kind))?;
         if cache_result {
-            self.bools.insert(expr.clone(), value);
+            self.bools.insert(expr, value);
         }
         Ok(value)
     }
 
-    fn eval_bool_operands(&mut self, kind: &SymBoolExprKind) -> Result<bool, SymbolicError> {
+    fn eval_bool_operands<M: SymbolicModelLookup + ?Sized>(
+        &mut self,
+        model: &M,
+        kind: &'e SymBoolExprKind,
+    ) -> Result<bool, SymbolicError> {
         Ok(match kind {
             SymBoolExprKind::Const(_) => unreachable!("symbolic eval leaf handled above"),
-            SymBoolExprKind::Not(value) => !self.eval_bool(value)?,
+            SymBoolExprKind::Not(value) => !self.eval_bool(model, value)?,
             // The first false or failing conjunct decides the conjunction.
             SymBoolExprKind::And(values) => values
                 .iter()
-                .map(|value| self.eval_bool(value))
+                .map(|value| self.eval_bool(model, value))
                 .find(|value| !matches!(value, Ok(true)))
                 .unwrap_or(Ok(true))?,
             SymBoolExprKind::Cmp(op, left, right) => {
-                op.eval(self.eval_word(left)?, self.eval_word(right)?)
+                op.eval(self.eval_word(model, left)?, self.eval_word(model, right)?)
             }
         })
     }
@@ -284,8 +308,8 @@ pub(crate) fn eval_model_constraints<M: SymbolicModelLookup + ?Sized>(
     constraints: &[SymBoolExpr],
     model: &M,
 ) -> bool {
-    let mut evaluator = ModelEvaluator::new(model);
-    constraints.iter().all(|constraint| evaluator.eval_bool(constraint).unwrap_or(false))
+    let mut evaluator = ModelEvaluator::new();
+    constraints.iter().all(|constraint| evaluator.eval_bool(model, constraint).unwrap_or(false))
 }
 
 /// Runs one step of a recursive walk over an expression, growing the native stack on demand.

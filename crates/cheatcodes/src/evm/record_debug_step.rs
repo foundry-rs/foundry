@@ -15,7 +15,6 @@ pub(crate) struct CallTraceCtx<'a> {
 // Do a depth first traverse of the nodes and steps and return steps
 // that are after `node_start_idx`
 pub(crate) fn flatten_call_trace<'a>(
-    root: usize,
     arena: &'a CallTraceArena,
     node_start_idx: usize,
 ) -> Vec<CallTraceCtx<'a>> {
@@ -23,7 +22,7 @@ pub(crate) fn flatten_call_trace<'a>(
     let mut record_started = false;
 
     // Start the recursion from the root node
-    recursive_flatten_call_trace(root, arena, node_start_idx, &mut record_started, &mut steps);
+    recursive_flatten_call_trace(0, arena, node_start_idx, &mut record_started, &mut steps);
     steps
 }
 

@@ -2,14 +2,13 @@
 
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::Read,
     ops::ControlFlow,
     process::{Child, ChildStdin},
     sync::{
         OnceLock,
         mpsc::{Receiver, RecvTimeoutError},
     },
-    thread::JoinHandle,
 };
 use wait_timeout::ChildExt;
 
@@ -26,10 +25,7 @@ use normalize::{
     NormalizationCache, constraints_are_directly_unsat, normalize_constraints_for_solver_cached,
     sorted_bool_exprs_are_subset,
 };
-use reasoning::{
-    CheckedXorResult, checked_xor_result, product_monotonic_unsat_normalized,
-    remove_implied_monotonic_constraints,
-};
+use reasoning::{CheckedXorResult, checked_xor_result, product_monotonic_unsat_normalized};
 use smt::{has_nonlinear_arithmetic, write_int_query, write_smt_assertions};
 use storage::{
     MAX_STORAGE_CEGAR_ROUNDS, StorageConsistencyPlan, find_root, has_cross_group_storage_aliases,
@@ -40,7 +36,7 @@ pub(crate) use fallback::{
     fallback_bounded_model, fallback_single_var_model, hard_arith_fallback_model,
 };
 
-const Z3_QUERY_END: &str = "foundry-query-complete";
+const SOLVER_QUERY_END: &str = "foundry-query-complete";
 
 /// Errors that arise when parsing or constructing solver commands from configuration.
 #[derive(Debug, thiserror::Error)]
@@ -123,6 +119,8 @@ pub(crate) struct SolverCommand {
     args: Vec<String>,
     display: String,
     smt_timeout: bool,
+    /// Whether this built-in solver command can be kept alive across queries with `(reset)`.
+    persistent_session: bool,
     /// Whether this command receives the integer (`QF_NIA`) encoding of queries with nonlinear
     /// arithmetic instead of their bit-vector query.
     int_encoding: bool,
@@ -140,12 +138,35 @@ impl SolverCommand {
             .chain(args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(Self { program, args, display, smt_timeout, int_encoding: false })
+        Ok(Self {
+            program,
+            args,
+            display,
+            smt_timeout,
+            persistent_session: false,
+            int_encoding: false,
+        })
     }
 
     /// Returns whether this is z3 itself with its default arguments.
     fn is_plain_z3(&self) -> bool {
         self.program == "z3" && self.args == ["-in", "-smt2"]
+    }
+
+    /// Returns whether this is bitwuzla with standard model-producing arguments.
+    fn is_plain_bitwuzla(&self) -> bool {
+        self.program == "bitwuzla"
+            && (self.args == ["--produce-models"]
+                || self.args == ["--produce-models", "--abstraction"])
+    }
+
+    /// Returns whether this solver command can be kept alive across queries with `(reset)`.
+    fn supports_session(&self) -> bool {
+        if !self.persistent_session {
+            return false;
+        }
+        (self.smt_timeout && self.is_plain_z3())
+            || (self.is_plain_bitwuzla() && bitwuzla_supports_session())
     }
 }
 
@@ -164,6 +185,10 @@ pub(crate) struct SmtLibSubprocessSolver {
     replayable_storage: SymbolicVars,
     normalization_cache: NormalizationCache,
     sat_cache: HashMap<Vec<SymBoolExpr>, bool>,
+    /// Unsat constraint sets indexed by one anchor conjunct (the one with the smallest bucket at
+    /// insertion time) so subset lookups only inspect sets sharing a conjunct with the query.
+    unsat_by_anchor: HashMap<SymBoolExpr, Vec<Vec<SymBoolExpr>>>,
+    unsat_index_entries: usize,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
     /// Joins the models of the constraint groups that the current call finds satisfiable.
     witness: SymbolicModel,
@@ -183,7 +208,7 @@ pub(crate) struct SmtLibSubprocessSolver {
     smt_max_query_bytes: u64,
     smt_build_time: Duration,
     smt_max_query_time: Duration,
-    z3_session: Option<Z3Session>,
+    sessions: HashMap<String, Vec<SolverSession>>,
     /// Whether queries with nonlinear arithmetic also race the integer encoding, from
     /// `integer_encoding = "auto"` without a configured portfolio or command.
     race_int_encoding: bool,
@@ -211,6 +236,8 @@ impl SmtLibSubprocessSolver {
             replayable_storage: SymbolicVars::default(),
             normalization_cache: NormalizationCache::default(),
             sat_cache: HashMap::default(),
+            unsat_by_anchor: HashMap::default(),
+            unsat_index_entries: 0,
             model_cache: HashMap::default(),
             witness: SymbolicModel::default(),
             hard_arith_fallback_misses: HashSet::default(),
@@ -226,7 +253,7 @@ impl SmtLibSubprocessSolver {
             smt_max_query_bytes: 0,
             smt_build_time: Duration::ZERO,
             smt_max_query_time: Duration::ZERO,
-            z3_session: None,
+            sessions: HashMap::default(),
             race_int_encoding,
             int_encoding_races: 0,
             int_encoding_unsat: 0,
@@ -260,6 +287,8 @@ impl SmtLibSubprocessSolver {
     pub(crate) fn clear_context_caches(&mut self) {
         self.normalization_cache.clear();
         self.sat_cache.clear();
+        self.unsat_by_anchor.clear();
+        self.unsat_index_entries = 0;
         self.model_cache.clear();
         self.hard_arith_fallback_misses.clear();
         self.skip_symbolic_len_axioms = false;
@@ -422,8 +451,8 @@ impl SmtLibSubprocessSolver {
             return Err(self.path_unsat());
         }
         if self.has_cached_unsat_subset(&cache_key) {
-            self.cache_sat_result(cache_key.clone(), false);
             self.model_cache.remove(&cache_key);
+            self.cache_unsat_superset(cache_key);
             trace!("model: normalized unsat subset cache hit");
             return Err(self.path_unsat());
         }
@@ -662,7 +691,7 @@ impl SmtLibSubprocessSolver {
         if self.has_cached_unsat_subset(&cache_key) {
             self.sat_cache_hits += 1;
             trace!("is_sat: normalized unsat subset cache hit");
-            self.cache_sat_result(cache_key, false);
+            self.cache_unsat_superset(cache_key);
             return Ok(BranchFeasibility::Unsat);
         }
         if defer_hard_arith_without_witness
@@ -678,7 +707,8 @@ impl SmtLibSubprocessSolver {
                 complement.push(condition.clone().not(cx));
                 let normalized_complement =
                     normalize_sat_constraints(cx, &complement, &mut self.normalization_cache);
-                self.has_cached_unsat_subset(&normalized_complement)
+                self.sat_cache.get(&normalized_complement) == Some(&false)
+                    || self.has_cached_unsat_subset(&normalized_complement)
             }
         {
             self.sat_cache_hits += 1;
@@ -732,7 +762,7 @@ impl SmtLibSubprocessSolver {
                         GroupSplitMode::None,
                     ) {
                         Ok(BranchFeasibility::Unsat) => {
-                            self.cache_sat_result(cache_key, false);
+                            self.cache_unsat_superset(cache_key);
                             return Ok(BranchFeasibility::Unsat);
                         }
                         Ok(BranchFeasibility::Sat) => {}
@@ -969,7 +999,7 @@ impl SmtLibSubprocessSolver {
                 child_split_mode,
             ) {
                 Ok(BranchFeasibility::Unsat) => {
-                    self.cache_sat_result(cache_key.to_vec(), false);
+                    self.cache_unsat_superset(cache_key.to_vec());
                     return Ok(BranchFeasibility::Unsat);
                 }
                 Ok(BranchFeasibility::NeedsSolver) if feasibility.is_ok() => {
@@ -1018,7 +1048,31 @@ impl SmtLibSubprocessSolver {
     }
 
     fn cache_sat_result(&mut self, key: Vec<SymBoolExpr>, result: bool) {
+        if !result && self.sat_cache.get(&key) != Some(&false) {
+            self.index_unsat_key(&key);
+        }
         cache_result(&mut self.sat_cache, key, result, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
+    }
+
+    /// Caches an exact `sat_cache` entry for a conjunction already known to have an unsat subset,
+    /// without re-indexing the redundant superset in `unsat_by_anchor`.
+    fn cache_unsat_superset(&mut self, key: Vec<SymBoolExpr>) {
+        cache_result(&mut self.sat_cache, key, false, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
+    }
+
+    fn index_unsat_key(&mut self, key: &[SymBoolExpr]) {
+        if self.unsat_index_entries >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            return;
+        }
+        let Some(anchor) = key
+            .iter()
+            .min_by_key(|expr| self.unsat_by_anchor.get(*expr).map_or(0, Vec::len))
+            .cloned()
+        else {
+            return;
+        };
+        self.unsat_by_anchor.entry(anchor).or_default().push(key.to_vec());
+        self.unsat_index_entries += 1;
     }
 
     fn cache_model_result(&mut self, key: Vec<SymBoolExpr>, model: SymbolicModel) {
@@ -1054,9 +1108,14 @@ impl SmtLibSubprocessSolver {
 
     /// Returns whether an already-proved unsat constraint set is a subset of `key`.
     fn has_cached_unsat_subset(&self, key: &[SymBoolExpr]) -> bool {
-        self.sat_cache
-            .iter()
-            .any(|(cached_key, result)| !*result && sorted_bool_exprs_are_subset(cached_key, key))
+        if self.unsat_by_anchor.is_empty() {
+            return false;
+        }
+        key.iter().any(|expr| {
+            self.unsat_by_anchor.get(expr).is_some_and(|entries| {
+                entries.iter().any(|cached_key| sorted_bool_exprs_are_subset(cached_key, key))
+            })
+        })
     }
 
     /// Sends already-normalized constraints with their hash congruence axioms to the configured
@@ -1143,10 +1202,7 @@ impl SmtLibSubprocessSolver {
         if first_line(output) != "sat" {
             return false;
         }
-        let mut vars = SymbolicVars::default();
-        for constraint in smt_constraints {
-            constraint.collect_vars(&mut vars);
-        }
+        let vars = collect_constraint_vars(smt_constraints);
         let found = parse_model_for_vars(cx, output, vars).is_ok_and(|model| {
             !eval_model_constraints(smt_constraints, &model)
                 && congruence.add_broken_pairs(cx, &model, &mut self.broken_hash_pairs)
@@ -1184,10 +1240,7 @@ impl SmtLibSubprocessSolver {
     ) -> Result<String, SymbolicError> {
         self.smt_queries += 1;
         let build_started = Instant::now();
-        let mut vars = SymbolicVars::default();
-        for constraint in smt_constraints {
-            constraint.collect_vars(&mut vars);
-        }
+        let vars = collect_constraint_vars(smt_constraints);
 
         let configured_commands = self.commands()?.to_vec();
         let ordered_commands = self.portfolio_scheduler.ordered_commands(&configured_commands);
@@ -1204,29 +1257,18 @@ impl SmtLibSubprocessSolver {
         if model {
             body.push_str("(get-model)\n");
         }
-        let bv_query = |timeout_ms: Option<u32>| {
-            let mut smt = String::with_capacity(64 + body.len());
-            smt.push_str("(set-logic QF_BV)\n");
-            if let Some(timeout_ms) = timeout_ms {
-                let _ = writeln!(smt, "(set-option :timeout {timeout_ms})");
-            }
-            smt.push_str(&body);
-            smt
-        };
-        let timeout_ms =
-            timeout.filter(|timeout| *timeout > 0).map(|timeout| timeout.saturating_mul(1000));
-        let smt =
-            bv_query(timeout_ms.filter(|_| commands.iter().all(|command| command.smt_timeout)));
+        let mut smt = String::with_capacity(32 + body.len());
+        smt.push_str("(set-logic QF_BV)\n");
+        smt.push_str(&body);
         let z3_session = matches!(
             commands.as_slice(),
-            [command] if command.smt_timeout && command.is_plain_z3()
+            [command] if command.persistent_session && command.smt_timeout && command.is_plain_z3()
         );
         let nonlinear = has_nonlinear_arithmetic(smt_constraints);
         let int_smt = if self.race_int_encoding
             && let Some(racer) = int_racer()
         {
-            self.int_query(cx, racer.smt_timeout, timeout, &vars, smt_constraints, model)
-                .map(|int_smt| (racer, int_smt))
+            self.int_query(cx, &vars, smt_constraints, model).map(|int_smt| (racer, int_smt))
         } else {
             None
         };
@@ -1266,11 +1308,15 @@ impl SmtLibSubprocessSolver {
         let mut first_try = None;
         let mut capped_bytes = None;
         if session_first {
-            let capped = bv_query(Some(LINEAR_SESSION_TIMEOUT_MS));
             // z3 enforces the timeout itself; the wall-clock limit only bounds an overshoot.
-            let outcome = self.query_z3(&commands[1], &capped, Some(1));
-            if !matches!(outcome, SolverProcessOutcome::Error(_)) {
-                capped_bytes = Some(capped.len());
+            let (outcome, delivered) = self.query_session(
+                &commands[1],
+                &smt,
+                Some(Duration::from_secs(1)),
+                Some(Duration::from_millis(LINEAR_SESSION_TIMEOUT_MS.into())),
+            );
+            if delivered {
+                capped_bytes = Some(smt.len());
             }
             if let SolverProcessOutcome::Output(output) = outcome {
                 first_try = Some(output);
@@ -1284,16 +1330,20 @@ impl SmtLibSubprocessSolver {
                     delivered: Vec::new(),
                 }
             }
-            _ if z3_session && !raced => {
-                let output = self.query_z3(&commands[0], texts[0], timeout).into_result();
-                SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
-            }
-            // The race gets only what the capped attempt left of the query's timeout.
+            // The remaining query gets only what the capped attempt left of the query's timeout.
             _ => {
                 let timeout = timeout.filter(|timeout| *timeout > 0).map(|timeout| {
                     Duration::from_secs(timeout.into()).saturating_sub(started.elapsed())
                 });
-                run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
+                run_solver_commands(
+                    cx,
+                    &commands,
+                    &texts,
+                    timeout,
+                    validation_constraints,
+                    raced,
+                    &mut self.sessions,
+                )
             }
         };
         result.delivered.extend(capped_bytes);
@@ -1340,17 +1390,12 @@ impl SmtLibSubprocessSolver {
     fn int_query(
         &self,
         cx: &SymCx,
-        smt_timeout: bool,
-        timeout: Option<u32>,
         vars: &SymbolicVars,
         smt_constraints: &[SymBoolExpr],
         model: bool,
     ) -> Option<String> {
         let mut smt = String::with_capacity(512 + smt_constraints.len().saturating_mul(256));
         smt.push_str("(set-logic QF_NIA)\n");
-        if smt_timeout && let Some(timeout) = timeout.filter(|timeout| *timeout > 0) {
-            let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
-        }
         if let Err(reason) = write_int_query(cx, &mut smt, vars, smt_constraints) {
             trace!(reason, "integer encoding unsupported");
             return None;
@@ -1362,36 +1407,21 @@ impl SmtLibSubprocessSolver {
         Some(smt)
     }
 
-    fn query_z3(
+    fn query_session(
         &mut self,
         command: &SolverCommand,
         smt: &str,
-        timeout: Option<u32>,
-    ) -> SolverProcessOutcome {
-        let mut session = match self.z3_session.take() {
-            Some(session) => session,
-            None => match Z3Session::spawn(command) {
-                Ok(session) => session,
-                Err(err) => return SolverProcessOutcome::Error(err),
-            },
-        };
-        let started = Instant::now();
-        let outcome = session.query(command, smt, timeout);
-        match outcome {
-            output @ SolverProcessOutcome::Output(_) => {
-                self.z3_session = Some(session);
-                output
-            }
-            SolverProcessOutcome::Error(_) => {
-                drop(session);
-                // The fresh process gets only what the session left of the timeout.
-                let timeout = timeout.filter(|seconds| *seconds > 0).map(|seconds| {
-                    Duration::from_secs(seconds.into()).saturating_sub(started.elapsed())
-                });
-                run_solver_process(command, smt, timeout, &AtomicBool::new(false)).0
-            }
-            other => other,
+        timeout: Option<Duration>,
+        smt_timeout: Option<Duration>,
+    ) -> (SolverProcessOutcome, bool) {
+        let cancel = AtomicBool::new(false);
+        let session = self.sessions.get_mut(&command.display).and_then(Vec::pop);
+        let (outcome, delivered, returned) =
+            run_solver_with_session(command, smt, timeout, smt_timeout, &cancel, session);
+        if let Some(session) = returned {
+            self.sessions.entry(command.display.clone()).or_default().push(session);
         }
+        (outcome, delivered)
     }
 
     /// Returns the timeout in seconds for the next query: the configured one, capped by the time
@@ -1454,10 +1484,8 @@ where
 /// hash that takes its value from the model, because equal inputs could then hash differently.
 fn is_witness(cx: &SymCx, constraints: &[SymBoolExpr], model: &SymbolicModel) -> bool {
     eval_model_constraints(constraints, model)
-        && !constraints.iter().any(|constraint| {
-            constraint.visit_bool(|expr| {
-                matches!(expr.kind(), SymExprKind::GasLeft(_) | SymExprKind::Hash { .. })
-            })
+        && !constraints_visit_bool(constraints, |expr| {
+            matches!(expr.kind(), SymExprKind::GasLeft(_) | SymExprKind::Hash { .. })
         })
         && model_storage_consistent(cx, constraints, model)
 }
@@ -1470,11 +1498,12 @@ fn zero_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
     {
         return None;
     }
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_eval_vars(&mut vars);
-    }
-    Some(vars.into_iter().map(|var| (var, U256::ZERO)).collect())
+    Some(
+        collect_constraint_eval_vars(constraints)
+            .into_iter()
+            .map(|var| (var, U256::ZERO))
+            .collect(),
+    )
 }
 
 /// Returns the single-variable or else the bounded fallback witness of `working_smt` that
@@ -1562,9 +1591,8 @@ fn normalize_sat_constraints_with_congruence(
     constraints: &[SymBoolExpr],
     normalization_cache: &mut NormalizationCache,
 ) -> (Vec<SymBoolExpr>, Option<CongruencePlan>) {
-    let constraints = remove_implied_monotonic_constraints(
-        normalize_constraints_for_solver_cached(cx, constraints, normalization_cache),
-    );
+    let normalized = normalize_constraints_for_solver_cached(cx, constraints, normalization_cache);
+    let constraints = normalization_cache.remove_implied_monotonic_constraints(normalized);
     remove_witnessed_isolated_hash_constraints(cx, constraints)
 }
 
@@ -1579,10 +1607,8 @@ fn remove_witnessed_isolated_hash_constraints(
     cx: &mut SymCx,
     constraints: Vec<SymBoolExpr>,
 ) -> (Vec<SymBoolExpr>, Option<CongruencePlan>) {
-    if !constraints.iter().any(|constraint| {
-        constraint.visit_bool(|expr| {
-            matches!(expr.kind(), SymExprKind::Keccak { .. } | SymExprKind::Hash { .. })
-        })
+    if !constraints_visit_bool(&constraints, |expr| {
+        matches!(expr.kind(), SymExprKind::Keccak { .. } | SymExprKind::Hash { .. })
     }) {
         return (constraints, Some(CongruencePlan::default()));
     }
@@ -1644,6 +1670,43 @@ pub(super) fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicV
         ControlFlow::Continue(())
     });
     contains_hash
+}
+
+/// Returns the variables of `constraints` in the order that [`SymBoolExpr::collect_vars`] on each
+/// in turn collects them, visiting the nodes that the constraints share once.
+fn collect_constraint_vars<'a>(
+    constraints: impl IntoIterator<Item = &'a SymBoolExpr>,
+) -> SymbolicVars {
+    let mut vars = SymbolicVars::default();
+    let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
+        vars.extend(expr.kind().get_var());
+        ControlFlow::Continue(())
+    });
+    vars
+}
+
+/// Returns the evaluation variables of `constraints` in the order that
+/// [`SymBoolExpr::collect_eval_vars`] on each in turn collects them, visiting the nodes that the
+/// constraints share once.
+fn collect_constraint_eval_vars(constraints: &[SymBoolExpr]) -> SymbolicVars {
+    let mut vars = SymbolicVars::default();
+    let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
+        vars.extend(expr.kind().get_eval_var());
+        ControlFlow::Continue(())
+    });
+    vars
+}
+
+/// Returns whether any word node of `constraints` satisfies `visitor`, visiting the nodes that the
+/// constraints share once.
+fn constraints_visit_bool(
+    constraints: &[SymBoolExpr],
+    mut visitor: impl FnMut(&SymExpr) -> bool,
+) -> bool {
+    visit_unique(std::iter::empty(), constraints, |expr| {
+        if visitor(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })
+    .is_break()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1763,9 +1826,9 @@ pub(crate) fn solver_commands_for_config(
 
 /// Returns the default command for a known solver name.
 pub(crate) fn named_solver_command(solver: &str) -> Result<SolverCommand, SolverConfigError> {
-    let (parts, smt_timeout) = match solver {
-        "z3" => (vec!["z3", "-in", "-smt2"], true),
-        "yices" => (vec!["yices-smt2", "--bvconst-in-decimal"], false),
+    let (parts, smt_timeout, persistent_session) = match solver {
+        "z3" => (vec!["z3", "-in", "-smt2"], true, true),
+        "yices" => (vec!["yices-smt2", "--bvconst-in-decimal"], false, false),
         "cvc5" => (
             vec![
                 "cvc5",
@@ -1774,6 +1837,7 @@ pub(crate) fn named_solver_command(solver: &str) -> Result<SolverCommand, Solver
                 "smt2",
                 "--bv-print-consts-as-indexed-symbols",
             ],
+            false,
             false,
         ),
         "cvc5-int" => (
@@ -1787,14 +1851,85 @@ pub(crate) fn named_solver_command(solver: &str) -> Result<SolverCommand, Solver
                 "--iand-mode=bitwise",
             ],
             false,
+            false,
         ),
-        "bitwuzla" => (vec!["bitwuzla", "--produce-models"], false),
-        "bitwuzla-abs" => (vec!["bitwuzla", "--produce-models", "--abstraction"], false),
+        "bitwuzla" => (vec!["bitwuzla", "--produce-models"], false, true),
+        "bitwuzla-abs" => (vec!["bitwuzla", "--produce-models", "--abstraction"], false, true),
         // Preserve existing behavior for custom z3-compatible executable names/paths.
-        custom => (vec![custom, "-in", "-smt2"], true),
+        custom => (vec![custom, "-in", "-smt2"], true, false),
     };
     let parts = parts.into_iter().map(str::to_string).collect::<Vec<_>>();
-    SolverCommand::new(parts, smt_timeout)
+    let mut command = SolverCommand::new(parts, smt_timeout)?;
+    command.persistent_session = persistent_session;
+    Ok(command)
+}
+
+/// Returns whether a `bitwuzla --version` output string is `>= 0.10.0`.
+///
+/// Bitwuzla releases prior to `0.10.0` did not clear `d_decl_funs` on `(reset)`, causing a
+/// use-after-free on subsequent `(get-model)` queries.
+fn bitwuzla_version_supports_reset(version: &str) -> bool {
+    for token in version.split_whitespace() {
+        let token = token.trim_start_matches('v');
+        let mut parts = token.split('.');
+        let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(major) = major.parse::<u32>() else {
+            continue;
+        };
+        let minor = minor.split(|ch: char| !ch.is_ascii_digit()).next().unwrap_or_default();
+        let Ok(minor) = minor.parse::<u32>() else {
+            continue;
+        };
+        return (major, minor) >= (0, 10);
+    }
+    false
+}
+
+/// Returns whether the installed `bitwuzla` binary is `>= 0.10.0` and safe to reuse with `(reset)`.
+///
+/// The first query that needs it checks `bitwuzla --version` once per process.
+fn bitwuzla_supports_session() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(child) = Command::new("bitwuzla")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let mut child = SolverChild::new(child);
+        let mut output = SolverOutput::new(child.child_mut());
+        let started = Instant::now();
+        let timeout = Duration::from_secs(5);
+        loop {
+            if output.closed() {
+                match child.child_mut().try_wait() {
+                    Ok(Some(status)) if status.success() => break,
+                    Ok(Some(_)) | Err(_) => return false,
+                    Ok(None) => {}
+                }
+            }
+            let Some(wait) = solver_wait_duration(started.elapsed(), Some(timeout)) else {
+                return false;
+            };
+            let waited = if output.closed() {
+                child.child_mut().wait_timeout(wait)
+            } else {
+                output.read(wait).map(|()| None)
+            };
+            match waited {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) | Err(_) => return false,
+                Ok(None) => {}
+            }
+        }
+        output.finish().ok().is_some_and(|(stdout, _)| bitwuzla_version_supports_reset(&stdout))
+    })
 }
 
 /// Returns z3 on the integer encoding for `integer_encoding = "auto"`, or `None` when z3 is not
@@ -1861,7 +1996,6 @@ impl SolverProcessOutcome {
     }
 }
 
-#[derive(Debug)]
 struct SolverProcessResult {
     index: usize,
     display: String,
@@ -1871,6 +2005,7 @@ struct SolverProcessResult {
     outcome: SolverProcessOutcome,
     /// Whether the solver received the whole query.
     delivered: bool,
+    session: Option<SolverSession>,
 }
 
 #[derive(Debug)]
@@ -1953,6 +2088,7 @@ fn run_solver_commands(
     timeout: Option<Duration>,
     model_constraints: Option<&[SymBoolExpr]>,
     first_unsat: bool,
+    sessions: &mut HashMap<String, Vec<SolverSession>>,
 ) -> SolverCommandRun {
     if commands.is_empty() {
         return SolverCommandRun {
@@ -1962,8 +2098,23 @@ fn run_solver_commands(
         };
     }
     if commands.len() == 1 {
-        let (outcome, delivered) =
-            run_solver_process(&commands[0], texts[0], timeout, &AtomicBool::new(false));
+        let (outcome, delivered) = if commands[0].supports_session() {
+            let session = sessions.get_mut(&commands[0].display).and_then(Vec::pop);
+            let (outcome, delivered, returned) = run_solver_with_session(
+                &commands[0],
+                texts[0],
+                timeout,
+                timeout,
+                &AtomicBool::new(false),
+                session,
+            );
+            if let Some(session) = returned {
+                sessions.entry(commands[0].display.clone()).or_default().push(session);
+            }
+            (outcome, delivered)
+        } else {
+            run_solver_process(&commands[0], texts[0], timeout, &AtomicBool::new(false))
+        };
         let delivered = if delivered { vec![texts[0].len()] } else { Vec::new() };
         return SolverCommandRun {
             output: outcome.into_result(),
@@ -2011,12 +2162,28 @@ fn run_solver_commands(
                     let smt = texts[solver.index];
                     let tx = tx.clone();
                     let cancel = Arc::clone(&cancel);
+                    let use_session = solver.command.supports_session();
+                    let session = use_session
+                        .then(|| sessions.get_mut(&solver.command.display).and_then(Vec::pop))
+                        .flatten();
                     running += 1;
                     launched = true;
                     scope.spawn(move || {
                         let start = Instant::now();
-                        let (outcome, delivered) =
-                            run_solver_process(&solver.command, smt, timeout, &cancel);
+                        let (outcome, delivered, session) = if use_session {
+                            run_solver_with_session(
+                                &solver.command,
+                                smt,
+                                timeout,
+                                timeout,
+                                &cancel,
+                                session,
+                            )
+                        } else {
+                            let (outcome, delivered) =
+                                run_solver_process(&solver.command, smt, timeout, &cancel);
+                            (outcome, delivered, None)
+                        };
                         let _ = tx.send(SolverProcessResult {
                             index: solver.index,
                             display: solver.command.display,
@@ -2025,6 +2192,7 @@ fn run_solver_commands(
                             elapsed: start.elapsed(),
                             outcome,
                             delivered,
+                            session,
                         });
                     });
                 }
@@ -2052,6 +2220,7 @@ fn run_solver_commands(
                 elapsed,
                 outcome,
                 delivered: received,
+                session,
             } = result;
             if received {
                 delivered.push(texts[index].len());
@@ -2075,14 +2244,26 @@ fn run_solver_commands(
                     SolverProcessOutcome::Cancelled => (SolverOutcome::Cancelled, None),
                     SolverProcessOutcome::Error(err) => (SolverOutcome::Error, Some(err)),
                 };
+                if !matches!(outcome, SolverOutcome::Unexpected)
+                    && let Some(session) = session
+                {
+                    sessions.entry(display.clone()).or_default().push(session);
+                }
                 summaries.push(SolverRunSummary { detail, ..summary(display, outcome) });
                 continue;
             }
+            let mut keep_session = session;
             match outcome {
                 SolverProcessOutcome::Output(output) if first_line(&output) == "sat" => {
                     if let Some(constraints) = model_constraints
                         && let Err(err) = parse_and_validate_model(cx, &output, constraints)
                     {
+                        if !matches!(err, SymbolicError::InvalidKeccakModel) {
+                            keep_session = None;
+                        }
+                        if let Some(session) = keep_session {
+                            sessions.entry(display.clone()).or_default().push(session);
+                        }
                         summaries.push(
                             summary(display.clone(), SolverOutcome::SatInvalid)
                                 .with_detail(err.to_string()),
@@ -2098,6 +2279,9 @@ fn run_solver_commands(
                         }
                         continue;
                     }
+                    if let Some(session) = keep_session {
+                        sessions.entry(display.clone()).or_default().push(session);
+                    }
                     summaries.push(summary(display, SolverOutcome::SatValid).winner());
                     decisive = Some(output);
                     cancel.store(true, Ordering::SeqCst);
@@ -2106,6 +2290,9 @@ fn run_solver_commands(
                     }
                 }
                 SolverProcessOutcome::Output(output) if first_line(&output) == "unsat" => {
+                    if let Some(session) = keep_session {
+                        sessions.entry(display.clone()).or_default().push(session);
+                    }
                     let summary = summary(display, SolverOutcome::Unsat);
                     // After an invalid model the solvers disagree, and the query fails below.
                     if first_unsat && !saw_invalid_sat_model {
@@ -2121,6 +2308,9 @@ fn run_solver_commands(
                     }
                 }
                 SolverProcessOutcome::Output(output) if first_line(&output) == "unknown" => {
+                    if let Some(session) = keep_session {
+                        sessions.entry(display.clone()).or_default().push(session);
+                    }
                     summaries.push(summary(display, SolverOutcome::Unknown));
                     saw_unknown = true;
                 }
@@ -2260,92 +2450,128 @@ fn format_solver_portfolio_summaries(summaries: &[SolverRunSummary]) -> String {
     output
 }
 
-struct Z3Session {
+struct SolverSession {
     child: SolverChild,
     stdin: SolverInput,
-    stdout: Receiver<Result<String, String>>,
-    stderr: Receiver<String>,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    output: SolverOutput,
 }
 
-impl Z3Session {
+fn is_query_end_line(line: &str) -> bool {
+    let line = line.trim();
+    line == SOLVER_QUERY_END
+        || line
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .is_some_and(|inner| inner == SOLVER_QUERY_END)
+}
+
+/// Scans newly arrived complete lines in `bytes` starting at `*scanned`, returning the byte offset
+/// where the [`SOLVER_QUERY_END`] marker line begins.
+fn find_query_end_line(bytes: &[u8], scanned: &mut usize) -> Option<usize> {
+    while let Some(rel_nl) = bytes[*scanned..].iter().position(|&byte| byte == b'\n') {
+        let line_start = *scanned;
+        let line_end = line_start + rel_nl;
+        *scanned = line_end + 1;
+        if let Ok(line) = std::str::from_utf8(&bytes[line_start..line_end])
+            && is_query_end_line(line)
+        {
+            return Some(line_start);
+        }
+    }
+    None
+}
+
+impl SolverSession {
     fn spawn(command: &SolverCommand) -> Result<Self, String> {
         let mut child = spawn_solver_process(command)?;
         let stdin = child.child_mut().stdin.take().expect("piped solver stdin is available");
-        let stdout = child.child_mut().stdout.take().expect("piped solver stdout is available");
-        let stderr = child.child_mut().stderr.take().expect("piped solver stderr is available");
+        let output = SolverOutput::new(child.child_mut());
+        Ok(Self { child, stdin: SolverInput::Open(stdin), output })
+    }
 
-        let (stdout_tx, stdout_rx) = mpsc::channel();
-        let stdout_thread = thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let line = line.map_err(|err| format!("failed to read solver output: {err}"));
-                let failed = line.is_err();
-                if stdout_tx.send(line).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        let (stderr_tx, stderr_rx) = mpsc::channel();
-        let stderr_thread = thread::spawn(move || {
-            let mut stderr = BufReader::new(stderr);
-            let mut output = String::new();
-            let _ = stderr.read_to_string(&mut output);
-            let _ = stderr_tx.send(output);
-        });
-
-        Ok(Self {
-            child,
-            stdin: SolverInput::Open(stdin),
-            stdout: stdout_rx,
-            stderr: stderr_rx,
-            stdout_thread: Some(stdout_thread),
-            stderr_thread: Some(stderr_thread),
-        })
+    const fn is_alive(&self) -> bool {
+        self.output.pipes[0].is_some()
     }
 
     fn query(
         &mut self,
         command: &SolverCommand,
         smt: &str,
-        timeout: Option<u32>,
-    ) -> SolverProcessOutcome {
+        timeout: Option<Duration>,
+        smt_timeout: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> (SolverProcessOutcome, bool) {
         let started_at = Instant::now();
-        // `(reset)` keeps options, so clear a timeout an earlier query set.
-        let smt = format!("(reset)\n(set-option :timeout 0)\n{smt}(echo \"{Z3_QUERY_END}\")\n");
+        self.output.bytes[0].clear();
+        self.output.bytes[1].clear();
+        // `(reset)` keeps options in z3, so set or clear `:timeout` on every query.
+        let smt = if command.smt_timeout {
+            let timeout_ms = smt_timeout
+                .map(|timeout| timeout.as_millis().clamp(1, u32::MAX as u128) as u32)
+                .unwrap_or(0);
+            format!(
+                "(reset)\n(set-option :timeout {timeout_ms})\n{smt}(echo \"{SOLVER_QUERY_END}\")\n"
+            )
+        } else {
+            format!("(reset)\n{smt}(echo \"{SOLVER_QUERY_END}\")\n")
+        };
         if let Err(err) = self.stdin.write(&smt, true) {
-            return SolverProcessOutcome::Error(format!("failed to write solver query: {err}"));
+            return (
+                SolverProcessOutcome::Error(format!("failed to write solver query: {err}")),
+                false,
+            );
         }
-        let timeout = timeout
-            .filter(|seconds| *seconds > 0)
-            .map(|seconds| Duration::from_secs(seconds.into()));
-        let mut output = String::new();
+        let mut scanned = 0;
         loop {
-            let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
-                return SolverProcessOutcome::Unknown;
+            let delivered = match self.stdin.written(Duration::ZERO) {
+                Ok(delivered) => delivered,
+                Err(err) => {
+                    return (
+                        SolverProcessOutcome::Error(format!("failed to write solver query: {err}")),
+                        false,
+                    );
+                }
             };
-            match self.stdout.recv_timeout(wait) {
-                Ok(Ok(line)) if line == Z3_QUERY_END => {
-                    return SolverProcessOutcome::Output(output);
-                }
-                Ok(Ok(line)) => {
-                    output.push_str(&line);
-                    output.push('\n');
-                }
-                Ok(Err(err)) => return SolverProcessOutcome::Error(err),
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Err(err) = self.stdin.written(Duration::ZERO) {
-                        return SolverProcessOutcome::Error(format!(
-                            "failed to write solver query: {err}"
-                        ));
+            if cancel.load(Ordering::SeqCst) {
+                return (SolverProcessOutcome::Cancelled, delivered);
+            }
+            if let Some(marker_start) = find_query_end_line(&self.output.bytes[0], &mut scanned) {
+                match self.stdin.written(SOLVER_WRITE_GRACE) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return (
+                            SolverProcessOutcome::Error(format!(
+                                "failed to write solver query: {}",
+                                std::io::Error::from(std::io::ErrorKind::TimedOut)
+                            )),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        return (
+                            SolverProcessOutcome::Error(format!(
+                                "failed to write solver query: {err}"
+                            )),
+                            false,
+                        );
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    let stderr =
-                        self.stderr.recv_timeout(SOLVER_CANCEL_CHECK_INTERVAL).unwrap_or_default();
-                    return match self.child.child_mut().try_wait() {
+                let output =
+                    String::from_utf8_lossy(&self.output.bytes[0][..marker_start]).into_owned();
+                self.output.bytes[0].clear();
+                self.output.bytes[1].clear();
+                return (SolverProcessOutcome::Output(output), true);
+            }
+            if self.output.pipes[0].is_none() {
+                if self.output.pipes[1].is_some() {
+                    let _ = self.output.read(SOLVER_CANCEL_CHECK_INTERVAL);
+                }
+                let stdout = String::from_utf8_lossy(&self.output.bytes[0]).into_owned();
+                let stderr = String::from_utf8_lossy(&self.output.bytes[1]).into_owned();
+                let outcome =
+                    match self.child.child_mut().wait_timeout(SOLVER_CANCEL_CHECK_INTERVAL) {
                         Ok(Some(status)) => SolverProcessOutcome::Error(solver_exit_error(
-                            command, status, &output, &stderr,
+                            command, status, &stdout, &stderr,
                         )),
                         Ok(None) => SolverProcessOutcome::Error(
                             "solver stdout closed before the query completed".to_string(),
@@ -2354,21 +2580,66 @@ impl Z3Session {
                             "failed to query solver process status: {err}"
                         )),
                     };
-                }
+                return (outcome, delivered);
+            }
+            let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
+                return (SolverProcessOutcome::Unknown, delivered);
+            };
+            if let Err(err) = self.output.read(wait) {
+                return (
+                    SolverProcessOutcome::Error(format!("failed to read solver output: {err}")),
+                    delivered,
+                );
             }
         }
     }
 }
 
-impl Drop for Z3Session {
+impl Drop for SolverSession {
     fn drop(&mut self) {
+        // Close stdin before killing the child so wrapper descendants observe EOF rather than
+        // blocking; `SolverOutput` reads on the calling thread and drops without joining.
+        self.stdin = SolverInput::Closed;
         self.child.terminate();
-        if let Some(thread) = self.stdout_thread.take() {
-            let _ = thread.join();
+    }
+}
+
+/// Runs `smt` on an existing or newly spawned [`SolverSession`], falling back to a one-shot
+/// process if the session fails. Returns the healthy session when it can be reused.
+fn run_solver_with_session(
+    command: &SolverCommand,
+    smt: &str,
+    timeout: Option<Duration>,
+    smt_timeout: Option<Duration>,
+    cancel: &AtomicBool,
+    session: Option<SolverSession>,
+) -> (SolverProcessOutcome, bool, Option<SolverSession>) {
+    let mut session = match session {
+        Some(session) => session,
+        None => match SolverSession::spawn(command) {
+            Ok(session) => session,
+            Err(err) => return (SolverProcessOutcome::Error(err), false, None),
+        },
+    };
+    let started = Instant::now();
+    let (outcome, delivered) = session.query(command, smt, timeout, smt_timeout, cancel);
+    match outcome {
+        SolverProcessOutcome::Output(output) => {
+            let reusable =
+                session.is_alive() && matches!(first_line(&output), "sat" | "unsat" | "unknown");
+            (SolverProcessOutcome::Output(output), delivered, reusable.then_some(session))
         }
-        if let Some(thread) = self.stderr_thread.take() {
-            let _ = thread.join();
+        SolverProcessOutcome::Error(_) if !cancel.load(Ordering::SeqCst) => {
+            drop(session);
+            // The fresh process gets only what the session left of the timeout.
+            let remaining = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                return (SolverProcessOutcome::Unknown, delivered, None);
+            }
+            let (outcome, fallback_delivered) = run_solver_process(command, smt, remaining, cancel);
+            (outcome, delivered || fallback_delivered, None)
         }
+        other => (other, delivered, None),
     }
 }
 
@@ -2415,7 +2686,15 @@ fn run_solver_process(
     let started_at = Instant::now();
     let stdin = child.child_mut().stdin.take().expect("piped solver stdin is available");
     let mut input = SolverInput::Open(stdin);
-    if let Err(err) = input.write(smt, false) {
+    let query = if command.smt_timeout
+        && let Some(timeout) = timeout
+    {
+        let timeout_ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+        std::borrow::Cow::Owned(format!("(set-option :timeout {timeout_ms})\n{smt}"))
+    } else {
+        std::borrow::Cow::Borrowed(smt)
+    };
+    if let Err(err) = input.write(&query, false) {
         return write_error(err);
     }
     let status = loop {
@@ -2728,10 +3007,7 @@ fn parse_and_validate_model(
     output: &str,
     constraints: &[SymBoolExpr],
 ) -> Result<SymbolicModel, SymbolicError> {
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_vars(&mut vars);
-    }
+    let vars = collect_constraint_vars(constraints);
     validate_parsed_model(constraints, parse_model_for_vars(cx, output, vars)?)
 }
 
@@ -2742,10 +3018,7 @@ fn parse_model_for_plan(
     working_smt: &[SymBoolExpr],
     plan: &StorageConsistencyPlan,
 ) -> Result<SymbolicModel, SymbolicError> {
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints.iter().chain(working_smt) {
-        constraint.collect_vars(&mut vars);
-    }
+    let mut vars = collect_constraint_vars(constraints.iter().chain(working_smt));
     plan.collect_key_vars(&mut vars);
     parse_model_for_vars(cx, output, vars)
 }

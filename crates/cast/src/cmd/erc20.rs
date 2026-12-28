@@ -2,14 +2,13 @@ use foundry_common::fmt::format_uint_exp;
 use std::str::FromStr;
 
 use crate::{
-    cmd::{call_overrides::CallOverrideOpts, rpc_provider, send::SendTxArgs},
+    cmd::{ReadOpts, call_overrides::CallOverrideOpts, resolve, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
-use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
-use alloy_primitives::{Address, U256};
-use alloy_sol_types::{SolCall, sol};
+use alloy_primitives::U256;
+use alloy_sol_types::sol;
 use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
@@ -81,12 +80,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         owner: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
 
         #[command(flatten)]
         overrides: CallOverrideOpts,
@@ -149,12 +144,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         spender: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token name.
@@ -164,12 +155,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token symbol.
@@ -179,12 +166,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token decimals.
@@ -194,12 +177,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token total supply.
@@ -209,12 +188,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Mint ERC20 tokens (if the token supports minting).
@@ -260,7 +235,7 @@ impl Erc20Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Permit(args) => args.run().await,
-            Self::Allowance { token, owner, spender, block, rpc } => {
+            Self::Allowance { token, owner, spender, read: ReadOpts { block, rpc } } => {
                 let (provider, erc20) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let spender = spender.resolve(&provider).await?;
@@ -268,41 +243,41 @@ impl Erc20Subcommand {
                     erc20.allowance(owner, spender).block(block.unwrap_or_default()).call().await?;
                 print_amount(allowance)
             }
-            Self::Balance { token, owner, block, rpc, overrides } => {
+            Self::Balance { token, owner, read: ReadOpts { block, rpc }, overrides } => {
                 let (provider, erc20) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let call = erc20.balanceOf(owner).block(block.unwrap_or_default());
                 let balance = overrides.apply(call.call())?.await?;
                 print_scalar(balance.to_string())
             }
-            Self::Name { token, block, rpc } => {
+            Self::Name { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_scalar(erc20.name().block(block.unwrap_or_default()).call().await?)
             }
-            Self::Symbol { token, block, rpc } => {
+            Self::Symbol { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_scalar(erc20.symbol().block(block.unwrap_or_default()).call().await?)
             }
-            Self::Decimals { token, block, rpc } => {
+            Self::Decimals { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_scalar(erc20.decimals().block(block.unwrap_or_default()).call().await?)
             }
-            Self::TotalSupply { token, block, rpc } => {
+            Self::TotalSupply { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_amount(erc20.totalSupply().block(block.unwrap_or_default()).call().await?)
             }
             Self::Transfer { token, to, amount, send_tx, tx } => {
-                let to = resolve(&send_tx.eth.rpc, to).await?;
+                let [to] = resolve(&send_tx.eth.rpc, [to]).await?;
                 let call = IERC20::transferCall { to, amount: parse_uint(&amount)? };
                 send(token, call, send_tx, tx).await
             }
             Self::Approve { token, spender, amount, send_tx, tx } => {
-                let spender = resolve(&send_tx.eth.rpc, spender).await?;
+                let [spender] = resolve(&send_tx.eth.rpc, [spender]).await?;
                 let call = IERC20::approveCall { spender, amount: parse_uint(&amount)? };
                 send(token, call, send_tx, tx).await
             }
             Self::Mint { token, to, amount, send_tx, tx } => {
-                let to = resolve(&send_tx.eth.rpc, to).await?;
+                let [to] = resolve(&send_tx.eth.rpc, [to]).await?;
                 let call = IERC20::mintCall { to, amount: parse_uint(&amount)? };
                 send(token, call, send_tx, tx).await
             }
@@ -320,20 +295,6 @@ async fn token_at(
     let provider = rpc_provider(rpc)?;
     let token = token.resolve(&provider).await?;
     Ok((provider.clone(), IERC20::new(token, provider)))
-}
-
-pub(super) async fn resolve(rpc: &RpcOpts, account: NameOrAddress) -> Result<Address> {
-    Ok(account.resolve(&rpc_provider(rpc)?).await?)
-}
-
-pub(super) async fn send(
-    token: NameOrAddress,
-    call: impl SolCall,
-    send_tx: SendTxOpts,
-    tx: TxParams,
-) -> Result<()> {
-    // Boxed to keep the large `cast send` future off this command's stack frame.
-    Box::pin(SendTxArgs::contract_call(token, call.abi_encode(), send_tx, tx).run()).await
 }
 
 /// Prints a token amount: the raw decimal string in JSON mode, exponent-annotated otherwise.

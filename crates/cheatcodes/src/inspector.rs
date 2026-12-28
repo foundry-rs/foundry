@@ -7,7 +7,7 @@ use crate::{
         GasRecord, RecordAccess, append_storage_access, mark_account_accesses_reverted,
         merge_recorded_frame,
         mock::{self, MockCallDataContext, MockCallReturnData},
-        prank::Prank,
+        prank::{Prank, PrankChanges},
         touch_account,
     },
     expected_emit::{self, ExpectedEmitTracker},
@@ -28,7 +28,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap, HashSet},
 };
 use alloy_rpc_types::AccessList;
-use alloy_sol_types::{SolCall, SolInterface};
+use alloy_sol_types::{SolCall, SolInterface, SolValue};
 use evm2::{
     EvmTypesHost, ExecutionError, OpcodeSet,
     evm::State,
@@ -1467,6 +1467,22 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.origin_override = (origin != tx_origin).then_some(origin);
     }
 
+    /// Applies the `tx.origin` that `changes` sets, if any, and records the prank at `depth` as
+    /// used on its first application. Callers apply the caller change themselves.
+    pub(crate) fn apply_prank_origin_and_use(
+        &mut self,
+        depth: usize,
+        tx_origin: Address,
+        changes: &PrankChanges,
+    ) {
+        if let Some(origin) = changes.origin {
+            self.set_origin(tx_origin, origin);
+        }
+        if let Some(used) = changes.used {
+            self.pranks.insert(depth, used);
+        }
+    }
+
     /// Applies the configured `vm.accessList` to the running transaction on every call and
     /// create. Access lists do not exist before Berlin, and nested transactions, such as
     /// isolated calls, keep their own.
@@ -1664,12 +1680,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             {
                 call.destination = prank.new_caller;
                 call.caller = prank.new_caller;
-                if let Some(new_origin) = prank.new_origin {
-                    self.set_origin(tx_origin, new_origin);
-                }
-                if let Some(used) = prank.first_time_applied() {
-                    self.pranks.insert(curr_depth, used);
-                }
+                let changes = PrankChanges {
+                    caller: None,
+                    origin: prank.new_origin,
+                    used: prank.first_time_applied(),
+                };
+                self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
             }
 
             if let Some(changes) = prank.changes_for(curr_depth, call.caller) {
@@ -1678,12 +1694,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     let _ = touch_account(interp.host().state_mut(), new_caller);
                     call.caller = new_caller;
                 }
-                if let Some(new_origin) = changes.origin {
-                    self.set_origin(tx_origin, new_origin);
-                }
-                if let Some(used) = changes.used {
-                    self.pranks.insert(curr_depth, used);
-                }
+                self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
             }
         }
 
@@ -1801,8 +1812,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     };
                     let chain_id = self
                         .env_overrides
-                        .get(backend.backend().active_fork_id())
-                        .and_then(|overrides| overrides.chain_id)
+                        .chain_id(backend.backend().active_fork_id())
                         .unwrap_or(evm.version().chain_id);
                     let rpc = backend.backend().active_fork_url();
 
@@ -1914,8 +1924,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             // Fork switches and `vm.chainId` take effect before the execution version changes.
             let chain_id = self
                 .env_overrides
-                .get(backend.backend().active_fork_id())
-                .and_then(|overrides| overrides.chain_id)
+                .chain_id(backend.backend().active_fork_id())
                 .unwrap_or(evm.version().chain_id);
 
             let kind = match call.kind {
@@ -3052,12 +3061,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 input.caller = new_caller;
                 caller_changed = true;
             }
-            if let Some(new_origin) = changes.origin {
-                self.set_origin(tx_origin, new_origin);
-            }
-            if let Some(used) = changes.used {
-                self.pranks.insert(curr_depth, used);
-            }
+            self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
         }
 
         self.apply_next_call_gas_price(curr_depth);
@@ -3167,8 +3171,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     forkId: backend.backend().active_fork_id().unwrap_or_default(),
                     chainId: self
                         .env_overrides
-                        .get(backend.backend().active_fork_id())
-                        .and_then(|overrides| overrides.chain_id)
+                        .chain_id(backend.backend().active_fork_id())
                         .map(U256::from)
                         .unwrap_or(interp.host().tx_env().chain_id),
                 },
@@ -3700,39 +3703,23 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return;
         }
 
-        let (hook, input) = match pending {
+        let (hook, params) = match pending {
             PendingStorageHook::Load { account, slot, hook } => {
                 let value = try_or_return!(interp.stack().peek(0));
-                let mut input = Vec::with_capacity(4 + 32 * 3);
-                input.extend_from_slice(&hook.callback_selector);
-                input.extend_from_slice(account.into_word().as_slice());
-                input.extend_from_slice(&slot.to_be_bytes::<32>());
-                input.extend_from_slice(&value.to_be_bytes::<32>());
-                (hook, Bytes::from(input))
+                (hook, (account, slot, value).abi_encode_params())
             }
             PendingStorageHook::Store { account, slot, old_value, mapping, hook } => {
                 let new_value =
                     interp.host().state().get_storage(&account, &slot).unwrap_or_default();
-                let mut input = Vec::with_capacity(4 + 32 * 4);
-                input.extend_from_slice(&hook.callback_selector);
-                input.extend_from_slice(account.into_word().as_slice());
-                input.extend_from_slice(&slot.to_be_bytes::<32>());
-                if let Some((root, keys)) = mapping {
-                    input.extend_from_slice(root.as_slice());
-                    input.extend_from_slice(&U256::from(32 * 6).to_be_bytes::<32>());
-                    input.extend_from_slice(&old_value.to_be_bytes::<32>());
-                    input.extend_from_slice(&new_value.to_be_bytes::<32>());
-                    input.extend_from_slice(&U256::from(keys.len()).to_be_bytes::<32>());
-                    for key in keys {
-                        input.extend_from_slice(key.as_slice());
-                    }
+                let params = if let Some((root, keys)) = mapping {
+                    (account, slot, root, keys, old_value, new_value).abi_encode_params()
                 } else {
-                    input.extend_from_slice(&old_value.to_be_bytes::<32>());
-                    input.extend_from_slice(&new_value.to_be_bytes::<32>());
-                }
-                (hook, Bytes::from(input))
+                    (account, slot, old_value, new_value).abi_encode_params()
+                };
+                (hook, params)
             }
         };
+        let input = Bytes::from([&hook.callback_selector[..], &params].concat());
 
         let depth = interp.message().depth.saturating_add(1);
         let gas_limit = interp.gas().remaining();
@@ -3817,8 +3804,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let fork_id = backend.backend().active_fork_id();
         let chain_id = self
             .env_overrides
-            .get(fork_id)
-            .and_then(|overrides| overrides.chain_id)
+            .chain_id(fork_id)
             .map(U256::from)
             .unwrap_or(interp.host().tx_env().chain_id);
         let fork_id = fork_id.unwrap_or_default();

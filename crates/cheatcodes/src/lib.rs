@@ -273,8 +273,7 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
     pub(crate) fn chain_id(&self) -> u64 {
         self.state
             .env_overrides
-            .get(self.active_fork_id())
-            .and_then(|overrides| overrides.chain_id)
+            .chain_id(self.active_fork_id())
             .unwrap_or(self.evm.version().chain_id)
     }
 

@@ -1,6 +1,6 @@
 //! Constraint and expression normalization for solver queries.
 
-use super::*;
+use super::{reasoning::remove_implied_monotonic_constraints, *};
 
 mod mul_div;
 mod polynomial;
@@ -24,6 +24,11 @@ pub(super) struct NormalizationCache {
     requires_independent_context: HashMap<SymBoolExpr, bool>,
     /// Independent groups of conjuncts, simplified. The queries of a path differ in few groups.
     groups: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
+    /// Whole conjunctions, normalized. A branch normalizes the same set several times: its
+    /// feasibility check, the complement check of its sibling, and its model.
+    sets: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
+    /// Normalized conjunctions without the comparisons the others imply.
+    without_implied_monotonic: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
 }
 
 impl NormalizationCache {
@@ -31,6 +36,23 @@ impl NormalizationCache {
         self.normalized.clear();
         self.requires_independent_context.clear();
         self.groups.clear();
+        self.sets.clear();
+        self.without_implied_monotonic.clear();
+    }
+
+    /// Returns the memoized [`remove_implied_monotonic_constraints`] of a normalized conjunction.
+    pub(super) fn remove_implied_monotonic_constraints(
+        &mut self,
+        constraints: Vec<SymBoolExpr>,
+    ) -> Vec<SymBoolExpr> {
+        if let Some(reduced) = self.without_implied_monotonic.get(&constraints) {
+            return reduced.clone();
+        }
+        let reduced = remove_implied_monotonic_constraints(constraints.clone());
+        if self.without_implied_monotonic.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.without_implied_monotonic.insert(constraints, reduced.clone());
+        }
+        reduced
     }
 
     /// Returns the memoized context-dependence classification of one conjunct.
@@ -48,6 +70,22 @@ impl NormalizationCache {
 
 /// Reuses context-free normalization results while retaining per-query contextual rewrites.
 pub(super) fn normalize_constraints_for_solver_cached(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    cache: &mut NormalizationCache,
+) -> Vec<SymBoolExpr> {
+    if let Some(normalized) = cache.sets.get(constraints) {
+        return normalized.clone();
+    }
+    let normalized = normalize_constraints_for_solver_uncached(cx, constraints, cache);
+    // A run that timed out may have skipped rewrites, so only complete results are reused.
+    if cache.sets.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out() {
+        cache.sets.insert(constraints.to_vec(), normalized.clone());
+    }
+    normalized
+}
+
+fn normalize_constraints_for_solver_uncached(
     cx: &mut SymCx,
     constraints: &[SymBoolExpr],
     cache: &mut NormalizationCache,
@@ -459,6 +497,8 @@ fn absorb_negated_disjuncts(cx: &mut SymCx, condition: &SymBoolExpr) -> Option<S
 }
 
 /// Returns whether every expression in `subset` appears in `superset`.
+///
+/// Both slices must be strictly sorted (sorted and deduplicated) according to [`bool_expr_cmp`].
 pub(super) fn sorted_bool_exprs_are_subset(
     subset: &[SymBoolExpr],
     superset: &[SymBoolExpr],
@@ -466,9 +506,23 @@ pub(super) fn sorted_bool_exprs_are_subset(
     if subset.len() > superset.len() {
         return false;
     }
+    debug_assert!(subset.windows(2).all(|pair| bool_expr_cmp(&pair[0], &pair[1]).is_lt()));
+    debug_assert!(superset.windows(2).all(|pair| bool_expr_cmp(&pair[0], &pair[1]).is_lt()));
 
-    let superset: HashSet<_> = superset.iter().collect();
-    subset.iter().all(|expected| superset.contains(expected))
+    let mut sup = superset.iter();
+    for expected in subset {
+        loop {
+            let Some(candidate) = sup.next() else {
+                return false;
+            };
+            match bool_expr_cmp(candidate, expected) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => break,
+                std::cmp::Ordering::Greater => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Normalizes one boolean expression into an equivalent, solver-friendlier form.

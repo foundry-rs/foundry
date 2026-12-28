@@ -63,7 +63,7 @@ impl AssertNum for I256 {
         let (right_sign, right_abs) = other.into_sign_and_abs();
 
         if left_sign == right_sign {
-            if left_abs > right_abs { left_abs - right_abs } else { right_abs - left_abs }
+            left_abs.abs_diff(right_abs)
         } else {
             left_abs.wrapping_add(right_abs)
         }
