@@ -21,6 +21,7 @@ use crate::cmd::{
     keychain::{KeyAuthorizationSubcommand, KeychainSubcommand},
     logs::LogsArgs,
     mktx::MakeTxArgs,
+    permit2::Permit2Subcommand,
     receive_policy::ReceivePolicySubcommand,
     rpc::RpcArgs,
     run::RunArgs,
@@ -1493,6 +1494,13 @@ pub enum MiscSubcommand {
     Erc721 {
         #[command(subcommand)]
         command: Erc721Subcommand,
+    },
+
+    /// Permit2 allowance operations.
+    #[command(name = "permit2")]
+    Permit2 {
+        #[command(subcommand)]
+        command: Permit2Subcommand,
     },
 
     /// TIP-20 token operations (Tempo).
