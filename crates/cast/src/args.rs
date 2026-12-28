@@ -68,6 +68,7 @@ use foundry_primitives::{FoundryNetwork, FoundryTxEnvelope};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{
+    io::{self, IsTerminal},
     str::FromStr,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -210,7 +211,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Conversion(ConversionSubcommand::ConcatHex { data }) => {
             let input;
             let values = if data.is_empty() {
-                input = stdin::read(true)?;
+                input = stdin::read(io::stdin().is_terminal())?;
                 itertools::Either::Left(input.split_whitespace())
             } else {
                 itertools::Either::Right(data.iter().map(String::as_str))

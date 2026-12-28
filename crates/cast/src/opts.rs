@@ -147,6 +147,9 @@ pub enum ConversionSubcommand {
     #[command(visible_aliases = &["--concat-hex", "ch"])]
     ConcatHex {
         /// The data to concatenate.
+        ///
+        /// If omitted, read whitespace-separated values from stdin. Stop at the first newline
+        /// for interactive input and at EOF for piped or redirected input.
         data: Vec<String>,
     },
 
