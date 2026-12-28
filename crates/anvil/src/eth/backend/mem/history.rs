@@ -485,8 +485,9 @@ where
     ) -> Result<u64, BlockchainError> {
         if let BlockRequest::Pending(pool_transactions) = &block_request {
             let pool_nonce = get_pool_transactions_nonce(pool_transactions, address);
-            // Mining commits the state before it prunes the pool, so a pooled transaction can
-            // already be mined and have raised the nonce by more than one, e.g. with an EIP-7702
+            // The caller must read the pool before this reads the state: mining commits the state
+            // before it prunes the pool, so a mined transaction is seen in at least one of them. If
+            // it is in both, it can have raised the nonce by more than one, e.g. with an EIP-7702
             // authorization by its sender.
             let nonce = self.current_nonce(address).await?;
             return Ok(nonce.max(pool_nonce.unwrap_or_default()));
