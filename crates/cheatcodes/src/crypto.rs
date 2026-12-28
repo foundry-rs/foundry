@@ -698,49 +698,16 @@ fn sign_with_nonce(
     let k_scalar = nonzero_scalar(nonce, "nonce")?;
     let z_fb = FieldBytes::from(digest.0);
 
-    // Hazmat signing using the scalar `d` (SignPrimitive is implemented for `Scalar`)
-    // Note: returns (Signature, Option<RecoveryId>)
-    let (sig_raw, recid_opt) =
-        <Scalar as hazmat::SignPrimitive<k256::Secp256k1>>::try_sign_prehashed(
-            &d_scalar, k_scalar, &z_fb,
-        )
-        .map_err(|e| fmt_err!("sign_prehashed failed: {e}"))?;
-
-    // Enforce low-s; if mirrored, parity flips (we’ll account for it below if we use recid)
-    let (sig_low, flipped) =
-        if let Some(norm) = sig_raw.normalize_s() { (norm, true) } else { (sig_raw, false) };
-
-    let r_u256 = U256::from_be_bytes(sig_low.r().to_bytes().into());
-    let s_u256 = U256::from_be_bytes(sig_low.s().to_bytes().into());
-
-    // Determine v parity in {0,1}
-    let v_parity = if let Some(id) = recid_opt {
-        let mut v = id.to_byte() & 1;
-        if flipped {
-            v ^= 1;
-        }
-        v
-    } else {
-        // Fallback: choose parity by recovery to expected address
-        let expected_addr = {
-            let sk: SigningKey = parse_private_key(private_key)?;
-            alloy_signer::utils::secret_key_to_address(&sk)
-        };
-        // Try v = 0
-        let cand0 = alloy_primitives::Signature::new(r_u256, s_u256, false);
-        if cand0.recover_address_from_prehash(digest).ok() == Some(expected_addr) {
-            return Ok(cand0);
-        }
-        // Try v = 1
-        let cand1 = alloy_primitives::Signature::new(r_u256, s_u256, true);
-        if cand1.recover_address_from_prehash(digest).ok() == Some(expected_addr) {
-            return Ok(cand1);
-        }
+    // Hazmat signing using the scalar `d` (SignPrimitive is implemented for `Scalar`). It returns a
+    // low-s signature and the recovery ID that matches it.
+    let (sig, recid) = <Scalar as hazmat::SignPrimitive<k256::Secp256k1>>::try_sign_prehashed(
+        &d_scalar, k_scalar, &z_fb,
+    )
+    .map_err(|e| fmt_err!("sign_prehashed failed: {e}"))?;
+    let Some(recid) = recid else {
         return Err(fmt_err!("failed to determine recovery id for signature"));
     };
-
-    let y_parity = v_parity != 0;
-    Ok(alloy_primitives::Signature::new(r_u256, s_u256, y_parity))
+    Ok((sig, recid).into())
 }
 
 fn sign_with_wallet(
@@ -1277,6 +1244,10 @@ mod tests {
 
         assert_eq!(sig1.recover_address_from_prehash(&digest).unwrap(), expected);
         assert_eq!(sig2.recover_address_from_prehash(&digest).unwrap(), expected);
+
+        // Both signatures must already be low-s.
+        assert!(sig1.normalize_s().is_none());
+        assert!(sig2.normalize_s().is_none());
     }
 
     #[test]
