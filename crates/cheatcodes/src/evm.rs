@@ -1046,14 +1046,14 @@ impl Cheatcode for readCallersCall {
 impl Cheatcode for snapshotValue_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name, value } = self;
-        inner_value_snapshot(ccx, None, Some(name), value.to_string())
+        inner_value_snapshot(ccx, None, name, value.to_string())
     }
 }
 
 impl Cheatcode for snapshotValue_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { group, name, value } = self;
-        inner_value_snapshot(ccx, Some(group), Some(name), value.to_string())
+        inner_value_snapshot(ccx, Some(group), name, value.to_string())
     }
 }
 
@@ -1088,14 +1088,14 @@ impl Cheatcode for snapshotGasLastFrame_1Call {
 impl Cheatcode for startSnapshotGas_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name } = self;
-        inner_start_gas_snapshot(ccx, None, Some(name))
+        inner_start_gas_snapshot(ccx, None, name)
     }
 }
 
 impl Cheatcode for startSnapshotGas_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { group, name } = self;
-        inner_start_gas_snapshot(ccx, Some(group), Some(name))
+        inner_start_gas_snapshot(ccx, Some(group), name)
     }
 }
 
@@ -1722,7 +1722,7 @@ fn inner_delete_state_snapshots<FEN: FoundryEvmNetwork>(
 fn inner_value_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     group: Option<&str>,
-    name: Option<&str>,
+    name: &str,
     value: String,
 ) -> Result {
     let (group, name) = derive_snapshot_name(ccx, group, name)?;
@@ -1747,14 +1747,14 @@ fn inner_last_gas_snapshot<FEN: FoundryEvmNetwork>(
         ensure!(metering.last_call_gas.is_some(), "no external call was made yet");
         metering.last_call_snapshot_gas_used
     };
-    inner_value_snapshot(ccx, group, Some(name), value.to_string())?;
+    inner_value_snapshot(ccx, group, name, value.to_string())?;
     Ok(value.abi_encode())
 }
 
 fn inner_start_gas_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     group: Option<&str>,
-    name: Option<&str>,
+    name: &str,
 ) -> Result {
     // Revert if there is an active gas snapshot as we can only have one active snapshot at a time.
     if let Some((group, name)) = &ccx.state.gas_metering.active_gas_snapshot {
@@ -1833,7 +1833,7 @@ fn inner_stop_gas_snapshot<FEN: FoundryEvmNetwork>(
 fn derive_snapshot_name<FEN: FoundryEvmNetwork>(
     ccx: &CheatsCtxt<'_, '_, FEN>,
     group: Option<&str>,
-    name: Option<&str>,
+    name: &str,
 ) -> Result<(String, String)> {
     let group = match group {
         Some(group) => {
@@ -1853,8 +1853,7 @@ fn derive_snapshot_name<FEN: FoundryEvmNetwork>(
             .name
             .clone(),
     };
-    let name = name.unwrap_or("default").to_owned();
-    Ok((group, name))
+    Ok((group, name.to_owned()))
 }
 
 /// Returns whether `group` is a relative path without empty or dot components.
@@ -2426,132 +2425,123 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
     };
 
     // Now process the records
-    ccx.state
-        .recorded_account_diffs()
-        .filter(|account_access| {
-            !account_access.storageAccesses.is_empty()
-                || account_access.oldBalance != account_access.newBalance
-                || (!account_access.reverted && account_access.oldNonce != account_access.newNonce)
-        })
-        .for_each(|account_access| {
-            // Record account balance diffs.
-            if account_access.oldBalance != account_access.newBalance {
-                let account_diff = state_diffs
-                    .entry(account_access.account)
-                    .or_insert_with(|| new_account_diff(&account_access.account));
-                // Update balance diff. Do not overwrite the initial balance if already set.
-                account_diff
-                    .balance_diff
-                    .get_or_insert(BalanceDiff {
-                        previous_value: account_access.oldBalance,
-                        new_value: account_access.newBalance,
-                    })
-                    .new_value = account_access.newBalance;
-            }
-
-            // Record account nonce diffs.
-            if account_access.oldNonce != account_access.newNonce && !account_access.reverted {
-                let account_diff = state_diffs
-                    .entry(account_access.account)
-                    .or_insert_with(|| new_account_diff(&account_access.account));
-                // Update nonce diff. Do not overwrite the initial nonce if already set.
-                account_diff
-                    .nonce_diff
-                    .get_or_insert(NonceDiff {
-                        previous_value: account_access.oldNonce,
-                        new_value: account_access.newNonce,
-                    })
-                    .new_value = account_access.newNonce;
-            }
-
-            // Collect all storage accesses for this account
-            let raw_changes_by_slot = account_access
-                .storageAccesses
-                .iter()
-                .filter_map(|access| {
-                    (access.isWrite && !access.reverted)
-                        .then_some((access.slot, (access.previousValue, access.newValue)))
+    ccx.state.recorded_account_diffs().for_each(|account_access| {
+        // Record account balance diffs.
+        if account_access.oldBalance != account_access.newBalance {
+            let account_diff = state_diffs
+                .entry(account_access.account)
+                .or_insert_with(|| new_account_diff(&account_access.account));
+            // Update balance diff. Do not overwrite the initial balance if already set.
+            account_diff
+                .balance_diff
+                .get_or_insert(BalanceDiff {
+                    previous_value: account_access.oldBalance,
+                    new_value: account_access.newBalance,
                 })
-                .collect::<BTreeMap<_, _>>();
+                .new_value = account_access.newBalance;
+        }
 
-            // Record account state diffs.
-            for storage_access in &account_access.storageAccesses {
-                if storage_access.isWrite && !storage_access.reverted {
-                    let account_diff = state_diffs
-                        .entry(storage_access.account)
-                        .or_insert_with(|| new_account_diff(&storage_access.account));
-                    let layout = match writers
-                        .get(&storage_access.account)
-                        .and_then(|writers| writers.slots.get(&storage_access.slot))
-                    {
-                        Some(&Some(writer)) if writer != storage_access.account => {
-                            delegated_layouts.get(&(storage_access.account, writer))
-                        }
-                        Some(Some(_)) => storage_layouts.get(&storage_access.account),
-                        _ => None,
-                    };
-                    // Update state diff. Do not overwrite the initial value if already set.
-                    let entry = match account_diff.state_diff.entry(storage_access.slot) {
-                        Entry::Vacant(slot_state_diff) => {
-                            // Get storage layout info for this slot
-                            // Include mapping slots if available for the account
-                            let mapping_slots = ccx
-                                .state
-                                .core
-                                .mapping_slots
-                                .as_ref()
-                                .and_then(|slots| slots.get(&storage_access.account));
+        // Record account nonce diffs.
+        if account_access.oldNonce != account_access.newNonce && !account_access.reverted {
+            let account_diff = state_diffs
+                .entry(account_access.account)
+                .or_insert_with(|| new_account_diff(&account_access.account));
+            // Update nonce diff. Do not overwrite the initial nonce if already set.
+            account_diff
+                .nonce_diff
+                .get_or_insert(NonceDiff {
+                    previous_value: account_access.oldNonce,
+                    new_value: account_access.newNonce,
+                })
+                .new_value = account_access.newNonce;
+        }
 
-                            let slot_info = layout.and_then(|layout| {
-                                let decoder = SlotIdentifier::new(layout.clone());
-                                decoder.identify(&storage_access.slot, mapping_slots).or_else(
-                                    || {
-                                        // Create a map of new values for bytes/string
-                                        // identification. These values are used to determine
-                                        // the length of the data which helps determine how many
-                                        // slots to search
-                                        let current_base_slot_values = raw_changes_by_slot
-                                            .iter()
-                                            .map(|(slot, (_, new_val))| (*slot, *new_val))
-                                            .collect::<B256Map<_>>();
-                                        decoder.identify_bytes_or_string(
-                                            &storage_access.slot,
-                                            &current_base_slot_values,
-                                        )
-                                    },
+        // Collect all storage accesses for this account
+        let raw_changes_by_slot = account_access
+            .storageAccesses
+            .iter()
+            .filter_map(|access| {
+                (access.isWrite && !access.reverted)
+                    .then_some((access.slot, (access.previousValue, access.newValue)))
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        // Record account state diffs.
+        for storage_access in &account_access.storageAccesses {
+            if storage_access.isWrite && !storage_access.reverted {
+                let account_diff = state_diffs
+                    .entry(storage_access.account)
+                    .or_insert_with(|| new_account_diff(&storage_access.account));
+                let layout = match writers
+                    .get(&storage_access.account)
+                    .and_then(|writers| writers.slots.get(&storage_access.slot))
+                {
+                    Some(&Some(writer)) if writer != storage_access.account => {
+                        delegated_layouts.get(&(storage_access.account, writer))
+                    }
+                    Some(Some(_)) => storage_layouts.get(&storage_access.account),
+                    _ => None,
+                };
+                // Update state diff. Do not overwrite the initial value if already set.
+                let entry = match account_diff.state_diff.entry(storage_access.slot) {
+                    Entry::Vacant(slot_state_diff) => {
+                        // Get storage layout info for this slot
+                        // Include mapping slots if available for the account
+                        let mapping_slots = ccx
+                            .state
+                            .core
+                            .mapping_slots
+                            .as_ref()
+                            .and_then(|slots| slots.get(&storage_access.account));
+
+                        let slot_info = layout.and_then(|layout| {
+                            let decoder = SlotIdentifier::new(layout.clone());
+                            decoder.identify(&storage_access.slot, mapping_slots).or_else(|| {
+                                // Create a map of new values for bytes/string
+                                // identification. These values are used to determine
+                                // the length of the data which helps determine how many
+                                // slots to search
+                                let current_base_slot_values = raw_changes_by_slot
+                                    .iter()
+                                    .map(|(slot, (_, new_val))| (*slot, *new_val))
+                                    .collect::<B256Map<_>>();
+                                decoder.identify_bytes_or_string(
+                                    &storage_access.slot,
+                                    &current_base_slot_values,
                                 )
-                            });
-                            // Proxies write the EIP-1967 slots from assembly constants, which no
-                            // layout covers.
-                            let slot_info =
-                                slot_info.or_else(|| identify_eip1967_slot(&storage_access.slot));
-
-                            slot_state_diff.insert(SlotStateDiff {
-                                previous_value: storage_access.previousValue,
-                                new_value: storage_access.newValue,
-                                slot_info,
                             })
-                        }
-                        Entry::Occupied(slot_state_diff) => {
-                            let entry = slot_state_diff.into_mut();
-                            entry.new_value = storage_access.newValue;
-                            entry
-                        }
-                    };
+                        });
+                        // Proxies write the EIP-1967 slots from assembly constants, which no
+                        // layout covers.
+                        let slot_info =
+                            slot_info.or_else(|| identify_eip1967_slot(&storage_access.slot));
 
-                    // Update decoded values if we have slot info
-                    if let Some(slot_info) = &mut entry.slot_info {
-                        slot_info.decode_values(entry.previous_value, storage_access.newValue);
-                        if slot_info.is_bytes_or_string() {
-                            slot_info.decode_bytes_or_string_values(
-                                &storage_access.slot,
-                                &raw_changes_by_slot,
-                            );
-                        }
+                        slot_state_diff.insert(SlotStateDiff {
+                            previous_value: storage_access.previousValue,
+                            new_value: storage_access.newValue,
+                            slot_info,
+                        })
+                    }
+                    Entry::Occupied(slot_state_diff) => {
+                        let entry = slot_state_diff.into_mut();
+                        entry.new_value = storage_access.newValue;
+                        entry
+                    }
+                };
+
+                // Update decoded values if we have slot info
+                if let Some(slot_info) = &mut entry.slot_info {
+                    slot_info.decode_values(entry.previous_value, storage_access.newValue);
+                    if slot_info.is_bytes_or_string() {
+                        slot_info.decode_bytes_or_string_values(
+                            &storage_access.slot,
+                            &raw_changes_by_slot,
+                        );
                     }
                 }
             }
-        });
+        }
+    });
     state_diffs
 }
 

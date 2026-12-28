@@ -394,11 +394,13 @@ impl Cheatcode for getSelectorsCall {
                 let data = read_artifact_file(state, &path)?;
                 // Parse as raw JSON rather than `ContractObject` so we can still read selectors
                 // from artifacts with unlinked bytecode (which `ContractObject` rejects).
-                let json: serde_json::Value = serde_json::from_str(&data)?;
-                let abi =
-                    json.get("abi").ok_or_else(|| fmt_err!("no `abi` field in artifact JSON"))?;
+                let mut json: serde_json::Value = serde_json::from_str(&data)?;
+                let abi = json
+                    .get_mut("abi")
+                    .ok_or_else(|| fmt_err!("no `abi` field in artifact JSON"))?
+                    .take();
                 let abi: alloy_json_abi::JsonAbi =
-                    serde_json::from_value(abi.clone()).map_err(|e| fmt_err!("{e}"))?;
+                    serde_json::from_value(abi).map_err(|e| fmt_err!("{e}"))?;
                 abi.functions().map(|f| f.selector()).collect()
             }
         };
@@ -1078,11 +1080,11 @@ impl Cheatcode for getBroadcastCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { contractName, chainId, txType } = self;
 
-        let latest_broadcast = latest_broadcast::<AnyNetwork>(
+        let latest_broadcast = latest_broadcast(
             contractName,
             *chainId,
             &state.config.broadcast,
-            vec![map_broadcast_tx_type(*txType)?],
+            &[map_broadcast_tx_type(*txType)?],
         )?;
 
         Ok(latest_broadcast.abi_encode())
@@ -1200,28 +1202,25 @@ fn broadcast_summaries(reader: &BroadcastReader) -> Result<Vec<BroadcastTxSummar
 }
 
 /// Returns the address of the latest deployment of `contract_name` on `chain_id`.
-fn latest_deployment(contract_name: &String, chain_id: u64, broadcast_path: &Path) -> Result {
-    let filters = vec![CallKind::Create, CallKind::Create2];
-    let latest = latest_broadcast::<AnyNetwork>(contract_name, chain_id, broadcast_path, filters)?;
+fn latest_deployment(contract_name: &str, chain_id: u64, broadcast_path: &Path) -> Result {
+    let filters = [CallKind::Create, CallKind::Create2];
+    let latest = latest_broadcast(contract_name, chain_id, broadcast_path, &filters)?;
     Ok(latest.contractAddress.abi_encode())
 }
 
-fn latest_broadcast<N: Network>(
-    contract_name: &String,
+fn latest_broadcast(
+    contract_name: &str,
     chain_id: u64,
     broadcast_path: &Path,
-    filters: Vec<CallKind>,
-) -> Result<BroadcastTxSummary>
-where
-    N::TxEnvelope: for<'d> serde::Deserialize<'d>,
-{
-    let mut reader = BroadcastReader::new(contract_name.clone(), chain_id, broadcast_path)?;
+    filters: &[CallKind],
+) -> Result<BroadcastTxSummary> {
+    let mut reader = BroadcastReader::new(contract_name.to_owned(), chain_id, broadcast_path)?;
 
-    for filter in filters {
+    for &filter in filters {
         reader = reader.with_tx_type(filter);
     }
 
-    let broadcast = reader.read_latest::<N>()?;
+    let broadcast = reader.read_latest::<AnyNetwork>()?;
     parse_broadcast_results(reader.into_tx_receipts(broadcast))?
         .into_iter()
         .next()
@@ -1744,13 +1743,8 @@ mod tests {
         let broadcast_path = root.join("broadcast");
         write_counter_broadcast(&broadcast_path, "CREATE");
 
-        let latest = latest_broadcast::<AnyNetwork>(
-            &"Counter".to_owned(),
-            31337,
-            &broadcast_path,
-            vec![CallKind::Create],
-        )
-        .unwrap();
+        let latest =
+            latest_broadcast("Counter", 31337, &broadcast_path, &[CallKind::Create]).unwrap();
 
         assert_eq!(
             latest.txHash,
