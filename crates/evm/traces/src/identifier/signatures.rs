@@ -13,10 +13,14 @@ use foundry_config::Config;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::BufWriter,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::RwLock;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 /// Cache for function, event and error signatures. Used by [`SignaturesIdentifier`].
 #[derive(Debug, Default, Deserialize)]
@@ -105,16 +109,44 @@ impl SignaturesCache {
     /// Saves the cache to a file.
     #[instrument(target = "evm::traces", name = "SignaturesCache::save", skip(self))]
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            warn!(target: "evm::traces", ?parent, %err, "failed to create cache");
-        }
-        if let Err(err) = fs::write_json_file(path, self) {
-            warn!(target: "evm::traces", %err, "failed to flush signature cache");
+        if let Err(err) = self.save_atomic(path) {
+            warn!(target: "evm::traces", ?path, %err, "failed to flush signature cache");
         } else {
             trace!(target: "evm::traces", "flushed signature cache")
         }
+    }
+
+    fn save_atomic(&self, path: &Path) -> Result<()> {
+        // Follow an existing symlink instead of replacing it with the cache.
+        let target = if path.is_symlink() {
+            if !path.try_exists()? {
+                // A dangling link has no previous cache to preserve.
+                return Ok(fs::write_json_file(path, self)?);
+            }
+            fs::canonicalize_path(path)?
+        } else {
+            path.to_owned()
+        };
+        let parent = target.parent().ok_or_else(|| eyre::eyre!("missing cache directory"))?;
+        fs::create_dir_all(parent)?;
+        let existing = target.metadata().ok();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".signatures");
+        #[cfg(unix)]
+        if existing.is_none() {
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let tmp = builder.tempfile_in(parent)?;
+        if let Some(metadata) = existing {
+            eyre::ensure!(metadata.is_file(), "not a regular cache file");
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+            tmp.as_file().set_permissions(metadata.permissions())?;
+        }
+        // Keep the previous cache readable until the entire replacement has been flushed.
+        let mut writer = BufWriter::new(tmp);
+        serde_json::to_writer(&mut writer, self)?;
+        writer.into_inner()?.persist(target)?;
+        Ok(())
     }
 
     /// Updates the cache from an ABI.
@@ -454,6 +486,23 @@ mod tests {
         let identifier = SignaturesIdentifier::from_config(&config).unwrap();
 
         assert!(identifier.0.client.is_none());
+    }
+
+    #[test]
+    fn saving_preserves_in_flight_signature_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signatures");
+        let mut cache = SignaturesCache::default();
+        cache.save(&path);
+        let reader = std::fs::File::open(&path).unwrap();
+
+        let selector = SelectorKind::Function(Selector::ZERO);
+        cache.insert(selector, "foo()".into());
+        cache.save(&path);
+
+        assert!(SignaturesCache::load(&path).contains_key(&selector));
+        let previous: SignaturesCache = serde_json::from_reader(reader).unwrap();
+        assert!(!previous.contains_key(&selector));
     }
 
     #[test]
