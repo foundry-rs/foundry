@@ -3210,7 +3210,10 @@ contract Core is Test {
 import {Test} from "./utils/Test.sol";
 
 contract Withdraw is Test {
-    function testWithdraw() public { vm.snapshotValue("Core", "withdraw", 3); }
+    function testWithdraw() public {
+        vm.skip(vm.envOr("SKIP_WITHDRAW", false));
+        vm.snapshotValue("Core", "withdraw", 3);
+    }
 }
 "#,
     );
@@ -3252,6 +3255,7 @@ test = "test/unit"
         (&[], Some(("FOUNDRY_TEST", "test/unit"))),
         (&[], Some(("DAPP_TEST", "test/unit"))),
         (&[], Some(("DAPP_TEST_TEST", "test/unit"))),
+        (&[], Some(("SKIP_WITHDRAW", "true"))),
     ] {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
         let cmd = cmd.forge_fuse().arg("test").args(args);
