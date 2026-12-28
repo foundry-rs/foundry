@@ -25,10 +25,7 @@ use normalize::{
     NormalizationCache, constraints_are_directly_unsat, normalize_constraints_for_solver_cached,
     sorted_bool_exprs_are_subset,
 };
-use reasoning::{
-    CheckedXorResult, checked_xor_result, product_monotonic_unsat_normalized,
-    remove_implied_monotonic_constraints,
-};
+use reasoning::{CheckedXorResult, checked_xor_result, product_monotonic_unsat_normalized};
 use smt::{has_nonlinear_arithmetic, write_int_query, write_smt_assertions};
 use storage::{
     MAX_STORAGE_CEGAR_ROUNDS, StorageConsistencyPlan, find_root, has_cross_group_storage_aliases,
@@ -1594,9 +1591,8 @@ fn normalize_sat_constraints_with_congruence(
     constraints: &[SymBoolExpr],
     normalization_cache: &mut NormalizationCache,
 ) -> (Vec<SymBoolExpr>, Option<CongruencePlan>) {
-    let constraints = remove_implied_monotonic_constraints(
-        normalize_constraints_for_solver_cached(cx, constraints, normalization_cache),
-    );
+    let normalized = normalize_constraints_for_solver_cached(cx, constraints, normalization_cache);
+    let constraints = normalization_cache.remove_implied_monotonic_constraints(normalized);
     remove_witnessed_isolated_hash_constraints(cx, constraints)
 }
 
