@@ -13,6 +13,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap},
 };
 use eyre::Result;
+use foundry_cheatcodes::ThreadSigners;
 use foundry_common::{sh_eprintln, sh_warn};
 use foundry_config::FuzzConfig;
 use foundry_evm_core::{
@@ -895,6 +896,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         progress: Option<&ProgressBar>,
         final_sync: Option<&CorpusSyncCoordinator>,
     ) -> Result<WorkerState<FEN>> {
+        // Most runs use the same private keys.
+        let _signers = ThreadSigners::remember();
         // Prepare
         let fuzz_seed = shared_state.state.fork();
         let generator = TxGenerator::stateless(

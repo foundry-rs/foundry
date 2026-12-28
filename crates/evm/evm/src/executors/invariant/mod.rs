@@ -31,6 +31,7 @@ use campaign::{
 };
 use evm2::evm::PendingState;
 use eyre::{ContextCompat, Result, eyre};
+use foundry_cheatcodes::ThreadSigners;
 use foundry_common::{
     TestFunctionExt,
     contracts::{ContractData, ContractsByAddress, ContractsByArtifact},
@@ -1063,6 +1064,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // The campaign deadline must not cancel the initial invariant check, or an initial-state
         // failure is dropped. `prepare_worker` installs it right after that check.
         executor.inspector_mut().set_early_exit(campaign_state.early_exit().clone());
+        // Most runs use the same private keys.
+        let _signers = ThreadSigners::remember();
         // Workers run on separate threads, so each gets its own copy of the active context's code
         // and of the shared cheatcode state.
         if worker_count > 1 {
