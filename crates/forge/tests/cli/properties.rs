@@ -276,12 +276,14 @@ added 2 generated test file(s):
 
 "#]]);
     // A run whose files all repeat earlier ones writes nothing, and removes the directory it
-    // reserved.
+    // reserved. A timeout that is too large to add to the clock does not end the agent.
     cmd.forge_fuse().args(&args).args(["--agents", "1", "--target", "src/Fee.sol"]);
+    cmd.args(["--timeout", &u64::MAX.to_string()]);
     cmd.assert_success().stdout_eq(str![[r#"
 no generated test file was kept
 
 "#]]);
+    assert_eq!(report(&prj)["timed_out"].to_string(), "[]");
     assert!(!prj.root().join("test/generated/run-3-agent-1").exists());
 }
 
@@ -403,22 +405,6 @@ Warning: 4 failing test(s) used something that Forge blocks (ffi, environment, n
 2 "SandboxTest::testSecret" "seed 24301: vm.envString: environment variable /"SECRET/" not found; seed 12648430: vm.envString: environment variable /"SECRET/" not found"
 "#]]
     );
-}
-
-#[forgetest_init]
-fn properties_rejects_overflowing_timeout_before_launch(prj: _, cmd: _) {
-    prj.add_source("Fee.sol", FEE);
-    let marker = prj.root().join("launched");
-    let args = properties_args(&prj, &format!("touch '{}'", marker.display()));
-    cmd.args(args)
-        .args(["--agents", "1", "--timeout", &u64::MAX.to_string()])
-        .assert_failure()
-        .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
-Error: --timeout is too large
-
-"#]]);
-    assert!(!marker.exists());
 }
 
 // At the timeout, Forge ends the agent's whole process group and runs the tests that it wrote. An
