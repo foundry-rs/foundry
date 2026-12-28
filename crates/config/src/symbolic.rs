@@ -185,11 +185,10 @@ pub struct SymbolicConfig {
     ///
     /// Solvers start in the listed order with staged starts: the first immediately, the second
     /// shortly after if the query is still unresolved, and later ones as rescue solvers. The first
-    /// `sat` or `unsat` result wins and cancels the remaining solvers, after validating any model
-    /// it returns; if an earlier solver returned an invalid `sat` model, a contradicting `unsat`
-    /// fails the query unless another solver returns a valid `sat` model. A nonempty portfolio
-    /// overrides `solver` and is ignored when `solver_command` is set. Entries without whitespace,
-    /// quotes or backslashes are resolved like `solver`; others are split into arguments like
+    /// validated `sat` result wins; an `unsat` stops launching pending solvers while still letting
+    /// any already-running solver finish and cross-check it. A nonempty portfolio overrides
+    /// `solver` and is ignored when `solver_command` is set. Entries without whitespace, quotes or
+    /// backslashes are resolved like `solver`; others are split into arguments like
     /// `solver_command`, never run through a shell.
     ///
     /// Start with a small portfolio such as `["yices", "z3"]`: broader ones can use more CPU and
