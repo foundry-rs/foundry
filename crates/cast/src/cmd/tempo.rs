@@ -41,6 +41,12 @@ pub enum TempoSubcommand {
     /// `TEMPO_HOME` is set). Also runs automatically on a 402 from a Tempo RPC
     /// when no local key is configured.
     ///
+    /// When the store holds several keys, a 402 is paid by the newest key, from
+    /// any account, whose chain, scopes, spending limits and expiry cover the
+    /// payment. Keys from `cast tempo import-access-key` and `cast wallet
+    /// session create` count too, and the store's active account is not used.
+    /// A key that the chain shows spent or revoked is skipped.
+    ///
     /// Env: `TEMPO_HOME`, `TEMPO_ID_URL` (override the Tempo ID origin).
     Login {
         /// Chain ID to authorize the key for. Defaults to Tempo mainnet (4217).

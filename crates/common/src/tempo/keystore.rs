@@ -277,7 +277,9 @@ fn import_legacy_store(legacy: &Path, path: &Path) -> eyre::Result<()> {
     }
     fs::write(&marker, b"")?;
     let _ = crate::sh_status!(
-        "Imported Tempo access keys from {} into {}",
+        "Imported Tempo access keys from {0} into {1}. {0} still holds their private keys, so \
+         `cast wallet session revoke --local` does not erase them there; delete it once nothing \
+         else uses it",
         legacy.display(),
         path.display()
     );
