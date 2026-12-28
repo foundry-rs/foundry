@@ -341,7 +341,7 @@ pub enum WalletSubcommands {
     /// Verify the signature of a message
     ///
     /// With an RPC, including one from `ETH_RPC_URL` or `foundry.toml`, an address with code, such
-    /// as a smart account or an EIP-7702 delegated account, decides through ERC-1271
+    /// as a smart account or an EIP-7702 delegated account, is first asked through ERC-1271
     /// `isValidSignature`, and an ERC-6492 signature of an undeployed account is checked by
     /// simulating its deployment.
     ///

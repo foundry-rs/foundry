@@ -11,6 +11,9 @@ const ADDR2: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
 /// Third Anvil account, which delegates to the smart account code with EIP-7702.
 const PK3: &str = "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a";
 const ADDR3: &str = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
+/// Fourth Anvil account, which delegates to code without a working `isValidSignature`.
+const PK4: &str = "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6";
+const ADDR4: &str = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
 /// `TestSmartAccount` owned by ADDR2, deployed by the first account with nonce 0.
 const ACCOUNT: &str = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 /// `TestDirtyAccount` in the ERC-1271 test and `TestSmartAccountFactory` in the ERC-6492 test,
@@ -88,12 +91,16 @@ Error: Validation failed. Address 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 did
     // An address without code is still checked with ecrecover when there is an RPC.
     verify(&mut cmd, &["-a", ADDR2, "hello", &sig, "--rpc-url", rpc]).assert_success();
     verify(&mut cmd, &["-a", ADDR2, "other msg", &sig, "--rpc-url", rpc]).assert_failure();
-    // An RPC that does not answer is an error, not a rejected signature.
+    // An RPC that does not answer leaves the signature to the local check.
     verify(&mut cmd, &["-a", ADDR2, "hello", &sig, "--rpc-url", "http://127.0.0.1:1"])
-        .assert_failure()
+        .assert_success()
+        .stdout_eq(str![[r#"
+Validation succeeded. Address 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 signed this message.
+
+"#]])
         .stderr_eq(str![[r#"
-Error: could not get the code of 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 from the RPC
-...
+Warning: could not get the code of 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 from the RPC; [..]; verifying the signature locally
+
 "#]]);
     // Without an RPC, only the ECDSA signer is checked.
     verify(&mut cmd, &["-a", ACCOUNT, "hello", &sig]).assert_failure().stderr_eq(str![[r#"
@@ -110,8 +117,8 @@ Error: Validation failed. Address 0x5FbDB2315678afecb367f032d93F642f64180aa3 did
     verify(&mut cmd, &["-a", ACCOUNT, "--no-hash", &hash, &sig, "--rpc-url", rpc]).assert_success();
     verify(&mut cmd, &["-a", ACCOUNT, "hello", &sig, "--rpc-url", rpc]).assert_failure();
 
-    // An EOA delegated to the account code with EIP-7702 decides through ERC-1271, which accepts
-    // the owner's signature and not the signature of the EOA's own key.
+    // An EOA delegated to the account code with EIP-7702 accepts the owner's signature through
+    // ERC-1271, and the signature of its own key, which the account code rejects, as before.
     cmd.cast_fuse()
         .args(["send", "--auth", ACCOUNT, "--force", "--private-key", PK3, "--rpc-url", rpc])
         .assert_success();
@@ -127,13 +134,16 @@ Validation succeeded. Address 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC signed 
 "#]],
     );
     verify(&mut cmd, &["-a", ADDR3, "other msg", &sig, "--rpc-url", rpc]).assert_failure();
-    verify(&mut cmd, &["-a", ADDR3, "hello", &other, "--rpc-url", rpc]).assert_failure().stderr_eq(
-        str![[r#"
-Error: Validation failed. Address 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC did not sign this message.
+    verify(&mut cmd, &["-a", ADDR3, "hello", &other, "--rpc-url", rpc]).assert_success();
+    verify(&mut cmd, &["-a", ADDR3, "other msg", &other, "--rpc-url", rpc]).assert_failure();
 
-"#]],
-    );
-    verify(&mut cmd, &["-a", ADDR3, "hello", &other]).assert_success();
+    // So does an EOA delegated to code that does not answer ERC-1271 with the magic value.
+    cmd.cast_fuse()
+        .args(["send", "--auth", DIRTY, "--force", "--private-key", PK4, "--rpc-url", rpc])
+        .assert_success();
+    let own = output(&mut cmd, &["wallet", "sign", "--private-key", PK4, "hello"]);
+    verify(&mut cmd, &["-a", ADDR4, "hello", &own, "--rpc-url", rpc]).assert_success();
+    verify(&mut cmd, &["-a", ADDR4, "hello", &sig, "--rpc-url", rpc]).assert_failure();
 }
 
 #[forgetest]

@@ -172,9 +172,9 @@ const VALIDATE_SIG_OFFCHAIN: &[u8] = &hex!(
 ///
 /// An ERC-6492 signature is checked by simulating the account's deployment and then
 /// `isValidSignature` in a single `eth_call`. Configurable account approvals are checked against
-/// the current commitment. With an RPC, a contract at `address`, including an EIP-7702 delegated
-/// account, decides through ERC-1271 `isValidSignature`. Otherwise ECDSA and post-quantum
-/// signatures are checked locally.
+/// the current commitment. ECDSA and post-quantum signatures are checked locally. With an RPC, a
+/// contract at `address`, including an EIP-7702 delegated account, is first asked through
+/// ERC-1271 `isValidSignature`.
 pub(super) async fn verify(
     address: Address,
     hash: B256,
@@ -207,14 +207,7 @@ pub(super) async fn verify(
             }
         };
     }
-    // As ERC-6492 orders it, a contract at `address` decides through ERC-1271 before ecrecover,
-    // even for a signature of the key of an EIP-7702 delegated account.
-    if let Some(provider) = rpc_provider(rpc)?
-        && has_code(&provider, address).await?
-    {
-        return verify_erc1271(&provider, address, hash, signature).await;
-    }
-    match parsed? {
+    let local = parsed.and_then(|sig| match sig {
         TempoSignature::Primitive(PrimitiveSignature::Secp256k1(sig)) => {
             Ok(sig.recover_address_from_prehash(&hash)? == address)
         }
@@ -222,7 +215,24 @@ pub(super) async fn verify(
             sig @ (PrimitiveSignature::MlDsa65(_) | PrimitiveSignature::SlhDsa128s(_)),
         ) => Ok(sig.recover_signer(&hash).is_ok_and(|signer| signer == address)),
         _ => eyre::bail!("expected an ECDSA, post-quantum or Tempo configurable account signature"),
+    });
+    let Some(provider) = rpc_provider(rpc)? else { return local };
+    match has_code(&provider, address).await {
+        Ok(true) => {}
+        Ok(false) => return local,
+        // An RPC that does not answer leaves the signature to the local check, as without one.
+        Err(err) => {
+            sh_warn!("{err:#}; verifying the signature locally")?;
+            return local;
+        }
     }
+    // As ERC-6492 orders it, a contract at `address` is asked through ERC-1271 before ecrecover.
+    if verify_erc1271(&provider, address, hash, signature).await? {
+        return Ok(true);
+    }
+    // An EIP-7702 delegate without ERC-1271 still accepts a signature of the account's own key.
+    // Any other signature the contract rejected fails, even when it does not parse locally.
+    Ok(local.unwrap_or(false))
 }
 
 /// Returns a provider for the configured RPC, or `None` when none is configured, so that
