@@ -21,11 +21,13 @@ use pq::PqSigningKey;
 use std::sync::Arc;
 pub use tempo_alloy::contracts::precompiles::{OUSD_ADDRESS, PATH_USD_ADDRESS};
 use tempo_alloy::{
+    TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
         DEFAULT_FEE_TOKEN, IFeeManager, INonce, IStablecoinDEX, ITIP20, ITIPFeeAMM,
         NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     },
+    provider::TempoProviderExt,
 };
 use tempo_primitives::{
     TempoAddressExt,
@@ -825,4 +827,27 @@ where
 {
     eyre::ensure!(!tx.is_tempo_aa(), BROWSER_TEMPO_OPTIONS_ERROR);
     Ok(())
+}
+
+/// Remaining spending limit for `token` and, on T3+, the current period end.
+pub async fn remaining_limit<P: Provider<TempoNetwork>>(
+    provider: &P,
+    root_account: Address,
+    key_address: Address,
+    token: Address,
+    is_t3: bool,
+) -> Result<(U256, Option<u64>)> {
+    if is_t3 {
+        let limit = provider
+            .get_keychain_remaining_limit_with_period(root_account, key_address, token)
+            .await?;
+        Ok((limit.remaining, Some(limit.periodEnd)))
+    } else {
+        let remaining = provider
+            .account_keychain()
+            .getRemainingLimit(root_account, key_address, token)
+            .call()
+            .await?;
+        Ok((remaining, None))
+    }
 }

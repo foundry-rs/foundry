@@ -35,7 +35,7 @@ use foundry_common::{
         self, AccountsStoreView, KeyType, active_tempo_hardfork,
         configurable_account::{ca_error, config_commitment},
         held_fallback_fee_tokens, is_tempo_hardfork_active, read_tempo_accounts_store,
-        tempo_accounts_store_path,
+        remaining_limit, tempo_accounts_store_path,
     },
 };
 use foundry_config::Config;
@@ -1229,29 +1229,6 @@ async fn run_verify_keychain(
         }),
         valid,
     )
-}
-
-/// Remaining spending limit for `token` and, on T3+, the current period end.
-async fn remaining_limit<P: Provider<TempoNetwork>>(
-    provider: &P,
-    root_account: Address,
-    key_address: Address,
-    token: Address,
-    is_t3: bool,
-) -> Result<(U256, Option<u64>)> {
-    if is_t3 {
-        let limit = provider
-            .get_keychain_remaining_limit_with_period(root_account, key_address, token)
-            .await?;
-        Ok((limit.remaining, Some(limit.periodEnd)))
-    } else {
-        let remaining = provider
-            .account_keychain()
-            .getRemainingLimit(root_account, key_address, token)
-            .call()
-            .await?;
-        Ok((remaining, None))
-    }
 }
 
 // ---------------------------------------------------------------------------

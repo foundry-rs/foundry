@@ -39,6 +39,7 @@ use std::{
 use tempo_alloy::{
     accounts::TempoAccountsStore,
     contracts::precompiles::{ITIP20, ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS},
+    provider::TempoProviderExt,
 };
 use tower::Service;
 use url::Url;
@@ -190,7 +191,7 @@ impl LazyAccountsProvider {
         let store = crate::tempo::try_open_tempo_accounts_store()
             .map_err(|error| MppError::InvalidConfig(error.to_string()))?;
         let key = match &store {
-            Some(store) => payment_key(store, challenge, &|_| false)?,
+            Some(store) => payment_key(store, challenge, &|_| false)?.map(|(key, _)| key),
             None => None,
         };
         self.provider_for(store, key, challenge)
@@ -208,15 +209,7 @@ impl LazyAccountsProvider {
         let key = match (&store, mach_route(challenge)) {
             (Some(store), Some(route)) => {
                 // mpp decides on the route from the chain's own RPC, as Foundry sets no other.
-                let url = TempoChain::from_chain_id(route.chain_id)
-                    .ok_or_else(|| {
-                        MppError::InvalidConfig(format!("unknown Tempo chain {}", route.chain_id))
-                    })?
-                    .default_rpc_url()
-                    .parse()
-                    .map_err(|error| {
-                        MppError::InvalidConfig(format!("invalid Tempo RPC URL: {error}"))
-                    })?;
+                let url = default_rpc_url(route.chain_id)?;
                 let rpc = alloy_provider::ProviderBuilder::<_, _, TempoNetwork>::default()
                     .connect_http(url);
                 mach_payment_key(store, challenge, &route, &rpc).await?
@@ -224,8 +217,61 @@ impl LazyAccountsProvider {
             (Some(store), None) => payment_key(store, challenge, &|_| false)?,
             (None, _) => None,
         };
+        let (key, limited) = key.unzip();
         let funding = self.funding_context(challenge, key.map(|(account, ..)| account));
         let provider = self.provider_for(store, key, challenge)?;
+        if let (Some((account, chain_id, key_address)), Some(Some((token, amount)))) =
+            (key, limited)
+        {
+            let url = match provider.rpc_url() {
+                Some(url) => url.clone(),
+                None => default_rpc_url(chain_id)?,
+            };
+            let rpc = alloy_provider::ProviderBuilder::<_, _, tempo_alloy::TempoNetwork>::default()
+                .connect_http(url);
+            let read_failed = |error: &dyn fmt::Display| {
+                MppError::Http(format!(
+                    "failed to read the spending limit of Tempo access key {key_address} on \
+                     {token}: {error}"
+                ))
+            };
+            let (remaining, _) = match crate::tempo::remaining_limit(
+                &rpc,
+                account,
+                key_address,
+                token,
+                true,
+            )
+            .await
+            {
+                Ok(limit) => limit,
+                Err(error) => {
+                    crate::tempo::remaining_limit(&rpc, account, key_address, token, false)
+                        .await
+                        .map_err(|_| read_failed(&error))?
+                }
+            };
+            if remaining < amount {
+                let key = rpc
+                    .get_keychain_key(account, key_address)
+                    .await
+                    .map_err(|error| read_failed(&error))?;
+                if key.isRevoked {
+                    return Err(MppError::InvalidConfig(format!(
+                        "The Tempo access key {key_address} that pays was revoked.\n\n{}",
+                        login_guidance(challenge)
+                    )));
+                }
+                if !key.keyId.is_zero() && key.enforceLimits {
+                    let error = MppError::Tempo(TempoClientError::SpendingLimitExceeded {
+                        token: token.to_string(),
+                        limit: remaining.to_string(),
+                        required: amount.to_string(),
+                    });
+                    return Err(with_payment_help(error, challenge, &funding));
+                }
+            }
+        }
         insert_bounded(&self.paid_by_challenge, &challenge.id, provider.clone());
         Ok((provider, funding))
     }
@@ -482,6 +528,9 @@ impl PaymentProvider for LazyAccountsProvider {
 /// An access key that pays, as `(account, chain ID, key)`.
 type PaymentKey = (Address, u64, Address);
 
+/// A [`PaymentKey`] with the token and least amount of a charge that its limits must cover.
+type LimitedPaymentKey = (PaymentKey, Option<(Address, U256)>);
+
 /// The access key that pays `challenge`: the first unexpired,
 /// locally signable key of `store` on the challenge's chain whose scopes and limits allow the
 /// payment.
@@ -496,7 +545,7 @@ fn payment_key(
     store: &TempoAccountsStore,
     challenge: &PaymentChallenge,
     holds_mach: &dyn Fn(Address) -> bool,
-) -> Result<Option<PaymentKey>, MppError> {
+) -> Result<Option<LimitedPaymentKey>, MppError> {
     let (chain_id, currency) = extract_challenge_chain_and_currency(challenge);
     let chain_id = chain_id.unwrap_or_else(|| channel_ops::resolve_chain_id(challenge));
     let currency = currency.and_then(|currency| currency.parse::<Address>().ok());
@@ -569,14 +618,12 @@ fn payment_key(
     let wallet = TempoAccountsWallet::from_store(store.path()).map_err(|error| {
         MppError::InvalidConfig(format!("failed to open Tempo Accounts store: {error}"))
     })?;
-    Ok(keys
-        .into_iter()
-        .find(|key| {
-            let (calls, spends) = match &mach {
-                Some((calls, spends)) if holds_mach(key.account()) => (calls, *spends),
-                _ => (&calls, spends),
-            };
-            key.chain_id() == chain_id
+    Ok(keys.into_iter().find_map(|key| {
+        let (calls, spends) = match &mach {
+            Some((calls, spends)) if holds_mach(key.account()) => (calls, *spends),
+            _ => (&calls, spends),
+        };
+        (key.chain_id() == chain_id
                 && key.is_locally_signable()
                 && key.expiry().is_none_or(|expiry| expiry > now)
                 && key.allowed_calls().is_none_or(|scopes| {
@@ -603,9 +650,12 @@ fn payment_key(
                             .iter()
                             .any(|limit| limit.token == token && limit.limit >= amount)
                 })
-                && wallet.access_key(key.account(), chain_id, key.address()).is_ok()
+                && wallet.access_key(key.account(), chain_id, key.address()).is_ok())
+        .then(|| {
+            let limited = spends.filter(|_| charge.is_some() && !key.limits().is_empty());
+            ((key.account(), chain_id, key.address()), limited)
         })
-        .map(|key| (key.account(), chain_id, key.address())))
+    }))
 }
 
 /// A charge that mpp pays through the MACH swapper when its payer holds `amount` of MACH and
@@ -648,12 +698,12 @@ async fn mach_payment_key<P: Provider<TempoNetwork>>(
     challenge: &PaymentChallenge,
     route: &MachRoute,
     rpc: &P,
-) -> Result<Option<PaymentKey>, MppError> {
+) -> Result<Option<LimitedPaymentKey>, MppError> {
     let mut checked = HashSet::new();
     let mut holders = Vec::new();
     loop {
         match payment_key(store, challenge, &|account| holders.contains(&account))? {
-            Some((account, ..)) if checked.insert(account) => {
+            Some(((account, ..), _)) if checked.insert(account) => {
                 if machine_token::find_route(
                     rpc,
                     account,
@@ -819,6 +869,14 @@ fn with_accept_payment(
         headers.entry("accept-payment").or_insert(value);
     }
     headers
+}
+
+fn default_rpc_url(chain_id: u64) -> Result<Url, MppError> {
+    TempoChain::from_chain_id(chain_id)
+        .ok_or_else(|| MppError::InvalidConfig(format!("unknown Tempo chain {chain_id}")))?
+        .default_rpc_url()
+        .parse()
+        .map_err(|error| MppError::InvalidConfig(format!("invalid Tempo RPC URL: {error}")))
 }
 
 async fn lock_login_file() -> Result<Option<fs::File>, MppError> {
@@ -1072,7 +1130,7 @@ mod tests {
 
     fn selected(challenge: &PaymentChallenge) -> Option<Address> {
         let store = crate::tempo::tempo_accounts_store().unwrap();
-        payment_key(&store, challenge, &|_| false).unwrap().map(|(_, _, key)| key)
+        payment_key(&store, challenge, &|_| false).unwrap().map(|((_, _, key), _)| key)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1094,11 +1152,13 @@ mod tests {
 
         // The login for the session's currency, whose key Tempo ID always scopes.
         let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+        let (url, _) = paying_rpc(Vec::new(), Some(U256::MAX), false, (Address::ZERO, false)).await;
         provider.invalidate();
         for challenge in challenges {
             // The retry finds the key, so it pays without another login.
             assert!(!LazyAccountsProvider::needs_access_key(challenge).unwrap());
-            let resolved = provider.resolve(challenge).unwrap();
+            let resolved = provider.resolve(challenge).unwrap().with_rpc_url(url.clone());
+            lock_map(&provider.inner).insert((payer().address(), 42431, key), resolved.clone());
             let pinned = resolved.wallet().active_access_key().unwrap();
             assert_eq!((pinned.account(), pinned.address()), (payer().address(), key));
             assert_eq!(
@@ -1133,7 +1193,9 @@ mod tests {
         let other = PrivateKeySigner::random();
         let newer = store_login_key(&other, 42431, &[ALPHA_USD], |auth| auth);
         provider.invalidate();
-        let pinned = provider.resolve(&charge).unwrap().wallet().active_access_key().unwrap();
+        let resolved = provider.resolve(&charge).unwrap().with_rpc_url(url);
+        lock_map(&provider.inner).insert((other.address(), 42431, newer), resolved.clone());
+        let pinned = resolved.wallet().active_access_key().unwrap();
         assert_eq!((pinned.account(), pinned.address()), (other.address(), newer));
         assert_eq!(
             provider.resolve_for_payment(&charge).await.unwrap().1.wallet_address,
@@ -1253,8 +1315,9 @@ mod tests {
             PaymentChallenge { id: "session".to_owned(), ..paid("session", "1000", ALPHA_USD) };
         let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
         let store = crate::tempo::tempo_accounts_store().unwrap();
-        let pays =
-            |holds: bool| payment_key(&store, &charge, &|_| holds).unwrap().map(|(_, _, key)| key);
+        let pays = |holds: bool| {
+            payment_key(&store, &charge, &|_| holds).unwrap().map(|((_, _, key), _)| key)
+        };
 
         // Without MACH the login's key pays by transfer; with it, mpp would approve MACH to the
         // swapper and call `swapTo`, which the login does not authorize.
@@ -1336,7 +1399,7 @@ mod tests {
                 .connect_mocked_client(asserter.clone());
             let paid = mach_payment_key(&store, &charge, &route, &rpc)
                 .await
-                .map(|key| key.map(|(.., key)| key))
+                .map(|key| key.map(|((.., key), _)| key))
                 .map_err(|error| error.to_string());
             assert_eq!(paid, expected, "answers {answers:?}");
             assert!(asserter.read_q().is_empty(), "unread answers after {answers:?}");
@@ -1368,7 +1431,7 @@ mod tests {
         let rpc = ProviderBuilder::<_, _, TempoNetwork>::default()
             .connect_mocked_client(asserter.clone());
         let paid = mach_payment_key(&store, &charge, &route, &rpc).await.unwrap();
-        assert_eq!(paid, Some((payer().address(), 42431, key)));
+        assert_eq!(paid.map(|(key, _)| key), Some((payer().address(), 42431, key)));
         assert!(asserter.read_q().is_empty());
 
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
@@ -1504,33 +1567,87 @@ mod tests {
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
     }
 
-    async fn rpc_reverting_estimates(revert: Vec<u8>) -> Url {
+    async fn paying_rpc(
+        revert: Vec<u8>,
+        remaining: Option<U256>,
+        pre_t3: bool,
+        (key_id, revoked): (Address, bool),
+    ) -> (Url, Arc<Mutex<Vec<String>>>) {
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let log = served.clone();
         let rpc = Router::new().route(
             "/",
             post(move |Json(request): Json<Value>| async move {
-                let reply = match request["method"].as_str().unwrap_or_default() {
-                    "eth_chainId" => json!({"result": "0xa5bf"}),
-                    "eth_estimateGas" => json!({"error": {
-                        "code": 3,
-                        "message": "execution reverted",
-                        "data": alloy_primitives::hex::encode_prefixed(&revert),
-                    }}),
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                let call = &request["params"][0];
+                let input = call["input"].as_str().or(call["data"].as_str()).unwrap_or_default();
+                let calls = |selector: [u8; 4]| {
+                    input.starts_with(&alloy_primitives::hex::encode_prefixed(selector))
+                };
+                let (name, reply) = match method.as_str() {
+                    "eth_chainId" => (method.clone(), json!({"result": "0xa5bf"})),
+                    "eth_estimateGas" => (
+                        method.clone(),
+                        json!({"error": {
+                            "code": 3,
+                            "message": "execution reverted",
+                            "data": alloy_primitives::hex::encode_prefixed(&revert),
+                        }}),
+                    ),
+                    "eth_call"
+                        if calls(IAccountKeychain::getRemainingLimitWithPeriodCall::SELECTOR) =>
+                    {
+                        let reply = match remaining {
+                            Some(remaining) if !pre_t3 => {
+                                let output =
+                                    IAccountKeychain::getRemainingLimitWithPeriodCall::abi_encode_returns(
+                                        &IAccountKeychain::getRemainingLimitWithPeriodReturn {
+                                            remaining,
+                                            periodEnd: 0,
+                                        },
+                                    );
+                                json!({"result": alloy_primitives::hex::encode_prefixed(output)})
+                            }
+                            Some(_) => json!({"error": {"code": 3, "message": "execution reverted"}}),
+                            None => json!({"error": {"code": -32000, "message": "node is down"}}),
+                        };
+                        ("getRemainingLimitWithPeriod".to_owned(), reply)
+                    }
+                    "eth_call" if calls(IAccountKeychain::getRemainingLimitCall::SELECTOR) => {
+                        let reply = match remaining {
+                            Some(remaining) if pre_t3 => json!({"result": B256::from(remaining)}),
+                            _ => json!({"error": {"code": 3, "message": "execution reverted"}}),
+                        };
+                        ("getRemainingLimit".to_owned(), reply)
+                    }
+                    "eth_call" if calls(IAccountKeychain::getKeyCall::SELECTOR) => {
+                        let info = IAccountKeychain::KeyInfo {
+                            signatureType: IAccountKeychain::SignatureType::Secp256k1,
+                            keyId: key_id,
+                            expiry: u64::MAX,
+                            enforceLimits: true,
+                            isRevoked: revoked,
+                        };
+                        let output = IAccountKeychain::getKeyCall::abi_encode_returns(&info);
+                        (
+                            "getKey".to_owned(),
+                            json!({"result": alloy_primitives::hex::encode_prefixed(output)}),
+                        )
+                    }
                     "eth_call" => {
-                        let call = &request["params"][0];
-                        let input = call["input"].as_str().or(call["data"].as_str());
-                        let output = if input.is_some_and(|input| {
-                            input.starts_with(&alloy_primitives::hex::encode_prefixed(
-                                ITIP20::balanceOfCall::SELECTOR,
-                            ))
-                        }) {
+                        let output = if calls(ITIP20::balanceOfCall::SELECTOR) {
                             U256::from(u64::MAX).to_be_bytes::<32>().to_vec()
                         } else {
                             vec![0; 32 * 16]
                         };
-                        json!({"result": alloy_primitives::hex::encode_prefixed(output)})
+                        (
+                            method.clone(),
+                            json!({"result": alloy_primitives::hex::encode_prefixed(output)}),
+                        )
                     }
-                    _ => json!({"result": "0x1"}),
+                    _ => (method.clone(), json!({"result": "0x1"})),
                 };
+                lock_map(&log).push(name);
                 let mut reply = reply;
                 reply["jsonrpc"] = json!("2.0");
                 reply["id"] = request["id"].clone();
@@ -1540,7 +1657,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         tokio::spawn(async move { axum::serve(listener, rpc).await });
-        url
+        (url, served)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1550,9 +1667,13 @@ mod tests {
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
         let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
-        let url =
-            rpc_reverting_estimates(IAccountKeychain::SpendingLimitExceeded::SELECTOR.to_vec())
-                .await;
+        let (url, _) = paying_rpc(
+            IAccountKeychain::SpendingLimitExceeded::SELECTOR.to_vec(),
+            Some(U256::MAX),
+            false,
+            (Address::ZERO, false),
+        )
+        .await;
         let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
         let charge = paid("charge", "1000", PATH_USD_ADDRESS);
         let paying = provider.resolve(&charge).unwrap().with_rpc_url(url);
@@ -1587,7 +1708,8 @@ mod tests {
             required: U256::from(20200),
             token: PATH_USD_ADDRESS,
         };
-        let url = rpc_reverting_estimates(revert.abi_encode()).await;
+        let (url, _) =
+            paying_rpc(revert.abi_encode(), Some(U256::MAX), false, (Address::ZERO, false)).await;
         let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
         let charge = paid("charge", "1000", ALPHA_USD);
         let paying = provider.resolve(&charge).unwrap().with_rpc_url(url);
@@ -1606,6 +1728,106 @@ mod tests {
                 payer().address()
             )
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spent_key_is_refused_before_paying() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+        let pay = |challenge: PaymentChallenge, remaining: Option<U256>, pre_t3: bool, info| async move {
+            let (url, served) = paying_rpc(Vec::new(), remaining, pre_t3, info).await;
+            let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
+            let paying = provider.resolve(&challenge).unwrap().with_rpc_url(url);
+            let pinned = paying.wallet().active_access_key().unwrap();
+            let paid_by = (pinned.account(), 42431, pinned.address());
+            lock_map(&provider.inner).insert(paid_by, paying);
+            let error = provider.pay(&challenge).await.unwrap_err().to_string();
+            let served = lock_map(&served).clone();
+            (paid_by.2, error, served)
+        };
+        let charge = |currency| paid("charge", "1000", currency);
+        let on_chain = (key, false);
+        let refused = |served: &[String]| {
+            served == ["getRemainingLimitWithPeriod", "getKey"]
+                || served == ["getRemainingLimitWithPeriod", "getRemainingLimit", "getKey"]
+        };
+        let spent = "Invalid configuration: The Tempo access key that pays has used up its \
+                     spending limit.\n\nAuthorize an access key with:\n  cast tempo login \
+                     --chain-id 42431\n\nIn a headless environment, use:\n  cast tempo login \
+                     --chain-id 42431 --no-browser";
+
+        for pre_t3 in [false, true] {
+            let (_, error, served) =
+                pay(charge(PATH_USD_ADDRESS), Some(U256::from(999)), pre_t3, on_chain).await;
+            assert_eq!(error, spent);
+            assert!(refused(&served), "{served:?}");
+        }
+
+        let (_, error, served) = pay(charge(ALPHA_USD), Some(U256::ZERO), false, on_chain).await;
+        assert_eq!(
+            error,
+            format!("Spending limit exceeded for {ALPHA_USD}: limit is 0, need 1000")
+        );
+        assert!(refused(&served), "{served:?}");
+
+        let revoked = (Address::ZERO, true);
+        let (_, error, served) =
+            pay(charge(PATH_USD_ADDRESS), Some(U256::ZERO), false, revoked).await;
+        assert_eq!(
+            error,
+            format!(
+                "Invalid configuration: The Tempo access key {key} that pays was revoked.\n\n\
+                 Authorize an access key with:\n  cast tempo login --chain-id 42431\n\nIn a \
+                 headless environment, use:\n  cast tempo login --chain-id 42431 --no-browser"
+            )
+        );
+        assert!(refused(&served), "{served:?}");
+
+        let (_, error, served) = pay(charge(PATH_USD_ADDRESS), None, false, on_chain).await;
+        assert_eq!(
+            error,
+            format!(
+                "HTTP error: failed to read the spending limit of Tempo access key {key} on \
+                 {PATH_USD_ADDRESS}: server returned an error response: error code -32000: node \
+                 is down"
+            )
+        );
+        assert_eq!(served, ["getRemainingLimitWithPeriod", "getRemainingLimit"]);
+
+        for (remaining, pre_t3, info) in [
+            (Some(U256::from(1000)), false, on_chain),
+            (Some(U256::from(1000)), true, on_chain),
+            (Some(U256::ZERO), false, (Address::ZERO, false)),
+        ] {
+            let (paid_by, _, served) = pay(charge(PATH_USD_ADDRESS), remaining, pre_t3, info).await;
+            assert_eq!(paid_by, key);
+            assert!(served.iter().any(|method| method == "eth_estimateGas"), "{served:?}");
+        }
+
+        let session = paid("session", "1000", ALPHA_USD);
+        let (paid_by, _, served) = pay(session, Some(U256::ZERO), false, on_chain).await;
+        assert_eq!(paid_by, key);
+        assert!(!served.iter().any(|method| method.starts_with("getRemainingLimit")), "{served:?}");
+
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let unlimited = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| KeyAuthorization {
+            limits: None,
+            allowed_calls: None,
+            ..auth
+        });
+        let (paid_by, _, served) =
+            pay(charge(PATH_USD_ADDRESS), Some(U256::ZERO), false, (unlimited, false)).await;
+        assert_eq!(paid_by, unlimited);
+        assert!(!served.iter().any(|method| method.starts_with("getRemainingLimit")), "{served:?}");
+        assert!(served.iter().any(|method| method == "eth_estimateGas"), "{served:?}");
+
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
     }
 
     #[tokio::test(flavor = "multi_thread")]
