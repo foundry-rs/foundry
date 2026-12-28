@@ -1144,12 +1144,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
     /// Restores creation ordering from a state snapshot.
     pub(crate) fn revert_created_accounts(&mut self, snapshot_id: U256, remove: bool) {
-        let snapshot = if remove {
-            self.created_accounts_snapshots.remove(&snapshot_id)
-        } else {
-            self.created_accounts_snapshots.get(&snapshot_id).cloned()
-        };
-        if let Some(snapshot) = snapshot {
+        if let Some(snapshot) =
+            snapshot_copy(&mut self.created_accounts_snapshots, snapshot_id, remove)
+        {
             self.unexpected_native_value = snapshot.unexpected_native_value;
             self.created_account_bindings.retain(|(fork_id, _), _| *fork_id != snapshot.fork_id);
             self.created_account_bindings.extend(
@@ -1204,16 +1201,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         kind: CreatedAccountsFrameKind,
         depth: usize,
     ) {
-        let Some(frame) = self
-            .created_accounts_frames
-            .last()
-            .copied()
-            .filter(|frame| frame.kind == kind && frame.depth == depth)
+        let Some(frame) =
+            self.created_accounts_frames.pop_if(|frame| frame.kind == kind && frame.depth == depth)
         else {
             return;
         };
-        let checkpoint = frame.checkpoint;
-        self.created_accounts_frames.pop();
         if !success {
             self.unexpected_native_value = frame.unexpected_native_value;
             // Logs of a failed frame are reverted. If the buffer was replaced inside the frame,
@@ -1227,7 +1219,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     },
                 );
             }
-            while self.created_account_changes.len() > checkpoint {
+            while self.created_account_changes.len() > frame.checkpoint {
                 let change = self.created_account_changes.pop().expect("length checked");
                 if change.committed {
                     continue;
@@ -1303,7 +1295,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         self.restore_next_call_gas_price(depth);
 
-        if let Some(broadcast) = self.broadcast.clone()
+        if let Some(broadcast) = self.broadcast
             && depth == broadcast.depth
         {
             self.set_origin(tx_origin, broadcast.original_origin);
@@ -2082,11 +2074,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     ) -> bool {
         self.core.arbitrary_storage.as_ref().is_some_and(|storage| {
             storage.overwrites.contains(address)
-                && storage
-                    .values
-                    .get(address)
-                    .and_then(|arbitrary_values| arbitrary_values.get(&storage_slot))
-                    .is_none()
+                && storage.cached_value(*address, storage_slot).is_none()
         })
     }
 
@@ -2630,12 +2618,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         remove: bool,
         switched: bool,
     ) {
-        let len = if remove {
-            self.persistent_write_snapshots.remove(&snapshot_id)
-        } else {
-            self.persistent_write_snapshots.get(&snapshot_id).copied()
-        }
-        .unwrap_or_default();
+        let len = snapshot_copy(&mut self.persistent_write_snapshots, snapshot_id, remove)
+            .unwrap_or_default();
         self.snapshot_restores.capture(replaced, &self.persistent_writes, len);
         // Like a fork switch, a revert to a snapshot of another fork is a context switch.
         if switched {
@@ -3065,7 +3049,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.apply_access_list(interp);
 
         // Apply our broadcast
-        if let Some(broadcast) = self.broadcast.clone()
+        if let Some(broadcast) = self.broadcast
             && curr_depth >= broadcast.depth
             && input.caller == broadcast.original_caller
         {
@@ -3437,8 +3421,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             // Make sure we record the memory changes so that memory expansion is not paused.
             let memory = *interp.gas().memory();
             let mut gas = *paused_gas;
-            gas.memory_mut().words_num = memory.words_num;
-            gas.memory_mut().expansion_cost = memory.expansion_cost;
+            *gas.memory_mut() = memory;
             interp.set_gas(gas);
         } else {
             // Record frame paused gas.
@@ -3490,8 +3473,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let current = interp.gas();
         let mut gas =
             Gas::new_with_execution_gas_and_reservoir(current.limit(), current.reservoir());
-        gas.memory_mut().words_num = current.memory().words_num;
-        gas.memory_mut().expansion_cost = current.memory().expansion_cost;
+        *gas.memory_mut() = *current.memory();
         interp.set_gas(gas);
         self.gas_metering.reset = false;
     }
@@ -4507,6 +4489,15 @@ fn apply_authorization_nonces<FEN: FoundryEvmNetwork>(
         }
     }
     Ok(writes)
+}
+
+/// Returns the copy saved under `snapshot_id`, removing it if `remove` is set.
+fn snapshot_copy<V: Clone>(
+    snapshots: &mut HashMap<U256, V>,
+    snapshot_id: U256,
+    remove: bool,
+) -> Option<V> {
+    if remove { snapshots.remove(&snapshot_id) } else { snapshots.get(&snapshot_id).cloned() }
 }
 
 #[cfg(test)]

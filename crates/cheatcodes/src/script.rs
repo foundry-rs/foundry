@@ -258,7 +258,7 @@ impl Cheatcode for getWalletsCall {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Broadcast {
     /// Address of the transaction origin
     pub new_origin: Address,
