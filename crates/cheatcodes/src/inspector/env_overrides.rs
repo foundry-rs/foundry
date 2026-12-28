@@ -110,6 +110,12 @@ impl EnvOverrideState {
         self.by_fork.get(&fork_id)
     }
 
+    /// Returns the chain ID override for `fork_id`, if one is set.
+    #[inline]
+    pub fn chain_id(&self, fork_id: Option<LocalForkId>) -> Option<u64> {
+        self.get(fork_id)?.chain_id
+    }
+
     /// Returns the overrides entry for `fork_id` mutably, without inserting one.
     #[inline]
     pub(super) fn get_mut(&mut self, fork_id: Option<LocalForkId>) -> Option<&mut EnvOverrides> {

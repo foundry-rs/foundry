@@ -234,9 +234,8 @@ impl LogCountMap {
     /// Returns true if the log was inserted and count was incremented.
     fn insert(&mut self, log: &RawLog) -> bool {
         // If its already in the map, increment the count without checking.
-        if self.map.contains_key(log) {
-            self.map.entry(log.clone()).and_modify(|c| *c += 1);
-
+        if let Some(count) = self.map.get_mut(log) {
+            *count += 1;
             return true;
         }
 
@@ -244,7 +243,7 @@ impl LogCountMap {
             return false;
         }
 
-        self.map.entry(log.clone()).and_modify(|c| *c += 1).or_insert(1);
+        self.map.insert(log.clone(), 1);
 
         true
     }

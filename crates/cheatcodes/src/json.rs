@@ -328,7 +328,7 @@ impl Cheatcode for writeJson_1Call {
         let data_path = state.config.ensure_path_allowed(path, FsAccessKind::Read)?;
         let mut data = if data_path.exists() {
             let data_string = fs::locked_read_to_string(&data_path)?;
-            serde_json::from_str(&data_string).unwrap_or_else(|_| Value::String(data_string))
+            parse_json_or_string(&data_string)
         } else {
             Value::Object(Default::default())
         };

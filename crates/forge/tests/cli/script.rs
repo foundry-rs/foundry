@@ -10822,6 +10822,53 @@ ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
 "#]]);
 }
 
+// Under EIP-8037 a transaction gets at most 2^24 regular gas, the EIP-7825 cap, whatever its gas
+// limit, so a deployment that needs more fails in the simulation instead of on chain. `Burner`
+// reverts unless it gets more.
+#[forgetest_init]
+async fn script_simulation_keeps_regular_gas_cap(prj: _, cmd: _) {
+    prj.add_script(
+        "DeployBurner.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract Burner {
+    constructor() {
+        require(gasleft() > 1 << 24);
+    }
+}
+
+contract DeployBurner is Script {
+    function run() external {
+        vm.broadcast();
+        new Burner();
+    }
+}
+"#,
+    );
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+
+    cmd.args([
+        "script",
+        "DeployBurner",
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--non-interactive",
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+...
+Error: Simulated execution failed.
+
+"#]]);
+    let sender = handle.dev_accounts().next().unwrap();
+    assert_eq!(handle.http_provider().get_transaction_count(sender).await.unwrap(), 0);
+}
+
 // A broadcast lists the contracts it created, named by their `vm.label`, and records the labels in
 // the run file.
 #[forgetest_init]

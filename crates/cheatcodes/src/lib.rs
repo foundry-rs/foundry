@@ -44,6 +44,7 @@ mod base64;
 mod config;
 
 mod crypto;
+pub use crypto::ThreadSigners;
 
 mod version;
 
@@ -82,6 +83,7 @@ mod tempo;
 
 mod test;
 pub use test::{
+    assert::FailureProvenance,
     expect::{ExpectedCallTracker, ExpectedCallType},
     revert_handlers::{DUMMY_CALL_OUTPUT, DUMMY_CREATE_ADDRESS, expect_revert_mismatch},
 };
@@ -271,8 +273,7 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
     pub(crate) fn chain_id(&self) -> u64 {
         self.state
             .env_overrides
-            .get(self.active_fork_id())
-            .and_then(|overrides| overrides.chain_id)
+            .chain_id(self.active_fork_id())
             .unwrap_or(self.evm.version().chain_id)
     }
 

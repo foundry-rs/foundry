@@ -13,6 +13,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap},
 };
 use eyre::Result;
+use foundry_cheatcodes::ThreadSigners;
 use foundry_common::{sh_eprintln, sh_warn};
 use foundry_config::FuzzConfig;
 use foundry_evm_core::{
@@ -288,9 +289,15 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         // the debug recorder and the shown case runs again with it.
         let recorder = self.executor_f.inspector_mut().debug_recorder.take();
         // Minimization replays the counterexample and needs to know whether it failed where the
-        // campaign did.
+        // campaign did. On a fork, the replay can read other remote state or fail to load it.
         if minimize.is_some() {
-            self.executor_f.inspector_mut().collect_failure_provenance(true);
+            let forked = self.executor_f.backend().is_forked_mode();
+            let inspector = self.executor_f.inspector_mut();
+            if forked {
+                inspector.collect_failure_provenance(true);
+            } else {
+                inspector.collect_campaign_failure_provenance();
+            }
         }
 
         let worker_ids = self.worker_ids();
@@ -889,6 +896,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         progress: Option<&ProgressBar>,
         final_sync: Option<&CorpusSyncCoordinator>,
     ) -> Result<WorkerState<FEN>> {
+        // Most runs use the same private keys.
+        let _signers = ThreadSigners::remember();
         // Prepare
         let fuzz_seed = shared_state.state.fork();
         let generator = TxGenerator::stateless(
