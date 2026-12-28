@@ -1737,8 +1737,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             && call
                 .input
                 .to_bytes(interp.memory())
-                .get(..4)
-                .is_some_and(|selector| selectors.iter().any(|helper| helper == selector))
+                .first_chunk()
+                .is_some_and(|selector| selectors.contains(selector))
             && interp
                 .host()
                 .state_mut()
@@ -2943,9 +2943,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return;
         }
 
-        // try to diagnose reverts in multi-fork mode where a call is made to an address that does
+        // Try to diagnose reverts in multi-fork mode where a call is made to an address that does
         // not exist: if a call to a different contract than the original test contract returned
-        // with `Stop` we check if the contract actually exists on the active fork
+        // with `Stop`, check if the contract actually exists on the active fork.
         if let Some(test_contract) = self.root_call_target
             && backend.backend().is_forked_mode()
             && outcome.stop == InstrStop::Stop
