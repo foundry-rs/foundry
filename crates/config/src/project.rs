@@ -31,7 +31,7 @@ use foundry_compilers::{
 use semver::{BuildMetadata, Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
     str::FromStr,
@@ -122,20 +122,8 @@ impl Config {
             return Ok(BTreeMap::new());
         }
 
-        // Only globs that can match files outside of the project's own directories, such as
-        // libraries, need the source graph to list the files. Building it parses every source.
-        let input_dirs = [&paths.sources, &paths.tests, &paths.scripts];
-        let sources = if self.compilation_restrictions.iter().all(|res| {
-            res.paths.base_dir().is_some_and(|dir| {
-                let dir = paths.root.join(dir);
-                input_dirs.iter().any(|input_dir| dir.starts_with(input_dir))
-            })
-        }) {
-            paths.input_files_iter().map(|file| paths.root.join(file)).collect::<BTreeSet<_>>()
-        } else {
-            let (sources, _) = Graph::<MultiCompilerParser>::resolve(paths)?.into_sources();
-            sources.0.into_keys().collect()
-        };
+        let graph = Graph::<MultiCompilerParser>::resolve(paths)?;
+        let (sources, _) = graph.into_sources();
 
         for res in &self.compilation_restrictions {
             let compiler = res.compiler.as_ref().map(restriction_build).transpose()?;
@@ -147,7 +135,7 @@ impl Config {
                 _ => None,
             };
             for source in
-                sources.iter().filter(|path| res.paths.is_match_with_root(path, &paths.root))
+                sources.keys().filter(|path| res.paths.is_match_with_root(path, &paths.root))
             {
                 let mut res: RestrictionsWithVersion<_> =
                     res.clone().try_into().map_err(SolcError::msg)?;
