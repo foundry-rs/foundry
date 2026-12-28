@@ -145,7 +145,11 @@ impl SignaturesCache {
         // Keep the previous cache readable until the entire replacement has been flushed.
         let mut writer = BufWriter::new(tmp);
         serde_json::to_writer(&mut writer, self)?;
-        writer.into_inner()?.persist(target)?;
+        // The cache cannot be replaced while another handle holds it open on Windows, so write
+        // it in place.
+        if writer.into_inner()?.persist(&target).is_err() {
+            fs::write_json_file(&target, self)?;
+        }
         Ok(())
     }
 
@@ -494,6 +498,7 @@ mod tests {
         let path = dir.path().join("signatures");
         let mut cache = SignaturesCache::default();
         cache.save(&path);
+        // An open handle makes the second save write in place on Windows.
         let reader = std::fs::File::open(&path).unwrap();
 
         let selector = SelectorKind::Function(Selector::ZERO);
@@ -501,8 +506,10 @@ mod tests {
         cache.save(&path);
 
         assert!(SignaturesCache::load(&path).contains_key(&selector));
-        let previous: SignaturesCache = serde_json::from_reader(reader).unwrap();
-        assert!(!previous.contains_key(&selector));
+        if cfg!(unix) {
+            let previous: SignaturesCache = serde_json::from_reader(reader).unwrap();
+            assert!(!previous.contains_key(&selector));
+        }
     }
 
     #[test]
