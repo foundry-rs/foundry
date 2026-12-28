@@ -960,6 +960,11 @@ impl ConstraintContext {
         promote_unsigned_bounds: bool,
     ) -> Self {
         let mut context = Self::default();
+        // Each conjunct is a fact, and most bound a word, so the maps would otherwise grow by
+        // rehashing in every context built for a group.
+        context.facts.reserve(constraint_count);
+        context.upper_bounds.reserve(constraint_count);
+        context.lower_bounds.reserve(constraint_count);
         for constraint in constraints.clone() {
             mark_conjuncts(constraint, &mut context.facts);
             context.record_exact_value_constraint(constraint);
