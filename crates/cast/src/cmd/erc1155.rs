@@ -1,10 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{
-        erc20::{resolve, send},
-        rpc_provider,
-    },
+    cmd::{resolve, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_eips::BlockId;
@@ -214,8 +211,7 @@ impl Erc1155Subcommand {
                 print_scalar(approved)
             }
             Self::SafeTransferFrom { token, owner, to, id, amount, data, send_tx, tx } => {
-                let from = resolve(&send_tx.eth.rpc, owner).await?;
-                let to = resolve(&send_tx.eth.rpc, to).await?;
+                let [from, to] = resolve(&send_tx.eth.rpc, [owner, to]).await?;
                 let call = IERC1155::safeTransferFromCall { from, to, id, value: amount, data };
                 send(token, call, send_tx, tx).await
             }
@@ -224,14 +220,13 @@ impl Erc1155Subcommand {
                     ids.len() == amounts.len(),
                     "--ids and --amounts must have the same length"
                 );
-                let from = resolve(&send_tx.eth.rpc, owner).await?;
-                let to = resolve(&send_tx.eth.rpc, to).await?;
+                let [from, to] = resolve(&send_tx.eth.rpc, [owner, to]).await?;
                 let call =
                     IERC1155::safeBatchTransferFromCall { from, to, ids, values: amounts, data };
                 send(token, call, send_tx, tx).await
             }
             Self::SetApprovalForAll { token, operator, approved, send_tx, tx } => {
-                let operator = resolve(&send_tx.eth.rpc, operator).await?;
+                let [operator] = resolve(&send_tx.eth.rpc, [operator]).await?;
                 send(token, IERC1155::setApprovalForAllCall { operator, approved }, send_tx, tx)
                     .await
             }

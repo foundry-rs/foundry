@@ -1,10 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{
-        erc20::{resolve, send},
-        rpc_provider,
-    },
+    cmd::{resolve, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_eips::BlockId;
@@ -266,13 +263,11 @@ impl Erc721Subcommand {
                 print_scalar(approved)
             }
             Self::TransferFrom { token, owner, to, token_id, send_tx, tx } => {
-                let from = resolve(&send_tx.eth.rpc, owner).await?;
-                let to = resolve(&send_tx.eth.rpc, to).await?;
+                let [from, to] = resolve(&send_tx.eth.rpc, [owner, to]).await?;
                 send(token, IERC721::transferFromCall { from, to, token_id }, send_tx, tx).await
             }
             Self::SafeTransferFrom { token, owner, to, token_id, data, send_tx, tx } => {
-                let from = resolve(&send_tx.eth.rpc, owner).await?;
-                let to = resolve(&send_tx.eth.rpc, to).await?;
+                let [from, to] = resolve(&send_tx.eth.rpc, [owner, to]).await?;
                 match data {
                     None => {
                         let call = IERC721::safeTransferFrom_0Call { from, to, token_id };
@@ -285,11 +280,11 @@ impl Erc721Subcommand {
                 }
             }
             Self::Approve { token, to, token_id, send_tx, tx } => {
-                let to = resolve(&send_tx.eth.rpc, to).await?;
+                let [to] = resolve(&send_tx.eth.rpc, [to]).await?;
                 send(token, IERC721::approveCall { to, token_id }, send_tx, tx).await
             }
             Self::SetApprovalForAll { token, operator, approved, send_tx, tx } => {
-                let operator = resolve(&send_tx.eth.rpc, operator).await?;
+                let [operator] = resolve(&send_tx.eth.rpc, [operator]).await?;
                 send(token, IERC721::setApprovalForAllCall { operator, approved }, send_tx, tx)
                     .await
             }

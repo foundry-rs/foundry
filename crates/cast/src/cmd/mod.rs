@@ -5,10 +5,16 @@
 //! implement `figment::Provider` which allows the subcommand to override the config's defaults, see
 //! [`foundry_config::Config`].
 
+use crate::{
+    cmd::send::SendTxArgs,
+    tx::{SendTxOpts, TxParams},
+};
+use alloy_ens::NameOrAddress;
 use alloy_network::Network;
 use alloy_primitives::{Address, Bytes, map::AddressHashMap};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
+use alloy_sol_types::SolCall;
 use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
@@ -37,6 +43,30 @@ pub(crate) fn load_cast_config_and_evm_opts(figment: Figment) -> Result<(Box<Con
 /// Loads the config for `rpc` and builds the default provider from it.
 pub(crate) fn rpc_provider(rpc: &RpcOpts) -> Result<RetryProvider> {
     get_provider(&rpc.load_config()?)
+}
+
+/// Resolves `accounts` in order with one provider built from `rpc`.
+pub(crate) async fn resolve<const N: usize>(
+    rpc: &RpcOpts,
+    accounts: [NameOrAddress; N],
+) -> Result<[Address; N]> {
+    let provider = rpc_provider(rpc)?;
+    let mut addresses = [Address::ZERO; N];
+    for (address, account) in addresses.iter_mut().zip(accounts) {
+        *address = account.resolve(&provider).await?;
+    }
+    Ok(addresses)
+}
+
+/// Sends `call` to `contract` like `cast send`.
+pub(crate) async fn send(
+    contract: NameOrAddress,
+    call: impl SolCall,
+    send_tx: SendTxOpts,
+    tx: TxParams,
+) -> Result<()> {
+    // Boxed to keep the large `cast send` future off this command's stack frame.
+    Box::pin(SendTxArgs::contract_call(contract, call.abi_encode(), send_tx, tx).run()).await
 }
 
 /// Asks whether to continue after a warning, printing `Aborted.` when the user declines.
@@ -138,6 +168,7 @@ pub mod keychain;
 pub mod logs;
 pub(crate) mod miner;
 pub mod mktx;
+pub(crate) mod permit;
 pub mod permit2;
 pub mod receive_policy;
 pub mod rpc;
