@@ -1016,3 +1016,60 @@ contract Target is IRead, IWrite {
 ...
 "#]]);
 }
+
+#[forgetest_init]
+fn replay_respects_dynamic_target_filters(prj: _, cmd: _) {
+    prj.add_test(
+        "DynamicTargets.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract Child {
+    function failCall() external { revert("unexpected child call"); }
+}
+
+contract Factory {
+    function create() external { new Child(); }
+}
+
+contract DynamicTargets is Test {
+    function setUp() public {
+        Factory factory = new Factory();
+        if (vm.envOr("TARGET_FACTORY", false)) targetContract(address(factory));
+        if (vm.envOr("TARGET_ARTIFACT", false)) targetArtifact("Factory");
+        if (vm.envOr("EXCLUDE_CHILD", false)) excludeArtifact("Child");
+    }
+
+    /// forge-config: default.invariant.runs = 8
+    /// forge-config: default.invariant.depth = 20
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_dynamic_targets() public {}
+}
+"#,
+    );
+
+    let args = ["test", "-j1", "--fuzz-seed", "1"];
+    cmd.args(args).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: unexpected child call]
+...
+"#]]);
+
+    cmd.assert_failure().stderr_eq(str![[r#"
+Warning: Replayed invariant failure from persisted file.[..]
+...
+"#]]);
+
+    // Only the factory exists at setup. Each filter rules out the persisted call to the child.
+    for filter in ["TARGET_FACTORY", "TARGET_ARTIFACT", "EXCLUDE_CHILD"] {
+        cmd.forge_fuse().args(args).env(filter, "true");
+        cmd.assert_success().stderr_eq(str![[r#"
+Warning: Failure from [..] file was ignored because invariant test settings have changed: dynamic targets changed
+
+"#]]).stdout_eq(str![[r#"
+...
+[PASS] invariant_dynamic_targets() (runs: 8, calls: 160, reverts: 0)
+...
+"#]]);
+    }
+}

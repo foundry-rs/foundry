@@ -597,12 +597,16 @@ pub struct InvariantSettings {
     pub excluded_contracts: Vec<Address>,
     /// Whether the test should fail on any revert.
     pub fail_on_revert: bool,
+    /// Explicit artifact filters for dynamic targets, or `None` when targets are fixed.
+    #[serde(default = "InvariantSettings::default_dynamic_targets")]
+    pub dynamic_targets: Option<ArtifactFilters>,
 }
 
 impl InvariantSettings {
     /// Creates new invariant settings from the given components.
     pub fn new(
         targeted_contracts: &TargetedContracts,
+        dynamic_targets: Option<ArtifactFilters>,
         sender_filters: &SenderFilters,
         fail_on_revert: bool,
     ) -> Self {
@@ -630,12 +634,18 @@ impl InvariantSettings {
             excluded_senders,
             excluded_contracts,
             fail_on_revert,
+            dynamic_targets,
         }
     }
 
+    // Older failures did not record restrictions on dynamic targets.
+    fn default_dynamic_targets() -> Option<ArtifactFilters> {
+        Some(ArtifactFilters::default())
+    }
+
     /// Compares these settings with another and returns a description of what changed.
-    /// Returns `None` if the settings are equivalent.
-    pub fn diff(&self, other: &Self) -> Option<String> {
+    /// Returns `None` if the settings are equivalent for the persisted call targets.
+    pub fn diff(&self, other: &Self, mut targets: impl Iterator<Item = Address>) -> Option<String> {
         let mut changes = Vec::new();
 
         if self.target_contracts != other.target_contracts {
@@ -674,6 +684,13 @@ impl InvariantSettings {
 
         if self.excluded_contracts != other.excluded_contracts {
             changes.push("excluded contracts changed".to_string());
+        }
+
+        // Dynamic filters cannot affect a sequence that only calls setup targets.
+        if self.dynamic_targets != other.dynamic_targets
+            && targets.any(|addr| !self.target_contracts.contains_key(&addr))
+        {
+            changes.push("dynamic targets changed".to_string());
         }
 
         if self.fail_on_revert != other.fail_on_revert {
