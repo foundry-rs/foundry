@@ -1,14 +1,14 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, erc20::print_amount, rpc_provider, send::SendTxArgs},
+    cmd::{ReadOpts, erc20::print_amount, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_contract::SolCallBuilder;
 use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
-use alloy_primitives::{Address, FixedBytes, U256};
+use alloy_primitives::{Address, FixedBytes, U256, utils::Unit};
 use alloy_provider::Provider;
 use alloy_sol_types::{SolCall, sol};
 use clap::Parser;
@@ -893,7 +893,7 @@ impl Erc4626Subcommand {
             }
             Self::Deposit { vault, assets, receiver, send_tx, tx } => {
                 let [receiver] = prepare_write(&vault, [receiver], &send_tx).await?;
-                send_call(vault, IERC4626::depositCall { assets, receiver }, send_tx, tx).await
+                send(vault, IERC4626::depositCall { assets, receiver }, send_tx, tx).await
             }
             Self::MaxMint { vault, receiver, read: ReadOpts { block, rpc } } => {
                 let (provider, vault) = vault_at(&rpc, vault).await?;
@@ -910,7 +910,7 @@ impl Erc4626Subcommand {
             }
             Self::Mint { vault, shares, receiver, send_tx, tx } => {
                 let [receiver] = prepare_write(&vault, [receiver], &send_tx).await?;
-                send_call(vault, IERC4626::mintCall { shares, receiver }, send_tx, tx).await
+                send(vault, IERC4626::mintCall { shares, receiver }, send_tx, tx).await
             }
             Self::MaxWithdraw { vault, owner, read: ReadOpts { block, rpc } } => {
                 let (provider, vault) = vault_at(&rpc, vault).await?;
@@ -930,7 +930,7 @@ impl Erc4626Subcommand {
             Self::Withdraw { vault, assets, receiver, owner, send_tx, tx } => {
                 let [receiver, owner] = prepare_write(&vault, [receiver, owner], &send_tx).await?;
                 let call = IERC4626::withdrawCall { assets, receiver, owner };
-                send_call(vault, call, send_tx, tx).await
+                send(vault, call, send_tx, tx).await
             }
             Self::MaxRedeem { vault, owner, read: ReadOpts { block, rpc } } => {
                 let (provider, vault) = vault_at(&rpc, vault).await?;
@@ -950,7 +950,7 @@ impl Erc4626Subcommand {
             Self::Redeem { vault, shares, receiver, owner, send_tx, tx } => {
                 let [receiver, owner] = prepare_write(&vault, [receiver, owner], &send_tx).await?;
                 let call = IERC4626::redeemCall { shares, receiver, owner };
-                send_call(vault, call, send_tx, tx).await
+                send(vault, call, send_tx, tx).await
             }
         }
     }
@@ -1020,12 +1020,12 @@ async fn show_info(vault: NameOrAddress, human: bool, read: ReadOpts) -> Result<
         (name.ok(), symbol.ok(), decimals.ok())
     };
 
-    let assets_per_share = match decimals.and_then(decimal_unit) {
+    let assets_per_share = match decimals.and_then(Unit::new).map(Unit::wei) {
         Some(unit) => contract.convertToAssets(unit).block(block).call().await.ok(),
         None => None,
     }
     .map(|value| TokenAmount::new(value, asset_decimals));
-    let shares_per_asset = match asset_decimals.and_then(decimal_unit) {
+    let shares_per_asset = match asset_decimals.and_then(Unit::new).map(Unit::wei) {
         Some(unit) => contract.convertToShares(unit).block(block).call().await.ok(),
         None => None,
     }
@@ -1357,17 +1357,13 @@ fn print_field(label: &str, value: impl std::fmt::Display) -> Result<()> {
 }
 
 fn print_json_with_warnings<T: Serialize>(value: T, warnings: Vec<VaultWarning>) -> Result<()> {
-    if warnings.is_empty() {
-        print_json_success(value)
-    } else {
-        print_json_success_with_warnings(
-            value,
-            warnings
-                .into_iter()
-                .map(|warning| JsonMessage::warning(warning.code, warning.message))
-                .collect(),
-        )
-    }
+    print_json_success_with_warnings(
+        value,
+        warnings
+            .into_iter()
+            .map(|warning| JsonMessage::warning(warning.code, warning.message))
+            .collect(),
+    )
 }
 
 fn print_warnings(warnings: &[VaultWarning]) -> Result<()> {
@@ -1387,11 +1383,6 @@ fn display_amount(amount: &TokenAmount, human: bool, symbol: Option<&str>) -> St
         (Some(formatted), None) if human => formatted.clone(),
         _ => amount.raw.clone(),
     }
-}
-
-/// `10^decimals`, or `None` when it overflows.
-fn decimal_unit(decimals: u8) -> Option<U256> {
-    U256::from(10).checked_pow(U256::from(decimals))
 }
 
 fn warn_if_zero_entry_max(method: &str, amount: U256) -> Result<()> {
@@ -1455,16 +1446,6 @@ async fn prepare_write<const N: usize>(
         *slot = account.resolve(&provider).await?;
     }
     Ok(resolved)
-}
-
-async fn send_call<C: SolCall>(
-    vault: NameOrAddress,
-    call: C,
-    send_tx: SendTxOpts,
-    tx: TxParams,
-) -> Result<()> {
-    // Boxed to keep the large `cast send` future off this command's stack frame.
-    Box::pin(SendTxArgs::contract_call(vault, call.abi_encode(), send_tx, tx).run()).await
 }
 
 #[cfg(test)]
