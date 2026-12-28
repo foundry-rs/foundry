@@ -376,7 +376,7 @@ async fn erc2612_domain<N: Network>(
 }
 
 /// Builds the Permit2 EIP-712 domain and checks that the contract at `permit2` uses it.
-async fn permit2_domain<N: Network>(
+pub(crate) async fn permit2_domain<N: Network>(
     provider: &impl Provider<N>,
     permit2: Address,
     chain_id: U256,

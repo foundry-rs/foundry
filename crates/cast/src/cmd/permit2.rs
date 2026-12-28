@@ -3,7 +3,7 @@ use std::str::FromStr;
 use crate::{
     cmd::{
         erc20::{
-            permit::{PermitKind, PermitRequest},
+            permit::{PermitKind, PermitRequest, permit2_domain},
             resolve, send,
         },
         rpc_provider,
@@ -16,6 +16,7 @@ use alloy_primitives::{
     Address, U256, address,
     aliases::{U48, U160},
 };
+use alloy_provider::Provider;
 use alloy_sol_types::sol;
 use clap::{Args, Parser};
 use eyre::Result;
@@ -241,6 +242,17 @@ pub struct Permit2PermitArgs {
     tx: TxParams,
 }
 
+impl Permit2Opts {
+    /// Returns the Permit2 address after checking that it holds a contract using the Permit2
+    /// EIP-712 domain, so writes to a wrong address fail instead of succeeding as no-ops.
+    async fn verified(&self, rpc: &RpcOpts) -> Result<NameOrAddress> {
+        let provider = rpc_provider(rpc)?;
+        let chain_id = U256::from(provider.get_chain_id().await?);
+        permit2_domain(&provider, self.address, chain_id).await?;
+        Ok(self.address.into())
+    }
+}
+
 impl Permit2Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
@@ -269,20 +281,20 @@ impl Permit2Subcommand {
                 let token = resolve(&send_tx.eth.rpc, token).await?;
                 let spender = resolve(&send_tx.eth.rpc, spender).await?;
                 let call = IPermit2::approveCall { token, spender, amount, expiration };
-                send(permit2.address.into(), call, send_tx, tx).await
+                send(permit2.verified(&send_tx.eth.rpc).await?, call, send_tx, tx).await
             }
             Self::Lockdown { token, spender, permit2, send_tx, tx } => {
                 let token = resolve(&send_tx.eth.rpc, token).await?;
                 let spender = resolve(&send_tx.eth.rpc, spender).await?;
                 let approvals = vec![IPermit2::TokenSpenderPair { token, spender }];
-                send(permit2.address.into(), IPermit2::lockdownCall { approvals }, send_tx, tx)
-                    .await
+                let permit2 = permit2.verified(&send_tx.eth.rpc).await?;
+                send(permit2, IPermit2::lockdownCall { approvals }, send_tx, tx).await
             }
             Self::InvalidateNonces { token, spender, new_nonce, permit2, send_tx, tx } => {
                 let token = resolve(&send_tx.eth.rpc, token).await?;
                 let spender = resolve(&send_tx.eth.rpc, spender).await?;
                 let call = IPermit2::invalidateNoncesCall { token, spender, newNonce: new_nonce };
-                send(permit2.address.into(), call, send_tx, tx).await
+                send(permit2.verified(&send_tx.eth.rpc).await?, call, send_tx, tx).await
             }
             Self::Permit(args) => {
                 PermitRequest {

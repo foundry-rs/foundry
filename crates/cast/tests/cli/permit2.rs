@@ -115,7 +115,16 @@ async fn permit2_allowances_and_permits(prj: _, cmd: _) {
         .args(["send", PERMIT2, "--data", calldata, "--private-key", PK2, "--rpc-url", rpc])
         .assert_failure();
 
-    // Without --permit2, the canonical address has no code on a fresh Anvil node.
+    // Without --permit2, the canonical address has no code on a fresh Anvil node, so writes fail
+    // before sending instead of succeeding as no-ops.
+    cmd.cast_fuse()
+        .args(["permit2", "lockdown", TOKEN, ADDR2, "--private-key", PK1, "--rpc-url", rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Could not read DOMAIN_SEPARATOR() from Permit2 at 0x000000000022D473030F116dDEE9F6B43aC78BA3; set --permit2
+...
+"#]]);
+
     cmd.cast_fuse()
         .args(["permit2", "permit", TOKEN, ADDR2, "1", "--expiration", "1", "--deadline", "1"])
         .args(["--private-key", PK1, "--rpc-url", rpc])
