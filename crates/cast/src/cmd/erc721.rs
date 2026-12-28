@@ -1,10 +1,9 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{resolve, rpc_provider, send},
+    cmd::{ReadOpts, resolve, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
-use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
 use alloy_primitives::{Bytes, U256};
@@ -43,12 +42,8 @@ pub enum Erc721Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         token_id: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query the number of tokens an owner holds.
@@ -61,12 +56,8 @@ pub enum Erc721Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         owner: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query the metadata URI of a token.
@@ -79,12 +70,8 @@ pub enum Erc721Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         token_id: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query the address approved for a token.
@@ -97,12 +84,8 @@ pub enum Erc721Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         token_id: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query whether an operator may manage all of an owner's tokens.
@@ -119,12 +102,8 @@ pub enum Erc721Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         operator: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Transfer a token with transferFrom, without a receiver check.
@@ -229,29 +208,29 @@ pub enum Erc721Subcommand {
 impl Erc721Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::OwnerOf { token, token_id, block, rpc } => {
+            Self::OwnerOf { token, token_id, read: ReadOpts { block, rpc } } => {
                 let (_, nft) = token_at(&rpc, token).await?;
                 let owner = nft.ownerOf(token_id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(owner.to_string())
             }
-            Self::Balance { token, owner, block, rpc } => {
+            Self::Balance { token, owner, read: ReadOpts { block, rpc } } => {
                 let (provider, nft) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let balance = nft.balanceOf(owner).block(block.unwrap_or_default()).call().await?;
                 print_scalar(balance.to_string())
             }
-            Self::TokenUri { token, token_id, block, rpc } => {
+            Self::TokenUri { token, token_id, read: ReadOpts { block, rpc } } => {
                 let (_, nft) = token_at(&rpc, token).await?;
                 let uri = nft.tokenURI(token_id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(uri)
             }
-            Self::GetApproved { token, token_id, block, rpc } => {
+            Self::GetApproved { token, token_id, read: ReadOpts { block, rpc } } => {
                 let (_, nft) = token_at(&rpc, token).await?;
                 let approved =
                     nft.getApproved(token_id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(approved.to_string())
             }
-            Self::IsApprovedForAll { token, owner, operator, block, rpc } => {
+            Self::IsApprovedForAll { token, owner, operator, read: ReadOpts { block, rpc } } => {
                 let (provider, nft) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let operator = operator.resolve(&provider).await?;

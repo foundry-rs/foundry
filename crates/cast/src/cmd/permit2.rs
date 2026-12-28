@@ -2,12 +2,12 @@ use std::str::FromStr;
 
 use crate::{
     cmd::{
+        ReadOpts,
         permit::{PermitKind, PermitRequest},
         resolve, rpc_provider, send,
     },
     tx::{SendTxOpts, TxParams},
 };
-use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::Network;
 use alloy_primitives::{
@@ -87,12 +87,8 @@ pub enum Permit2Subcommand {
         #[command(flatten)]
         permit2: Permit2Opts,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Set a spender's Permit2 allowance over the sender's tokens.
@@ -254,7 +250,7 @@ impl Permit2Opts {
 impl Permit2Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Allowance { token, owner, spender, permit2, block, rpc } => {
+            Self::Allowance { token, owner, spender, permit2, read: ReadOpts { block, rpc } } => {
                 let provider = rpc_provider(&rpc)?;
                 let token = token.resolve(&provider).await?;
                 let owner = owner.resolve(&provider).await?;

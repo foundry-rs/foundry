@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::cmd::rpc_provider;
+use crate::cmd::{ReadOpts, rpc_provider};
 use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::BlockResponse;
@@ -11,7 +11,6 @@ use clap::Parser;
 use eyre::{Result, WrapErr};
 use foundry_cli::{
     json::{JsonMessage, print_json_success_with_warnings},
-    opts::RpcOpts,
     utils::parse_uint,
 };
 use foundry_common::{provider::BlockNotFound, shell};
@@ -58,12 +57,8 @@ pub struct PriceFeedArgs {
     #[arg(long, value_name = "SECONDS")]
     max_age: Option<u64>,
 
-    /// The block height to query at.
-    #[arg(long, short = 'B')]
-    block: Option<BlockId>,
-
     #[command(flatten)]
-    rpc: RpcOpts,
+    read: ReadOpts,
 }
 
 #[derive(Serialize)]
@@ -85,7 +80,7 @@ struct PriceFeedRound {
 
 impl PriceFeedArgs {
     pub async fn run(self) -> Result<()> {
-        let Self { feed, round, max_age, block, rpc } = self;
+        let Self { feed, round, max_age, read: ReadOpts { block, rpc } } = self;
         let provider = rpc_provider(&rpc)?;
         let feed = feed.resolve(&provider).await?;
 
