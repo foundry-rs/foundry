@@ -47,6 +47,7 @@ mod erc721;
 mod keychain;
 mod permit2;
 mod post_quantum;
+mod price_feed;
 mod read_networks;
 mod remote_trace;
 mod run_bal;

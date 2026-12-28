@@ -23,6 +23,7 @@ use crate::cmd::{
     logs::LogsArgs,
     mktx::MakeTxArgs,
     permit2::Permit2Subcommand,
+    price_feed::PriceFeedArgs,
     receive_policy::ReceivePolicySubcommand,
     rpc::RpcArgs,
     run::RunArgs,
@@ -1510,6 +1511,24 @@ pub enum MiscSubcommand {
         #[command(subcommand)]
         command: Permit2Subcommand,
     },
+
+    /// Read a Chainlink AggregatorV3 price feed.
+    ///
+    /// Prints the price scaled by the feed's decimals, the round ID, updatedAt as a Unix
+    /// timestamp, the age of the answer in seconds at the queried block, and the feed
+    /// description, separated by tabs.
+    ///
+    /// Fails when the round is incomplete (updatedAt is 0) or the answer is older than
+    /// --max-age. Warns on stderr when the answer is not positive, was carried over from an
+    /// earlier round (answeredInRound < roundId, which current Chainlink feeds never report),
+    /// or is dated after the queried block.
+    ///
+    /// Example:
+    /// ```text
+    /// cast price-feed 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419 --max-age 3600 --rpc-url $RPC_URL
+    /// ```
+    #[command(verbatim_doc_comment)]
+    PriceFeed(PriceFeedArgs),
 
     /// TIP-20 token operations (Tempo).
     #[command(visible_alias = "tip20")]

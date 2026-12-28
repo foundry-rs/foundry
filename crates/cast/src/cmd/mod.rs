@@ -139,6 +139,7 @@ pub mod logs;
 pub(crate) mod miner;
 pub mod mktx;
 pub mod permit2;
+pub mod price_feed;
 pub mod receive_policy;
 pub mod rpc;
 pub mod run;
