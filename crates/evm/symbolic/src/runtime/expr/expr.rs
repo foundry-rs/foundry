@@ -224,7 +224,10 @@ impl SymExpr {
                 Some((Self::constant(cx, hash), Self::constant(cx, *value - hash)))
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                [(left, right), (right, left)].into_iter().find_map(|(key, term)| {
+                // In `x + x` both orders are the same, and trying each would double the work at
+                // every level of a sum that shares its operands.
+                let orders = if left == right { 1 } else { 2 };
+                [(left, right), (right, left)].into_iter().take(orders).find_map(|(key, term)| {
                     let (base, offset) = ensure_sufficient_stack(|| key.storage_layout_key(cx))?;
                     (!term.contains_keccak())
                         .then(|| (base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
