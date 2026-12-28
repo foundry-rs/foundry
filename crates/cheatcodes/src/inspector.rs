@@ -11,6 +11,7 @@ use crate::{
         touch_account,
     },
     expected_emit::{self, ExpectedEmitTracker},
+    inspector::env_overrides::EnvOverrides,
     script::Broadcast,
     test::{
         assert::{FailureProvenance, FailureTrace},
@@ -2452,8 +2453,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 // Always clear stale pending state first so a leftover value from
                 // a prior step (e.g. when `peek` failed, or when an override
                 // wasn't actually used) cannot leak into the next opcode.
-                env_overrides.pending_opcode = None;
-                env_overrides.pending_blobhash_index = None;
+                env_overrides.clear_pending();
 
                 match opcode {
                     op::BASEFEE | op::GASPRICE | op::CHAINID => {
@@ -2575,14 +2575,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
         if !self.env_overrides.is_empty() {
             let fork_id = backend.backend().active_fork_id();
-            if self.env_overrides.get(fork_id).is_some_and(|o| o.is_any_set()) {
+            if let Some(env_overrides) =
+                self.env_overrides.get_mut(fork_id).filter(|o| o.is_any_set())
+            {
                 if opcode_failed {
-                    if let Some(env_overrides) = self.env_overrides.get_mut(fork_id) {
-                        env_overrides.pending_opcode = None;
-                        env_overrides.pending_blobhash_index = None;
-                    }
+                    env_overrides.clear_pending();
                 } else {
-                    self.apply_env_overrides(interp, fork_id);
+                    Self::apply_env_overrides(interp, env_overrides);
                 }
             }
         }
@@ -3516,11 +3515,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// advanced; instead `step` stashes it in `env_overrides.pending_opcode` for us.
     #[cold]
     fn apply_env_overrides(
-        &mut self,
         interp: &mut InterpreterFor<'_, '_, FEN>,
-        fork_id: Option<U256>,
+        env_overrides: &mut EnvOverrides,
     ) {
-        let Some(env_overrides) = self.env_overrides.get_mut(fork_id) else { return };
         let Some(opcode) = env_overrides.pending_opcode.take() else { return };
         // Each overridden opcode pushed one value; replace it with the override.
         let value = match opcode {
@@ -4521,7 +4518,6 @@ fn apply_authorization_nonces<FEN: FoundryEvmNetwork>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use env_overrides::EnvOverrides;
 
     fn cheats(flag: bool, broadcast: Option<Broadcast>) -> Cheatcodes {
         let config = CheatsConfig { batch_rewrite_creates: flag, ..Default::default() };
