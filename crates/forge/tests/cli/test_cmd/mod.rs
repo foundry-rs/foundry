@@ -1,7 +1,7 @@
 //! Contains various tests for `forge test`.
 
 use crate::utils::assert_debug_dump_identifies_contract;
-use alloy_primitives::{Address, B256, Bytes, U256, address};
+use alloy_primitives::{Address, B256, Bytes, U256, address, bytes};
 use alloy_provider::Provider;
 use anvil::{EthereumHardfork, NodeConfig, spawn};
 use foundry_common::LIBRARY_DEPLOYER;
@@ -9211,6 +9211,76 @@ contract TransactCreationForkTest {
     let output = str![[r#"
 ...
 [PASS] testForkTransactRevertedCreation() ([GAS])
+...
+"#]];
+    cmd.args(["test"]).assert_success().stdout_eq(output.clone());
+    cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
+}
+
+// Under EIP-8037 a gas limit above the EIP-7825 cap is divided into regular gas and the state gas
+// reservoir, so `vm.transact` and the transactions a fork at a transaction replays keep the cap.
+#[forgetest]
+async fn fork_replay_keeps_state_gas_reservoir(prj: _, cmd: _) {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+            .with_no_mining(true),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // Stores 1 at slot 0 unless the regular gas left is over 2^24, the EIP-7825 cap.
+    let probe = Address::with_last_byte(0xaa);
+    api.anvil_set_code(probe, bytes!("0x63010000005a11600f5760015f55005b5f5ffd")).await.unwrap();
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+    let send = async |tx: serde_json::Value| -> B256 {
+        provider.raw_request("eth_sendTransaction".into(), (tx,)).await.unwrap()
+    };
+    let stored = send(serde_json::json!({ "from": from, "to": probe, "gas": "0x18cba80" })).await;
+    let next = send(serde_json::json!({ "from": from, "to": from })).await;
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+    let receipt = provider.get_transaction_receipt(stored).await.unwrap().unwrap();
+    let block = receipt.block_number.unwrap();
+    assert_eq!(provider.get_storage_at(probe, U256::ZERO).await.unwrap(), U256::ONE);
+
+    prj.add_test(
+        "ReplayReservoir.t.sol",
+        &r#"
+interface Vm {
+    function createSelectFork(string calldata url, uint256 blockNumber) external returns (uint256);
+    function createSelectFork(string calldata url, bytes32 txHash) external returns (uint256);
+    function transact(bytes32 txHash) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract ReplayReservoirTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    address constant PROBE = <probe>;
+
+    function testTransact() public {
+        vm.createSelectFork("<url>", <parent>);
+        vm.transact(<stored>);
+        require(vm.load(PROBE, 0) == bytes32(uint256(1)), "reverted");
+    }
+
+    function testForkAtLaterTransaction() public {
+        vm.createSelectFork("<url>", bytes32(<next>));
+        require(vm.load(PROBE, 0) == bytes32(uint256(1)), "reverted");
+    }
+}
+"#
+        .replace("<url>", &handle.http_endpoint())
+        .replace("<probe>", &probe.to_checksum(None))
+        .replace("<parent>", &(block - 1).to_string())
+        .replace("<stored>", &stored.to_string())
+        .replace("<next>", &next.to_string()),
+    );
+
+    prj.update_config(|config| config.hardfork = Some(EthereumHardfork::Amsterdam.into()));
+    let output = str![[r#"
+...
+[PASS] testForkAtLaterTransaction() ([GAS])
+[PASS] testTransact() ([GAS])
 ...
 "#]];
     cmd.args(["test"]).assert_success().stdout_eq(output.clone());
