@@ -285,6 +285,7 @@ check_invariant_frontiers = false
 live = false
 frontier_limit = 256
 solver = "z3"
+solver_portfolio_first_unsat = false
 integer_encoding = "auto"
 timeout = 30
 max_depth = 100000
@@ -417,6 +418,7 @@ fn can_extract_config_values(prj: _, cmd: _) {
             solver: "custom-z3".to_string(),
             solver_command: None,
             solver_portfolio: Vec::new(),
+            solver_portfolio_first_unsat: true,
             integer_encoding: SymbolicIntegerEncoding::Off,
             timeout: Some(7),
             loop_bound: Some(64),
@@ -2545,6 +2547,7 @@ fn test_default_config(prj: _, cmd: _) {
     "live": false,
     "frontier_limit": 256,
     "solver": "z3",
+    "solver_portfolio_first_unsat": false,
     "integer_encoding": "auto",
     "timeout": 30,
     "max_depth": 100000,

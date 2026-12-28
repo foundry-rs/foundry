@@ -185,17 +185,26 @@ pub struct SymbolicConfig {
     ///
     /// Solvers start in the listed order with staged starts: the first immediately, the second
     /// shortly after if the query is still unresolved, and later ones as rescue solvers. The first
-    /// validated `sat` result wins; `unsat` is used only once every solver needed to rule out
-    /// `sat` has finished. A nonempty portfolio overrides `solver` and is ignored when
-    /// `solver_command` is set. Entries without whitespace, quotes or backslashes are resolved
-    /// like `solver`; others are split into arguments like `solver_command`, never run through a
-    /// shell.
+    /// validated `sat` result wins; by default `unsat` is used only once every solver needed to
+    /// rule out `sat` has finished (see `solver_portfolio_first_unsat`). A nonempty portfolio
+    /// overrides `solver` and is ignored when `solver_command` is set. Entries without whitespace,
+    /// quotes or backslashes are resolved like `solver`; others are split into arguments like
+    /// `solver_command`, never run through a shell.
     ///
     /// Start with a small portfolio such as `["yices", "z3"]`: broader ones can use more CPU and
     /// be slower when one solver already handles most queries. `dump_smt` prints each solver's
     /// order, launch delay and per-query outcome for comparison.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solver_portfolio: Vec<String>,
+    /// Whether a configured `solver_portfolio` accepts the first `unsat` result immediately.
+    ///
+    /// - `false` (default): keeps launching remaining staged solvers after an `unsat` so another
+    ///   solver can still cross-check it with a validated `sat` counterexample.
+    /// - `true`: the first `unsat` wins immediately, cancels any in-flight solvers and skips
+    ///   launching pending ones, unless an earlier solver already returned an invalid `sat` model
+    ///   (in which case disagreement still fails the query).
+    #[serde(default)]
+    pub solver_portfolio_first_unsat: bool,
     /// Whether to race an integer encoding of queries against the configured solver.
     ///
     /// - `off`: queries go only to the configured solver.
@@ -372,6 +381,7 @@ impl Default for SymbolicConfig {
             solver: "z3".to_string(),
             solver_command: None,
             solver_portfolio: Vec::new(),
+            solver_portfolio_first_unsat: false,
             integer_encoding: SymbolicIntegerEncoding::default(),
             timeout: Some(30),
             loop_bound: None,
