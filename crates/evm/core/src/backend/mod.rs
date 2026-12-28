@@ -986,7 +986,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             source_chain_id,
             self.networks,
         );
-        apply_chain_specific_tx_replay_env_changes_for_chain(&mut env, source_chain_id);
+        self.replay_env(&mut env, source_chain_id);
         env.initial_call_depth = depth - TypesFor::<FEN>::tx_call_depth_offset(&tx);
 
         // Networks with block-position state only replay the transaction that immediately follows
@@ -1486,6 +1486,20 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         self.lifecycle.factory().env_with_spec(env, spec)
     }
 
+    /// Adapts `env` to replay mined transactions of the chain `source_chain_id` as the chain ran
+    /// them.
+    ///
+    /// Under EIP-8037 the EIP-7825 cap divides a transaction's gas into regular gas and the state
+    /// gas reservoir instead of limiting it, so the replay keeps the network's cap even where
+    /// Foundry lifts it.
+    fn replay_env(&self, env: &mut EvmEnvFor<FEN>, source_chain_id: ChainId) {
+        if env.version.feature(EvmFeatures::EIP8037) {
+            env.version.tx_gas_limit_cap =
+                self.lifecycle.factory().version(env.spec, source_chain_id).tx_gas_limit_cap;
+        }
+        apply_chain_specific_tx_replay_env_changes_for_chain(env, source_chain_id);
+    }
+
     fn fork_source_chain_id(&self, id: LocalForkId) -> eyre::Result<ChainId> {
         self.lifecycle
             .forks()
@@ -1620,7 +1634,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         source_chain_id: ChainId,
     ) -> eyre::Result<Cache> {
         let transactions = full_transactions(block)?;
-        apply_chain_specific_tx_replay_env_changes_for_chain(&mut env, source_chain_id);
+        self.replay_env(&mut env, source_chain_id);
 
         let now = Instant::now();
         let mut evm = self.lifecycle.factory().create_evm(db.clone_backing(), env);
