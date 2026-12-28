@@ -710,17 +710,34 @@ impl FundingContext {
     }
 }
 
-fn with_funding_help(error: MppError, context: &FundingContext) -> MppError {
-    MppError::InsufficientBalance(Some(format!("{error}{}", context.help())))
-}
-
 fn with_payment_help(
     error: MppError,
     challenge: &PaymentChallenge,
     funding: &FundingContext,
 ) -> MppError {
     match error {
-        MppError::InsufficientBalance(_) => with_funding_help(error, funding),
+        MppError::InsufficientBalance(_) => {
+            MppError::InsufficientBalance(Some(format!("{error}{}", funding.help())))
+        }
+        MppError::Tempo(TempoClientError::InsufficientBalance {
+            token,
+            available,
+            required,
+            funding_url: None,
+        }) => {
+            let short = FundingContext {
+                token: Some(token.clone())
+                    .filter(|token| !token.is_empty())
+                    .or_else(|| funding.token.clone()),
+                ..funding.clone()
+            };
+            MppError::Tempo(TempoClientError::InsufficientBalance {
+                required: format!("{required}{}", short.help()),
+                token,
+                available,
+                funding_url: None,
+            })
+        }
         MppError::Tempo(TempoClientError::SpendingLimitExceeded { .. })
             if extract_challenge_chain_and_currency(challenge)
                 .1
@@ -1487,24 +1504,16 @@ mod tests {
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn spent_limit_asks_for_login() {
-        let _guard = crate::tempo::test_env_mutex().lock().await;
-        let directory = tempfile::tempdir().unwrap();
-        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
-        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
-        let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+    async fn rpc_reverting_estimates(revert: Vec<u8>) -> Url {
         let rpc = Router::new().route(
             "/",
-            post(|Json(request): Json<Value>| async move {
+            post(move |Json(request): Json<Value>| async move {
                 let reply = match request["method"].as_str().unwrap_or_default() {
                     "eth_chainId" => json!({"result": "0xa5bf"}),
                     "eth_estimateGas" => json!({"error": {
                         "code": 3,
                         "message": "execution reverted",
-                        "data": alloy_primitives::hex::encode_prefixed(
-                            IAccountKeychain::SpendingLimitExceeded::SELECTOR
-                        ),
+                        "data": alloy_primitives::hex::encode_prefixed(&revert),
                     }}),
                     "eth_call" => {
                         let call = &request["params"][0];
@@ -1531,7 +1540,19 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         tokio::spawn(async move { axum::serve(listener, rpc).await });
+        url
+    }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spent_limit_asks_for_login() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+        let url =
+            rpc_reverting_estimates(IAccountKeychain::SpendingLimitExceeded::SELECTOR.to_vec())
+                .await;
         let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
         let charge = paid("charge", "1000", PATH_USD_ADDRESS);
         let paying = provider.resolve(&charge).unwrap().with_rpc_url(url);
@@ -1551,6 +1572,39 @@ mod tests {
             other,
             "Spending limit exceeded for : limit is , need server returned an error response: \
              error code 3: execution reverted, data: \"0x8a9e71ea\""
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn short_balance_names_the_token_to_fund() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+        let revert = ITIP20::InsufficientBalance {
+            available: U256::ZERO,
+            required: U256::from(20200),
+            token: PATH_USD_ADDRESS,
+        };
+        let url = rpc_reverting_estimates(revert.abi_encode()).await;
+        let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
+        let charge = paid("charge", "1000", ALPHA_USD);
+        let paying = provider.resolve(&charge).unwrap().with_rpc_url(url);
+        lock_map(&provider.inner).insert((payer().address(), 42431, key), paying);
+        let error = provider.pay(&charge).await.unwrap_err().to_string();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+
+        assert_eq!(
+            error,
+            format!(
+                "Insufficient {PATH_USD_ADDRESS} balance: have 0, need 20200\n\nThe Tempo account \
+                 that pays for this RPC request cannot cover the payment.\n\nTransfer \
+                 {PATH_USD_ADDRESS} on tempo-moderato to {} from any funded wallet, then rerun the \
+                 command. `cast keychain list` shows the accounts that hold access keys.",
+                payer().address()
+            )
         );
     }
 
