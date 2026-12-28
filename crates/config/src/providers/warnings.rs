@@ -74,6 +74,7 @@ pub(crate) const SYMBOLIC_KEYS: &[&str] = &[
     "solver",
     "solver_command",
     "solver_portfolio",
+    "solver_portfolio_first_unsat",
     "integer_encoding",
     "timeout",
     "loop",

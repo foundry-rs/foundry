@@ -184,6 +184,9 @@ pub(crate) struct SmtLibSubprocessSolver {
     smt_build_time: Duration,
     smt_max_query_time: Duration,
     z3_session: Option<Z3Session>,
+    /// Whether a configured portfolio lets the first `unsat` win immediately instead of waiting
+    /// for every solver to finish cross-checking it.
+    portfolio_first_unsat: bool,
     /// Whether queries with nonlinear arithmetic also race the integer encoding, from
     /// `integer_encoding = "auto"` without a configured portfolio or command.
     race_int_encoding: bool,
@@ -194,8 +197,8 @@ pub(crate) struct SmtLibSubprocessSolver {
 impl SmtLibSubprocessSolver {
     /// Constructs a subprocess solver from Foundry symbolic config.
     pub(crate) fn from_config(config: &SymbolicConfig) -> Self {
-        // A configured portfolio keeps its own policy of letting already-running solvers
-        // cross-check `unsat`, so the race only joins the single configured solver.
+        // A configured portfolio keeps its own `unsat` policy, so the race only joins the single
+        // configured solver.
         let race_int_encoding = config.integer_encoding == SymbolicIntegerEncoding::Auto
             && config.solver_command.as_deref().is_none_or(str::is_empty)
             && config.solver_portfolio.is_empty();
@@ -227,6 +230,7 @@ impl SmtLibSubprocessSolver {
             smt_build_time: Duration::ZERO,
             smt_max_query_time: Duration::ZERO,
             z3_session: None,
+            portfolio_first_unsat: config.solver_portfolio_first_unsat,
             race_int_encoding,
             int_encoding_races: 0,
             int_encoding_unsat: 0,
@@ -1293,7 +1297,14 @@ impl SmtLibSubprocessSolver {
                 let timeout = timeout.filter(|timeout| *timeout > 0).map(|timeout| {
                     Duration::from_secs(timeout.into()).saturating_sub(started.elapsed())
                 });
-                run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
+                run_solver_commands(
+                    cx,
+                    &commands,
+                    &texts,
+                    timeout,
+                    validation_constraints,
+                    raced || self.portfolio_first_unsat,
+                )
             }
         };
         result.delivered.extend(capped_bytes);
@@ -1947,11 +1958,10 @@ impl SolverRunSummary {
 /// Runs one or more solver commands, each on its query in `texts`, and returns the first decisive
 /// SMT-LIB response.
 ///
-/// A `sat` wins at once, after validating its model when `model_constraints` is set. With
-/// `first_unsat` (as in the integer encoding race), an `unsat` wins at once unless an invalid `sat`
-/// model was already seen. Otherwise, an `unsat` stops launching pending staged solvers while
-/// letting any already-running solver finish and cross-check it with a valid (or disagreeing
-/// invalid) `sat`.
+/// A `sat` wins at once, after validating its model when `model_constraints` is set. An `unsat`
+/// wins at once with `first_unsat` (in the integer encoding race or when
+/// `solver_portfolio_first_unsat` is enabled), and otherwise only after every solver finished
+/// without a winning `sat`.
 fn run_solver_commands(
     cx: &SymCx,
     commands: &[SolverCommand],
@@ -2124,13 +2134,6 @@ fn run_solver_commands(
                     } else {
                         summaries.push(summary);
                         saw_unsat = true;
-                        // Stop launching pending staged solvers after an `unsat` while letting any
-                        // already-running solver finish and cross-check it with `sat`.
-                        if !saw_invalid_sat_model {
-                            while let Some(solver) = pending.pop_front() {
-                                summaries.push(summary_for_unstarted_solver(solver));
-                            }
-                        }
                     }
                 }
                 SolverProcessOutcome::Output(output) if first_line(&output) == "unknown" => {

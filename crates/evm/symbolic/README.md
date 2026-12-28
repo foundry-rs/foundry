@@ -1135,10 +1135,12 @@ the first entry starts immediately, the second starts shortly after if the query
 is still unresolved, and later entries are treated as rescue solvers. If a solver
 finishes without a decisive result and no other solver is running, the next
 pending entry starts immediately. The first `sat` response wins after its model
-is validated for model-producing queries. An `unsat` response stops launching
-pending staged solvers while still waiting for any already-running solver to
-finish and cross-check it (so a valid `sat` still wins and an invalid `sat`
-still reports disagreement), and `unknown` results only win if no configured
+is validated for model-producing queries. By default, `unsat` responses are used
+only after all configured solvers that were needed to rule out `sat` have
+finished; setting `symbolic.solver_portfolio_first_unsat = true` opts into
+letting the first `unsat` win immediately, canceling any in-flight solvers and
+skipping pending ones (while still failing closed if an earlier solver already
+returned an invalid `sat` model). `unknown` results only win if no configured
 solver returns a decisive response.
 A nonempty `symbolic.solver_command` overrides both
 `symbolic.solver_portfolio` and `symbolic.solver`; otherwise a nonempty

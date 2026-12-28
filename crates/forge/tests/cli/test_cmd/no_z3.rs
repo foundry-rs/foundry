@@ -1681,7 +1681,7 @@ contract SymbolicUnknownNotRevertAll is Test {
 
 #[cfg(unix)]
 #[forgetest_init]
-fn symbolic_portfolio_skips_pending_on_unsat_and_crosschecks_running(prj: _, cmd: _) {
+fn symbolic_portfolio_first_unsat_opt_in_and_crosscheck(prj: _, cmd: _) {
     let write_script = |name: &str, body: &str| {
         let path = prj.root().join(name);
         std::fs::write(&path, body).unwrap();
@@ -1725,11 +1725,53 @@ contract SymbolicPortfolioUnsat {
 "#,
     );
 
-    // 1. Fast `unsat` skips launching pending staged solvers.
     let fast_unsat = write_script(
         "fast-unsat.sh",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\ncat >/dev/null\nprintf 'unsat\\n'\n",
     );
+    let valid_sat = write_script(
+        "valid-sat.sh",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+q=$(cat)
+if printf '%s' "$q" | grep -q '(get-model)'; then
+    vars=$(printf '%s\n' "$q" | sed -n 's/^(declare-fun \([^ ]*\) () (_ BitVec 256))$/\1/p')
+    v1=$(printf '%s\n' "$vars" | sed -n '1p')
+    v2=$(printf '%s\n' "$vars" | sed -n '2p')
+    printf 'sat\n(\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000003)\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000005)\n)\n' "$v1" "$v2"
+else
+    printf 'sat\n'
+fi
+"#,
+    );
+
+    // 1. Default (`solver_portfolio_first_unsat = false`): a fast `unsat` still launches the
+    // staged second solver so a valid `sat` counterexample overrides a wrong `unsat`.
+    prj.update_config(|config| {
+        config.symbolic.solver_portfolio =
+            vec![fast_unsat.display().to_string(), valid_sat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = false;
+        config.symbolic.timeout = Some(5);
+    });
+    let out = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicPortfolioUnsat",
+            "--match-test",
+            "checkSatProduct",
+        ])
+        .assert_failure()
+        .get_output()
+        .clone();
+    let res = json_test_result(&out.stdout, "checkSatProduct(uint128,uint128)");
+    assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
+    assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
+
+    // 2. Opt-in (`solver_portfolio_first_unsat = true`): fast `unsat` wins immediately and never
+    // launches pending staged solvers.
     let started_marker = prj.root().join("slow-staged.started");
     let slow_staged = write_script(
         "slow-staged.sh",
@@ -1741,8 +1783,10 @@ contract SymbolicPortfolioUnsat {
     prj.update_config(|config| {
         config.symbolic.solver_portfolio =
             vec![fast_unsat.display().to_string(), slow_staged.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
         config.symbolic.timeout = Some(2);
     });
+    cmd.forge_fuse();
     let out = cmd
         .args([
             "test",
@@ -1765,41 +1809,18 @@ contract SymbolicPortfolioUnsat {
     assert!(stderr.contains("unsat in") && stderr.contains("winner"), "{stderr}");
     assert!(stderr.contains("not-started"), "{stderr}");
 
-    // 2. When `unsat` arrives first from a staged solver while an earlier solver is already
-    // running, the running solver still finishes and overrides `unsat` with a valid `sat` model
-    // (preserving the cross-check guarantee while still skipping any further pending solver).
-    let third_marker = prj.root().join("third-staged.started");
-    let third_staged = write_script(
-        "third-staged.sh",
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\ntouch \"{}\"\ncat >/dev/null\nprintf 'unsat\\n'\n",
-            third_marker.display()
-        ),
-    );
-    let slow_valid_sat = write_script(
-        "slow-valid-sat.sh",
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then exit 0; fi
-q=$(cat)
-sleep 0.25
-if printf '%s' "$q" | grep -q '(get-model)'; then
-    vars=$(printf '%s\n' "$q" | sed -n 's/^(declare-fun \([^ ]*\) () (_ BitVec 256))$/\1/p')
-    v1=$(printf '%s\n' "$vars" | sed -n '1p')
-    v2=$(printf '%s\n' "$vars" | sed -n '2p')
-    printf 'sat\n(\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000003)\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000005)\n)\n' "$v1" "$v2"
-else
-    printf 'sat\n'
-fi
-"#,
+    // 3. Opt-in: rescue `unsat` cancels an in-flight stalled leader instead of waiting for timeout.
+    let stalled_leader = write_script(
+        "stalled-leader.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\ncat >/dev/null\nexec sleep 10\n",
     );
     prj.update_config(|config| {
-        config.symbolic.solver_portfolio = vec![
-            slow_valid_sat.display().to_string(),
-            fast_unsat.display().to_string(),
-            third_staged.display().to_string(),
-        ];
-        config.symbolic.timeout = Some(5);
+        config.symbolic.solver_portfolio =
+            vec![stalled_leader.display().to_string(), fast_unsat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
+        config.symbolic.timeout = Some(10);
     });
+    let start = Instant::now();
     cmd.forge_fuse();
     let out = cmd
         .args([
@@ -1810,25 +1831,32 @@ fi
             "--match-contract",
             "SymbolicPortfolioUnsat",
             "--match-test",
-            "checkSatProduct",
+            "checkHardProduct",
         ])
-        .assert_failure()
+        .assert_success()
         .get_output()
         .clone();
-    let res = json_test_result(&out.stdout, "checkSatProduct(uint128,uint128)");
-    assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
-    assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
-    assert!(!third_marker.exists(), "pending third solver should not start after unsat");
+    let elapsed = start.elapsed();
+    let res = json_test_result(&out.stdout, "checkHardProduct(uint128,uint128)");
+    assert_eq!(res["symbolic"]["status"], "pass", "{res}");
+    assert!(elapsed < Duration::from_secs(5), "rescue unsat took {elapsed:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cancelled in"), "{stderr}");
+    assert!(stderr.contains("unsat in") && stderr.contains("winner"), "{stderr}");
 
-    // 3. When `unsat` arrives first from a staged solver and an already-running solver then
-    // returns an invalid `sat` model, the disagreement fails closed rather than passing on `unsat`.
-    let slow_bad_model = write_script(
-        "slow-bad-model.sh",
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nq=$(cat)\nsleep 0.25\nif printf '%s' \"$q\" | grep -q '(get-model)'; then printf 'sat\\n()\\n'; else printf 'sat\\n'; fi\n",
+    // 4. Opt-in: invalid `sat` model followed by `unsat` still fails closed.
+    let bad_model = write_script(
+        "bad-model.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nq=$(cat)\nif printf '%s' \"$q\" | grep -q '(get-model)'; then printf 'sat\\n()\\n'; else printf 'sat\\n'; fi\n",
+    );
+    let model_unsat = write_script(
+        "model-unsat.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nq=$(cat)\nif printf '%s' \"$q\" | grep -q '(get-model)'; then printf 'unsat\\n'; else printf 'sat\\n'; fi\n",
     );
     prj.update_config(|config| {
         config.symbolic.solver_portfolio =
-            vec![slow_bad_model.display().to_string(), fast_unsat.display().to_string()];
+            vec![bad_model.display().to_string(), model_unsat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
         config.symbolic.timeout = Some(5);
     });
     cmd.forge_fuse();
@@ -1836,7 +1864,6 @@ fi
         .args([
             "test",
             "--symbolic",
-            "--symbolic-dump-smt",
             "--json",
             "--match-contract",
             "SymbolicPortfolioUnsat",
@@ -1856,13 +1883,13 @@ fi
         "{res}"
     );
 
-    // 4. After the leader builds a 2-win lead on fast `unsat` queries and then slows down so the
-    // second solver overtakes it twice with faster `unsat` answers, `overtaken` decays the
-    // leader's stale wins and promotes the second solver to slot #1 by query 5 so the leader is
-    // not launched again.
-    let leader_count = prj.root().join("leader-wins-then-slows.count");
-    let leader_wins_then_slows = write_script(
-        "leader-wins-then-slows.sh",
+    // 5. Opt-in: after the leader builds a 2-win lead on fast `unsat` queries and then stalls so
+    // the second solver overtakes it twice with rescue `unsat`, `overtaken` decays the leader's
+    // stale wins and promotes the second solver to slot #1 by query 5 so the leader is not
+    // launched again.
+    let leader_count = prj.root().join("leader-wins-then-stalls.count");
+    let leader_wins_then_stalls = write_script(
+        "leader-wins-then-stalls.sh",
         &format!(
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then exit 0; fi
@@ -1870,7 +1897,7 @@ printf 'x\n' >> "{count}"
 n=$(wc -l < "{count}" | tr -d ' ')
 cat >/dev/null
 if [ "$n" -gt 2 ]; then
-    sleep 0.25
+    exec sleep 10
 fi
 printf 'unsat\n'
 "#,
@@ -1879,7 +1906,8 @@ printf 'unsat\n'
     );
     prj.update_config(|config| {
         config.symbolic.solver_portfolio =
-            vec![leader_wins_then_slows.display().to_string(), fast_unsat.display().to_string()];
+            vec![leader_wins_then_stalls.display().to_string(), fast_unsat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
         config.symbolic.timeout = Some(10);
     });
     cmd.forge_fuse();
