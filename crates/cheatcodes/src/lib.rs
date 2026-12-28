@@ -44,6 +44,7 @@ mod base64;
 mod config;
 
 mod crypto;
+pub use crypto::ThreadSigners;
 
 mod version;
 
