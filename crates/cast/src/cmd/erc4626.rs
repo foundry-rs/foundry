@@ -1,11 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{
-        erc20::{ReadOpts, print_amount},
-        rpc_provider,
-        send::SendTxArgs,
-    },
+    cmd::{ReadOpts, erc20::print_amount, rpc_provider, send::SendTxArgs},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_contract::SolCallBuilder;

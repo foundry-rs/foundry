@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use crate::{
     cmd::{
-        erc20::ReadOpts,
+        ReadOpts,
         permit::{PermitKind, PermitRequest},
         resolve, rpc_provider, send,
     },

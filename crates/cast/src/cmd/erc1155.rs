@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{erc20::ReadOpts, resolve, rpc_provider, send},
+    cmd::{ReadOpts, resolve, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;

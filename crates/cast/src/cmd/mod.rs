@@ -15,6 +15,7 @@ use alloy_primitives::{Address, Bytes, map::AddressHashMap};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
 use alloy_sol_types::SolCall;
+use clap::Args;
 use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
@@ -43,6 +44,17 @@ pub(crate) fn load_cast_config_and_evm_opts(figment: Figment) -> Result<(Box<Con
 /// Loads the config for `rpc` and builds the default provider from it.
 pub(crate) fn rpc_provider(rpc: &RpcOpts) -> Result<RetryProvider> {
     get_provider(&rpc.load_config()?)
+}
+
+/// The block and RPC options of a read-only query.
+#[derive(Args, Clone, Debug)]
+pub struct ReadOpts {
+    /// The block height to query at.
+    #[arg(long, short = 'B')]
+    pub block: Option<BlockId>,
+
+    #[command(flatten)]
+    pub rpc: RpcOpts,
 }
 
 /// Resolves `accounts` in order with one provider built from `rpc`.

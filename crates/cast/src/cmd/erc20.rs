@@ -2,15 +2,14 @@ use foundry_common::fmt::format_uint_exp;
 use std::str::FromStr;
 
 use crate::{
-    cmd::{call_overrides::CallOverrideOpts, resolve, rpc_provider, send},
+    cmd::{ReadOpts, call_overrides::CallOverrideOpts, resolve, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
-use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
 use alloy_primitives::U256;
 use alloy_sol_types::sol;
-use clap::{Args, Parser};
+use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
@@ -230,17 +229,6 @@ pub enum Erc20Subcommand {
         #[command(flatten)]
         tx: TxParams,
     },
-}
-
-/// The block and RPC options of a read-only token or vault query.
-#[derive(Args, Clone, Debug)]
-pub struct ReadOpts {
-    /// The block height to query at.
-    #[arg(long, short = 'B')]
-    pub block: Option<BlockId>,
-
-    #[command(flatten)]
-    pub rpc: RpcOpts,
 }
 
 impl Erc20Subcommand {
