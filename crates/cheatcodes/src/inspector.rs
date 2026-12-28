@@ -3675,11 +3675,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return;
         }
 
-        let (hook, input) = match pending {
+        let (hook, params) = match pending {
             PendingStorageHook::Load { account, slot, hook } => {
                 let value = try_or_return!(interp.stack().peek(0));
-                let params = (account, slot, value).abi_encode_params();
-                (hook, Bytes::from([&hook.callback_selector[..], &params].concat()))
+                (hook, (account, slot, value).abi_encode_params())
             }
             PendingStorageHook::Store { account, slot, old_value, mapping, hook } => {
                 let new_value =
@@ -3689,9 +3688,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 } else {
                     (account, slot, old_value, new_value).abi_encode_params()
                 };
-                (hook, Bytes::from([&hook.callback_selector[..], &params].concat()))
+                (hook, params)
             }
         };
+        let input = Bytes::from([&hook.callback_selector[..], &params].concat());
 
         let depth = interp.message().depth.saturating_add(1);
         let gas_limit = interp.gas().remaining();

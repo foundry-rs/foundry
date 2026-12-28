@@ -243,7 +243,7 @@ impl LogCountMap {
             return false;
         }
 
-        self.map.entry(log.clone()).and_modify(|c| *c += 1).or_insert(1);
+        self.map.insert(log.clone(), 1);
 
         true
     }
