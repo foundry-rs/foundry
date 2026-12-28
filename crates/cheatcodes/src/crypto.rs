@@ -444,9 +444,9 @@ impl Cheatcode for verifyEd25519Call {
 fn create_wallet(private_key: &U256, label: Option<&str>, state: &mut CheatcodesCore) -> Result {
     let (addr, pub_key_x, pub_key_y) = with_private_key_signer(state, private_key, |wallet| {
         let addr = wallet.address();
-        let pub_key = wallet.credential().verifying_key().as_affine().to_encoded_point(false);
-        let pub_key_x = U256::from_be_bytes((*pub_key.x().unwrap()).into());
-        let pub_key_y = U256::from_be_bytes((*pub_key.y().unwrap()).into());
+        let pub_key = wallet.public_key();
+        let pub_key_x = U256::from_be_slice(&pub_key[..32]);
+        let pub_key_y = U256::from_be_slice(&pub_key[32..]);
         Ok((addr, pub_key_x, pub_key_y))
     })?;
 

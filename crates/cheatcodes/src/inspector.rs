@@ -28,7 +28,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap, HashSet},
 };
 use alloy_rpc_types::AccessList;
-use alloy_sol_types::{SolCall, SolInterface};
+use alloy_sol_types::{SolCall, SolInterface, SolValue};
 use evm2::{
     EvmTypesHost, ExecutionError, OpcodeSet,
     evm::{State, StateSnapshot},
@@ -3678,34 +3678,18 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let (hook, input) = match pending {
             PendingStorageHook::Load { account, slot, hook } => {
                 let value = try_or_return!(interp.stack().peek(0));
-                let mut input = Vec::with_capacity(4 + 32 * 3);
-                input.extend_from_slice(&hook.callback_selector);
-                input.extend_from_slice(account.into_word().as_slice());
-                input.extend_from_slice(&slot.to_be_bytes::<32>());
-                input.extend_from_slice(&value.to_be_bytes::<32>());
-                (hook, Bytes::from(input))
+                let params = (account, slot, value).abi_encode_params();
+                (hook, Bytes::from([&hook.callback_selector[..], &params].concat()))
             }
             PendingStorageHook::Store { account, slot, old_value, mapping, hook } => {
                 let new_value =
                     interp.host().state().get_storage(&account, &slot).unwrap_or_default();
-                let mut input = Vec::with_capacity(4 + 32 * 4);
-                input.extend_from_slice(&hook.callback_selector);
-                input.extend_from_slice(account.into_word().as_slice());
-                input.extend_from_slice(&slot.to_be_bytes::<32>());
-                if let Some((root, keys)) = mapping {
-                    input.extend_from_slice(root.as_slice());
-                    input.extend_from_slice(&U256::from(32 * 6).to_be_bytes::<32>());
-                    input.extend_from_slice(&old_value.to_be_bytes::<32>());
-                    input.extend_from_slice(&new_value.to_be_bytes::<32>());
-                    input.extend_from_slice(&U256::from(keys.len()).to_be_bytes::<32>());
-                    for key in keys {
-                        input.extend_from_slice(key.as_slice());
-                    }
+                let params = if let Some((root, keys)) = mapping {
+                    (account, slot, root, keys, old_value, new_value).abi_encode_params()
                 } else {
-                    input.extend_from_slice(&old_value.to_be_bytes::<32>());
-                    input.extend_from_slice(&new_value.to_be_bytes::<32>());
-                }
-                (hook, Bytes::from(input))
+                    (account, slot, old_value, new_value).abi_encode_params()
+                };
+                (hook, Bytes::from([&hook.callback_selector[..], &params].concat()))
             }
         };
 
