@@ -228,11 +228,11 @@
   "devDependencies": {
     "@types/node": "26.x",
     "@types/vscode": "1.93.0",
-    "@vscode/test-electron": "^3.1.0",
+    "@vscode/test-electron": "^4.0.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "0.28.2",
     "ovsx": "^1.5.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "vscode-languageclient": "^12.0.0"
