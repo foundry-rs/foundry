@@ -104,8 +104,7 @@ fn attach_delegation<FEN: FoundryEvmNetwork>(
 
     let auth = Authorization { address: *implementation, nonce: *nonce, chain_id };
     let signed_auth = SignedAuthorization::new_unchecked(auth, *v, (*r).into(), (*s).into());
-    write_delegation(ccx, signed_auth.clone())?;
-    ccx.state.add_delegation(signed_auth);
+    write_delegation(ccx, signed_auth)?;
     Ok(Default::default())
 }
 
@@ -120,21 +119,9 @@ fn sign_delegation<FEN: FoundryEvmNetwork>(
     attach: bool,
 ) -> Result<Vec<u8>> {
     let signer = PrivateKeySigner::from_bytes(&B256::from(private_key))?;
-    let nonce = if let Some(nonce) = nonce {
-        nonce
-    } else {
-        let account_nonce = {
-            let mut account = ccx.evm.state_mut().account(&signer.address())?;
-            account.warm();
-            account.nonce()
-        };
-        // Calculate next nonce considering existing active delegations
-        next_delegation_nonce(
-            &ccx.state.active_delegations,
-            signer.address(),
-            &ccx.state.broadcast,
-            account_nonce,
-        )
+    let nonce = match nonce {
+        Some(nonce) => nonce,
+        None => next_delegation_nonce(ccx, signer.address())?,
     };
     let chain_id = if cross_chain { U256::ZERO } else { U256::from(ccx.chain_id()) };
 
@@ -143,8 +130,7 @@ fn sign_delegation<FEN: FoundryEvmNetwork>(
     // Attach delegation.
     if attach {
         let signed_auth = SignedAuthorization::new_unchecked(auth, sig.v() as u8, sig.r(), sig.s());
-        write_delegation(ccx, signed_auth.clone())?;
-        ccx.state.add_delegation(signed_auth);
+        write_delegation(ccx, signed_auth)?;
     }
     Ok(SignedDelegation {
         v: sig.v() as u8,
@@ -156,35 +142,36 @@ fn sign_delegation<FEN: FoundryEvmNetwork>(
     .abi_encode())
 }
 
-/// Returns the next valid nonce for a delegation, considering existing active delegations.
-fn next_delegation_nonce(
-    active_delegations: &[SignedAuthorization],
+/// Returns the next valid nonce for a delegation of `authority`, considering existing active
+/// delegations.
+fn next_delegation_nonce<FEN: FoundryEvmNetwork>(
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
     authority: Address,
-    broadcast: &Option<Broadcast>,
-    account_nonce: u64,
-) -> u64 {
-    match active_delegations
+) -> Result<u64> {
+    let account_nonce = {
+        let mut account = ccx.evm.state_mut().account(&authority)?;
+        account.warm();
+        account.nonce()
+    };
+    let nonce = match ccx
+        .state
+        .active_delegations
         .iter()
         .rfind(|auth| auth.recover_authority().is_ok_and(|recovered| recovered == authority))
     {
-        Some(auth) => {
-            // Increment nonce of last recorded delegation.
-            auth.nonce() + 1
-        }
+        // Increment nonce of last recorded delegation.
+        Some(auth) => auth.nonce() + 1,
+        // First time a delegation is added for this authority: increment the nonce if the
+        // authority is the sender of the transaction.
         None => {
-            // First time a delegation is added for this authority.
-            if let Some(broadcast) = broadcast {
-                // Increment nonce if authority is the sender of transaction.
-                if broadcast.new_origin == authority {
-                    return account_nonce + 1;
-                }
-            }
-            // Return current nonce if authority is not the sender of transaction.
-            account_nonce
+            let is_sender = ccx.state.broadcast.as_ref().is_some_and(|b| b.new_origin == authority);
+            account_nonce + u64::from(is_sender)
         }
-    }
+    };
+    Ok(nonce)
 }
 
+/// Applies the delegation `auth` to its authority and records it as active.
 fn write_delegation<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     auth: SignedAuthorization,
@@ -195,26 +182,12 @@ fn write_delegation<FEN: FoundryEvmNetwork>(
          see EIP-7702: https://eips.ethereum.org/EIPS/eip-7702"
     );
     let authority = auth.recover_authority().map_err(|e| format!("{e}"))?;
-    let account_nonce = {
-        let mut account = ccx.evm.state_mut().account(&authority)?;
-        account.warm();
-        account.nonce()
-    };
-
-    let expected_nonce = next_delegation_nonce(
-        &ccx.state.active_delegations,
-        authority,
-        &ccx.state.broadcast,
-        account_nonce,
+    let expected_nonce = next_delegation_nonce(ccx, authority)?;
+    ensure!(
+        expected_nonce == auth.nonce(),
+        "invalid nonce for {authority:?}: expected {expected_nonce}, got {}",
+        auth.nonce()
     );
-
-    if expected_nonce != auth.nonce() {
-        return Err(format!(
-            "invalid nonce for {authority:?}: expected {expected_nonce}, got {}",
-            auth.nonce()
-        )
-        .into());
-    }
 
     let mut account = ccx.evm.state_mut().account(&authority)?;
     if auth.address.is_zero() {
@@ -224,6 +197,7 @@ fn write_delegation<FEN: FoundryEvmNetwork>(
     } else {
         account.set_code_slow(Bytecode::new_eip7702(*auth.address()));
     }
+    ccx.state.add_delegation(auth);
     Ok(())
 }
 
@@ -371,17 +345,6 @@ impl Wallets {
     pub fn addresses(&self) -> Vec<Address> {
         self.inner.lock().multi_wallet.available_addresses()
     }
-
-    /// Number of signers in the [MultiWallet].
-    pub fn len(&self) -> usize {
-        let mut inner = self.inner.lock();
-        inner.multi_wallet.signers().map_or(0, |signers| signers.len())
-    }
-
-    /// Whether the [MultiWallet] is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 /// Sets up broadcasting from a script using `new_origin` as the sender.
@@ -437,12 +400,7 @@ fn broadcast_key<FEN: FoundryEvmNetwork>(
     single_call: bool,
 ) -> Result {
     let wallet = super::crypto::parse_wallet(private_key)?;
-    let new_origin = wallet.address();
-
-    let result = broadcast(ccx, Some(&new_origin), single_call);
-    if result.is_ok() {
-        let wallets = ccx.state.core.wallets();
-        wallets.add_local_signer(wallet);
-    }
-    result
+    broadcast(ccx, Some(&wallet.address()), single_call)?;
+    ccx.state.core.wallets().add_local_signer(wallet);
+    Ok(Default::default())
 }

@@ -5,7 +5,7 @@ use crate::{
     Vm::*,
     json::{
         check_json_key_exists, parse_json, parse_json_coerce, parse_json_coerce_default,
-        parse_json_keys, resolve_type, split_value_key,
+        parse_json_keys, parse_json_or_string, resolve_type, split_value_key,
     },
 };
 use alloy_dyn_abi::DynSolType;
@@ -26,22 +26,14 @@ impl Cheatcode for keyExistsTomlCall {
 impl Cheatcode for parseToml_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { toml } = self;
-        parse_toml(
-            toml,
-            "$",
-            state.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok()),
-        )
+        parse_toml(toml, "$", state.struct_defs())
     }
 }
 
 impl Cheatcode for parseToml_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { toml, key } = self;
-        parse_toml(
-            toml,
-            key,
-            state.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok()),
-        )
+        parse_toml(toml, key, state.struct_defs())
     }
 }
 
@@ -109,40 +101,23 @@ impl_parse_toml!(
 impl Cheatcode for parseTomlType_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { toml, typeDescription } = self;
-        parse_toml_coerce(
-            toml,
-            "$",
-            &resolve_type(
-                typeDescription,
-                state.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok()),
-            )?,
-        )
-        .map(|v| v.abi_encode())
+        parse_toml_coerce(toml, "$", &resolve_type(typeDescription, state.struct_defs())?)
+            .map(|v| v.abi_encode())
     }
 }
 
 impl Cheatcode for parseTomlType_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { toml, key, typeDescription } = self;
-        parse_toml_coerce(
-            toml,
-            key,
-            &resolve_type(
-                typeDescription,
-                state.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok()),
-            )?,
-        )
-        .map(|v| v.abi_encode())
+        parse_toml_coerce(toml, key, &resolve_type(typeDescription, state.struct_defs())?)
+            .map(|v| v.abi_encode())
     }
 }
 
 impl Cheatcode for parseTomlTypeArrayCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { toml, key, typeDescription } = self;
-        let ty = resolve_type(
-            typeDescription,
-            state.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok()),
-        )?;
+        let ty = resolve_type(typeDescription, state.struct_defs())?;
         parse_toml_coerce(toml, key, &DynSolType::Array(Box::new(ty))).map(|v| v.abi_encode())
     }
 }
@@ -150,17 +125,14 @@ impl Cheatcode for parseTomlTypeArrayCall {
 impl Cheatcode for parseTomlKeysCall {
     fn apply_context_free(&self) -> Result {
         let Self { toml, key } = self;
-        parse_toml_keys(toml, key)
+        parse_json_keys(&toml_to_json_string(toml)?, key)
     }
 }
 
 impl Cheatcode for writeToml_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { json, path } = self;
-        let value =
-            serde_json::from_str(json).unwrap_or_else(|_| JsonValue::String(json.to_owned()));
-
-        let toml_string = format_json_to_toml(value)?;
+        let toml_string = format_json_to_toml(parse_json_or_string(json))?;
         super::fs::write_file(state, path.as_ref(), toml_string.as_bytes())
     }
 }
@@ -181,11 +153,6 @@ impl Cheatcode for writeToml_1Call {
 
         super::fs::write_file(state, path.as_ref(), document.to_string().as_bytes())
     }
-}
-
-/// Parse
-fn parse_toml_str(toml: &str) -> Result<TomlValue> {
-    toml::from_str(toml).map_err(|e| fmt_err!("failed parsing TOML: {e}"))
 }
 
 /// Parse a TOML string and return the value at the given path.
@@ -209,14 +176,9 @@ fn parse_toml_coerce_default<T: SolValue>(
     parse_json_coerce_default(&toml_to_json_string(toml)?, key, ty, default)
 }
 
-/// Parse a TOML string and return an array of all keys at the given path.
-fn parse_toml_keys(toml: &str, key: &str) -> Result {
-    parse_json_keys(&toml_to_json_string(toml)?, key)
-}
-
 /// Convert a TOML string to a JSON string.
 fn toml_to_json_string(toml: &str) -> Result<String> {
-    let toml = parse_toml_str(toml)?;
+    let toml = toml::from_str(toml).map_err(|e| fmt_err!("failed parsing TOML: {e}"))?;
     let json = toml_to_json_value(toml);
     serde_json::to_string(&json).map_err(|e| fmt_err!("failed to serialize JSON: {e}"))
 }
@@ -307,9 +269,7 @@ fn upsert_toml_value(document: &mut DocumentMut, value: &str, key: &str) -> Resu
             return Err(fmt_err!("final destination is not an object, cannot insert key."));
         };
 
-        let value =
-            serde_json::from_str(value).unwrap_or_else(|_| JsonValue::String(value.to_owned()));
-        let mut item = json_to_toml_item(value)?;
+        let mut item = json_to_toml_item(parse_json_or_string(value))?;
 
         // Replace an existing item in place: `insert` would reset the key's formatting, which holds
         // the comments above it.

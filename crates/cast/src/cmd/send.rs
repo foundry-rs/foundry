@@ -263,9 +263,8 @@ impl SendTxArgs {
             eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --unlocked");
         }
         tempo::ensure_session_not_browser(&tx.tempo, send_tx.browser.browser)?;
-        tx.tempo.ensure_browser_unsponsored(
-            send_tx.browser.browser || pre_resolved_browser.is_some(),
-        )?;
+        let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
+        tx.tempo.ensure_browser_unsponsored(browser_wallet)?;
 
         let print_sponsor_hash = tx.tempo.print_sponsor_hash;
         let sponsor_url = tx.tempo.sponsor_url.clone();
@@ -281,9 +280,7 @@ impl SendTxArgs {
 
         let blob_data = path.map(std::fs::read).transpose()?;
 
-        if let Some(data) = data {
-            sig = Some(data);
-        }
+        sig = data.or(sig);
 
         let code = if let Some(SendTxSubcommands::Create {
             code,
@@ -326,8 +323,6 @@ impl SendTxArgs {
         // The provider is not consulted for fee tokens in `--curl` mode.
         let fee_provider = (!config.eth_rpc_curl).then_some(&provider);
 
-        let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
-
         // An unsponsored sender's fee token is resolved while building the transaction, alongside
         // its nonce and fees, unless the request is only rendered as `curl`. A browser wallet
         // sends a standard EVM transaction, which pins no fee token.
@@ -346,16 +341,8 @@ impl SendTxArgs {
                     .1;
         }
 
-        // An access-key send keeps the account's first unscoped key, which an externally signed
-        // send requires. Without one, wallet preparation selects a key from the encoded call.
         let externally_signed = unlocked || browser_wallet;
-        if let Some(ak) = &access_key {
-            if externally_signed {
-                tx.tempo.key_id = Some(ak.key_id()?);
-            } else if tx.tempo.key_id.is_none() {
-                tx.tempo.key_id = ak.key_id().ok();
-            }
-        }
+        tempo::set_access_key_id(&mut tx.tempo, access_key.as_ref(), externally_signed)?;
 
         // A configurable account sender signs with its owners, and a post-quantum sender with its
         // key, which the RPC, a browser wallet or an access key cannot do.
@@ -593,8 +580,6 @@ impl SendTxArgs {
             else {
                 return Ok(());
             };
-            let wallet_provider = AlloyProviderBuilder::<_, _, N>::default();
-
             if let Some(sponsor_url) = sponsor_url {
                 // Sign locally, ask the sponsor service for a fee-payer signature, then submit the
                 // fully-sponsored tx to the regular RPC.
@@ -622,7 +607,7 @@ impl SendTxArgs {
                     from,
                 )
                 .await?;
-                let provider = wallet_provider
+                let provider = AlloyProviderBuilder::<_, _, N>::default()
                     .wallet(EthereumWallet::from(signer))
                     .connect_provider(&provider);
                 cast_send(provider, tx_request, &fee_send_opts).await?;

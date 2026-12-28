@@ -1546,6 +1546,62 @@ contract SymbolicUnknownBudget {
     assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
 }
 
+// The query is larger than a pipe holds, so writing it blocks until the solver reads it.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_write_to_unresponsive_solver(prj: _, cmd: _) {
+    let bin = prj.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let solver = bin.join("z3");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+exec sleep 30
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.timeout = Some(2);
+        config.symbolic.max_depth = 2_000_000;
+    });
+    prj.add_test(
+        "SymbolicLargeQuery.t.sol",
+        r#"
+contract SymbolicLargeQuery {
+    function checkLargeQuery(uint256 x) public pure {
+        uint256 h = 14695981039346656037;
+        unchecked {
+            for (uint256 i; i < 3000; ++i) h = (h ^ x) * 1099511628211;
+        }
+        assert(h != 1);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // The default command keeps one solver process for all queries, any other starts one for each.
+    for command in ["z3 -in -smt2", "z3 -smt2 -in"] {
+        let started = Instant::now();
+        cmd.forge_fuse().env("PATH", &path);
+        cmd.args(["test", "--symbolic", "--symbolic-solver-command", command])
+            .assert_failure()
+            .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Timeout): solver returned unknown] checkLargeQuery(uint256) ([..])
+...
+"#]]);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(15), "`{command}` ignored its timeout: {elapsed:?}");
+    }
+}
+
 // A path the solver leaves undecided makes the run incomplete for that reason, even when every
 // path it did decide reverts, or when it is the only path that skips. The solver answers
 // `unknown`, and the product of two 120-bit primes leaves the local witness search nothing to

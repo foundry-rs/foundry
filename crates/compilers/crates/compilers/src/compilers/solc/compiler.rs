@@ -14,7 +14,7 @@ use std::{
     collections::BTreeSet,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     str::FromStr,
 };
 
@@ -478,20 +478,8 @@ impl Solc {
         trace!(input=%serde_json::to_string(input).unwrap_or_else(|e| e.to_string()));
         debug!(?cmd, "compiling");
 
-        let mut child = retry_spawn(|| cmd.spawn()).map_err(self.map_io_err())?;
-        debug!("spawned");
-
-        {
-            let mut stdin = io::BufWriter::new(child.stdin.take().unwrap());
-            serde_json::to_writer(&mut stdin, input)?;
-            stdin.flush().map_err(self.map_io_err())?;
-        }
-        debug!("wrote JSON input to stdin");
-
-        let output = child.wait_with_output().map_err(self.map_io_err())?;
-        debug!(%output.status, output.stderr = ?String::from_utf8_lossy(&output.stderr), "finished");
-
-        compile_output(output)
+        let child = retry_spawn(|| cmd.spawn()).map_err(self.map_io_err())?;
+        write_standard_json(child, input, &self.solc)
     }
 
     /// Returns the SemVer [`Version`], stripping the pre-release and build metadata.
@@ -592,13 +580,12 @@ impl Solc {
 
         let source_unit = source_unit.strip_prefix("file://").unwrap_or(source_unit);
         let cwd = std::env::current_dir().map_err(|err| SolcError::io(err, "."))?;
-        let child_cwd =
-            self.base_path.as_deref().map(|path| absolute_path(&cwd, path)).unwrap_or(cwd);
+        let child_cwd = self.base_path.as_deref().map(|path| cwd.join(path)).unwrap_or(cwd);
         let mut roots = Vec::new();
         if let Some(base_path) = &self.base_path
             && SUPPORTS_BASE_PATH.matches(&self.version)
         {
-            roots.push(absolute_path(&child_cwd, base_path));
+            roots.push(child_cwd.join(base_path));
         }
         if let Some(base_path) = &self.base_path
             && SUPPORTS_BASE_PATH.matches(&self.version)
@@ -608,11 +595,11 @@ impl Solc {
                 self.include_paths
                     .iter()
                     .filter(|path| path.as_path() != base_path.as_path())
-                    .map(|path| absolute_path(&child_cwd, path)),
+                    .map(|path| child_cwd.join(path)),
             );
         }
         let mut candidates = if roots.is_empty() {
-            vec![absolute_path(&child_cwd, Path::new(source_unit))]
+            vec![child_cwd.join(source_unit)]
         } else {
             roots.into_iter().map(|root| append_source_unit(&root, source_unit)).collect()
         };
@@ -646,10 +633,6 @@ impl Solc {
 
         Ok(solc)
     }
-}
-
-fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
 }
 
 fn append_source_unit(root: &Path, source_unit: &str) -> PathBuf {
@@ -742,6 +725,28 @@ impl Solc {
 
         crate::many::CompiledMany::new(outputs)
     }
+}
+
+/// Writes `input` as JSON to the stdin of the spawned `compiler` and returns its `stdout` once it
+/// exits successfully.
+pub(crate) fn write_standard_json(
+    mut child: Child,
+    input: &impl Serialize,
+    compiler: &Path,
+) -> Result<Vec<u8>> {
+    debug!("spawned");
+
+    {
+        let mut stdin = io::BufWriter::new(child.stdin.take().unwrap());
+        serde_json::to_writer(&mut stdin, input)?;
+        stdin.flush().map_err(|err| SolcError::io(err, compiler))?;
+    }
+    debug!("wrote JSON input to stdin");
+
+    let output = child.wait_with_output().map_err(|err| SolcError::io(err, compiler))?;
+    debug!(%output.status, output.stderr = ?String::from_utf8_lossy(&output.stderr), "finished");
+
+    compile_output(output)
 }
 
 fn compile_output(output: Output) -> Result<Vec<u8>> {

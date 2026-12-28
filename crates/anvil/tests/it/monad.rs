@@ -1,6 +1,7 @@
+use crate::utils::zero_blob_sidecar;
 use alloy_consensus::{
-    Receipt, ReceiptEnvelope, SidecarBuilder, SignableTransaction, SimpleCoder, Transaction,
-    TxEip1559, TxLegacy, TxType, Typed2718, proofs::calculate_receipt_root, transaction::TxEip7702,
+    Receipt, ReceiptEnvelope, SignableTransaction, Transaction, TxEip1559, TxLegacy, TxType,
+    Typed2718, proofs::calculate_receipt_root, transaction::TxEip7702,
 };
 use alloy_eips::{
     calc_next_block_base_fee,
@@ -1810,8 +1811,6 @@ async fn monad_rejects_eip4844_blob_transactions() {
     let accounts = provider.get_accounts().await.unwrap();
     let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
     let gas_price = provider.get_gas_price().await.unwrap();
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Hello World");
-    let sidecar = sidecar.build().unwrap();
 
     let tx = TransactionRequest::default()
         .with_from(accounts[0])
@@ -1820,7 +1819,7 @@ async fn monad_rejects_eip4844_blob_transactions() {
         .with_max_fee_per_blob_gas(gas_price + 1)
         .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
         .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_blob_sidecar_4844(sidecar)
+        .with_blob_sidecar_4844(zero_blob_sidecar(1))
         .with_gas_limit(100_000)
         .with_value(U256::from(5));
     let err = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap_err().to_string();

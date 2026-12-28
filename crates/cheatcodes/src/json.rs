@@ -314,8 +314,7 @@ impl Cheatcode for serializeUintToHexCall {
 impl Cheatcode for writeJson_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { json, path } = self;
-        let json = serde_json::from_str(json).unwrap_or_else(|_| Value::String(json.to_owned()));
-        let json_string = serde_json::to_string_pretty(&json)?;
+        let json_string = serde_json::to_string_pretty(&parse_json_or_string(json))?;
         super::fs::write_file(state, path.as_ref(), json_string.as_bytes())
     }
 }
@@ -873,10 +872,7 @@ pub(super) fn upsert_json_value(data: &mut Value, value: &str, key: &str) -> Res
 
         // Upsert the new value
         if let Some(parent_obj) = current_level.as_object_mut() {
-            parent_obj.insert(
-                key_to_insert.clone(),
-                serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned())),
-            );
+            parent_obj.insert(key_to_insert.clone(), parse_json_or_string(value));
         } else {
             return Err(fmt_err!("final destination is not an object, cannot insert key."));
         }
@@ -1011,6 +1007,11 @@ fn reorder_type(ty: DynSolType, struct_defs: &StructDefinitions) -> Result<DynSo
         )),
         _ => Ok(ty),
     }
+}
+
+/// Parses `s` as JSON, or as a JSON string if it is not valid JSON.
+pub(super) fn parse_json_or_string(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_owned()))
 }
 
 #[cfg(test)]

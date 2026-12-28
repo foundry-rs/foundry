@@ -17,12 +17,12 @@ use foundry_compilers_artifacts::{
 };
 use foundry_compilers_core::{
     error::{Result, SolcError},
-    utils::{self, strip_prefix},
+    utils::{self, strip_prefix, strip_prefix_owned},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, btree_map::BTreeMap, hash_map},
+    collections::{BTreeSet, HashMap, HashSet, btree_map::BTreeMap},
     fs, mem,
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
@@ -102,8 +102,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
         let mut importers = HashMap::<PathBuf, Vec<PathBuf>>::new();
         for (importer, entry) in &self.files {
             for import in &entry.imports {
-                let import = if import.is_absolute() { import.clone() } else { root.join(import) };
-                importers.entry(import).or_default().push(importer.clone());
+                importers.entry(root.join(import)).or_default().push(importer.clone());
             }
         }
         importers
@@ -317,46 +316,28 @@ impl<S: CompilerSettings> CompilerCache<S> {
     /// Sets the `CacheEntry`'s file paths to `root` adjoined to `self.file`.
     #[instrument(skip_all)]
     pub fn join_entries(&mut self, root: &Path) -> &mut Self {
-        self.files = mem::take(&mut self.files)
-            .into_iter()
-            .map(|(path, entry)| (root.join(path), entry))
-            .collect();
-        self.native_dependencies = mem::take(&mut self.native_dependencies)
-            .into_iter()
-            .map(|(file, mut versions)| {
-                for state in versions.values_mut().flat_map(BTreeMap::values_mut) {
-                    if let NativeDependencyState::Known(dependencies) = state {
-                        *dependencies = mem::take(dependencies)
-                            .into_iter()
-                            .map(|path| root.join(path))
-                            .collect();
-                    }
-                }
-                (root.join(file), versions)
-            })
-            .collect();
-        self
+        self.map_entry_paths(|path| root.join(path))
     }
 
     /// Removes `base` from all `CacheEntry` paths
     #[instrument(skip_all)]
     pub fn strip_entries_prefix(&mut self, base: &Path) -> &mut Self {
-        self.files = mem::take(&mut self.files)
-            .into_iter()
-            .map(|(path, entry)| (path.strip_prefix(base).map(Into::into).unwrap_or(path), entry))
-            .collect();
+        self.map_entry_paths(|path| strip_prefix_owned(path, base))
+    }
+
+    /// Maps the paths of all entries and their native dependencies with `f`.
+    fn map_entry_paths(&mut self, f: impl Fn(PathBuf) -> PathBuf) -> &mut Self {
+        self.files =
+            mem::take(&mut self.files).into_iter().map(|(path, entry)| (f(path), entry)).collect();
         self.native_dependencies = mem::take(&mut self.native_dependencies)
             .into_iter()
             .map(|(file, mut versions)| {
                 for state in versions.values_mut().flat_map(BTreeMap::values_mut) {
                     if let NativeDependencyState::Known(dependencies) = state {
-                        *dependencies = mem::take(dependencies)
-                            .into_iter()
-                            .map(|path| path.strip_prefix(base).map(Into::into).unwrap_or(path))
-                            .collect();
+                        *dependencies = mem::take(dependencies).into_iter().map(&f).collect();
                     }
                 }
-                (file.strip_prefix(base).map(Into::into).unwrap_or(file), versions)
+                (f(file), versions)
             })
             .collect();
         self
@@ -572,19 +553,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
 
 impl<S> Default for CompilerCache<S> {
     fn default() -> Self {
-        Self {
-            format: ETHERS_FORMAT_VERSION.to_string(),
-            builds: Default::default(),
-            files: Default::default(),
-            paths: Default::default(),
-            profiles: Default::default(),
-            preprocessed: false,
-            preprocessor_version: 0,
-            preprocessor_source_units: Default::default(),
-            remappings: Default::default(),
-            mocks: Default::default(),
-            native_dependencies: Default::default(),
-        }
+        Self::new(ETHERS_FORMAT_VERSION.to_string(), Default::default(), false)
     }
 }
 
@@ -858,14 +827,7 @@ pub struct GroupedSources {
 impl GroupedSources {
     /// Inserts provided source and version into the collection.
     pub fn insert(&mut self, file: PathBuf, version: Version) {
-        match self.inner.entry(file) {
-            hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().insert(version);
-            }
-            hash_map::Entry::Vacant(entry) => {
-                entry.insert(HashSet::from([version]));
-            }
-        }
+        self.inner.entry(file).or_default().insert(version);
     }
 
     /// Returns true if the file was included with the given version.
@@ -982,20 +944,16 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         interface_repr_hashes: &'a mut HashMap<PathBuf, String>,
     ) -> &'a str {
         interface_repr_hashes.entry(file.to_path_buf()).or_insert_with(|| {
-            if let Some(compiler) = parser.solar_compiler()
-                && let Some(hash) = interface_repr_hash_compiler(compiler, file)
-            {
-                return hash;
-            }
-
-            if let Some(hash) = interface_repr_hash(&source.content, file) {
-                return hash;
-            }
-
-            content_hashes
-                .entry(file.to_path_buf())
-                .or_insert_with(|| source.content_hash())
-                .clone()
+            parser
+                .solar_compiler()
+                .and_then(|compiler| interface_repr_hash_compiler(compiler, file))
+                .or_else(|| interface_repr_hash(&source.content, file))
+                .unwrap_or_else(|| {
+                    content_hashes
+                        .entry(file.to_path_buf())
+                        .or_insert_with(|| source.content_hash())
+                        .clone()
+                })
         })
     }
 
@@ -1157,13 +1115,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 self.cache
                     .preprocessor_source_units
                     .iter()
-                    .map(|file| {
-                        if file.is_absolute() {
-                            file.clone()
-                        } else {
-                            self.project.root().join(file)
-                        }
-                    })
+                    .map(|file| self.project.root().join(file))
                     .filter(|file| !files.contains(file)),
             );
         }
@@ -1518,14 +1470,9 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                         .eq(cache.remappings.iter().map(ToString::to_string))
                 {
                     let previous_source_units = cache.preprocessor_source_units.clone();
-                    cache.preprocessor_source_units.retain(|path| {
-                        let path = if path.is_absolute() {
-                            path.clone()
-                        } else {
-                            project.paths.root.join(path)
-                        };
-                        path.exists()
-                    });
+                    cache
+                        .preprocessor_source_units
+                        .retain(|path| project.paths.root.join(path).exists());
                     cache.preprocessor_source_units.extend(current_source_units.iter().cloned());
                     // Unchanged project paths and preprocessor policy. The source-unit context
                     // changed only if the preprocessor can produce different output for it.

@@ -13,7 +13,7 @@ use alloy_primitives::{
 };
 use evm2::{
     bytecode::Bytecode,
-    evm::{AccountChanges, AccountInfo, CacheDB},
+    evm::{AccountChanges, AccountInfo, CacheDB, DbResult},
 };
 use foundry_common::{
     ignore_metadata_hash,
@@ -159,7 +159,8 @@ impl FuzzState {
     /// state according to the given [FuzzDictionaryConfig].
     ///
     /// `state_changes` are the call's [`AccountChanges`], as returned by
-    /// `ExecutedTx::account_changes` or `PendingState::account_changes`.
+    /// `ExecutedTx::account_changes` or `PendingState::account_changes`. They hold only new code,
+    /// so `load_code` returns the code that a loaded contract had before, by its hash.
     #[allow(clippy::too_many_arguments)]
     pub fn collect_values_from_call<'a>(
         &self,
@@ -168,6 +169,7 @@ impl FuzzState {
         result: &Bytes,
         logs: &[Log],
         state_changes: impl IntoIterator<Item = AccountChanges<'a>>,
+        load_code: impl Fn(B256) -> DbResult<Bytecode>,
         run_depth: u32,
     ) {
         let mut state_changes = state_changes.into_iter().peekable();
@@ -189,7 +191,7 @@ impl FuzzState {
         if !result.is_empty() {
             dict.insert_result_values(target_function, result, run_depth);
         }
-        dict.insert_new_state_values(state_changes, &targets);
+        dict.insert_new_state_values(state_changes, load_code, &targets);
     }
 
     /// Collects the decoded result of a view call into the fuzz dictionary.
@@ -399,8 +401,9 @@ impl FuzzDictionary {
             self.insert_address_sample(address);
             // Insert push bytes. The cache stores code separately, keyed by code hash.
             if let Some(Some(info)) = cache.accounts.get(&address) {
-                let code = info.code.as_ref().or_else(|| cache.contracts.get(&info.code_hash));
-                self.insert_push_bytes_values(&address, info, code);
+                self.insert_push_bytes_values(&address, info, || {
+                    info.code.as_ref().or_else(|| cache.contracts.get(&info.code_hash)).cloned()
+                });
             }
             // Insert storage values.
             if self.config.include_storage
@@ -539,6 +542,7 @@ impl FuzzDictionary {
     fn insert_new_state_values<'a>(
         &mut self,
         state_changes: impl IntoIterator<Item = AccountChanges<'a>>,
+        load_code: impl Fn(B256) -> DbResult<Bytecode>,
         targets: &TargetedContracts,
     ) {
         // Sort accounts before inserting to ensure deterministic dictionary.
@@ -555,8 +559,12 @@ impl FuzzDictionary {
             self.insert_address_sample(*address);
             // Insert push bytes.
             if let Some(info) = changes.current {
-                let code = changes.code.map(|(_, code)| code).or(info.code.as_ref());
-                self.insert_push_bytes_values(address, info, code);
+                self.insert_push_bytes_values(address, info, || match changes.code {
+                    Some((_, code)) => Some(code.clone()),
+                    None => load_code(info.code_hash)
+                        .inspect_err(|error| warn!(%address, %error, "failed to load code"))
+                        .ok(),
+                });
             }
             // Insert storage values.
             let storage = &changes.storage.slots;
@@ -617,26 +625,24 @@ impl FuzzDictionary {
     }
 
     /// Insert values from push bytes into fuzz dictionary.
-    /// Values are collected only once for a given bytecode.
+    /// Values are collected only once for a given bytecode, and `code` is not called again for it.
     /// If values are newly collected then they are removed at the end of current run.
     fn insert_push_bytes_values(
         &mut self,
         address: &Address,
         account_info: &AccountInfo,
-        code: Option<&Bytecode>,
+        code: impl FnOnce() -> Option<Bytecode>,
     ) {
-        if !self.config.include_push_bytes {
+        if !self.config.include_push_bytes || account_info.is_empty_code_hash() {
             return;
         }
 
-        let Some(code) = code else {
-            return;
-        };
         self.insert_address(*address);
-        if self.values_full() {
+        if self.values_full() || self.push_bytecode_hashes.contains(&account_info.code_hash) {
             return;
         }
-        if self.push_bytecode_hashes.insert(account_info.code_hash) {
+        if let Some(code) = code() {
+            self.push_bytecode_hashes.insert(account_info.code_hash);
             self.collect_push_bytes(ignore_metadata_hash(code.original_byte_slice()));
         }
     }
@@ -1065,18 +1071,14 @@ mod tests {
         let mut dictionary = FuzzDictionary::default();
         let account = account_with_code(&[0x60, 0x01]);
 
-        dictionary.insert_push_bytes_values(
-            &Address::repeat_byte(0x11),
-            &account,
-            account.code.as_ref(),
-        );
+        dictionary.insert_push_bytes_values(&Address::repeat_byte(0x11), &account, || {
+            account.code.clone()
+        });
         let hits_after_first_scan = dictionary.hits;
 
-        dictionary.insert_push_bytes_values(
-            &Address::repeat_byte(0x22),
-            &account,
-            account.code.as_ref(),
-        );
+        dictionary.insert_push_bytes_values(&Address::repeat_byte(0x22), &account, || {
+            account.code.clone()
+        });
 
         assert_eq!(dictionary.push_bytecode_hashes.len(), 1);
         assert_eq!(dictionary.addresses.len(), 2);
@@ -1089,7 +1091,7 @@ mod tests {
         let address = Address::repeat_byte(0x22);
 
         for account in [account_with_code(&[0x60, 0x01]), account_with_code(&[0x60, 0x04])] {
-            dictionary.insert_push_bytes_values(&address, &account, account.code.as_ref());
+            dictionary.insert_push_bytes_values(&address, &account, || account.code.clone());
         }
 
         assert_eq!(dictionary.addresses.len(), 1);
@@ -1104,13 +1106,13 @@ mod tests {
         let address = Address::repeat_byte(0x33);
         let account_without_code = AccountInfo { code: None, ..Default::default() };
 
-        dictionary.insert_push_bytes_values(&address, &account_without_code, None);
+        dictionary.insert_push_bytes_values(&address, &account_without_code, || None);
 
         assert!(!dictionary.addresses.contains(&address));
         assert_eq!(dictionary.push_bytecode_hashes.len(), 0);
 
         let account = account_with_code(&[0x60, 0x04]);
-        dictionary.insert_push_bytes_values(&address, &account, account.code.as_ref());
+        dictionary.insert_push_bytes_values(&address, &account, || account.code.clone());
 
         assert!(dictionary.addresses.contains(&address));
         assert_eq!(dictionary.push_bytecode_hashes.len(), 1);
@@ -1125,21 +1127,17 @@ mod tests {
         dictionary.db_push_bytecode_hashes = dictionary.push_bytecode_hashes.len();
 
         let account = account_with_code(&[0x60, 0x01]);
-        dictionary.insert_push_bytes_values(
-            &Address::repeat_byte(0x11),
-            &account,
-            account.code.as_ref(),
-        );
+        dictionary.insert_push_bytes_values(&Address::repeat_byte(0x11), &account, || {
+            account.code.clone()
+        });
         assert_eq!(dictionary.push_bytecode_hashes.len(), 1);
 
         dictionary.revert();
         assert_eq!(dictionary.push_bytecode_hashes.len(), 0);
 
-        dictionary.insert_push_bytes_values(
-            &Address::repeat_byte(0x22),
-            &account,
-            account.code.as_ref(),
-        );
+        dictionary.insert_push_bytes_values(&Address::repeat_byte(0x22), &account, || {
+            account.code.clone()
+        });
         assert_eq!(dictionary.push_bytecode_hashes.len(), 1);
         assert!(dictionary.state_values.contains(&B256::with_last_byte(1)));
     }
@@ -1235,11 +1233,21 @@ mod tests {
     fn call_values_come_from_loaded_accounts_and_storage() {
         let address = Address::repeat_byte(0x11);
         let mut state = evm2::evm::PendingState::default();
-        state.insert_account(address, None, Some(account_with_code(&[0x61, 0x01, 0x23, 0x00])));
+        let account = account_with_code(&[0x61, 0x01, 0x23, 0x00]);
+        // The changes of a loaded account hold its code only by hash.
+        let info = AccountInfo { code: None, ..account.clone() };
+        state.insert_account(address, Some(info.clone()), Some(info));
         state.insert_storage(address, U256::from(7), U256::ZERO, U256::from(0xbeef_u64));
         let mut dictionary = FuzzDictionary::default();
 
-        dictionary.insert_new_state_values(state.account_changes(), &TargetedContracts::new());
+        dictionary.insert_new_state_values(
+            state.account_changes(),
+            |code_hash| {
+                assert_eq!(code_hash, account.code_hash);
+                Ok(account.code.clone().unwrap())
+            },
+            &TargetedContracts::new(),
+        );
 
         for value in [
             address.into_word(),
@@ -1296,7 +1304,11 @@ mod tests {
         }
 
         let mut dictionary = FuzzDictionary::default();
-        dictionary.insert_new_state_values(state.account_changes(), &TargetedContracts::new());
+        dictionary.insert_new_state_values(
+            state.account_changes(),
+            |_| unreachable!(),
+            &TargetedContracts::new(),
+        );
 
         let mut expected = vec![B256::ZERO];
         for i in 1..=4 {
@@ -1318,7 +1330,11 @@ mod tests {
         }
 
         let mut dictionary = FuzzDictionary::default();
-        dictionary.insert_new_state_values(state.account_changes(), &TargetedContracts::new());
+        dictionary.insert_new_state_values(
+            state.account_changes(),
+            |_| unreachable!(),
+            &TargetedContracts::new(),
+        );
 
         let samples = dictionary.samples(&DynSolType::Address).unwrap();
         for i in 1..=3u8 {
@@ -1406,7 +1422,7 @@ mod tests {
             state.insert_storage(address, slot, U256::ZERO, value);
         }
         let mut dictionary = FuzzDictionary::default();
-        dictionary.insert_new_state_values(state.account_changes(), &targets);
+        dictionary.insert_new_state_values(state.account_changes(), |_| unreachable!(), &targets);
 
         // Lengths and their neighbours are sampled for any parameter, like other words.
         for length in [4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16] {

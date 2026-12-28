@@ -287,7 +287,7 @@ frontier_limit = 256
 solver = "z3"
 integer_encoding = "auto"
 timeout = 30
-max_depth = 10000
+max_depth = 100000
 max_paths = 1024
 invariant_depth = 10
 exploration_order = "bfs"
@@ -2547,7 +2547,7 @@ fn test_default_config(prj: _, cmd: _) {
     "solver": "z3",
     "integer_encoding": "auto",
     "timeout": 30,
-    "max_depth": 10000,
+    "max_depth": 100000,
     "max_paths": 1024,
     "invariant_depth": 10,
     "exploration_order": "bfs",
@@ -3210,7 +3210,10 @@ contract Core is Test {
 import {Test} from "./utils/Test.sol";
 
 contract Withdraw is Test {
-    function testWithdraw() public { vm.snapshotValue("Core", "withdraw", 3); }
+    function testWithdraw() public {
+        vm.skip(vm.envOr("SKIP_WITHDRAW", false));
+        vm.snapshotValue("Core", "withdraw", 3);
+    }
 }
 "#,
     );
@@ -3252,6 +3255,7 @@ test = "test/unit"
         (&[], Some(("FOUNDRY_TEST", "test/unit"))),
         (&[], Some(("DAPP_TEST", "test/unit"))),
         (&[], Some(("DAPP_TEST_TEST", "test/unit"))),
+        (&[], Some(("SKIP_WITHDRAW", "true"))),
     ] {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
         let cmd = cmd.forge_fuse().arg("test").args(args);
@@ -3329,6 +3333,35 @@ test = "test/integration"
   "unit": "1"
 }"#]]
     );
+}
+
+#[forgetest]
+fn test_gas_snapshot_conflict_across_tests(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Snapshots.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+contract Snapshots is Test {
+    function testA() public { vm.snapshotValue("Core", "deposit", 2); }
+    function testZ() public { vm.snapshotValue("Core", "deposit", 1); }
+}
+"#,
+    );
+    let error = "Error: conflicting gas snapshot [Core][deposit] across tests: 2 and 1\n";
+    cmd.args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"]).assert_success();
+    cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(error);
+    assert!(!prj.root().join("snapshots/Core.json").exists());
+
+    let baseline = r#"{"deposit":"1"}"#;
+    let path = prj.create_file("snapshots/Core.json", baseline);
+    for emit in ["--gas-snapshot-emit=true", "--gas-snapshot-emit=false"] {
+        cmd.forge_fuse()
+            .args(["test", "--gas-snapshot-check=true", emit])
+            .assert_failure()
+            .stderr_eq(error);
+        assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    }
 }
 
 #[forgetest]
@@ -3734,8 +3767,8 @@ fn test_fail_fast_config(prj: _, cmd: _) {
     }
 
     prj.update_config(|config| {
-        // Set large timeout for fuzzed tests so test campaign won't stop if fail fast not passed.
-        config.fuzz.timeout = Some(3600);
+        // Do not limit the runs of the fuzz test, so that only fail fast can stop it.
+        config.fuzz.runs = u32::MAX;
     });
     prj.add_test(
         "AnotherCounterTest.sol",

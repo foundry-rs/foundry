@@ -14,7 +14,7 @@ use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{CliAuthorizationList, EthereumOpts, TempoOpts, TransactionOpts},
     utils::{
-        self, apply_gas_estimate_multiplier, gas_cap_hardfork, parse_ether_value,
+        self, apply_gas_estimate_multiplier, estimate_gas_and_cap_hardfork, parse_ether_value,
         parse_function_args, parse_uint,
     },
 };
@@ -25,9 +25,8 @@ use foundry_common::{
     provider::{fee::fill_transaction_gas_fees, set_chain_poll_interval},
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
-        explain_fee_allowance_error, inferred_fee_token, is_tempo_hardfork_active, lane_nonce,
-        resolve_and_set_fee_token,
+        ensure_expiring_nonce_discriminator_active, explain_fee_allowance_error,
+        inferred_fee_token, is_tempo_hardfork_active, lane_nonce, resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
@@ -127,13 +126,6 @@ pub struct TxParams {
 }
 
 impl TxParams {
-    pub(crate) fn apply<N: Network>(&self, tx: &mut N::TransactionRequest, legacy: bool)
-    where
-        N::TransactionRequest: FoundryTransactionBuilder<N>,
-    {
-        self.clone().into_transaction_opts().apply::<N>(tx, legacy);
-    }
-
     /// Converts the shared compact transaction options into the full `cast send` options.
     pub(crate) fn into_transaction_opts(self) -> TransactionOpts {
         TransactionOpts {
@@ -1011,7 +1003,7 @@ where
     /// Estimate tx gas from provider call. Tries to decode custom error if execution reverted.
     ///
     /// A transaction a fee payer sponsors is estimated with the fee token `sponsor` pays with, when
-    /// known, see [`estimate_sponsored_gas`].
+    /// known, see [`estimate_gas_and_cap_hardfork`].
     async fn estimate_gas(
         provider: &P,
         request: N::TransactionRequest,
@@ -1020,22 +1012,15 @@ where
         sponsor: Option<Address>,
     ) -> Result<u64> {
         let chain_id = request.chain_id();
-        let estimated = if sponsored {
-            // The sponsored estimate reads the hardfork, which the cap reuses.
-            match estimate_sponsored_gas(provider, request.clone(), sponsor, None).await {
-                Ok((estimated, resolved)) => Ok((
-                    estimated,
-                    gas_cap_hardfork(provider, chain_id, multiplier, resolved).await,
-                )),
-                Err(err) => Err(err),
-            }
-        } else {
-            let estimate = async { provider.estimate_gas(request.clone()).await };
-            let cap_hardfork =
-                async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
-            // The hardfork only caps a successful estimate, so a failed one returns without it.
-            tokio::try_join!(estimate, cap_hardfork)
-        };
+        let estimated = estimate_gas_and_cap_hardfork(
+            provider,
+            request.clone(),
+            chain_id,
+            multiplier,
+            sponsored,
+            sponsor,
+        )
+        .await;
         let err = match estimated {
             Ok((estimated, hardfork)) => {
                 return apply_gas_estimate_multiplier(estimated, multiplier, chain_id, hardfork);

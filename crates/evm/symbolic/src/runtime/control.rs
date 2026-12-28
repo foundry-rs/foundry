@@ -31,8 +31,8 @@ pub(crate) enum CheatcodeOutcome {
     Continue(Vec<SymExpr>),
     ContinueData(SymReturnData),
     Revert(SymReturnData),
-    /// A failed assertion that may also pass: `passing` continues as a successful call, and the
-    /// current path fails the assertion, reverting with `revert` or setting the fail slot.
+    /// A call that may fail or pass: `passing` continues as a successful call, and the current path
+    /// fails, reverting with `revert` or, for an assertion, setting the fail slot.
     Fork {
         passing: Box<PathState>,
         revert: Option<SymReturnData>,
@@ -40,5 +40,4 @@ pub(crate) enum CheatcodeOutcome {
     /// A call that returns one of several values: each choice continues on its own path with its
     /// constraints. The list is never empty.
     Choices(Vec<(Vec<SymBoolExpr>, SymReturnData)>),
-    Failure,
 }

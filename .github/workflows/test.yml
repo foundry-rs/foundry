@@ -37,6 +37,7 @@ jobs:
       contents: read
     outputs:
       test-matrix: ${{ steps.gen.outputs.test-matrix }}
+      cache-week: ${{ steps.week.outputs.cache-week }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +54,9 @@ jobs:
           output=$(python3 .github/scripts/matrices.py)
           printf '::debug::test-matrix=%s\n' "$output"
           printf 'test-matrix=%s\n' "$output" >> "$GITHUB_OUTPUT"
+      - name: Get cache week
+        id: week
+        run: echo "cache-week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
 
   test:
     name: test ${{ matrix.name }}
@@ -176,9 +180,16 @@ jobs:
           "cache-target=$([System.IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $target))" >> $env:GITHUB_OUTPUT
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: runner.os != 'Windows'
+        with:
+          # Reads from Depot's cache fail since v0.22.0, see https://github.com/apache/opendal/issues/8406
+          version: v0.21.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
+          # Each lockfile change adds artifacts to the restored archive, so start over every week.
+          prefix-key: v1-rust-${{ needs.matrices.outputs.cache-week }}
+          # All cases build the same artifacts, and `external` usually finishes first.
+          save-if: ${{ contains(matrix.name, 'external') }}
           workspaces: . -> ${{ steps.windows-target.outputs.cache-target || 'target' }}
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:

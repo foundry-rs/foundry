@@ -543,13 +543,34 @@ contract SymbolicGasLeftIncomplete {
     prj.add_test(
         "SymbolicKeccakHeuristic.t.sol",
         r#"
+// No hash is assumed to be below 2^64, as the README states next to the other hash assumptions.
 contract SymbolicKeccakHeuristic {
-    // The engine treats keccak as an uninterpreted function whose output
-    // is never zero by construction, so this assertion holds symbolically.
-    // That is a modeling assumption, not a cryptographic proof — the SAFE
-    // verdict must surface as Incomplete or carry a Keccak warning.
     function checkKeccakNeverZero(uint256 x) public pure {
         assert(keccak256(abi.encodePacked(x)) != bytes32(0));
+    }
+
+    function checkKeccakNeverSmall(uint256 x) public pure {
+        uint256 hash = uint256(keccak256(abi.encode(x)));
+        assert(hash > type(uint64).max && !(hash <= 1) && 1 < hash && 2 <= hash);
+    }
+
+    // Vyper hashes the slot of a mapping before the key, so the entries of `slot 2` and of a nested
+    // mapping are equal only if the hash that names the inner mapping is 2.
+    function checkSlotBeforeKey(address owner, address spender, uint256 value) public {
+        bytes32 inner = keccak256(abi.encode(uint256(3), owner));
+        bytes32 nested = keccak256(abi.encode(inner, spender));
+        bytes32 other = keccak256(abi.encode(uint256(2), spender));
+        uint256 loaded;
+        assembly {
+            sstore(other, 1)
+            sstore(nested, value)
+            loaded := sload(other)
+        }
+        assert(loaded == 1);
+    }
+
+    function checkLargerConstantIsIncomplete(uint256 x) public pure {
+        assert(uint256(keccak256(abi.encode(x))) != 1 << 64);
     }
 }
 "#,
@@ -639,9 +660,12 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasGuardedBranch(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#,
-            r#"Ran 1 test for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkKeccakNeverZero(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+            r#"Ran 4 tests for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
+[PASS] checkKeccakNeverSmall(uint256) ([METRICS])
+[PASS] checkKeccakNeverZero(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkLargerConstantIsIncomplete(uint256) ([METRICS])
+[PASS] checkSlotBeforeKey(address,address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 "#,
             r#"Ran 1 test for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOtherPathFails(string,uint256) ([METRICS])
@@ -727,6 +751,11 @@ contract SymbolicAmsterdamOpcodes is Test {
     address constant INVALID_IMMEDIATE = address(0x5000);
     // PUSH1 4; JUMP; DUPN; JUMPDEST; STOP. The JUMPDEST is the DUPN immediate.
     address constant JUMP_INTO_IMMEDIATE = address(0x6000);
+    // The same programs as above with one stack item less than the opcode needs, or just enough.
+    address constant SHORT_DUPN = address(0x7000);
+    address constant SHORT_SWAPN = address(0x7001);
+    address constant SHORT_EXCHANGE = address(0x7002);
+    address constant ENOUGH_FOR_EXCHANGE = address(0x7003);
 
     function setUp() public {
         vm.etch(SLOTNUM, hex"4b5f5260205ff3");
@@ -735,6 +764,14 @@ contract SymbolicAmsterdamOpcodes is Test {
         vm.etch(EXCHANGE, hex"5f355f5fe88e505f5260205ff3");
         vm.etch(INVALID_IMMEDIATE, hex"5f5fe65b00");
         vm.etch(JUMP_INTO_IMMEDIATE, hex"600456e65b00");
+        // PUSH0 x16; DUPN 17; STOP.
+        vm.etch(SHORT_DUPN, hex"5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5fe68000");
+        // PUSH0 x17; SWAPN 17; STOP.
+        vm.etch(SHORT_SWAPN, hex"5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5fe78000");
+        // PUSH0 x2; EXCHANGE 1 2; STOP.
+        vm.etch(SHORT_EXCHANGE, hex"5f5fe88e00");
+        // PUSH0 x3; EXCHANGE 1 2; STOP.
+        vm.etch(ENOUGH_FOR_EXCHANGE, hex"5f5f5fe88e00");
     }
 
     function read(address target, uint256 x) internal returns (uint256) {
@@ -771,6 +808,17 @@ contract SymbolicAmsterdamOpcodes is Test {
         (bool ok,) = INVALID_IMMEDIATE.call("");
         assertFalse(ok);
         (ok,) = JUMP_INTO_IMMEDIATE.call("");
+        assertTrue(ok);
+    }
+
+    function checkStackUnderflowHaltsTheFrame(uint256) public {
+        (bool ok,) = SHORT_DUPN.call("");
+        assertFalse(ok);
+        (ok,) = SHORT_SWAPN.call("");
+        assertFalse(ok);
+        (ok,) = SHORT_EXCHANGE.call("");
+        assertFalse(ok);
+        (ok,) = ENOUGH_FOR_EXCHANGE.call("");
         assertTrue(ok);
     }
 
@@ -821,18 +869,19 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
         "amsterdam",
         "--experimental",
         "--match-test",
-        "checkSlotNumber|checkRollSlotTruncatesHighBits|checkStackOpcodes|checkDupnFindsCounterexample|checkImmediateEncoding",
+        "checkSlotNumber|checkRollSlotTruncatesHighBits|checkStackOpcodes|checkDupnFindsCounterexample|checkImmediateEncoding|checkStackUnderflow",
     ]))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicAmsterdamOpcodes.t.sol:SymbolicAmsterdamOpcodes
+Ran 6 tests for test/SymbolicAmsterdamOpcodes.t.sol:SymbolicAmsterdamOpcodes
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDupnFindsCounterexample(uint256) ([METRICS])
 [PASS] checkImmediateEncoding(uint256) ([METRICS])
 [PASS] checkRollSlotTruncatesHighBits(uint256) ([METRICS])
 [PASS] checkSlotNumber(uint64) ([METRICS])
 [PASS] checkStackOpcodes(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkStackUnderflowHaltsTheFrame(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
@@ -860,6 +909,9 @@ fn symbolic_keccak_nested_preimage_hash_constraints_stay_coupled(prj: _, cmd: _)
         "SymbolicNestedPreimageCoupling.t.sol",
         r#"
 contract SymbolicNestedPreimageCoupling {
+    // Hashes are assumed never to be smaller.
+    uint256 constant MIN = 1 << 64;
+
     uint256 slot;
 
     function checkNestedPreimageCoupling(uint256 x, uint256 y) external {
@@ -869,9 +921,9 @@ contract SymbolicNestedPreimageCoupling {
         uint256 kh = uint256(keccak256(abi.encode(h))) ^ 1;
         uint256 ky = uint256(keccak256(abi.encode(y))) ^ 1;
         uint256 kz = uint256(keccak256(abi.encode(y ^ 1))) ^ 1;
-        if (h < 2) {
+        if (h >= MIN && h < MIN + 2) {
             slot = 1;
-            if (y < 2) {
+            if (y >= MIN && y < MIN + 2) {
                 slot = 2;
                 if (kh != ky) {
                     slot = 3;
@@ -931,15 +983,15 @@ contract SymbolicNestedPreimageCoupling {
 
     function checkConstPreimageCoupling(uint256 x, uint256 y) external pure {
         uint256 h = uint256(keccak256(abi.encode(x, x)));
-        require(h == 5);
-        require(y == 5);
+        require(h == MIN + 5);
+        require(y == MIN + 5);
         assert((uint256(keccak256(abi.encode(h))) & 1) == (uint256(keccak256(abi.encode(y))) & 1));
     }
 
     function checkConstPreimageSeparateBranches(uint256 x, uint256 y) external pure {
         uint256 h = uint256(keccak256(abi.encode(x, x)));
-        require(h == 5);
-        require(y == 5);
+        require(h == MIN + 5);
+        require(y == MIN + 5);
         if ((uint256(keccak256(abi.encode(h))) & 1) == 0) {
             if ((uint256(keccak256(abi.encode(y))) & 1) == 1) {
                 assert(false);
@@ -1094,6 +1146,31 @@ contract SymbolicLengthKeccak {
         require(len <= 32);
         (uint256 a, uint256 b) = sums(x, y);
         assert(hash(a, len) ^ hash(~a, len) == hash(b, len) ^ hash(~b, len));
+    }
+
+    // Always 0. The first few pairs that a query compares do not include all with equal inputs.
+    function zero(uint256 len, uint256 x, uint256 y) internal pure returns (uint16 h) {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        for (uint256 i = 0; i < 4; ++i) {
+            h ^= hash(a ^ i, len) ^ hash(b ^ i, len);
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 30
+    function checkEqualInputsInFourPairs(uint256 len, uint256 x, uint256 y) external pure {
+        assert(zero(len, x, y) == 0);
+    }
+
+    // Always panics. The other selector, of a cheatcode error, is a failure too, but no input
+    // makes the hashes differ.
+    function checkFindsPanicWithEqualInputs(uint256 len, uint256 x, uint256 y) external pure {
+        uint256 selector = zero(len, x, y) == 0 ? 0x4e487b71 : 0xeeaa9e6f;
+        assembly {
+            mstore(0, shl(224, selector))
+            mstore(4, 1)
+            revert(0, 36)
+        }
     }
 
     function checkEqualInputsOf128Bytes(uint256 len, uint256 x, uint256 y) external pure {
@@ -1265,12 +1342,13 @@ contract SymbolicLengthKeccakUndecided is HardHashes {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 15 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
+Ran 17 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkBeyond128BytesIsIncomplete(uint256,uint256,uint256) ([METRICS])
 [PASS] checkBytesPastTheLengthAreIgnored(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEmptyInputs(uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsInFourPairs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsInTwoPairs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsOf128Bytes(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualLengths(uint256,uint256) ([METRICS])
@@ -1280,8 +1358,9 @@ Ran 15 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentConstantLength(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLastByte(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLength(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsPanicWithEqualInputs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkManyHashesBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
-Suite result: FAILED. 9 passed; 6 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
     }

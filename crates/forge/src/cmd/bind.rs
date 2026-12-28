@@ -486,6 +486,7 @@ impl BindArgs {
             self.module,
             self.alloy_version.clone(),
             self.alloy_rev.clone(),
+            !self.skip_extra_derives,
         )?;
         sh_status!("OK.")?;
         Ok(())

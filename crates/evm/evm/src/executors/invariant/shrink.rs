@@ -207,6 +207,7 @@ impl<K: Eq + Hash> ShrinkCandidateKeys<K> {
 }
 
 /// Options controlling how `check_sequence` evaluates a candidate call sequence.
+#[derive(Clone, Copy)]
 pub struct CheckSequenceOptions<'a> {
     pub accumulate_warp_roll: bool,
     pub fail_on_revert: bool,
@@ -241,6 +242,43 @@ pub struct CheckSequenceOutcome {
     pub raw_failure: Option<RawFailure>,
     /// Value-independent identity of the failing call, see [`RawCallResult::failure_identity`].
     pub failure_identity: Option<B256>,
+}
+
+impl CheckSequenceOutcome {
+    /// Outcome of a replay that passed after the calls counted in `counters`.
+    const fn passed(counters: &ReplayCounters, replayed_entirely: bool) -> Self {
+        Self {
+            success: true,
+            replayed_entirely,
+            reason: None,
+            calls_count: counters.calls_executed,
+            reverts: counters.reverts,
+            failure_site: None,
+            sequence_assertion_failure: false,
+            sequence_reverter: None,
+            raw_failure: None,
+            failure_identity: None,
+        }
+    }
+
+    /// Outcome of a replay that failed at `site` with `call_result`, whose failure `reason`
+    /// explains.
+    fn failed<FEN: FoundryEvmNetwork>(
+        counters: &ReplayCounters,
+        replayed_entirely: bool,
+        site: CheckSequenceFailureSite,
+        call_result: RawCallResult<FEN>,
+        reason: impl FnOnce(RawCallResult<FEN>) -> Option<String>,
+    ) -> Self {
+        Self {
+            success: false,
+            failure_site: Some(site),
+            raw_failure: call_result.raw_failure(),
+            failure_identity: call_result.failure_identity,
+            reason: reason(call_result),
+            ..Self::passed(counters, replayed_entirely)
+        }
+    }
 }
 
 pub struct ShrunkSequence {
@@ -583,6 +621,13 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
     }
 
     let accumulate_warp_roll = config.has_delay();
+    let options = CheckSequenceOptions {
+        accumulate_warp_roll,
+        fail_on_revert: config.fail_on_revert,
+        expect_assertion_failure,
+        call_after_invariant: invariant_contract.call_after_invariant,
+        rd,
+    };
     let mut sequence = Vec::with_capacity(calls.len());
     let mut last_result = None;
     let mut last_result_matches_shrinker = true;
@@ -590,13 +635,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
         &candidates,
         calls,
         CheckSequencePolicy {
-            options: CheckSequenceOptions {
-                accumulate_warp_roll,
-                fail_on_revert: config.fail_on_revert,
-                expect_assertion_failure,
-                call_after_invariant: invariant_contract.call_after_invariant,
-                rd,
-            },
+            options,
             test_address: target_address,
             calldata: calldata.clone(),
             identify: None,
@@ -643,13 +682,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
             &(0..shrunk.len()).collect::<Vec<_>>(),
             target_address,
             calldata,
-            CheckSequenceOptions {
-                accumulate_warp_roll: false,
-                fail_on_revert: config.fail_on_revert,
-                expect_assertion_failure,
-                call_after_invariant: invariant_contract.call_after_invariant,
-                rd,
-            },
+            CheckSequenceOptions { accumulate_warp_roll: false, ..options },
         ) {
             Ok(result) => Some(result),
             Err(err) => {
@@ -1032,58 +1065,28 @@ impl<FEN: FoundryEvmNetwork> ReplayPolicy<FEN> for CheckSequencePolicy<'_> {
             counters.reverts += 1;
         }
         if did_fail_on_assert(&call_result, &call_result.state_changeset) {
-            let call = &calls[idx];
-            let target = call.call_details.target;
-            let selector = selector_from_calldata(&call.call_details.calldata);
-            let fingerprint =
-                handler_edge_fingerprint(snapshot_edge_fingerprint(&call_result), target, selector);
-            let sequence_reverter = call_result.reverter.or(Some(target));
-            let site = CheckSequenceFailureSite::SequenceCall { target, selector, fingerprint };
-            let (raw_failure, failure_identity) =
-                (call_result.raw_failure(), call_result.failure_identity);
+            let target = calls[idx].call_details.target;
+            let site = sequence_call_site(target, &calls[idx], &call_result);
             return Some(CheckSequenceOutcome {
-                success: false,
-                replayed_entirely: false,
-                reason: assertion_failure_reason(call_result, options.rd),
-                calls_count: counters.calls_executed,
-                reverts: counters.reverts,
-                failure_site: Some(site),
                 sequence_assertion_failure: true,
-                sequence_reverter,
-                raw_failure,
-                failure_identity,
+                sequence_reverter: call_result.reverter.or(Some(target)),
+                ..CheckSequenceOutcome::failed(counters, false, site, call_result, |call_result| {
+                    assertion_failure_reason(call_result, options.rd)
+                })
             });
         }
         if call_result.reverted && options.fail_on_revert {
             if options.expect_assertion_failure {
-                return Some(CheckSequenceOutcome {
-                    success: true,
-                    replayed_entirely: false,
-                    reason: None,
-                    calls_count: counters.calls_executed,
-                    reverts: counters.reverts,
-                    failure_site: None,
-                    sequence_assertion_failure: false,
-                    sequence_reverter: None,
-                    raw_failure: None,
-                    failure_identity: None,
-                });
+                return Some(CheckSequenceOutcome::passed(counters, false));
             }
             let site = sequence_call_failure_site(&calls[idx], &call_result);
-            let (raw_failure, failure_identity) =
-                (call_result.raw_failure(), call_result.failure_identity);
-            return Some(CheckSequenceOutcome {
-                success: false,
-                replayed_entirely: false,
-                reason: call_failure_reason(call_result, options.rd),
-                calls_count: counters.calls_executed,
-                reverts: counters.reverts,
-                failure_site: Some(site),
-                sequence_assertion_failure: false,
-                sequence_reverter: None,
-                raw_failure,
-                failure_identity,
-            });
+            return Some(CheckSequenceOutcome::failed(
+                counters,
+                false,
+                site,
+                call_result,
+                |call_result| call_failure_reason(call_result, options.rd),
+            ));
         }
         None
     }
@@ -1126,19 +1129,6 @@ fn finish_sequence_check<FEN: FoundryEvmNetwork>(
     options: &CheckSequenceOptions<'_>,
     counters: &ReplayCounters,
 ) -> eyre::Result<CheckSequenceOutcome> {
-    let outcome =
-        |success, reason, failure_site, raw_failure, failure_identity| CheckSequenceOutcome {
-            success,
-            replayed_entirely: true,
-            reason,
-            calls_count: counters.calls_executed,
-            reverts: counters.reverts,
-            failure_site,
-            sequence_assertion_failure: false,
-            sequence_reverter: None,
-            raw_failure,
-            failure_identity,
-        };
     let handle_terminal_failure =
         |call_result: RawCallResult<FEN>, site_kind: TerminalFailureSite| {
             let should_ignore_failure = options.expect_assertion_failure
@@ -1146,32 +1136,28 @@ fn finish_sequence_check<FEN: FoundryEvmNetwork>(
                 && !did_fail_on_assert(&call_result, &call_result.state_changeset);
 
             if should_ignore_failure {
-                return outcome(true, None, None, None, None);
+                return CheckSequenceOutcome::passed(counters, true);
             }
 
             let site = terminal_failure_site(site_kind, test_address, &calldata, &call_result);
-            let (raw_failure, failure_identity) =
-                (call_result.raw_failure(), call_result.failure_identity);
-            // Terminal calls follow the live rule: a revert after a caught assertion wins.
-            let reason = call_failure_reason(call_result, options.rd).or_else(|| {
-                options.expect_assertion_failure.then(|| "assertion failed".to_string())
-            });
-
-            outcome(false, reason, Some(site), raw_failure, failure_identity)
+            CheckSequenceOutcome::failed(counters, true, site, call_result, |call_result| {
+                // Terminal calls follow the live rule: a revert after a caught assertion wins.
+                call_failure_reason(call_result, options.rd).or_else(|| {
+                    options.expect_assertion_failure.then(|| "assertion failed".to_string())
+                })
+            })
         };
 
-    let (invariant_result, mut success) =
+    let (invariant_result, success) =
         call_invariant_function(executor, test_address, calldata.clone())?;
     if !success {
         return Ok(handle_terminal_failure(invariant_result, TerminalFailureSite::Invariant));
     }
 
-    // Check after invariant result if invariant is success and `afterInvariant` function is
-    // declared.
-    if success && options.call_after_invariant {
-        let (after_invariant_result, after_invariant_success) =
+    // Check the `afterInvariant` function if it is declared.
+    if options.call_after_invariant {
+        let (after_invariant_result, success) =
             call_after_invariant_function(executor, test_address)?;
-        success = after_invariant_success;
         if !success {
             return Ok(handle_terminal_failure(
                 after_invariant_result,
@@ -1180,7 +1166,7 @@ fn finish_sequence_check<FEN: FoundryEvmNetwork>(
         }
     }
 
-    Ok(outcome(success, None, None, None, None))
+    Ok(CheckSequenceOutcome::passed(counters, true))
 }
 
 #[derive(Clone, Copy)]
@@ -1194,6 +1180,15 @@ pub(super) fn sequence_call_failure_site<FEN: FoundryEvmNetwork>(
     call_result: &RawCallResult<FEN>,
 ) -> CheckSequenceFailureSite {
     let target = call_result.reverter.unwrap_or(call.call_details.target);
+    sequence_call_site(target, call, call_result)
+}
+
+/// Failure site of the sequence `call`, attributed to `target`.
+fn sequence_call_site<FEN: FoundryEvmNetwork>(
+    target: Address,
+    call: &BasicTxDetails,
+    call_result: &RawCallResult<FEN>,
+) -> CheckSequenceFailureSite {
     let selector = selector_from_calldata(&call.call_details.calldata);
     let fingerprint =
         handler_edge_fingerprint(snapshot_edge_fingerprint(call_result), target, selector);

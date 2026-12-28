@@ -161,7 +161,47 @@ async fn get_block_receipts_assigns_log_indices() {
             .gas_limit(30_000);
         hashes.push(api.send_transaction(WithOtherFields::new(transaction)).await.unwrap());
     }
+
+    // The timestamp of a pending block follows the wall clock and is part of its hash. A fixed
+    // timestamp keeps the pending reads below equal.
+    let latest = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let timestamp = latest.header.timestamp + 1_000;
+    api.evm_set_next_block_timestamp(timestamp).unwrap();
+
+    // A range that ends at `pending` reports the logs of the pending block, as its receipts do.
+    let pending = BlockNumberOrTag::Pending;
+    let pending_logs = api.logs(Filter::new().from_block(pending).to_block(pending)).await.unwrap();
+    let pending_receipts = api.block_receipts(BlockId::pending()).await.unwrap().unwrap();
+    let receipt_logs = pending_receipts
+        .iter()
+        .flat_map(|receipt| receipt.0.inner.inner.logs().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(pending_logs.len(), 3);
+    assert_eq!(pending_logs, receipt_logs);
+    assert_eq!(pending_logs[0].block_number, Some(1));
+    assert_eq!(
+        api.logs(Filter::new().from_block(0).to_block(pending)).await.unwrap(),
+        pending_logs
+    );
+    let one_log_filter = Filter::new().address(one_log).from_block(0).to_block(pending);
+    assert_eq!(api.logs(one_log_filter.clone()).await.unwrap(), pending_logs[..1]);
+    // A range that does not end at `pending` only covers mined blocks.
+    assert!(api.logs(Filter::new().from_block(0)).await.unwrap().is_empty());
+
     api.mine_one().await.unwrap();
+
+    // The mined part of the range comes before the pending block.
+    let mined_logs = api.logs(Filter::new().from_block(0)).await.unwrap();
+    assert_eq!(mined_logs.len(), 3);
+    api.evm_set_next_block_timestamp(timestamp + 1_000).unwrap();
+    let transaction =
+        TransactionRequest::default().from(sender).to(one_log).nonce(3).gas_limit(30_000);
+    api.send_transaction(WithOtherFields::new(transaction)).await.unwrap();
+    let logs = api.logs(Filter::new().from_block(0).to_block(pending)).await.unwrap();
+    assert_eq!(logs[..3], mined_logs);
+    assert_eq!(logs[3..], api.logs(one_log_filter.from_block(pending)).await.unwrap());
+    assert_eq!((logs.len(), logs[3].block_number, logs[3].log_index), (4, Some(2), Some(0)));
+    assert_eq!(api.logs(Filter::new().from_block(0)).await.unwrap(), mined_logs);
 
     let receipts = api.block_receipts(BlockId::latest()).await.unwrap().unwrap();
     assert_eq!(receipts.len(), 3);
@@ -261,6 +301,33 @@ async fn get_filter_changes_reorg_removed() {
     assert_eq!(logs.len(), 1);
     assert!(!logs[0].removed);
     assert_ne!(logs[0].transaction_hash, log.transaction_hash);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_filter_changes_skips_unpolled_reverted_blocks() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let (_, provider, account, contract) = deploy_storage(&handle).await;
+
+    let filter = Filter::new().address(*contract.address());
+    let filter_id: String = provider.client().request("eth_newFilter", (filter,)).await.unwrap();
+    let snapshot = api.evm_snapshot().await.unwrap();
+
+    set_value(&contract, account, "polled".to_string()).await;
+    let changes: Vec<Log> =
+        provider.client().request("eth_getFilterChanges", (filter_id.clone(),)).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    let mut polled = changes.into_iter().next().unwrap();
+    assert!(!polled.removed);
+
+    // This block is reverted before the filter sees it.
+    set_value(&contract, account, "unpolled".to_string()).await;
+    assert!(api.evm_revert(snapshot).await.unwrap());
+
+    // Only the log the filter returned comes back as removed.
+    let changes: Vec<Log> =
+        provider.client().request("eth_getFilterChanges", (filter_id,)).await.unwrap();
+    polled.removed = true;
+    assert_eq!(changes, vec![polled]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -175,17 +175,7 @@ impl Cheatcode for expectCall_0Call {
 impl Cheatcode for expectCall_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { callee, data, count } = self;
-        expect_call(
-            state,
-            callee,
-            data,
-            None,
-            ExpectedCallData {
-                count: *count,
-                call_type: ExpectedCallType::Count,
-                ..Default::default()
-            },
-        )
+        expect_call(state, callee, data, None, counted(*count))
     }
 }
 
@@ -210,12 +200,7 @@ impl Cheatcode for expectCall_3Call {
             callee,
             data,
             None,
-            ExpectedCallData {
-                value: Some(*msgValue),
-                count: *count,
-                call_type: ExpectedCallType::Count,
-                ..Default::default()
-            },
+            ExpectedCallData { value: Some(*msgValue), ..counted(*count) },
         )
     }
 }
@@ -241,13 +226,7 @@ impl Cheatcode for expectCall_5Call {
             callee,
             data,
             None,
-            ExpectedCallData {
-                value: Some(*msgValue),
-                gas: Some(*gas),
-                count: *count,
-                call_type: ExpectedCallType::Count,
-                ..Default::default()
-            },
+            ExpectedCallData { value: Some(*msgValue), gas: Some(*gas), ..counted(*count) },
         )
     }
 }
@@ -304,13 +283,7 @@ impl Cheatcode for expectCallMinGas_1Call {
             callee,
             data,
             None,
-            ExpectedCallData {
-                value: Some(*msgValue),
-                min_gas: Some(*minGas),
-                count: *count,
-                call_type: ExpectedCallType::Count,
-                ..Default::default()
-            },
+            ExpectedCallData { value: Some(*msgValue), min_gas: Some(*minGas), ..counted(*count) },
         )
     }
 }
@@ -318,14 +291,7 @@ impl Cheatcode for expectCallMinGas_1Call {
 impl Cheatcode for expectEmit_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { checkTopic1, checkTopic2, checkTopic3, checkData } = *self;
-        expect_emit(
-            ccx.state,
-            ccx.depth(),
-            [true, checkTopic1, checkTopic2, checkTopic3, checkData],
-            None,
-            false,
-            1,
-        )
+        expect_emit(ccx, [true, checkTopic1, checkTopic2, checkTopic3, checkData], None, false, 1)
     }
 }
 
@@ -333,8 +299,7 @@ impl Cheatcode for expectEmit_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { checkTopic1, checkTopic2, checkTopic3, checkData, emitter } = *self;
         expect_emit(
-            ccx.state,
-            ccx.depth(),
+            ccx,
             [true, checkTopic1, checkTopic2, checkTopic3, checkData],
             Some(emitter),
             false,
@@ -346,14 +311,14 @@ impl Cheatcode for expectEmit_1Call {
 impl Cheatcode for expectEmit_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self {} = self;
-        expect_emit(ccx.state, ccx.depth(), [true; 5], None, false, 1)
+        expect_emit(ccx, [true; 5], None, false, 1)
     }
 }
 
 impl Cheatcode for expectEmit_3Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { emitter } = *self;
-        expect_emit(ccx.state, ccx.depth(), [true; 5], Some(emitter), false, 1)
+        expect_emit(ccx, [true; 5], Some(emitter), false, 1)
     }
 }
 
@@ -361,8 +326,7 @@ impl Cheatcode for expectEmit_4Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { checkTopic1, checkTopic2, checkTopic3, checkData, count } = *self;
         expect_emit(
-            ccx.state,
-            ccx.depth(),
+            ccx,
             [true, checkTopic1, checkTopic2, checkTopic3, checkData],
             None,
             false,
@@ -375,8 +339,7 @@ impl Cheatcode for expectEmit_5Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { checkTopic1, checkTopic2, checkTopic3, checkData, emitter, count } = *self;
         expect_emit(
-            ccx.state,
-            ccx.depth(),
+            ccx,
             [true, checkTopic1, checkTopic2, checkTopic3, checkData],
             Some(emitter),
             false,
@@ -388,14 +351,14 @@ impl Cheatcode for expectEmit_5Call {
 impl Cheatcode for expectEmit_6Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { count } = *self;
-        expect_emit(ccx.state, ccx.depth(), [true; 5], None, false, count)
+        expect_emit(ccx, [true; 5], None, false, count)
     }
 }
 
 impl Cheatcode for expectEmit_7Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { emitter, count } = *self;
-        expect_emit(ccx.state, ccx.depth(), [true; 5], Some(emitter), false, count)
+        expect_emit(ccx, [true; 5], Some(emitter), false, count)
     }
 }
 
@@ -403,8 +366,7 @@ impl Cheatcode for expectEmitAnonymous_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { checkTopic0, checkTopic1, checkTopic2, checkTopic3, checkData } = *self;
         expect_emit(
-            ccx.state,
-            ccx.depth(),
+            ccx,
             [checkTopic0, checkTopic1, checkTopic2, checkTopic3, checkData],
             None,
             true,
@@ -417,8 +379,7 @@ impl Cheatcode for expectEmitAnonymous_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { checkTopic0, checkTopic1, checkTopic2, checkTopic3, checkData, emitter } = *self;
         expect_emit(
-            ccx.state,
-            ccx.depth(),
+            ccx,
             [checkTopic0, checkTopic1, checkTopic2, checkTopic3, checkData],
             Some(emitter),
             true,
@@ -430,14 +391,14 @@ impl Cheatcode for expectEmitAnonymous_1Call {
 impl Cheatcode for expectEmitAnonymous_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self {} = self;
-        expect_emit(ccx.state, ccx.depth(), [true; 5], None, true, 1)
+        expect_emit(ccx, [true; 5], None, true, 1)
     }
 }
 
 impl Cheatcode for expectEmitAnonymous_3Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { emitter } = *self;
-        expect_emit(ccx.state, ccx.depth(), [true; 5], Some(emitter), true, 1)
+        expect_emit(ccx, [true; 5], Some(emitter), true, 1)
     }
 }
 
@@ -532,150 +493,118 @@ fn expect_logo_uri_updated<FEN: FoundryEvmNetwork>(
 impl Cheatcode for expectRevert_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self {} = self;
-        expect_revert(ccx.state, None, ccx.depth(), false, false, None, 1)
+        expect_revert(ccx, None, false, false, None, 1)
     }
 }
 
 impl Cheatcode for expectRevert_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData } = self;
-        expect_revert(ccx.state, Some(revertData.as_ref()), ccx.depth(), false, false, None, 1)
+        expect_revert(ccx, Some(revertData.as_ref()), false, false, None, 1)
     }
 }
 
 impl Cheatcode for expectRevert_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData } = self;
-        expect_revert(ccx.state, Some(revertData), ccx.depth(), false, false, None, 1)
+        expect_revert(ccx, Some(revertData), false, false, None, 1)
     }
 }
 
 impl Cheatcode for expectRevert_3Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { reverter } = self;
-        expect_revert(ccx.state, None, ccx.depth(), false, false, Some(*reverter), 1)
+        expect_revert(ccx, None, false, false, Some(*reverter), 1)
     }
 }
 
 impl Cheatcode for expectRevert_4Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData, reverter } = self;
-        expect_revert(
-            ccx.state,
-            Some(revertData.as_ref()),
-            ccx.depth(),
-            false,
-            false,
-            Some(*reverter),
-            1,
-        )
+        expect_revert(ccx, Some(revertData.as_ref()), false, false, Some(*reverter), 1)
     }
 }
 
 impl Cheatcode for expectRevert_5Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData, reverter } = self;
-        expect_revert(ccx.state, Some(revertData), ccx.depth(), false, false, Some(*reverter), 1)
+        expect_revert(ccx, Some(revertData), false, false, Some(*reverter), 1)
     }
 }
 
 impl Cheatcode for expectRevert_6Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { count } = self;
-        expect_revert(ccx.state, None, ccx.depth(), false, false, None, *count)
+        expect_revert(ccx, None, false, false, None, *count)
     }
 }
 
 impl Cheatcode for expectRevert_7Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData, count } = self;
-        expect_revert(ccx.state, Some(revertData.as_ref()), ccx.depth(), false, false, None, *count)
+        expect_revert(ccx, Some(revertData.as_ref()), false, false, None, *count)
     }
 }
 
 impl Cheatcode for expectRevert_8Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData, count } = self;
-        expect_revert(ccx.state, Some(revertData), ccx.depth(), false, false, None, *count)
+        expect_revert(ccx, Some(revertData), false, false, None, *count)
     }
 }
 
 impl Cheatcode for expectRevert_9Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { reverter, count } = self;
-        expect_revert(ccx.state, None, ccx.depth(), false, false, Some(*reverter), *count)
+        expect_revert(ccx, None, false, false, Some(*reverter), *count)
     }
 }
 
 impl Cheatcode for expectRevert_10Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData, reverter, count } = self;
-        expect_revert(
-            ccx.state,
-            Some(revertData.as_ref()),
-            ccx.depth(),
-            false,
-            false,
-            Some(*reverter),
-            *count,
-        )
+        expect_revert(ccx, Some(revertData.as_ref()), false, false, Some(*reverter), *count)
     }
 }
 
 impl Cheatcode for expectRevert_11Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData, reverter, count } = self;
-        expect_revert(
-            ccx.state,
-            Some(revertData),
-            ccx.depth(),
-            false,
-            false,
-            Some(*reverter),
-            *count,
-        )
+        expect_revert(ccx, Some(revertData), false, false, Some(*reverter), *count)
     }
 }
 
 impl Cheatcode for expectPartialRevert_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData } = self;
-        expect_revert(ccx.state, Some(revertData.as_ref()), ccx.depth(), false, true, None, 1)
+        expect_revert(ccx, Some(revertData.as_ref()), false, true, None, 1)
     }
 }
 
 impl Cheatcode for expectPartialRevert_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData, reverter } = self;
-        expect_revert(
-            ccx.state,
-            Some(revertData.as_ref()),
-            ccx.depth(),
-            false,
-            true,
-            Some(*reverter),
-            1,
-        )
+        expect_revert(ccx, Some(revertData.as_ref()), false, true, Some(*reverter), 1)
     }
 }
 
 impl Cheatcode for _expectCheatcodeRevert_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
-        expect_revert(ccx.state, None, ccx.depth(), true, false, None, 1)
+        expect_revert(ccx, None, true, false, None, 1)
     }
 }
 
 impl Cheatcode for _expectCheatcodeRevert_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData } = self;
-        expect_revert(ccx.state, Some(revertData.as_ref()), ccx.depth(), true, false, None, 1)
+        expect_revert(ccx, Some(revertData.as_ref()), true, false, None, 1)
     }
 }
 
 impl Cheatcode for _expectCheatcodeRevert_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { revertData } = self;
-        expect_revert(ccx.state, Some(revertData), ccx.depth(), true, false, None, 1)
+        expect_revert(ccx, Some(revertData), true, false, None, 1)
     }
 }
 
@@ -815,6 +744,11 @@ fn expect_call(
     Ok(Default::default())
 }
 
+/// Returns an expectation of exactly `count` calls.
+fn counted(count: u64) -> ExpectedCallData {
+    ExpectedCallData { count, call_type: ExpectedCallType::Count, ..Default::default() }
+}
+
 /// Counts a call against every matching expectation registered for one target.
 pub(crate) fn observe_call(
     expected_calls_for_target: &mut ExpectedCallsForTarget,
@@ -903,15 +837,14 @@ const fn call_scheme_rank(scheme: Option<ExpectedCallScheme>) -> u8 {
 }
 
 fn expect_emit<FEN: FoundryEvmNetwork>(
-    state: &mut Cheatcodes<FEN>,
-    depth: usize,
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
     checks: [bool; 5],
     address: Option<Address>,
     anonymous: bool,
     count: u64,
 ) -> Result {
     let expected_emit = ExpectedEmit {
-        depth,
+        depth: ccx.depth(),
         checks,
         address,
         found: false,
@@ -921,13 +854,14 @@ fn expect_emit<FEN: FoundryEvmNetwork>(
         matched_logs: 0,
         mismatch_error: None,
     };
-    if let Some(found_emit_pos) = state.expected_emits.iter().position(|(emit, _)| emit.found) {
+    let expected_emits = &mut ccx.state.expected_emits;
+    if let Some(found_emit_pos) = expected_emits.iter().position(|(emit, _)| emit.found) {
         // The order of emits already found (back of queue) should not be modified, hence push any
         // new emit before first found emit.
-        state.expected_emits.insert(found_emit_pos, (expected_emit, Default::default()));
+        expected_emits.insert(found_emit_pos, (expected_emit, Default::default()));
     } else {
         // If no expected emits then push new one at the back of queue.
-        state.expected_emits.push_back((expected_emit, Default::default()));
+        expected_emits.push_back((expected_emit, Default::default()));
     }
 
     Ok(Default::default())
@@ -946,19 +880,19 @@ fn expect_create<FEN: FoundryEvmNetwork>(
 }
 
 fn expect_revert<FEN: FoundryEvmNetwork>(
-    state: &mut Cheatcodes<FEN>,
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
     reason: Option<&[u8]>,
-    depth: usize,
     cheatcode: bool,
     partial_match: bool,
     reverter: Option<Address>,
     count: u64,
 ) -> Result {
     ensure!(
-        state.expected_revert.is_none(),
+        ccx.state.expected_revert.is_none(),
         "you must call another function prior to expecting a second revert"
     );
-    state.expected_revert = Some(ExpectedRevert {
+    let depth = ccx.depth();
+    ccx.state.expected_revert = Some(ExpectedRevert {
         reason: reason.map(Bytes::copy_from_slice),
         depth,
         kind: if cheatcode {

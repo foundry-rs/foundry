@@ -15,7 +15,7 @@ use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
     opts::{RpcOpts, TransactionOpts},
-    utils::{LoadConfig, parse_ether_value},
+    utils::{LoadConfig, get_chain, parse_ether_value},
 };
 use foundry_common::{
     FoundryTransactionBuilder,
@@ -140,10 +140,7 @@ impl EstimateArgs {
         } = self;
 
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
-        let chain_id = match config.chain {
-            Some(chain) => chain.id(),
-            None => provider.get_chain_id().await?,
-        };
+        let chain_id = get_chain(config.chain, &provider).await?.id();
         tempo::ensure_configurable_account_is_from(&tx.tempo, wallet.from)?;
         let as_access_key = tx.tempo.configurable_access_key.is_some();
         let simulation_wallet = wallet.clone();

@@ -1,9 +1,8 @@
 //! Tests for OP chain support.
 
-use crate::utils::{http_provider, http_provider_with_signer};
+use crate::utils::{http_provider, http_provider_with_signer, zero_blob_sidecar};
 use alloy_consensus::{
-    EMPTY_ROOT_HASH, Eip658Value, Header, Receipt, SidecarBuilder, SimpleCoder,
-    proofs::calculate_receipt_root,
+    EMPTY_ROOT_HASH, Eip658Value, Header, Receipt, proofs::calculate_receipt_root,
 };
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip2718::Encodable2718};
 use alloy_genesis::{Genesis, GenesisAccount};
@@ -949,7 +948,6 @@ async fn test_rejects_blob_transaction() {
         let provider = http_provider_with_signer(&handle.http_endpoint(), wallet.into());
         let gas_price = provider.get_gas_price().await.unwrap();
 
-        let sidecar = SidecarBuilder::<SimpleCoder>::from_slice(b"blob").build().unwrap();
         let tx = TransactionRequest::default()
             .with_from(from)
             .with_to(from)
@@ -958,7 +956,7 @@ async fn test_rejects_blob_transaction() {
             .with_max_fee_per_gas(gas_price * 2)
             .with_max_priority_fee_per_gas(1)
             .with_max_fee_per_blob_gas(1)
-            .with_blob_sidecar_4844(sidecar);
+            .with_blob_sidecar_4844(zero_blob_sidecar(1));
         let error = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap_err();
         assert_eq!(
             serde_json::to_value(error.as_error_resp().unwrap()).unwrap(),

@@ -342,6 +342,7 @@ pub fn replay_corpus_to_showmap<FEN: FoundryEvmNetwork>(
             had_accepted = true;
 
             register_replay_created(
+                &executor,
                 &call_result.state_changeset,
                 target.dynamic,
                 target.fuzzed_contracts,
@@ -527,6 +528,7 @@ pub fn replay_sequence_for_minimization<FEN: FoundryEvmNetwork>(
         observation.replayed += 1;
 
         register_replay_created(
+            &executor,
             &call_result.state_changeset,
             target.dynamic,
             target.fuzzed_contracts,

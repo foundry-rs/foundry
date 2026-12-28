@@ -447,7 +447,8 @@ fn format_doc_block_comment(line: &str, tab_width: Option<usize>) -> String {
         return (" *").to_string();
     }
 
-    if let Some((_, rest_of_line)) = line.split_once('*') {
+    // Only a `*` that starts the line is a decorator. A `*` after text belongs to the text.
+    if let Some(rest_of_line) = line.trim_start().strip_prefix('*') {
         if rest_of_line.is_empty() {
             (" *").to_string()
         } else if let Some(tab_width) = tab_width {

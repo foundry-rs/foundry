@@ -56,6 +56,7 @@ use foundry_compilers_core::{
     error::{Result, SolcError},
     utils,
 };
+use itertools::Itertools;
 use semver::{Version, VersionReq};
 use std::{
     borrow::Cow,
@@ -212,7 +213,7 @@ impl<P: SourceParser> GraphEdges<P> {
     /// Returns all files imported by the given file
     pub fn imports(&self, file: &Path) -> HashSet<&Path> {
         if let Some(start) = self.indices.get(file).copied() {
-            NodesIter::new(start, self).skip(1).map(move |idx| &*self.rev_indices[&idx]).collect()
+            self.all_imported_nodes(start).map(move |idx| &*self.rev_indices[&idx]).collect()
         } else {
             HashSet::new()
         }
@@ -245,11 +246,7 @@ impl<P: SourceParser> GraphEdges<P> {
     /// Returns true if the `file` was originally included when the graph was first created and not
     /// added when all `imports` were resolved
     pub fn is_input_file(&self, file: &Path) -> bool {
-        if let Some(idx) = self.indices.get(file).copied() {
-            idx < self.num_input_files
-        } else {
-            false
-        }
+        self.indices.get(file).is_some_and(|&idx| idx < self.num_input_files)
     }
 
     /// Returns the `VersionReq` for the given file
@@ -358,15 +355,9 @@ impl<P: SourceParser> Graph<P> {
         let Self { nodes, mut edges, .. } = self;
         // need to move the extracted data to the edges, essentially splitting the node so we have
         // access to the data at a later stage in the compile pipeline
-        let mut sources = Vec::new();
-        for (idx, node) in nodes.into_iter().enumerate() {
-            let Node { path, source, data } = node;
-            sources.push((path, source));
-            let idx2 = edges.data.len();
-            edges.data.push(data);
-            assert_eq!(idx, idx2);
-        }
-
+        let (sources, data) =
+            nodes.into_iter().map(|Node { path, source, data }| ((path, source), data)).unzip();
+        edges.data = data;
         (sources, edges)
     }
 
@@ -412,7 +403,6 @@ impl<P: SourceParser> Graph<P> {
 
         // contains the files and their dependencies
         let mut nodes = Vec::with_capacity(unresolved.len());
-        let mut rev_edges = Vec::with_capacity(unresolved.len());
 
         // tracks additional paths that should be used with `--include-path`, these are libraries
         // that use absolute imports like `import "src/Contract.sol"`
@@ -453,7 +443,7 @@ impl<P: SourceParser> Graph<P> {
                             resolved_imports.push(target);
                         }
                         Err(err) => {
-                            unresolved_imports.insert((import_path.clone(), node.path.clone()));
+                            unresolved_imports.insert((import_path, node.path.clone()));
                             trace!(
                                 "failed to resolve import component {:?} for {:?}",
                                 err, node.path
@@ -463,7 +453,6 @@ impl<P: SourceParser> Graph<P> {
                 }
                 nodes.push(node);
                 pending_edges.push(resolved_imports);
-                rev_edges.push(Vec::new());
             }
             let parsed = parser.read_all(&pending);
             for (path, result) in pending.into_iter().zip(parsed) {
@@ -485,6 +474,7 @@ impl<P: SourceParser> Graph<P> {
         }
 
         // Build `rev_edges`
+        let mut rev_edges = vec![Vec::new(); edges.len()];
         for (idx, edges) in edges.iter().enumerate() {
             for &edge in edges {
                 rev_edges[edge].push(idx);
@@ -813,13 +803,10 @@ impl<P: SourceParser> Graph<P> {
     }
 
     fn input_nodes_by_language(&self) -> HashMap<L<P>, Vec<usize>> {
-        let mut nodes = HashMap::new();
-
-        for (idx, node) in self.input_nodes().enumerate() {
-            nodes.entry(node.data.language()).or_insert_with(Vec::new).push(idx);
-        }
-
-        nodes
+        self.input_nodes()
+            .enumerate()
+            .map(|(idx, node)| (node.data.language(), idx))
+            .into_group_map()
     }
 
     /// Returns a map of versions together with the input nodes that are compatible with that

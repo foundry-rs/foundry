@@ -11,7 +11,7 @@ use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
     opts::{RpcOpts, TransactionOpts},
-    utils::LoadConfig,
+    utils::{LoadConfig, get_chain},
 };
 use foundry_common::{FoundryTransactionBuilder, provider::ProviderBuilder, shell};
 use foundry_config::Config;
@@ -102,10 +102,7 @@ impl AccessListArgs {
         let Self { to, sig, args, data, tx, force, rpc: _, wallet, browser, block } = self;
 
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
-        let chain_id = match config.chain {
-            Some(chain) => chain.id(),
-            None => provider.get_chain_id().await?,
-        };
+        let chain_id = get_chain(config.chain, &provider).await?.id();
         let (sender, is_browser, _) =
             read_only_sender::<N>(&browser, wallet.clone(), &tx, chain_id).await?;
         let sender = tempo::read_only_configurable_account_sender::<N>(

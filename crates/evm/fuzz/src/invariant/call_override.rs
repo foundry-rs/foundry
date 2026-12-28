@@ -57,11 +57,6 @@ impl RandomCallGenerator {
         }
     }
 
-    /// Check if the given address is a handler that can be reentered.
-    pub fn is_handler(&self, address: Address) -> bool {
-        self.handler_addresses.read().contains(&address)
-    }
-
     /// All `self.next()` calls will now pop `self.last_sequence`. Used to replay an invariant
     /// failure.
     pub fn set_replay(&mut self, status: bool) {

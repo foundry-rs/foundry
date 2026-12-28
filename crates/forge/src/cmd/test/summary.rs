@@ -40,8 +40,8 @@ impl TestSummaryReport<'_> {
                 let (suite_path, suite_name) = contract.split_once(':').unwrap();
                 let mut result = json!({
                     "suite": suite_name,
-                    "passed": suite.successes().count(),
-                    "failed": suite.failures().count(),
+                    "passed": suite.passed(),
+                    "failed": suite.failed(),
                     "skipped": suite.skipped(),
                 });
                 if self.is_detailed {
@@ -76,8 +76,8 @@ impl TestSummaryReport<'_> {
             };
             let mut row = Row::from(vec![
                 Cell::new(suite_name),
-                count_cell(suite.successes().count(), Color::Green),
-                count_cell(suite.failures().count(), Color::Red),
+                count_cell(suite.passed(), Color::Green),
+                count_cell(suite.failed(), Color::Red),
                 count_cell(suite.skipped(), Color::Yellow),
             ]);
             if self.is_detailed {

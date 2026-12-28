@@ -19,6 +19,8 @@ scoped to the modeled EVM surface and configured bounds.
   Use `SymExpr::get_var(cx, symbol)` when you already have a `Symbol`.
 - `HashConsed` equality is pointer equality. Structural equality is enforced
   when values are hash-consed.
+- Expressions can nest deeper than the native stack allows. Recurse through
+  `ensure_sufficient_stack` in walks that no visit limit bounds.
 - `SymExpr::binop` must accept both EVM operand orders because simplification
   happens before commutative canonicalization.
 - Normalized commutative word ops put simpler operands on the RHS; constants end

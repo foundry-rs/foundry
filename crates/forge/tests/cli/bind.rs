@@ -756,6 +756,45 @@ contract Foo$Bar {
     assert_bindings_compile(&bindings_path);
 }
 
+#[forgetest]
+fn bind_checks_cargo_toml(prj: _, cmd: _) {
+    add_large_array_source(&prj);
+    cmd.arg("bind").assert_success();
+
+    let path = prj.artifacts().join("bindings/Cargo.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    let args = ["bind", "--skip-build"];
+    for invalid in [
+        manifest.replace("serde =", "# serde ="),
+        manifest.replace("serde_with =", "# serde_with ="),
+        manifest.replace("alloy =", "# alloy ="),
+        manifest.replace("\"derive\"", "\"std\""),
+        manifest.replace("alloy = {", "alloy = { path = 'other',"),
+        manifest.replace("alloy = {", "alloy = { default_features = false,"),
+        manifest.replace("alloy = {", "alloy = { registry-index = 'https://example.invalid',"),
+        manifest.replace("0.1.0", "0.2.0") + "\nother = { version = \"0.1.0\" }",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        cmd.forge_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+Bindings found. Checking for consistency.
+Checking bindings for 1 contracts
+Error: The contents of Cargo.toml do not match the expected output of the latest `sol!` version.
+                This indicates that the existing bindings are outdated and need to be generated again.
+
+"#]]);
+    }
+    cmd.forge_fuse().args(args).arg("--skip-cargo-toml").assert_success();
+
+    let reordered = manifest.replace(r#""sol-types", "contract""#, r#""contract", "sol-types""#)
+        + "\n[package.metadata.custom]\nkey = true\n";
+    fs::write(&path, &reordered).unwrap();
+    cmd.forge_fuse().args(args).assert_success();
+    assert_eq!(fs::read_to_string(&path).unwrap(), reordered);
+
+    cmd.forge_fuse().args(args).args(["--overwrite", "--skip-extra-derives"]).assert_success();
+    cmd.forge_fuse().args(args).arg("--skip-extra-derives").assert_success();
+}
+
 // `--single-file` bindings used to pass the consistency check regardless of their contents.
 #[forgetest]
 fn bind_single_file_checks_consistency(prj: _, cmd: _) {

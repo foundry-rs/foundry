@@ -8,6 +8,9 @@
 Reports modifier logic that can be extracted around a single top-level `_` placeholder,
 including `require` and `assert` checks. A single ordinary function or library call on
 either side is left inline. A side containing inline assembly is not extracted.
+The lint preserves the modifier declaration and infers `pure`, `view`, or neither for each
+helper independently. It skips the edit for virtual modifiers, detected name conflicts,
+or uncertain state mutability.
 
 ## Why is this bad?
 

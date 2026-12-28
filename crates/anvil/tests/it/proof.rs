@@ -61,7 +61,7 @@ const ACCOUNT_PROOF_BRANCH: [&str; 2] = [
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_account_proof() {
-    let (api, _handle) = spawn(NodeConfig::empty_state()).await;
+    let (api, _handle) = spawn(NodeConfig::empty_state().with_port(0)).await;
     let accounts = [
         (
             address!("0x2031f89b3ea8014eb51a78c316e42af3e0d7695f"),
@@ -101,7 +101,7 @@ const STORAGE_PROOF_ROOT: &str = "0xf9019180a0aafd5b14a6edacd149e110ba6776a654f2
 async fn test_storage_proof() {
     let target = address!("0x1ed9b1dd266b607ee278726d324b855a093394a6");
 
-    let (api, _handle) = spawn(NodeConfig::empty_state()).await;
+    let (api, _handle) = spawn(NodeConfig::empty_state().with_port(0)).await;
     let storage: BTreeMap<U256, B256> =
         serde_json::from_str(include_str!("../../test-data/storage_sample.json")).unwrap();
 

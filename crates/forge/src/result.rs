@@ -96,16 +96,6 @@ impl TestOutcome {
         Self::new(known_contracts, BTreeMap::new(), allow_failure, None)
     }
 
-    /// Returns an iterator over all individual succeeding tests and their names.
-    pub fn successes(&self) -> impl Iterator<Item = (&String, &TestResult)> {
-        self.tests().filter(|(_, t)| t.status.is_success())
-    }
-
-    /// Returns an iterator over all individual skipped tests and their names.
-    pub fn skips(&self) -> impl Iterator<Item = (&String, &TestResult)> {
-        self.tests().filter(|(_, t)| t.status.is_skipped())
-    }
-
     /// Returns an iterator over all individual failing tests and their names.
     pub fn failures(&self) -> impl Iterator<Item = (&String, &TestResult)> {
         self.tests().filter(|(_, t)| t.status.is_failure())
@@ -213,10 +203,13 @@ impl TestOutcome {
         )?;
 
         let test_word = if failures == 1 { "test" } else { "tests" };
-        sh_println!(
-            "\nTip: Run {} to retry only the {failures} failed {test_word}",
-            "`forge test --rerun`".cyan()
-        )?;
+        // Without the flag, `check*` and `prove*` functions are not tests.
+        let rerun = if self.failures().any(|(_, result)| result.symbolic.is_some()) {
+            "`forge test --symbolic --rerun`"
+        } else {
+            "`forge test --rerun`"
+        };
+        sh_println!("\nTip: Run {} to retry only the {failures} failed {test_word}", rerun.cyan())?;
         if self.failed_tests_are_debuggable() {
             sh_println!(
                 "Tip: Run {} to inspect one failing test in the debugger",
@@ -293,17 +286,29 @@ impl SuiteResult {
             warnings.push(warning);
         }
 
+        // A symbolic pass says nothing about other lengths, so name the tests in which a value only
+        // had the built-in default.
+        let default_length = SymbolicConfig::default().default_dynamic_length;
+        let default_length_tests = test_results
+            .iter()
+            .filter(|(_, result)| {
+                // An invariant can pass its campaign although the symbolic run is incomplete.
+                result.symbolic.as_ref().is_some_and(|symbolic| {
+                    symbolic.status == SymbolicResultStatus::Pass
+                        && symbolic.solver.stats.used_default_length
+                        && symbolic.bounds.default_dynamic_length == default_length
+                })
+            })
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        if !default_length_tests.is_empty() {
+            warnings.push(format!(
+                "symbolic execution covered some `bytes`, `string` or array values only at length {default_length} in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:\n  {}",
+                default_length_tests.join("\n  ")
+            ));
+        }
+
         Self { duration, test_results, warnings, blocked_tests: Vec::new() }
-    }
-
-    /// Returns an iterator over all individual succeeding tests and their names.
-    pub fn successes(&self) -> impl Iterator<Item = (&String, &TestResult)> {
-        self.tests().filter(|(_, t)| t.status.is_success())
-    }
-
-    /// Returns an iterator over all individual skipped tests and their names.
-    pub fn skips(&self) -> impl Iterator<Item = (&String, &TestResult)> {
-        self.tests().filter(|(_, t)| t.status.is_skipped())
     }
 
     /// Returns an iterator over all individual failing tests and their names.
@@ -826,7 +831,7 @@ pub struct SymbolicBounds {
     pub default_bytes_lengths: Vec<u32>,
     /// Maximum generated symbolic calldata size in bytes.
     pub max_calldata_bytes: u32,
-    /// Whether symbolic call targets can range over known deployed contracts.
+    /// Whether a symbolic call to an unknown account is always modeled as one to an empty account.
     pub symbolic_call_targets: bool,
     /// Storage modelling mode.
     pub storage_layout: SymbolicStorageLayout,
@@ -995,6 +1000,9 @@ pub struct SymbolicCounterexample {
     /// Return data of each `svm.*` helper call, in call order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svm_returns: Vec<Bytes>,
+    /// Return data of each `vm.random*` call, in call order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub random_returns: Vec<Bytes>,
 }
 
 impl From<&BaseCounterExample> for SymbolicCounterexample {
@@ -1005,6 +1013,7 @@ impl From<&BaseCounterExample> for SymbolicCounterexample {
             raw_args: counterexample.raw_args.clone(),
             value: counterexample.value,
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
         }
     }
 }
@@ -1203,6 +1212,9 @@ pub struct SymbolicCounterexampleCall {
     /// with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svm_returns: Vec<Bytes>,
+    /// Return data of each `vm.random*` call, as `svm_returns`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub random_returns: Vec<Bytes>,
 }
 
 impl SymbolicCounterexampleCall {
@@ -1227,6 +1239,7 @@ impl SymbolicCounterexampleCall {
             args: counterexample.args.clone(),
             raw_args: counterexample.raw_args.clone(),
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
         }
     }
 
@@ -2411,6 +2424,24 @@ mod tests {
         expected.sort();
         actual.sort();
         assert_eq!(actual, expected);
+
+        // A failing invariant has a call sequence instead of a counterexample here, so the schema
+        // of a failure must not require one.
+        let config = SymbolicConfig::default();
+        let sequence = SymbolicResult::fail_counterexample_sequence(
+            &config,
+            SymbolicStats::default(),
+            SymbolicCallTrace::none(),
+        );
+        let sequence = serde_json::to_value(sequence).unwrap();
+        assert!(sequence["counterexample"].is_null());
+        let failure = result_schema["allOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["if"]["properties"]["status"]["const"] == sequence["status"])
+            .unwrap();
+        assert!(failure["then"]["properties"].get("counterexample").is_none());
     }
 
     fn outcome_with_results(test_results: Vec<TestResult>) -> TestOutcome {

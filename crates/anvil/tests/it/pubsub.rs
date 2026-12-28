@@ -395,10 +395,11 @@ mod backpressure {
     async fn next_matching(
         subscription: &mut EthSubscription<FoundryNetwork>,
     ) -> serde_json::Value {
-        tokio::time::timeout(Duration::from_secs(5), subscription.next())
+        let response = tokio::time::timeout(Duration::from_secs(5), subscription.next())
             .await
             .expect("matching notification was not delivered")
-            .expect("subscription ended before its matching block")
+            .expect("subscription ended before its matching block");
+        serde_json::to_value(response).unwrap()
     }
 
     struct LogsFixture {
@@ -525,10 +526,11 @@ mod backpressure {
         let mut logs = fixture.logs(Filter::new().address(*fixture.contract.address()));
         let snapshot = api.evm_snapshot().await.unwrap();
         let mut next = async || {
-            tokio::time::timeout(Duration::from_secs(5), logs.next())
+            let response = tokio::time::timeout(Duration::from_secs(5), logs.next())
                 .await
                 .expect("log was not delivered")
-                .expect("subscription ended at the reverted block")
+                .expect("subscription ended at the reverted block");
+            serde_json::to_value(response).unwrap()
         };
 
         let delivered = fixture.emit("delivered notification").await;
@@ -706,8 +708,9 @@ mod backpressure {
             let filler = serde_json::json!({"padding": "x".repeat(2 * 1024 * 1024)});
             let materialized = Arc::new(AtomicBool::new(false));
             let seen = materialized.clone();
-            let subscription = stream::iter([filler.clone()]).chain(logs.inspect(move |_| {
+            let subscription = stream::iter([filler.clone()]).chain(logs.map(move |log| {
                 seen.store(true, Ordering::SeqCst);
+                serde_json::to_value(log).unwrap()
             }));
             let handler =
                 LogsHandler { subscription: Arc::new(Mutex::new(Some(Box::pin(subscription)))) };

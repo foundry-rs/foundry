@@ -2182,8 +2182,8 @@ mod tests {
     use alloy_rpc_client::ClientBuilder;
     use parking_lot::Mutex;
     use serde_json::{Value, json};
-    use std::{path::PathBuf, sync::mpsc::channel};
-    use tiny_http::{Response, Server};
+    use std::{io::Write, path::PathBuf, sync::mpsc::channel};
+    use tiny_http::Server;
 
     type Backend = SharedBackend<AnyNetwork, BlockEnv>;
 
@@ -2246,8 +2246,20 @@ mod tests {
                             Value::Array(_) => Value::Array(batch.iter().map(answer).collect()),
                             _ => answer(&body),
                         };
+                        // `Request::respond` sends the headers before a body that does not fit its
+                        // buffer, and Nagle's algorithm then holds the body back for about 40 ms.
                         // The client may drop a raced request before reading its response.
-                        let _ = request.respond(Response::from_string(response.to_string()));
+                        let body = response.to_string();
+                        let mut writer = request.into_writer();
+                        let _ = writer
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .and_then(|()| writer.flush());
                     };
                     if concurrent {
                         std::thread::spawn(respond);

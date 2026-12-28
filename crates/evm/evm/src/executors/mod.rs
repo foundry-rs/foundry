@@ -186,6 +186,11 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
             }
         }
 
+        // The backend can have been forked before the spec was resolved.
+        if backend.is_forked_mode() {
+            backend.set_spec_id(evm_env.spec);
+        }
+
         Self {
             backend: Arc::new(backend),
             evm_env,
@@ -257,9 +262,14 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         self.evm_env.spec
     }
 
-    /// Sets the EVM spec and updates spec-dependent gas parameters.
+    /// Sets the EVM spec and updates spec-dependent gas parameters. An active fork gets the state
+    /// its network gives the spec, see [`Backend::set_spec_id`].
     pub fn set_spec_id(&mut self, spec_id: SpecFor<FEN>) {
         self.evm_env = EvmFactoryFor::<FEN>::default().env_with_spec(self.evm_env, spec_id);
+        // Clones a shared backend only for a new spec.
+        if self.backend.is_forked_mode() && self.backend.evm_env().spec != spec_id {
+            self.backend_mut().set_spec_id(spec_id);
+        }
     }
 
     /// Returns the gas limit for calls and deployments.
@@ -383,6 +393,9 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
     /// This is used to set up the EVM state based on the prestate trace from
     /// `debug_traceTransaction`, which provides all accounts and storage slots
     /// that will be accessed during transaction execution.
+    ///
+    /// The trace holds the code the node executed with, so a fork running at a later hardfork gets
+    /// that hardfork's contracts again.
     pub fn apply_prestate_trace(
         &mut self,
         prestate: std::collections::BTreeMap<Address, alloy_rpc_types::trace::geth::AccountState>,
@@ -400,6 +413,7 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
                 backend.insert_account_storage(address, slot.into(), value.into());
             }
         }
+        backend.upgrade_fork();
         Ok(())
     }
 
@@ -679,10 +693,12 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         self.call_tx_with_init(evm_env, tx, ext, None, self.inspector().clone())
     }
 
-    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance inspectors.
+    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance and line coverage
+    /// inspectors.
     ///
-    /// The call collects no edge coverage, comparison operands, or dictionary values, so use it
-    /// for calls whose instrumentation output is discarded, such as invariant predicate checks.
+    /// The call collects no edge or line coverage, comparison operands, or dictionary values, so
+    /// use it for calls whose instrumentation output is discarded, such as invariant predicate
+    /// checks.
     pub fn call_raw_without_fuzz_instrumentation(
         &self,
         from: Address,
@@ -910,22 +926,21 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         )
     }
 
-    /// Like [`Self::is_raw_call_mut_success`] but uses [`Self::is_success_handler_gate`] under
+    /// Like [`Self::is_raw_call_success`] but uses [`Self::is_success_handler_gate`] under
     /// the hood. Intended for invariant view-call success checks during a campaign where the
     /// committed `GLOBAL_FAIL_SLOT` may be stale poison from a previously-recorded handler bug.
-    pub fn is_raw_call_mut_success_handler_gate(
+    pub fn is_raw_call_success_handler_gate(
         &self,
         address: Address,
-        call_result: &mut RawCallResult<FEN>,
+        call_result: &RawCallResult<FEN>,
     ) -> bool {
         if call_result.has_state_snapshot_failure {
             return false;
         }
-        let state_changeset = std::mem::take(&mut call_result.state_changeset);
         self.is_success_raw(
             address,
             call_result.reverted,
-            Cow::Owned(state_changeset),
+            Cow::Borrowed(&call_result.state_changeset),
             true,
             call_result.post_execution_backend.as_deref().unwrap_or_else(|| self.backend()),
         )
@@ -1500,6 +1515,13 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// `None` when not recorded, or when a frame halted, such as on an invalid jump, at an
     /// instruction that is not recorded.
     pub failure_provenance: Option<B256>,
+    /// Whether the call may give another result, or has an effect that is lost, if it is not run
+    /// again although nothing in `state_changeset` changed. See
+    /// [`Cheatcodes::unrepeatable`](foundry_cheatcodes::Cheatcodes::unrepeatable).
+    ///
+    /// Moved out of the cheatcode state on conversion, like `skip_payloads`, so it resets per
+    /// call.
+    pub unrepeatable: bool,
 }
 
 #[cfg(test)]
@@ -1541,6 +1563,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             failure_identity: None,
             failure_halt: None,
             failure_provenance: None,
+            unrepeatable: false,
         }
     }
 }
@@ -1909,6 +1932,8 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
     let failure_provenance =
         cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut()).and_then(|p| p.take());
 
+    let unrepeatable = cheatcodes.as_mut().is_some_and(|c| std::mem::take(&mut c.unrepeatable));
+
     let violation =
         cheatcodes.as_mut().is_some_and(|c| std::mem::take(&mut c.unexpected_native_value));
     let mut raw = RawCallResult {
@@ -1947,6 +1972,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         failure_identity,
         failure_halt,
         failure_provenance,
+        unrepeatable,
     };
     // Invariant handlers can ignore ordinary reverts, so report forbidden payments as assertions.
     if violation && !raw.reverted {
@@ -2932,6 +2958,24 @@ mod tests {
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
         assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+    }
+
+    #[test]
+    fn calls_without_fuzz_instrumentation_collect_no_line_coverage() {
+        let mut executor = eth_executor(
+            ExecutorBuilder::default()
+                .inspectors(|stack| stack.line_coverage(true))
+                .gas_limit(1 << 24),
+        );
+        let target = Address::repeat_byte(0x11);
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x00]))).unwrap();
+
+        let call = executor.call_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
+        assert_eq!(call.line_coverage.unwrap().len(), 1);
+        let call = executor
+            .call_raw_without_fuzz_instrumentation(CALLER, target, Bytes::new(), U256::ZERO)
+            .unwrap();
+        assert!(call.line_coverage.is_none());
     }
 
     #[test]

@@ -69,16 +69,17 @@ pub(crate) enum BlockExecutionKind {
     TransactionPrefix,
 }
 
-/// Ethereum consensus transition configuration for an Anvil block executor, also used for Tempo's
-/// history call.
+/// Ethereum consensus transition configuration for an Anvil block executor, also used for Tempo.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EthereumBlockTransitions {
     pub(crate) hardfork: EthereumHardfork,
     pub(crate) deposit_contract_address: Address,
     pub(crate) parent_beacon_block_root: Option<B256>,
-    /// Whether the EIP-2935 history call is the only system call, as on Tempo (TIP-1119). Such
-    /// blocks collect no execution requests, and their chains predeploy only the history contract.
+    /// Whether the EIP-2935 history call is the only system call, as on Tempo from T13
+    /// (TIP-1119). Such blocks collect no execution requests.
     pub(crate) history_only: bool,
+    /// Whether genesis predeploys only the EIP-2935 history contract, as Tempo's chainspecs do.
+    pub(crate) history_predeploy_only: bool,
     /// Whether Cancun and later blocks call the EIP-4788 beacon roots contract. Chains without a
     /// beacon chain, such as Scroll, never do.
     pub(crate) eip4788: bool,
@@ -1105,6 +1106,7 @@ mod tests {
             deposit_contract_address: Address::ZERO,
             parent_beacon_block_root: Some(B256::ZERO),
             history_only: false,
+            history_predeploy_only: false,
             eip4788: true,
             execution_kind,
         };

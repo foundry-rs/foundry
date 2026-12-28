@@ -119,46 +119,12 @@ fn print_node<P: SourceParser>(
     }
     write_stack.push(node_index);
 
-    print_imports(
-        graph,
-        node_index,
-        symbols,
-        no_dedupe,
-        visited_imports,
-        levels_continue,
-        write_stack,
-        out,
-    )?;
-
-    write_stack.pop();
-
-    Ok(())
-}
-
-/// Prints all the imports of a node
-#[allow(clippy::too_many_arguments)]
-fn print_imports<S: SourceParser>(
-    graph: &Graph<S>,
-    node_index: usize,
-    symbols: &Symbols,
-    no_dedupe: bool,
-    visited_imports: &mut HashSet<usize>,
-    levels_continue: &mut Vec<bool>,
-    write_stack: &mut Vec<usize>,
-    out: &mut dyn Write,
-) -> io::Result<()> {
-    let imports = graph.imported_nodes(node_index);
-    if imports.is_empty() {
-        return Ok(());
-    }
-
-    let mut iter = imports.iter().peekable();
-
-    while let Some(import) = iter.next() {
-        levels_continue.push(iter.peek().is_some());
+    let mut imports = graph.imported_nodes(node_index).iter().peekable();
+    while let Some(&import) = imports.next() {
+        levels_continue.push(imports.peek().is_some());
         print_node(
             graph,
-            *import,
+            import,
             symbols,
             no_dedupe,
             visited_imports,
@@ -168,6 +134,8 @@ fn print_imports<S: SourceParser>(
         )?;
         levels_continue.pop();
     }
+
+    write_stack.pop();
 
     Ok(())
 }

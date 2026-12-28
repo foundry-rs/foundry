@@ -64,7 +64,7 @@ impl<N: Network> Backend<N> {
             gas_price,
             max_priority_fee_per_gas: max_priority_fee_per_gas.unwrap_or_default(),
             max_fee_per_blob_gas,
-            gas_limit: request.gas.unwrap_or_else(|| call_gas_limit(evm_env.block_env.gas_limit)),
+            gas_limit: request.gas.unwrap_or_else(|| self.fallback_tx_gas_limit(&evm_env)),
             chain_id: request.chain_id.unwrap_or(evm_env.cfg_env.chain_id),
         };
         (evm_env, fees)
