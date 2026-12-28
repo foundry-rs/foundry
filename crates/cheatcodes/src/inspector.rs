@@ -7,7 +7,7 @@ use crate::{
         GasRecord, RecordAccess, append_storage_access, mark_account_accesses_reverted,
         merge_recorded_frame,
         mock::{self, MockCallDataContext, MockCallReturnData},
-        prank::Prank,
+        prank::{Prank, PrankChanges},
         touch_account,
     },
     expected_emit::{self, ExpectedEmitTracker},
@@ -1463,19 +1463,18 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.origin_override = (origin != tx_origin).then_some(origin);
     }
 
-    /// Applies the `tx.origin` a prank sets at `depth`, if any, and records `used`, the prank
-    /// marked as used on its first application.
-    pub(crate) fn apply_prank_effects(
+    /// Applies the `tx.origin` that `changes` sets, if any, and records the prank at `depth` as
+    /// used on its first application. Callers apply the caller change themselves.
+    pub(crate) fn apply_prank_origin_and_use(
         &mut self,
         depth: usize,
         tx_origin: Address,
-        origin: Option<Address>,
-        used: Option<Prank>,
+        changes: &PrankChanges,
     ) {
-        if let Some(origin) = origin {
+        if let Some(origin) = changes.origin {
             self.set_origin(tx_origin, origin);
         }
-        if let Some(used) = used {
+        if let Some(used) = changes.used {
             self.pranks.insert(depth, used);
         }
     }
@@ -1682,12 +1681,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             {
                 call.destination = prank.new_caller;
                 call.caller = prank.new_caller;
-                self.apply_prank_effects(
-                    curr_depth,
-                    tx_origin,
-                    prank.new_origin,
-                    prank.first_time_applied(),
-                );
+                let changes = PrankChanges {
+                    caller: None,
+                    origin: prank.new_origin,
+                    used: prank.first_time_applied(),
+                };
+                self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
             }
 
             if let Some(changes) = prank.changes_for(curr_depth, call.caller) {
@@ -1696,7 +1695,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     let _ = touch_account(interp.host().state_mut(), new_caller);
                     call.caller = new_caller;
                 }
-                self.apply_prank_effects(curr_depth, tx_origin, changes.origin, changes.used);
+                self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
             }
         }
 
@@ -3037,7 +3036,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 input.caller = new_caller;
                 caller_changed = true;
             }
-            self.apply_prank_effects(curr_depth, tx_origin, changes.origin, changes.used);
+            self.apply_prank_origin_and_use(curr_depth, tx_origin, &changes);
         }
 
         self.apply_next_call_gas_price(curr_depth);
