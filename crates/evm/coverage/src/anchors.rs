@@ -45,6 +45,9 @@ impl ItemAnchor {
 /// fallthrough from elsewhere, as in [`ItemAnchors::jumps`] and [`ItemAnchors::entries`].
 type EdgeAnchor = (ItemAnchor, Option<u32>, Vec<(u32, bool)>);
 
+/// The fallthrough and taken anchors of a split jump, with the jumps that enter the fallthrough.
+type JumpSplit = ((ItemAnchor, ItemAnchor), Vec<(u32, bool)>);
+
 /// Decodes a push immediate as a program counter.
 fn jump_destination(immediate: &[u8]) -> eyre::Result<u32> {
     // We do not support program counters bigger than u32.
@@ -82,9 +85,9 @@ pub fn find_anchors(
         .filter_map(|element| element.index())
         .filter(|&source| seen_sources.insert(source))
         .flat_map(|source| analysis.items_for_source_enumerated(source))
-        .filter_map(|(item_id, item)| {
+        .map(|(item_id, item)| {
             if analysis.empty_special_function_kind(item_id).is_some() {
-                return None;
+                return (None, Vec::new());
             }
             let anchor_loc = item.anchor_loc.as_ref().unwrap_or(&item.loc);
             // A function checks its own entry for shared code.
@@ -117,15 +120,35 @@ pub fn find_anchors(
                 // jump's edge can count it, and when that is ambiguous the arm stays unanchored
                 // instead of taking an instruction that runs with the jump, such as its target.
                 if !arm.is_some_and(|arm| index.has_own_code(arm)) {
-                    return index
+                    let found = index
                         .if_edge(item_id, path_id, &item.loc, arms, &|callee| {
                             analysis.callee_calls(callee)
                         })
                         .or_else(recover)
                         .and_then(|found| check_shared(found).ok());
+                    return (found, Vec::new());
                 }
             }
-            match item.kind {
+            // The push of a jump target runs with the jump that consumes it.
+            if matches!(item.kind, CoverageItemKind::Line | CoverageItemKind::Statement)
+                && index.jump_target_push_only(anchor_loc)
+            {
+                let mut found = index.jump_push_edges(item_id, anchor_loc);
+                if found.is_empty()
+                    && let Some(recovered) = recover()
+                {
+                    found.push(recovered);
+                }
+                let found = found
+                    .into_iter()
+                    .filter_map(|edge| check_shared(edge).ok())
+                    .collect::<Vec<_>>();
+                if found.is_empty() {
+                    warn!(%item, "could not find anchor");
+                }
+                return (None, found);
+            }
+            let found = match item.kind {
                 CoverageItemKind::Branch { path_id: 1, is_first_opcode: true, .. }
                     if item.anchor_loc.is_some() =>
                 {
@@ -174,8 +197,10 @@ pub fn find_anchors(
             .and_then(check_shared)
             .or_else(|error| recover().ok_or(error).and_then(check_shared))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
-            .ok()
+            .ok();
+            (found, Vec::new())
         })
+        .flat_map(|(one, copies)| one.into_iter().chain(copies))
         .for_each(|(anchor, jump, entries)| {
             if let Some(jump) = jump {
                 anchors.jumps.insert(anchors.anchors.len(), jump);
@@ -1104,6 +1129,19 @@ impl<'a> AnchorIndex<'a> {
         own.or(anchors).ok_or_else(|| eyre::eyre!("Could not detect branches in source: {}", loc))
     }
 
+    /// Splits a conditional jump into its fallthrough and taken anchors, with the jumps that enter
+    /// the fallthrough from elsewhere. Fails when the fallthrough is a `JUMPDEST` that a push of
+    /// its address can enter besides a jump, or when those entries cannot be told apart.
+    fn jump_split(&self, item_id: u32, jump: usize, immediate: &[u8]) -> Option<JumpSplit> {
+        let anchors = ItemAnchor::from_branch(item_id, jump, immediate).ok()?;
+        let pc = anchors.0.instruction;
+        if *self.bytecode.get(pc as usize)? == opcode::JUMPDEST {
+            self.only_jumped_to(pc)?;
+        }
+        let entries = self.fallthrough_entries(&anchors).ok()?;
+        Some((anchors, entries))
+    }
+
     /// Finds the anchor that counts the entries into an arm of an `if` that has no code of its
     /// own, from the edge of the conditional jump that enters it, as `gcov` counts arcs.
     ///
@@ -1160,19 +1198,31 @@ impl<'a> AnchorIndex<'a> {
             });
         }
         let &[&(_, jump, immediate)] = jumps.as_slice() else { return None };
-        let anchors = ItemAnchor::from_branch(item_id, jump, immediate).ok()?;
-        let (fallthrough, taken) = &anchors;
-        let pc = fallthrough.instruction;
-        if *self.bytecode.get(pc as usize)? == opcode::JUMPDEST {
-            self.only_jumped_to(pc)?;
-        }
-        let entries = self.fallthrough_entries(&anchors).ok()?;
+        let (anchors, entries) = self.jump_split(item_id, jump, immediate)?;
         let arm_is_taken = self.then_is_taken(&anchors, arms)? ^ (path_id == 1);
+        let (fallthrough, taken) = anchors;
         Some(if arm_is_taken {
-            (taken.clone(), Some(jump as u32), entries)
+            (taken, Some(jump as u32), entries)
         } else {
-            (fallthrough.clone(), None, entries)
+            (fallthrough, None, entries)
         })
+    }
+
+    /// Counts a line or statement whose only code is jump-target pushes from the taken edges of
+    /// the jumps that consume those pushes. Solc folds `if (c) { continue; }` into a conditional
+    /// jump to the statement's target, so the jump is taken exactly when the statement runs. Each
+    /// mapped push that can split its jump contributes its own edge, as when a modifier is
+    /// expanded more than once. A copy whose fallthrough cannot split the jump's hits is left out.
+    fn jump_push_edges(&self, item_id: u32, loc: &SourceLocation) -> Vec<EdgeAnchor> {
+        self.instructions_starting_in(loc)
+            .filter(|&ic| self.starts_in_range(ic, loc))
+            .filter_map(|ic| {
+                let branch = self.branches.binary_search_by_key(&ic, |&(push, ..)| push).ok()?;
+                let &(_, jump, immediate) = self.branches.get(branch)?;
+                let ((_, taken), entries) = self.jump_split(item_id, jump, immediate)?;
+                Some((taken, Some(jump as u32), entries))
+            })
+            .collect()
     }
 
     /// Finds the anchor of an arm of an `if` that has no code of its own and whose condition has
@@ -1404,6 +1454,12 @@ impl<'a> AnchorIndex<'a> {
             self.starts_in_range(ic, loc)
                 && self.branches.binary_search_by_key(&ic, |&(ic, ..)| ic).is_err()
         })
+    }
+
+    /// Returns whether `loc` maps only to pushes that feed a conditional jump.
+    fn jump_target_push_only(&self, loc: &SourceLocation) -> bool {
+        !self.has_own_code(loc)
+            && self.instructions_starting_in(loc).any(|ic| self.starts_in_range(ic, loc))
     }
 
     /// A declaration label can recover an erased call when its sole external edge is
@@ -2756,5 +2812,86 @@ mod tests {
         // mapped to no source, so only the jumps' own spans tell the check from the `if`'s jump.
         let unmapped = "12:3:0;;;0:0:-1;;;12:3:0;;;10:60:0;80:5:0;;;0:0:-1;;";
         assert_eq!(jumps_around_check(next, REVERT, unmapped), [(17, Some(13))]);
+    }
+
+    /// Returns the `(instruction, jump)` of each anchor of a statement spanning bytes 40..48.
+    fn jump_push_anchors(bytecode: &[u8], source_map: &str) -> Vec<(u32, Option<u32>)> {
+        let items = vec![CoverageItem {
+            kind: CoverageItemKind::Statement,
+            loc: location(40..48),
+            anchor_loc: None,
+            hits: 0,
+        }];
+        let analysis = SourceAnalysis::for_test(items, vec![]);
+        let source_map = sourcemap::parse(source_map).unwrap();
+        let ic_pc_map = IcPcMap::new(bytecode);
+        let anchors = find_anchors(bytecode, &source_map, &ic_pc_map, &analysis, &[]);
+        (0..anchors.anchors.len())
+            .map(|i| (anchors.anchors[i].instruction, anchors.jumps.get(&i).copied()))
+            .collect()
+    }
+
+    #[test]
+    fn jump_push_edges_count_each_splittable_copy() {
+        // `PUSH dest; JUMPI` mapped to a statement that has no other code, as solc emits
+        // `if (c) { continue; }`. The taken side is the jump target at pc 8.
+        let one = [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, PUSH0, RETURN];
+        assert_eq!(
+            jump_push_anchors(&one, "12:3:0;40:8:0;12:3:0;80:5:0;;;90:1:0;;"),
+            [(8, Some(4))]
+        );
+
+        // A modifier expanded twice maps a push per copy to the same span. Each copy keeps its
+        // own taken edge.
+        let two = [
+            PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, STOP, PUSH1, 0, PUSH1, 18,
+            JUMPI, PUSH0, POP, STOP, JUMPDEST, STOP,
+        ];
+        assert_eq!(
+            jump_push_anchors(
+                &two,
+                "12:3:0;40:8:0;12:3:0;80:5:0;;;90:1:0;;12:3:0;40:8:0;12:3:0;80:5:0;;;90:1:0;"
+            ),
+            [(8, Some(4)), (18, Some(14))]
+        );
+
+        // The second copy's fallthrough is a `JUMPDEST` that a push of its address can enter
+        // besides a jump, so that copy stays out and the first copy still counts.
+        let mixed = [
+            PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, STOP, PUSH1, 0, PUSH1, 18,
+            JUMPI, JUMPDEST, PUSH0, STOP, JUMPDEST, STOP, PUSH1, 15, PUSH1, 0, JUMP,
+        ];
+        assert_eq!(
+            jump_push_anchors(
+                &mixed,
+                "12:3:0;40:8:0;12:3:0;80:5:0;;;90:1:0;;12:3:0;40:8:0;12:3:0;80:5:0;;;90:1:0;;;80:5:0;;;"
+            ),
+            [(8, Some(4))]
+        );
+
+        // A fallthrough `JUMPDEST` that a push of its address can enter besides a jump cannot
+        // split the jump's hits, so the statement stays unanchored.
+        let entered = [
+            PUSH1, 0, PUSH1, 8, JUMPI, JUMPDEST, PUSH0, RETURN, JUMPDEST, PUSH0, STOP, PUSH1, 5,
+            PUSH1, 0, JUMP,
+        ];
+        assert!(
+            jump_push_anchors(&entered, "12:3:0;40:8:0;12:3:0;80:5:0;;;;90:1:0;;;80:5:0;;;")
+                .is_empty()
+        );
+
+        // Two copies whose fallthroughs cannot split the jump's hits leave the statement
+        // unanchored.
+        let neither = [
+            PUSH1, 0, PUSH1, 8, JUMPI, JUMPDEST, PUSH0, STOP, JUMPDEST, STOP, PUSH1, 0, PUSH1, 18,
+            JUMPI, JUMPDEST, PUSH0, STOP, JUMPDEST, STOP, PUSH1, 5, PUSH1, 15, PUSH1, 0, JUMP,
+        ];
+        assert!(
+            jump_push_anchors(
+                &neither,
+                "12:3:0;40:8:0;12:3:0;80:5:0;;;90:1:0;;12:3:0;40:8:0;12:3:0;80:5:0;;;90:1:0;;80:5:0;80:5:0;;;"
+            )
+            .is_empty()
+        );
     }
 }
