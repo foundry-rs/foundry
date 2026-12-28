@@ -1,4 +1,5 @@
 use super::{hashcons::HashConsed, *};
+use std::sync::OnceLock;
 
 /// Bounds both the number of distinct word nodes inspected by constant-ITE equality expansion and
 /// the unfolded size of the Boolean expression it could produce.
@@ -15,6 +16,11 @@ pub(crate) struct SymBoolExpr {
 pub(in crate::runtime) struct SymBoolExprMemo {
     /// Structural facts about the word nodes the condition reaches.
     facts: ExprFacts,
+    /// The variables [`SymBoolExpr::collect_eval_vars`] adds, set on first use. Solver passes
+    /// check the same path constraints against many models.
+    eval_vars: OnceLock<Box<[Symbol]>>,
+    /// The variables [`SymBoolExpr::collect_vars`] adds, set on first use.
+    vars: OnceLock<Box<[Symbol]>>,
 }
 
 impl SymBoolExprMemo {
@@ -27,7 +33,7 @@ impl SymBoolExprMemo {
             }
             SymBoolExprKind::Cmp(_, left, right) => left.facts().union(right.facts()),
         };
-        Self { facts: facts.of_condition() }
+        Self { facts: facts.of_condition(), ..Default::default() }
     }
 }
 
@@ -756,9 +762,7 @@ impl SymBoolExpr {
         if let Some(value) = self.as_const() {
             return Ok(Some(value));
         }
-        let mut vars = SymbolicVars::default();
-        self.collect_eval_vars(&mut vars);
-        if vars.iter().copied().all(|var| model.contains_name(var)) {
+        if self.eval_vars().iter().all(|&var| model.contains_name(var)) {
             self.eval_model(model).map(Some)
         } else {
             Ok(None)
@@ -882,23 +886,39 @@ impl SymBoolExpr {
     }
 
     /// Adds the variables, `gasleft` values, and hashes of this condition to `vars`, in the order
-    /// of [`visit_unique`]. Subexpressions without them are skipped without being visited.
+    /// of [`visit_unique`].
     pub(crate) fn collect_vars(&self, vars: &mut SymbolicVars) {
-        let _ = visit_unique_nodes::<()>(
-            std::iter::empty(),
-            std::iter::once(self),
-            true,
-            |expr| expr.contains_var() || expr.contains_gasleft(),
-            |expr| expr.contains_var() || expr.contains_gasleft(),
-            |expr| {
-                vars.extend(expr.kind().get_var());
-                ControlFlow::Continue(())
-            },
-        );
+        let cached = self.kind.memo().vars.get_or_init(|| {
+            let mut vars = SymbolicVars::default();
+            // Subexpressions without such leaves are skipped without being visited.
+            let _ = visit_unique_nodes::<()>(
+                std::iter::empty(),
+                std::iter::once(self),
+                true,
+                |expr| expr.contains_var() || expr.contains_gasleft(),
+                |expr| expr.contains_var() || expr.contains_gasleft(),
+                |expr| {
+                    vars.extend(expr.kind().get_var());
+                    ControlFlow::Continue(())
+                },
+            );
+            vars.into_iter().collect()
+        });
+        vars.extend(cached.iter().copied());
     }
 
     pub(crate) fn collect_eval_vars(&self, vars: &mut SymbolicVars) {
-        collect_unique_eval_vars(std::iter::empty(), std::iter::once(self), vars);
+        vars.extend(self.eval_vars().iter().copied());
+    }
+
+    /// Returns the variables that evaluating this condition reads, in the order of
+    /// [`visit_unique`].
+    fn eval_vars(&self) -> &[Symbol] {
+        self.kind.memo().eval_vars.get_or_init(|| {
+            let mut vars = SymbolicVars::default();
+            collect_unique_eval_vars(std::iter::empty(), std::iter::once(self), &mut vars);
+            vars.into_iter().collect()
+        })
     }
 }
 
