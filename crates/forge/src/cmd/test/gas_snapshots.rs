@@ -27,30 +27,44 @@ impl TestArgs {
         outcome: &TestOutcome,
         other_outcomes: &[TestOutcome],
     ) -> Result<()> {
+        let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
+        let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
+        if !check && !emit {
+            return Ok(());
+        }
+
+        let mut test_conflicts = BTreeMap::new();
         let mut outcomes = std::iter::once(outcome).chain(other_outcomes);
         let mut passes = Vec::new();
         for outcome in outcomes.clone() {
             let mut groups = BTreeMap::<String, Snapshots>::new();
             for (group, snapshots) in outcome.tests().flat_map(|(_, test)| &test.gas_snapshots) {
-                groups
-                    .entry(group.clone())
-                    .or_default()
-                    .extend(snapshots.iter().map(|(key, value)| (key.clone(), value.clone())));
+                let entries = groups.entry(group.clone()).or_default();
+                for (key, value) in snapshots {
+                    if let Some(old) = entries.insert(key.clone(), value.clone())
+                        && check
+                        && old != *value
+                    {
+                        test_conflicts.entry((group, key)).or_insert_with(|| {
+                            format!(
+                                "conflicting gas snapshot [{group}][{key}] across tests: {old} and {value}"
+                            )
+                        });
+                    }
+                }
             }
             passes.push(groups);
         }
         if passes.iter().all(BTreeMap::is_empty) {
             return Ok(());
         }
-        let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
-        let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
         if check {
             // With missing/../snapshots, lookup misses the baseline until the writer creates
             // missing/. Make the prefix traversable before checking the file we would overwrite.
             if emit && let Some(prefix) = config.snapshots.ancestors().find(|p| p.ends_with("..")) {
                 fs::create_dir_all(prefix)?;
             }
-            check_gas_snapshots(&config.snapshots, passes.iter().flatten())?;
+            check_gas_snapshots(&config.snapshots, passes.iter().flatten(), &test_conflicts)?;
         }
 
         if emit {
@@ -81,6 +95,10 @@ impl TestArgs {
                     entries.insert(name, value);
                 }
             }
+            // A checked write also needs an unambiguous value for new keys.
+            if let Some(conflict) = test_conflicts.into_values().next() {
+                bail!("{conflict}");
+            }
             for (group, mut snapshots) in groups {
                 let skipped = conflicts.remove(&group).unwrap_or_default();
                 for key in &skipped {
@@ -102,6 +120,7 @@ impl TestArgs {
 fn check_gas_snapshots<'a>(
     dir: &Path,
     groups: impl Iterator<Item = (&'a String, &'a Snapshots)>,
+    test_conflicts: &BTreeMap<(&String, &String), String>,
 ) -> Result<()> {
     let mut passes_by_group = BTreeMap::<_, Vec<_>>::new();
     for (group, snapshots) in groups {
@@ -123,6 +142,8 @@ fn check_gas_snapshots<'a>(
             let Some(first) = values.next() else { continue };
             if let Some(other) = values.find(|value| *value != first) {
                 conflicts.push(snapshot_conflict(group, &key, first, other));
+            } else if let Some(conflict) = test_conflicts.get(&(group, &key)) {
+                conflicts.push(conflict.clone());
             } else if first != &old {
                 if show_title {
                     let title = format_args!("\n[{group}] Failed to match snapshots:");
@@ -228,6 +249,6 @@ mod tests {
             fs::write(&path, r#"{"eth":"0","tempo":"2"}"#).unwrap();
             (&group, &tempo)
         }));
-        assert!(check_gas_snapshots(dir.path(), groups).is_err());
+        assert!(check_gas_snapshots(dir.path(), groups, &BTreeMap::new()).is_err());
     }
 }
