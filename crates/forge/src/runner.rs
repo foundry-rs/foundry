@@ -85,9 +85,9 @@ use foundry_evm_symbolic::{
     ExecutorView, SNAPSHOT_STORAGE_SELECTOR, SYMBOLIC_VM_COMPAT_ADDRESS, SymbolicBranchTarget,
     SymbolicConcreteInput, SymbolicExecutor, SymbolicInvariantCandidateInput,
     SymbolicInvariantCounterexampleKind, SymbolicInvariantRunInput, SymbolicInvariantRunResult,
-    SymbolicInvariantStep, SymbolicInvariantTarget, SymbolicRunInput, SymbolicRunResult,
-    SymbolicStats, SymbolicStopReason, SymbolicStorageAssignment, is_symbolic_failure_revert,
-    symbolic_vm_selectors,
+    SymbolicInvariantStep, SymbolicInvariantSuiteRunInput, SymbolicInvariantTarget,
+    SymbolicRunInput, SymbolicRunResult, SymbolicStats, SymbolicStopReason,
+    SymbolicStorageAssignment, is_symbolic_failure_revert, symbolic_vm_selectors,
 };
 use itertools::Itertools;
 use proptest::test_runner::{RngAlgorithm, TestError, TestRng, TestRunner};
@@ -98,7 +98,7 @@ use std::{
     collections::BTreeMap,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 use tokio::signal;
@@ -427,6 +427,76 @@ fn can_merge_invariant_suite(
         inline_config_for(config, inline_config, contract_name, Some(func))
             .is_ok_and(|config| !config.symbolic.enabled && config.invariant == anchor_config)
     })
+}
+
+struct PrecomputedSymbolicInvariant {
+    result: SymbolicInvariantRunResult,
+    unused_length_keys: Vec<String>,
+}
+
+struct SymbolicInvariantSuiteBucket<'a> {
+    functions: Vec<&'a Function>,
+    results: OnceLock<Mutex<HashMap<String, PrecomputedSymbolicInvariant>>>,
+}
+
+/// Normalizes a predicate's effective [`Config`] to the fields that govern bounded symbolic
+/// invariant exploration so predicates differing only in concrete-fuzzing settings still share
+/// one symbolic handler exploration.
+fn symbolic_invariant_suite_key(config: &Config) -> Option<Config> {
+    if !config.symbolic.enabled
+        || config.symbolic.live
+        || config.symbolic.use_fuzz_frontiers
+        || config.symbolic.check_invariant_frontiers
+        || config.invariant.corpus.corpus_dir.is_some()
+        || config.invariant.corpus.frontier_dir.is_some()
+    {
+        return None;
+    }
+    let mut key = config.clone();
+    key.invariant.runs = 0;
+    key.invariant.shrink_run_limit = 0;
+    key.invariant.timeout = None;
+    key.invariant.show_metrics = false;
+    key.invariant.gas_report_samples = 0;
+    Some(key)
+}
+
+/// Groups boolean symbolic invariant predicates into buckets with compatible symbolic exploration
+/// settings. Only buckets with at least two predicates share handler exploration.
+fn build_symbolic_invariant_suite_buckets<'a>(
+    config: &Config,
+    inline_config: &InlineConfig,
+    contract_name: &str,
+    funcs: &[&'a Function],
+) -> (Vec<SymbolicInvariantSuiteBucket<'a>>, HashMap<String, usize>) {
+    let mut keys: Vec<(Config, Vec<&'a Function>)> = Vec::new();
+    for &func in funcs {
+        let Ok(eff_config) = inline_config_for(config, inline_config, contract_name, Some(func))
+        else {
+            continue;
+        };
+        let Some(key) = symbolic_invariant_suite_key(&eff_config) else {
+            continue;
+        };
+        if let Some((_, group)) = keys.iter_mut().find(|(existing, _)| *existing == key) {
+            group.push(func);
+        } else {
+            keys.push((key, vec![func]));
+        }
+    }
+    let mut buckets = Vec::new();
+    let mut by_sig = HashMap::default();
+    for (_, group) in keys {
+        if group.len() < 2 {
+            continue;
+        }
+        let bucket_idx = buckets.len();
+        for &func in &group {
+            by_sig.insert(func.signature(), bucket_idx);
+        }
+        buckets.push(SymbolicInvariantSuiteBucket { functions: group, results: OnceLock::new() });
+    }
+    (buckets, by_sig)
 }
 
 fn select_invariant_campaigns<'a>(
@@ -1188,6 +1258,24 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             self.name,
         );
 
+        let (symbolic_suite_buckets, symbolic_bucket_by_sig) = if !self.evm_opts.deny_native_value
+            && self.mcr.tcfg.symbolic_artifact_replay.is_none()
+            && self.mcr.tcfg.showmap.is_none()
+            && self.mcr.tcfg.fuzz_minimize.is_none()
+            && !self.mcr.tcfg.fuzz_only
+            && !self.mcr.tcfg.fuzz_failure_replay
+            && !self.contract.abi.functions().any(|func| func.name.is_before_test_setup())
+        {
+            build_symbolic_invariant_suite_buckets(
+                &self.config,
+                &self.mcr.inline_config,
+                self.name,
+                &matched_boolean_invariant_fns,
+            )
+        } else {
+            (Vec::new(), HashMap::default())
+        };
+
         let test_results = functions
             .par_iter()
             .filter_map(|&func| {
@@ -1239,6 +1327,8 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
                 )
                 .entered();
 
+                let symbolic_suite_bucket =
+                    symbolic_bucket_by_sig.get(&sig).map(|&idx| &symbolic_suite_buckets[idx]);
                 let mut res = FunctionRunner::new(&self, &setup).run(
                     func,
                     invariants,
@@ -1246,6 +1336,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
                     kind,
                     call_after_invariant,
                     identified_contracts.as_ref(),
+                    symbolic_suite_bucket,
                 );
                 res.duration = start.elapsed();
 
@@ -2211,6 +2302,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn run(
         mut self,
         func: &Function,
@@ -2219,6 +2311,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         kind: TestFunctionKind,
         call_after_invariant: bool,
         identified_contracts: Option<&ContractsByAddress>,
+        symbolic_suite_bucket: Option<&SymbolicInvariantSuiteBucket<'_>>,
     ) -> TestResult {
         if let Err(e) = self.apply_function_inline_config(func) {
             self.result.single_fail(Some(e.to_string()));
@@ -2283,6 +2376,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     shared_invariant_namespace,
                     call_after_invariant,
                     identified_contracts.unwrap(),
+                    symbolic_suite_bucket,
                 )
             }
             _ => unreachable!(),
@@ -2812,7 +2906,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
     ///
     /// Keys that the contract's configuration also has are shared by tests with other parameters.
     fn warn_unused_length_keys(&self, func: &Function, symbolic: &SymbolicExecutor) {
-        for key in symbolic.unused_length_keys() {
+        self.warn_unused_length_keys_iter(func, symbolic.unused_length_keys());
+    }
+
+    fn warn_unused_length_keys_iter<'b>(
+        &self,
+        func: &Function,
+        unused: impl Iterator<Item = &'b str>,
+    ) {
+        for key in unused {
             if !self.cr.config.symbolic.dynamic_lengths.contains_key(key) {
                 let _ = sh_warn!(
                     "`symbolic.dynamic_lengths` key `{key}` of `{}` matches no dynamic input and \
@@ -4300,6 +4402,166 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         self.result
     }
 
+    fn has_reproducing_persisted_invariant_failure(
+        &self,
+        failure_dir: &Path,
+        predicate: &Function,
+        fail_on_revert: bool,
+        current_settings: &InvariantSettings,
+        call_after_invariant: bool,
+    ) -> bool {
+        let Some(InvariantPersistedFailure {
+            mut call_sequence,
+            assertion_failure,
+            storage,
+            failure_site,
+            ..
+        }) = persisted_invariant_failure_with_warnings(
+            failure_dir,
+            predicate,
+            current_settings,
+            false,
+        )
+        else {
+            return false;
+        };
+        let replay_contract = InvariantContract::new(
+            self.address,
+            self.cr.name,
+            vec![(predicate, fail_on_revert)],
+            0,
+            call_after_invariant,
+            &self.cr.contract.abi,
+        );
+        let Ok((_, replay)) = self.replay_persisted_call_sequence(
+            &replay_contract,
+            &mut call_sequence,
+            assertion_failure,
+            &storage,
+        ) else {
+            return false;
+        };
+        if replay.success {
+            return false;
+        }
+        let Some(confirmed_failure_site) =
+            replay.failure_site.map(SymbolicInvariantFailureSite::from)
+        else {
+            return false;
+        };
+        failure_site.is_none_or(|expected| expected == confirmed_failure_site)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn take_precomputed_symbolic_invariant(
+        &self,
+        bucket: &SymbolicInvariantSuiteBucket<'_>,
+        anchor: &Function,
+        evm: &InvariantExecutor<'_, FEN>,
+        targeted: &FuzzRunIdentifiedContracts,
+        sender_filters: &SenderFilters,
+        symbolic_targets: &[SymbolicInvariantTarget],
+        after_invariant: Option<&Function>,
+        anchor_fail_on_revert: bool,
+        invariant_config: &InvariantConfig,
+        symbolic_config: &SymbolicConfig,
+        current_settings: &InvariantSettings,
+        shared_invariant_namespace: bool,
+        execution_profile: &str,
+        execution_pass: &str,
+        call_after_invariant: bool,
+    ) -> Option<PrecomputedSymbolicInvariant> {
+        let map = bucket.results.get_or_init(|| {
+            let mut results = HashMap::default();
+            if self.cr.tcfg.early_exit.should_stop() {
+                return Mutex::new(results);
+            }
+            let eligible = bucket
+                .functions
+                .iter()
+                .copied()
+                .filter(|&pred| {
+                    if self.invariant_skip_reason(pred).is_some() {
+                        return false;
+                    }
+                    if pred != anchor
+                        && let Some(persist_dir) = invariant_config.failure_persist_dir.clone()
+                    {
+                        let mut corpus = invariant_config.corpus.clone();
+                        let pred_isolated =
+                            (!shared_invariant_namespace).then_some(pred.name.as_str());
+                        let pred_failure_dir = invariant_suite_paths(
+                            &mut corpus,
+                            persist_dir,
+                            self.cr.name,
+                            pred_isolated,
+                            execution_profile,
+                            execution_pass,
+                        );
+                        if self.has_reproducing_persisted_invariant_failure(
+                            &pred_failure_dir,
+                            pred,
+                            anchor_fail_on_revert,
+                            current_settings,
+                            call_after_invariant,
+                        ) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect::<Vec<_>>();
+            if eligible.len() < 2 {
+                return Mutex::new(results);
+            }
+
+            let executor = &evm.executor;
+            let make_executor = || {
+                ExecutorView::new(executor)
+                    .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals)
+            };
+            let should_stop = || self.cr.tcfg.early_exit.should_stop();
+            let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
+            let suite_results = symbolic.run_invariant_suite(SymbolicInvariantSuiteRunInput {
+                executor: make_executor(),
+                make_executor: &make_executor,
+                invariant_address: self.address,
+                sender: self.sender,
+                invariants: eligible.clone(),
+                after_invariant,
+                targets: symbolic_targets.to_vec(),
+                senders: sender_filters.targeted.clone(),
+                excluded_senders: sender_filters.excluded.clone(),
+                depth: symbolic_config.invariant_depth as usize,
+                min_depth: match invariant_config.depth_mode {
+                    InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
+                    InvariantDepthMode::Random => *invariant_config.run_depths().start(),
+                } as usize,
+                check_interval: invariant_config.check_interval,
+                fail_on_revert: anchor_fail_on_revert,
+                ffi_enabled: self.config.ffi,
+                max_workers: Some(rayon::current_num_threads()),
+                should_stop: Some(&should_stop),
+                dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
+            });
+            if should_stop() {
+                return Mutex::new(results);
+            }
+            for (idx, (pred, result)) in eligible.into_iter().zip(suite_results).enumerate() {
+                let unused_length_keys = symbolic
+                    .unused_length_keys_for_suite_predicate(idx)
+                    .map(str::to_owned)
+                    .collect();
+                results.insert(
+                    pred.signature(),
+                    PrecomputedSymbolicInvariant { result, unused_length_keys },
+                );
+            }
+            Mutex::new(results)
+        });
+        map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&anchor.signature())
+    }
+
     fn run_invariant_test(
         mut self,
         func: &Function,
@@ -4307,6 +4569,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         shared_invariant_namespace: bool,
         call_after_invariant: bool,
         identified_contracts: &ContractsByAddress,
+        symbolic_suite_bucket: Option<&SymbolicInvariantSuiteBucket<'_>>,
     ) -> TestResult {
         let fuzz_failure_replay = self.cr.mcr.tcfg.fuzz_failure_replay;
         let mut invariant_config = self.config.invariant.clone();
@@ -4774,7 +5037,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let confirmed_anchor_failure =
             replayed_predicate_failures.iter().any(|(name, ..)| name == &anchor.name);
         // Do not record a symbolic PASS for an anchor already confirmed to fail concretely.
-        if self.config.symbolic.enabled && !is_optimization && !confirmed_anchor_failure {
+        if self.config.symbolic.enabled
+            && !is_optimization
+            && !confirmed_anchor_failure
+            && !self.cr.tcfg.early_exit.should_stop()
+        {
             let anchor_fail_on_revert = invariant_contract.invariant_fns[anchor_idx].1;
             let after_invariant = call_after_invariant
                 .then(|| {
@@ -4817,27 +5084,63 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     None,
                 )
             };
+            let precomputed_symbolic = symbolic_suite_bucket.and_then(|bucket| {
+                self.take_precomputed_symbolic_invariant(
+                    bucket,
+                    anchor,
+                    &evm,
+                    &targeted,
+                    &sender_filters,
+                    &symbolic_targets,
+                    after_invariant,
+                    anchor_fail_on_revert,
+                    invariant_config,
+                    &symbolic_config,
+                    &current_settings,
+                    shared_invariant_namespace,
+                    execution_profile,
+                    execution_pass,
+                    call_after_invariant,
+                )
+            });
             let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
-            match symbolic.run_invariant(SymbolicInvariantRunInput {
-                executor: ExecutorView::new(&evm.executor)
-                    .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
-                invariant_address: self.address,
-                sender: self.sender,
-                invariant: anchor,
-                after_invariant,
-                targets: symbolic_targets,
-                senders: sender_filters.targeted.clone(),
-                excluded_senders: sender_filters.excluded.clone(),
-                depth: symbolic_config.invariant_depth as usize,
-                min_depth: match invariant_config.depth_mode {
-                    InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
-                    InvariantDepthMode::Random => *invariant_config.run_depths().start(),
-                } as usize,
-                check_interval: invariant_config.check_interval,
-                fail_on_revert: anchor_fail_on_revert,
-                ffi_enabled: self.config.ffi,
-                dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
-            }) {
+            let (sym_result, precomputed_unused) = match precomputed_symbolic {
+                Some(precomputed) => (precomputed.result, Some(precomputed.unused_length_keys)),
+                None if self.cr.tcfg.early_exit.should_stop() => (
+                    SymbolicInvariantRunResult::Incomplete {
+                        kind: SymbolicStopReason::Timeout,
+                        reason: "symbolic execution stopped early".to_string(),
+                        stats: SymbolicStats::default(),
+                    },
+                    None,
+                ),
+                None => (
+                    symbolic.run_invariant(SymbolicInvariantRunInput {
+                        executor: ExecutorView::new(&evm.executor).with_project(
+                            &self.cr.mcr.known_contracts,
+                            &self.cr.mcr.invariant_literals,
+                        ),
+                        invariant_address: self.address,
+                        sender: self.sender,
+                        invariant: anchor,
+                        after_invariant,
+                        targets: symbolic_targets,
+                        senders: sender_filters.targeted.clone(),
+                        excluded_senders: sender_filters.excluded.clone(),
+                        depth: symbolic_config.invariant_depth as usize,
+                        min_depth: match invariant_config.depth_mode {
+                            InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
+                            InvariantDepthMode::Random => *invariant_config.run_depths().start(),
+                        } as usize,
+                        check_interval: invariant_config.check_interval,
+                        fail_on_revert: anchor_fail_on_revert,
+                        ffi_enabled: self.config.ffi,
+                        dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
+                    }),
+                    None,
+                ),
+            };
+            match sym_result {
                 SymbolicInvariantRunResult::Safe(stats) => {
                     self.result.record_symbolic(match unsupported_domain_reason {
                         Some(reason) => incomplete(
@@ -4847,7 +5150,13 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                             SymbolicReplayMetadata::not_required(),
                         ),
                         None => {
-                            self.warn_unused_length_keys(anchor, &symbolic);
+                            match &precomputed_unused {
+                                Some(unused) => self.warn_unused_length_keys_iter(
+                                    anchor,
+                                    unused.iter().map(String::as_str),
+                                ),
+                                None => self.warn_unused_length_keys(anchor, &symbolic),
+                            }
                             SymbolicResult::pass(&symbolic_config, stats)
                         }
                     });
@@ -6172,12 +6481,22 @@ fn persisted_call_sequence(
     path: &Path,
     current_settings: &InvariantSettings,
 ) -> Option<InvariantPersistedFailure> {
+    persisted_call_sequence_with_warnings(path, current_settings, true)
+}
+
+fn persisted_call_sequence_with_warnings(
+    path: &Path,
+    current_settings: &InvariantSettings,
+    warn: bool,
+) -> Option<InvariantPersistedFailure> {
     let persisted = foundry_common::fs::read_json_file::<InvariantPersistedFailure>(path).ok()?;
     let targets = persisted.call_sequence.iter().filter_map(|call| call.addr);
     if let Some(diff) = persisted.settings.diff(current_settings, targets) {
-        let _ = sh_warn!(
-            "Failure from {path:?} file was ignored because invariant test settings have changed: {diff}"
-        );
+        if warn {
+            let _ = sh_warn!(
+                "Failure from {path:?} file was ignored because invariant test settings have changed: {diff}"
+            );
+        }
         return None;
     }
     Some(persisted)
@@ -6214,18 +6533,34 @@ fn persisted_invariant_failure(
     invariant: &Function,
     current_settings: &InvariantSettings,
 ) -> Option<InvariantPersistedFailure> {
-    persisted_call_sequence(&invariant_failure_file(failure_dir, invariant), current_settings)
-        .or_else(|| {
-            // Older Foundry versions stored invariant failures directly under the failure root.
-            let legacy_path = canonicalized(failure_dir.join(&invariant.name));
-            let persisted = persisted_call_sequence(&legacy_path, current_settings)?;
+    persisted_invariant_failure_with_warnings(failure_dir, invariant, current_settings, true)
+}
+
+fn persisted_invariant_failure_with_warnings(
+    failure_dir: &Path,
+    invariant: &Function,
+    current_settings: &InvariantSettings,
+    warn: bool,
+) -> Option<InvariantPersistedFailure> {
+    persisted_call_sequence_with_warnings(
+        &invariant_failure_file(failure_dir, invariant),
+        current_settings,
+        warn,
+    )
+    .or_else(|| {
+        // Older Foundry versions stored invariant failures directly under the failure root.
+        let legacy_path = canonicalized(failure_dir.join(&invariant.name));
+        let persisted =
+            persisted_call_sequence_with_warnings(&legacy_path, current_settings, warn)?;
+        if warn {
             let _ = sh_warn!(
                 "Using legacy invariant failure cache at {}; new failures will be persisted under {}/invariants.",
                 legacy_path.display(),
                 failure_dir.display(),
             );
-            Some(persisted)
-        })
+        }
+        Some(persisted)
+    })
 }
 
 /// Converts a persisted counterexample to `BasicTxDetails`, setting `show_solidity` in place.

@@ -730,8 +730,12 @@ When `--symbolic` is enabled, `invariant*` and `statefulFuzz*` functions first r
 a bounded symbolic call sequence. A replayed counterexample fails the test.
 Otherwise the normal invariant fuzz campaign follows and decides the status, also
 when the symbolic run was incomplete.
-Each selected symbolic invariant runs in a separate campaign with its own inline
-configuration, result, and counterexample replay.
+Compatible boolean symbolic invariants with matching symbolic configuration
+(without `live`, frontier seeding, corpus/frontier directories, or `beforeTestSetup`)
+share one bounded symbolic handler exploration while checking predicates in parallel
+across a bounded worker pool with independent per-predicate solver and timeout budgets.
+Each selected symbolic invariant still reports its own result, counterexample replay,
+and concrete fallback campaign.
 
 ```solidity
 contract CounterInvariant is Test {

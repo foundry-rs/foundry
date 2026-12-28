@@ -4488,7 +4488,7 @@ impl StorageMark {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SymbolicReplayStorageSlot {
     address: Address,
     slot: U256,
@@ -6645,11 +6645,52 @@ impl SymbolicWorld {
     /// Merges the replay metadata of `check`, a world of a check that commits nothing. Forge drops
     /// the values such a check draws, so the cached slots stay as they were.
     pub(crate) fn merge_check_metadata_from(&mut self, check: &Self) {
+        if Arc::ptr_eq(&self.state, &check.state) {
+            self.legacy_failed_unmodeled |= check.legacy_failed_unmodeled;
+            return;
+        }
         let cached = self.cached_slots.clone();
         self.merge_replay_metadata_from(check);
         if self.cached_slots != cached {
             Arc::make_mut(&mut self.state).cached_slots = cached;
         }
+    }
+
+    /// Returns whether a non-terminal predicate check recorded replay or aliasing metadata that
+    /// could affect subsequent handler sequence steps (excluding transaction-local `loaded_slots`,
+    /// which are cleared on the next top-level sequence step, and `state_reads` of accounts
+    /// already present in `executor`).
+    pub(crate) fn check_metadata_changed_from(
+        &self,
+        base: &Self,
+        executor: &ExecutorView<'_>,
+    ) -> bool {
+        if self.legacy_failed_unmodeled != base.legacy_failed_unmodeled {
+            return true;
+        }
+        if Arc::ptr_eq(&self.state, &base.state) {
+            return false;
+        }
+        self.replay_storage_slots != base.replay_storage_slots
+            || self.replay_symbolic_storage_keys != base.replay_symbolic_storage_keys
+            || self.cooled_slots != base.cooled_slots
+            || self.arbitrary_storage_test_accounts != base.arbitrary_storage_test_accounts
+            || self.arbitrary_storage_accounts != base.arbitrary_storage_accounts
+            || self.symbolic_base_read_accounts != base.symbolic_base_read_accounts
+            || self.concrete_slot_symbols != base.concrete_slot_symbols
+            || self.explicit_slots != base.explicit_slots
+            || self.untracked_slots != base.untracked_slots
+            || self.symbolic_code_accounts != base.symbolic_code_accounts
+            || self.initial_balances != base.initial_balances
+            || self.symbolic_codehash_accounts != base.symbolic_codehash_accounts
+            || self.code_write_history != base.code_write_history
+            || self.symbolic_address_aliases != base.symbolic_address_aliases
+            || self.symbolic_address_equivalences != base.symbolic_address_equivalences
+            || self.pranked_symbolic_addresses != base.pranked_symbolic_addresses
+            || self.guarded_symbolic_addresses != base.guarded_symbolic_addresses
+            || self.state_reads.iter().any(|address| {
+                !base.state_reads.contains(address) && !executor.account_addresses.contains(address)
+            })
     }
 
     /// Keeps the cached slots of `other`, a reverted world that branched from this one, as Forge

@@ -9,6 +9,9 @@ use foundry_test_utils::{TestCommand, forgetest_init, str, util::OutputExt};
 use serde_json::Value;
 use std::ffi::OsStr;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 #[forgetest_init]
 fn symbolic_invariant_runs_before_fuzz_campaign(prj: _, cmd: _) {
     prj.update_config(|config| config.invariant.runs = 0);
@@ -5070,6 +5073,786 @@ contract SymbolicInvariantLoopBound is Test {
         result["symbolic"]["incomplete"]["reason"], "symbolic loop bound exceeded (2)",
         "{result}"
     );
+}
+
+// Verifies that compatible boolean symbolic invariants in a contract share one bounded handler
+// exploration across depths (1x handler solver queries instead of Nx) while keeping per-predicate
+// verdicts isolated (passing, incomplete `vm.assume`, and depth-2 counterexample replay).
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_invariant_suite_shares_handler_exploration(prj: _, cmd: _) {
+    let query_log = prj.root().join("solver-queries.log");
+    let solver = prj.root().join("counting-unsat.sh");
+    std::fs::write(
+        &solver,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    exit 0
+fi
+printf 'q\n' >> '{}'
+cat >/dev/null
+printf 'unsat\n'
+"#,
+            query_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+
+    prj.add_test(
+        "SymbolicSharedExploration.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SharedExplorationHandler {
+    uint256 public value;
+    uint256 public armed;
+    uint256 public tripped;
+
+    function step(uint128 a, uint128 b) external {
+        unchecked {
+            if (
+                a > 1 && b > 1
+                    && uint256(a) * uint256(b)
+                        == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
+            ) {
+                value = 1;
+            }
+        }
+    }
+
+    function poke(uint8 x) external {
+        if (armed == 1) {
+            tripped = 1;
+        } else if (x == 5) {
+            armed = 1;
+        }
+    }
+}
+
+contract SymbolicSharedExploration is Test {
+    SharedExplorationHandler handler;
+
+    function setUp() public {
+        handler = new SharedExplorationHandler();
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_a() public view {
+        assertEq(handler.value(), 0);
+    }
+
+    function invariant_b() public view {
+        assertTrue(handler.value() < 2);
+    }
+
+    function invariant_assume() public view {
+        vm.assume(handler.armed() == 0);
+        assertEq(handler.value(), 0);
+    }
+
+    function invariant_broken() public view {
+        assertEq(handler.tripped(), 0);
+    }
+}
+"#,
+    );
+
+    cmd.arg("build").assert_success();
+
+    // Baseline: single predicate run at depth 2.
+    let single_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicSharedExploration",
+            "--match-test",
+            "invariant_a",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(json_test_result(&single_out, "invariant_a()")["symbolic"]["status"], "pass");
+    let single_queries = std::fs::read_to_string(&query_log).unwrap().lines().count();
+    assert!(single_queries >= 1, "expected handler branch to query solver");
+    std::fs::remove_file(&query_log).unwrap();
+
+    // Merged suite: all four predicates share one depth-2 handler exploration so solver queries
+    // stay at 1x while each predicate keeps its own pass / incomplete / counterexample verdict.
+    let suite_out = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSharedExploration"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for sig in ["invariant_a()", "invariant_b()"] {
+        let res = json_test_result(&suite_out, sig);
+        assert_eq!(res["status"], "Success", "{sig}: {res}");
+        assert_eq!(res["symbolic"]["status"], "pass", "{sig}: {res}");
+    }
+    let assumed = json_test_result(&suite_out, "invariant_assume()");
+    assert_eq!(assumed["status"], "Success", "{assumed}");
+    assert_eq!(assumed["symbolic"]["status"], "incomplete", "{assumed}");
+    assert_eq!(
+        assumed["symbolic"]["incomplete"]["reason"],
+        "unsupported symbolic execution feature: vm.assume may reject an invariant predicate",
+        "{assumed}"
+    );
+
+    let broken = json_test_result(&suite_out, "invariant_broken()");
+    assert_eq!(broken["status"], "Failure", "{broken}");
+    assert_eq!(broken["symbolic"]["status"], "fail_counterexample", "{broken}");
+    assert_eq!(broken["symbolic"]["replay"]["status"], "confirmed", "{broken}");
+
+    let suite_queries = std::fs::read_to_string(&query_log).unwrap().lines().count();
+    assert_eq!(
+        suite_queries, single_queries,
+        "expected 4-predicate depth-2 suite to share handler exploration ({single_queries} queries), got {suite_queries}"
+    );
+}
+
+// Verifies that batched predicates under a capped worker pool each keep their own
+// `symbolic.timeout` allowance (not a single shared deadline across queued predicates), and that
+// concrete fallback, persisted replay, and handler assertion replay match normal invariant runs.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_invariant_suite_per_predicate_timeout_and_fallback(prj: _, cmd: _) {
+    let query_log = prj.root().join("slow-queries.log");
+    let slow_solver = prj.root().join("slow-unsat.sh");
+    std::fs::write(
+        &slow_solver,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    exit 0
+fi
+printf 'q\n' >> '{}'
+cat >/dev/null
+sleep 0.6
+printf 'unsat\n'
+"#,
+            query_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.timeout = Some(2);
+        config.symbolic.solver_command = Some(slow_solver.display().to_string());
+    });
+
+    prj.add_test(
+        "SymbolicSuiteTimeout.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract TimeoutTarget {
+    uint128 public a;
+    uint128 public b;
+
+    function set(uint128 _a, uint128 _b) external {
+        if (_a > 1 && _b > 1) {
+            a = _a;
+            b = _b;
+        }
+    }
+}
+
+contract SymbolicSuiteTimeout is Test {
+    TimeoutTarget target;
+
+    function setUp() public {
+        target = new TimeoutTarget();
+        targetContract(address(target));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_p1() public view {
+        unchecked {
+            assert(uint256(target.a()) * uint256(target.b()) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601);
+        }
+    }
+
+    function invariant_p2() public view {
+        unchecked {
+            assert(uint256(target.a()) * uint256(target.b()) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e603);
+        }
+    }
+
+    function invariant_p3() public view {
+        unchecked {
+            assert(uint256(target.a()) * uint256(target.b()) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e607);
+        }
+    }
+
+    function invariant_p4() public view {
+        unchecked {
+            assert(uint256(target.a()) * uint256(target.b()) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e609);
+        }
+    }
+}
+"#,
+    );
+
+    // With 1 worker (`RAYON_NUM_THREADS=1`), all 4 predicates are batched sequentially (~2.4s >
+    // timeout=2s total wall time). Each predicate gets its own 2s budget and passes instead of
+    // timing out behind queued siblings.
+    cmd.env("RAYON_NUM_THREADS", "1");
+    let timeout_out = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuiteTimeout"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    for sig in ["invariant_p1()", "invariant_p2()", "invariant_p3()", "invariant_p4()"] {
+        let res = json_test_result(&timeout_out, sig);
+        assert_eq!(res["status"], "Success", "{sig}: {res}");
+        assert_eq!(res["symbolic"]["status"], "pass", "{sig}: {res}");
+    }
+    let slow_queries = std::fs::read_to_string(&query_log).unwrap().lines().count();
+    assert!(slow_queries >= 4, "expected at least 4 slow predicate queries, got {slow_queries}");
+}
+
+// Covers concrete fallback (`runs > 0` with `afterInvariant`), persisted failure replay on rerun,
+// and handler assertion replay when predicates share symbolic handler exploration.
+#[forgetest_init]
+fn symbolic_invariant_suite_concrete_fallback_and_handler_replay(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 4;
+        config.invariant.depth = 4;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicSuiteFallback.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SuiteFallbackHandler {
+    uint256 public steps;
+    uint256 public tripped;
+
+    function bump(uint8 v) external {
+        steps += 1;
+        if (v == 7) {
+            tripped = 1;
+        }
+    }
+}
+
+contract SymbolicSuiteFallback is Test {
+    SuiteFallbackHandler handler;
+
+    function setUp() public {
+        handler = new SuiteFallbackHandler();
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function afterInvariant() public view {
+        assertTrue(handler.steps() < 1000);
+    }
+
+    function invariant_alwaysSafe() public view {
+        assertTrue(handler.steps() < 1000);
+    }
+
+    function invariant_symBroken() public view {
+        assertEq(handler.tripped(), 0);
+    }
+
+    function invariant_concreteBroken() public view {
+        assertTrue(handler.steps() <= 1);
+    }
+}
+
+contract SuiteHandlerAssertTarget {
+    uint256 public seen;
+
+    function trip(uint8 v) external {
+        seen = v;
+        if (v == 9) {
+            assert(false);
+        }
+    }
+}
+
+contract SymbolicSuiteHandlerAssert is Test {
+    function setUp() public {
+        targetContract(address(new SuiteHandlerAssertTarget()));
+        targetSender(address(0x1234));
+    }
+
+    /// forge-config: default.invariant.runs = 0
+    function invariant_p1() public pure {
+        assertTrue(true);
+    }
+
+    /// forge-config: default.invariant.runs = 0
+    function invariant_p2() public pure {
+        assertTrue(true);
+    }
+}
+"#,
+    );
+
+    let first_out = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuiteFallback"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+
+    let safe = json_test_result(&first_out, "invariant_alwaysSafe()");
+    assert_eq!(safe["status"], "Success", "{safe}");
+    assert_eq!(safe["symbolic"]["status"], "pass", "{safe}");
+
+    let sym_broken = json_test_result(&first_out, "invariant_symBroken()");
+    assert_eq!(sym_broken["status"], "Failure", "{sym_broken}");
+    assert_eq!(sym_broken["symbolic"]["status"], "fail_counterexample", "{sym_broken}");
+    assert_eq!(sym_broken["symbolic"]["replay"]["status"], "confirmed", "{sym_broken}");
+
+    let concrete_broken = json_test_result(&first_out, "invariant_concreteBroken()");
+    assert_eq!(concrete_broken["status"], "Failure", "{concrete_broken}");
+    assert_eq!(concrete_broken["symbolic"]["status"], "pass", "{concrete_broken}");
+
+    // Second run: persisted failures replay cleanly without affecting the passing sibling.
+    let replay_out = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuiteFallback"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(json_test_result(&replay_out, "invariant_alwaysSafe()")["status"], "Success");
+    assert_eq!(json_test_result(&replay_out, "invariant_symBroken()")["status"], "Failure");
+    assert_eq!(json_test_result(&replay_out, "invariant_concreteBroken()")["status"], "Failure");
+
+    // Handler assertion counterexample: both predicates confirm and retain execution traces.
+    let handler_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "-vvv",
+            "--match-contract",
+            "SymbolicSuiteHandlerAssert",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for sig in ["invariant_p1()", "invariant_p2()"] {
+        let res = json_test_result(&handler_out, sig);
+        assert_eq!(res["status"], "Failure", "{sig}: {res}");
+        assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{sig}: {res}");
+        assert_eq!(res["symbolic"]["call_trace"]["available"], true, "{sig}: {res}");
+        assert!(
+            res["traces"].as_array().is_some_and(|traces| !traces.is_empty()),
+            "{sig}: expected non-empty traces on handler counterexample: {res}"
+        );
+    }
+}
+
+// Verifies that predicates mutating check-carried metadata (symbolic address aliasing or arbitrary
+// storage reads) at non-terminal depths fall back standalone instead of folding branch-specific
+// metadata across paths (no false `Safe`), and that `max_paths` stays bounded per predicate.
+#[forgetest_init]
+fn symbolic_invariant_suite_metadata_fallback_and_path_limit(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.invariant.check_interval = 1;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicSuiteMetadataFallback.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract AliasTarget {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    address public a;
+    address public b;
+    bool public funded;
+
+    function setPair(address _a, address _b) external {
+        if (a == address(0) && _a != address(0) && _b != address(0)) {
+            a = _a;
+            b = _b;
+            // Touch `a` so depth-1 predicate checks touching `b` split on `b == a` vs `b != a`.
+            uint256 bal = _a.balance;
+            bal;
+        }
+    }
+
+    function fundB() external {
+        if (a != address(0) && b != address(0) && !funded) {
+            funded = true;
+            VM.deal(b, b.balance + 1);
+        }
+    }
+}
+
+contract SymbolicSuiteAliasFallback is Test {
+    AliasTarget target;
+
+    function setUp() public {
+        target = new AliasTarget();
+        vm.deal(address(target), 10);
+        targetContract(address(target));
+        targetSender(address(0x1234));
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 18
+    function invariant_aliasBug() public view {
+        address a = target.a();
+        address b = target.b();
+        if (b != address(0)) {
+            uint256 bal = b.balance;
+            if (a != b) {
+                assertEq(bal, 0);
+            }
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 18
+    function invariant_aliasSafe() public view {
+        address a = target.a();
+        address b = target.b();
+        if (b != address(0)) {
+            uint256 bal = b.balance;
+            assertTrue(a != address(0) || bal == 0);
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 18
+    function invariant_siblingSafe() public view {
+        assertTrue(address(target) != address(0));
+    }
+}
+
+contract PathLimitTarget {
+    uint256 public step;
+
+    function inc(uint8 x) external {
+        if (x == 1) {
+            step += 1;
+        } else {
+            step += 2;
+        }
+    }
+}
+
+contract SymbolicSuitePathLimit is Test {
+    PathLimitTarget target;
+
+    function setUp() public {
+        target = new PathLimitTarget();
+        targetContract(address(target));
+        targetSender(address(0x1234));
+    }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    function invariant_limitA() public view {
+        assertTrue(target.step() < 100);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    function invariant_limitB() public view {
+        assertTrue(target.step() < 200);
+    }
+}
+"#,
+    );
+
+    let alias_out = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuiteAliasFallback"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let alias_bug = json_test_result(&alias_out, "invariant_aliasBug()");
+    assert_eq!(alias_bug["status"], "Failure", "{alias_bug}");
+    assert_eq!(alias_bug["symbolic"]["status"], "fail_counterexample", "{alias_bug}");
+    assert_eq!(alias_bug["symbolic"]["replay"]["status"], "confirmed", "{alias_bug}");
+    let alias_safe = json_test_result(&alias_out, "invariant_aliasSafe()");
+    assert_eq!(alias_safe["status"], "Success", "{alias_safe}");
+    assert_eq!(alias_safe["symbolic"]["status"], "pass", "{alias_safe}");
+    let sibling = json_test_result(&alias_out, "invariant_siblingSafe()");
+    assert_eq!(sibling["status"], "Success", "{sibling}");
+    assert_eq!(sibling["symbolic"]["status"], "pass", "{sibling}");
+
+    let limit_out = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuitePathLimit"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    for sig in ["invariant_limitA()", "invariant_limitB()"] {
+        let res = json_test_result(&limit_out, sig);
+        assert_eq!(res["status"], "Success", "{sig}: {res}");
+        assert_eq!(res["symbolic"]["status"], "incomplete", "{sig}: {res}");
+        assert!(
+            res["symbolic"]["incomplete"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("symbolic path limit exceeded (3)")),
+            "{sig}: {res}"
+        );
+        let paths = res["symbolic"]["solver"]["stats"]["paths"].as_u64().unwrap();
+        assert!(paths <= 3, "{sig}: expected stats.paths <= 3, got {paths} ({res})");
+    }
+}
+
+// Verifies that (1) a predicate that already found a counterexample during the `Skip` pass is not
+// re-run or overwritten by `Yield`/`Drain` retries for siblings deferred on hard arithmetic, and
+// (2) parallel predicate workers assign deterministic symbol IDs so emitted SMT text (`bvmul`
+// operand order) does not vary with thread scheduling.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_invariant_suite_retry_preserves_counterexample_and_smt_order(prj: _, cmd: _) {
+    // Part 1: Yield/Drain retry must preserve an already-found counterexample and terminal
+    // predicate errors (`vm.assume`) instead of re-running them into a deferred nested
+    // hard-arithmetic timeout.
+    let slow_unknown = prj.root().join("slow-unknown.sh");
+    std::fs::write(
+        &slow_unknown,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    exit 0
+fi
+cat >/dev/null
+sleep 1.2
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_unknown, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.timeout = Some(1);
+        config.symbolic.solver_command = Some(slow_unknown.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicSuiteRetryKeepCe.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract RetryKeepCeSubTarget {
+    uint256 public hard;
+
+    function checkHard(uint128 a, uint128 b) external {
+        unchecked {
+            if (
+                a > 1 && b > 1
+                    && uint256(a) * uint256(b)
+                        == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
+            ) {
+                hard = 1;
+            }
+        }
+    }
+}
+
+contract RetryKeepCeHandler {
+    RetryKeepCeSubTarget public sub;
+    uint256 public easy;
+
+    constructor(RetryKeepCeSubTarget sub_) {
+        sub = sub_;
+    }
+
+    function poke(uint128 a, uint128 b, uint8 mode) external {
+        if (mode == 0) {
+            sub.checkHard(a, b);
+        } else if (mode == 7) {
+            easy = 1;
+        }
+    }
+}
+
+contract SymbolicSuiteRetryKeepCe is Test {
+    RetryKeepCeSubTarget sub;
+    RetryKeepCeHandler handler;
+
+    function setUp() public {
+        sub = new RetryKeepCeSubTarget();
+        handler = new RetryKeepCeHandler(sub);
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_easyBroken() public view {
+        assertEq(handler.easy(), 0);
+    }
+
+    function invariant_assumeRejected() public view {
+        vm.assume(handler.easy() == 0);
+        assertEq(sub.hard(), 0);
+    }
+
+    function invariant_hardSafe() public view {
+        assertEq(sub.hard(), 0);
+    }
+}
+"#,
+    );
+
+    let retry_out = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuiteRetryKeepCe"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let easy = json_test_result(&retry_out, "invariant_easyBroken()");
+    assert_eq!(easy["status"], "Failure", "{easy}");
+    assert_eq!(easy["symbolic"]["status"], "fail_counterexample", "{easy}");
+    assert_eq!(easy["symbolic"]["replay"]["status"], "confirmed", "{easy}");
+    let assumed = json_test_result(&retry_out, "invariant_assumeRejected()");
+    assert_eq!(assumed["status"], "Success", "{assumed}");
+    assert_eq!(assumed["symbolic"]["status"], "incomplete", "{assumed}");
+    assert_eq!(
+        assumed["symbolic"]["incomplete"]["reason"],
+        "unsupported symbolic execution feature: vm.assume may reject an invariant predicate",
+        "{assumed}"
+    );
+    let hard = json_test_result(&retry_out, "invariant_hardSafe()");
+    assert_eq!(hard["status"], "Success", "{hard}");
+    assert_eq!(hard["symbolic"]["status"], "incomplete", "{hard}");
+
+    // Part 2: 3-invariant `bvmul` suite must emit identical `(bvmul ...)` SMT text across runs
+    // regardless of thread scheduling.
+    let smt_log = prj.root().join("smt-bvmul.log");
+    let solver = prj.root().join("log-bvmul-unsat.sh");
+    std::fs::write(
+        &solver,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    exit 0
+fi
+cat | grep -o '(bvmul [^)]*)' >> '{}' || true
+printf 'unsat\n'
+"#,
+            smt_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicSuiteDeterministicSmt.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract BvMulTarget {
+    uint128 public x;
+    uint128 public y;
+
+    function set(uint128 _x, uint128 _y) external {
+        if (_x > 1 && _y > 1) {
+            x = _x;
+            y = _y;
+        }
+    }
+}
+
+contract SymbolicSuiteDeterministicSmt is Test {
+    BvMulTarget target;
+
+    function setUp() public {
+        target = new BvMulTarget();
+        targetContract(address(target));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_mul1() public view {
+        unchecked {
+            uint256 h1 = uint256(keccak256(abi.encode(target.x(), uint256(1))));
+            uint256 h2 = uint256(keccak256(abi.encode(target.y(), uint256(1))));
+            assert(h1 * h2 != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601);
+        }
+    }
+
+    function invariant_mul2() public view {
+        unchecked {
+            uint256 h1 = uint256(keccak256(abi.encode(target.x(), uint256(2))));
+            uint256 h2 = uint256(keccak256(abi.encode(target.y(), uint256(2))));
+            assert(h1 * h2 != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e603);
+        }
+    }
+
+    function invariant_mul3() public view {
+        unchecked {
+            uint256 h1 = uint256(keccak256(abi.encode(target.x(), uint256(3))));
+            uint256 h2 = uint256(keccak256(abi.encode(target.y(), uint256(3))));
+            assert(h1 * h2 != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e607);
+        }
+    }
+}
+"#,
+    );
+
+    cmd.forge_fuse().arg("build").assert_success();
+    let mut baseline: Option<Vec<String>> = None;
+    for run in 0..6 {
+        let _ = std::fs::remove_file(&smt_log);
+        cmd.forge_fuse();
+        if run == 0 {
+            cmd.env("RAYON_NUM_THREADS", "1");
+        } else {
+            cmd.env("RAYON_NUM_THREADS", "4");
+        }
+        cmd.args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicSuiteDeterministicSmt",
+        ])
+        .assert_success();
+        let mut lines = std::fs::read_to_string(&smt_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.sort();
+        assert!(!lines.is_empty(), "expected bvmul SMT queries to be logged");
+        match &baseline {
+            None => baseline = Some(lines),
+            Some(expected) => assert_eq!(
+                &lines, expected,
+                "run {run}: bvmul SMT operand order varied across threads"
+            ),
+        }
+    }
 }
 
 /// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.

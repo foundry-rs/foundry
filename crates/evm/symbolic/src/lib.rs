@@ -43,8 +43,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -376,6 +375,52 @@ pub struct SymbolicInvariantRunInput<'a> {
     pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
 }
 
+/// Input for bounded symbolic invariant execution over one or more predicates sharing setup,
+/// targets, senders, and symbolic bounds.
+pub struct SymbolicInvariantSuiteRunInput<'a> {
+    /// Read-only view of the concrete Foundry executor used as the source of deployed bytecode and
+    /// backend state.
+    pub executor: ExecutorView<'a>,
+    /// Factory producing per-worker read-only executor views so multi-predicate suites can check
+    /// predicates in parallel while sharing one handler exploration.
+    pub make_executor: &'a (dyn Fn() -> ExecutorView<'a> + Sync),
+    /// Address of the deployed invariant test contract.
+    pub invariant_address: Address,
+    /// Default sender used when invariant targeting does not configure senders.
+    pub sender: Address,
+    /// Invariant functions checked after each symbolic sequence step.
+    pub invariants: Vec<&'a Function>,
+    /// Optional `afterInvariant` hook to execute after a passing invariant check.
+    pub after_invariant: Option<&'a Function>,
+    /// Concrete target/selector set discovered by Foundry invariant targeting.
+    pub targets: Vec<SymbolicInvariantTarget>,
+    /// Concrete sender set discovered by Foundry invariant targeting.
+    pub senders: Vec<Address>,
+    /// Sender addresses excluded by Foundry invariant targeting.
+    pub excluded_senders: Vec<Address>,
+    /// Maximum number of sequence calls to execute.
+    pub depth: usize,
+    /// Minimum number of calls after which a run can end. The checks at the end of a run apply to
+    /// every sequence of at least this many calls, and always to those of `depth` calls.
+    pub min_depth: usize,
+    /// Concrete invariant check interval. `0` means only check at sequence end.
+    pub check_interval: u32,
+    /// Whether ordinary target-call reverts should be reported as failures.
+    pub fail_on_revert: bool,
+    /// Whether symbolic `vm.ffi` calls are allowed to execute subprocesses.
+    pub ffi_enabled: bool,
+    /// Optional upper bound on worker threads used to check predicates in parallel. Defaults to
+    /// `std::thread::available_parallelism()`.
+    pub max_workers: Option<usize>,
+    /// Optional cancellation callback polled between exploration steps and predicate batches so
+    /// `--fail-fast` or Ctrl+C can stop a shared suite promptly.
+    pub should_stop: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Forge's discovery of new targets, set when it also targets project contracts that a
+    /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
+    /// such a contract makes the run incomplete instead of safe.
+    pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
+}
+
 /// One concrete storage value required to replay a symbolic invariant candidate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolicStorageAssignment {
@@ -633,6 +678,30 @@ pub struct SymbolicStats {
     pub used_default_length: bool,
 }
 
+impl SymbolicStats {
+    /// Combines handler-exploration counters with a predicate worker's own counters.
+    pub(crate) fn combine_with(self, other: Self) -> Self {
+        Self {
+            paths: self.paths.saturating_add(other.paths),
+            solver_queries: self.solver_queries.saturating_add(other.solver_queries),
+            smt_queries: self.smt_queries.saturating_add(other.smt_queries),
+            sat_queries: self.sat_queries.saturating_add(other.sat_queries),
+            model_queries: self.model_queries.saturating_add(other.model_queries),
+            sat_cache_hits: self.sat_cache_hits.saturating_add(other.sat_cache_hits),
+            model_cache_hits: self.model_cache_hits.saturating_add(other.model_cache_hits),
+            heuristic_witnesses: self.heuristic_witnesses.saturating_add(other.heuristic_witnesses),
+            solver_time_ms: self.solver_time_ms.saturating_add(other.solver_time_ms),
+            smt_input_bytes: self.smt_input_bytes.saturating_add(other.smt_input_bytes),
+            smt_max_query_bytes: self.smt_max_query_bytes.max(other.smt_max_query_bytes),
+            smt_build_time_ms: self.smt_build_time_ms.saturating_add(other.smt_build_time_ms),
+            smt_max_query_time_ms: self.smt_max_query_time_ms.max(other.smt_max_query_time_ms),
+            int_encoding_races: self.int_encoding_races.saturating_add(other.int_encoding_races),
+            int_encoding_unsat: self.int_encoding_unsat.saturating_add(other.int_encoding_unsat),
+            used_default_length: self.used_default_length || other.used_default_length,
+        }
+    }
+}
+
 /// SMT-LIB-backed symbolic executor.
 ///
 /// This executor is intentionally separate from the concrete evm2 executor used by
@@ -684,6 +753,8 @@ pub struct SymbolicExecutor {
     unobserved_sender: Option<Address>,
     /// The contract of a running fuzz test whose `fail_on_revert` is off.
     lenient_fuzz_target: Option<Address>,
+    /// Per-predicate `symbolic.dynamic_lengths` keys used during the last multi-predicate suite.
+    suite_used_length_keys: Vec<HashSet<String>>,
 }
 
 /// Settings of a running equivalence check.
