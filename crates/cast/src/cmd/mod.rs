@@ -126,6 +126,7 @@ pub mod create2;
 pub mod creation_code;
 #[cfg(any(feature = "base", feature = "optimism"))]
 pub mod da_estimate;
+pub mod erc1155;
 pub mod erc20;
 pub mod erc4626;
 pub mod erc721;
@@ -137,6 +138,7 @@ pub mod keychain;
 pub mod logs;
 pub(crate) mod miner;
 pub mod mktx;
+pub mod permit2;
 pub mod receive_policy;
 pub mod rpc;
 pub mod run;

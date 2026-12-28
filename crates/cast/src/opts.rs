@@ -13,6 +13,7 @@ use crate::cmd::{
     creation_code::CreationCodeArgs,
     erc20::Erc20Subcommand,
     erc721::Erc721Subcommand,
+    erc1155::Erc1155Subcommand,
     erc4626::Erc4626Subcommand,
     estimate::EstimateArgs,
     events::EventsArgs,
@@ -21,6 +22,7 @@ use crate::cmd::{
     keychain::{KeyAuthorizationSubcommand, KeychainSubcommand},
     logs::LogsArgs,
     mktx::MakeTxArgs,
+    permit2::Permit2Subcommand,
     receive_policy::ReceivePolicySubcommand,
     rpc::RpcArgs,
     run::RunArgs,
@@ -1493,6 +1495,20 @@ pub enum MiscSubcommand {
     Erc721 {
         #[command(subcommand)]
         command: Erc721Subcommand,
+    },
+
+    /// ERC-1155 multi-token operations.
+    #[command(name = "erc1155")]
+    Erc1155 {
+        #[command(subcommand)]
+        command: Erc1155Subcommand,
+    },
+
+    /// Permit2 allowance operations.
+    #[command(name = "permit2")]
+    Permit2 {
+        #[command(subcommand)]
+        command: Permit2Subcommand,
     },
 
     /// TIP-20 token operations (Tempo).

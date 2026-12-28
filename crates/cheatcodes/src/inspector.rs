@@ -31,7 +31,7 @@ use alloy_rpc_types::AccessList;
 use alloy_sol_types::{SolCall, SolInterface};
 use evm2::{
     EvmTypesHost, ExecutionError, OpcodeSet,
-    evm::{State, StateSnapshot},
+    evm::State,
     interpreter::{
         Gas, GasTracker, Host, InstrStop, Interpreter, MessageExt, MessageKind, MessageResultExt,
         derive_create_destination, op,
@@ -53,7 +53,7 @@ use foundry_evm_core::{
         CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS, MAGIC_ASSUME,
     },
     evm::{
-        BlockEnvFor, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork,
+        BlockEnvFor, CapturedState, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork,
         FoundryExecutionHooks, InterpreterFor, MessageFor, MessageResultFor, PersistentWrite,
         PrecompileStorageAccess, SnapshotRestores, SpecFor, TransactionRequestFor, TxFor,
         TxResultFor, TypesFor, restore_access_warmth,
@@ -1604,13 +1604,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 let db = backend.backend();
                 let arbitrary = self.core.arbitrary_storage.as_ref();
                 let answer = replay.answer_helper(&input, |account| {
-                    let mut slots = db.lifecycle().loaded_storage(state, &account);
-                    // An isolated call finds the writes of the transaction around it here.
-                    if let Some(outer) = state.overlay_db().cache.storage.get(&account) {
-                        slots.extend(outer.slots.keys());
-                    }
                     let mut changed = BTreeMap::new();
-                    for slot in slots {
+                    for slot in db.lifecycle().held_storage(state, &account) {
                         // An arbitrary slot had its value before it was drawn.
                         let before = match arbitrary.and_then(|it| it.cached_value(account, slot)) {
                             Some(drawn) => drawn,
@@ -2596,7 +2591,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     pub(crate) fn restore_persistent_writes(
         &mut self,
         snapshot_id: U256,
-        replaced: StateSnapshot,
+        replaced: CapturedState,
         remove: bool,
         switched: bool,
     ) {

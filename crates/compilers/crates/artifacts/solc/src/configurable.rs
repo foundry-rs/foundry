@@ -64,6 +64,24 @@ pub struct ConfigurableContractArtifact {
 }
 
 impl ConfigurableContractArtifact {
+    /// Reads the ABI, the source ID and the AST of artifact JSON, and leaves the other fields
+    /// empty.
+    pub fn abi_from_json(json: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct AbiArtifact {
+            abi: Option<JsonAbi>,
+            id: Option<u32>,
+            ast: Option<Ast>,
+        }
+
+        serde_json::from_str(json).map(|AbiArtifact { abi, id, ast }| Self {
+            abi,
+            id,
+            ast,
+            ..Default::default()
+        })
+    }
+
     /// Returns the inner element that contains the core bytecode related information
     pub fn into_contract_bytecode(self) -> CompactContractBytecode {
         self.into()
@@ -108,6 +126,29 @@ impl<'a> From<&'a ConfigurableContractArtifact> for CompactContractBytecodeCow<'
             abi: artifact.abi.as_ref().map(Cow::Borrowed),
             bytecode: artifact.bytecode.as_ref().map(Cow::Borrowed),
             deployed_bytecode: artifact.deployed_bytecode.as_ref().map(Cow::Borrowed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_reader_matches_deserialize() {
+        for json in [
+            "{}",
+            r#"{"abi":null,"id":null,"ast":null}"#,
+            r#"{"abi":[],"bytecode":{"object":"0x60","linkReferences":{}},"id":3}"#,
+            r#"{"abi":[{"type":"function","name":"f","inputs":[],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"view"}],"rawMetadata":"{}","ast":{"absolutePath":"a.sol","id":7,"nodeType":"SourceUnit","src":"0:1:7"},"id":7}"#,
+        ] {
+            let ConfigurableContractArtifact { abi, id, ast, .. } =
+                serde_json::from_str(json).unwrap();
+            let expected = ConfigurableContractArtifact { abi, id, ast, ..Default::default() };
+            assert_eq!(ConfigurableContractArtifact::abi_from_json(json).unwrap(), expected);
+        }
+        for json in ["", "[]", r#"{"abi":{}}"#, r#"{"abi":[]} trailing"#] {
+            assert!(ConfigurableContractArtifact::abi_from_json(json).is_err(), "{json}");
         }
     }
 }

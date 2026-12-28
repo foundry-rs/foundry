@@ -116,7 +116,7 @@ impl<'a> SparseOutputFilter<'a> {
                 // Collect compilation dependencies for sources needing compilation.
                 let mut required_sources = vec![file.clone()];
                 if let Some(data) = graph.get_parsed_source(file) {
-                    let imports = graph.imports(file).into_iter().filter_map(|import| {
+                    let imports = graph.imported_files(file).filter_map(|import| {
                         graph.get_parsed_source(import).map(|data| (import, data))
                     });
                     for import in data.compilation_dependencies(imports) {
