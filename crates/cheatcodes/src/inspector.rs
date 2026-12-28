@@ -8,7 +8,7 @@ use crate::{
         merge_recorded_frame,
         mock::{self, MockCallDataContext, MockCallReturnData},
         prank::{Prank, PrankChanges},
-        touch_account,
+        touch_account, warm_account_nonce,
     },
     expected_emit::{self, ExpectedEmitTracker},
     inspector::env_overrides::EnvOverrides,
@@ -1798,11 +1798,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     let input = call.input.to_bytes(interp.memory());
                     let evm = interp.host();
                     // Reading the nonce warms the broadcaster.
-                    let nonce = match evm.state_mut().account(&new_origin) {
-                        Ok(mut account) => {
-                            account.warm();
-                            account.nonce()
-                        }
+                    let nonce = match warm_account_nonce(evm.state_mut(), new_origin) {
+                        Ok(nonce) => nonce,
                         Err(err) => {
                             return Some(message_result(
                                 call,
@@ -3073,11 +3070,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             && input.caller == broadcast.original_caller
         {
             // Reading the nonce warms the broadcaster.
-            let nonce = match interp.host().state_mut().account(&broadcast.new_origin) {
-                Ok(mut account) => {
-                    account.warm();
-                    account.nonce()
-                }
+            let nonce = match warm_account_nonce(interp.host().state_mut(), broadcast.new_origin) {
+                Ok(nonce) => nonce,
                 Err(err) => {
                     return Some(message_result(input, InstrStop::Revert, Error::encode(err)));
                 }
