@@ -1579,8 +1579,7 @@ impl Cheatcode for stopAndReturnDebugTraceRecordingCall {
         };
 
         // Use the trace nodes to flatten the call trace
-        let root = tracer.traces();
-        let steps = flatten_call_trace(root, record_info.start_node_idx);
+        let steps = flatten_call_trace(tracer.traces(), record_info.start_node_idx);
 
         let debug_steps: Vec<DebugStep> =
             steps.iter().map(|step| convert_call_trace_ctx_to_debug_step(step)).collect();
