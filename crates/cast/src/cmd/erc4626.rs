@@ -857,15 +857,11 @@ const CHECK_DISCLAIMER: &str = "This probes read-call behavior only; it does not
 impl Erc4626Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Info { vault, human, read: ReadOpts { block, rpc } } => {
-                show_info(vault, human, block, rpc).await
+            Self::Info { vault, human, read } => show_info(vault, human, read).await,
+            Self::Position { vault, owner, human, read } => {
+                show_position(vault, owner, human, read).await
             }
-            Self::Position { vault, owner, human, read: ReadOpts { block, rpc } } => {
-                show_position(vault, owner, human, block, rpc).await
-            }
-            Self::Check { vault, account, read: ReadOpts { block, rpc } } => {
-                check_compatibility(vault, account, block, rpc).await
-            }
+            Self::Check { vault, account, read } => check_compatibility(vault, account, read).await,
             Self::Asset { vault, read: ReadOpts { block, rpc } } => {
                 let (_, vault) = vault_at(&rpc, vault).await?;
                 let asset = vault.asset().block(block.unwrap_or_default()).call().await?;
@@ -993,15 +989,10 @@ fn preview_error(method: &str) -> String {
     )
 }
 
-async fn show_info(
-    vault: NameOrAddress,
-    human: bool,
-    block: Option<BlockId>,
-    rpc: RpcOpts,
-) -> Result<()> {
-    let (provider, contract) = vault_at(&rpc, vault).await?;
+async fn show_info(vault: NameOrAddress, human: bool, read: ReadOpts) -> Result<()> {
+    let (provider, contract) = vault_at(&read.rpc, vault).await?;
     let vault = *contract.address();
-    let block = block.unwrap_or_default();
+    let block = read.block.unwrap_or_default();
 
     let (name, symbol, decimals, asset, total_assets, total_supply) = tokio::join!(
         call_at(block, contract.name()),
@@ -1068,13 +1059,12 @@ async fn show_position(
     vault: NameOrAddress,
     owner: NameOrAddress,
     human: bool,
-    block: Option<BlockId>,
-    rpc: RpcOpts,
+    read: ReadOpts,
 ) -> Result<()> {
-    let (provider, contract) = vault_at(&rpc, vault).await?;
+    let (provider, contract) = vault_at(&read.rpc, vault).await?;
     let vault = *contract.address();
     let owner = owner.resolve(&provider).await?;
-    let block = block.unwrap_or_default();
+    let block = read.block.unwrap_or_default();
 
     let (asset, share_symbol, share_decimals, share_balance, max_withdraw, max_redeem) = tokio::join!(
         call_at(block, contract.asset()),
@@ -1142,16 +1132,15 @@ async fn show_position(
 async fn check_compatibility(
     vault: NameOrAddress,
     account: Option<NameOrAddress>,
-    block: Option<BlockId>,
-    rpc: RpcOpts,
+    read: ReadOpts,
 ) -> Result<()> {
-    let (provider, contract) = vault_at(&rpc, vault).await?;
+    let (provider, contract) = vault_at(&read.rpc, vault).await?;
     let vault = *contract.address();
     let account = match account {
         Some(account) => account.resolve(&provider).await?,
         None => Address::ZERO,
     };
-    let block = block.unwrap_or_default();
+    let block = read.block.unwrap_or_default();
 
     let erc165 = IERC165::new(vault, &provider);
     let (

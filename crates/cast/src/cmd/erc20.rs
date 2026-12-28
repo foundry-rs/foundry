@@ -232,6 +232,17 @@ pub enum Erc20Subcommand {
     },
 }
 
+/// The block and RPC options of a read-only token or vault query.
+#[derive(Args, Clone, Debug)]
+pub struct ReadOpts {
+    /// The block height to query at.
+    #[arg(long, short = 'B')]
+    pub block: Option<BlockId>,
+
+    #[command(flatten)]
+    pub rpc: RpcOpts,
+}
+
 impl Erc20Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
@@ -305,15 +316,4 @@ pub(crate) fn print_amount(amount: U256) -> Result<()> {
     } else {
         sh_println!("{}", format_uint_exp(amount))
     }
-}
-
-/// The block and RPC options of a read-only token or vault query.
-#[derive(Args, Clone, Debug)]
-pub struct ReadOpts {
-    /// The block height to query at.
-    #[arg(long, short = 'B')]
-    pub block: Option<BlockId>,
-
-    #[command(flatten)]
-    pub rpc: RpcOpts,
 }
