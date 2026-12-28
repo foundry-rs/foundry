@@ -340,9 +340,15 @@ pub enum WalletSubcommands {
 
     /// Verify the signature of a message
     ///
+    /// With an RPC, including one from `ETH_RPC_URL` or `foundry.toml`, an address with code, such
+    /// as a smart account or an EIP-7702 delegated account, decides through ERC-1271
+    /// `isValidSignature`, and an ERC-6492 signature of an undeployed account is checked by
+    /// simulating its deployment.
+    ///
     /// Examples:
     /// - cast wallet verify --address $ADDRESS "hello" $SIGNATURE
     /// - cast wallet verify --address $ADDRESS --no-hash $HASH $SIGNATURE
+    /// - cast wallet verify --address $ACCOUNT "hello" $SIGNATURE --rpc-url $RPC_URL
     #[command(verbatim_doc_comment, visible_alias = "v")]
     Verify {
         /// The original message.
@@ -360,8 +366,9 @@ pub enum WalletSubcommands {
         /// The data should be formatted as JSON.
         message: String,
 
-        /// An ECDSA signature, a post-quantum Tempo signature, or a Tempo configurable account
-        /// envelope (verified via RPC).
+        /// An ECDSA signature, a post-quantum Tempo signature, a Tempo configurable account
+        /// envelope (verified via RPC), or an ERC-1271 or ERC-6492 contract signature (verified
+        /// via RPC).
         signature: Bytes,
 
         /// The address of the message signer.
