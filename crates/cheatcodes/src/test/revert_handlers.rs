@@ -186,10 +186,6 @@ pub(crate) fn handle_expect_revert(
             return Ok(success_return());
         }
 
-        // Flags to track if the reason and reverter match.
-        let mut reason_match = expected_revert.reason.as_ref().map(|_| false);
-        let mut reverter_match = expected_revert.reverter.as_ref().map(|_| false);
-
         // If we expect no reverts with a specific reason/reverter, but got a revert,
         // we need to check if it matches our criteria
         if status.is_success() {
@@ -198,25 +194,12 @@ pub(crate) fn handle_expect_revert(
         } else {
             // We got a revert, but we expected 0 reverts
             // We need to check if this revert matches our expected criteria
-
-            // Reverter check
-            if let (Some(expected_reverter), Some(actual_reverter)) =
-                (expected_revert.reverter, expected_revert.reverted_by)
-                && expected_reverter == actual_reverter
-            {
-                reverter_match = Some(true);
-            }
-
-            // Reason check
+            let decoded_revert = decode_revert(retdata.to_vec());
             let expected_reason = expected_revert.reason();
-            if let Some(expected_reason) = expected_reason {
-                let mut actual_revert: Vec<u8> = retdata.to_vec();
-                actual_revert = decode_revert(actual_revert);
-
-                if actual_revert == expected_reason {
-                    reason_match = Some(true);
-                }
-            }
+            let reason_match = expected_reason.map(|reason| decoded_revert == reason);
+            let reverter_match = expected_revert
+                .reverter
+                .map(|reverter| expected_revert.reverted_by == Some(reverter));
 
             match (reason_match, reverter_match) {
                 (Some(true), Some(true)) => Err(fmt_err!(
@@ -235,7 +218,6 @@ pub(crate) fn handle_expect_revert(
                 _ => {
                     // The revert doesn't match our criteria, which means it's a different revert
                     // For expectRevert with count=0, any revert should fail the test
-                    let decoded_revert = decode_revert(retdata.to_vec());
 
                     // Provide more specific error messages based on what was expected
                     if let Some(reverter) = expected_revert.reverter {
