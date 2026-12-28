@@ -49,30 +49,12 @@ pub(in super::super) fn checked_xor_result(
     let mut visits = MAX_XOR_VISITS;
     let mut rows = Vec::with_capacity(relations.len());
     for (index, relation) in relations.iter().enumerate() {
-        let (terms, constant) = affine_terms(relation);
-        let mut row = Row { columns: U256::ZERO, value: constant, sources: U256::ONE << index };
-        let mut pending = terms.into_iter().flatten().collect::<Vec<_>>();
-        while let Some(expr) = pending.pop() {
-            visits = visits.checked_sub(1)?;
-            match expr.kind() {
-                SymExprKind::Const(value) => row.value ^= *value,
-                SymExprKind::BinOp(SymBinOp::Xor, left, right) => {
-                    pending.extend([left, right]);
-                }
-                SymExprKind::Not(value) => {
-                    row.value ^= U256::MAX;
-                    pending.push(value);
-                }
-                _ => {
-                    let next = atoms.len();
-                    let column = *atoms.entry(expr).or_insert(next);
-                    if column >= MAX_XOR_ATOMS {
-                        return None;
-                    }
-                    row.columns ^= U256::ONE << column;
-                }
-            }
-        }
+        let mut row = Row { columns: U256::ZERO, value: U256::ZERO, sources: U256::ONE << index };
+        fold_affine(relation, &mut visits, &mut row.value, |expr| {
+            let next = atoms.len();
+            let column = *atoms.entry(expr).or_insert(next);
+            (column < MAX_XOR_ATOMS).then(|| row.columns ^= U256::ONE << column)
+        })?;
         rows.push(row);
     }
     for (relation, mut row) in relations.iter().zip(rows.iter().copied()) {
@@ -239,28 +221,41 @@ fn check_certificate(
         if !sources.bit(index) && disequality != Some(index) {
             continue;
         }
-        let (words, offset) = affine_terms(relation);
-        constant ^= offset;
-        let mut pending = words.into_iter().flatten().collect::<Vec<_>>();
-        while let Some(expr) = pending.pop() {
-            let Some(remaining) = visits.checked_sub(1) else { return false };
-            visits = remaining;
-            match expr.kind() {
-                SymExprKind::Const(value) => constant ^= *value,
-                SymExprKind::BinOp(SymBinOp::Xor, left, right) => {
-                    pending.extend([left, right]);
-                }
-                SymExprKind::Not(value) => {
-                    constant ^= U256::MAX;
-                    pending.push(value);
-                }
-                _ => {
-                    if !terms.remove(expr) {
-                        terms.insert(expr);
-                    }
-                }
+        let toggled = fold_affine(relation, &mut visits, &mut constant, |expr| {
+            if !terms.remove(expr) {
+                terms.insert(expr);
             }
+            Some(())
+        });
+        if toggled.is_none() {
+            return false;
         }
     }
     terms.is_empty() && constant.is_zero() == disequality.is_some()
+}
+
+/// XORs the constant part of `relation` into `constant` and passes each opaque atom to `atom`.
+/// Returns `None` once the shared visit budget runs out or `atom` declines.
+fn fold_affine<'a>(
+    relation: &Relation<'a>,
+    visits: &mut usize,
+    constant: &mut U256,
+    mut atom: impl FnMut(&'a SymExpr) -> Option<()>,
+) -> Option<()> {
+    let (words, offset) = affine_terms(relation);
+    *constant ^= offset;
+    let mut pending = words.into_iter().flatten().collect::<Vec<_>>();
+    while let Some(expr) = pending.pop() {
+        *visits = visits.checked_sub(1)?;
+        match expr.kind() {
+            SymExprKind::Const(value) => *constant ^= *value,
+            SymExprKind::BinOp(SymBinOp::Xor, left, right) => pending.extend([left, right]),
+            SymExprKind::Not(value) => {
+                *constant ^= U256::MAX;
+                pending.push(value);
+            }
+            _ => atom(expr)?,
+        }
+    }
+    Some(())
 }

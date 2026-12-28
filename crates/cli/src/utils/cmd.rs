@@ -21,6 +21,7 @@ use foundry_evm::{
         render_trace_arena_with_depth,
     },
 };
+use rayon::prelude::*;
 use std::{
     fmt::Write,
     path::{Path, PathBuf},
@@ -215,6 +216,10 @@ pub trait LoadConfig {
         let figment = self.figment();
 
         let mut evm_opts = figment.extract::<EvmOpts>().map_err(ExtractConfigError::new)?;
+        // An explicit balance may equal the default. The test network can be selected later.
+        evm_opts.initial_balance_is_default = evm_opts.initial_balance
+            == Config::DEFAULT_INITIAL_BALANCE
+            && figment.find_metadata("initial_balance").is_some_and(|m| m.name == "Foundry Config");
         let config = Config::from_provider(figment)?.sanitized();
 
         if config.networks != Default::default() {
@@ -379,19 +384,25 @@ pub fn cache_local_signatures(output: &ProjectCompileOutput) -> Result<()> {
     };
     let path = cache_dir.join("signatures");
     let mut signatures = SignaturesCache::load(&path);
-    for (_, artifact) in output.artifacts() {
-        if let Some(abi) = &artifact.abi {
-            signatures.extend_from_abi(abi);
-        }
-
-        // External libraries don't have functions included in the ABI, but `methodIdentifiers`.
-        if let Some(method_identifiers) = &artifact.method_identifiers {
-            signatures.extend(method_identifiers.iter().filter_map(|(signature, selector)| {
-                Some((SelectorKind::Function(selector.parse().ok()?), signature.clone()))
-            }));
-        }
+    let artifacts = output.artifacts().map(|(_, artifact)| artifact).collect::<Vec<_>>();
+    // Hash the signatures in parallel. This keeps their order, which decides between signatures
+    // with the same selector.
+    let local_signatures = artifacts
+        .into_par_iter()
+        .flat_map_iter(|artifact| {
+            let abi = artifact.abi.iter().flat_map(SignaturesCache::signatures_from_abi);
+            // External libraries don't have functions included in the ABI, but `methodIdentifiers`.
+            let methods =
+                artifact.method_identifiers.iter().flatten().filter_map(|(signature, selector)| {
+                    Some((SelectorKind::Function(selector.parse().ok()?), signature.clone()))
+                });
+            abi.chain(methods)
+        })
+        .collect::<Vec<_>>();
+    // The file holds the signatures of all projects, so only write it if any of them changed.
+    if signatures.extend(local_signatures) {
+        signatures.save(&path);
     }
-    signatures.save(&path);
     Ok(())
 }
 

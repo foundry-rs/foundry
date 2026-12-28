@@ -15,8 +15,8 @@ use forge_verify::{RetryArgs, VerifierArgs, VerifyArgs, parse_etherscan_license_
 use foundry_cli::{
     opts::{BuildOpts, EthereumOpts, EtherscanOpts, TransactionOpts},
     utils::{
-        LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, find_contract_artifacts,
-        gas_cap_hardfork, maybe_print_resolved_lane, parse_constructor_args,
+        LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, estimate_gas_and_cap_hardfork,
+        find_contract_artifacts, maybe_print_resolved_lane, parse_constructor_args,
         read_constructor_args_file, resolve_lane,
     },
 };
@@ -26,8 +26,8 @@ use foundry_common::{
     retry::Retry,
     shell,
     tempo::{
-        configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
-        explain_fee_allowance_error, maybe_print_fee_token, resolve_and_set_fee_token,
+        TempoAccountSigner, explain_fee_allowance_error, is_lane_nonce_key, lane_nonce,
+        maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -167,20 +167,35 @@ impl CreateArgs {
             chain
         };
         let mut wallet = self.eth.wallet.clone();
-        if !chain.is_tempo() && !self.tx.tempo.is_tempo() {
+        let pq_key = self.tx.tempo.pq_key.is_some();
+        if pq_key || !chain.is_tempo() && !self.tx.tempo.is_tempo() {
             // Do not let a matching entry in the Tempo Accounts store change an ordinary Ethereum
-            // deployment into a Tempo transaction.
+            // deployment into a Tempo transaction, or sign instead of a post-quantum key.
             wallet.from = None;
         }
         let (mut signer, tempo_access_key) =
             foundry_common::tempo::maybe_signer(&wallet, Some(chain.id())).await?;
 
-        // A configurable account sender deploys with its owners' approvals.
-        let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
-            is_tempo,
-            self.load_config_no_warnings()?.eth_rpc_curl,
-        )? {
+        // A post-quantum key signs for itself, and a configurable account sender deploys with its
+        // owners' approvals.
+        let config = self.load_config_no_warnings()?;
+        let is_tempo = tempo_access_key.is_some()
+            || self.tx.tempo.is_tempo()
+            || chain.is_tempo()
+            || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;
+        let account_signer = if pq_key {
+            eyre::ensure!(
+                !self.unlocked && !self.browser.browser,
+                "--tempo.pq-key cannot be combined with --unlocked or --browser"
+            );
+            let signer =
+                self.tx.tempo.pq_account_signer(&self.load_config()?, &self.eth.wallet).await?;
+            let signer = signer.map(TempoAccountSigner::from);
+            if let Some(signer) = &signer {
+                signer.ensure_can_create()?;
+            }
+            signer
+        } else if !self.tx.tempo.configurable_accounts_supported(is_tempo, config.eth_rpc_curl)? {
             None
         } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(
@@ -200,6 +215,7 @@ impl CreateArgs {
                      --tempo.owner, or keep them in the Tempo Accounts store.",
                 )
                 .await?
+                .map(Into::into)
         };
 
         // Never deploy from an account other than the one explicitly selected by the user. Unlocked
@@ -208,7 +224,7 @@ impl CreateArgs {
             .as_ref()
             .map(|signer| signer.address())
             .or_else(|| tempo_access_key.as_ref().map(|ak| ak.account()));
-        if configurable_account.is_none()
+        if account_signer.is_none()
             && !self.unlocked
             && !self.browser.browser
             && let Some(from) = self.eth.wallet.from
@@ -222,7 +238,7 @@ impl CreateArgs {
         }
 
         if is_tempo {
-            self.run_generic::<TempoNetwork>(signer, tempo_access_key, configurable_account).await
+            self.run_generic::<TempoNetwork>(signer, tempo_access_key, account_signer).await
         } else {
             self.run_generic::<Ethereum>(signer, None, None).await
         }
@@ -232,7 +248,7 @@ impl CreateArgs {
         mut self,
         pre_resolved_signer: Option<WalletSigner>,
         access_key: Option<TempoAccountsWallet>,
-        configurable_account: Option<ConfigurableAccountSigner>,
+        account_signer: Option<TempoAccountSigner>,
     ) -> Result<()>
     where
         N::TxEnvelope: From<Signed<N::UnsignedTx>>,
@@ -362,8 +378,8 @@ impl CreateArgs {
                 config.eip1559_fee_estimate,
             )
             .await
-        } else if let Some(account) = configurable_account {
-            let deployer_address = account.account();
+        } else if let Some(account) = account_signer {
+            let deployer_address = account.sender();
             self.deploy(
                 abi,
                 bin,
@@ -373,7 +389,7 @@ impl CreateArgs {
                 config.transaction_timeout,
                 id,
                 dry_run,
-                TempoSigner::ConfigurableAccount(account),
+                TempoSigner::Account(account),
                 None,
                 resolved_lane,
                 expires_at,
@@ -455,6 +471,7 @@ impl CreateArgs {
             constructor_args,
             constructor_args_path: None,
             no_auto_detect: false,
+            no_dynamic_test_linking: false,
             use_solc: None,
             num_of_optimizations: None,
             etherscan: EtherscanOpts {
@@ -566,7 +583,7 @@ impl CreateArgs {
             TempoSigner::AccessKey(_) if deployer.tx.nonce_key().is_none() => {
                 deployer.tx.set_nonce_key(U256::ZERO);
             }
-            TempoSigner::ConfigurableAccount(account) => {
+            TempoSigner::Account(account) => {
                 account.prepare_request::<N>(&mut deployer.tx);
             }
             _ => {}
@@ -575,9 +592,16 @@ impl CreateArgs {
             deployer.tx.convert_create_to_call();
         }
 
-        // Fetch defaults from provider for values not specified by user.
+        // Fetch defaults from provider for values not specified by user. A 2D nonce lane has its
+        // own counter.
         if self.tx.nonce.is_none() && !self.tx.tempo.expiring_nonce {
-            deployer.tx.set_nonce(provider.get_transaction_count(deployer_address).await?);
+            let nonce_key = deployer.tx.nonce_key().unwrap_or_default();
+            let nonce = if is_lane_nonce_key(nonce_key) {
+                lane_nonce(provider.as_ref(), deployer_address, nonce_key).await?
+            } else {
+                provider.get_transaction_count(deployer_address).await?
+            };
+            deployer.tx.set_nonce(nonce);
         }
 
         maybe_print_resolved_lane(resolved_lane.as_ref(), deployer.tx.nonce().unwrap_or_default())?;
@@ -608,34 +632,26 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let request = deployer.tx.clone();
-            let cap_hardfork = |resolved| {
-                gas_cap_hardfork(
-                    provider.as_ref(),
-                    Some(chain.id()),
-                    self.gas_estimate_multiplier,
-                    resolved,
-                )
-            };
-            let (estimated, hardfork) = if self.tx.tempo.is_sponsored() {
-                let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
-                // The sponsored estimate reads the hardfork, which the cap reuses.
-                let (estimated, resolved) =
-                    estimate_sponsored_gas(&provider, request, sponsor, None).await?;
-                (estimated, cap_hardfork(resolved).await)
-            } else {
-                let estimate = async { provider.estimate_gas(request.clone()).await };
-                // The hardfork only caps a successful estimate, so a failed one returns without
-                // it.
-                match tokio::try_join!(estimate, async { Ok(cap_hardfork(None).await) }) {
-                    Ok(estimated) => estimated,
-                    Err(err) => {
-                        let explanation =
-                            explain_fee_allowance_error(provider.as_ref(), &request, &err).await;
-                        let Some(explanation) = explanation else { return Err(err.into()) };
-                        return Err(eyre::Report::new(err)
-                            .wrap_err(format!("Failed to estimate gas: {explanation}")));
-                    }
+            let sponsored = self.tx.tempo.is_sponsored();
+            let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
+            let (estimated, hardfork) = match estimate_gas_and_cap_hardfork(
+                provider.as_ref(),
+                deployer.tx.clone(),
+                Some(chain.id()),
+                self.gas_estimate_multiplier,
+                sponsored,
+                sponsor,
+            )
+            .await
+            {
+                Ok(estimated) => estimated,
+                Err(err) if sponsored => return Err(err.into()),
+                Err(err) => {
+                    let explanation =
+                        explain_fee_allowance_error(provider.as_ref(), &deployer.tx, &err).await;
+                    let Some(explanation) = explanation else { return Err(err.into()) };
+                    return Err(eyre::Report::new(err)
+                        .wrap_err(format!("Failed to estimate gas: {explanation}")));
                 }
             };
             deployer.tx.set_gas_limit(apply_gas_estimate_multiplier(
@@ -723,8 +739,8 @@ impl CreateArgs {
             TempoSigner::AccessKey(wallet) => {
                 Some(deployer.tx.clone().sign_with_tempo_wallet(wallet).await?)
             }
-            TempoSigner::ConfigurableAccount(account) => {
-                Some(deployer.tx.clone().sign_with_configurable_account(account).await?)
+            TempoSigner::Account(account) => {
+                Some(deployer.tx.clone().sign_with_tempo_account(account).await?)
             }
             TempoSigner::None => None,
         } {
@@ -772,6 +788,7 @@ impl CreateArgs {
             constructor_args,
             constructor_args_path: None,
             no_auto_detect: false,
+            no_dynamic_test_linking: false,
             use_solc: None,
             num_of_optimizations,
             etherscan: EtherscanOpts { key: self.eth.etherscan.key(), chain: Some(chain) },
@@ -815,7 +832,9 @@ impl figment::Provider for CreateArgs {
 
     fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
         let mut dict = Dict::default();
-        if let Some(timeout) = self.timeout {
+        if let Some(timeout) = self.timeout
+            && Config::option_outranks_env("transaction_timeout", &timeout, "ETH_TIMEOUT")
+        {
             dict.insert("transaction_timeout".to_string(), timeout.into());
         }
         Ok(Map::from([(Config::selected_profile(), dict)]))
@@ -880,8 +899,8 @@ enum TempoSigner {
     None,
     /// A Tempo access key.
     AccessKey(TempoAccountsWallet),
-    /// A configurable account's local owners.
-    ConfigurableAccount(ConfigurableAccountSigner),
+    /// A configurable account's local owners or a post-quantum key.
+    Account(TempoAccountSigner),
 }
 
 /// Waits for a deployment transaction's receipt and returns the deployed address with it.

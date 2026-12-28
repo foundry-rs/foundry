@@ -12,7 +12,10 @@ use alloy_consensus::{
     proofs::{calculate_receipt_root, calculate_transaction_root},
     transaction::{SignableTransaction, SignerRecoverable, TxHashRef},
 };
-use alloy_eips::eip2718::{Decodable2718, Encodable2718};
+use alloy_eips::{
+    eip2718::{Decodable2718, Encodable2718},
+    eip2935::HISTORY_STORAGE_ADDRESS,
+};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::{Network, ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
@@ -136,8 +139,7 @@ use anvil::eth::backend::tempo_consensus::TempoConsensus;
 use foundry_test_utils::assert_data_eq;
 #[cfg(feature = "cli")]
 use std::{
-    net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -158,6 +160,48 @@ fn tempo_transfer(recipient: Address, amount: U256) -> Call {
         value: U256::ZERO,
         input: IERC20::transferCall { to: recipient, amount }.abi_encode().into(),
     }
+}
+
+const fn path_usd_call(input: Bytes) -> Call {
+    Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input }
+}
+
+/// Builds a TIP20-transfer-sized Tempo transaction that pays its fee in AlphaUSD.
+fn alpha_fee_tx(chain_id: u64, base_fee: u128, calls: Vec<Call>) -> TempoTransaction {
+    TempoTransaction {
+        chain_id,
+        fee_token: Some(ALPHA_USD),
+        max_priority_fee_per_gas: base_fee / 10,
+        max_fee_per_gas: base_fee * 2,
+        gas_limit: TIP20_TRANSFER_GAS,
+        calls,
+        ..Default::default()
+    }
+}
+
+/// Sends `input` to `to` with the TIP20 transfer gas limit and waits for its receipt.
+async fn send_tip20_call(
+    provider: &RetryProvider,
+    from: Address,
+    to: Address,
+    input: Bytes,
+) -> alloy_network::AnyTransactionReceipt {
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(to)
+        .with_input(input)
+        .with_gas_limit(TIP20_TRANSFER_GAS);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap()
+}
+
+/// Wraps `inner` in a request that pays its fee in PathUSD, with extra Tempo `fields`.
+fn path_usd_fee_request<'a>(
+    inner: TransactionRequest,
+    fields: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
+) -> WithOtherFields<TransactionRequest> {
+    let fee_token = ("feeToken", serde_json::json!(PATH_USD.to_string()));
+    let other = std::iter::once(fee_token).chain(fields).map(|(k, v)| (k.to_string(), v));
+    WithOtherFields { inner, other: other.collect() }
 }
 
 fn tempo_call_request(from: Address, calls: impl IntoIterator<Item = Call>) -> serde_json::Value {
@@ -214,6 +258,14 @@ fn assert_tempo_header_fields(header: &TempoHeaderResponse) {
     assert!(inner.timestamp_millis_part < 1000);
 }
 
+/// Mines a block and returns its beneficiary.
+async fn mine_beneficiary(api: &EthApi<FoundryNetwork>, handle: &anvil::NodeHandle) -> Address {
+    api.mine_one().await.unwrap();
+    let provider = handle.http_provider();
+    let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    block.header.beneficiary
+}
+
 #[cfg(feature = "cli")]
 struct ChildGuard(Child);
 
@@ -232,6 +284,42 @@ fn anvil_binary() -> PathBuf {
     }
 
     foundry_test_utils::cargo_profile_dir().join("anvil")
+}
+
+/// Starts the Anvil CLI on a free port and returns its endpoint. Its output goes to the files
+/// `stdout` and `stderr` in `dir`.
+#[cfg(feature = "cli")]
+async fn spawn_anvil_cli(dir: &Path, args: &[&str]) -> (ChildGuard, String) {
+    let stdout = dir.join("stdout");
+    let stderr = dir.join("stderr");
+    let mut child = ChildGuard(
+        Command::new(anvil_binary())
+            .args(args)
+            .args(["--host", "127.0.0.1", "--port", "0", "--color", "never"])
+            .env("RUST_LOG", "off")
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&stdout).unwrap())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let output = std::fs::read_to_string(&stdout).unwrap();
+            if let Some(address) =
+                output.lines().find_map(|line| line.strip_prefix("Listening on "))
+            {
+                break format!("http://{address}");
+            }
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!("anvil exited with {status}: {}", std::fs::read_to_string(&stderr).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("anvil should finish startup");
+    (child, endpoint)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -373,14 +461,7 @@ async fn test_tempo_fork_detects_hardfork_from_fork_timestamp() {
     let node_info = api.anvil_node_info().await.unwrap();
     assert_eq!(node_info.hard_fork, "T3");
 
-    api.mine_one().await.unwrap();
-    let latest_block = handle
-        .http_provider()
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(latest_block.header.beneficiary, TIP_FEE_MANAGER_ADDRESS);
+    assert_eq!(mine_beneficiary(&api, &handle).await, TIP_FEE_MANAGER_ADDRESS);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -395,14 +476,7 @@ async fn test_tempo_reset_to_fork_uses_fee_manager_beneficiary() {
     .await
     .unwrap();
 
-    api.mine_one().await.unwrap();
-    let latest_block = handle
-        .http_provider()
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(latest_block.header.beneficiary, TIP_FEE_MANAGER_ADDRESS);
+    assert_eq!(mine_beneficiary(&api, &handle).await, TIP_FEE_MANAGER_ADDRESS);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -436,14 +510,7 @@ async fn test_tempo_reset_to_fork_preserves_explicit_coinbase() {
     .await
     .unwrap();
 
-    api.mine_one().await.unwrap();
-    let latest_block = handle
-        .http_provider()
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(latest_block.header.beneficiary, custom_coinbase);
+    assert_eq!(mine_beneficiary(&api, &handle).await, custom_coinbase);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -457,14 +524,7 @@ async fn test_tempo_fork_with_default_genesis_uses_fee_manager_beneficiary() {
     )
     .await;
 
-    api.mine_one().await.unwrap();
-    let latest_block = handle
-        .http_provider()
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(latest_block.header.beneficiary, TIP_FEE_MANAGER_ADDRESS);
+    assert_eq!(mine_beneficiary(&api, &handle).await, TIP_FEE_MANAGER_ADDRESS);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -480,14 +540,7 @@ async fn test_tempo_fork_with_loaded_zero_beneficiary_state_uses_fee_manager_ben
     )
     .await;
 
-    api.mine_one().await.unwrap();
-    let latest_block = handle
-        .http_provider()
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(latest_block.header.beneficiary, TIP_FEE_MANAGER_ADDRESS);
+    assert_eq!(mine_beneficiary(&api, &handle).await, TIP_FEE_MANAGER_ADDRESS);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -501,14 +554,7 @@ async fn test_tempo_fork_runtime_load_state_uses_fee_manager_beneficiary() {
 
     api.anvil_load_state(Bytes::from(serde_json::to_vec(&state).unwrap())).await.unwrap();
 
-    api.mine_one().await.unwrap();
-    let latest_block = handle
-        .http_provider()
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(latest_block.header.beneficiary, TIP_FEE_MANAGER_ADDRESS);
+    assert_eq!(mine_beneficiary(&api, &handle).await, TIP_FEE_MANAGER_ADDRESS);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1058,10 +1104,6 @@ sol! {
     }
 }
 
-// ============================================================================
-// Tempo Genesis: Precompile Initialization
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_precompiles_have_code() {
     let (api, _handle) =
@@ -1166,20 +1208,6 @@ async fn test_anvil_deal_tip20_rejects_invalid_token() {
         format!(
             "server returned an error response: error code -32603: failed to process AnyRequest: address {token} is not a deployed TIP-20 token"
         )
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_anvil_deal_tip20_rejects_non_tempo_node() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-    let result: std::result::Result<(), _> = provider
-        .raw_request("anvil_dealTIP20".into(), (Address::random(), ALPHA_USD, U256::ONE))
-        .await;
-
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "server returned an error response: error code -32603: Not implemented"
     );
 }
 
@@ -1532,45 +1560,10 @@ async fn test_tempo_t5_implicit_approvals_are_hardfork_gated() {
 #[cfg(feature = "cli")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_anvil_cli_tempo_t5_hardfork_precompile_smoke() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let port_arg = port.to_string();
-
-    let mut child = ChildGuard(
-        Command::new(anvil_binary())
-            .args([
-                "--network",
-                "tempo",
-                "--hardfork",
-                "tempo:T5",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port_arg,
-                "-q",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn anvil --hardfork tempo:T5"),
-    );
-
-    let endpoint = format!("http://127.0.0.1:{port}");
+    let temp = tempfile::tempdir().unwrap();
+    let (_child, endpoint) =
+        spawn_anvil_cli(temp.path(), &["--network", "tempo", "--hardfork", "tempo:T5"]).await;
     let provider = http_provider(&endpoint);
-    let mut ready = false;
-    for _ in 0..100 {
-        if provider.get_chain_id().await.is_ok() {
-            ready = true;
-            break;
-        }
-        if let Some(status) = child.0.try_wait().unwrap() {
-            panic!("anvil exited before serving RPC: {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(ready, "anvil --hardfork tempo:T5 should start serving RPC");
 
     let registry = IAddressRegistryRpc::new(ADDRESS_REGISTRY_ADDRESS, &provider);
     assert!(registry.isImplicitlyApproved(TIP20_CHANNEL_RESERVE_ADDRESS).call().await.unwrap());
@@ -1582,45 +1575,10 @@ async fn test_anvil_cli_tempo_t5_hardfork_precompile_smoke() {
 #[cfg(feature = "cli")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_anvil_cli_tempo_t6_hardfork_receive_policy_guard_smoke() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let port_arg = port.to_string();
-
-    let mut child = ChildGuard(
-        Command::new(anvil_binary())
-            .args([
-                "--network",
-                "tempo",
-                "--hardfork",
-                "tempo:T6",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port_arg,
-                "-q",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn anvil --hardfork tempo:T6"),
-    );
-
-    let endpoint = format!("http://127.0.0.1:{port}");
+    let temp = tempfile::tempdir().unwrap();
+    let (_child, endpoint) =
+        spawn_anvil_cli(temp.path(), &["--network", "tempo", "--hardfork", "tempo:T6"]).await;
     let provider = http_provider(&endpoint);
-    let mut ready = false;
-    for _ in 0..100 {
-        if provider.get_chain_id().await.is_ok() {
-            ready = true;
-            break;
-        }
-        if let Some(status) = child.0.try_wait().unwrap() {
-            panic!("anvil exited before serving RPC: {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(ready, "anvil --hardfork tempo:T6 should start serving RPC");
 
     let receipt = IReceivePolicyGuard::ClaimReceiptV1::new(
         PATH_USD,
@@ -1829,19 +1787,17 @@ async fn test_tempo_t5_key_authorization_witness_burn_flow() {
     let signed_key_auth =
         authorization.into_signed(PrimitiveSignature::Secp256k1(key_auth_signature));
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
         gas_limit: T5_PRECOMPILE_GAS,
-        calls: vec![Call {
-            to: TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS),
-            value: U256::ZERO,
-            input: calldata,
-        }],
-        nonce_key: U256::ZERO,
         key_authorization: Some(signed_key_auth),
-        ..Default::default()
+        ..alpha_fee_tx(
+            chain_id,
+            base_fee,
+            vec![Call {
+                to: TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS),
+                value: U256::ZERO,
+                input: calldata,
+            }],
+        )
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -1904,19 +1860,18 @@ async fn test_tempo_t5_tip20_channel_reserve_basic_views() {
     let signer = dev_key(0);
     assert_eq!(signer.address(), payer);
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
         gas_limit: T5_PRECOMPILE_GAS,
-        calls: vec![Call {
-            to: TxKind::Call(TIP20_CHANNEL_RESERVE_ADDRESS),
-            value: U256::ZERO,
-            input: open_call.calldata().clone(),
-        }],
         nonce_key: U256::MAX,
         valid_before: NonZeroU64::new(block.header.timestamp + 25),
-        ..Default::default()
+        ..alpha_fee_tx(
+            chain_id,
+            base_fee,
+            vec![Call {
+                to: TxKind::Call(TIP20_CHANNEL_RESERVE_ADDRESS),
+                value: U256::ZERO,
+                input: open_call.calldata().clone(),
+            }],
+        )
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -2104,10 +2059,6 @@ async fn test_tempo_t5_fee_amm_two_hop_route_for_local_fees() {
     );
 }
 
-// ============================================================================
-// Tempo Genesis: Fee Token Metadata
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_token_metadata() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -2132,10 +2083,6 @@ async fn test_tip20_token_metadata() {
     }
 }
 
-// ============================================================================
-// Tempo Genesis: Fee Token Balances
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fee_token_balances_minted_to_dev_accounts() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -2156,10 +2103,6 @@ async fn test_fee_token_balances_minted_to_dev_accounts() {
     }
 }
 
-// ============================================================================
-// Tempo Genesis: Dev Account Balance
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dev_accounts_have_balance() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -2172,10 +2115,6 @@ async fn test_dev_accounts_have_balance() {
         assert_eq!(balance, genesis_balance, "Dev account {account} should have genesis balance");
     }
 }
-
-// ============================================================================
-// TIP20 Token Operations: Transfer
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_transfer() {
@@ -2192,17 +2131,9 @@ async fn test_tip20_transfer() {
     let recipient_balance_before = token.balanceOf(recipient).call().await.unwrap();
 
     let transfer_amount = U256::from(1_000_000);
-    let transfer_call = token.transfer(recipient, transfer_amount);
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, transfer_amount).calldata().clone();
 
-    let tx = TransactionRequest::default()
-        .from(sender)
-        .to(PATH_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send_tip20_call(&provider, sender, PATH_USD, calldata).await;
     assert!(receipt.status());
 
     let sender_balance_after = token.balanceOf(sender).call().await.unwrap();
@@ -2246,8 +2177,7 @@ async fn test_tempo_eip1559_sender_without_native_balance_pays_gas_in_fee_token(
         input: IERC20::transferCall { to: recipient, amount }.abi_encode().into(),
         ..Default::default()
     };
-    let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
-    let raw = FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718();
+    let raw = sign_eip1559(&signer, tx).await;
 
     // Without fee tokens the pool reports the fee token shortfall, not missing native funds.
     let err = provider.send_raw_transaction(&raw).await.unwrap_err();
@@ -2433,8 +2363,7 @@ async fn test_tempo_pool_requires_max_fee_rounded_up_in_fee_token() {
         to: TxKind::Call(to),
         ..Default::default()
     };
-    let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
-    let raw = FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718();
+    let raw = sign_eip1559(&signer, tx).await;
 
     api.anvil_deal_tip20(sender, PATH_USD, required - U256::ONE).await.unwrap();
     let err = provider.send_raw_transaction(&raw).await.unwrap_err();
@@ -2615,10 +2544,6 @@ async fn test_tempo_accepts_spend_after_funding_when_pool_checks_disabled() {
     }
 }
 
-// ============================================================================
-// TIP20 Token Operations: Approve and TransferFrom
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_approve_and_transfer_from() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -2636,14 +2561,7 @@ async fn test_tip20_approve_and_transfer_from() {
     let approve_call = token.approve(spender, approve_amount);
     let calldata: Bytes = approve_call.calldata().clone();
 
-    let tx = TransactionRequest::default()
-        .from(owner)
-        .to(BETA_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    send_tip20_call(&provider, owner, BETA_USD, calldata).await;
 
     let allowance = token.allowance(owner, spender).call().await.unwrap();
     assert_eq!(allowance, approve_amount);
@@ -2655,14 +2573,7 @@ async fn test_tip20_approve_and_transfer_from() {
 
     let recipient_balance_before = token.balanceOf(recipient).call().await.unwrap();
 
-    let tx = TransactionRequest::default()
-        .from(spender)
-        .to(BETA_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send_tip20_call(&provider, spender, BETA_USD, calldata).await;
     assert!(receipt.status());
 
     let recipient_balance_after = token.balanceOf(recipient).call().await.unwrap();
@@ -2671,10 +2582,6 @@ async fn test_tip20_approve_and_transfer_from() {
     let allowance_after = token.allowance(owner, spender).call().await.unwrap();
     assert_eq!(allowance_after, approve_amount - transfer_amount);
 }
-
-// ============================================================================
-// TIP20 Token Operations: Total Supply
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_total_supply() {
@@ -2686,10 +2593,6 @@ async fn test_tip20_total_supply() {
 
     assert!(total_supply > U256::ZERO, "Total supply should be non-zero");
 }
-
-// ============================================================================
-// TIP20 Token Operations: Transfer Between Different Fee Tokens
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_transfer_between_different_fee_tokens() {
@@ -2705,53 +2608,15 @@ async fn test_transfer_between_different_fee_tokens() {
         let balance_before = token.balanceOf(recipient).call().await.unwrap();
 
         let transfer_amount = U256::from(100_000);
-        let transfer_call = token.transfer(recipient, transfer_amount);
-        let calldata: Bytes = transfer_call.calldata().clone();
+        let calldata: Bytes = token.transfer(recipient, transfer_amount).calldata().clone();
 
-        let tx = TransactionRequest::default()
-            .from(sender)
-            .to(token_addr)
-            .with_input(calldata)
-            .with_gas_limit(TIP20_TRANSFER_GAS);
-
-        let tx = WithOtherFields::new(tx);
-        let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        let receipt = send_tip20_call(&provider, sender, token_addr, calldata).await;
         assert!(receipt.status(), "Transfer for {token_addr} failed");
 
         let balance_after = token.balanceOf(recipient).call().await.unwrap();
         assert_eq!(balance_after, balance_before + transfer_amount);
     }
 }
-
-// ============================================================================
-// TIP20 Token Operations: All Fee Tokens Have Correct Metadata
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_all_fee_tokens_have_correct_metadata() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let tokens = [
-        (PATH_USD, "PathUSD"),
-        (ALPHA_USD, "AlphaUSD"),
-        (BETA_USD, "BetaUSD"),
-        (THETA_USD, "ThetaUSD"),
-    ];
-
-    for (addr, expected_name) in tokens {
-        let token = IERC20::new(addr, &provider);
-        let name = token.name().call().await.unwrap();
-        let decimals = token.decimals().call().await.unwrap();
-
-        assert_eq!(name, expected_name, "Token at {addr} should be named {expected_name}");
-        assert_eq!(decimals, 6, "All TIP20 tokens use 6 decimals");
-    }
-}
-
-// ============================================================================
-// TIP20 Token Operations: Transfer Emits Event
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_transfer_emits_event() {
@@ -2764,17 +2629,9 @@ async fn test_transfer_emits_event() {
 
     let token = IERC20::new(ALPHA_USD, &provider);
     let transfer_amount = U256::from(1_000_000);
-    let transfer_call = token.transfer(to, transfer_amount);
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(to, transfer_amount).calldata().clone();
 
-    let tx = TransactionRequest::default()
-        .from(from)
-        .to(ALPHA_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send_tip20_call(&provider, from, ALPHA_USD, calldata).await;
 
     assert!(!receipt.inner.logs().is_empty(), "Transfer should emit event");
 
@@ -2785,10 +2642,6 @@ async fn test_transfer_emits_event() {
         alloy_primitives::keccak256("Transfer(address,address,uint256)".as_bytes());
     assert_eq!(log.topics()[0], transfer_topic);
 }
-
-// ============================================================================
-// Tempo Transactions: Native Value Transfer Rejected
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_native_value_transfer_rejected() {
@@ -2815,39 +2668,6 @@ async fn test_native_value_transfer_rejected() {
     );
 }
 
-// ============================================================================
-// Tempo Transactions: Zero-Value EIP-1559 Tx Succeeds
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_zero_value_tx_succeeds() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let sender = accounts[0];
-    let recipient = accounts[1];
-
-    // TIP20 transfer (value=0, only calldata)
-    let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1_000_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    let tx = TransactionRequest::default()
-        .from(sender)
-        .to(PATH_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-    assert!(receipt.status());
-}
-
-// ============================================================================
-// Tempo Transactions: Contract Deployment
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_contract_deployment() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -2868,10 +2688,6 @@ async fn test_contract_deployment() {
     assert!(receipt.contract_address.is_some(), "Should have deployed a contract");
 }
 
-// ============================================================================
-// Tempo Transactions: Nonce Increments
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_nonce_increments() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -2886,17 +2702,9 @@ async fn test_nonce_increments() {
 
     // Send a TIP20 transfer
     let token = IERC20::new(ALPHA_USD, &provider);
-    let transfer_call = token.transfer(to, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(to, U256::from(1000)).calldata().clone();
 
-    let tx = TransactionRequest::default()
-        .from(from)
-        .to(ALPHA_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    send_tip20_call(&provider, from, ALPHA_USD, calldata).await;
 
     let nonce_after = provider.get_transaction_count(from).await.unwrap();
     assert_eq!(nonce_after, 1);
@@ -2930,22 +2738,12 @@ async fn test_tempo_aa_transaction_basic() {
     let recipient_balance_before = token.balanceOf(recipient).call().await.unwrap();
 
     let transfer_amount = U256::from(100_000);
-    let transfer_call = token.transfer(recipient, transfer_amount);
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, transfer_amount).calldata().clone();
 
     let chain_id = provider.get_chain_id().await.unwrap();
     let base_fee = provider.get_gas_price().await.unwrap();
 
-    let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        nonce_key: U256::ZERO,
-        ..Default::default()
-    };
+    let tempo_tx = alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)]);
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
@@ -3482,8 +3280,7 @@ async fn test_tempo_sign_raw_transaction_rejects_invalid_requests() {
         to: TxKind::Call(recipient),
         ..Default::default()
     };
-    let signature = dev_key(0).sign_hash(&eip1559.signature_hash()).await.unwrap();
-    let raw = FoundryTxEnvelope::Eip1559(eip1559.into_signed(signature)).encoded_2718();
+    let raw = sign_eip1559(&dev_key(0), eip1559).await;
     let err = provider
         .raw_request::<_, Bytes>("eth_signRawTransaction".into(), (Bytes::from(raw),))
         .await
@@ -3690,6 +3487,18 @@ async fn test_tempo_call_many_executes_calls() {
     assert!(response[0][0]["error"].as_str().is_some());
 }
 
+/// An expiring nonce call request that calls `target` without input.
+fn expiring_nonce_call_request(from: Address, target: Address) -> serde_json::Value {
+    serde_json::json!({
+        "from": from,
+        "type": "0x76",
+        "nonceKey": U256::MAX,
+        "gas": "0x1e8480",
+        "validBefore": 25,
+        "calls": [{"to": target, "value": "0x0", "input": "0x"}],
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_call_many_distinguishes_expiring_nonce_transactions() {
     for hardfork in [TempoHardfork::T1, TempoHardfork::T1B] {
@@ -3701,16 +3510,7 @@ async fn test_tempo_call_many_distinguishes_expiring_nonce_transactions() {
         .await;
         let provider = handle.http_provider();
         let from = handle.dev_accounts().next().unwrap();
-        let request = |target| {
-            serde_json::json!({
-                "from": from,
-                "type": "0x76",
-                "nonceKey": U256::MAX,
-                "gas": "0x1e8480",
-                "validBefore": 25,
-                "calls": [{"to": target, "value": "0x0", "input": "0x"}],
-            })
-        };
+        let request = |target| expiring_nonce_call_request(from, target);
 
         let response = provider
             .raw_request::<_, serde_json::Value>(
@@ -3766,16 +3566,7 @@ async fn test_tempo_trace_call_many_distinguishes_expiring_nonce_transactions() 
         .await;
         let provider = handle.http_provider();
         let from = handle.dev_accounts().next().unwrap();
-        let request = |target| {
-            serde_json::json!({
-                "from": from,
-                "type": "0x76",
-                "nonceKey": U256::MAX,
-                "gas": "0x1e8480",
-                "validBefore": 25,
-                "calls": [{"to": target, "value": "0x0", "input": "0x"}],
-            })
-        };
+        let request = |target| expiring_nonce_call_request(from, target);
 
         let response = provider
             .raw_request::<_, serde_json::Value>(
@@ -5320,18 +5111,11 @@ async fn test_tempo_aa_transaction_with_2d_nonce() {
 
     for (i, nonce_key) in nonce_keys.iter().enumerate() {
         let transfer_amount = U256::from(50_000 * (i + 1) as u64);
-        let transfer_call = token.transfer(recipient, transfer_amount);
-        let calldata: Bytes = transfer_call.calldata().clone();
+        let calldata: Bytes = token.transfer(recipient, transfer_amount).calldata().clone();
 
         let tempo_tx = TempoTransaction {
-            chain_id,
-            fee_token: Some(ALPHA_USD),
-            max_priority_fee_per_gas: base_fee / 10,
-            max_fee_per_gas: base_fee * 2,
-            gas_limit: TIP20_TRANSFER_GAS,
-            calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
             nonce_key: *nonce_key,
-            ..Default::default()
+            ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
         };
 
         let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -5359,26 +5143,20 @@ async fn test_tempo_nonzero_lane_pending_tx_does_not_advance_scalar_nonce() {
     assert_eq!(pending_nonce, 0);
 
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let chain_id = provider.get_chain_id().await.unwrap();
     let base_fee = provider.get_gas_price().await.unwrap();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::from(42),
-        nonce: 7,
-        ..Default::default()
+        nonce: 0,
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
     let _ = provider.send_raw_transaction(&encoded).await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 
     let pending_nonce =
         provider.get_transaction_count(from).block_id(BlockId::pending()).await.unwrap();
@@ -5411,21 +5189,12 @@ async fn test_tempo_txpool_orders_same_nonce_lane() {
     for (nonce, amount) in [(1, 60_000), (0, 50_000)] {
         let calldata: Bytes = token.transfer(recipient, U256::from(amount)).calldata().clone();
         let tempo_tx = TempoTransaction {
-            chain_id,
-            fee_token: Some(ALPHA_USD),
-            max_priority_fee_per_gas: base_fee / 10,
-            max_fee_per_gas: base_fee * 2,
-            gas_limit: TIP20_TRANSFER_GAS,
-            calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
             nonce_key,
             nonce,
             valid_after: if nonce == 0 { NonZeroU64::new(valid_after) } else { None },
-            ..Default::default()
+            ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
         };
-        let signature = signer.sign_hash(&tempo_tx.signature_hash()).await.unwrap();
-        let signed_tx = tempo_tx.into_signed(signature.into());
-        let mut encoded = Vec::new();
-        TempoTxEnvelope::AA(signed_tx).encode_2718(&mut encoded);
+        let encoded = sign_tempo(&signer, tempo_tx).await;
         let pending = provider.send_raw_transaction(&encoded).await.unwrap();
         tx_hashes.push(*pending.tx_hash());
 
@@ -5479,20 +5248,12 @@ async fn test_tempo_txpool_mines_successor_after_lane_nonce_fast_forward() {
     for nonce in 0..=1 {
         let calldata = token.transfer(recipient, U256::from(50_000)).calldata().clone();
         let tx = TempoTransaction {
-            chain_id,
-            fee_token: Some(ALPHA_USD),
-            max_priority_fee_per_gas: base_fee / 10,
-            max_fee_per_gas: base_fee * 2,
             gas_limit: TIP20_TRANSFER_GAS + u64::from(nonce == 0),
-            calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
             nonce_key,
             nonce,
-            ..Default::default()
+            ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
         };
-        let signature = sender.sign_hash(&tx.signature_hash()).await.unwrap();
-        let signed = tx.into_signed(signature.into());
-        let mut encoded = Vec::new();
-        TempoTxEnvelope::AA(signed).encode_2718(&mut encoded);
+        let encoded = sign_tempo(&sender, tx).await;
         hashes.push(*provider.send_raw_transaction(&encoded).await.unwrap().tx_hash());
     }
 
@@ -5527,8 +5288,7 @@ async fn test_tempo_txpool_keeps_nonzero_nonce_lanes_separate() {
     let from = signer.address();
 
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let chain_id = provider.get_chain_id().await.unwrap();
     let base_fee = provider.get_gas_price().await.unwrap();
@@ -5536,18 +5296,8 @@ async fn test_tempo_txpool_keeps_nonzero_nonce_lanes_separate() {
 
     for nonce_key in nonce_keys {
         let tempo_tx = TempoTransaction {
-            chain_id,
-            fee_token: Some(ALPHA_USD),
-            max_priority_fee_per_gas: base_fee / 10,
-            max_fee_per_gas: base_fee * 2,
-            gas_limit: TIP20_TRANSFER_GAS,
-            calls: vec![Call {
-                to: TxKind::Call(PATH_USD),
-                value: U256::ZERO,
-                input: calldata.clone(),
-            }],
             nonce_key,
-            ..Default::default()
+            ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata.clone())])
         };
 
         let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -5568,86 +5318,30 @@ async fn test_tempo_txpool_keeps_nonzero_nonce_lanes_separate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_aa_transaction_with_valid_before() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
+async fn test_tempo_aa_transaction_with_validity_window() {
+    for (case, nonce_key, amount, has_valid_after) in
+        [("valid_before", 3, 75_000, false), ("valid_after (already valid)", 4, 60_000, true)]
+    {
+        let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+        let provider = handle.http_provider();
+        let recipient = handle.dev_accounts().nth(1).unwrap();
+        let chain_id = provider.get_chain_id().await.unwrap();
+        let base_fee = provider.get_gas_price().await.unwrap();
 
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let recipient = accounts[1];
-    let signer = dev_key(0);
+        let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+        let current_time = block.header.timestamp;
+        let tempo_tx = TempoTransaction {
+            nonce_key: U256::from(nonce_key),
+            valid_before: NonZeroU64::new(current_time + 30),
+            valid_after: if has_valid_after { NonZeroU64::new(current_time) } else { None },
+            ..alpha_fee_tx(chain_id, base_fee, vec![tempo_transfer(recipient, U256::from(amount))])
+        };
 
-    let token = IERC20::new(PATH_USD, &provider);
-    let chain_id = provider.get_chain_id().await.unwrap();
-    let base_fee = provider.get_gas_price().await.unwrap();
-
-    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
-    let current_time = block.header.timestamp;
-    let valid_before = current_time + 30;
-
-    let transfer_call = token.transfer(recipient, U256::from(75_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        nonce_key: U256::from(3),
-        valid_before: NonZeroU64::new(valid_before),
-        ..Default::default()
-    };
-
-    let encoded = sign_tempo(&signer, tempo_tx).await;
-    let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
-    let receipt = tx_hash.get_receipt().await.unwrap();
-
-    assert!(receipt.status(), "Tempo AA transaction with valid_before should succeed");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_aa_transaction_with_valid_after() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let recipient = accounts[1];
-    let signer = dev_key(0);
-
-    let token = IERC20::new(PATH_USD, &provider);
-    let chain_id = provider.get_chain_id().await.unwrap();
-    let base_fee = provider.get_gas_price().await.unwrap();
-
-    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
-    let current_time = block.header.timestamp;
-    let valid_after = current_time;
-    let valid_before = current_time + 30;
-
-    let transfer_call = token.transfer(recipient, U256::from(60_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        nonce_key: U256::from(4),
-        valid_before: NonZeroU64::new(valid_before),
-        valid_after: NonZeroU64::new(valid_after),
-        ..Default::default()
-    };
-
-    let encoded = sign_tempo(&signer, tempo_tx).await;
-    let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
-    let receipt = tx_hash.get_receipt().await.unwrap();
-
-    assert!(
-        receipt.status(),
-        "Tempo AA transaction with valid_after (already valid) should succeed"
-    );
+        let encoded = sign_tempo(&dev_key(0), tempo_tx).await;
+        let receipt =
+            provider.send_raw_transaction(&encoded).await.unwrap().get_receipt().await.unwrap();
+        assert!(receipt.status(), "Tempo AA transaction with {case} should succeed");
+    }
 }
 
 // ============================================================================
@@ -5673,19 +5367,12 @@ async fn test_tempo_aa_expired_valid_before() {
     api.evm_set_next_block_timestamp(current_time).unwrap();
     let valid_before = current_time.saturating_sub(10); // 10 seconds ago
 
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::from(100),
         valid_before: NonZeroU64::new(valid_before),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -5720,20 +5407,13 @@ async fn test_tempo_aa_valid_after_future() {
     let transfer_amount = U256::from(50_000);
     let recipient_balance_before = token.balanceOf(recipient).call().await.unwrap();
 
-    let transfer_call = token.transfer(recipient, transfer_amount);
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, transfer_amount).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::from(101),
         valid_before: NonZeroU64::new(valid_before),
         valid_after: NonZeroU64::new(valid_after),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -5776,24 +5456,11 @@ async fn test_tempo_aa_valid_after_pool_limit() {
 
     for (offset, accepted) in [(MAX_VALID_AFTER_SECS, true), (MAX_VALID_AFTER_SECS + 1, false)] {
         let tempo_tx = TempoTransaction {
-            chain_id,
-            fee_token: Some(ALPHA_USD),
-            max_priority_fee_per_gas: base_fee / 10,
-            max_fee_per_gas: base_fee * 2,
-            gas_limit: TIP20_TRANSFER_GAS,
-            calls: vec![Call {
-                to: TxKind::Call(PATH_USD),
-                value: U256::ZERO,
-                input: calldata.clone(),
-            }],
             nonce_key: U256::from(offset),
             valid_after: NonZeroU64::new(pool_time + offset),
-            ..Default::default()
+            ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata.clone())])
         };
-        let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
-        let signed_tx = tempo_tx.into_signed(signature.into());
-        let mut encoded = Vec::new();
-        TempoTxEnvelope::AA(signed_tx).encode_2718(&mut encoded);
+        let encoded = sign_tempo(&dev_key(0), tempo_tx).await;
 
         let result = provider.send_raw_transaction(&encoded).await;
         assert_eq!(
@@ -5836,10 +5503,6 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
         valid_before,
         ..Default::default()
     };
-    let encode = async |tx: TempoTransaction, signer: &PrivateKeySigner| {
-        let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
-        TempoTxEnvelope::AA(tx.into_signed(signature.into())).encoded_2718()
-    };
 
     // A new USD token has no FeeAMM pool into the validator's fee token.
     let fee_token = address!("0x20c000000000000000000000c0ffeec0ffeec0ff");
@@ -5869,7 +5532,7 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
             ));
             TempoTxEnvelope::AA(tx.into_signed(signature)).encoded_2718()
         } else {
-            encode(tx, &dev_key(0)).await
+            sign_tempo(&dev_key(0), tx).await
         };
         let err = provider.send_raw_transaction(&raw).await.unwrap_err();
         assert_eq!(
@@ -5885,9 +5548,10 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
 
     // Nonce 0 on lane 1 expires; nonce 1 waits for a replacement instead of being dropped.
     let valid_before = pool_time + 10;
-    let raw = encode(transfer(ALPHA_USD, 1, 0, NonZeroU64::new(valid_before)), &dev_key(0)).await;
+    let raw =
+        sign_tempo(&dev_key(0), transfer(ALPHA_USD, 1, 0, NonZeroU64::new(valid_before))).await;
     let expired = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
-    let raw = encode(transfer(ALPHA_USD, 1, 1, None), &dev_key(0)).await;
+    let raw = sign_tempo(&dev_key(0), transfer(ALPHA_USD, 1, 1, None)).await;
     let successor = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
     api.evm_set_next_block_timestamp(valid_before).unwrap();
     api.mine_one().await.unwrap();
@@ -5897,7 +5561,7 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
     assert!(provider.get_transaction_receipt(successor).await.unwrap().is_none());
 
     // The nonce is free again, and filling it releases the successor.
-    let raw = encode(transfer(ALPHA_USD, 1, 0, None), &dev_key(0)).await;
+    let raw = sign_tempo(&dev_key(0), transfer(ALPHA_USD, 1, 0, None)).await;
     let replacement = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
     api.mine_one().await.unwrap();
     let replacement = provider.get_transaction_receipt(replacement).await.unwrap().unwrap();
@@ -5922,22 +5586,11 @@ async fn test_tempo_aa_nonce_replay_same_key() {
     let nonce_key = U256::from(200);
 
     // First transaction with nonce 0
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let tempo_tx1 = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call {
-            to: TxKind::Call(PATH_USD),
-            value: U256::ZERO,
-            input: calldata.clone(),
-        }],
         nonce_key,
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata.clone())])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx1).await;
@@ -5951,15 +5604,9 @@ async fn test_tempo_aa_nonce_replay_same_key() {
     let calldata2: Bytes = transfer_call2.calldata().clone();
 
     let tempo_tx2 = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata2 }],
         nonce_key,
         nonce: 1,
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata2)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx2).await;
@@ -5988,18 +5635,11 @@ async fn test_tempo_aa_parallel_nonces_different_keys() {
     let mut tx_hashes = vec![];
 
     for nonce_key_val in [300u64, 301u64] {
-        let transfer_call = token.transfer(recipient, U256::from(10_000));
-        let calldata: Bytes = transfer_call.calldata().clone();
+        let calldata: Bytes = token.transfer(recipient, U256::from(10_000)).calldata().clone();
 
         let tempo_tx = TempoTransaction {
-            chain_id,
-            fee_token: Some(ALPHA_USD),
-            max_priority_fee_per_gas: base_fee / 10,
-            max_fee_per_gas: base_fee * 2,
-            gas_limit: TIP20_TRANSFER_GAS,
-            calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
             nonce_key: U256::from(nonce_key_val),
-            ..Default::default()
+            ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
         };
 
         let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -6033,8 +5673,7 @@ async fn test_gas_estimation() {
     let accounts: Vec<Address> = handle.dev_accounts().collect();
 
     let token = IERC20::new(ALPHA_USD, &provider);
-    let transfer_call = token.transfer(accounts[1], U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(accounts[1], U256::from(1000)).calldata().clone();
 
     let tx = TransactionRequest::default().from(accounts[0]).to(ALPHA_USD).with_input(calldata);
 
@@ -6042,25 +5681,6 @@ async fn test_gas_estimation() {
 
     // TIP20 transfer should use more than 21000 gas
     assert!(gas_estimate > 21000, "TIP20 transfer should use more than 21000 gas");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_gas_estimation_for_contract_call() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-
-    let token = IERC20::new(ALPHA_USD, &provider);
-    let transfer_call = token.transfer(accounts[1], U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    let tx = TransactionRequest::default().from(accounts[0]).to(ALPHA_USD).with_input(calldata);
-
-    let gas_estimate = provider.estimate_gas(tx.into()).await.unwrap();
-
-    // Contract call should use more gas than simple transfer
-    assert!(gas_estimate > 21000, "Contract call should use more than 21000 gas");
 }
 
 /// A plain priced request from an account that holds only fee tokens, like every real Tempo
@@ -6099,8 +5719,7 @@ async fn test_gas_estimation_plain_request_pays_fee_token() {
         input,
         ..Default::default()
     };
-    let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
-    let raw = FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718();
+    let raw = sign_eip1559(&signer, tx).await;
     let receipt = provider.send_raw_transaction(&raw).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status());
 }
@@ -6200,10 +5819,6 @@ async fn test_base_fee() {
     assert!(block.header.base_fee_per_gas.is_some());
 }
 
-// ============================================================================
-// Fee Token Deduction
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eip1559_fee_token_deduction() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6219,8 +5834,7 @@ async fn test_eip1559_fee_token_deduction() {
 
     // Transfer PATH_USD so balance change is only from gas fees, not the transfer itself
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(100_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(100_000)).calldata().clone();
 
     let base_fee = provider.get_gas_price().await.unwrap();
 
@@ -6245,10 +5859,6 @@ async fn test_eip1559_fee_token_deduction() {
     );
 }
 
-// ============================================================================
-// Anvil Control: Set Balance
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_anvil_set_balance() {
     let (api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6266,10 +5876,6 @@ async fn test_anvil_set_balance() {
     assert_eq!(balance_after, new_balance);
 }
 
-// ============================================================================
-// Anvil Control: Set Code
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_anvil_set_code() {
     let (api, _handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6286,10 +5892,6 @@ async fn test_anvil_set_code() {
     assert_eq!(code_after.as_ref(), bytecode.as_slice());
 }
 
-// ============================================================================
-// Anvil Control: Auto Mine Toggle
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_auto_mine_toggle() {
     let (api, _handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6302,10 +5904,6 @@ async fn test_auto_mine_toggle() {
     api.anvil_set_auto_mine(true).await.unwrap();
     assert!(api.anvil_get_auto_mine().unwrap());
 }
-
-// ============================================================================
-// Anvil Control: Manual Mining
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_manual_mining() {
@@ -6325,10 +5923,6 @@ async fn test_manual_mining() {
     assert_eq!(block_final, block_after + 5);
 }
 
-// ============================================================================
-// Anvil Control: Impersonate Account
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_impersonate_account() {
     let (api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6340,26 +5934,14 @@ async fn test_impersonate_account() {
     api.anvil_impersonate_account(impersonated).await.unwrap();
 
     let token = IERC20::new(ALPHA_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(1000)).calldata().clone();
 
-    let tx = TransactionRequest::default()
-        .from(impersonated)
-        .to(ALPHA_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send_tip20_call(&provider, impersonated, ALPHA_USD, calldata).await;
 
     assert!(receipt.status());
 
     api.anvil_stop_impersonating_account(impersonated).await.unwrap();
 }
-
-// ============================================================================
-// Anvil Control: Snapshot and Revert
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_snapshot_and_revert() {
@@ -6376,17 +5958,9 @@ async fn test_snapshot_and_revert() {
 
     let snapshot_id = api.evm_snapshot().await.unwrap();
 
-    let transfer_call = token.transfer(to, U256::from(1_000_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(to, U256::from(1_000_000)).calldata().clone();
 
-    let tx = TransactionRequest::default()
-        .from(from)
-        .to(ALPHA_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    send_tip20_call(&provider, from, ALPHA_USD, calldata).await;
 
     let balance_after_tx = token.balanceOf(to).call().await.unwrap();
     assert!(balance_after_tx > balance_before);
@@ -6400,10 +5974,6 @@ async fn test_snapshot_and_revert() {
     assert_eq!(block_reverted, block_before);
 }
 
-// ============================================================================
-// Block & Chain: Tempo Mode Enabled
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_mode_enabled_by_default() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6412,10 +5982,6 @@ async fn test_tempo_mode_enabled_by_default() {
     let block_number = provider.get_block_number().await.unwrap();
     assert_eq!(block_number, 0);
 }
-
-// ============================================================================
-// Block & Chain: Fee Tokens Deployed
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fee_tokens_deployed() {
@@ -6426,10 +5992,6 @@ async fn test_fee_tokens_deployed() {
         assert!(!code.is_empty(), "Token {token} should have code deployed");
     }
 }
-
-// ============================================================================
-// Block & Chain: Block Has Timestamp
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_has_timestamp() {
@@ -6442,53 +6004,28 @@ async fn test_block_has_timestamp() {
     assert!(block.header.timestamp > 0, "Block should have a timestamp");
 }
 
-// ============================================================================
-// Block & Chain: Block Timestamp Increases
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
-async fn test_block_timestamp_increases() {
-    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
+async fn test_block_timestamp_follows_next_block_timestamp() {
+    for (case, offset, first, second) in [
+        ("block numbers", 100, BlockId::number(1), BlockId::number(2)),
+        ("latest", 10, BlockId::latest(), BlockId::latest()),
+    ] {
+        let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+        let provider = handle.http_provider();
 
-    api.mine_one().await.unwrap();
-    let block1 = provider.get_block(1.into()).await.unwrap().unwrap();
+        api.mine_one().await.unwrap();
+        let timestamp1 = provider.get_block(first).await.unwrap().unwrap().header.timestamp;
 
-    let future_timestamp = block1.header.timestamp + 100;
-    api.evm_set_next_block_timestamp(future_timestamp).unwrap();
+        let future_timestamp = timestamp1 + offset;
+        api.evm_set_next_block_timestamp(future_timestamp).unwrap();
 
-    api.mine_one().await.unwrap();
-    let block2 = provider.get_block(2.into()).await.unwrap().unwrap();
-
-    assert_eq!(block2.header.timestamp, future_timestamp);
-    assert!(block2.header.timestamp > block1.header.timestamp);
-}
-
-// ============================================================================
-// Block & Chain: Block Timestamps Are Monotonic
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_block_timestamps_are_monotonic() {
-    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    api.mine_one().await.unwrap();
-    let block1 = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
-    let timestamp1 = block1.header.timestamp;
-
-    let future_timestamp = timestamp1 + 10;
-    api.evm_set_next_block_timestamp(future_timestamp).unwrap();
-
-    api.mine_one().await.unwrap();
-    let block2 = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
-    let timestamp2 = block2.header.timestamp;
-
-    assert!(
-        timestamp2 > timestamp1,
-        "Block timestamps must be strictly increasing: {timestamp2} should be > {timestamp1}",
-    );
-    assert_eq!(timestamp2, future_timestamp, "Block timestamp should match the set value");
+        api.mine_one().await.unwrap();
+        let timestamp2 = provider.get_block(second).await.unwrap().unwrap().header.timestamp;
+        assert_eq!(
+            timestamp2, future_timestamp,
+            "{case}: block timestamp should match the set value"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6584,10 +6121,6 @@ async fn test_tempo_same_second_blocks_advance_millisecond_timestamp() {
     assert_eq!(timestamp(&source, BlockNumberOrTag::Latest).await, (second + 1, 0));
 }
 
-// ============================================================================
-// Block & Chain: Block Gas Limit
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_gas_limit() {
     let (api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6600,10 +6133,6 @@ async fn test_block_gas_limit() {
     assert!(block.header.gas_limit > 0);
 }
 
-// ============================================================================
-// Block & Chain: Transaction Respects Gas Limit
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_transaction_respects_gas_limit() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6612,25 +6141,13 @@ async fn test_transaction_respects_gas_limit() {
     let accounts: Vec<Address> = handle.dev_accounts().collect();
 
     let token = IERC20::new(ALPHA_USD, &provider);
-    let transfer_call = token.transfer(accounts[1], U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(accounts[1], U256::from(1000)).calldata().clone();
 
-    let tx = TransactionRequest::default()
-        .from(accounts[0])
-        .to(ALPHA_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS);
-
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send_tip20_call(&provider, accounts[0], ALPHA_USD, calldata).await;
 
     assert!(receipt.status());
     assert!(receipt.gas_used <= TIP20_TRANSFER_GAS);
 }
-
-// ============================================================================
-// Block & Chain: Multiple Transactions in Block
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_multiple_transactions_in_block() {
@@ -6673,36 +6190,17 @@ async fn test_multiple_transactions_in_block() {
     assert_eq!(receipt1.block_number, receipt2.block_number);
 }
 
-// ============================================================================
-// Block & Chain: Chain ID
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_chain_id() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, 31337);
+    for (config, expected) in [
+        (NodeConfig::test_tempo(), 31337),
+        (NodeConfig::test_tempo().with_chain_id(Some(42069u64)), 42069),
+    ] {
+        let (_api, handle) = spawn(config).await;
+        let chain_id = handle.http_provider().get_chain_id().await.unwrap();
+        assert_eq!(chain_id, expected);
+    }
 }
-
-// ============================================================================
-// Block & Chain: Custom Chain ID
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_custom_chain_id() {
-    let custom_chain_id = 42069u64;
-    let (_api, handle) = spawn(NodeConfig::test_tempo().with_chain_id(Some(custom_chain_id))).await;
-    let provider = handle.http_provider();
-
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, custom_chain_id);
-}
-
-// ============================================================================
-// Tempo AA: Expiring Nonce Transaction
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_transaction_expiring_nonce() {
@@ -6721,19 +6219,12 @@ async fn test_tempo_aa_transaction_expiring_nonce() {
     let current_time = block.header.timestamp;
     let valid_before = current_time + 25;
 
-    let transfer_call = token.transfer(recipient, U256::from(80_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(80_000)).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::MAX,
         valid_before: NonZeroU64::new(valid_before),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -6767,24 +6258,11 @@ async fn test_tempo_expiring_nonce_valid_before_pool_limits() {
 
         for (offset, accepted) in [(max_expiry_secs, true), (max_expiry_secs + 1, !enforce_limit)] {
             let tempo_tx = TempoTransaction {
-                chain_id,
-                fee_token: Some(ALPHA_USD),
-                max_priority_fee_per_gas: base_fee / 10,
-                max_fee_per_gas: base_fee * 2,
-                gas_limit: TIP20_TRANSFER_GAS,
-                calls: vec![Call {
-                    to: TxKind::Call(PATH_USD),
-                    value: U256::ZERO,
-                    input: calldata.clone(),
-                }],
                 nonce_key: U256::MAX,
                 valid_before: NonZeroU64::new(pool_time + offset),
-                ..Default::default()
+                ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata.clone())])
             };
-            let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
-            let signed_tx = tempo_tx.into_signed(signature.into());
-            let mut encoded = Vec::new();
-            TempoTxEnvelope::AA(signed_tx).encode_2718(&mut encoded);
+            let encoded = sign_tempo(&dev_key(0), tempo_tx).await;
 
             let result = provider.send_raw_transaction(&encoded).await;
             assert_eq!(
@@ -6821,10 +6299,6 @@ async fn test_tempo_estimate_gas_expiring_nonce_at_genesis() {
     provider.estimate_gas(tx).block(BlockId::latest()).await.unwrap();
 }
 
-// ============================================================================
-// Tempo AA: Expiring Nonce Replay
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_expiring_nonce_replay() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6842,19 +6316,12 @@ async fn test_tempo_aa_expiring_nonce_replay() {
     let current_time = block.header.timestamp;
     let valid_before = current_time + 25;
 
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::MAX,
         valid_before: NonZeroU64::new(valid_before),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -6875,10 +6342,6 @@ async fn test_tempo_aa_expiring_nonce_replay() {
         );
     }
 }
-
-// ============================================================================
-// Tempo AA: Multiple Calls in Single Transaction
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_transaction_multiple_calls() {
@@ -6904,17 +6367,13 @@ async fn test_tempo_aa_transaction_multiple_calls() {
     let call2_data: Bytes = token.transfer(recipient2, amount2).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS * 2,
-        calls: vec![
-            Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: call1_data },
-            Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: call2_data },
-        ],
         nonce_key: U256::from(5),
-        ..Default::default()
+        ..alpha_fee_tx(
+            chain_id,
+            base_fee,
+            vec![path_usd_call(call1_data), path_usd_call(call2_data)],
+        )
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -6930,10 +6389,6 @@ async fn test_tempo_aa_transaction_multiple_calls() {
     assert_eq!(recipient2_balance_after, recipient2_balance_before + amount2);
 }
 
-// ============================================================================
-// Tempo AA: Nonce Keys Are Isolated
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_nonce_keys_are_isolated() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -6947,22 +6402,11 @@ async fn test_tempo_aa_nonce_keys_are_isolated() {
     let chain_id = provider.get_chain_id().await.unwrap();
     let base_fee = provider.get_gas_price().await.unwrap();
 
-    let transfer_call = token.transfer(recipient, U256::from(10_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(10_000)).calldata().clone();
 
     let tempo_tx1 = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call {
-            to: TxKind::Call(PATH_USD),
-            value: U256::ZERO,
-            input: calldata.clone(),
-        }],
         nonce_key: U256::from(100),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata.clone())])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx1).await;
@@ -6972,14 +6416,8 @@ async fn test_tempo_aa_nonce_keys_are_isolated() {
     assert!(receipt.status(), "First tx with nonce_key=100 should succeed");
 
     let tempo_tx2 = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::from(101),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx2).await;
@@ -6991,10 +6429,6 @@ async fn test_tempo_aa_nonce_keys_are_isolated() {
         "Tx with different nonce_key should succeed even with same nonce value"
     );
 }
-
-// ============================================================================
-// Tempo AA: Explicit Fee Token Selection
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_explicit_fee_token_selection() {
@@ -7047,10 +6481,6 @@ async fn test_tempo_aa_explicit_fee_token_selection() {
     );
 }
 
-// ============================================================================
-// Tempo AA: Fee Token Swap (Different Tokens)
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fee_token_swap_different_tokens() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -7064,8 +6494,7 @@ async fn test_fee_token_swap_different_tokens() {
     let alice_alpha_before = alpha_token.balanceOf(sender).call().await.unwrap();
 
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(100_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(100_000)).calldata().clone();
 
     let base_fee = provider.get_gas_price().await.unwrap();
 
@@ -7088,10 +6517,6 @@ async fn test_fee_token_swap_different_tokens() {
         "Alice's AlphaUSD should decrease due to gas fees"
     );
 }
-
-// ============================================================================
-// Tempo AA: Receipt Fields
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_transaction_receipt_fields() {
@@ -7126,18 +6551,11 @@ async fn test_tempo_aa_transaction_receipt_fields() {
     assert_eq!(ordinary_receipt["feePayer"], format!("{sender:#x}"));
     assert_eq!(ordinary_receipt["feeToken"], format!("{ALPHA_USD:#x}"));
 
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::from(500),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -7153,10 +6571,6 @@ async fn test_tempo_aa_transaction_receipt_fields() {
     assert_eq!(receipt["feeToken"], format!("{ALPHA_USD:#x}"));
 }
 
-// ============================================================================
-// Tempo AA: Get Transaction By Hash
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_get_transaction_by_hash() {
     let (api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -7171,18 +6585,11 @@ async fn test_tempo_aa_get_transaction_by_hash() {
     let chain_id = provider.get_chain_id().await.unwrap();
     let base_fee = provider.get_gas_price().await.unwrap();
 
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::from(501),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -7198,10 +6605,6 @@ async fn test_tempo_aa_get_transaction_by_hash() {
     assert_eq!(tx.ty(), 0x76, "Transaction type should be 0x76 (Tempo)");
     assert_eq!(TransactionResponse::from(&tx), sender, "From address should match sender");
 }
-
-// ============================================================================
-// Tempo AA: Raw Transaction Encoding
-// ============================================================================
 
 // A mined Tempo transaction is rebuilt as an untyped RPC transaction, which alloy refuses to
 // EIP-2718 encode. `debug_getRawTransaction` must route it back through the Foundry envelope and
@@ -7219,18 +6622,11 @@ async fn test_tempo_aa_raw_transaction() {
     let chain_id = provider.get_chain_id().await.unwrap();
     let base_fee = provider.get_gas_price().await.unwrap();
 
-    let transfer_call = token.transfer(recipient, U256::from(50_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(50_000)).calldata().clone();
 
     let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
         nonce_key: U256::from(502),
-        ..Default::default()
+        ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
@@ -7249,130 +6645,59 @@ async fn test_tempo_aa_raw_transaction() {
     assert_eq!(mined_raw, pending_raw);
 }
 
-// ============================================================================
-// Tempo AA: Wrong Chain ID Rejected
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_aa_wrong_chain_id_rejected() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
+async fn test_tempo_aa_invalid_transactions_rejected() {
+    for case in ["wrong chain id", "gas too low", "value in call"] {
+        let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+        let provider = handle.http_provider();
+        let recipient = handle.dev_accounts().nth(1).unwrap();
+        let chain_id = provider.get_chain_id().await.unwrap();
+        let base_fee = provider.get_gas_price().await.unwrap();
+        let transfer = vec![tempo_transfer(recipient, U256::from(10_000))];
 
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let recipient = accounts[1];
-    let signer = dev_key(0);
+        let (tempo_tx, error) = match case {
+            "wrong chain id" => (
+                TempoTransaction {
+                    chain_id: chain_id + 1,
+                    nonce_key: U256::ONE,
+                    ..alpha_fee_tx(chain_id, base_fee, transfer)
+                },
+                "-32003: invalid chain id for signer",
+            ),
+            "gas too low" => (
+                TempoTransaction {
+                    gas_limit: 1000,
+                    nonce_key: U256::from(2),
+                    ..alpha_fee_tx(chain_id, base_fee, transfer)
+                },
+                "-32000: intrinsic gas too low",
+            ),
+            _ => (
+                TempoTransaction {
+                    nonce_key: U256::from(3),
+                    ..alpha_fee_tx(
+                        chain_id,
+                        base_fee,
+                        vec![Call {
+                            to: TxKind::Call(recipient),
+                            value: U256::from(1_000_000),
+                            input: Bytes::new(),
+                        }],
+                    )
+                },
+                "-32003: native value transfer not allowed in Tempo mode",
+            ),
+        };
 
-    let token = IERC20::new(PATH_USD, &provider);
-    let correct_chain_id = provider.get_chain_id().await.unwrap();
-    let wrong_chain_id = correct_chain_id + 1;
-    let base_fee = provider.get_gas_price().await.unwrap();
-
-    let transfer_call = token.transfer(recipient, U256::from(10_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    let tempo_tx = TempoTransaction {
-        chain_id: wrong_chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        nonce_key: U256::ONE,
-        ..Default::default()
-    };
-
-    let encoded = sign_tempo(&signer, tempo_tx).await;
-
-    let result = provider.send_raw_transaction(&encoded).await;
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "server returned an error response: error code -32003: invalid chain id for signer"
-    );
+        let encoded = sign_tempo(&dev_key(0), tempo_tx).await;
+        let result = provider.send_raw_transaction(&encoded).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("server returned an error response: error code {error}"),
+            "{case}"
+        );
+    }
 }
-
-// ============================================================================
-// Tempo AA: Gas Too Low Rejected
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_aa_gas_too_low_rejected() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let recipient = accounts[1];
-    let signer = dev_key(0);
-
-    let token = IERC20::new(PATH_USD, &provider);
-    let chain_id = provider.get_chain_id().await.unwrap();
-    let base_fee = provider.get_gas_price().await.unwrap();
-
-    let transfer_call = token.transfer(recipient, U256::from(10_000));
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: 1000,
-        calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        nonce_key: U256::from(2),
-        ..Default::default()
-    };
-
-    let encoded = sign_tempo(&signer, tempo_tx).await;
-
-    let result = provider.send_raw_transaction(&encoded).await;
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "server returned an error response: error code -32000: intrinsic gas too low"
-    );
-}
-
-// ============================================================================
-// Tempo AA: Value In Call Rejected
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_aa_value_in_call_rejected() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let recipient = accounts[1];
-    let signer = dev_key(0);
-
-    let chain_id = provider.get_chain_id().await.unwrap();
-    let base_fee = provider.get_gas_price().await.unwrap();
-
-    let tempo_tx = TempoTransaction {
-        chain_id,
-        fee_token: Some(ALPHA_USD),
-        max_priority_fee_per_gas: base_fee / 10,
-        max_fee_per_gas: base_fee * 2,
-        gas_limit: TIP20_TRANSFER_GAS,
-        calls: vec![Call {
-            to: TxKind::Call(recipient),
-            value: U256::from(1_000_000),
-            input: Bytes::new(),
-        }],
-        nonce_key: U256::from(3),
-        ..Default::default()
-    };
-
-    let encoded = sign_tempo(&signer, tempo_tx).await;
-
-    let result = provider.send_raw_transaction(&encoded).await;
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "server returned an error response: error code -32003: native value transfer not allowed in Tempo mode"
-    );
-}
-
-// ============================================================================
-// Gas Estimation: Tempo AA Transaction
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_gas_estimation_tempo_aa_transaction() {
@@ -7383,15 +6708,12 @@ async fn test_gas_estimation_tempo_aa_transaction() {
     let recipient = accounts[1];
 
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(1000)).calldata().clone();
 
-    let tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default().from(accounts[0]).to(PATH_USD).with_input(calldata),
-        other: [("feeToken".to_string(), serde_json::json!(PATH_USD.to_string()))]
-            .into_iter()
-            .collect(),
-    };
+    let tx = path_usd_fee_request(
+        TransactionRequest::default().from(accounts[0]).to(PATH_USD).with_input(calldata),
+        [],
+    );
 
     let gas_estimate = provider.estimate_gas(tx).await.unwrap();
 
@@ -7502,121 +6824,48 @@ async fn test_tempo_sponsored_fee_token_transfer_succeeds_with_its_estimate() {
     assert!(err.to_string().contains("gas required exceeds allowance: 0"), "{err}");
 }
 
-// ============================================================================
-// Gas Estimation: Tempo AA with 2D Nonce
-// ============================================================================
-
+/// At T0, a new 2D nonce key and an expiring nonce (nonce key MAX, treated as a 2D nonce) both
+/// charge COLD_SLOAD + SSTORE_SET = 22100 gas. At T1+, expiring nonces charge 13000 instead.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_gas_estimation_tempo_aa_with_2d_nonce() {
-    let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T0.into()));
-    let (_api, handle) = spawn(config).await;
-    let provider = handle.http_provider();
+async fn test_gas_estimation_tempo_aa_t0_nonce_keys() {
+    for (case, nonce_key) in [
+        ("2D nonce", "0x64"),
+        ("expiring nonce", "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    ] {
+        let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T0.into()));
+        let (_api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+        let accounts: Vec<Address> = handle.dev_accounts().collect();
+        let calldata: Bytes =
+            IERC20::transferCall { to: accounts[1], amount: U256::from(1000) }.abi_encode().into();
 
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let recipient = accounts[1];
+        let baseline_tx = path_usd_fee_request(
+            TransactionRequest::default()
+                .from(accounts[0])
+                .to(PATH_USD)
+                .with_input(calldata.clone()),
+            [],
+        );
+        let baseline_gas = provider.estimate_gas(baseline_tx).await.unwrap();
 
-    let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+        let tx = path_usd_fee_request(
+            TransactionRequest::default()
+                .from(accounts[0])
+                .to(PATH_USD)
+                .with_input(calldata)
+                .with_nonce(0),
+            [("nonceKey", serde_json::json!(nonce_key))],
+        );
+        let gas_estimate = provider.estimate_gas(tx).await.unwrap();
 
-    // Baseline: plain AA tx (no 2D nonce)
-    let baseline_tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
-            .from(accounts[0])
-            .to(PATH_USD)
-            .with_input(calldata.clone()),
-        other: [("feeToken".to_string(), serde_json::json!(PATH_USD.to_string()))]
-            .into_iter()
-            .collect(),
-    };
-    let baseline_gas = provider.estimate_gas(baseline_tx).await.unwrap();
-
-    // 2D nonce tx with nonce=0 (new nonce key)
-    let tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
-            .from(accounts[0])
-            .to(PATH_USD)
-            .with_input(calldata)
-            .with_nonce(0),
-        other: [
-            ("feeToken".to_string(), serde_json::json!(PATH_USD.to_string())),
-            ("nonceKey".to_string(), serde_json::json!("0x64")),
-        ]
-        .into_iter()
-        .collect(),
-    };
-
-    let gas_estimate = provider.estimate_gas(tx).await.unwrap();
-
-    // New 2D nonce key (nonce=0) charges COLD_SLOAD + SSTORE_SET = 22100 gas
-    let nonce_key_delta = gas_estimate - baseline_gas;
-    assert!(
-        nonce_key_delta >= 22_100,
-        "2D nonce should add >= 22100 gas, got delta: {nonce_key_delta} \
-         (baseline: {baseline_gas}, 2d_nonce: {gas_estimate})"
-    );
+        let delta = gas_estimate - baseline_gas;
+        assert!(
+            delta >= 22_100,
+            "{case} should add >= 22100 gas at T0, got delta: {delta} \
+             (baseline: {baseline_gas}, {case}: {gas_estimate})"
+        );
+    }
 }
-
-// ============================================================================
-// Gas Estimation: Tempo AA with Expiring Nonce
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_gas_estimation_tempo_aa_expiring_nonce() {
-    let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T0.into()));
-    let (_api, handle) = spawn(config).await;
-    let provider = handle.http_provider();
-
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let recipient = accounts[1];
-
-    let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    // Baseline: plain AA tx (no expiring nonce)
-    let baseline_tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
-            .from(accounts[0])
-            .to(PATH_USD)
-            .with_input(calldata.clone()),
-        other: [("feeToken".to_string(), serde_json::json!(PATH_USD.to_string()))]
-            .into_iter()
-            .collect(),
-    };
-    let baseline_gas = provider.estimate_gas(baseline_tx).await.unwrap();
-
-    let max_nonce_key = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-
-    let tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
-            .from(accounts[0])
-            .to(PATH_USD)
-            .with_input(calldata)
-            .with_nonce(0),
-        other: [
-            ("feeToken".to_string(), serde_json::json!(PATH_USD.to_string())),
-            ("nonceKey".to_string(), serde_json::json!(max_nonce_key)),
-        ]
-        .into_iter()
-        .collect(),
-    };
-
-    let gas_estimate = provider.estimate_gas(tx).await.unwrap();
-
-    // At T0, expiring nonces are treated as 2D nonces (22100 gas).
-    // At T1+, this charges EXPIRING_NONCE_GAS = 13000 instead.
-    let expiring_delta = gas_estimate - baseline_gas;
-    assert!(
-        expiring_delta >= 22_100,
-        "Expiring nonce should add >= 22100 gas at T0, got delta: {expiring_delta} \
-         (baseline: {baseline_gas}, expiring: {gas_estimate})"
-    );
-}
-
-// ============================================================================
-// Gas Estimation: T1 Hardfork Nonce Gas Costs
-// ============================================================================
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_gas_estimation_t1_nonce_costs() {
@@ -7628,19 +6877,13 @@ async fn test_gas_estimation_t1_nonce_costs() {
     let recipient = accounts[1];
 
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(1000)).calldata().clone();
 
     // Baseline: plain AA tx (no nonce key)
-    let baseline_tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
-            .from(accounts[0])
-            .to(PATH_USD)
-            .with_input(calldata.clone()),
-        other: [("feeToken".to_string(), serde_json::json!(PATH_USD.to_string()))]
-            .into_iter()
-            .collect(),
-    };
+    let baseline_tx = path_usd_fee_request(
+        TransactionRequest::default().from(accounts[0]).to(PATH_USD).with_input(calldata.clone()),
+        [],
+    );
     let baseline_gas = provider.estimate_gas(baseline_tx).await.unwrap();
 
     // TIP-1000: nonce=0 pays 250k for account creation
@@ -7650,31 +6893,24 @@ async fn test_gas_estimation_t1_nonce_costs() {
     );
 
     // Existing 2D nonce key (nonce=1) charges 5,000 gas
-    let nonce_2d_tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
+    let nonce_2d_tx = path_usd_fee_request(
+        TransactionRequest::default()
             .from(accounts[0])
             .to(PATH_USD)
             .with_input(calldata.clone())
             .with_nonce(1),
-        other: [
-            ("feeToken".to_string(), serde_json::json!(PATH_USD.to_string())),
-            ("nonceKey".to_string(), serde_json::json!("0x64")),
-        ]
-        .into_iter()
-        .collect(),
-    };
+        [("nonceKey", serde_json::json!("0x64"))],
+    );
     let nonce_2d_gas = provider.estimate_gas(nonce_2d_tx).await.unwrap();
 
-    let baseline_nonce1_tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
+    let baseline_nonce1_tx = path_usd_fee_request(
+        TransactionRequest::default()
             .from(accounts[0])
             .to(PATH_USD)
             .with_input(calldata.clone())
             .with_nonce(1),
-        other: [("feeToken".to_string(), serde_json::json!(PATH_USD.to_string()))]
-            .into_iter()
-            .collect(),
-    };
+        [],
+    );
     let baseline_nonce1_gas = provider.estimate_gas(baseline_nonce1_tx).await.unwrap();
     let nonce_2d_delta = nonce_2d_gas - baseline_nonce1_gas;
 
@@ -7696,20 +6932,17 @@ async fn test_gas_estimation_t1_nonce_costs() {
     let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
     let valid_before = block.header.timestamp + 25;
 
-    let expiring_tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
+    let expiring_tx = path_usd_fee_request(
+        TransactionRequest::default()
             .from(accounts[0])
             .to(PATH_USD)
             .with_input(calldata.clone())
             .with_nonce(0),
-        other: [
-            ("feeToken".to_string(), serde_json::json!(PATH_USD.to_string())),
-            ("nonceKey".to_string(), serde_json::json!(max_nonce_key)),
-            ("validBefore".to_string(), serde_json::json!(valid_before)),
-        ]
-        .into_iter()
-        .collect(),
-    };
+        [
+            ("nonceKey", serde_json::json!(max_nonce_key)),
+            ("validBefore", serde_json::json!(valid_before)),
+        ],
+    );
     let expiring_gas = provider.estimate_gas(expiring_tx).await.unwrap();
 
     // Compare against baseline_nonce1 (nonce=1, no nonce key) since both the baseline (nonce=0)
@@ -7721,10 +6954,6 @@ async fn test_gas_estimation_t1_nonce_costs() {
     );
 }
 
-// ============================================================================
-// Gas Estimation: 2D Nonce Estimate Sufficient for Real Transaction
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_gas_estimation_2d_nonce_converges() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -7735,24 +6964,18 @@ async fn test_gas_estimation_2d_nonce_converges() {
     let signer = dev_key(0);
 
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(1000)).calldata().clone();
 
     // Estimate gas with 2D nonce
     let nonce_key = U256::from(0x64);
-    let tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
+    let tx = path_usd_fee_request(
+        TransactionRequest::default()
             .from(accounts[0])
             .to(PATH_USD)
             .with_input(calldata.clone())
             .with_nonce(0),
-        other: [
-            ("feeToken".to_string(), serde_json::json!(PATH_USD.to_string())),
-            ("nonceKey".to_string(), serde_json::json!(format!("{nonce_key:#x}"))),
-        ]
-        .into_iter()
-        .collect(),
-    };
+        [("nonceKey", serde_json::json!(format!("{nonce_key:#x}")))],
+    );
 
     let gas_estimate = provider.estimate_gas(tx).await.unwrap();
 
@@ -7787,10 +7010,6 @@ async fn test_gas_estimation_2d_nonce_converges() {
     );
 }
 
-// ============================================================================
-// Gas Estimation: Converges for Tempo Intrinsic Gas
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_gas_estimation_converges_for_tempo_intrinsic_gas() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -7800,18 +7019,12 @@ async fn test_gas_estimation_converges_for_tempo_intrinsic_gas() {
     let recipient = accounts[1];
 
     let token = IERC20::new(PATH_USD, &provider);
-    let transfer_call = token.transfer(recipient, U256::from(1000));
-    let calldata: Bytes = transfer_call.calldata().clone();
+    let calldata: Bytes = token.transfer(recipient, U256::from(1000)).calldata().clone();
 
-    let tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default()
-            .from(accounts[0])
-            .to(PATH_USD)
-            .with_input(calldata.clone()),
-        other: [("feeToken".to_string(), serde_json::json!(PATH_USD.to_string()))]
-            .into_iter()
-            .collect(),
-    };
+    let tx = path_usd_fee_request(
+        TransactionRequest::default().from(accounts[0]).to(PATH_USD).with_input(calldata.clone()),
+        [],
+    );
 
     let gas_estimate = provider.estimate_gas(tx).await.unwrap();
 
@@ -7845,89 +7058,47 @@ async fn test_gas_estimation_converges_for_tempo_intrinsic_gas() {
     );
 }
 
-// ============================================================================
-// EIP-1559 Transaction
-// ============================================================================
-
 #[tokio::test(flavor = "multi_thread")]
-async fn test_eip1559_transaction() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
+async fn test_eip1559_and_legacy_transactions() {
+    for (case, amount) in [("EIP-1559", 500_000), ("Legacy", 250_000)] {
+        let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+        let provider = handle.http_provider();
 
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let sender = accounts[0];
-    let recipient = accounts[1];
+        let accounts: Vec<Address> = handle.dev_accounts().collect();
+        let sender = accounts[0];
+        let recipient = accounts[1];
 
-    let token = IERC20::new(PATH_USD, &provider);
-    let recipient_balance_before = token.balanceOf(recipient).call().await.unwrap();
+        let token = IERC20::new(PATH_USD, &provider);
+        let recipient_balance_before = token.balanceOf(recipient).call().await.unwrap();
 
-    let transfer_amount = U256::from(500_000);
-    let transfer_call = token.transfer(recipient, transfer_amount);
-    let calldata: Bytes = transfer_call.calldata().clone();
+        let transfer_amount = U256::from(amount);
+        let calldata: Bytes = token.transfer(recipient, transfer_amount).calldata().clone();
 
-    let base_fee = provider.get_gas_price().await.unwrap();
+        let gas_price = provider.get_gas_price().await.unwrap();
 
-    let tx = TransactionRequest::default()
-        .from(sender)
-        .to(PATH_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS)
-        .max_fee_per_gas(base_fee * 2)
-        .max_priority_fee_per_gas(base_fee / 10);
+        let tx = TransactionRequest::default()
+            .from(sender)
+            .to(PATH_USD)
+            .with_input(calldata)
+            .with_gas_limit(TIP20_TRANSFER_GAS);
+        let tx = if case == "Legacy" {
+            tx.with_gas_price(gas_price)
+        } else {
+            tx.max_fee_per_gas(gas_price * 2).max_priority_fee_per_gas(gas_price / 10)
+        };
 
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        let tx = WithOtherFields::new(tx);
+        let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
 
-    assert!(receipt.status(), "EIP-1559 transaction should succeed");
+        assert!(receipt.status(), "{case} transaction should succeed");
 
-    let recipient_balance_after = token.balanceOf(recipient).call().await.unwrap();
-    assert_eq!(
-        recipient_balance_after,
-        recipient_balance_before + transfer_amount,
-        "Recipient should receive transfer amount"
-    );
-}
-
-// ============================================================================
-// Legacy Transaction
-// ============================================================================
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_legacy_transaction() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let sender = accounts[0];
-    let recipient = accounts[1];
-
-    let token = IERC20::new(PATH_USD, &provider);
-    let recipient_balance_before = token.balanceOf(recipient).call().await.unwrap();
-
-    let transfer_amount = U256::from(250_000);
-    let transfer_call = token.transfer(recipient, transfer_amount);
-    let calldata: Bytes = transfer_call.calldata().clone();
-
-    let gas_price = provider.get_gas_price().await.unwrap();
-
-    let tx = TransactionRequest::default()
-        .from(sender)
-        .to(PATH_USD)
-        .with_input(calldata)
-        .with_gas_limit(TIP20_TRANSFER_GAS)
-        .with_gas_price(gas_price);
-
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-
-    assert!(receipt.status(), "Legacy transaction should succeed");
-
-    let recipient_balance_after = token.balanceOf(recipient).call().await.unwrap();
-    assert_eq!(
-        recipient_balance_after,
-        recipient_balance_before + transfer_amount,
-        "Recipient should receive transfer amount"
-    );
+        let recipient_balance_after = token.balanceOf(recipient).call().await.unwrap();
+        assert_eq!(
+            recipient_balance_after,
+            recipient_balance_before + transfer_amount,
+            "{case}: recipient should receive transfer amount"
+        );
+    }
 }
 
 // ============================================================================
@@ -7955,13 +7126,53 @@ async fn test_anvil_set_fee_token() {
     assert_eq!(token_after, ALPHA_USD, "User fee token should be set to ALPHA_USD");
 }
 
-/// `anvil_setFeeToken` returns an error when Tempo mode is not active.
+/// Tempo-only `anvil_*` methods return an error when Tempo mode is not active.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_anvil_set_fee_token_non_tempo_fails() {
-    let (api, _handle) = spawn(NodeConfig::test()).await;
-
-    let result = api.anvil_set_fee_token(Address::random(), ALPHA_USD).await;
-    assert_eq!(result.unwrap_err().to_string(), "Rpc Endpoint not implemented");
+async fn test_tempo_anvil_methods_reject_non_tempo_node() {
+    for method in [
+        "anvil_setFeeToken",
+        "anvil_setValidatorFeeToken",
+        "anvil_setFeeAmmLiquidity",
+        "anvil_dealTIP20",
+    ] {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        let (error, expected) = match method {
+            "anvil_setFeeToken" => (
+                api.anvil_set_fee_token(Address::random(), ALPHA_USD)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "Rpc Endpoint not implemented",
+            ),
+            "anvil_setValidatorFeeToken" => (
+                api.anvil_set_validator_fee_token(Address::random(), BETA_USD)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "Rpc Endpoint not implemented",
+            ),
+            "anvil_setFeeAmmLiquidity" => (
+                api.anvil_set_fee_amm_liquidity(PATH_USD, ALPHA_USD, U256::from(1_000_000u64))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "Rpc Endpoint not implemented",
+            ),
+            _ => (
+                handle
+                    .http_provider()
+                    .raw_request::<_, ()>(
+                        "anvil_dealTIP20".into(),
+                        (Address::random(), ALPHA_USD, U256::ONE),
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "server returned an error response: error code -32603: Not implemented",
+            ),
+        };
+        assert_eq!(error, expected, "{method}");
+    }
 }
 
 /// `anvil_setValidatorFeeToken` sets the fee token for a validator, readable via `validatorTokens`.
@@ -7983,15 +7194,6 @@ async fn test_anvil_set_validator_fee_token() {
     // After: validatorTokens returns the configured token
     let token_after = fee_manager.validatorTokens(validator).call().await.unwrap();
     assert_eq!(token_after, BETA_USD, "Validator fee token should be set to BETA_USD");
-}
-
-/// `anvil_setValidatorFeeToken` returns an error when Tempo mode is not active.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_anvil_set_validator_fee_token_non_tempo_fails() {
-    let (api, _handle) = spawn(NodeConfig::test()).await;
-
-    let result = api.anvil_set_validator_fee_token(Address::random(), BETA_USD).await;
-    assert_eq!(result.unwrap_err().to_string(), "Rpc Endpoint not implemented");
 }
 
 /// `anvil_setFeeAmmLiquidity` mints AMM liquidity for a token pair,
@@ -8023,16 +7225,6 @@ async fn test_anvil_set_fee_amm_liquidity() {
         lp_supply_after > lp_supply_before,
         "LP token total supply should increase after minting liquidity"
     );
-}
-
-/// `anvil_setFeeAmmLiquidity` returns an error when Tempo mode is not active.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_anvil_set_fee_amm_liquidity_non_tempo_fails() {
-    let (api, _handle) = spawn(NodeConfig::test()).await;
-
-    let result =
-        api.anvil_set_fee_amm_liquidity(PATH_USD, ALPHA_USD, U256::from(1_000_000u64)).await;
-    assert_eq!(result.unwrap_err().to_string(), "Rpc Endpoint not implemented");
 }
 
 /// Pre-T7 Tempo uses a fixed base fee, so mining empty blocks must not drift it (EIP-1559 would).
@@ -9399,49 +8591,21 @@ async fn tempo_consensus_single_block_epochs_announce_before_rotation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tempo_consensus_cli_seed_and_epoch_length() {
     let temp = tempfile::tempdir().unwrap();
-    let stdout = temp.path().join("stdout");
     let stderr = temp.path().join("stderr");
     let seed = B256::repeat_byte(0x42);
-    let mut child = ChildGuard(
-        Command::new(anvil_binary())
-            .args([
-                "--network",
-                "tempo",
-                "--tempo.epoch-length",
-                "3",
-                "--tempo.consensus-seed",
-                &seed.to_string(),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--no-mining",
-                "--color",
-                "never",
-            ])
-            .env("RUST_LOG", "off")
-            .stdin(Stdio::null())
-            .stdout(std::fs::File::create(&stdout).unwrap())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let output = std::fs::read_to_string(&stdout).unwrap();
-            if let Some(address) =
-                output.lines().find_map(|line| line.strip_prefix("Listening on "))
-            {
-                break format!("http://{address}");
-            }
-            if let Some(status) = child.0.try_wait().unwrap() {
-                panic!("anvil exited with {status}: {}", std::fs::read_to_string(&stderr).unwrap());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("anvil should finish startup");
+    let (child, endpoint) = spawn_anvil_cli(
+        temp.path(),
+        &[
+            "--network",
+            "tempo",
+            "--tempo.epoch-length",
+            "3",
+            "--tempo.consensus-seed",
+            &seed.to_string(),
+            "--no-mining",
+        ],
+    )
+    .await;
     let provider = http_provider(&endpoint);
     let identity = tempo_consensus_identity(&provider).await;
     let expected = TempoConsensus::new(seed, NonZeroU64::new(3).unwrap()).identity();
@@ -9875,6 +9039,7 @@ async fn test_tempo_genesis_contract_nonces() {
             assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
         }
         for address in active_tempo_precompile_addresses(TempoHardfork::T14).chain([
+            HISTORY_STORAGE_ADDRESS,
             PATH_USD,
             ALPHA_USD_ADDRESS,
             BETA_USD_ADDRESS,
@@ -10012,10 +9177,16 @@ async fn tempo_fork_schedule_matches_moderato_head() {
             .collect::<Vec<_>>();
         let t12 = TempoHardfork::T12.moderato_activation_timestamp().unwrap();
         let t14 = TempoHardfork::T14.moderato_activation_timestamp().unwrap();
+        let t15 = TempoHardfork::T15.moderato_activation_timestamp().unwrap();
         let t13 = if active_t13 { head } else { head + 1 };
         assert_eq!(
-            forks[forks.len() - 3..],
-            [("T12", t12, true), ("T13", t13, active_t13), ("T14", t14, false)],
+            forks[forks.len() - 4..],
+            [
+                ("T12", t12, true),
+                ("T13", t13, active_t13),
+                ("T14", t14, false),
+                ("T15", t15, false)
+            ],
             "{hardfork}"
         );
         assert!(forks.iter().all(|&(_, time, active)| active == (time <= head)), "{hardfork}");
@@ -10181,7 +9352,11 @@ async fn test_tempo_fork_applies_source_hardfork_tx_cap() {
 #[cfg(feature = "cli")]
 mod epoch_warning;
 
+mod genesis;
+
 mod set_code;
+
+mod zones;
 
 // A genesis that already has Tempo's tokens but predates OUSD, such as an `--init` genesis exported
 // from an earlier node, still starts, without OUSD.
@@ -10302,8 +9477,7 @@ async fn test_tempo_classify_transaction_uses_t15_rules() {
     let mut input = IERC20::transferCall { to: Address::random(), amount: U256::ONE }.abi_encode();
     input.extend([0xab; MAX_PAYMENT_TRAILING_BYTES]);
     let tx = TxEip1559 { to: TxKind::Call(PATH_USD), input: input.into(), ..Default::default() };
-    let signature = PrivateKeySigner::random().sign_hash(&tx.signature_hash()).await.unwrap();
-    let raw = Bytes::from(FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718());
+    let raw = Bytes::from(sign_eip1559(&PrivateKeySigner::random(), tx).await);
 
     let (api, _handle) =
         spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
@@ -10336,7 +9510,10 @@ async fn test_tempo_fork_drops_expired_tx_after_deferred_fork_error() {
         "eth_getStorageAt",
     )
     .await;
-    let (api, handle) = spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(fork_url))).await;
+    let (api, handle) = spawn(
+        NodeConfig::test_tempo().with_eth_rpc_url(Some(fork_url)).fork_request_retries(Some(0)),
+    )
+    .await;
     let provider = handle.http_provider();
     api.anvil_set_auto_mine(false).await.unwrap();
     let accounts = provider.get_accounts().await.unwrap();
@@ -10369,6 +9546,12 @@ async fn test_tempo_fork_drops_expired_tx_after_deferred_fork_error() {
     .await
     .unwrap();
 
+    // The block's history call reads its parent's slot upstream, so cache it before the failure.
+    let parent = provider.get_block_number().await.unwrap();
+    let read_history = TransactionRequest::default()
+        .with_to(HISTORY_STORAGE_ADDRESS)
+        .with_input(U256::from(parent).to_be_bytes::<32>());
+    provider.call(WithOtherFields::new(read_history)).await.unwrap();
     fail_storage.store(true, Ordering::SeqCst);
     api.evm_set_next_block_timestamp(valid_before).unwrap();
     api.mine_one().await.unwrap();
@@ -10409,4 +9592,18 @@ async fn test_tempo_expired_stale_tx_does_not_hold_back_successor() {
 
     let receipt = provider.get_transaction_receipt(successor).await.unwrap().unwrap();
     assert!(receipt.status());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_starts_on_every_hardfork() {
+    for &hardfork in TempoHardfork::VARIANTS {
+        let (_api, handle) =
+            spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
+        let provider = handle.http_provider();
+        let sender = handle.dev_accounts().next().unwrap();
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let receipt =
+            provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
+        assert!(receipt.status(), "{hardfork}");
+    }
 }

@@ -33,6 +33,32 @@ impl<N: Network> Backend<N> {
         trace!(target: "backend", "get balance for {:?}", address);
         Ok(state.basic_ref(address)?.unwrap_or_default().balance)
     }
+
+    /// Calls `f` with the state after the block with the given hash, or with `None` if it is not
+    /// retained.
+    ///
+    /// The state history stays locked until `f` returns. The lock is shared unless the state has to
+    /// be loaded from disk first, so requests for past blocks run concurrently.
+    pub(super) fn with_block_state<T>(
+        &self,
+        hash: &B256,
+        f: impl FnOnce(Option<&StateDb>) -> T,
+    ) -> T {
+        let states = self.states.read();
+        let state = states.get_loaded_state(hash);
+        if state.is_some() || !states.contains(hash) {
+            return f(state);
+        }
+        drop(states);
+
+        let mut states = self.states.write();
+        match states.get_on_disk_state(hash) {
+            Some(state) => f(Some(state)),
+            // The state cannot be read from disk, or it was replaced or removed since the first
+            // lookup.
+            None => f(states.get_loaded_state(hash)),
+        }
+    }
 }
 
 impl<N: Network> Backend<N>
@@ -62,18 +88,23 @@ where
                     .await?;
                 return Ok(result);
             }
-            Some(BlockRequest::Number(bn)) => Some(BlockNumber::Number(bn)),
+            Some(BlockRequest::Number(number)) => Some(number),
             None => None,
         };
-        let block_number = self.convert_block_number(block_number);
-        let current_number = self.best_number();
+        let (block_number, current_number) = self.mined_block_number(block_number)?;
+        self.with_mined_database_at(block_number, current_number, f).await
+    }
 
-        // Reject requests for future blocks that don't exist yet
+    /// Resolves a mined block request to its number, returned with the current best number.
+    ///
+    /// Rejects requests for future blocks that don't exist yet.
+    fn mined_block_number(&self, number: Option<u64>) -> Result<(u64, u64), BlockchainError> {
+        let block_number = self.convert_block_number(number.map(BlockNumber::Number));
+        let current_number = self.best_number();
         if block_number > current_number {
             return Err(BlockchainError::BlockOutOfRange(current_number, block_number));
         }
-
-        self.with_mined_database_at(block_number, current_number, f).await
+        Ok((block_number, current_number))
     }
 
     async fn with_mined_database_at<T>(
@@ -99,18 +130,13 @@ where
         };
 
         if let Some((block_hash, block_env)) = self.block_hash_and_env(block_number).await? {
-            let read_guard = self.states.upgradable_read();
-            if let Some(state_db) = read_guard.get_state(&block_hash) {
-                return Ok(f(Box::new(state_db), block_env));
-            }
-
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            if let Some(state) = write_guard.get_on_disk_state(&block_hash) {
-                return Ok(f(Box::new(state), block_env));
-            }
-
-            warn!(target: "backend", "Not historic state found for block={}", block_number);
-            return Err(BlockchainError::StateUnavailable(block_number));
+            return self.with_block_state(&block_hash, |state| {
+                let Some(state) = state else {
+                    warn!(target: "backend", "Not historic state found for block={}", block_number);
+                    return Err(BlockchainError::StateUnavailable(block_number));
+                };
+                Ok(f(Box::new(state), block_env))
+            });
         }
 
         Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
@@ -154,6 +180,28 @@ where
             Option<MonadReplayContext>,
         ) -> Result<T, BlockchainError>,
     {
+        self.with_database_at_and_pending_header(block_request, |state, block, context, _| {
+            f(state, block, context)
+        })
+        .await
+    }
+
+    /// Provides the pending header alongside the state and network context, so callers
+    /// can read the block's gas usage without replaying the pool.
+    /// The closure receives `Some(&header)` for pending state and `None` for mined blocks.
+    pub(super) async fn with_database_at_and_pending_header<F, T>(
+        &self,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        F: FnOnce(
+            Box<dyn MaybeFullDatabase + '_>,
+            BlockEnv,
+            Option<MonadReplayContext>,
+            Option<&Header>,
+        ) -> Result<T, BlockchainError>,
+    {
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 // A transaction executed on the pending block runs before its post-block
@@ -169,20 +217,16 @@ where
                                 &pool.tx_info,
                                 pool.txs.len(),
                             )?;
-                            f(Box::new(state), self.block_env_from_header(&header), context)
+                            let block = self.block_env_from_header(&header);
+                            f(Box::new(state), block, context, Some(&header))
                         },
                     )
                     .await?;
             }
-            Some(BlockRequest::Number(number)) => Some(BlockNumber::Number(number)),
+            Some(BlockRequest::Number(number)) => Some(number),
             None => None,
         };
-        let block_number = self.convert_block_number(block_number);
-        let current_number = self.best_number();
-
-        if block_number > current_number {
-            return Err(BlockchainError::BlockOutOfRange(current_number, block_number));
-        }
+        let (block_number, current_number) = self.mined_block_number(block_number)?;
 
         #[cfg(feature = "monad")]
         let context = if self.is_monad() {
@@ -193,8 +237,10 @@ where
         #[cfg(not(feature = "monad"))]
         let context = None;
 
-        self.with_mined_database_at(block_number, current_number, |db, block| f(db, block, context))
-            .await?
+        self.with_mined_database_at(block_number, current_number, |db, block| {
+            f(db, block, context, None)
+        })
+        .await?
     }
 
     /// Executes a closure with the state and network context of a block after its first
@@ -437,17 +483,17 @@ where
         address: Address,
         block_request: BlockRequest<FoundryTxEnvelope>,
     ) -> Result<u64, BlockchainError> {
-        if let BlockRequest::Pending(pool_transactions) = &block_request
-            && let Some(value) = get_pool_transactions_nonce(pool_transactions, address)
-        {
-            return Ok(value);
+        if let BlockRequest::Pending(pool_transactions) = &block_request {
+            let pool_nonce = get_pool_transactions_nonce(pool_transactions, address);
+            // The caller must read the pool before this reads the state: mining commits the state
+            // before it prunes the pool, so a mined transaction is seen in at least one of them. If
+            // it is in both, it can have raised the nonce by more than one, e.g. with an EIP-7702
+            // authorization by its sender.
+            let nonce = self.current_nonce(address).await?;
+            return Ok(nonce.max(pool_nonce.unwrap_or_default()));
         }
-        let final_block_request = match block_request {
-            BlockRequest::Pending(_) => BlockRequest::Number(self.best_number()),
-            BlockRequest::Number(bn) => BlockRequest::Number(bn),
-        };
 
-        self.with_database_at(Some(final_block_request), |db, _| {
+        self.with_database_at(Some(block_request), |db, _| {
             trace!(target: "backend", "get nonce for {:?}", address);
             Ok(db.basic_ref(address)?.unwrap_or_default().nonce)
         })

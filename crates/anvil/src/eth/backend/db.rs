@@ -20,7 +20,7 @@ use anvil_core::eth::{
 use evm2::evm::{
     AccountChangeRef, BlockStateAccumulator, DbResult, DynDatabase, StateChangeSink, StorageChange,
 };
-use foundry_common::errors::FsPathError;
+use foundry_common::{errors::FsPathError, provider::RetryProvider};
 use foundry_evm_core::evm::{FoundryDatabase, existing_account};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
@@ -906,6 +906,16 @@ pub trait MaybeForkedDatabase {
     fn maybe_flush_cache(&self) -> Result<(), String>;
 
     fn maybe_inner(&self) -> Result<&BlockchainDb, String>;
+
+    /// Reads missing fork state from `provider` from now on, and labels the fork cache with its
+    /// `source_id` so it is not reused for the previous endpoint.
+    fn maybe_set_fork_source(
+        &self,
+        _provider: RetryProvider,
+        _source_id: B256,
+    ) -> Result<(), String> {
+        Err("not supported".to_string())
+    }
 }
 
 /// Anvil's mutable state database.
@@ -1103,10 +1113,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
                 continue;
             }
 
-            let mut account = accounts.remove(address).unwrap_or_default();
-            account.info = overlay.info.clone();
-            account.account_state = overlay.account_state.clone();
-            account.storage.extend(overlay.storage.clone());
+            let account = merge_overlay(accounts.remove(address).unwrap_or_default(), overlay);
             accounts.insert(*address, account);
         }
         Some(accounts)
@@ -1124,11 +1131,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
             return Some(overlay.clone());
         }
 
-        let mut account = self.db.maybe_full_account(address)?;
-        account.info = overlay.info.clone();
-        account.account_state = overlay.account_state.clone();
-        account.storage.extend(overlay.storage.clone());
-        Some(account)
+        Some(merge_overlay(self.db.maybe_full_account(address)?, overlay))
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -1144,8 +1147,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
 
         for (addr, acc) in &self.cache.accounts {
             account_storage.insert(*addr, acc.storage.clone());
-            if matches!(acc.account_state, AccountState::NotExisting | AccountState::StorageCleared)
-            {
+            if acc.account_state.is_storage_cleared() {
                 account_states.insert(*addr, acc.account_state.clone());
             }
             let mut info = acc.info.clone();
@@ -1185,6 +1187,14 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
         }
         self.cache.block_hashes = block_hashes;
     }
+}
+
+/// Applies a cached account that keeps the underlying storage over `account`.
+fn merge_overlay(mut account: DbAccount, overlay: &DbAccount) -> DbAccount {
+    account.info = overlay.info.clone();
+    account.account_state = overlay.account_state.clone();
+    account.storage.extend(overlay.storage.clone());
+    account
 }
 
 impl MaybeFullDatabase for EmptyDb {

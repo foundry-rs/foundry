@@ -56,11 +56,12 @@ use foundry_compilers_core::{
     error::{Result, SolcError},
     utils,
 };
+use itertools::Itertools;
 use semver::{Version, VersionReq};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    io,
+    io, mem,
     path::{Path, PathBuf},
 };
 use yansi::{Color, Paint};
@@ -211,11 +212,13 @@ impl<P: SourceParser> GraphEdges<P> {
 
     /// Returns all files imported by the given file
     pub fn imports(&self, file: &Path) -> HashSet<&Path> {
-        if let Some(start) = self.indices.get(file).copied() {
-            NodesIter::new(start, self).skip(1).map(move |idx| &*self.rev_indices[&idx]).collect()
-        } else {
-            HashSet::new()
-        }
+        self.imported_files(file).collect()
+    }
+
+    /// Returns an iterator that yields all files imported by the given file, each of them once.
+    pub(crate) fn imported_files(&self, file: &Path) -> impl Iterator<Item = &Path> {
+        let start = self.indices.get(file).copied();
+        start.into_iter().flat_map(|id| self.all_imported_nodes(id)).map(|id| self.node_path(id))
     }
 
     /// Returns all files that import the given file
@@ -245,11 +248,7 @@ impl<P: SourceParser> GraphEdges<P> {
     /// Returns true if the `file` was originally included when the graph was first created and not
     /// added when all `imports` were resolved
     pub fn is_input_file(&self, file: &Path) -> bool {
-        if let Some(idx) = self.indices.get(file).copied() {
-            idx < self.num_input_files
-        } else {
-            false
-        }
+        self.indices.get(file).is_some_and(|&idx| idx < self.num_input_files)
     }
 
     /// Returns the `VersionReq` for the given file
@@ -358,15 +357,9 @@ impl<P: SourceParser> Graph<P> {
         let Self { nodes, mut edges, .. } = self;
         // need to move the extracted data to the edges, essentially splitting the node so we have
         // access to the data at a later stage in the compile pipeline
-        let mut sources = Vec::new();
-        for (idx, node) in nodes.into_iter().enumerate() {
-            let Node { path, source, data } = node;
-            sources.push((path, source));
-            let idx2 = edges.data.len();
-            edges.data.push(data);
-            assert_eq!(idx, idx2);
-        }
-
+        let (sources, data) =
+            nodes.into_iter().map(|Node { path, source, data }| ((path, source), data)).unzip();
+        edges.data = data;
         (sources, edges)
     }
 
@@ -412,7 +405,6 @@ impl<P: SourceParser> Graph<P> {
 
         // contains the files and their dependencies
         let mut nodes = Vec::with_capacity(unresolved.len());
-        let mut rev_edges = Vec::with_capacity(unresolved.len());
 
         // tracks additional paths that should be used with `--include-path`, these are libraries
         // that use absolute imports like `import "src/Contract.sol"`
@@ -453,7 +445,7 @@ impl<P: SourceParser> Graph<P> {
                             resolved_imports.push(target);
                         }
                         Err(err) => {
-                            unresolved_imports.insert((import_path.clone(), node.path.clone()));
+                            unresolved_imports.insert((import_path, node.path.clone()));
                             trace!(
                                 "failed to resolve import component {:?} for {:?}",
                                 err, node.path
@@ -463,7 +455,6 @@ impl<P: SourceParser> Graph<P> {
                 }
                 nodes.push(node);
                 pending_edges.push(resolved_imports);
-                rev_edges.push(Vec::new());
             }
             let parsed = parser.read_all(&pending);
             for (path, result) in pending.into_iter().zip(parsed) {
@@ -485,6 +476,7 @@ impl<P: SourceParser> Graph<P> {
         }
 
         // Build `rev_edges`
+        let mut rev_edges = vec![Vec::new(); edges.len()];
         for (idx, edges) in edges.iter().enumerate() {
             for &edge in edges {
                 rev_edges[edge].push(idx);
@@ -813,13 +805,10 @@ impl<P: SourceParser> Graph<P> {
     }
 
     fn input_nodes_by_language(&self) -> HashMap<L<P>, Vec<usize>> {
-        let mut nodes = HashMap::new();
-
-        for (idx, node) in self.input_nodes().enumerate() {
-            nodes.entry(node.data.language()).or_insert_with(Vec::new).push(idx);
-        }
-
-        nodes
+        self.input_nodes()
+            .enumerate()
+            .map(|(idx, node)| (node.data.language(), idx))
+            .into_group_map()
     }
 
     /// Returns a map of versions together with the input nodes that are compatible with that
@@ -1046,17 +1035,20 @@ impl<'a> InputCandidates<'a> {
 }
 
 /// An iterator over a node and its dependencies
+///
+/// Yields the first node, then each of its dependencies once. A node in an import cycle depends on
+/// itself, so the first node can come twice.
 #[derive(Debug)]
 pub struct NodesIter<'a, P: SourceParser> {
     /// stack of nodes
     stack: VecDeque<usize>,
-    visited: HashSet<usize>,
+    visited: Vec<bool>,
     graph: &'a GraphEdges<P>,
 }
 
 impl<'a, P: SourceParser> NodesIter<'a, P> {
     fn new(start: usize, graph: &'a GraphEdges<P>) -> Self {
-        Self { stack: VecDeque::from([start]), visited: HashSet::new(), graph }
+        Self { stack: VecDeque::from([start]), visited: vec![false; graph.edges.len()], graph }
     }
 }
 
@@ -1065,9 +1057,11 @@ impl<P: SourceParser> Iterator for NodesIter<'_, P> {
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.stack.pop_front()?;
 
-        if self.visited.insert(node) {
-            // push the node's direct dependencies to the stack if we haven't visited it already
-            self.stack.extend(self.graph.imported_nodes(node).iter().copied());
+        // Push the direct dependencies that were not visited yet.
+        for &import in self.graph.imported_nodes(node) {
+            if !mem::replace(&mut self.visited[import], true) {
+                self.stack.push_back(import);
+            }
         }
         Some(node)
     }
@@ -1441,10 +1435,8 @@ mod tests {
         std::fs::create_dir_all(&paths.sources).unwrap();
         std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
         std::fs::write(&bridge, r#"import "./Lib.sol";"#).unwrap();
-        let sources = Sources::from([(
-            root.clone(),
-            Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#),
-        )]);
+        let imports_bridge = r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#;
+        let imports_both = r#"pragma solidity ^0.8.0; import "./Bridge.sol"; import "./Lib.sol";"#;
         let version = Version::new(0, 8, 25);
         let compiler = VersionsOnly(vec![CompilerVersion::Installed(version.clone())]);
         let mut project =
@@ -1452,19 +1444,21 @@ mod tests {
         let mut via_ir = project.settings.clone();
         via_ir.solc.via_ir = Some(true);
         project.additional_settings.insert("via_ir".into(), via_ir);
-        let graph = || {
-            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone()).unwrap()
+        let graph = |source| {
+            let sources = Sources::from([(root.clone(), Source::new(source))]);
+            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap()
         };
 
-        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        let edges = graph(imports_bridge).into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "default")));
 
         project.restrictions.entry(lib).or_default().restrictions.solc.via_ir = Some(true);
-        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        let edges = graph(imports_bridge).into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "via_ir")));
 
         project.restrictions.entry(bridge).or_default().restrictions.solc.via_ir = Some(false);
-        let err = graph().into_sources_by_version(&project).err().unwrap();
+        // An import that the input reaches in two ways is listed once.
+        let err = graph(imports_both).into_sources_by_version(&project).err().unwrap();
         snapbox::assert_data_eq!(
             err.to_string(),
             snapbox::str![[r#"
@@ -1476,7 +1470,7 @@ mod tests {
         );
 
         project.additional_settings.remove("via_ir").unwrap();
-        let err = graph().into_sources_by_version(&project).err().unwrap();
+        let err = graph(imports_bridge).into_sources_by_version(&project).err().unwrap();
         snapbox::assert_data_eq!(
             err.to_string(),
             snapbox::str!["Missing profile satisfying settings restrictions for src/Lib.sol"]

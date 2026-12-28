@@ -276,12 +276,14 @@ added 2 generated test file(s):
 
 "#]]);
     // A run whose files all repeat earlier ones writes nothing, and removes the directory it
-    // reserved.
+    // reserved. A timeout that is too large to add to the clock does not end the agent.
     cmd.forge_fuse().args(&args).args(["--agents", "1", "--target", "src/Fee.sol"]);
+    cmd.args(["--timeout", &u64::MAX.to_string()]);
     cmd.assert_success().stdout_eq(str![[r#"
 no generated test file was kept
 
 "#]]);
+    assert_eq!(report(&prj)["timed_out"].to_string(), "[]");
     assert!(!prj.root().join("test/generated/run-3-agent-1").exists());
 }
 

@@ -9,13 +9,13 @@ use crate::{
     },
     mutation::{MutationRunConfig, run_mutation_testing},
     result::{
-        SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA, SuiteResult, SymbolicCounterexampleArtifact,
-        SymbolicReplayStatus, TestKind, TestKindReport, TestOutcome, TestResult, TestStatus,
+        SuiteResult, SymbolicCounterexampleArtifact, SymbolicReplayStatus, TestKind,
+        TestKindReport, TestOutcome, TestResult, TestStatus,
     },
     runner::{effective_test_function_kind, inline_config_for},
     symbolic_regression::{
         SymbolicRegression, SymbolicRegressionConfig, attach_symbolic_regressions_to_suites,
-        collect_symbolic_artifacts_from_suites, emit_symbolic_regressions,
+        check_artifact_schema, collect_symbolic_artifacts_from_suites, emit_symbolic_regressions,
     },
     traces::{
         CallTraceDecoder, CallTraceDecoderBuilder, InternalTraceMode, TraceKind,
@@ -83,13 +83,14 @@ use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fmt::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc::channel},
+    sync::{Arc, Mutex, Once, mpsc::channel},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use tokio::task::JoinHandle;
 
 #[cfg(feature = "base")]
 use foundry_evm::core::evm::BaseEvmNetwork;
@@ -361,21 +362,38 @@ fn network_passes(
     evm_opts: EvmOpts,
     override_networks: &[NetworkVariant],
 ) -> (NetworkPass, Vec<NetworkPass>) {
-    let multi_network = |pass_network| MultiNetworkConfig {
-        all_override_networks: override_networks.to_vec(),
-        pass_network,
+    let deal_warning = Arc::new(Once::new());
+    let pass = |mut config: Config, mut evm_opts: EvmOpts, pass_network| {
+        if let Some(network) = pass_network {
+            evm_opts.set_explicit_network(network);
+        }
+        // Resolve from the original options so a Tempo default cannot leak into another pass.
+        config.networks = evm_opts.networks;
+        if evm_opts.networks.is_tempo() {
+            if evm_opts.initial_balance_is_default {
+                evm_opts.initial_balance = U256::ZERO;
+            }
+            evm_opts.deny_native_value = config.deny_tempo_native_value;
+            evm_opts.deal_warning = Some((
+                "vm.deal set a native balance. Tempo has no native token, so payments from this \
+                 balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.",
+                deal_warning.clone(),
+            ));
+        }
+        NetworkPass {
+            config,
+            evm_opts,
+            multi_network: MultiNetworkConfig {
+                all_override_networks: override_networks.to_vec(),
+                pass_network,
+            },
+        }
     };
     let override_passes = override_networks
         .iter()
-        .map(|&network| {
-            let mut evm_opts = evm_opts.clone();
-            evm_opts.set_explicit_network(network);
-            let mut config = config.clone();
-            config.networks = evm_opts.networks;
-            NetworkPass { config, evm_opts, multi_network: multi_network(Some(network)) }
-        })
+        .map(|&network| pass(config.clone(), evm_opts.clone(), Some(network)))
         .collect();
-    (NetworkPass { config, evm_opts, multi_network: multi_network(None) }, override_passes)
+    (pass(config, evm_opts, None), override_passes)
 }
 
 struct CompiledTestProject {
@@ -389,6 +407,15 @@ struct CompiledTestProject {
     selected_sources: BTreeSet<PathBuf>,
     /// Keeps the brutalized copy of the project alive while its tests run.
     _brutalized_workspace: Option<TempDir>,
+}
+
+/// Tempo options shared by `forge test` and `forge fuzz`.
+#[derive(Clone, Debug, Default, Parser)]
+pub(crate) struct TempoTestArgs {
+    /// Fail Tempo tests when a CALL, CALLCODE, CREATE, CREATE2 or SELFDESTRUCT with nonzero
+    /// native value succeeds and is not rolled back. Tests on other networks ignore it.
+    #[arg(long = "tempo.deny-native-value", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    deny_native_value: Option<bool>,
 }
 
 /// Shared campaign arguments for `forge fuzz run`.
@@ -604,6 +631,9 @@ pub struct TestArgs {
     /// Enable/disable recording of gas snapshot results.
     #[arg(long, env = "FORGE_SNAPSHOT_EMIT")]
     gas_snapshot_emit: Option<bool>,
+
+    #[command(flatten)]
+    tempo: TempoTestArgs,
 
     /// Exit with code 0 even if a test fails.
     #[arg(long, env = "FORGE_ALLOW_FAILURE")]
@@ -858,7 +888,7 @@ pub struct TestArgs {
     #[arg(long, env = "FOUNDRY_SYMBOLIC_REGRESSION_OVERWRITE", requires = "emit_regression")]
     pub regression_overwrite: bool,
 
-    /// Run fuzz tests symbolically and persist non-failing concrete inputs to the fuzz corpus.
+    /// Run fuzz tests symbolically and persist the concrete inputs found to the fuzz corpus.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_SEED_CORPUS")]
     pub symbolic_seed_corpus: bool,
 
@@ -974,7 +1004,7 @@ pub struct TestArgs {
     #[arg(long, env = "FOUNDRY_SYMBOLIC_MAX_CALLDATA_BYTES", value_name = "N")]
     pub symbolic_max_calldata_bytes: Option<u32>,
 
-    /// Expand symbolic external call targets over known deployed contracts.
+    /// Always model a symbolic call to an unknown account as a call to an empty account.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_CALL_TARGETS")]
     pub symbolic_call_targets: bool,
 
@@ -1436,6 +1466,7 @@ impl TestArgs {
             global: args.global,
             path: args.path,
             gas_report: args.gas_report,
+            tempo: args.tempo,
             allow_failure: args.allow_failure,
             junit: args.junit,
             fail_fast: args.fail_fast,
@@ -1513,23 +1544,7 @@ impl TestArgs {
         let value = fs::read_json_file::<serde_json::Value>(path).wrap_err_with(|| {
             format!("failed to read symbolic counterexample artifact {display}")
         })?;
-        let schema_version =
-            value.get("schema_version").and_then(serde_json::Value::as_u64).ok_or_else(|| {
-                eyre::eyre!(
-                    "symbolic counterexample artifact {display} is missing numeric schema_version"
-                )
-            })?;
-        if schema_version != 1 {
-            bail!(
-                "unsupported symbolic counterexample artifact schema version {schema_version} in {display}"
-            );
-        }
-        let schema = value.get("schema").and_then(serde_json::Value::as_str).ok_or_else(|| {
-            eyre::eyre!("symbolic counterexample artifact {display} is missing string schema")
-        })?;
-        if schema != SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA {
-            bail!("unsupported symbolic counterexample artifact schema `{schema}` in {display}");
-        }
+        check_artifact_schema(&value, path)?;
         let artifact = serde_json::from_value::<SymbolicCounterexampleArtifact>(value)
             .wrap_err_with(|| {
                 format!("failed to parse symbolic counterexample artifact {display}")
@@ -1600,10 +1615,12 @@ impl TestArgs {
         let mut project = config.create_project(config.cache, true)?;
         let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
-        // incremental ABI compilation after edits.
+        // incremental ABI compilation after edits. Discovery only reads test functions, which
+        // artifacts compiled with dynamic linking keep, so it reuses them.
         let output = compile_abi_project_cached(
             &mut project,
             ProjectCompiler::new()
+                .reuse_preprocessed_abis()
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
@@ -1708,7 +1725,9 @@ impl TestArgs {
                         test_filter.matches_path(&stripped.source)
                     };
                 }
-                !test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                // Contracts that dynamic test linking adds don't make a file a fixture.
+                (!test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                    && declared_contract_kind(&output, config, &stripped) != Some(None))
                     || test_matcher.matches_contract(test_filter, &stripped, abi)
             })
             .map(|(id, _)| id.source)
@@ -1959,6 +1978,9 @@ impl TestArgs {
             Some(inline_config) => inline_config,
             None => Arc::new(InlineConfig::new_parsed(&output, &config)?),
         };
+        for warning in inline_config.warnings() {
+            sh_warn!("{warning}")?;
+        }
 
         // The types of the internal functions come from Solar's lowering of the sources.
         let mut output = output;
@@ -2002,7 +2024,6 @@ impl TestArgs {
         config.fuzz.seed.get_or_insert(U256::ZERO);
 
         evm_opts.infer_network_from_fork().await?;
-        config.networks = evm_opts.networks;
 
         let override_networks = inline_config.referenced_override_networks(&config.profile);
         let (default_pass, override_passes) = network_passes(config, evm_opts, &override_networks);
@@ -2115,9 +2136,11 @@ impl TestArgs {
 
         // Auto-detect network from fork chain ID when not explicitly configured.
         evm_opts.infer_network_from_fork().await?;
-        // Inline configuration starts from this base config. Materialize the inferred execution
-        // network so unrelated inline overrides cannot erase the fork's EVM family.
-        config.networks = evm_opts.networks;
+        let override_networks =
+            execution.inline_config.referenced_override_networks(&config.profile);
+        let is_multi_pass = !override_networks.is_empty();
+        let (NetworkPass { config, evm_opts, multi_network }, override_passes) =
+            network_passes(config, evm_opts, &override_networks);
         let verbosity = evm_opts.verbosity;
 
         let build_info_dir = config.project_paths::<MultiCompilerLanguage>().build_infos;
@@ -2129,25 +2152,14 @@ impl TestArgs {
                 let config_for_mutation = config.clone();
                 let evm_opts_for_mutation = evm_opts.clone();
 
-                // Run each distinct per-test network annotation as a separate pass and merge
-                // results.
-                let override_networks =
-                    execution.inline_config.referenced_override_networks(&config.profile);
-                let is_multi_pass = !override_networks.is_empty();
                 let multi_pass_timer = Instant::now();
-                let (default_pass, override_passes) =
-                    network_passes(config, evm_opts, &override_networks);
-                let default_config = Arc::new(default_pass.config);
-                let default_verbosity = default_pass.evm_opts.verbosity;
+                let default_config = Arc::new(config);
                 let mut runner = self
                     .build_runner::<Net>(
                         default_config.clone(),
-                        default_pass.evm_opts,
+                        evm_opts,
                         output,
-                        TestExecutionOptions {
-                            multi_network: default_pass.multi_network,
-                            ..execution.clone()
-                        },
+                        TestExecutionOptions { multi_network, ..execution.clone() },
                         backend.clone(),
                         ExecutorBuilder::<Net>::new(),
                     )
@@ -2159,7 +2171,7 @@ impl TestArgs {
                     && filter.needs_mutation_replay(&runner.contracts))
                     .then(|| collect_matching_tests(&runner.list_signatures(&filter)));
                 let mut outcome = self
-                    .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
+                    .run_tests_inner(runner, default_config, verbosity, &mut filter, output)
                     .await?;
                 let mut other_outcomes = Vec::new();
                 for pass in override_passes {
@@ -2250,7 +2262,7 @@ impl TestArgs {
                     // A green baseline that ran zero non-skipped tests would report every
                     // compileable mutant as `Alive`, so hard-error instead of producing a
                     // misleading report.
-                    if outcome.successes().next().is_none() {
+                    if outcome.passed() == 0 {
                         bail!(
                             "Mutation testing requires at least one passing baseline test; the \
                              current filter/path selection matched zero non-skipped tests. Loosen \
@@ -2671,7 +2683,13 @@ impl TestArgs {
         let serialize_json =
             self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json();
         if serialize_json || self.junit {
-            let mut results = runner.test_collect(filter)?;
+            // Rayon runs a single test on the calling thread, so leave the main thread, whose stack
+            // is smaller than that of the threads for EVM execution.
+            let handle = tokio::task::spawn_blocking({
+                let filter = filter.clone();
+                move || runner.test_collect(&filter).map(|results| (runner, results))
+            });
+            let (runner, mut results) = join_blocking(handle).await?;
             if serialize_json {
                 prepare_results_for_json(
                     &mut results,
@@ -2834,6 +2852,14 @@ impl TestArgs {
                     sh_println!("{}", result.short_result_with_suite(name, &contract_name))?;
                     for artifact in &result.counterexample_artifacts {
                         sh_warn!("Counterexample artifact: {}", artifact.path.display())?;
+                    }
+                    // The fuzz campaign decides the status of an invariant whose symbolic run is
+                    // incomplete, so its pass would look like a proof.
+                    if result.status.is_success()
+                        && let Some(symbolic) = &result.symbolic
+                        && let Some(incomplete) = &symbolic.incomplete
+                    {
+                        sh_warn!("{name} is not proven: {}", incomplete.reason)?;
                     }
 
                     if let TestKind::Invariant { metrics, .. } = &result.kind
@@ -3016,16 +3042,8 @@ impl TestArgs {
         let json_results_rx = self.json_file.is_some().then_some(rx);
 
         // Reattach the task.
-        match handle.await {
-            Ok(result) => {
-                let runner = result?;
-                outcome.known_contracts = Some(runner.known_contracts);
-            }
-            Err(e) => match e.try_into_panic() {
-                Ok(payload) => std::panic::resume_unwind(payload),
-                Err(e) => return Err(e.into()),
-            },
-        }
+        let runner = join_blocking(handle).await?;
+        outcome.known_contracts = Some(runner.known_contracts);
 
         // Include suites that completed after fail-fast stopped console output in the JSON file.
         if let Some(rx) = json_results_rx {
@@ -3081,6 +3099,17 @@ impl TestArgs {
 /// Returns the names of the enabled flags.
 fn enabled_flags<const N: usize>(flags: [(bool, &'static str); N]) -> Vec<&'static str> {
     flags.into_iter().filter_map(|(enabled, name)| enabled.then_some(name)).collect()
+}
+
+/// Waits for a blocking task, continuing its panic if it panicked.
+async fn join_blocking<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
+    match handle.await {
+        Ok(result) => result,
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(e) => Err(e.into()),
+        },
+    }
 }
 
 fn prepare_results_for_json(
@@ -3350,9 +3379,16 @@ impl Provider for TestArgs {
             "invariant" => (!invariant.is_empty()).then_some(invariant),
             "symbolic" => Some(symbolic),
             "mutation" => (!mutation.is_empty()).then_some(mutation),
-            "etherscan_api_key" =>
-                self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty()).cloned(),
+            "etherscan_api_key" => self
+                .etherscan_api_key
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .filter(|s| {
+                    Config::option_outranks_env("etherscan_api_key", *s, "ETHERSCAN_API_KEY")
+                })
+                .cloned(),
             "show_progress" => self.show_progress.then_some(true),
+            "deny_tempo_native_value" => self.tempo.deny_native_value,
             "decode_external_storage" => self.decode_external_storage.then_some(true),
         };
         Ok(Map::from([(Config::selected_profile(), dict)]))
@@ -3417,25 +3453,31 @@ fn is_runnable_test_contract(
         return false;
     }
 
+    if let Some(Some(kind)) = declared_contract_kind(output, config, id) {
+        return matches!(kind, SolarContractKind::Contract | SolarContractKind::Library);
+    }
+    true
+}
+
+/// Looks up the kind of the contract `id` names in its source: `None` when the source was not
+/// parsed, and `Some(None)` when it does not declare the contract, such as a helper that dynamic
+/// test linking adds.
+fn declared_contract_kind(
+    output: &ProjectCompileOutput,
+    config: &Config,
+    id: &ArtifactId,
+) -> Option<Option<SolarContractKind>> {
     let contract_name = id.name.split('.').next().unwrap_or(&id.name);
     let path = config.root.join(&id.source);
     let compiler = output.parser().solc().compiler();
     compiler.enter_sequential(|compiler| {
-        if let Some((_, source)) = compiler.gcx().get_ast_source(&path)
-            && let Some(ast) = &source.ast
-            && let Some(contract) = ast.items.iter().find_map(|item| match &item.kind {
-                ItemKind::Contract(contract) if contract.name.as_str() == contract_name => {
-                    Some(contract)
-                }
-                _ => None,
-            })
-        {
-            return matches!(
-                contract.kind,
-                SolarContractKind::Contract | SolarContractKind::Library
-            );
-        }
-        true
+        let (_, source) = compiler.gcx().get_ast_source(&path)?;
+        Some(source.ast.as_ref()?.items.iter().find_map(|item| match &item.kind {
+            ItemKind::Contract(contract) if contract.name.as_str() == contract_name => {
+                Some(contract.kind)
+            }
+            _ => None,
+        }))
     })
 }
 
@@ -3545,13 +3587,17 @@ fn merge_suite_results(
     other: BTreeMap<String, SuiteResult>,
 ) {
     for (suite_id, other_suite) in other {
-        if let Some(base_suite) = base.get_mut(&suite_id) {
-            base_suite.test_results.extend(other_suite.test_results);
-            base_suite.warnings.extend(other_suite.warnings);
-            base_suite.blocked_tests.extend(other_suite.blocked_tests);
-            base_suite.duration = base_suite.duration.max(other_suite.duration);
-        } else {
-            base.insert(suite_id, other_suite);
+        match base.entry(suite_id) {
+            Entry::Occupied(mut entry) => {
+                let base_suite = entry.get_mut();
+                base_suite.test_results.extend(other_suite.test_results);
+                base_suite.warnings.extend(other_suite.warnings);
+                base_suite.blocked_tests.extend(other_suite.blocked_tests);
+                base_suite.duration = base_suite.duration.max(other_suite.duration);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(other_suite);
+            }
         }
     }
 }

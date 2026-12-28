@@ -179,10 +179,28 @@ LL +         _onlyOwner();
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyOwner() internal {
+LL +     function _onlyOwner() internal view {
 LL +         require(isOwner[msg.sender], "Not owner");
 LL +     }
    ╰╴
+
+note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size
+   ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
+   │
+LL │ ┏     modifier nestedAssembly(address sender) {
+LL │ ┃         if (sender != address(0)) {
+LL │ ┃             assembly {
+LL │ ┃                 sstore(0, sender)
+   ‡ ┃
+LL │ ┃         _;
+LL │ ┃     }
+   │ ┗━━━━━┛
+   │
+   ├ note:  
+   │       check helper names and state mutability before extracting modifier logic
+   │       
+   │       
+   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic
 
 note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
@@ -201,7 +219,7 @@ LL +         _onlyRole(role);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRole(bytes32 role) internal {
+LL +     function _onlyRole(bytes32 role) internal view {
 LL +         if(!hasRole[msg.sender][role]) revert("Not authorized");
 LL +     }
    ╰╴
@@ -223,7 +241,7 @@ LL +         _onlyRoleOrOpenRole(role);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRoleOrOpenRole(bytes32 role) internal {
+LL +     function _onlyRoleOrOpenRole(bytes32 role) internal view {
 LL +         assert(hasRole[msg.sender][role] || hasRole[address(0)][role]);
 LL +     }
    ╰╴
@@ -245,7 +263,7 @@ LL +         _onlyRoleOrAdmin(role, admin);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRoleOrAdmin(bytes32 role, address admin) internal {
+LL +     function _onlyRoleOrAdmin(bytes32 role, address admin) internal view {
 LL +         assert(hasRole[msg.sender][role] || msg.sender == admin);
 LL +     }
    ╰╴
@@ -292,7 +310,7 @@ LL +         _uncheckedBlock(sender);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _uncheckedBlock(address sender) internal {
+LL +     function _uncheckedBlock(address sender) internal pure {
 LL +         unchecked {
 LL +             sender;
 LL +         }

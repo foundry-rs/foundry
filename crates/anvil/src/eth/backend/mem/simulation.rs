@@ -16,7 +16,7 @@ impl Backend<FoundryNetwork> {
             timestamp,
             gas_limit,
             difficulty,
-            base_fee,
+            mut base_fee,
             ..
         } = bundle;
 
@@ -31,9 +31,19 @@ impl Backend<FoundryNetwork> {
             ))));
         }
 
-        self.with_database_at_and_context(
+        // Like Reth, price the bundle as a child of the state block regardless of target height.
+        // Anvil uses the mined child's base fee or, at the head, the configured next fee,
+        // including any `anvil_setNextBlockBaseFeePerGas` override.
+        if base_fee.is_none()
+            && let Some(BlockRequest::Number(parent)) = block_request
+            && self.is_eip1559()
+        {
+            base_fee = self.fee_history_next_fees(parent).await.map(|(fee, _)| fee);
+        }
+
+        self.with_database_at_and_pending_header(
             block_request,
-            |state, mut block_env, mut monad_context| {
+            |state, mut block_env, mut monad_context, pending_header| {
                 let state_block_number = block_env.number.to::<u64>();
                 block_env.number = U256::from(block_number);
                 block_env.timestamp = timestamp
@@ -50,6 +60,8 @@ impl Backend<FoundryNetwork> {
                 }
                 if let Some(base_fee) = base_fee {
                     block_env.basefee = base_fee.try_into().unwrap_or(u64::MAX);
+                } else if let Some(header) = pending_header {
+                    block_env.basefee = self.fees.get_next_block_base_fee_from_header(header);
                 }
 
                 let mut evm_env = self.evm_env.read().clone();
@@ -188,13 +200,7 @@ impl Backend<FoundryNetwork> {
 
                     let mut bundle_results = Vec::with_capacity(transactions.len());
                     for request in transactions {
-                        let fee_details = FeeDetails::new(
-                            request.gas_price,
-                            request.max_fee_per_gas,
-                            request.max_priority_fee_per_gas,
-                            request.max_fee_per_blob_gas,
-                        )?
-                        .or_zero_fees();
+                        let fee_details = FeeDetails::for_call(&request)?;
                         let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } = self
                             .prepare_call_env_from_base(
                                 &cache_db,
@@ -613,13 +619,7 @@ impl Backend<FoundryNetwork> {
                         }
                     }
 
-                    let fee_details = FeeDetails::new(
-                        request.gas_price,
-                        request.max_fee_per_gas,
-                        request.max_priority_fee_per_gas,
-                        request.max_fee_per_blob_gas,
-                    )?
-                    .or_zero_fees();
+                    let fee_details = FeeDetails::for_call(&request)?;
 
                     let PreparedCall {
                         mut evm_env,

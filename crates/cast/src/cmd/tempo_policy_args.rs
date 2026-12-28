@@ -17,10 +17,7 @@ pub(crate) fn parse_selector_bytes(s: &str) -> Result<[u8; 4], String> {
         if hex_str.len() != 8 {
             return Err(format!("hex selector must be 4 bytes (8 hex chars), got: {s}"));
         }
-        let bytes = hex::decode(hex_str).map_err(|e| format!("invalid hex selector '{s}': {e}"))?;
-        let mut arr = [0u8; 4];
-        arr.copy_from_slice(&bytes);
-        Ok(arr)
+        hex::decode_to_array(hex_str).map_err(|e| format!("invalid hex selector '{s}': {e}"))
     } else {
         let sig = if s.contains('(') || s.contains(')') {
             s.to_string()
@@ -167,9 +164,15 @@ mod tests {
         ] {
             assert_eq!(parse_selector_bytes(input).unwrap(), expected, "{input}");
         }
-        for input in
-            ["0xaabb", "0xaabbccddee", "0xzzzzzzzz", "", "transfer(address,uint256", "transfer)"]
-        {
+        for input in [
+            "0xaabb",
+            "0xaabbccddee",
+            "0xzzzzzzzz",
+            "0x0x123456",
+            "",
+            "transfer(address,uint256",
+            "transfer)",
+        ] {
             assert!(parse_selector_bytes(input).is_err(), "{input}");
         }
     }

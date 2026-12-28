@@ -62,7 +62,7 @@ impl NatSpec {
 
             let used_solc = if !used_solar
                 && let Some(ast) = &artifact.ast
-                && let Some(node) = solc.contract_root_node(&ast.nodes, &contract)
+                && let Some(node) = solc.contract_root_node(&ast.nodes, contract_name)
             {
                 solc.parse(&mut natspecs, &contract, node, true);
                 true
@@ -129,12 +129,21 @@ impl NatSpec {
     /// Returns Foundry inline config values translated from legacy Halmos annotations.
     ///
     /// Native `forge-config:` annotations remain preferred. This compatibility path only
-    /// translates the Halmos flags that map cleanly onto Foundry symbolic config.
+    /// translates the Halmos flags that map cleanly onto Foundry symbolic config. An annotation
+    /// ends at the next tag, and later lines belong to it if they start with a flag.
     pub fn halmos_config_values(&self) -> Result<Vec<String>, InlineConfigError> {
         let mut values = Vec::new();
-        for line in self.docs.lines() {
-            let Some(idx) = line.find(HALMOS_CONFIG_PREFIX) else { continue };
-            let args = line[idx + HALMOS_CONFIG_PREFIX.len()..].trim();
+        let mut in_annotation = false;
+        for line in self.docs.lines().map(str::trim) {
+            let args = if let Some((_, args)) = line.split_once(HALMOS_CONFIG_PREFIX) {
+                in_annotation = true;
+                args.trim()
+            } else if in_annotation && line.starts_with("--") {
+                line
+            } else {
+                in_annotation &= !line.starts_with('@');
+                continue;
+            };
             translate_halmos_config(args, &mut values).map_err(|message| InlineConfigError {
                 location: self.location_string(),
                 kind: InlineConfigErrorKind::InvalidHalmosConfig(message),
@@ -183,6 +192,8 @@ enum HalmosArgParser {
     ArrayLengths,
     Lengths,
     U32,
+    /// A Halmos limit, where `0` means unlimited.
+    Limit,
     String,
     Timeout,
 }
@@ -209,8 +220,8 @@ const HALMOS_ARGS: &[HalmosArg] = &[
         parser: HalmosArgParser::U32,
         foundry_field: "invariant_depth",
     },
-    HalmosArg { flag: "--width", parser: HalmosArgParser::U32, foundry_field: "width" },
-    HalmosArg { flag: "--depth", parser: HalmosArgParser::U32, foundry_field: "depth" },
+    HalmosArg { flag: "--width", parser: HalmosArgParser::Limit, foundry_field: "width" },
+    HalmosArg { flag: "--depth", parser: HalmosArgParser::Limit, foundry_field: "depth" },
     HalmosArg { flag: "--solver-timeout", parser: HalmosArgParser::U32, foundry_field: "timeout" },
     HalmosArg {
         flag: "--solver-timeout-assertion",
@@ -233,27 +244,36 @@ fn halmos_arg(token: &str) -> Option<(HalmosArg, Option<&str>)> {
 
 fn emit_halmos_arg(values: &mut Vec<String>, arg: HalmosArg, value: &str) -> Result<(), String> {
     match arg.parser {
-        HalmosArgParser::ArrayLengths => push_halmos_array_lengths(values, value),
-        HalmosArgParser::Lengths => push_halmos_lengths(values, arg.foundry_field, value, arg.flag),
-        HalmosArgParser::U32 => {
-            let value = value
+        HalmosArgParser::ArrayLengths => push_halmos_array_lengths(values, value)?,
+        HalmosArgParser::Lengths => {
+            let lengths = parse_halmos_lengths(value, arg.flag)?;
+            push_last_halmos_value(
+                values,
+                arg.foundry_field,
+                format_args!("[{}]", lengths.iter().format(", ")),
+            );
+        }
+        HalmosArgParser::U32 | HalmosArgParser::Limit => {
+            let mut value = value
                 .parse::<u32>()
                 .map_err(|_| format!("invalid value `{value}` for {}", arg.flag))?;
+            // Like Halmos, `0` means unlimited.
+            if matches!(arg.parser, HalmosArgParser::Limit) && value == 0 {
+                value = u32::MAX;
+            }
             push_last_halmos_value(values, arg.foundry_field, value);
-            Ok(())
         }
         HalmosArgParser::String => {
             push_last_halmos_value(values, arg.foundry_field, toml_string(value));
-            Ok(())
         }
         HalmosArgParser::Timeout => {
             let seconds = parse_halmos_timeout(value)
                 .ok_or_else(|| format!("invalid value `{value}` for {}", arg.flag))?;
             // Like Halmos, `0` means no timeout.
             push_last_halmos_value(values, arg.foundry_field, seconds);
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Sets a symbolic field like Halmos, where the last of repeated flags wins, also across flags
@@ -320,17 +340,6 @@ fn push_halmos_array_lengths(values: &mut Vec<String>, value: &str) -> Result<()
     Ok(())
 }
 
-fn push_halmos_lengths(
-    values: &mut Vec<String>,
-    field: &str,
-    value: &str,
-    flag: &str,
-) -> Result<(), String> {
-    let lengths = parse_halmos_lengths(value, flag)?;
-    push_last_halmos_value(values, field, format_args!("[{}]", lengths.iter().format(", ")));
-    Ok(())
-}
-
 fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -379,10 +388,6 @@ fn parse_halmos_array_lengths(value: &str) -> Result<HalmosArrayLengths, String>
 }
 
 fn parse_halmos_lengths(value: &str, flag: &str) -> Result<Vec<u32>, String> {
-    parse_halmos_length_set(value, flag)
-}
-
-fn parse_halmos_length_set(value: &str, flag: &str) -> Result<Vec<u32>, String> {
     let value = value.trim();
     let value = value.strip_prefix('{').and_then(|value| value.strip_suffix('}')).unwrap_or(value);
     let mut lengths = Vec::new();
@@ -437,20 +442,12 @@ impl SolcParser {
         Self { _private: () }
     }
 
-    /// Given a list of nodes, find a "ContractDefinition" node that matches
-    /// the provided contract_id.
-    fn contract_root_node<'a>(&self, nodes: &'a [Node], contract_id: &str) -> Option<&'a Node> {
-        for n in nodes {
-            if n.node_type == NodeType::ContractDefinition {
-                let contract_data = &n.other;
-                if let Value::String(contract_name) = contract_data.get("name")?
-                    && contract_id.ends_with(contract_name)
-                {
-                    return Some(n);
-                }
-            }
-        }
-        None
+    /// Finds the contract definition with the requested name.
+    fn contract_root_node<'a>(&self, nodes: &'a [Node], contract_name: &str) -> Option<&'a Node> {
+        nodes.iter().find(|node| {
+            node.node_type == NodeType::ContractDefinition
+                && node.other.get("name").and_then(Value::as_str) == Some(contract_name)
+        })
     }
 
     /// Implements a DFS over a compiler output node and its children.
@@ -542,30 +539,19 @@ impl<'a> SolarParser<'a> {
                 return;
             }
             let mut span = Span::DUMMY;
-            let lines = item
-                .docs
-                .iter()
-                .filter_map(|d| {
-                    let s = d.symbol.as_str();
-                    if !contains_inline_config(s) {
-                        return None;
-                    }
-                    span = if span.is_dummy() { d.span } else { span.to(d.span) };
-                    match d.kind {
-                        ast::CommentKind::Line => Some(s.trim().to_string()),
-                        ast::CommentKind::Block => Some(
-                            s.lines()
-                                .filter(|line| contains_inline_config(line))
-                                .map(|line| line.trim_start().trim_start_matches('*').trim())
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        ),
-                    }
-                })
-                .join("\n");
-            if lines.is_empty() {
+            for doc in item.docs.iter().filter(|doc| contains_inline_config(doc.symbol.as_str())) {
+                span = if span.is_dummy() { doc.span } else { span.to(doc.span) };
+            }
+            if span.is_dummy() {
                 return;
             }
+            let docs = item
+                .docs
+                .iter()
+                .flat_map(|doc| doc.symbol.as_str().lines())
+                .map(|line| line.trim_start().trim_start_matches('*').trim())
+                .filter(|line| !line.is_empty())
+                .join("\n");
             natspecs.push(NatSpec {
                 contract: contract_id.to_string(),
                 function: if let ast::ItemKind::Function(f) = &item.kind {
@@ -582,7 +568,7 @@ impl<'a> SolarParser<'a> {
                     let (_, loc) = self.sess.source_map().span_to_location_info(span);
                     format!("{}:{}", loc.lo.line, loc.lo.col.0 + 1)
                 },
-                docs: lines,
+                docs,
             });
         };
 
@@ -1008,6 +994,13 @@ contract FuzzInlineConf is DSTest {
                 "default.symbolic.timeout = 5",
             ]
         );
+
+        // Like Halmos, `0` means unlimited.
+        let natspec = NatSpec { docs: "@custom:halmos --width 0 --depth=0".to_string(), ..natspec };
+        assert_eq!(
+            natspec.halmos_config_values().unwrap(),
+            vec!["default.symbolic.width = 4294967295", "default.symbolic.depth = 4294967295"]
+        );
     }
 
     #[test]
@@ -1183,5 +1176,18 @@ contract SymbolicHalmosLengths {
     fn split_halmos_args_rejects_unterminated_quote() {
         let err = split_halmos_args(r#"--width "unterm"#).unwrap_err();
         assert_eq!(err, "invalid shell quoting in @custom:halmos config");
+    }
+
+    #[test]
+    fn solc_matches_the_exact_contract_name() {
+        let nodes: Vec<Node> = serde_json::from_value(json!([
+            {"nodeType": "ContractDefinition", "name": "Test", "src": "0:10:0"},
+            {"nodeType": "ContractDefinition", "name": "TokenTest", "src": "11:20:0"}
+        ]))
+        .unwrap();
+        let parser = SolcParser::new();
+        let node = parser.contract_root_node(&nodes, "TokenTest").unwrap();
+        assert_eq!(node.other["name"], "TokenTest");
+        assert!(parser.contract_root_node(&nodes, "OtherTest").is_none());
     }
 }

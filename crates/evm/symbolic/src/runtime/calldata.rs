@@ -28,24 +28,13 @@ impl SymCalldata {
 
     pub(crate) fn load_word(&self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
         if let Some(offset) = offset.as_const() {
-            let Ok(offset) = usize::try_from(offset) else {
-                return SymExpr::zero(cx);
+            return match usize::try_from(offset) {
+                Ok(offset) => self.bytes.word_at(cx, offset),
+                Err(_) => SymExpr::zero(cx),
             };
-            self.bytes.word_at(cx, offset)
-        } else {
-            self.load_dynamic(cx, &offset)
         }
-    }
-
-    fn load_dynamic(&self, cx: &mut SymCx, offset: &SymExpr) -> SymExpr {
-        let mut result = SymExpr::zero(cx);
-        for candidate in (0..self.size).rev() {
-            let candidate_expr = SymExpr::constant(cx, U256::from(candidate));
-            let condition = SymBoolExpr::eq(cx, offset.clone(), candidate_expr);
-            let word = self.bytes.word_at(cx, candidate);
-            result = SymExpr::ite(cx, condition, word, result);
-        }
-        result
+        let offsets = offset.possible_values(0..self.size);
+        offset.select_value(cx, offsets, |cx, offset| self.bytes.word_at(cx, offset))
     }
 
     pub(crate) fn read_bytes_offset(
@@ -55,6 +44,29 @@ impl SymCalldata {
         size: usize,
     ) -> SymBytes {
         self.bytes.read_offset(cx, offset, size)
+    }
+
+    /// Returns the condition for this calldata to start with `prefix`, or `None` when it cannot.
+    /// Its size must cover `prefix`, as bytes past a symbolic size read as zero.
+    pub(crate) fn prefix_condition(
+        &self,
+        cx: &mut SymCx,
+        prefix: &SymBytes,
+    ) -> Option<SymBoolExpr> {
+        let bytes = self.bytes.prefix_condition(cx, prefix)?;
+        let len = U256::from(prefix.len());
+        let size = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Uge, &self.size_word, len);
+        Some(SymBoolExpr::and(cx, vec![size, bytes]))
+    }
+
+    /// Returns the condition for this calldata to equal `data`, or `None` when it cannot.
+    pub(crate) fn eq_condition(&self, cx: &mut SymCx, data: &SymBytes) -> Option<SymBoolExpr> {
+        let size = SymBoolExpr::eq_word_const(cx, &self.size_word, U256::from(data.len()));
+        if size.as_const() == Some(false) {
+            return None;
+        }
+        let bytes = self.bytes.prefix_condition(cx, data)?;
+        Some(SymBoolExpr::and(cx, vec![size, bytes]))
     }
 }
 
@@ -67,21 +79,15 @@ impl BoundedCopySize {
     pub(crate) fn read_from_memory(
         &self,
         cx: &mut SymCx,
-        memory: &SymMemory,
+        state: &PathState,
         offset: SymExpr,
     ) -> SymBytes {
+        let offset = state.memory_offset(cx, offset);
         match self {
-            Self::Concrete(size) => memory.read_bytes_offset(cx, offset, *size),
+            Self::Concrete(size) => state.memory.read_bytes_offset(cx, offset, *size),
             Self::Symbolic { size, max_size } => {
-                memory.read_bytes_symbolic_size(cx, offset, size.clone(), *max_size)
+                state.memory.read_bytes_symbolic_size(cx, offset, size.clone(), *max_size)
             }
-        }
-    }
-
-    pub(crate) fn size_word(&self, cx: &mut SymCx) -> SymExpr {
-        match self {
-            Self::Concrete(size) => SymExpr::constant(cx, U256::from(*size)),
-            Self::Symbolic { size, .. } => size.clone(),
         }
     }
 
@@ -92,12 +98,14 @@ impl BoundedCopySize {
         }
     }
 
+    pub(crate) fn size_word(&self, cx: &mut SymCx) -> SymExpr {
+        self.parts(cx).0
+    }
+
     pub(crate) fn calldata(&self, cx: &mut SymCx, input: SymBytes) -> SymCalldata {
         match self {
             Self::Concrete(_) => SymCalldata::from_bytes(cx, input),
-            Self::Symbolic { size, .. } => {
-                SymCalldata { size: input.len(), size_word: size.clone(), bytes: input }
-            }
+            Self::Symbolic { size, .. } => SymCalldata::with_size_word(input, size.clone()),
         }
     }
 }

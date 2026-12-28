@@ -635,159 +635,55 @@ fn minimize_compound_value(
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
     match value.clone() {
-        DynSolValue::Array(mut elements) => {
-            if minimize_array_len(value, &mut elements, try_value) {
-                return true;
-            }
-            if let Some(candidate) = minimize_elements_batch(
-                &mut elements,
+        DynSolValue::Array(elements) => {
+            try_shorten(&elements, |candidate| {
+                accept_candidate(value, DynSolValue::Array(candidate), try_value)
+            }) || minimize_container(
+                value,
+                elements,
                 |items| DynSolValue::Array(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_subsets(
-                &mut elements,
-                |items| DynSolValue::Array(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_pairs(
-                &mut elements,
-                |items| DynSolValue::Array(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            minimize_elements(&mut elements, |items| DynSolValue::Array(items.to_vec()), try_value)
-                .is_some_and(|candidate| {
-                    *value = candidate;
-                    true
-                })
-        }
-        DynSolValue::FixedArray(mut elements) => {
-            if let Some(candidate) = minimize_elements_batch(
-                &mut elements,
-                |items| DynSolValue::FixedArray(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_subsets(
-                &mut elements,
-                |items| DynSolValue::FixedArray(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_pairs(
-                &mut elements,
-                |items| DynSolValue::FixedArray(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            minimize_elements(
-                &mut elements,
-                |items| DynSolValue::FixedArray(items.to_vec()),
                 try_value,
             )
-            .is_some_and(|candidate| {
-                *value = candidate;
-                true
-            })
         }
-        DynSolValue::Tuple(mut elements) => {
-            if let Some(candidate) = minimize_elements_batch(
-                &mut elements,
-                |items| DynSolValue::Tuple(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_subsets(
-                &mut elements,
-                |items| DynSolValue::Tuple(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_pairs(
-                &mut elements,
-                |items| DynSolValue::Tuple(items.to_vec()),
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            minimize_elements(&mut elements, |items| DynSolValue::Tuple(items.to_vec()), try_value)
-                .is_some_and(|candidate| {
-                    *value = candidate;
-                    true
-                })
-        }
-        DynSolValue::CustomStruct { name, prop_names, mut tuple } => {
-            if let Some(candidate) = minimize_elements_batch(
-                &mut tuple,
-                |items| DynSolValue::CustomStruct {
-                    name: name.clone(),
-                    prop_names: prop_names.clone(),
-                    tuple: items.to_vec(),
-                },
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_subsets(
-                &mut tuple,
-                |items| DynSolValue::CustomStruct {
-                    name: name.clone(),
-                    prop_names: prop_names.clone(),
-                    tuple: items.to_vec(),
-                },
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            if let Some(candidate) = minimize_element_pairs(
-                &mut tuple,
-                |items| DynSolValue::CustomStruct {
-                    name: name.clone(),
-                    prop_names: prop_names.clone(),
-                    tuple: items.to_vec(),
-                },
-                try_value,
-            ) {
-                *value = candidate;
-                return true;
-            }
-            minimize_elements(
-                &mut tuple,
-                |items| DynSolValue::CustomStruct {
-                    name: name.clone(),
-                    prop_names: prop_names.clone(),
-                    tuple: items.to_vec(),
-                },
-                try_value,
-            )
-            .is_some_and(|candidate| {
-                *value = candidate;
-                true
-            })
-        }
+        DynSolValue::FixedArray(elements) => minimize_container(
+            value,
+            elements,
+            |items| DynSolValue::FixedArray(items.to_vec()),
+            try_value,
+        ),
+        DynSolValue::Tuple(elements) => minimize_container(
+            value,
+            elements,
+            |items| DynSolValue::Tuple(items.to_vec()),
+            try_value,
+        ),
+        DynSolValue::CustomStruct { name, prop_names, tuple } => minimize_container(
+            value,
+            tuple,
+            |items| DynSolValue::CustomStruct {
+                name: name.clone(),
+                prop_names: prop_names.clone(),
+                tuple: items.to_vec(),
+            },
+            try_value,
+        ),
         _ => false,
     }
+}
+
+/// Minimizes the elements of a container that `rebuild` reassembles, storing the first accepted
+/// candidate in `value`.
+fn minimize_container(
+    value: &mut DynSolValue,
+    mut elements: Vec<DynSolValue>,
+    rebuild: impl Fn(&[DynSolValue]) -> DynSolValue,
+    try_value: &mut dyn FnMut(&DynSolValue) -> bool,
+) -> bool {
+    let candidate = minimize_elements_batch(&mut elements, &rebuild, try_value)
+        .or_else(|| minimize_element_subsets(&mut elements, &rebuild, try_value))
+        .or_else(|| minimize_element_pairs(&mut elements, &rebuild, try_value))
+        .or_else(|| minimize_elements(&mut elements, &rebuild, try_value));
+    candidate.map(|candidate| *value = candidate).is_some()
 }
 
 fn minimize_uint(
@@ -818,33 +714,9 @@ fn minimize_uint(
         }
     }
 
-    minimize_uint_by_search(value, current, bits, try_value)
-}
-
-fn minimize_uint_by_search(
-    value: &mut DynSolValue,
-    current: U256,
-    bits: usize,
-    try_value: &mut dyn FnMut(&DynSolValue) -> bool,
-) -> bool {
-    if current <= U256::ONE {
-        return false;
-    }
-
-    let mut accepted = current;
-    let mut rejected = U256::ZERO;
-    let mut changed = false;
-    while accepted > rejected + U256::ONE {
-        let candidate: U256 = rejected + ((accepted - rejected) >> 1usize);
-        if accept_candidate(value, DynSolValue::Uint(candidate, bits), try_value) {
-            accepted = candidate;
-            changed = true;
-        } else {
-            rejected = candidate;
-        }
-    }
-
-    changed
+    minimize_magnitude_by_search(current, |candidate| {
+        accept_candidate(value, DynSolValue::Uint(candidate, bits), try_value)
+    })
 }
 
 fn minimize_int(
@@ -865,30 +737,27 @@ fn minimize_int(
         return true;
     }
 
-    minimize_int_by_search(value, current, bits, try_value)
+    minimize_magnitude_by_search(current.unsigned_abs(), |candidate_abs| {
+        let candidate = signed_candidate_with_abs(current, candidate_abs);
+        accept_candidate(value, DynSolValue::Int(candidate, bits), try_value)
+    })
 }
 
-fn minimize_int_by_search(
-    value: &mut DynSolValue,
-    current: I256,
-    bits: usize,
-    try_value: &mut dyn FnMut(&DynSolValue) -> bool,
+/// Binary searches for the smallest magnitude below `current` that `try_magnitude` accepts.
+fn minimize_magnitude_by_search(
+    current: U256,
+    mut try_magnitude: impl FnMut(U256) -> bool,
 ) -> bool {
-    let mut accepted_abs = current.unsigned_abs();
-    if accepted_abs <= U256::ONE {
-        return false;
-    }
-
-    let mut rejected_abs = U256::ZERO;
+    let mut accepted = current;
+    let mut rejected = U256::ZERO;
     let mut changed = false;
-    while accepted_abs > rejected_abs + U256::ONE {
-        let candidate_abs: U256 = rejected_abs + ((accepted_abs - rejected_abs) >> 1usize);
-        let candidate = signed_candidate_with_abs(current, candidate_abs);
-        if accept_candidate(value, DynSolValue::Int(candidate, bits), try_value) {
-            accepted_abs = candidate_abs;
+    while accepted > rejected + U256::ONE {
+        let candidate = rejected + ((accepted - rejected) >> 1usize);
+        if try_magnitude(candidate) {
+            accepted = candidate;
             changed = true;
         } else {
-            rejected_abs = candidate_abs;
+            rejected = candidate;
         }
     }
 
@@ -967,17 +836,7 @@ fn minimize_bytes(
     current: Vec<u8>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
-    for len in 0..current.len() {
-        if accept_candidate(value, DynSolValue::Bytes(current[..len].to_vec()), try_value) {
-            return true;
-        }
-    }
-    if try_delete_vec_range(&current, |candidate| {
-        accept_candidate(value, DynSolValue::Bytes(candidate), try_value)
-    }) {
-        return true;
-    }
-    if try_slice_vec_range(&current, |candidate| {
+    if try_shorten(&current, |candidate| {
         accept_candidate(value, DynSolValue::Bytes(candidate), try_value)
     }) {
         return true;
@@ -1001,20 +860,9 @@ fn minimize_string(
     current: String,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
-    for len in 0..current.len() {
-        if current.is_char_boundary(len)
-            && accept_candidate(value, DynSolValue::String(current[..len].to_string()), try_value)
-        {
-            return true;
-        }
-    }
-    if try_delete_string_range(&current, |candidate| {
-        accept_candidate(value, DynSolValue::String(candidate), try_value)
-    }) {
-        return true;
-    }
-    if try_slice_string_range(&current, |candidate| {
-        accept_candidate(value, DynSolValue::String(candidate), try_value)
+    let chars = current.chars().collect::<Vec<_>>();
+    if try_shorten(&chars, |candidate| {
+        accept_candidate(value, DynSolValue::String(candidate.into_iter().collect()), try_value)
     }) {
         return true;
     }
@@ -1035,29 +883,12 @@ fn minimize_string(
     false
 }
 
-fn minimize_array_len(
-    value: &mut DynSolValue,
-    current: &mut Vec<DynSolValue>,
-    try_value: &mut dyn FnMut(&DynSolValue) -> bool,
-) -> bool {
-    for len in 0..current.len() {
-        let candidate = DynSolValue::Array(current[..len].to_vec());
-        if accept_candidate(value, candidate, try_value) {
-            current.truncate(len);
-            return true;
-        }
-    }
-    if try_delete_vec_range(current, |candidate| {
-        accept_candidate(value, DynSolValue::Array(candidate), try_value)
-    }) {
-        return true;
-    }
-    if try_slice_vec_range(current, |candidate| {
-        accept_candidate(value, DynSolValue::Array(candidate), try_value)
-    }) {
-        return true;
-    }
-    false
+/// Tries the prefixes, then the deleted ranges, then the contiguous slices of `current`, stopping
+/// at the first candidate `try_candidate` accepts.
+fn try_shorten<T: Clone>(current: &[T], mut try_candidate: impl FnMut(Vec<T>) -> bool) -> bool {
+    (0..current.len()).any(|len| try_candidate(current[..len].to_vec()))
+        || try_delete_vec_range(current, &mut try_candidate)
+        || try_slice_vec_range(current, &mut try_candidate)
 }
 
 fn try_delete_vec_range<T: Clone>(
@@ -1077,25 +908,6 @@ fn try_delete_vec_range<T: Clone>(
     false
 }
 
-fn try_delete_string_range(current: &str, mut try_candidate: impl FnMut(String) -> bool) -> bool {
-    let mut boundaries = current.char_indices().map(|(idx, _)| idx).collect::<Vec<_>>();
-    boundaries.push(current.len());
-
-    for range_len in deletion_lengths(boundaries.len().saturating_sub(1)) {
-        for start_idx in 0..=boundaries.len() - range_len - 1 {
-            let start = boundaries[start_idx];
-            let end = boundaries[start_idx + range_len];
-            let mut candidate = String::with_capacity(current.len() - (end - start));
-            candidate.push_str(&current[..start]);
-            candidate.push_str(&current[end..]);
-            if try_candidate(candidate) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn try_slice_vec_range<T: Clone>(
     current: &[T],
     mut try_candidate: impl FnMut(Vec<T>) -> bool,
@@ -1104,23 +916,6 @@ fn try_slice_vec_range<T: Clone>(
         for start in 1..=current.len() - len {
             let candidate = current[start..start + len].to_vec();
             if try_candidate(candidate) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn try_slice_string_range(current: &str, mut try_candidate: impl FnMut(String) -> bool) -> bool {
-    let mut boundaries = current.char_indices().map(|(idx, _)| idx).collect::<Vec<_>>();
-    boundaries.push(current.len());
-    let char_len = boundaries.len().saturating_sub(1);
-
-    for len in 1..char_len {
-        for start_idx in 1..=char_len - len {
-            let start = boundaries[start_idx];
-            let end = boundaries[start_idx + len];
-            if try_candidate(current[start..end].to_string()) {
                 return true;
             }
         }
@@ -1430,6 +1225,7 @@ mod tests {
             args: Some(foundry_common::fmt::format_tokens(&args).format(", ").to_string()),
             raw_args: Some(foundry_common::fmt::format_tokens_raw(&args).format(", ").to_string()),
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
         }
     }
 

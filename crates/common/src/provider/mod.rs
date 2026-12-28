@@ -3,11 +3,16 @@
 pub mod curl_transport;
 pub mod fee;
 pub mod mpp;
+mod retry;
 pub mod runtime_transport;
 
 use crate::{
     ALCHEMY_FREE_TIER_CUPS, REQUEST_TIMEOUT,
-    provider::{curl_transport::CurlTransport, runtime_transport::RuntimeTransportBuilder},
+    provider::{
+        curl_transport::CurlTransport,
+        retry::{RequestRetryPolicy, RetryLayer},
+        runtime_transport::RuntimeTransportBuilder,
+    },
 };
 use alloy_chains::{Chain, NamedChain};
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
@@ -18,11 +23,7 @@ use alloy_provider::{
     network::{AnyNetwork, EthereumWallet},
 };
 use alloy_rpc_client::{ClientBuilder, RpcClient};
-use alloy_transport::{
-    TransportError, TransportFut,
-    layers::{RateLimitRetryPolicy, RetryBackoffLayer, RetryPolicy},
-    utils::guess_local_url,
-};
+use alloy_transport::{TransportError, TransportFut, layers::RetryPolicy, utils::guess_local_url};
 use eyre::{Result, WrapErr};
 use foundry_config::Config;
 use reqwest::Url;
@@ -143,7 +144,7 @@ where
                         debug!(target: "provider", idx, ?status, "transport failed, trying the next one");
                         // Keep a retryable error over a later one that isn't, so the retry layer
                         // still backs off when every endpoint fails.
-                        let policy = RateLimitRetryPolicy::default();
+                        let policy = RequestRetryPolicy::new(&req);
                         if last_error.as_ref().is_none_or(|last| {
                             !policy.should_retry(last) || policy.should_retry(&error)
                         }) {
@@ -438,8 +439,7 @@ impl<N: Network> ProviderBuilder<N> {
         let url = url?;
         let no_proxy = no_proxy || is_local;
 
-        let retry_layer =
-            RetryBackoffLayer::new(max_retry, initial_backoff, compute_units_per_second);
+        let retry_layer = RetryLayer::new(max_retry, initial_backoff, compute_units_per_second);
 
         // If curl_mode is enabled, use CurlTransport instead of RuntimeTransport
         if curl_mode {
@@ -472,8 +472,9 @@ impl<N: Network> ProviderBuilder<N> {
     ///
     /// Each request starts at the next transport in the rotation via [`RoundRobinService`] and
     /// moves on to the following ones when a transport fails to deliver it. There is no health
-    /// scoring or endpoint deprioritization. The `RetryBackoffLayer` above retries rate-limited
-    /// or temporarily unavailable requests with backoff.
+    /// scoring or endpoint deprioritization. The `RetryLayer` above retries requests with backoff
+    /// that are rate limited, temporarily unavailable, or, if they are safe to send again, fail
+    /// with a bad gateway.
     pub fn build_fallback(self, urls: Vec<String>) -> Result<RetryProvider<N>> {
         let Self {
             chain,
@@ -516,8 +517,7 @@ impl<N: Network> ProviderBuilder<N> {
 
         let round_robin = RoundRobinService::new(transports);
 
-        let retry_layer =
-            RetryBackoffLayer::new(max_retry, initial_backoff, compute_units_per_second);
+        let retry_layer = RetryLayer::new(max_retry, initial_backoff, compute_units_per_second);
         // Use normalized/parsed URLs for local detection, consistent with build()
         let is_local = parsed_urls.iter().all(|url| guess_local_url(url.as_str()));
         let client = ClientBuilder::default().layer(retry_layer).transport(round_robin, is_local);
@@ -901,7 +901,7 @@ mod tests {
     #[tokio::test]
     async fn round_robin_fails_over_until_an_endpoint_answers() {
         // A transport that counts its calls and fails, with an HTTP status and a JSON-RPC error
-        // body, a gateway's error for 401, or without either.
+        // body, a gateway's error for 401 and 502, or without either.
         fn endpoint(
             status: Option<u16>,
             calls: Arc<AtomicUsize>,
@@ -918,7 +918,10 @@ mod tests {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async move {
                     Err(match status {
-                        // A gateway's own error, which is not a JSON-RPC response.
+                        // A gateway's own errors, which are not JSON-RPC responses.
+                        Some(502) => {
+                            TransportErrorKind::http_error(502, "error code: 502".to_string())
+                        }
                         Some(401) => TransportErrorKind::http_error(
                             401,
                             r#"{"status":401,"code":401,"title":"Unauthorized"}"#.to_string(),
@@ -962,11 +965,16 @@ mod tests {
             assert_eq!(error.error_code(), Some(-403), "status {status}");
         }
 
-        // A rate limit outlives a later connection error, so the retry layer backs off.
-        let mut service = RoundRobinService::new(vec![
-            endpoint(Some(429), Arc::new(AtomicUsize::new(0))),
-            endpoint(None, Arc::new(AtomicUsize::new(0))),
-        ]);
-        assert_eq!(service.call(request).await.unwrap_err().error_code(), Some(-429));
+        // A rate limit or a bad gateway outlives a later connection error, so the retry layer
+        // backs off.
+        for status in [429, 502] {
+            let mut service = RoundRobinService::new(vec![
+                endpoint(Some(status), Arc::new(AtomicUsize::new(0))),
+                endpoint(None, Arc::new(AtomicUsize::new(0))),
+            ]);
+            let error = service.call(request.clone()).await.unwrap_err();
+            let error = error.as_transport_err().and_then(|error| error.as_http_error());
+            assert_eq!(error.map(|error| error.status), Some(status));
+        }
     }
 }

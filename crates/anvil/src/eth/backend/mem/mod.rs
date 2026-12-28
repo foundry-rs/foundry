@@ -52,7 +52,7 @@ use crate::{
         error::{BlockchainError, ErrDetail, InvalidTransactionError},
         fees::{FeeDetails, FeeManager, FeeSnapshot},
         macros::node_info,
-        pool::transactions::PoolTransaction,
+        pool::transactions::{PoolTransaction, to_marker},
         preserve_simulation_request_fields,
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
@@ -138,7 +138,7 @@ use evm2::{
     AccountInfo, PrecompileError, Version,
     ethereum::{
         access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
-        validate_floor_gas, validate_intrinsic_gas,
+        validate_execution_gas_limit_cap, validate_floor_gas, validate_intrinsic_gas,
     },
     evm::{
         BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
@@ -146,6 +146,7 @@ use evm2::{
     },
     interpreter::InstrStop,
     registry::HandlerError,
+    version::GasId,
 };
 use evm2_inspectors::{
     access_list::AccessListInspector,
@@ -175,7 +176,6 @@ use std::{
     collections::BTreeMap,
     fmt::{self, Debug},
     io::{Read, Write},
-    ops::Mul,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -189,10 +189,11 @@ use tempo_contracts::precompiles::IConfigurableAccount;
 use tempo_evm::{
     FeePaymentError, FeeTokenResolver, TempoFeeManager, TempoInvalidTransaction, TempoStateAccess,
 };
-use tempo_hardfork::TempoHardfork;
+use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
 use tempo_precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS,
+    TIP_FEE_MANAGER_ADDRESS, ZONE_FACTORY_ADDRESS, ZONE_MESSENGER_ADDRESS,
+    ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
     error::TempoPrecompileError,
     nonce::NonceManager,
     storage::{Handler, StorageActions, account_config_commitment},
@@ -331,24 +332,20 @@ impl ForkCacheNamespace {
     }
 
     fn invalidate(&self) -> Result<(), BlockchainError> {
+        let inspect_err = |err: std::io::Error| {
+            BlockchainError::Internal(format!(
+                "failed to inspect fork cache at {}: {err}",
+                self.chain_cache_dir.display()
+            ))
+        };
         let entries = match std::fs::read_dir(&self.chain_cache_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(BlockchainError::Internal(format!(
-                    "failed to inspect fork cache at {}: {err}",
-                    self.chain_cache_dir.display()
-                )));
-            }
+            Err(err) => return Err(inspect_err(err)),
         };
 
         for entry in entries {
-            let entry = entry.map_err(|err| {
-                BlockchainError::Internal(format!(
-                    "failed to inspect fork cache at {}: {err}",
-                    self.chain_cache_dir.display()
-                ))
-            })?;
+            let entry = entry.map_err(inspect_err)?;
             let file_type = entry.file_type().map_err(|err| {
                 BlockchainError::Internal(format!(
                     "failed to inspect fork cache entry at {}: {err}",
@@ -574,6 +571,8 @@ pub struct CallOutcome {
     pub output: Bytes,
     /// Gas consumed by the call, including calldata floors and refunds.
     pub gas_used: u128,
+    /// Gas spent by the call before refunds, including calldata floors.
+    pub gas_spent: u128,
     /// State changes of the call.
     pub state: PendingState,
 }
@@ -583,6 +582,7 @@ impl From<Executed> for CallOutcome {
         Self {
             exit: result.stop,
             gas_used: result.tx_gas_used() as u128,
+            gas_spent: result.total_gas_spent.max(result.floor_gas) as u128,
             output: result.output,
             state,
         }
@@ -618,8 +618,9 @@ type DepositParts = foundry_primitives::DepositTransactionParts;
 #[cfg(not(any(feature = "base", feature = "optimism")))]
 type DepositParts = std::convert::Infallible;
 
-/// EIP-2780 base cost of a transaction.
-const EIP2780_TX_BASE_COST: u64 = 12_000;
+/// Pool transactions in block order.
+#[cfg(feature = "base")]
+type PoolTransactions = Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>;
 
 /// Returns whether `tx` is an OP-stack deposit.
 const fn is_deposit(tx: &FoundryTxEnvelope) -> bool {
@@ -1282,6 +1283,7 @@ impl<T> BlockRequest<T> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct StateSnapshot {
     block_number: u64,
     block_hash: B256,
@@ -1524,11 +1526,15 @@ impl<N: Network> Backend<N> {
         &self.evm_env
     }
 
-    /// Impersonation can change while a mined or replayed block is executing.
+    /// Impersonation, the chain ID, the coinbase and the block gas limit can change while a mined
+    /// or replayed block is executing. The published environment keeps their live values.
     fn publish_block_env(&self, mut next: EvmEnv) {
         next.block_env.difficulty = U256::ZERO;
         let mut live = self.evm_env.write();
         next.cfg_env.disable_eip3607 = live.cfg_env.disable_eip3607;
+        next.cfg_env.chain_id = live.cfg_env.chain_id;
+        next.block_env.beneficiary = live.block_env.beneficiary;
+        next.block_env.gas_limit = live.block_env.gas_limit;
         *live = next;
     }
 
@@ -1714,21 +1720,6 @@ impl<N: Network> Backend<N> {
         self.networks.execution_profile_name()
     }
 
-    /// Reconstructs a locally mined transaction, using on Monad the authoritative sender that its
-    /// stored record `mined` keeps.
-    #[cfg_attr(not(feature = "monad"), allow(unused_variables))]
-    fn pending_mined_transaction(
-        &self,
-        transaction: MaybeImpersonatedTransaction<FoundryTxEnvelope>,
-        mined: &TransactionInfo,
-    ) -> Result<PendingTransaction<FoundryTxEnvelope>, BlockchainError> {
-        #[cfg(feature = "monad")]
-        if self.is_monad() {
-            return Ok(PendingTransaction::with_sender(transaction, mined.from));
-        }
-        Ok(PendingTransaction::from_maybe_impersonated(transaction)?)
-    }
-
     #[cfg(not(feature = "monad"))]
     fn active_monad_context_for_mined_block(
         &self,
@@ -1765,7 +1756,8 @@ impl<N: Network> Backend<N> {
         *self.hardfork.read()
     }
 
-    /// Returns canonical Ethereum transition configuration only for an Ethereum network.
+    /// Returns canonical Ethereum transition configuration for an Ethereum network, and Tempo's
+    /// selection of it, which from T13 is the EIP-2935 history call alone.
     fn ethereum_block_transitions(
         &self,
         evm_env: &EvmEnv,
@@ -1773,19 +1765,36 @@ impl<N: Network> Backend<N> {
         parent_beacon_block_root: Option<B256>,
         execution_kind: BlockExecutionKind,
     ) -> Option<EthereumBlockTransitions> {
-        if self.is_optimism() || self.is_tempo() {
+        if self.is_optimism() {
             return None;
         }
-        let FoundryHardfork::Ethereum(hardfork) = hardfork else { return None };
+        // Tempo inherits Osaka. From T13 it runs only the history call (TIP-1119); earlier forks
+        // run the full Ethereum set, as upstream's executor does.
+        let tempo = self.is_tempo();
+        let history_only = tempo && TempoHardfork::from(hardfork).is_t13();
+        let hardfork = match hardfork {
+            _ if tempo => EthereumHardfork::Osaka,
+            FoundryHardfork::Ethereum(hardfork) => hardfork,
+            _ => return None,
+        };
+        let chain_id = self.protocol_chain_id_at(evm_env);
+        let deposit_contract_address = match self.ethereum_deposit_contract_address() {
+            // Tempo's chainspecs name the mainnet deposit contract on Moderato and zero elsewhere.
+            MAINNET_DEPOSIT_CONTRACT_ADDRESS if tempo && chain_id != MODERATO_CHAIN_ID => {
+                Address::ZERO
+            }
+            address => address,
+        };
         Some(EthereumBlockTransitions {
             hardfork,
-            deposit_contract_address: self.ethereum_deposit_contract_address(),
+            deposit_contract_address,
             parent_beacon_block_root,
+            history_only,
+            history_predeploy_only: tempo,
             // Chains without a beacon chain never call the EIP-4788 contract, and their headers
             // carry no beacon root: Scroll's l2geth (which still applies EIP-2935), Arbitrum and
             // its Orbit chains, Polygon PoS, and Sonic.
-            eip4788: {
-                let chain_id = self.protocol_chain_id_at(evm_env);
+            eip4788: !history_only && {
                 !(arbitrum::is_arbitrum_chain(chain_id)
                     || matches!(
                         NamedChain::try_from(chain_id),
@@ -1887,20 +1896,26 @@ impl<N: Network> Backend<N> {
         })
     }
 
-    /// Builds the required deposits from the same parent state used to prepare the clock.
+    /// Prepends to `transactions` the required deposits, built from the same parent state used to
+    /// prepare the clock, and returns how many it prepended.
     #[cfg(feature = "base")]
-    fn base_system_transactions(
+    fn with_base_system_transactions(
         &self,
         db: &dyn DatabaseRef,
         block_number: u64,
         timestamp: u64,
         parent_hash: B256,
-    ) -> Result<Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>, DatabaseError> {
-        if self.is_base() && self.base_upgrade() >= BaseUpgrade::Denim {
-            base::system_transactions(db, block_number, timestamp, parent_hash, self.is_fork())
+        transactions: impl IntoIterator<Item = Arc<PoolTransaction<FoundryTxEnvelope>>>,
+    ) -> Result<(PoolTransactions, usize), DatabaseError> {
+        let mut system_transactions = if self.is_base() && self.base_upgrade() >= BaseUpgrade::Denim
+        {
+            base::system_transactions(db, block_number, timestamp, parent_hash, self.is_fork())?
         } else {
-            Ok(Vec::new())
-        }
+            Vec::new()
+        };
+        let count = system_transactions.len();
+        system_transactions.extend(transactions);
+        Ok((system_transactions, count))
     }
 
     /// Returns the head timestamp snapshot used for EIP-8130 pool admission.
@@ -2188,22 +2203,20 @@ impl<N: Network> Backend<N> {
         }
     }
 
-    /// Returns the cap enforced on a transaction's gas limit, such as EIP-7825's or Tempo's, or
-    /// `None` when it is lifted with `u64::MAX`.
+    /// Returns the cap enforced on a transaction's gas limit, or `None` when there is none.
     ///
-    /// Under EIP-8037 the cap only bounds regular gas, and gas above it becomes the state gas
-    /// reservoir, so the gas limit itself is not capped.
+    /// Before EIP-8037 this is the EIP-7825 cap, or Tempo's or Monad's, and `u64::MAX` lifts it.
+    /// Under EIP-8037 that cap only bounds regular gas, and gas above it becomes the state gas
+    /// reservoir, so the total cap bounds the gas limit instead and the lift does not apply.
     pub(crate) fn enforced_tx_gas_limit_cap(&self, evm_env: &EvmEnv) -> Option<u64> {
-        if evm_env.cfg_env.tx_gas_limit_cap == Some(u64::MAX)
-            || evm_env.cfg_env.spec >= SpecId::AMSTERDAM
-        {
-            return None;
-        }
+        let mut version = Version::new(evm_env.cfg_env.spec);
+        version.tx_gas_limit_cap = evm_env.cfg_env.tx_gas_limit_cap();
+        let (cap, _) = version.tx_gas_caps();
         #[cfg(feature = "monad")]
-        if self.is_monad() {
+        if self.is_monad() && evm_env.cfg_env.tx_gas_limit_cap != Some(u64::MAX) {
             return Some(monad_evm2::MONAD_TX_GAS_LIMIT_CAP);
         }
-        Some(evm_env.cfg_env.tx_gas_limit_cap())
+        (cap != u64::MAX).then_some(cap)
     }
 
     pub(crate) fn fallback_tx_gas_limit(&self, evm_env: &EvmEnv) -> u64 {
@@ -2294,8 +2307,7 @@ impl<N: Network> Backend<N> {
         &self,
         parent: &impl BlockHeader,
     ) -> (u64, BlobExcessGasAndPrice) {
-        let blob_params = self.fees.blob_params();
-        let update_fraction = blob_params.update_fraction as u64;
+        let update_fraction = self.fees.blob_params().update_fraction as u64;
         let is_fork_root =
             self.get_fork().is_some_and(|fork| fork.block_number() == parent.number());
         if is_fork_root || (!self.is_fork() && parent.number() == self.genesis_number()) {
@@ -2310,20 +2322,24 @@ impl<N: Network> Backend<N> {
             };
             return (base_fee, BlobExcessGasAndPrice::new(excess_blob_gas, update_fraction));
         }
-        let base_fee = parent.base_fee_per_gas().unwrap_or_default();
-        let excess_blob_gas = parent.excess_blob_gas().unwrap_or_default();
-        let next_base_fee = if base_fee == 0 {
+        let next_base_fee = if parent.base_fee_per_gas().unwrap_or_default() == 0 {
             0
         } else {
             self.fees.calculate_next_block_base_fee_from_header(parent)
         };
-        let next_excess_blob_gas = self.networks.next_block_blob_excess_gas(
+        (next_base_fee, self.next_block_blob_fees(parent))
+    }
+
+    /// Returns the blob excess gas and price that the child of `parent` inherits.
+    fn next_block_blob_fees(&self, parent: &impl BlockHeader) -> BlobExcessGasAndPrice {
+        let blob_params = self.fees.blob_params();
+        let excess_blob_gas = self.networks.next_block_blob_excess_gas(
             blob_params,
-            excess_blob_gas,
+            parent.excess_blob_gas().unwrap_or_default(),
             parent.blob_gas_used().unwrap_or_default(),
-            base_fee,
+            parent.base_fee_per_gas().unwrap_or_default(),
         );
-        (next_base_fee, BlobExcessGasAndPrice::new(next_excess_blob_gas, update_fraction))
+        BlobExcessGasAndPrice::new(excess_blob_gas, blob_params.update_fraction as u64)
     }
 
     /// Returns the environment for the next block
@@ -2448,7 +2464,7 @@ impl<N: Network> Backend<N> {
         for (index, (transaction, mined)) in
             block.body.transactions[..end].iter().zip(mined).enumerate()
         {
-            let pending = self.pending_mined_transaction(transaction.clone(), &mined.info)?;
+            let pending = PendingTransaction::with_sender(transaction.clone(), mined.info.from);
             let mut inspector = self.build_replay_inspector(&mined.info);
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
@@ -2965,6 +2981,15 @@ impl<N: Network> Backend<N> {
     fn tempo_proof_states(&self) -> Option<Arc<RwLock<InMemoryBlockStates>>> {
         self.blockchain.storage.read().tempo.as_ref().map(|tempo| Arc::clone(&tempo.proof_states))
     }
+
+    /// Removes the in-memory and on-disk states of `removed_blocks`, including Tempo proof states.
+    fn remove_block_states(&self, removed_blocks: &[Block]) {
+        let removed_hashes: Vec<_> = removed_blocks.iter().map(|b| b.header.hash_slow()).collect();
+        self.states.write().remove_block_states(&removed_hashes);
+        if let Some(states) = self.tempo_proof_states() {
+            states.write().remove_block_states(&removed_hashes);
+        }
+    }
 }
 
 impl<N: Network> Backend<N>
@@ -3284,14 +3309,8 @@ impl Backend<FoundryNetwork> {
         token_address: Address,
         balance: U256,
     ) -> DatabaseResult<bool> {
-        self.with_tempo_storage(|| {
-            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
-                return Ok(false);
-            }
-
-            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
-            token.balances[address].write(balance).map_err(tempo_db_err)?;
-            Ok(true)
+        self.with_tip20_token(token_address, |token| {
+            token.balances[address].write(balance).map_err(tempo_db_err)
         })
         .await
     }
@@ -3304,14 +3323,8 @@ impl Backend<FoundryNetwork> {
         token_address: Address,
         amount: U256,
     ) -> DatabaseResult<bool> {
-        self.with_tempo_storage(|| {
-            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
-                return Ok(false);
-            }
-
-            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
-            token.allowances[owner][spender].write(amount).map_err(tempo_db_err)?;
-            Ok(true)
+        self.with_tip20_token(token_address, |token| {
+            token.allowances[owner][spender].write(amount).map_err(tempo_db_err)
         })
         .await
     }
@@ -3364,6 +3377,25 @@ impl Backend<FoundryNetwork> {
             error => tempo_db_err(error),
         })
     }
+
+    /// Runs `f` on the TIP-20 token at `token_address`, or returns `false` if no TIP-20 token is
+    /// deployed there (Tempo-only).
+    async fn with_tip20_token(
+        &self,
+        token_address: Address,
+        f: impl FnOnce(&mut TIP20Token) -> DatabaseResult<()>,
+    ) -> DatabaseResult<bool> {
+        self.with_tempo_storage(|| {
+            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
+                return Ok(false);
+            }
+
+            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
+            f(&mut token)?;
+            Ok(true)
+        })
+        .await
+    }
 }
 
 /// Returns the genesis environment Tempo precompiles are initialized in.
@@ -3388,19 +3420,16 @@ fn get_pool_transactions_nonce(
     pool_transactions: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
     address: Address,
 ) -> Option<u64> {
-    if let Some(highest_nonce) = pool_transactions
+    pool_transactions
         .iter()
         .filter(|tx| {
+            // Other nonce lanes provide their own markers and do not advance the account nonce.
             *tx.pending_transaction.sender() == address
-                && !tx.pending_transaction.transaction.as_ref().has_nonzero_tempo_nonce_key()
+                && tx.provides == [to_marker(tx.pending_transaction.nonce(), address)]
         })
         .map(|tx| tx.pending_transaction.nonce())
         .max()
-    {
-        let tx_count = highest_nonce.saturating_add(1);
-        return Some(tx_count);
-    }
-    None
+        .map(|highest_nonce| highest_nonce.saturating_add(1))
 }
 
 /// Replaces the cached hash of a [`Signed`] transaction, preserving the inner tx and signature.
@@ -3460,41 +3489,29 @@ pub(crate) fn transaction_build_with_block_hash(
 
     #[cfg(any(feature = "base", feature = "optimism"))]
     if let FoundryTxEnvelope::Deposit(deposit_tx) = eth_transaction.as_ref() {
-        let dep_tx = deposit_tx;
-
-        let ser = serde_json::to_value(dep_tx).expect("could not serialize TxDeposit");
-        let maybe_deposit_fields = OtherFields::try_from(ser);
-
-        match maybe_deposit_fields {
-            Ok(mut fields) => {
-                fields.remove("hash");
-                fields.remove("from");
-                // Add zeroed signature fields for backwards compatibility
-                // https://specs.optimism.io/protocol/deposits.html#the-deposited-transaction-type
-                fields.insert("v".to_string(), serde_json::to_value("0x0").unwrap());
-                fields.insert("r".to_string(), serde_json::to_value(B256::ZERO).unwrap());
-                fields.insert(String::from("s"), serde_json::to_value(B256::ZERO).unwrap());
-                fields.insert(String::from("nonce"), serde_json::to_value("0x0").unwrap());
-
-                let inner = UnknownTypedTransaction::new(AnyTxType(DEPOSIT_TX_TYPE_ID), fields);
-
-                let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
-                    hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
-                    inner,
-                });
-
-                return build_rpc_transaction(
-                    envelope,
-                    mined_from.unwrap_or(deposit_tx.from),
-                    block,
-                    info,
-                    None,
-                );
-            }
-            Err(_) => {
-                error!(target: "backend", "failed to serialize deposit transaction");
-            }
+        let ser = serde_json::to_value(deposit_tx).expect("could not serialize TxDeposit");
+        if let Ok(mut fields) = OtherFields::try_from(ser) {
+            fields.remove("hash");
+            fields.remove("from");
+            // Add zeroed signature fields for backwards compatibility
+            // https://specs.optimism.io/protocol/deposits.html#the-deposited-transaction-type
+            fields.insert("v".to_string(), serde_json::to_value("0x0").unwrap());
+            fields.insert("r".to_string(), serde_json::to_value(B256::ZERO).unwrap());
+            fields.insert(String::from("s"), serde_json::to_value(B256::ZERO).unwrap());
+            fields.insert(String::from("nonce"), serde_json::to_value("0x0").unwrap());
+            let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
+                hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
+                inner: UnknownTypedTransaction::new(AnyTxType(DEPOSIT_TX_TYPE_ID), fields),
+            });
+            return build_rpc_transaction(
+                envelope,
+                mined_from.unwrap_or(deposit_tx.from),
+                block,
+                info,
+                None,
+            );
         }
+        error!(target: "backend", "failed to serialize deposit transaction");
     }
 
     #[cfg(feature = "base")]
@@ -3549,24 +3566,15 @@ pub(crate) fn transaction_build_with_block_hash(
     if let FoundryTxEnvelope::Tempo(tempo_tx) = eth_transaction.as_ref() {
         let from = mined_from.unwrap_or_else(|| eth_transaction.recover().unwrap_or_default());
         let ser = serde_json::to_value(tempo_tx).expect("could not serialize Tempo transaction");
-        let maybe_tempo_fields = OtherFields::try_from(ser);
-
-        match maybe_tempo_fields {
-            Ok(mut fields) => {
-                fields.remove("hash");
-                let inner = UnknownTypedTransaction::new(AnyTxType(TEMPO_TX_TYPE_ID), fields);
-
-                let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
-                    hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
-                    inner,
-                });
-
-                return build_rpc_transaction(envelope, from, block, info, None);
-            }
-            Err(_) => {
-                error!(target: "backend", "failed to serialize tempo transaction");
-            }
+        if let Ok(mut fields) = OtherFields::try_from(ser) {
+            fields.remove("hash");
+            let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
+                hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
+                inner: UnknownTypedTransaction::new(AnyTxType(TEMPO_TX_TYPE_ID), fields),
+            });
+            return build_rpc_transaction(envelope, from, block, info, None);
         }
+        error!(target: "backend", "failed to serialize tempo transaction");
     }
 
     let from = mined_from.unwrap_or_else(|| eth_transaction.recover().unwrap_or_default());
@@ -3837,16 +3845,18 @@ fn genesis_header(
     genesis_number: u64,
 ) -> Header {
     let spec_id = *evm_env.spec_id();
+    let is_cancun = spec_id >= SpecId::CANCUN;
     Header {
         timestamp,
         base_fee_per_gas: base_fee,
         gas_limit: evm_env.block_env.gas_limit,
         beneficiary: evm_env.block_env.beneficiary,
         difficulty: evm_env.block_env.difficulty,
-        blob_gas_used: evm_env.block_env.blob_excess_gas_and_price.as_ref().map(|_| 0),
-        excess_blob_gas: evm_env.block_env.blob_excess_gas(),
+        blob_gas_used: (is_cancun && evm_env.block_env.blob_excess_gas_and_price.is_some())
+            .then_some(0),
+        excess_blob_gas: if is_cancun { evm_env.block_env.blob_excess_gas() } else { None },
         number: genesis_number,
-        parent_beacon_block_root: (spec_id >= SpecId::CANCUN).then_some(Default::default()),
+        parent_beacon_block_root: is_cancun.then_some(Default::default()),
         withdrawals_root: (spec_id >= SpecId::SHANGHAI).then_some(EMPTY_WITHDRAWALS),
         requests_hash: (spec_id >= SpecId::PRAGUE).then_some(EMPTY_REQUESTS_HASH),
         ..Default::default()

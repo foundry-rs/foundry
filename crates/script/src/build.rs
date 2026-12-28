@@ -18,8 +18,7 @@ use alloy_network::AnyNetwork;
 use alloy_primitives::{Address, B256, map::AddressHashSet};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
-use alloy_signer::Signer;
-use eyre::{ContextCompat, OptionExt, Result};
+use eyre::{ContextCompat, OptionExt, Result, WrapErr};
 use forge_script_sequence::ScriptSequence;
 use foundry_cheatcodes::{Wallets, script_struct_defs};
 use foundry_cli::{json::JsonMessage, opts::TempoOpts};
@@ -269,7 +268,7 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
             let contract = ContractInfo::from_str(&args.path)?;
             target_name = Some(contract.name.clone());
             if let Some(path) = contract.path {
-                canonicalize_path(path)?
+                canonicalize_path(&path).wrap_err_with(|| format!("could not resolve `{path}`"))?
             } else {
                 project.find_contract_path(contract.name.as_str())?
             }
@@ -789,9 +788,12 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
         .map_err(|e| eyre::eyre!("Failed to get available signers: {}", e))?;
     let config = tempo.configurable.config.as_deref().map(parse_config).transpose()?;
     // Broadcast also signs with the `--tempo.owner` keys.
-    let Ok(owners) = tempo.configurable.owner_signers().await else { return Ok(false) };
-    let keys =
-        signers.iter().copied().chain(owners.iter().map(Signer::address)).collect::<Vec<_>>();
+    let Ok(owners) = tempo.configurable.owner_keys().await else { return Ok(false) };
+    let keys = signers
+        .iter()
+        .copied()
+        .chain(owners.iter().map(|owner| owner.address()))
+        .collect::<Vec<_>>();
     let mut scopes = remaining.to_vec();
     scopes.sort_unstable_by_key(|scope| (scope.chain, scope.sender));
     scopes.dedup();

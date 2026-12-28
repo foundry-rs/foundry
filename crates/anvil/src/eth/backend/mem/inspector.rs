@@ -104,11 +104,6 @@ impl SimulationLogCollector {
         self.logs.push(SimulationLog { log, canonical });
     }
 
-    fn push_canonical_log(&mut self, log: Log, journal_log_count: usize) {
-        self.push_log(log, true);
-        self.journal_log_count = journal_log_count;
-    }
-
     fn sync_journal_logs(&mut self, logs: &[Log]) {
         self.journal_log_count = self.journal_log_count.min(logs.len());
         for log in &logs[self.journal_log_count..] {
@@ -235,7 +230,7 @@ impl AnvilInspector {
     /// This will log all `console.sol` logs
     pub fn print_logs(&self) {
         if let Some(collector) = &self.log_collector {
-            print_logs(&collector.logs);
+            TxOutput::ConsoleLogs(decode_console_logs(&collector.logs)).print();
         }
     }
 
@@ -375,8 +370,9 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
             collector.logs.push(log.clone());
         }
         if let Some(collector) = &mut self.simulation_logs {
+            collector.push_log(log.clone(), true);
             // The hook runs before the log is recorded.
-            collector.push_canonical_log(log.clone(), host.logs().len() + 1);
+            collector.journal_log_count = host.logs().len() + 1;
         }
     }
 
@@ -495,12 +491,5 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
         if let Some(collector) = &mut self.simulation_logs {
             collector.push_transfer(*contract, *target, *value);
         }
-    }
-}
-
-/// Prints all the logs
-pub fn print_logs(logs: &[Log]) {
-    for log in decode_console_logs(logs) {
-        tracing::info!(target: crate::logging::EVM_CONSOLE_LOG_TARGET, "{}", log);
     }
 }

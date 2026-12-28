@@ -93,11 +93,8 @@ fn push_frame(
     // beneficiary) is identified and `is_selfdestruct` holds. The transferred balance lives in
     // `SelfdestructTrace::transferred_value`, so the call `value` stays zero.
     let is_selfdestruct = frame.typ == "SELFDESTRUCT";
-    let status = if is_selfdestruct {
-        Some(InstrStop::SelfDestruct)
-    } else {
-        Some(status_from_frame(frame))
-    };
+    let status =
+        Some(if is_selfdestruct { InstrStop::SelfDestruct } else { status_from_frame(frame) });
 
     // `callTracer` reports an unclassified halt (invalid opcode, a provider-specific quirk) only in
     // the `error` string. When the frame failed but returned no data, surface that string (or the
@@ -190,16 +187,12 @@ fn push_frame(
 /// `revert_reason` text in the trace output, and the call is coloured by [`CallTrace::success`], so
 /// an imperfect status never hides a failure or the original error message.
 fn status_from_frame(frame: &CallFrame) -> InstrStop {
-    if frame.error.is_none() && frame.revert_reason.is_none() {
-        return InstrStop::Return;
-    }
-    if frame.revert_reason.is_some() {
-        return InstrStop::Revert;
-    }
     match frame.error.as_deref() {
+        _ if frame.revert_reason.is_some() => InstrStop::Revert,
+        None => InstrStop::Return,
         Some(err) if err.contains("out of gas") => InstrStop::OutOfGas,
         // "execution reverted" and any other unclassified halt render as a revert.
-        _ => InstrStop::Revert,
+        Some(_) => InstrStop::Revert,
     }
 }
 

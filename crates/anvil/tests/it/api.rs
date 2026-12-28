@@ -2,12 +2,11 @@
 
 use crate::{
     abi::{Multicall, SimpleStorage, VendingMachine},
-    utils::{connect_pubsub_with_wallet, http_provider, http_provider_with_signer},
+    utils::{
+        connect_pubsub_with_wallet, http_provider, http_provider_with_signer, zero_blob_sidecar,
+    },
 };
-use alloy_consensus::{
-    BlobTransactionSidecar, SidecarBuilder, SignableTransaction, SimpleCoder, Transaction,
-    TxEip1559,
-};
+use alloy_consensus::{SignableTransaction, Transaction, TxEip1559};
 use alloy_network::{
     AnyRpcHeader, EthereumWallet, ReceiptResponse, TransactionBuilder, TransactionBuilder4844,
     TxSignerSync,
@@ -33,30 +32,22 @@ use alloy_serde::WithOtherFields;
 use alloy_sol_types::SolCall;
 use alloy_trie::root::storage_root_unhashed;
 use anvil::{
-    CHAIN_ID, EthereumHardfork, NodeConfig, PrecompileFactory,
-    eth::api::CLIENT_VERSION,
+    CHAIN_ID, EthereumHardfork, NodeConfig, NodeHandle, PrecompileFactory,
+    eth::{
+        api::CLIENT_VERSION,
+        error::{BlockchainError, InvalidTransactionError},
+    },
     evm::{DynPrecompile, GasTracker, PrecompileId, PrecompileInput, PrecompileOutput},
     spawn,
 };
+use foundry_common::provider::RetryProviderWithSigner;
 use futures::join;
+use serde_json::json;
 use std::{
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 use tokio::sync::Notify;
-
-#[tokio::test(flavor = "multi_thread")]
-async fn can_get_block_number() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-
-    let block_num = api.block_number().unwrap();
-    assert_eq!(block_num, U256::ZERO);
-
-    let provider = handle.http_provider();
-
-    let num = provider.get_block_number().await.unwrap();
-    assert_eq!(num, block_num.to::<u64>());
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_block_transaction_count_is_none() {
@@ -98,16 +89,6 @@ async fn can_dev_get_balance() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn can_get_price() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let gas_price = provider.get_gas_price().await.unwrap();
-    assert!(gas_price > 0);
-    assert_eq!(gas_price, api.gas_price());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn can_get_base_fee() {
     let (api, handle) =
         spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::London.into()))).await;
@@ -141,37 +122,6 @@ async fn can_get_null_base_fee_before_london() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn can_get_accounts() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let accounts = provider.get_accounts().await.unwrap();
-    let dev_accounts: Vec<_> = handle.dev_accounts().collect();
-    assert_eq!(accounts.len(), dev_accounts.len());
-    for account in dev_accounts {
-        assert!(accounts.contains(&account), "Missing dev account {account}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn can_get_client_version() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let version = provider.get_client_version().await.unwrap();
-    assert_eq!(CLIENT_VERSION, version);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn can_get_chain_id() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, CHAIN_ID);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn can_modify_chain_id() {
     let (_api, handle) =
         spawn(NodeConfig::test().with_chain_id(Some(ChainId::from(777_u64)))).await;
@@ -185,35 +135,56 @@ async fn can_modify_chain_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn can_get_network_id() {
+async fn can_get_node_info() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
+    let block_num = api.block_number().unwrap();
+    assert_eq!(block_num, U256::ZERO);
+    assert_eq!(provider.get_block_number().await.unwrap(), block_num.to::<u64>());
+
+    let gas_price = provider.get_gas_price().await.unwrap();
+    assert!(gas_price > 0);
+    assert_eq!(gas_price, api.gas_price());
+
+    let accounts = provider.get_accounts().await.unwrap();
+    let dev_accounts: Vec<_> = handle.dev_accounts().collect();
+    assert_eq!(accounts.len(), dev_accounts.len());
+    for account in dev_accounts {
+        assert!(accounts.contains(&account), "Missing dev account {account}");
+    }
+
+    assert_eq!(CLIENT_VERSION, provider.get_client_version().await.unwrap());
+    assert_eq!(provider.get_chain_id().await.unwrap(), CHAIN_ID);
+
     let network_id = api.network_id().unwrap().unwrap();
     assert_eq!(network_id, CHAIN_ID.to_string());
+    assert_eq!(provider.get_net_version().await.unwrap(), CHAIN_ID);
 
-    let provider_network_id = provider.get_net_version().await.unwrap();
-    assert_eq!(provider_network_id, CHAIN_ID);
+    let peer_count = provider.raw_request::<_, String>("net_peerCount".into(), ()).await.unwrap();
+    assert_eq!(peer_count, "0x0");
+}
+
+/// Sends `value` from the first to the second dev account with a signing provider, waits for the
+/// receipt, and returns the provider.
+async fn send_transfer_with_signer(handle: &NodeHandle, value: U256) -> RetryProviderWithSigner {
+    let accounts: Vec<_> = handle.dev_wallets().collect();
+    let signer: EthereumWallet = accounts[0].clone().into();
+    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
+
+    let tx = TransactionRequest::default()
+        .with_from(accounts[0].address())
+        .with_to(accounts[1].address())
+        .with_value(value);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    provider
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_block_by_number() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-
-    let accounts: Vec<_> = handle.dev_wallets().collect();
-    let signer: EthereumWallet = accounts[0].clone().into();
-    let from = accounts[0].address();
-    let to = accounts[1].address();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
     let val = handle.genesis_balance().checked_div(U256::from(2)).unwrap();
-
-    // send a dummy transaction
-    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(val);
-    let tx = WithOtherFields::new(tx);
-
-    provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
+    let provider = send_transfer_with_signer(&handle, val).await;
 
     let block = provider.get_block(BlockId::number(1)).full().await.unwrap().unwrap();
     assert_eq!(block.transactions.len(), 1);
@@ -225,16 +196,7 @@ async fn can_get_block_by_number() {
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_header_by_number() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-
-    let accounts: Vec<_> = handle.dev_wallets().collect();
-    let signer: EthereumWallet = accounts[0].clone().into();
-    let from = accounts[0].address();
-    let to = accounts[1].address();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
-    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
-    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    let provider = send_transfer_with_signer(&handle, U256::ONE).await;
 
     let block = provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
     let header: Option<AnyRpcHeader> =
@@ -262,16 +224,7 @@ async fn can_get_header_by_number() {
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_header_by_hash() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-
-    let accounts: Vec<_> = handle.dev_wallets().collect();
-    let signer: EthereumWallet = accounts[0].clone().into();
-    let from = accounts[0].address();
-    let to = accounts[1].address();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
-    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
-    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    let provider = send_transfer_with_signer(&handle, U256::ONE).await;
 
     let block = provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
     let header: Option<AnyRpcHeader> =
@@ -433,41 +386,6 @@ async fn can_get_pending_created_account_on_fork() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rejects_estimate_gas_with_undersized_max_fee_per_gas() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let signer: EthereumWallet = wallet.clone().into();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
-    api.anvil_set_auto_mine(true).await.unwrap();
-
-    let init_value = "toto".to_string();
-
-    let simple_storage_contract =
-        SimpleStorage::deploy(&provider, init_value.clone()).await.unwrap();
-
-    let undersized_max_fee_per_gas = 1;
-
-    let latest_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-    let latest_block_base_fee_per_gas = latest_block.header.base_fee_per_gas.unwrap();
-
-    assert!(undersized_max_fee_per_gas < latest_block_base_fee_per_gas);
-
-    let err = simple_storage_contract
-        .setValue("new_value".to_string())
-        .max_fee_per_gas(undersized_max_fee_per_gas.into())
-        .from(wallet.address())
-        .estimate_gas()
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "server returned an error response: error code -32003: max fee per gas less than block base fee"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn can_call_on_pending_block() {
     let (api, handle) = spawn(NodeConfig::test()).await;
 
@@ -543,37 +461,45 @@ async fn can_call_on_pending_block() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rejects_call_with_undersized_max_fee_per_gas() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let signer: EthereumWallet = wallet.clone().into();
+async fn rejects_estimate_gas_and_call_with_undersized_max_fee_per_gas() {
+    for estimate in [true, false] {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        let wallet = handle.dev_wallets().next().unwrap();
+        let signer: EthereumWallet = wallet.clone().into();
+        let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
 
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
+        api.anvil_set_auto_mine(true).await.unwrap();
 
-    api.anvil_set_auto_mine(true).await.unwrap();
+        let simple_storage_contract =
+            SimpleStorage::deploy(&provider, "toto".to_string()).await.unwrap();
 
-    let init_value = "toto".to_string();
+        let undersized_max_fee_per_gas = 1;
+        let latest_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        assert!(undersized_max_fee_per_gas < latest_block.header.base_fee_per_gas.unwrap());
 
-    let simple_storage_contract =
-        SimpleStorage::deploy(&provider, init_value.clone()).await.unwrap();
-
-    let latest_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-    let latest_block_base_fee_per_gas = latest_block.header.base_fee_per_gas.unwrap();
-    let undersized_max_fee_per_gas = 1;
-
-    assert!(undersized_max_fee_per_gas < latest_block_base_fee_per_gas);
-
-    let err = simple_storage_contract
-        .lastSender()
-        .max_fee_per_gas(undersized_max_fee_per_gas.into())
-        .from(wallet.address())
-        .call()
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "server returned an error response: error code -32003: max fee per gas less than block base fee"
-    );
+        let err = if estimate {
+            simple_storage_contract
+                .setValue("new_value".to_string())
+                .max_fee_per_gas(undersized_max_fee_per_gas.into())
+                .from(wallet.address())
+                .estimate_gas()
+                .await
+                .unwrap_err()
+        } else {
+            simple_storage_contract
+                .lastSender()
+                .max_fee_per_gas(undersized_max_fee_per_gas.into())
+                .from(wallet.address())
+                .call()
+                .await
+                .unwrap_err()
+        };
+        assert_eq!(
+            err.to_string(),
+            "server returned an error response: error code -32003: max fee per gas less than block base fee",
+            "estimate: {estimate}"
+        );
+    }
 }
 
 // Halts and invalid state overrides are reported with their messages and error codes.
@@ -1011,6 +937,63 @@ async fn can_call_bundle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn call_bundle_uses_next_block_base_fee() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_base_fee(Some(1_000))
+            .with_gas_limit(Some(84_000))
+            .with_no_mining(true),
+    )
+    .await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    let bundle = |max_fee_per_gas| {
+        let mut tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            gas_limit: 21_000,
+            max_fee_per_gas,
+            max_priority_fee_per_gas: 100,
+            to: wallet.address().into(),
+            ..Default::default()
+        };
+        let signature = wallet.sign_transaction_sync(&mut tx).unwrap();
+        EthCallBundle::from_2718([tx.into_signed(signature)]).with_block_number(2)
+    };
+
+    // Empty block 1 lowers the base fee from 1,000 to 875, leaving a tip of 25.
+    api.mine_one().await.unwrap();
+    let result = api.call_bundle(bundle(900)).await.unwrap();
+    assert_eq!(result.gas_fees, U256::from(25 * 21_000));
+
+    // A different target height still builds on the same state block.
+    assert_eq!(api.call_bundle(bundle(900).with_block_number(3)).await.unwrap(), result);
+
+    // A configured next fee takes precedence over the normal decrease.
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(1_100)).await.unwrap();
+    assert!(matches!(
+        api.call_bundle(bundle(1_050)).await,
+        Err(BlockchainError::InvalidTransaction(InvalidTransactionError::FeeCapTooLow))
+    ));
+    assert_eq!(api.call_bundle(bundle(900).with_base_fee(875)).await.unwrap(), result);
+
+    // Pending block 2 uses 21,000 of 84,000 gas, lowering its child's fee from 1,100 to 1,032.
+    let sender = handle.dev_accounts().nth(1).unwrap();
+    let tx = TransactionRequest::default().from(sender).to(wallet.address()).gas_limit(21_000);
+    api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let pending =
+        bundle(1_050).with_block_number(3).with_state_block_number(BlockNumberOrTag::Pending);
+    let response = api.call_bundle(pending.clone()).await.unwrap();
+    assert_eq!(response.state_block_number, 2);
+    assert_eq!(response.gas_fees, U256::from(18 * 21_000));
+    let overridden = api.call_bundle(pending.with_base_fee(1_000)).await.unwrap();
+    assert_eq!(overridden.gas_fees, U256::from(50 * 21_000));
+
+    // Replay block 2 after the head has moved past it.
+    api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+    let replay = api.call_bundle(bundle(1_125).with_state_block_number(1)).await.unwrap();
+    assert_eq!(replay.gas_fees, U256::from(25 * 21_000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn can_mine_while_mining() {
     let (api, _) = spawn(NodeConfig::test()).await;
 
@@ -1260,21 +1243,44 @@ async fn can_debug_free_os_memory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fill_transaction_fills_chain_id() {
+async fn test_fill_transaction_fills_missing_fields() {
     let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let from = wallet.address();
+    let from = handle.dev_wallets().next().unwrap().address();
+    let fill = async |tx_req: TransactionRequest| {
+        api.fill_transaction(WithOtherFields::new(
+            tx_req.with_from(from).with_to(Address::random()),
+        ))
+        .await
+        .unwrap()
+        .tx
+    };
 
-    let tx_req = TransactionRequest::default()
-        .with_from(from)
-        .with_to(Address::random())
-        .with_gas_limit(21_000);
+    let filled = fill(TransactionRequest::default().with_gas_limit(21_000)).await;
+    assert_eq!(filled.chain_id(), Some(CHAIN_ID), "chain id");
 
-    let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
+    let provided_nonce = 100u64;
+    let provided_gas_limit = 50_000u64;
+    let filled = fill(
+        TransactionRequest::default()
+            .with_value(U256::from(1000))
+            .with_nonce(provided_nonce)
+            .with_gas_limit(provided_gas_limit),
+    )
+    .await;
+    assert_eq!(filled.nonce(), provided_nonce, "provided fields");
+    assert_eq!(filled.gas_limit(), provided_gas_limit, "provided fields");
 
-    // Should fill with the chain id from provider
-    assert!(filled.tx.chain_id().is_some());
-    assert_eq!(filled.tx.chain_id().unwrap(), CHAIN_ID);
+    let filled = fill(TransactionRequest::default()).await;
+    assert!(filled.is_eip1559(), "all missing fields");
+    assert!(filled.gas_limit() > 0, "all missing fields");
+    assert!(filled.max_fee_per_gas() > 0, "all missing fields");
+    assert!(filled.max_priority_fee_per_gas().is_some(), "all missing fields");
+
+    let tx_req = TransactionRequest { transaction_type: Some(2), ..Default::default() };
+    assert!(
+        fill(tx_req).await.max_fee_per_blob_gas().is_none(),
+        "max_fee_per_blob_gas should not be set for non-blob tx"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1306,60 +1312,15 @@ async fn test_fill_transaction_fills_nonce() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fill_transaction_preserves_provided_fields() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let from = wallet.address();
-
-    let provided_nonce = 100u64;
-    let provided_gas_limit = 50_000u64;
-
-    let tx_req = TransactionRequest::default()
-        .with_from(from)
-        .with_to(Address::random())
-        .with_value(U256::from(1000))
-        .with_nonce(provided_nonce)
-        .with_gas_limit(provided_gas_limit);
-
-    let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
-
-    // Should preserve the provided nonce and gas limit
-    assert_eq!(filled.tx.nonce(), provided_nonce);
-    assert_eq!(filled.tx.gas_limit(), provided_gas_limit);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_fill_transaction_fills_all_missing_fields() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let from = wallet.address();
-
-    // Create a simple transfer transaction with minimal fields
-    let tx_req = TransactionRequest::default().with_from(from).with_to(Address::random());
-
-    let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
-
-    // Should fill all required fields and be EIP-1559
-    assert!(filled.tx.is_eip1559());
-    assert!(filled.tx.gas_limit() > 0);
-    assert!(filled.tx.max_fee_per_gas() > 0);
-    assert!(filled.tx.max_priority_fee_per_gas().is_some());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_fill_transaction_eip4844_blob_fee() {
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
     let (api, handle) = spawn(node_config).await;
     let wallet = handle.dev_wallets().next().unwrap();
     let from = wallet.address();
 
-    let mut builder = SidecarBuilder::<SimpleCoder>::new();
-    builder.ingest(b"dummy blob");
-    let sidecar: BlobTransactionSidecar = builder.build().unwrap();
-
     // EIP-4844 blob transaction with sidecar but no blob fee
     let mut tx_req = TransactionRequest::default().with_from(from).with_to(Address::random());
-    tx_req.sidecar = Some(sidecar.into());
+    tx_req.sidecar = Some(zero_blob_sidecar(1).into());
     tx_req.transaction_type = Some(3); // EIP-4844
 
     let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
@@ -1381,16 +1342,12 @@ async fn test_fill_transaction_eip4844_preserves_blob_fee() {
 
     let provided_blob_fee = 5_000_000u128;
 
-    let mut builder = SidecarBuilder::<SimpleCoder>::new();
-    builder.ingest(b"dummy blob");
-    let sidecar: BlobTransactionSidecar = builder.build().unwrap();
-
     // EIP-4844 blob transaction with blob fee already set
     let mut tx_req = TransactionRequest::default()
         .with_from(from)
         .with_to(Address::random())
         .with_max_fee_per_blob_gas(provided_blob_fee);
-    tx_req.sidecar = Some(sidecar.into());
+    tx_req.sidecar = Some(zero_blob_sidecar(1).into());
     tx_req.transaction_type = Some(3); // EIP-4844
 
     let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
@@ -1400,25 +1357,6 @@ async fn test_fill_transaction_eip4844_preserves_blob_fee() {
         filled.tx.max_fee_per_blob_gas(),
         Some(provided_blob_fee),
         "should preserve provided max_fee_per_blob_gas"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_fill_transaction_non_blob_tx_no_blob_fee() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let from = wallet.address();
-
-    // EIP-1559 transaction without blob fields
-    let mut tx_req = TransactionRequest::default().with_from(from).with_to(Address::random());
-    tx_req.transaction_type = Some(2); // EIP-1559
-
-    let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
-
-    // Non-blob transaction should NOT have blob fee filled
-    assert!(
-        filled.tx.max_fee_per_blob_gas().is_none(),
-        "max_fee_per_blob_gas should not be set for non-blob tx"
     );
 }
 
@@ -1564,38 +1502,70 @@ impl PrecompileFactory for GatePrecompile {
     }
 }
 
-// A long `eth_call` must not hold up requests on other connections while it runs.
+// A long call must not hold up requests on other connections while it runs.
 #[test]
 fn long_call_does_not_block_other_requests() {
-    let entered = Arc::new(Notify::new());
-    let (release, release_rx) = mpsc::channel::<()>();
-    let gate =
-        GatePrecompile { entered: Arc::clone(&entered), release: Arc::new(Mutex::new(release_rx)) };
-    // With a single worker, a call that runs on it stalls the node's I/O until it returns.
-    let node_rt =
-        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let (_api, handle) = node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
+    let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
+    let mut tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        gas_limit: 21_000,
+        max_fee_per_gas: 20_000_000_000,
+        to: GATE_PRECOMPILE.into(),
+        ..Default::default()
+    };
+    let signature = NodeConfig::test().signer_accounts[0].sign_transaction_sync(&mut tx).unwrap();
+    let mut raw_tx = Vec::new();
+    tx.into_signed(signature).eip2718_encode(&mut raw_tx);
+    let requests = [
+        ("eth_call", json!([call, "latest"])),
+        ("eth_createAccessList", json!([call, "latest"])),
+        ("debug_traceCall", json!([call, "latest"])),
+        ("trace_call", json!([call, ["trace"], "latest"])),
+        ("trace_callMany", json!([[[call, ["trace"]]], "latest"])),
+        ("trace_rawTransaction", json!([Bytes::from(raw_tx), ["trace"], "latest"])),
+    ];
+    let rt = tokio::runtime::Runtime::new().unwrap();
 
-    let (chain_id, call) = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let provider = handle.http_provider();
-        let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
-        let call =
-            tokio::spawn(async move { provider.call(call.into()).block(BlockId::latest()).await });
+    for (method, params) in requests {
+        let entered = Arc::new(Notify::new());
+        let (release, release_rx) = mpsc::channel::<()>();
+        let gate = GatePrecompile {
+            entered: Arc::clone(&entered),
+            release: Arc::new(Mutex::new(release_rx)),
+        };
+        // With a single worker, a call that runs on it stalls the node's I/O until it returns.
+        let node_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, handle) =
+            node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
 
-        tokio::time::timeout(Duration::from_secs(10), entered.notified())
-            .await
-            .expect("eth_call did not reach the EVM");
-        let chain_id =
-            tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
-                .await;
-        // Dropping the sender releases this and any later entry, also when the test panics.
-        drop(release);
-        (chain_id, tokio::time::timeout(Duration::from_secs(10), call).await)
-    });
+        let (chain_id, response) = rt.block_on(async {
+            let provider = handle.http_provider();
+            let response = tokio::spawn(async move {
+                provider.raw_request::<_, serde_json::Value>(method.into(), params).await
+            });
 
-    chain_id.expect("eth_chainId waited for the eth_call").unwrap();
-    assert_eq!(
-        call.expect("eth_call did not return after release").unwrap().unwrap(),
-        Bytes::new()
-    );
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{method} did not reach the EVM"));
+            let chain_id =
+                tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
+                    .await;
+            // Dropping the sender releases this and any later entry, also when the test panics.
+            drop(release);
+            (chain_id, tokio::time::timeout(Duration::from_secs(10), response).await)
+        });
+
+        chain_id.unwrap_or_else(|_| panic!("eth_chainId waited for the {method}")).unwrap();
+        let response = response
+            .unwrap_or_else(|_| panic!("{method} did not return after release"))
+            .unwrap()
+            .unwrap();
+        if method == "eth_call" {
+            assert_eq!(response, "0x");
+        }
+    }
 }

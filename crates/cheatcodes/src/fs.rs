@@ -72,44 +72,37 @@ fn parse_artifact_path(path: &str) -> std::result::Result<ParsedArtifactPath<'_>
     let mut version = None;
     let mut profile = None;
 
+    let is_version = |part: &str| part.contains('.') || Version::parse(part).is_ok();
+    let mut version_or_profile = None;
+
     let path_or_name = parts.next().unwrap();
     let path_or_name = &path[..drive_prefix_len + path_or_name.len()];
     if path_or_name.contains('.') {
         file = Some(PathBuf::from(path_or_name));
         if let Some(name_or_version_or_profile) = parts.next() {
-            if name_or_version_or_profile.contains('.')
-                || Version::parse(name_or_version_or_profile).is_ok()
-            {
+            if is_version(name_or_version_or_profile) {
                 version = Some(name_or_version_or_profile);
             } else {
                 contract_name = Some(name_or_version_or_profile);
-                if let Some(version_or_profile) = parts.next() {
-                    if version_or_profile.contains('.')
-                        || Version::parse(version_or_profile).is_ok()
-                    {
-                        version = Some(version_or_profile);
-                    } else {
-                        profile = Some(version_or_profile);
-                    }
-                }
+                version_or_profile = parts.next();
             }
         }
     } else {
         contract_name = Some(path_or_name);
-        if let Some(version_or_profile) = parts.next() {
-            if version_or_profile.contains('.') || Version::parse(version_or_profile).is_ok() {
-                version = Some(version_or_profile);
-            } else {
-                profile = Some(version_or_profile);
-            }
+        version_or_profile = parts.next();
+    }
+    if let Some(version_or_profile) = version_or_profile {
+        if is_version(version_or_profile) {
+            version = Some(version_or_profile);
+        } else {
+            profile = Some(version_or_profile);
         }
     }
 
-    let version = if let Some(version) = version {
-        Some(Version::parse(version).map_err(|e| format!("failed parsing version: {e}"))?)
-    } else {
-        None
-    };
+    let version = version
+        .map(Version::parse)
+        .transpose()
+        .map_err(|e| format!("failed parsing version: {e}"))?;
 
     Ok(ParsedArtifactPath { file, contract_name, version, profile })
 }
@@ -209,8 +202,7 @@ impl Cheatcode for copyFileCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { from, to } = self;
         let from = state.config.ensure_path_allowed(from, FsAccessKind::Read)?;
-        let to = state.config.ensure_path_allowed(to, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&to)?;
+        let to = state.config.ensure_path_writable(to)?;
 
         let n = fs::copy(from, to)?;
         Ok(n.abi_encode())
@@ -302,8 +294,7 @@ impl Cheatcode for readLinkCall {
 impl Cheatcode for removeDirCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path, recursive } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_path_writable(path)?;
         if *recursive { fs::remove_dir_all(path) } else { fs::remove_dir(path) }?;
         Ok(Default::default())
     }
@@ -312,8 +303,7 @@ impl Cheatcode for removeDirCall {
 impl Cheatcode for removeFileCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_path_writable(path)?;
 
         // also remove from the set if opened previously
         state.test_context.opened_read_files.remove(&path);
@@ -343,8 +333,7 @@ impl Cheatcode for writeFileBinaryCall {
 impl Cheatcode for writeLineCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path, data: line } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_path_writable(path)?;
 
         if state.fs_commit {
             fs::locked_write_line(path, line)?;
@@ -600,12 +589,8 @@ fn deploy_code<FEN: FoundryEvmNetwork>(
     }
 
     if let Some(changes) = prank_changes {
-        if let Some(new_origin) = changes.origin {
-            ccx.state.set_origin(ccx.evm.tx_env().origin, new_origin);
-        }
-        if let Some(used) = changes.used {
-            ccx.state.pranks.insert(depth, used);
-        }
+        let tx_origin = ccx.evm.tx_env().origin;
+        ccx.state.apply_prank_origin_and_use(depth, tx_origin, &changes);
     }
 
     let input = Bytes::from(bytecode);
@@ -743,9 +728,7 @@ fn get_artifact_source<'a>(state: &'a CheatcodesCore, path: &str) -> Result<Arti
 
     let parsed = match parse_artifact_path(path) {
         Ok(parsed) => parsed,
-        Err(_) if exact_identifier.is_some() => {
-            ParsedArtifactPath { file: None, contract_name: None, version: None, profile: None }
-        }
+        Err(_) if exact_identifier.is_some() => ParsedArtifactPath::default(),
         Err(error) => return Err(fmt_err!("failed to parse artifact path: {error}")),
     };
     let ParsedArtifactPath { file, contract_name, version, profile } = parsed;
@@ -772,7 +755,7 @@ fn get_artifact_source<'a>(state: &'a CheatcodesCore, path: &str) -> Result<Arti
                     {
                         return false;
                     }
-                    if let Some(ref version) = version
+                    if let Some(version) = &version
                         && (id.version.minor != version.minor
                             || id.version.major != version.major
                             || id.version.patch != version.patch)
@@ -875,12 +858,12 @@ fn read_artifact_file(state: &CheatcodesCore, path: &Path) -> Result<String> {
 
 /// Returns the bytecode from a JSON artifact file.
 ///
-/// See [`get_artifact_source`] for the supported path formats.
+/// See `get_artifact_source` for the supported path formats.
 ///
 /// This function is safe to use with contracts that have library dependencies.
 /// `alloy_json_abi::ContractObject` validates bytecode during JSON parsing and will
 /// reject artifacts with unlinked library placeholders.
-fn get_artifact_code(state: &CheatcodesCore, path: &str, deployed: bool) -> Result<Bytes> {
+pub fn get_artifact_code(state: &CheatcodesCore, path: &str, deployed: bool) -> Result<Bytes> {
     let maybe_bytecode = match get_artifact_source(state, path)? {
         ArtifactSource::InMemory(data) => {
             if deployed { data.deployed_bytecode() } else { data.bytecode() }.cloned()
@@ -969,9 +952,7 @@ impl Cheatcode for promptUintCall {
 }
 
 pub(super) fn write_file(state: &CheatcodesCore, path: &Path, contents: &[u8]) -> Result {
-    let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-    // write access to foundry.toml is not allowed
-    state.config.ensure_not_foundry_toml(&path)?;
+    let path = state.config.ensure_path_writable(path)?;
 
     if state.fs_commit {
         fs::locked_write(path, contents)?;
@@ -1101,7 +1082,7 @@ impl Cheatcode for getBroadcastCall {
             contractName,
             *chainId,
             &state.config.broadcast,
-            vec![map_broadcast_tx_type(*txType)],
+            vec![map_broadcast_tx_type(*txType)?],
         )?;
 
         Ok(latest_broadcast.abi_encode())
@@ -1113,19 +1094,9 @@ impl Cheatcode for getBroadcasts_0Call {
         let Self { contractName, chainId, txType } = self;
 
         let reader = BroadcastReader::new(contractName.clone(), *chainId, &state.config.broadcast)?
-            .with_tx_type(map_broadcast_tx_type(*txType));
+            .with_tx_type(map_broadcast_tx_type(*txType)?);
 
-        let broadcasts = reader.read::<AnyNetwork>()?;
-
-        let summaries = broadcasts
-            .into_iter()
-            .flat_map(|broadcast| {
-                let results = reader.into_tx_receipts(broadcast);
-                parse_broadcast_results(results)
-            })
-            .collect::<Vec<_>>();
-
-        Ok(summaries.abi_encode())
+        Ok(broadcast_summaries(&reader)?.abi_encode())
     }
 }
 
@@ -1135,48 +1106,21 @@ impl Cheatcode for getBroadcasts_1Call {
 
         let reader = BroadcastReader::new(contractName.clone(), *chainId, &state.config.broadcast)?;
 
-        let broadcasts = reader.read::<AnyNetwork>()?;
-
-        let summaries = broadcasts
-            .into_iter()
-            .flat_map(|broadcast| {
-                let results = reader.into_tx_receipts(broadcast);
-                parse_broadcast_results(results)
-            })
-            .collect::<Vec<_>>();
-
-        Ok(summaries.abi_encode())
+        Ok(broadcast_summaries(&reader)?.abi_encode())
     }
 }
 
 impl Cheatcode for getDeployment_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { contractName } = self;
-        let chain_id = ccx.chain_id();
-
-        let latest_broadcast = latest_broadcast::<AnyNetwork>(
-            contractName,
-            chain_id,
-            &ccx.state.core.config.broadcast,
-            vec![CallKind::Create, CallKind::Create2],
-        )?;
-
-        Ok(latest_broadcast.contractAddress.abi_encode())
+        latest_deployment(contractName, ccx.chain_id(), &ccx.state.core.config.broadcast)
     }
 }
 
 impl Cheatcode for getDeployment_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { contractName, chainId } = self;
-
-        let latest_broadcast = latest_broadcast::<AnyNetwork>(
-            contractName,
-            *chainId,
-            &state.config.broadcast,
-            vec![CallKind::Create, CallKind::Create2],
-        )?;
-
-        Ok(latest_broadcast.contractAddress.abi_encode())
+        latest_deployment(contractName, *chainId, &state.config.broadcast)
     }
 }
 
@@ -1188,19 +1132,10 @@ impl Cheatcode for getDeploymentsCall {
             .with_tx_type(CallKind::Create)
             .with_tx_type(CallKind::Create2);
 
-        let broadcasts = reader.read::<AnyNetwork>()?;
-
-        let summaries = broadcasts
+        let deployed_addresses = broadcast_summaries(&reader)?
             .into_iter()
-            .flat_map(|broadcast| {
-                let results = reader.into_tx_receipts(broadcast);
-                parse_broadcast_results(results)
-            })
+            .map(|summary| summary.contractAddress)
             .collect::<Vec<_>>();
-
-        let deployed_addresses =
-            summaries.into_iter().map(|summary| summary.contractAddress).collect::<Vec<_>>();
-
         Ok(deployed_addresses.abi_encode())
     }
 }
@@ -1223,33 +1158,52 @@ impl Cheatcode for getDeploymentByLabel_1Call {
     }
 }
 
-fn map_broadcast_tx_type(tx_type: BroadcastTxType) -> CallKind {
-    match tx_type {
+fn map_broadcast_tx_type(tx_type: BroadcastTxType) -> Result<CallKind> {
+    Ok(match tx_type {
         BroadcastTxType::Call => CallKind::Call,
         BroadcastTxType::Create => CallKind::Create,
         BroadcastTxType::Create2 => CallKind::Create2,
-        _ => unreachable!("invalid tx type"),
-    }
+        _ => bail!("invalid tx type"),
+    })
 }
 
 fn parse_broadcast_results<N: Network>(
     results: Vec<(TransactionWithMetadata<N>, N::ReceiptResponse)>,
-) -> Vec<BroadcastTxSummary> {
+) -> Result<Vec<BroadcastTxSummary>> {
     results
         .into_iter()
-        .map(|(tx, receipt)| BroadcastTxSummary {
-            txHash: receipt.transaction_hash(),
-            blockNumber: receipt.block_number().unwrap_or_default(),
-            txType: match tx.call_kind {
-                CallKind::Call => BroadcastTxType::Call,
-                CallKind::Create => BroadcastTxType::Create,
-                CallKind::Create2 => BroadcastTxType::Create2,
-                _ => unreachable!("invalid tx type"),
-            },
-            contractAddress: tx.contract_address.unwrap_or_default(),
-            success: receipt.status(),
+        .map(|(tx, receipt)| {
+            Ok(BroadcastTxSummary {
+                txHash: receipt.transaction_hash(),
+                blockNumber: receipt.block_number().unwrap_or_default(),
+                txType: match tx.call_kind {
+                    CallKind::Call => BroadcastTxType::Call,
+                    CallKind::Create => BroadcastTxType::Create,
+                    CallKind::Create2 => BroadcastTxType::Create2,
+                    kind => bail!("unsupported broadcast transaction type {kind}"),
+                },
+                contractAddress: tx.contract_address.unwrap_or_default(),
+                success: receipt.status(),
+            })
         })
         .collect()
+}
+
+/// Reads the broadcasts `reader` selects and returns their transaction summaries.
+fn broadcast_summaries(reader: &BroadcastReader) -> Result<Vec<BroadcastTxSummary>> {
+    Ok(reader
+        .read::<AnyNetwork>()?
+        .into_iter()
+        .map(|broadcast| parse_broadcast_results(reader.into_tx_receipts(broadcast)))
+        .collect::<Result<Vec<_>>>()?
+        .concat())
+}
+
+/// Returns the address of the latest deployment of `contract_name` on `chain_id`.
+fn latest_deployment(contract_name: &String, chain_id: u64, broadcast_path: &Path) -> Result {
+    let filters = vec![CallKind::Create, CallKind::Create2];
+    let latest = latest_broadcast::<AnyNetwork>(contract_name, chain_id, broadcast_path, filters)?;
+    Ok(latest.contractAddress.abi_encode())
 }
 
 fn latest_broadcast<N: Network>(
@@ -1268,15 +1222,10 @@ where
     }
 
     let broadcast = reader.read_latest::<N>()?;
-
-    let results = reader.into_tx_receipts(broadcast);
-
-    let summaries = parse_broadcast_results(results);
-
-    summaries
-        .first()
+    parse_broadcast_results(reader.into_tx_receipts(broadcast))?
+        .into_iter()
+        .next()
         .ok_or_else(|| fmt_err!("no deployment found for {contract_name} on chain {chain_id}"))
-        .cloned()
 }
 
 #[cfg(test)]
@@ -1284,6 +1233,7 @@ mod tests {
     use super::*;
     use crate::CheatsConfig;
     use alloy_primitives::{Bloom, address, b256};
+    use alloy_sol_types::SolCall;
     use foundry_common::ContractsByArtifact;
     use foundry_compilers::{
         ArtifactId,
@@ -1721,10 +1671,8 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn test_latest_broadcast_reads_tempo_sequences() {
-        let root = unique_temp_dir("tempo-broadcast");
-        let broadcast_path = root.join("broadcast");
+    /// Writes a `Counter` broadcast on chain 31337 with one transaction of `transaction_type`.
+    fn write_counter_broadcast(broadcast_path: &Path, transaction_type: &str) {
         let sequence_dir = broadcast_path.join("Counter.s.sol").join("31337");
         stdfs::create_dir_all(&sequence_dir).unwrap();
 
@@ -1737,7 +1685,7 @@ mod tests {
         let sequence = serde_json::json!({
             "transactions": [{
                 "hash": tx_hash,
-                "transactionType": "CREATE",
+                "transactionType": transaction_type,
                 "contractName": "Counter",
                 "contractAddress": contract_address,
                 "function": serde_json::Value::Null,
@@ -1788,6 +1736,13 @@ mod tests {
         });
 
         fs::write_json_file(&sequence_dir.join("run-1.json"), &sequence).unwrap();
+    }
+
+    #[test]
+    fn test_latest_broadcast_reads_tempo_sequences() {
+        let root = unique_temp_dir("tempo-broadcast");
+        let broadcast_path = root.join("broadcast");
+        write_counter_broadcast(&broadcast_path, "CREATE");
 
         let latest = latest_broadcast::<AnyNetwork>(
             &"Counter".to_owned(),
@@ -1805,6 +1760,35 @@ mod tests {
         assert!(matches!(latest.txType, BroadcastTxType::Create));
         assert_eq!(latest.contractAddress, address!("20c0000000000000000000000000000000000000"));
         assert!(latest.success);
+
+        stdfs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_broadcast_cheatcodes_reject_invalid_tx_type() {
+        let root = unique_temp_dir("invalid-tx-type");
+        let broadcast_path = root.join("broadcast");
+        write_counter_broadcast(&broadcast_path, "STATICCALL");
+        let mut cheats = CheatcodesCore::new(Arc::new(CheatsConfig {
+            broadcast: broadcast_path,
+            ..Default::default()
+        }));
+
+        // Cheatcode calldata is decoded without validation, so an out-of-range enum value
+        // reaches the cheatcode as `__Invalid`.
+        let params = ("Counter".to_owned(), 31337u64, U256::from(7)).abi_encode_params();
+        let get_broadcast = getBroadcastCall::abi_decode_raw(&params).unwrap();
+        assert!(matches!(get_broadcast.txType, BroadcastTxType::__Invalid));
+        let err = get_broadcast.apply_context(&mut cheats).unwrap_err();
+        assert_eq!(err.to_string(), "invalid tx type");
+        let get_broadcasts = getBroadcasts_0Call::abi_decode_raw(&params).unwrap();
+        let err = get_broadcasts.apply_context(&mut cheats).unwrap_err();
+        assert_eq!(err.to_string(), "invalid tx type");
+
+        // Without a type filter, a recorded call kind without a `BroadcastTxType` is an error.
+        let all = getBroadcasts_1Call { contractName: "Counter".to_owned(), chainId: 31337 };
+        let err = all.apply_context(&mut cheats).unwrap_err();
+        assert_eq!(err.to_string(), "unsupported broadcast transaction type STATICCALL");
 
         stdfs::remove_dir_all(root).unwrap();
     }

@@ -1863,3 +1863,27 @@ async fn keeps_malformed_delegation_code() {
     api.anvil_set_code(set, code.clone()).await.unwrap();
     assert_eq!(provider.get_code_at(set).await.unwrap(), code);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remining_after_rewind_preserves_pruned_history() {
+    for rollback in [false, true] {
+        let (api, _handle) = spawn(NodeConfig::test().set_pruned_history(Some(Some(3)))).await;
+        for _ in 0..3 {
+            if rollback {
+                api.mine_one().await.unwrap();
+                api.anvil_rollback(None).await.unwrap();
+            } else {
+                let snapshot = api.evm_snapshot().await.unwrap();
+                api.mine_one().await.unwrap();
+                assert!(api.evm_revert(snapshot).await.unwrap());
+            }
+        }
+
+        let address = Address::random();
+        api.anvil_set_balance(address, U256::ONE).await.unwrap();
+        api.mine_one().await.unwrap();
+        api.anvil_set_balance(address, U256::ZERO).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert_eq!(api.balance(address, Some(BlockId::number(0))).await.unwrap(), U256::ONE);
+    }
+}

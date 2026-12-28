@@ -36,6 +36,7 @@ use std::{
 pub(super) struct ConstructorContext {
     pub abi_coder_v2: bool,
     pub supports_create2: bool,
+    pub supports_free_functions: bool,
 }
 
 impl ConstructorContext {
@@ -449,13 +450,9 @@ impl<'gcx, 'src> BytecodeDependencyCollector<'gcx, 'src> {
         self.preserve_native_bytecode = previous;
     }
 
-    /// Records a source containing embedded code and all of its transitive imports.
-    fn collect_source_dependencies(&mut self, source_id: SourceId) {
-        if !self.visited_sources.insert(source_id) {
-            return;
-        }
-        let source = self.gcx.hir.source(source_id);
-        if let FileName::Real(path) = &source.file.name {
+    /// Records a source containing embedded code.
+    fn collect_source(&mut self, source_id: SourceId) {
+        if let FileName::Real(path) = &self.gcx.hir.source(source_id).file.name {
             let path = normalize_path(&self.root_dir.join(path));
             if path != self.source_path {
                 self.native_dependencies.insert(path);
@@ -463,7 +460,15 @@ impl<'gcx, 'src> BytecodeDependencyCollector<'gcx, 'src> {
         } else {
             self.has_unresolved_native_dependency = true;
         }
-        for &(_, imported_source) in source.imports {
+    }
+
+    /// Records a source containing embedded code and all of its transitive imports.
+    fn collect_source_dependencies(&mut self, source_id: SourceId) {
+        if !self.visited_sources.insert(source_id) {
+            return;
+        }
+        self.collect_source(source_id);
+        for &(_, imported_source) in self.gcx.hir.source(source_id).imports {
             self.collect_source_dependencies(imported_source);
         }
     }
@@ -719,7 +724,6 @@ impl<'gcx> Visit<'gcx> for BytecodeDependencyCollector<'gcx, '_> {
                     self.collect_dependency(dependency);
                     // Call options are copied into the replacement expression. Keep their
                     // bytecode references native so edits cannot overlap the outer replacement.
-                    self.visit_expr(call_expr)?;
                     if let Some(call_options) = named_args {
                         for arg in call_options.args {
                             self.collect_native_expr(&arg.value);
@@ -733,6 +737,7 @@ impl<'gcx> Visit<'gcx> for BytecodeDependencyCollector<'gcx, '_> {
                 }
             }
             ExprKind::Member(member_expr, ident) => {
+                let member_expr = member_expr.peel_parens();
                 // Solar does not resolve `Library.function` member expressions as functions. The
                 // internal library implementation is embedded in the caller, so classify the
                 // library source and its imports as native dependencies directly.
@@ -763,6 +768,16 @@ impl<'gcx> Visit<'gcx> for BytecodeDependencyCollector<'gcx, '_> {
                         referenced_contract: contract_id,
                         preserve_native: false,
                     });
+                }
+            }
+            ExprKind::New(ty) => {
+                // Direct calls are handled above. Any other use, such as `(new X).value(1)()`
+                // before Solidity 0.7, is not rewritten and embeds the contract. The cache already
+                // invalidates the source of X when an import changes the bytecode of X.
+                if let TypeKind::Custom(item_id) = ty.kind
+                    && let Some(contract_id) = item_id.as_contract()
+                {
+                    self.collect_source(self.gcx.hir.contract(contract_id).source);
                 }
             }
             _ => {}
@@ -1024,6 +1039,7 @@ fn import_alias(identifier: &str, local: &str) -> String {
 /// Checks constraints that disappear when `new` is replaced by a cheatcode call.
 /// The generated argument struct retains type checks, but not source ABI-coder restrictions.
 /// Keep parameterized ABI-coder-v1 calls native rather than duplicating Solc ABI validation.
+/// Also keep them native if the compiler lacks free functions, which encode the arguments.
 fn valid_constructor_call(
     gcx: Gcx<'_>,
     context: ConstructorContext,
@@ -1037,7 +1053,9 @@ fn valid_constructor_call(
     }
     let constructor = contract.ctor.map(|id| gcx.hir.function(id));
     let parameters = constructor.map_or(&[][..], |ctor| ctor.parameters);
-    if args.len() != parameters.len() || (!parameters.is_empty() && !context.abi_coder_v2) {
+    if args.len() != parameters.len()
+        || (!parameters.is_empty() && !(context.abi_coder_v2 && context.supports_free_functions))
+    {
         return false;
     }
     if let CallArgsKind::Named(args) = args.kind {

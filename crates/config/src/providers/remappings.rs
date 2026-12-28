@@ -5,11 +5,13 @@ use figment::{
     Error, Figment, Metadata, Profile, Provider,
     value::{Dict, Map},
 };
-use foundry_compilers::{
-    artifacts::remappings::{RelativeRemapping, Remapping, RemappingDiscovery},
-    resolver::parse::SolData,
-};
+use foundry_compilers::artifacts::remappings::{RelativeRemapping, Remapping, RemappingDiscovery};
 use rayon::prelude::*;
+use solar::parse::{
+    Cursor,
+    ast::{StrKind, token::Delimiter},
+    lexer::token::{RawLiteralKind, RawTokenKind},
+};
 use std::{
     borrow::Cow,
     cmp::Reverse,
@@ -930,8 +932,8 @@ fn libraries_imported_from_own_root(
             continue;
         }
         let Ok(source) = fs::read_to_string(&file) else { continue };
-        for import in SolData::parse(&source, &file).imports {
-            let import = import.data().path();
+        for import in import_paths(&source) {
+            let import = Path::new(import);
             let import_str = import.to_string_lossy();
             let resolved = if matches!(
                 import.components().next(),
@@ -976,6 +978,37 @@ fn libraries_imported_from_own_root(
         }
     }
     libraries
+}
+
+/// Returns the paths of the import statements in a Solidity source, without parsing it.
+///
+/// An import statement is an `import` keyword at the top level, at the start of the file or after
+/// a `;` or `}`. Its path is the first plain string literal before the statement's `;`.
+fn import_paths(source: &str) -> Vec<&str> {
+    let mut paths = Vec::new();
+    let (mut depth, mut item_start, mut in_import) = (0usize, true, false);
+    for (start, token) in Cursor::new(source).with_position() {
+        if token.kind.is_trivial() {
+            continue;
+        }
+        let text = &source[start..start + token.len as usize];
+        match token.kind {
+            RawTokenKind::Ident if text == "import" && item_start && depth == 0 => in_import = true,
+            RawTokenKind::Literal {
+                kind: RawLiteralKind::Str { kind: StrKind::Str, terminated },
+            } if in_import => {
+                paths.push(&text[1..text.len() - usize::from(terminated)]);
+                in_import = false;
+            }
+            RawTokenKind::OpenDelim(Delimiter::Brace) => depth += 1,
+            RawTokenKind::CloseDelim(Delimiter::Brace) => depth = depth.saturating_sub(1),
+            RawTokenKind::Semi => in_import = false,
+            _ => {}
+        }
+        item_start =
+            matches!(token.kind, RawTokenKind::Semi | RawTokenKind::CloseDelim(Delimiter::Brace));
+    }
+    paths
 }
 
 /// Sorts by descending context depth, then by context, preserving order within each context.
@@ -2390,5 +2423,32 @@ mod tests {
 
             Ok(())
         });
+    }
+
+    #[test]
+    fn import_paths_match_import_statements() {
+        for (source, paths) in [
+            (
+                "pragma solidity ^0.8.0; import {S} from \"shared/Types.sol\"; import \"src/H.sol\";",
+                &["shared/Types.sol", "src/H.sol"][..],
+            ),
+            (
+                "// import \"a.sol\";\n/*\nimport \"b.sol\";\n*/\nimport /* \"c\" */ \"d.sol\";",
+                &["d.sol"],
+            ),
+            (
+                "import {\n    A, // ; \"e\"\n    B\n} from './f.sol';\nstring s = \"import 'g.sol';\";",
+                &["./f.sol"],
+            ),
+            ("import\"h.sol\";import{X}from'i.sol';contract imported {}", &["h.sol", "i.sol"]),
+            ("// SPDX-License-Identifier: MIT\rimport \"j.sol\";", &["j.sol"]),
+            (
+                "pragma foo import \"k.sol\"; contract C { function f() { a.import(\"l.sol\"); \
+                 assembly { let import := \"m.sol\" } } } import \"n.sol\";",
+                &["n.sol"],
+            ),
+        ] {
+            assert_eq!(import_paths(source), paths, "{source}");
+        }
     }
 }

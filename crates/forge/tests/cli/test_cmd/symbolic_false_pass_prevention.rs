@@ -2,7 +2,7 @@ use super::symbolic_helpers::{
     assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_contract_json,
 };
 use anvil::{NodeConfig, spawn};
-use foundry_test_utils::{forgetest_init, str, util::OutputExt};
+use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 use serde_json::Value;
 
 #[forgetest_init]
@@ -145,9 +145,9 @@ contract SymbolicFalsePassPrevention is Test {
 ...
 Ran 18 tests for test/SymbolicFalsePassPrevention.t.sol:SymbolicFalsePassPrevention
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic blake2f precompile final flag not modeled] checkBlake2fFinalFlagFailsClosed(uint8) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bn254 precompile validity not modeled] checkBn254AddPrecompileFailsClosed(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bn254 precompile validity not modeled] checkBn254MulPrecompileFailsClosed(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bn254 precompile validity not modeled] checkBn254PairingPrecompileFailsClosed(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254AddPrecompileFailsClosed(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254MulPrecompileFailsClosed(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBn254PairingPrecompileFailsClosed(uint256) ([METRICS])
 [PASS] checkConcreteAddmodMulmodUseUnboundedIntermediate() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectSafeMemoryCall not modeled] checkExpectSafeMemoryCallFailsClosed() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectSafeMemory not modeled] checkExpectSafeMemoryFailsClosed() ([METRICS])
@@ -171,9 +171,10 @@ Suite result: FAILED. 1 passed; 17 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic KZG point-evaluation precompile"), "{stdout}");
 }
 
-// A merged ternary must keep both arms: each failing check below is only violated on one arm.
+// Merged branches, string arguments and a broadcast inherited from `setUp` share one run.
 #[forgetest_init]
-fn merged_ternary_keeps_both_arms(prj: _, cmd: _) {
+fn merged_branches_strings_and_setup_broadcast(prj: _, cmd: _) {
+    // A merged ternary must keep both arms: each failing check below is only violated on one arm.
     prj.add_test(
         "MergedTernary.t.sol",
         r#"
@@ -199,21 +200,7 @@ contract MergedTernary is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("MergedTernary")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 3 tests for test/MergedTernary.t.sol:MergedTernary
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTernaryFallthroughArm(bool,uint256,uint256) ([METRICS])
-[PASS] checkTernaryPicksAnArm(bool,uint256,uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTernaryTakenArm(bool,uint256,uint256) ([METRICS])
-...
-"#]]);
-}
-
-// Merged `&&` and `||` must keep the outcomes decided by either operand.
-#[forgetest_init]
-fn merged_short_circuit_keeps_both_arms(prj: _, cmd: _) {
+    // Merged `&&` and `||` must keep the outcomes decided by either operand.
     prj.add_test(
         "MergedShortCircuit.t.sol",
         r#"
@@ -265,10 +252,139 @@ contract MergedShortCircuit is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("MergedShortCircuit")))
+    // A read of an unwritten slot at a key chosen by a merged ternary must agree with a later read
+    // at an equal key, both in the test contract and under `setArbitraryStorage`, so these
+    // properties hold. Reads at different keys may still differ, which the negative control reports
+    // with a counterexample that replays. A key that is constant on one arm, or that the path pins
+    // once a merged condition is known, must still read zero from an unwritten slot of the test
+    // contract.
+    prj.add_test(
+        "MergedKeyReads.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ReadStore {
+    mapping(address => uint256) public values;
+}
+
+contract MergedKeyReads is Test {
+    mapping(address => uint256) values;
+    mapping(bool => uint256) flags;
+    ReadStore store;
+
+    function setUp() public {
+        store = new ReadStore();
+        vm.setArbitraryStorage(address(store));
+    }
+
+    function checkTernaryKeyReadThenRead(bool c, address a, address b) public view {
+        uint256 x = values[c ? a : b];
+        uint256 y = values[a];
+        assert(!c || x == y);
+    }
+
+    function checkArbitraryTernaryKeyReadThenRead(bool c, address a, address b) public view {
+        uint256 x = store.values(c ? a : b);
+        uint256 y = store.values(a);
+        assert(!c || x == y);
+    }
+
+    function checkArbitraryTernaryKeyReadsDiffer(bool c, address a, address b) public view {
+        uint256 x = store.values(c ? a : b);
+        uint256 y = store.values(a);
+        assert(c || x == y);
+    }
+
+    function checkConstantTernaryKeyReadsZero(uint256 x, address a) public view {
+        address key = x > 5 ? a : address(0x1234);
+        if (x <= 5) assert(values[key] == 0);
+    }
+
+    function checkConstantBoolKeyReadsZero(uint256 x, uint256 y) public view {
+        bool key = x > 5 ? true : y > 3;
+        if (x > 5) assert(flags[key] == 0);
+    }
+
+    function checkShortCircuitKeyReadsZero(uint256 s, uint256 t) public view {
+        bool key = s != 0 && s <= t;
+        if (s == 0) assert(flags[key] == 0);
+    }
+}
+"#,
+    );
+
+    // String arguments cover every well-formed UTF-8 string, as Forge generates them, and no other.
+    // `createString` returns arbitrary bytes.
+    prj.add_test(
+        "SymbolicUtf8Strings.t.sol",
+        r#"
+interface Svm {
+    function createString(uint256 len, string calldata name) external returns (string memory);
+}
+
+contract SymbolicUtf8Strings {
+    function checkCreateStringNonAscii() public {
+        string memory s = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createString(1, "s");
+        assert(uint8(bytes(s)[0]) < 0x80);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkNonAscii(string memory s) public pure {
+        assert(uint8(bytes(s)[0]) < 0x80);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [4] }
+    function checkWellFormed(string memory s) public pure {
+        bytes memory b = bytes(s);
+        // Invalid lead bytes, a lead without room for its continuation, a surrogate, and an
+        // overlong encoding.
+        assert(uint8(b[0]) != 0xc0 && uint8(b[0]) != 0xff);
+        assert(uint8(b[3]) < 0xc2 || uint8(b[3]) > 0xf4);
+        assert(uint8(b[0]) != 0xed || uint8(b[1]) < 0xa0);
+        assert(uint8(b[0]) != 0xe0 || uint8(b[1]) >= 0xa0);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkAssertionMessage(string memory s) public pure {
+        require(uint8(bytes(s)[0]) >= 0x80);
+        if (uint8(bytes(s)[0]) >= 0xd0) revert(string.concat("assertion failed: ", s));
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicSetUpBroadcast.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSetUpBroadcast is Test {
+    function setUp() public {
+        vm.startBroadcast(address(0xA11CE));
+    }
+
+    function who() external view returns (address) {
+        return msg.sender;
+    }
+
+    function checkCaller(uint256 x) public view {
+        assert(this.who() != address(0xA11CE));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract(
+        "^(MergedTernary|MergedShortCircuit|MergedKeyReads|SymbolicUtf8Strings|SymbolicSetUpBroadcast)$",
+    )))
     .failure()
-    .stdout_eq(str![[r#"
+    .stdout_eq(
+        str![[r#"
 ...
+Ran 3 tests for test/MergedTernary.t.sol:MergedTernary
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTernaryFallthroughArm(bool,uint256,uint256) ([METRICS])
+[PASS] checkTernaryPicksAnArm(bool,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTernaryTakenArm(bool,uint256,uint256) ([METRICS])
 Ran 6 tests for test/MergedShortCircuit.t.sol:MergedShortCircuit
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAndFirstOperandDecides(uint48,uint48) ([METRICS])
 [PASS] checkAndHolds(uint48,uint48) ([METRICS])
@@ -276,8 +392,23 @@ Ran 6 tests for test/MergedShortCircuit.t.sol:MergedShortCircuit
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOrFirstOperandDecides(uint256,uint256) ([METRICS])
 [PASS] checkOrHolds(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOrSecondOperandDecides(uint256,uint256) ([METRICS])
+Ran 6 tests for test/MergedKeyReads.t.sol:MergedKeyReads
+[PASS] checkArbitraryTernaryKeyReadThenRead(bool,address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkArbitraryTernaryKeyReadsDiffer(bool,address,address) ([METRICS])
+[PASS] checkConstantBoolKeyReadsZero(uint256,uint256) ([METRICS])
+[PASS] checkConstantTernaryKeyReadsZero(uint256,address) ([METRICS])
+[PASS] checkShortCircuitKeyReadsZero(uint256,uint256) ([METRICS])
+[PASS] checkTernaryKeyReadThenRead(bool,address,address) ([METRICS])
+Ran 4 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertionMessage(string) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateStringNonAscii() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
+[PASS] checkWellFormed(string) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic broadcast inherited from setUp] checkCaller(uint256) ([METRICS])
 ...
-"#]]);
+"#]]
+        .unordered(),
+    );
 }
 
 // A loop that merges a toggled flag on every iteration must stay exact and bounded: the merged flag
@@ -410,83 +541,6 @@ contract MergedTernaryKeys is Test {
     }
 }
 
-// A read of an unwritten slot at a key chosen by a merged ternary must agree with a later read at
-// an equal key, both in the test contract and under `setArbitraryStorage`, so these properties
-// hold. Reads at different keys may still differ, which the negative control reports with a
-// counterexample that replays. A key that is constant on one arm, or that the path pins once a
-// merged condition is known, must still read zero from an unwritten slot of the test contract.
-#[forgetest_init]
-fn merged_ternary_storage_key_reads_agree(prj: _, cmd: _) {
-    prj.add_test(
-        "MergedKeyReads.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract ReadStore {
-    mapping(address => uint256) public values;
-}
-
-contract MergedKeyReads is Test {
-    mapping(address => uint256) values;
-    mapping(bool => uint256) flags;
-    ReadStore store;
-
-    function setUp() public {
-        store = new ReadStore();
-        vm.setArbitraryStorage(address(store));
-    }
-
-    function checkTernaryKeyReadThenRead(bool c, address a, address b) public view {
-        uint256 x = values[c ? a : b];
-        uint256 y = values[a];
-        assert(!c || x == y);
-    }
-
-    function checkArbitraryTernaryKeyReadThenRead(bool c, address a, address b) public view {
-        uint256 x = store.values(c ? a : b);
-        uint256 y = store.values(a);
-        assert(!c || x == y);
-    }
-
-    function checkArbitraryTernaryKeyReadsDiffer(bool c, address a, address b) public view {
-        uint256 x = store.values(c ? a : b);
-        uint256 y = store.values(a);
-        assert(c || x == y);
-    }
-
-    function checkConstantTernaryKeyReadsZero(uint256 x, address a) public view {
-        address key = x > 5 ? a : address(0x1234);
-        if (x <= 5) assert(values[key] == 0);
-    }
-
-    function checkConstantBoolKeyReadsZero(uint256 x, uint256 y) public view {
-        bool key = x > 5 ? true : y > 3;
-        if (x > 5) assert(flags[key] == 0);
-    }
-
-    function checkShortCircuitKeyReadsZero(uint256 s, uint256 t) public view {
-        bool key = s != 0 && s <= t;
-        if (s == 0) assert(flags[key] == 0);
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(symbolic_contract("MergedKeyReads")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 6 tests for test/MergedKeyReads.t.sol:MergedKeyReads
-[PASS] checkArbitraryTernaryKeyReadThenRead(bool,address,address) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkArbitraryTernaryKeyReadsDiffer(bool,address,address) ([METRICS])
-[PASS] checkConstantBoolKeyReadsZero(uint256,uint256) ([METRICS])
-[PASS] checkConstantTernaryKeyReadsZero(uint256,address) ([METRICS])
-[PASS] checkShortCircuitKeyReadsZero(uint256,uint256) ([METRICS])
-[PASS] checkTernaryKeyReadThenRead(bool,address,address) ([METRICS])
-...
-"#]]);
-}
-
 // Every property in the corpus is false. Changes to simplification, normalization, witness search
 // and solving must keep finding a replayed counterexample for each of them, with and without the
 // optimizer.
@@ -536,61 +590,6 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
             );
         }
     }
-}
-
-// String arguments cover every well-formed UTF-8 string, as Forge generates them, and no other.
-// `createString` returns arbitrary bytes.
-#[forgetest_init]
-fn symbolic_string_args_cover_utf8(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicUtf8Strings.t.sol",
-        r#"
-interface Svm {
-    function createString(uint256 len, string calldata name) external returns (string memory);
-}
-
-contract SymbolicUtf8Strings {
-    function checkCreateStringNonAscii() public {
-        string memory s = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createString(1, "s");
-        assert(uint8(bytes(s)[0]) < 0x80);
-    }
-
-    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
-    function checkNonAscii(string memory s) public pure {
-        assert(uint8(bytes(s)[0]) < 0x80);
-    }
-
-    /// forge-config: default.symbolic.dynamic_lengths = { s = [4] }
-    function checkWellFormed(string memory s) public pure {
-        bytes memory b = bytes(s);
-        // Invalid lead bytes, a lead without room for its continuation, a surrogate, and an
-        // overlong encoding.
-        assert(uint8(b[0]) != 0xc0 && uint8(b[0]) != 0xff);
-        assert(uint8(b[3]) < 0xc2 || uint8(b[3]) > 0xf4);
-        assert(uint8(b[0]) != 0xed || uint8(b[1]) < 0xa0);
-        assert(uint8(b[0]) != 0xe0 || uint8(b[1]) >= 0xa0);
-    }
-
-    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
-    function checkAssertionMessage(string memory s) public pure {
-        require(uint8(bytes(s)[0]) >= 0x80);
-        if (uint8(bytes(s)[0]) >= 0xd0) revert(string.concat("assertion failed: ", s));
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUtf8Strings")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 4 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
-[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertionMessage(string) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateStringNonAscii() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
-[PASS] checkWellFormed(string) ([METRICS])
-...
-"#]]);
 }
 
 #[forgetest_init]
@@ -714,11 +713,33 @@ contract Prank {
     function checkPrank(uint256) public { cheats.startPrank(address(0xA11CE)); }
 }
 
+contract LeftOrigin {
+    function start() external { cheats.startPrank(address(0xB0B)); }
+    function report() external view { this.ping(); }
+    function ping() external pure {}
+    function failed() public view returns (bool) { return tx.origin == address(0xB0B); }
+    function checkLeftOrigin(uint256) public {
+        cheats.startPrank(address(this), address(0xB0B));
+        this.start();
+        cheats.stopPrank();
+        this.report();
+        assert(tx.origin == address(0xB0B));
+    }
+}
+
 contract MockCall {
     function flag() external pure returns (bool) { return true; }
     function failed() public view returns (bool) { return this.flag(); }
     function checkMockCall(uint256) public {
         cheats.mockCall(address(this), abi.encodeCall(this.flag, ()), abi.encode(false));
+    }
+}
+
+contract MockFailed {
+    bool public failed;
+    function checkMockFailed(uint256) public {
+        failed = true;
+        cheats.mockCall(address(this), abi.encodeCall(this.failed, ()), abi.encode(false));
     }
 }
 
@@ -808,6 +829,7 @@ contract LegacyInvariant is Test {
         "ShortFailed",
         "RevertingFailed",
         "AssertingFailed",
+        "LeftOrigin",
     ] {
         let result = check(name);
         assert_eq!(result["symbolic"]["status"], "pass", "{name}: {result}");
@@ -823,6 +845,7 @@ contract LegacyInvariant is Test {
         "ReadState",
         "RestoredState",
         "RolledBlock",
+        "MockFailed",
     ] {
         let result = check(name);
         assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{name}: {result}");
@@ -914,34 +937,105 @@ contract SymbolicLegacyForkBlockhash {
 "#]]);
 }
 
+// Solidity before 0.8 compiles a failed `assert` to `INVALID`. As in Forge's invariant campaign, a
+// handler call that itself ends in one breaks the invariant whatever `fail_on_revert` says, while
+// an `INVALID` in a callee, or one that leaves an expectation unmet, only reverts the handler call.
+// The campaign does not check the invariant then, so the expectation does not fail it either.
 #[forgetest_init]
-fn symbolic_setup_broadcast_fails_closed(prj: _, cmd: _) {
+fn symbolic_invariant_handler_invalid_opcode(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
     prj.add_test(
-        "SymbolicSetUpBroadcast.t.sol",
+        "SymbolicInvalidHandler.t.sol",
         r#"
 import "forge-std/Test.sol";
 
-contract SymbolicSetUpBroadcast is Test {
+abstract contract SelfTarget is Test {
     function setUp() public {
-        vm.startBroadcast(address(0xA11CE));
+        targetContract(address(this));
+        targetSender(address(this));
+    }
+}
+
+contract DirectInvalid is SelfTarget {
+    function go(uint256 x) external {
+        if (x == 42) assembly { invalid() }
     }
 
-    function who() external view returns (address) {
-        return msg.sender;
+    function invariant_direct() public pure {}
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_directFailOnRevert() public pure {}
+}
+
+contract NestedInvalid is SelfTarget {
+    DirectInvalid callee = new DirectInvalid();
+
+    function go(uint256 x) external {
+        callee.go(x);
     }
 
-    function checkCaller(uint256 x) public view {
-        assert(this.who() != address(0xA11CE));
+    // Another exceptional halt of the call itself is no failed assertion either.
+    function outOfBounds() external {
+        assembly { returndatacopy(0, 0, 1) }
+    }
+
+    function invariant_nested() public pure {}
+}
+
+contract UnmetEmitInvalid is SelfTarget {
+    event Ping();
+
+    function go() external {
+        vm.expectEmit();
+        emit Ping();
+        assembly { invalid() }
+    }
+
+    function invariant_unmetEmit() public pure {}
+}
+
+contract StaleExpectRevertInvalid is SelfTarget {
+    // The expectation ends with this call, while the block number survives the revert.
+    function stale() external {
+        vm.roll(42);
+        vm.expectRevert();
+        revert();
+    }
+
+    function go() external {
+        if (block.number == 42) assembly { invalid() }
+    }
+
+    function reverts() external pure { revert(); }
+
+    // The caught revert meets an expectation that is still pending, so this check never fails.
+    function invariant_staleExpectRevert() public view {
+        try this.reverts() {} catch {}
     }
 }
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSetUpBroadcast")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic broadcast inherited from setUp] checkCaller(uint256) ([METRICS])
-...
-"#]]);
+    let output =
+        cmd.args(symbolic_contract_json("Invalid")).assert_failure().get_output().stdout.clone();
+    for (signature, handler) in [
+        ("invariant_direct()", "DirectInvalid::go"),
+        ("invariant_directFailOnRevert()", "DirectInvalid::go"),
+        ("invariant_staleExpectRevert()", "StaleExpectRevertInvalid::go"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+        let failure = &result["invariant_handler_failures"][0];
+        let handler = format!("test/SymbolicInvalidHandler.t.sol:{handler}");
+        assert_eq!(failure["name"], handler, "{result}");
+        assert_eq!(failure["reason"], "EvmError: InvalidFEOpcode", "{result}");
+    }
+    for signature in ["invariant_nested()", "invariant_unmetEmit()"] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    }
 }

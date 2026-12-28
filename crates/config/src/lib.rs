@@ -352,7 +352,7 @@ pub struct Config {
     /// Dynamic test linking rewrites eligible `new Contract(...)` expressions in test and script
     /// sources to `vm.deployCode` and `vm.getCode` calls. Tests that deploy a contract then don't
     /// depend on its bytecode at compile time, so changing a contract doesn't recompile every test
-    /// that deploys it.
+    /// that deploys it. Sources compiled with Solidity older than 0.6.9 are not rewritten.
     ///
     /// As a result, test and script artifacts no longer contain the `linkReferences` of libraries
     /// used by the contracts they deploy. Tools that link libraries from artifacts should read
@@ -1115,6 +1115,8 @@ pub struct Config {
     /// The balance, in wei, given to each test contract and to the accounts that deploy and call
     /// it.
     ///
+    /// Forge tests on Tempo default to zero because Tempo has no native token. An explicit
+    /// balance overrides this default. Scripts keep the configured balance.
     /// Forge sets it on the test contract before deployment, so it is available in the
     /// constructor, and then resets the test `sender` and Forge's internal caller and library
     /// deployer accounts to it. Write it as a decimal or hexadecimal string, such as
@@ -1122,6 +1124,15 @@ pub struct Config {
     /// overrides it.
     #[serde(deserialize_with = "crate::deserialize_u256")]
     pub initial_balance: U256,
+    /// Fail Tempo tests that successfully use nonzero native value.
+    ///
+    /// `forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE`, `CREATE2` and
+    /// `SELFDESTRUCT` to another account, ignoring rolled-back operations. Funding an account
+    /// with `vm.deal` alone is allowed. Symbolic tests do not support this check, and tests on
+    /// other networks ignore it. It applies to a whole run, so inline config cannot change it.
+    /// Use `--tempo.deny-native-value=false` to disable it for a single run.
+    #[serde(default)]
+    pub deny_tempo_native_value: bool,
     /// The `block.number` value during local EVM execution.
     ///
     /// When forking, the fork block's number is used instead. The `--block-number` flag overrides
@@ -2089,6 +2100,10 @@ impl Config {
     const DEFAULT_SRC: &'static str = "src";
     const DEFAULT_TEST: &'static str = "test";
 
+    /// Initial balance before applying test network defaults.
+    pub const DEFAULT_INITIAL_BALANCE: U256 =
+        alloy_primitives::uint!(0xffffffffffffffffffffffff_U256);
+
     /// The name of the directory foundry reserves for itself under the user's home directory: `~`
     pub const FOUNDRY_DIR_NAME: &'static str = ".foundry";
 
@@ -2535,7 +2550,8 @@ impl Default for Config {
             prompt_timeout: 120,
             sender: Self::DEFAULT_SENDER,
             tx_origin: Self::DEFAULT_SENDER,
-            initial_balance: U256::from((1u128 << 96) - 1),
+            initial_balance: Self::DEFAULT_INITIAL_BALANCE,
+            deny_tempo_native_value: false,
             block_number: U256::ONE,
             fork_block_number: None,
             fork_state_by_number: false,

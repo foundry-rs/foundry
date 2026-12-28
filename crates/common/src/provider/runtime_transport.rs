@@ -23,7 +23,7 @@ use regex::{Captures, Regex};
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{
     error::Error as StdError,
-    fmt,
+    fmt, io,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock},
@@ -504,26 +504,54 @@ struct RedactedHttpError {
 }
 
 /// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
-/// server error, a timeout or rate limit, or a connection that failed or closed before the
-/// response was read.
+/// server error, a timeout or rate limit, also one that rejects a WebSocket handshake, a
+/// connection that failed or closed before the response was read, or a WebSocket or IPC
+/// connection that failed or stopped.
 ///
 /// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
 /// client rejects, such as a disallowed redirect, are not transient.
 pub fn is_transient_transport_error(error: &TransportError) -> bool {
     let Some(kind) = error.as_transport_err() else { return false };
+    // A WebSocket or IPC service that stopped reconnects on the next request.
+    if kind.is_backend_gone() {
+        return true;
+    }
     if let Some(http) = kind.as_http_error() {
-        return (http.status >= 500 || matches!(http.status, 408 | 429))
-            && json_rpc_error_code(error).is_none();
+        return is_transient_http_status(http.status) && json_rpc_error_code(error).is_none();
     }
     let TransportErrorKind::Custom(source) = kind else { return false };
     if let Some(error) = source.downcast_ref::<RedactedHttpError>() {
         return error.transient;
     }
-    // A retry layer that ran out of retries wraps the last error.
-    source
-        .source()
-        .and_then(|source| source.downcast_ref::<TransportError>())
-        .is_some_and(is_transient_transport_error)
+    // A WebSocket or IPC connection that failed to connect.
+    if let Some(error) = source.downcast_ref::<RuntimeTransportError>() {
+        let RuntimeTransportError::TransportError(error, _) = error else { return false };
+        return is_transient_transport_error(error);
+    }
+    // A WebSocket or IPC socket error, also the last one a stopped service hands to the requests
+    // it could not send, or the last error a retry layer gave up on. Invalid data, such as a
+    // rejected TLS certificate, does not go away on its own.
+    let mut cause: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return error.kind() != io::ErrorKind::InvalidData;
+        }
+        // A WebSocket handshake the server answered with an HTTP error.
+        if let Some(tungstenite::Error::Http(response)) = error.downcast_ref() {
+            return is_transient_http_status(response.status().as_u16());
+        }
+        if let Some(error) = error.downcast_ref::<TransportError>() {
+            return is_transient_transport_error(error);
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// Returns whether a request that failed with this HTTP status may succeed later: a server
+/// error, a timeout, or a rate limit.
+const fn is_transient_http_status(status: u16) -> bool {
+    status >= 500 || matches!(status, 408 | 429)
 }
 
 /// Returns the status of a request that failed with an HTTP error, also after a retry layer gave
@@ -612,19 +640,22 @@ fn url_to_file_path(url: &Url) -> Result<PathBuf, ()> {
 mod tests {
     use super::*;
     use alloy_json_rpc::{Id as RpcId, Request};
+    use alloy_transport::SharedTransportError;
     use axum::{Json, Router, routing::post};
     use reqwest::header::HeaderMap;
     use serde_json::{Value, json};
-    use std::{io, time::Duration};
+    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         runtime::Builder,
-        sync::{Notify, mpsc},
+        sync::Notify,
         time::timeout,
     };
 
     #[cfg(unix)]
-    use tokio::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use tokio::{net::UnixListener, sync::mpsc};
 
     /// Wraps the last error like a retry layer that ran out of retries.
     #[derive(Debug, Error)]
@@ -862,12 +893,8 @@ mod tests {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
-                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
-                let _ = tokio::io::AsyncWriteExt::write_all(
-                    &mut stream,
-                    b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{",
-                )
-                .await;
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{").await;
             }
         });
         let truncated = RuntimeTransportBuilder::new(url).build().request(request()).await;
@@ -887,6 +914,44 @@ mod tests {
         let redirected = transport.request(request()).await;
         server.abort();
         assert!(!is_transient_transport_error(&redirected.unwrap_err()));
+
+        // A WebSocket connection that fails, and the errors of a WebSocket or IPC service that
+        // stopped: the last socket error it hands to pending requests, and later sends.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let refused = RuntimeTransportBuilder::new(closed).build().request(request()).await;
+        assert!(is_transient_transport_error(&refused.unwrap_err()));
+
+        // A WebSocket handshake the server rejects, transient for the same statuses as HTTP.
+        for (status, transient) in [(503, true), (429, true), (401, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await;
+                let response = format!("HTTP/1.1 {status} Rejected\r\ncontent-length: 0\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes()).await;
+                // Hold the socket until the client hangs up, so unread bytes do not reset it.
+                let _ = stream.read(&mut request).await;
+            });
+            let rejected = RuntimeTransportBuilder::new(url).build().request(request()).await;
+            server.abort();
+            assert_eq!(is_transient_transport_error(&rejected.unwrap_err()), transient, "{status}");
+        }
+
+        let socket_error =
+            TransportErrorKind::custom(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert!(is_transient_transport_error(&SharedTransportError::new(socket_error).to_error()));
+        assert!(is_transient_transport_error(&TransportErrorKind::backend_gone()));
+        let certificate_error =
+            io::Error::new(io::ErrorKind::InvalidData, "invalid peer certificate");
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom(certificate_error)));
+        assert!(!is_transient_transport_error(&TransportErrorKind::non_retryable_str("bad auth")));
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom_str(
+            "subscription not found"
+        )));
 
         let error_response =
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"missing trie node"}}"#;
@@ -911,9 +976,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node.ipc");
         let listener = UnixListener::bind(&path).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         let server = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0; 4096];
@@ -942,9 +1010,13 @@ mod tests {
         };
 
         let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
-        let response = transport.request(request.into()).await;
+        for _ in 0..2 {
+            let response = transport.request(request.clone().into()).await;
+            let ResponsePacket::Single(response) = response.unwrap() else { unreachable!() };
+            assert_eq!(response.payload.as_success().unwrap().get(), r#""0x1""#);
+        }
         server.abort();
-        let ResponsePacket::Single(response) = response.unwrap() else { unreachable!() };
-        assert_eq!(response.payload.as_success().unwrap().get(), r#""0x1""#);
+        // The live connection is reused, since reconnecting each request costs a handshake.
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
     }
 }

@@ -11,6 +11,7 @@ use super::{
     FoundryTxConversion, FoundryTxResultExt, SendableExt, TxPayload, eth_envelope_from_any_rpc,
     eth_tx, eth_tx_from_request, with_eip7702_delegations,
 };
+use crate::edgecov;
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_network::{AnyRpcTransaction, Ethereum};
 use alloy_primitives::{
@@ -19,15 +20,15 @@ use alloy_primitives::{
 };
 use alloy_rpc_types::TransactionRequest;
 use evm2::{
-    Evm, ExecutionConfig, TxResult, Version,
+    Evm, EvmConfig, ExecutionConfig, OpcodeConfig, SpecId, TxResult, Version,
     ethereum::TxEnvelope,
     evm::{AccountInfo, precompile::PrecompileProvider},
     registry::TxRegistry,
 };
 use monad_evm2::{
     MonadChainContext, MonadEvmExt, MonadEvmFactory, MonadEvmTypes, MonadHardfork,
-    MonadPrecompiles, MonadTxResultExt, monad_memory_limit, monad_tx_registry, monad_version,
-    protocol_system_call,
+    MonadPrecompiles, MonadTxResultExt, monad_memory_limit, monad_opcode_config, monad_tx_registry,
+    monad_version, protocol_system_call,
     reserve_balance::{rebase_reserve_balance_with_originals, sync_reserve_balance},
     staking::constants::SYSTEM_ADDRESS,
 };
@@ -192,7 +193,24 @@ impl FoundryEvmFactory for MonadEvmFactory {
     ) -> ExecutionConfig<MonadEvmTypes> {
         // MIP-3 caps the pooled memory limit from MonadNine on, including a larger configured one.
         version.memory_limit = monad_memory_limit(spec, version.memory_limit);
-        ExecutionConfig::for_spec_and_version(spec, version)
+        macro_rules! config {
+            ($hardfork:ident) => {{
+                const BASE_SPEC: u32 = MonadHardfork::$hardfork.into_eth_spec() as u32;
+                const SPEC: u32 = MonadHardfork::$hardfork as u32;
+                edgecov::select_config::<
+                    _,
+                    InstrumentedMonadConfig<BASE_SPEC, SPEC, false>,
+                    InstrumentedMonadConfig<BASE_SPEC, SPEC, true>,
+                >()
+            }};
+        }
+        match spec {
+            MonadHardfork::MonadEight => config!(MonadEight),
+            MonadHardfork::MonadNine => config!(MonadNine),
+            MonadHardfork::MonadTen => config!(MonadTen),
+            MonadHardfork::MonadNext => config!(MonadNext),
+        }
+        .with_version(version)
     }
 
     fn tx_registry(
@@ -230,4 +248,22 @@ impl FoundryExecutionHooks for MonadEvmTypes {
         // A database error surfaces again when execution next reads the account.
         let _ = rebase_reserve_balance_with_originals(evm, original);
     }
+}
+
+/// Monad's opcode table of `MONAD_SPEC_ID` with the [`edgecov`] instrumentation.
+struct InstrumentedMonadConfig<
+    const BASE_SPEC_ID: u32,
+    const MONAD_SPEC_ID: u32,
+    const CANCELLABLE: bool,
+>;
+
+impl<const BASE_SPEC_ID: u32, const MONAD_SPEC_ID: u32, const CANCELLABLE: bool>
+    EvmConfig<MonadEvmTypes> for InstrumentedMonadConfig<BASE_SPEC_ID, MONAD_SPEC_ID, CANCELLABLE>
+{
+    const BASE_SPEC_ID: SpecId =
+        SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid Monad base spec id");
+    const OPCODE_CONFIG: &'static OpcodeConfig<MonadEvmTypes> = &edgecov::with_instrumentation(
+        monad_opcode_config::<BASE_SPEC_ID, MONAD_SPEC_ID>(),
+        CANCELLABLE,
+    );
 }

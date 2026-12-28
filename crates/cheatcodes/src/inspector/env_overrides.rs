@@ -73,6 +73,13 @@ impl EnvOverrides {
         let blob_hashes = self.blob_hashes.as_ref()?;
         Some(blob_hashes.get(index as usize).copied().unwrap_or_default())
     }
+
+    /// Clears the opcode state captured in `step` for `step_end`.
+    #[inline]
+    pub(super) const fn clear_pending(&mut self) {
+        self.pending_opcode = None;
+        self.pending_blobhash_index = None;
+    }
 }
 
 /// Per-fork environment overrides and their state-snapshot copies.
@@ -108,6 +115,12 @@ impl EnvOverrideState {
     #[inline]
     pub fn get(&self, fork_id: Option<LocalForkId>) -> Option<&EnvOverrides> {
         self.by_fork.get(&fork_id)
+    }
+
+    /// Returns the chain ID override for `fork_id`, if one is set.
+    #[inline]
+    pub fn chain_id(&self, fork_id: Option<LocalForkId>) -> Option<u64> {
+        self.get(fork_id)?.chain_id
     }
 
     /// Returns the overrides entry for `fork_id` mutably, without inserting one.
