@@ -1,6 +1,6 @@
 use alloy_json_abi::{Error, Event, Function, JsonAbi};
 use alloy_primitives::{
-    B256, Selector,
+    B256, Selector, keccak256_uncached,
     map::{HashMap, HashSet},
 };
 use eyre::Result;
@@ -139,16 +139,24 @@ impl SignaturesCache {
         }
     }
 
-    fn signatures_from_abi(abi: &JsonAbi) -> impl Iterator<Item = (SelectorKind, String)> + '_ {
-        abi.items().filter_map(|item| match item {
+    /// Returns the signatures of all functions, errors and events of an ABI.
+    ///
+    /// This does not use the global Keccak cache. Most signatures are only hashed once, and filling
+    /// the cache with those of a whole project costs more than hashing them.
+    pub fn signatures_from_abi(abi: &JsonAbi) -> impl Iterator<Item = (SelectorKind, String)> + '_ {
+        let selector = |signature: &str| Selector::from_slice(&keccak256_uncached(signature)[..4]);
+        abi.items().filter_map(move |item| match item {
             alloy_json_abi::AbiItem::Function(f) => {
-                Some((SelectorKind::Function(f.selector()), f.signature()))
+                let signature = f.signature();
+                Some((SelectorKind::Function(selector(&signature)), signature))
             }
             alloy_json_abi::AbiItem::Error(e) => {
-                Some((SelectorKind::Error(e.selector()), e.signature()))
+                let signature = e.signature();
+                Some((SelectorKind::Error(selector(&signature)), signature))
             }
             alloy_json_abi::AbiItem::Event(e) => {
-                Some((SelectorKind::Event(e.selector()), event_cache_signature(&e)))
+                let selector = keccak256_uncached(e.signature());
+                Some((SelectorKind::Event(selector), event_cache_signature(&e)))
             }
             _ => None,
         })
@@ -156,13 +164,26 @@ impl SignaturesCache {
 
     /// Inserts a single signature into the cache.
     pub fn insert(&mut self, key: SelectorKind, value: String) {
-        self.extend(std::iter::once((key, value)));
+        self.signatures.insert(key, (!value.is_empty()).then_some(value));
     }
 
-    /// Extends the cache with multiple signatures.
-    pub fn extend(&mut self, signatures: impl IntoIterator<Item = (SelectorKind, String)>) {
-        self.signatures
-            .extend(signatures.into_iter().map(|(k, v)| (k, (!v.is_empty()).then_some(v))));
+    /// Extends the cache with multiple signatures. The last signature of a selector wins.
+    ///
+    /// Returns `true` if this changed the signatures that [`Self::save`] writes.
+    pub fn extend(&mut self, signatures: impl IntoIterator<Item = (SelectorKind, String)>) -> bool {
+        // Collect them first, because a selector can have several signatures, such as an event
+        // whose parameter names differ between contracts.
+        let signatures = signatures.into_iter().collect::<HashMap<_, _>>();
+        let mut changed = false;
+        for (selector, signature) in signatures {
+            let signature = (!signature.is_empty()).then_some(signature);
+            let cached = self.signatures.entry(selector).or_default();
+            if *cached != signature {
+                *cached = signature;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Gets a signature from the cache.
@@ -457,6 +478,25 @@ mod tests {
         // Unknown signature is gone — it will be re-queried next session.
         assert_eq!(reloaded.get(&unknown_selector), None);
         assert!(!reloaded.contains_key(&unknown_selector));
+    }
+
+    #[test]
+    fn extending_reports_changes_to_the_final_signatures() {
+        let selector = SelectorKind::Function(Selector::from([0xaa, 0xbb, 0xcc, 0xdd]));
+        let extend = |cache: &mut SignaturesCache, signatures: &[&str]| {
+            cache.extend(signatures.iter().map(|signature| (selector, signature.to_string())))
+        };
+
+        let mut cache = SignaturesCache::default();
+        assert!(extend(&mut cache, &["first()", "second()"]));
+        assert_eq!(cache.get(&selector), Some(Some("second()".into())));
+        assert!(!extend(&mut cache, &["first()", "second()"]));
+        assert!(!extend(&mut cache, &[]));
+
+        assert!(extend(&mut cache, &["second()", "first()"]));
+        assert_eq!(cache.get(&selector), Some(Some("first()".into())));
+        assert!(extend(&mut cache, &[""]));
+        assert_eq!(cache.get(&selector), Some(None));
     }
 
     #[tokio::test]
