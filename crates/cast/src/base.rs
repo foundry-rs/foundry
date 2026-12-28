@@ -219,7 +219,7 @@ impl NumberWithBase {
             Base::Binary => format!("{:b}", self.number),
             Base::Octal => format!("{:o}", self.number),
             Base::Decimal if self.is_nonnegative => self.number.to_string(),
-            Base::Decimal => I256::from_raw(self.number).to_string().trim_start_matches('-').into(),
+            Base::Decimal => I256::from_raw(self.number).unsigned_abs().to_string(),
             Base::Hexadecimal => format!("{:x}", self.number),
         }
     }

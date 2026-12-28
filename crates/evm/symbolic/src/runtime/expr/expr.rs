@@ -224,7 +224,10 @@ impl SymExpr {
                 Some((Self::constant(cx, hash), Self::constant(cx, *value - hash)))
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                [(left, right), (right, left)].into_iter().find_map(|(key, term)| {
+                // In `x + x` both orders are the same, and trying each would double the work at
+                // every level of a sum that shares its operands.
+                let orders = if left == right { 1 } else { 2 };
+                [(left, right), (right, left)].into_iter().take(orders).find_map(|(key, term)| {
                     let (base, offset) = ensure_sufficient_stack(|| key.storage_layout_key(cx))?;
                     (!term.contains_keccak())
                         .then(|| (base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
@@ -469,30 +472,109 @@ pub(in crate::runtime) struct SymExprMemo {
     known_bytes: OnceLock<([u8; 32], u32)>,
     /// The result of [`SymExpr::unsigned_bits`].
     unsigned_bits: OnceLock<u16>,
-    /// The result of [`SymExpr::contains_udiv`].
-    contains_udiv: bool,
+    /// Structural facts about the node and the nodes it reaches.
+    facts: ExprFacts,
 }
 
 impl SymExprMemo {
     pub(in crate::runtime::expr) fn new(kind: &SymExprKind) -> Self {
-        let contains_udiv = match kind {
-            SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => false,
-            SymExprKind::Keccak { len, bytes, .. } => {
-                len.contains_udiv() || bytes.iter().any(SymExpr::contains_udiv)
+        let operands = match kind {
+            SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => {
+                ExprFacts::NONE
             }
-            SymExprKind::Hash { bytes, .. } => bytes.iter().any(SymExpr::contains_udiv),
-            SymExprKind::Not(value) => value.contains_udiv(),
-            SymExprKind::BinOp(op, left, right) => {
-                *op == SymBinOp::UDiv || left.contains_udiv() || right.contains_udiv()
-            }
+            SymExprKind::Keccak { len, bytes, .. } => ExprFacts::of_words(bytes).union(len.facts()),
+            SymExprKind::Hash { bytes, .. } => ExprFacts::of_words(bytes),
+            SymExprKind::Not(value) => value.facts(),
+            SymExprKind::BinOp(_, left, right) => left.facts().union(right.facts()),
             SymExprKind::TernOp(_, left, right, modulus) => {
-                left.contains_udiv() || right.contains_udiv() || modulus.contains_udiv()
+                left.facts().union(right.facts()).union(modulus.facts())
             }
             SymExprKind::Ite(condition, then_expr, else_expr) => {
-                condition.contains_udiv() || then_expr.contains_udiv() || else_expr.contains_udiv()
+                condition.facts().union(then_expr.facts()).union(else_expr.facts())
             }
         };
-        Self { contains_udiv, ..Default::default() }
+        let node = match kind {
+            SymExprKind::Var(_) => ExprFacts::VAR.union(ExprFacts::EVAL_VAR),
+            SymExprKind::GasLeft(_) => ExprFacts::GASLEFT.union(ExprFacts::EVAL_VAR),
+            SymExprKind::Keccak { .. } => ExprFacts::KECCAK.union(ExprFacts::VAR),
+            SymExprKind::Hash { .. } => {
+                ExprFacts::SYMBOLIC_HASH.union(ExprFacts::VAR).union(ExprFacts::EVAL_VAR)
+            }
+            SymExprKind::Ite(..) => ExprFacts::ITE,
+            SymExprKind::BinOp(SymBinOp::UDiv, _, _) => ExprFacts::UDIV,
+            _ => ExprFacts::NONE,
+        };
+        let hard_arith = if kind.is_hard_arith() { ExprFacts::HARD_ARITH } else { ExprFacts::NONE };
+        Self { facts: node.union(hard_arith).union(operands), ..Default::default() }
+    }
+}
+
+/// Structural facts about an expression, each set when a node it reaches has the property.
+///
+/// The facts follow the edges of [`visit_unique`]: into hash lengths and preimage bytes, and into
+/// `Ite` conditions and arms. Only [`Self::ITE`] does not reach through conditions, because
+/// [`SymExpr::contains_ite`] stops at the `Ite` node.
+#[derive(Clone, Copy, Default)]
+pub(in crate::runtime) struct ExprFacts(u8);
+
+impl ExprFacts {
+    pub(in crate::runtime::expr) const NONE: Self = Self(0);
+    const UDIV: Self = Self(1);
+    const KECCAK: Self = Self(1 << 1);
+    const GASLEFT: Self = Self(1 << 2);
+    const ITE: Self = Self(1 << 3);
+    /// A variable that evaluation reads: [`SymExprKind::get_eval_var`].
+    const EVAL_VAR: Self = Self(1 << 4);
+    /// A free variable, `Keccak`, or `Hash`.
+    const VAR: Self = Self(1 << 5);
+    /// A node that is [`SymExprKind::is_hard_arith`].
+    const HARD_ARITH: Self = Self(1 << 6);
+    /// A non-Keccak `Hash`.
+    const SYMBOLIC_HASH: Self = Self(1 << 7);
+
+    pub(in crate::runtime::expr) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    const fn contains(self, fact: Self) -> bool {
+        self.0 & fact.0 != 0
+    }
+
+    fn of_words(words: &[SymExpr]) -> Self {
+        words.iter().fold(Self::NONE, |facts, word| facts.union(word.facts()))
+    }
+
+    /// Returns the facts that a condition passes on to the expressions that contain it.
+    pub(in crate::runtime::expr) const fn of_condition(self) -> Self {
+        Self(self.0 & !Self::ITE.0)
+    }
+
+    pub(in crate::runtime::expr) const fn contains_udiv(self) -> bool {
+        self.contains(Self::UDIV)
+    }
+
+    pub(in crate::runtime::expr) const fn contains_keccak(self) -> bool {
+        self.contains(Self::KECCAK)
+    }
+
+    pub(in crate::runtime::expr) const fn contains_gasleft(self) -> bool {
+        self.contains(Self::GASLEFT)
+    }
+
+    pub(in crate::runtime::expr) const fn has_eval_vars(self) -> bool {
+        self.contains(Self::EVAL_VAR)
+    }
+
+    pub(in crate::runtime::expr) const fn contains_var(self) -> bool {
+        self.contains(Self::VAR)
+    }
+
+    pub(in crate::runtime::expr) const fn contains_hard_arith(self) -> bool {
+        self.contains(Self::HARD_ARITH)
+    }
+
+    pub(in crate::runtime::expr) const fn contains_symbolic_hash(self) -> bool {
+        self.contains(Self::SYMBOLIC_HASH)
     }
 }
 
@@ -561,6 +643,25 @@ impl SymExprKind {
                 Some(*symbol)
             }
             _ => None,
+        }
+    }
+
+    /// Returns whether this node multiplies two symbolic words or divides or reduces a symbolic
+    /// word, which local model search handles better than the solver.
+    pub(in crate::runtime) fn is_hard_arith(&self) -> bool {
+        match self {
+            Self::BinOp(SymBinOp::Mul | SymBinOp::MulHigh, left, right) => {
+                left.contains_var() && right.contains_var()
+            }
+            Self::BinOp(
+                SymBinOp::UDiv | SymBinOp::URem | SymBinOp::SDiv | SymBinOp::SRem,
+                left,
+                right,
+            ) => left.contains_var() || right.contains_var(),
+            Self::TernOp(_, left, right, modulus) => {
+                left.contains_var() || right.contains_var() || modulus.contains_var()
+            }
+            _ => false,
         }
     }
 }
@@ -1558,7 +1659,14 @@ impl SymExpr {
     }
 
     pub(crate) fn eval(&self) -> Option<U256> {
-        self.eval_model_if_complete(&NoopModel).ok().flatten()
+        if let Some(value) = self.as_const() {
+            return Some(value);
+        }
+        // No model assigns a variable, so only an expression without variables evaluates.
+        if self.has_eval_vars() {
+            return None;
+        }
+        self.eval_model(&NoopModel).ok()
     }
 
     pub(crate) fn eval_model<M: SymbolicModelLookup + ?Sized>(
@@ -1572,6 +1680,9 @@ impl SymExpr {
         &self,
         model: &M,
     ) -> Result<Option<U256>, SymbolicError> {
+        if let Some(value) = self.as_const() {
+            return Ok(Some(value));
+        }
         let mut vars = SymbolicVars::default();
         self.collect_eval_vars(&mut vars);
         if vars.iter().copied().all(|var| model.contains_name(var)) {
@@ -1636,19 +1747,35 @@ impl SymExpr {
         &self,
         cx: &mut SymCx,
     ) -> Option<SymBoolExpr> {
+        if let Some(condition) = cx.bitwise_bool_word_condition(self) {
+            return condition;
+        }
+        let mut remaining = MAX_BITWISE_BOOL_WORD_VISITS;
+        let condition = self.bitwise_bool_word_condition_uncached(cx, &mut remaining);
+        // A walk that ran out of budget may succeed once more bit widths are memoized.
+        if remaining > 0 {
+            cx.record_bitwise_bool_word_condition(self.clone(), condition.clone());
+        }
+        condition
+    }
+
+    fn bitwise_bool_word_condition_uncached(
+        &self,
+        cx: &mut SymCx,
+        remaining: &mut usize,
+    ) -> Option<SymBoolExpr> {
         let mut pending = vec![self.clone()];
         let mut seen_words = HashSet::<Self>::default();
         let mut leaf_conditions = IndexSet::<SymBoolExpr>::default();
         let mut bit_widths = HashMap::default();
-        let mut remaining = MAX_BITWISE_BOOL_WORD_VISITS;
         while let Some(word) = pending.pop() {
             if !seen_words.insert(word.clone()) {
                 continue;
             }
-            if remaining == 0 {
+            if *remaining == 0 {
                 return None;
             }
-            remaining -= 1;
+            *remaining -= 1;
 
             if let Some(condition) = word.direct_bool_word_condition(cx) {
                 leaf_conditions.insert(condition);
@@ -1660,7 +1787,7 @@ impl SymExpr {
                 continue;
             }
 
-            if word.unsigned_bits_cached(&mut bit_widths, &mut remaining) == Some(1) {
+            if word.unsigned_bits_cached(&mut bit_widths, remaining) == Some(1) {
                 let zero = Self::zero(cx);
                 let (word, zero) = Self::ordered_commutative_operands(word, zero);
                 let zero_check =
@@ -1719,55 +1846,30 @@ impl SymExpr {
         usize::try_from(value).map_err(|_| SymbolicError::Unsupported(reason))
     }
 
+    pub(in crate::runtime::expr) fn facts(&self) -> ExprFacts {
+        self.kind.memo().facts
+    }
+
     pub(crate) fn contains_keccak(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::Keccak { .. }))
+        self.facts().contains_keccak()
     }
 
     pub(crate) fn contains_gasleft(&self) -> bool {
-        self.visit_bool(|expr| expr.is_raw_gasleft())
+        self.facts().contains_gasleft()
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.kind.memo().contains_udiv
+        self.facts().contains_udiv()
     }
 
+    /// Returns whether an `Ite` node is reachable without entering a condition.
     pub(crate) fn contains_ite(&self) -> bool {
-        let mut visited = HashSet::<&Self>::default();
-        self.contains_ite_cached(&mut visited, false)
+        self.facts().contains(ExprFacts::ITE)
     }
 
-    fn contains_ite_cached<'a>(&'a self, visited: &mut HashSet<&'a Self>, memoize: bool) -> bool {
-        match self.kind() {
-            SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => return false,
-            SymExprKind::Ite(_, _, _) => return true,
-            _ => {}
-        }
-        if memoize && !visited.insert(self) {
-            return false;
-        }
-
-        ensure_sufficient_stack(|| match self.kind() {
-            SymExprKind::Keccak { len, bytes, .. } => {
-                len.contains_ite_cached(visited, true)
-                    || bytes.iter().any(|byte| byte.contains_ite_cached(visited, true))
-            }
-            SymExprKind::Hash { bytes, .. } => {
-                bytes.iter().any(|byte| byte.contains_ite_cached(visited, true))
-            }
-            SymExprKind::Not(value) => value.contains_ite_cached(visited, true),
-            SymExprKind::BinOp(_, left, right) => {
-                left.contains_ite_cached(visited, true) || right.contains_ite_cached(visited, true)
-            }
-            SymExprKind::TernOp(_, left, right, modulus) => {
-                left.contains_ite_cached(visited, true)
-                    || right.contains_ite_cached(visited, true)
-                    || modulus.contains_ite_cached(visited, true)
-            }
-            SymExprKind::Const(_)
-            | SymExprKind::Var(_)
-            | SymExprKind::GasLeft(_)
-            | SymExprKind::Ite(_, _, _) => unreachable!("leaf expression handled before descent"),
-        })
+    /// Returns whether a node is a free variable, `Keccak`, or `Hash`.
+    pub(in crate::runtime::expr) fn contains_var(&self) -> bool {
+        self.facts().contains_var()
     }
 
     pub(in crate::runtime) fn udiv_operands(&self) -> Option<(&Self, &Self)> {
@@ -1780,15 +1882,12 @@ impl SymExpr {
     }
 
     pub(crate) fn collect_eval_vars(&self, vars: &mut SymbolicVars) {
-        let _ = self.visit::<()>(&mut |expr| {
-            vars.extend(expr.kind().get_eval_var());
-            ControlFlow::Continue(())
-        });
+        collect_unique_eval_vars(std::iter::once(self), std::iter::empty(), vars);
     }
 
     /// Returns whether evaluating this expression depends on any symbolic variable.
     pub(crate) fn has_eval_vars(&self) -> bool {
-        self.visit_bool(|expr| expr.kind().get_eval_var().is_some())
+        self.facts().has_eval_vars()
     }
 
     /// Returns the condition of the outermost `Ite` node in this expression, if any.

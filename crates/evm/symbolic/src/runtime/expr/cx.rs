@@ -43,6 +43,10 @@ pub(crate) struct SymCx {
     ///
     /// Bounded like `solver_normalized_words`.
     solver_zero_checks: HashMap<(SymExpr, bool), Option<SymBoolExpr>>,
+    /// Results of [`SymExpr::bitwise_bool_word_condition`], keyed by the word.
+    ///
+    /// Bounded like `solver_normalized_words`.
+    bitwise_bool_word_conditions: HashMap<SymExpr, Option<SymBoolExpr>>,
     /// When the current run times out. Solver queries then stop, the time left caps each one, and
     /// the solver normalization leaves the rest of the constraints as they are.
     deadline: Option<Instant>,
@@ -103,6 +107,7 @@ impl SymCx {
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
             solver_zero_checks: HashMap::default(),
+            bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
             pending_concrete_ite_split: None,
             pending_address_alias_split: None,
@@ -319,6 +324,27 @@ impl SymCx {
             self.solver_zero_checks.clear();
         }
         self.solver_zero_checks.insert((expr, nonzero), check);
+    }
+
+    /// Returns the memoized boolean condition of the bitwise word `expr`.
+    pub(in crate::runtime) fn bitwise_bool_word_condition(
+        &self,
+        expr: &SymExpr,
+    ) -> Option<Option<SymBoolExpr>> {
+        self.bitwise_bool_word_conditions.get(expr).cloned()
+    }
+
+    /// Memoizes the boolean condition of the bitwise word `expr`. The condition depends only on
+    /// the word, so unlike [`Self::record_solver_normalized_word`] it is kept after a timeout.
+    pub(in crate::runtime) fn record_bitwise_bool_word_condition(
+        &mut self,
+        expr: SymExpr,
+        condition: Option<SymBoolExpr>,
+    ) {
+        if self.bitwise_bool_word_conditions.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.bitwise_bool_word_conditions.clear();
+        }
+        self.bitwise_bool_word_conditions.insert(expr, condition);
     }
 
     /// Sets when the current run times out, or `None` for no wall-clock limit.

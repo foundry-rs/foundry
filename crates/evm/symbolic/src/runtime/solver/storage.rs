@@ -541,11 +541,7 @@ fn collect_storage_reads(cx: &SymCx, constraints: &[SymBoolExpr]) -> Vec<Storage
     if !cx.has_storage_reads() {
         return Vec::new();
     }
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_eval_vars(&mut vars);
-    }
-    storage_reads(cx, vars)
+    storage_reads(cx, collect_constraint_eval_vars(constraints))
 }
 
 /// Returns the storage reads among `vars` and, transitively, the variables of their keys.

@@ -2,44 +2,6 @@
 
 use super::{normalize::ConstraintContext, *};
 
-impl SymBoolExpr {
-    pub(crate) fn contains_hard_arith(&self) -> bool {
-        self.visit_bool(is_hard_arith_node)
-    }
-
-    fn contains_symbolic_hash(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::Hash { .. }))
-    }
-}
-
-impl SymExpr {
-    fn contains_var(&self) -> bool {
-        self.visit_bool(|expr| {
-            matches!(
-                expr.kind(),
-                SymExprKind::Var(_) | SymExprKind::Keccak { .. } | SymExprKind::Hash { .. }
-            )
-        })
-    }
-}
-
-fn is_hard_arith_node(expr: &SymExpr) -> bool {
-    match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::Mul | SymBinOp::MulHigh, left, right) => {
-            left.contains_var() && right.contains_var()
-        }
-        SymExprKind::BinOp(
-            SymBinOp::UDiv | SymBinOp::URem | SymBinOp::SDiv | SymBinOp::SRem,
-            left,
-            right,
-        ) => left.contains_var() || right.contains_var(),
-        SymExprKind::TernOp(_, left, right, modulus) => {
-            left.contains_var() || right.contains_var() || modulus.contains_var()
-        }
-        _ => false,
-    }
-}
-
 /// Returns how many variables local hard-arithmetic search assigns when it should run before
 /// asking the solver.
 pub(crate) fn hard_arith_fallback_first_vars(
@@ -52,7 +14,7 @@ pub(crate) fn hard_arith_fallback_first_vars(
 
     let mut vars = SymbolicVars::default();
     for constraint in constraints {
-        collect_bool_fallback_vars(constraint, &mut vars);
+        constraint.collect_eval_vars(&mut vars);
     }
     hard_arith_search_vars(cx, &vars, constraints).map(|vars| vars.len())
 }
@@ -67,7 +29,7 @@ pub(crate) fn hard_arith_fallback_model(
 
     let mut vars = SymbolicVars::default();
     for constraint in constraints {
-        collect_bool_fallback_vars(constraint, &mut vars);
+        constraint.collect_eval_vars(&mut vars);
     }
     let constants = sorted_constants(constraints);
     let selected = hard_arith_search_vars(cx, &vars, constraints)?;
@@ -971,16 +933,9 @@ fn fallback_partial_model_failed_constraint_vars<'a>(
     Ok(None)
 }
 
-fn collect_bool_fallback_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
-    let _ = expr.visit_exprs::<()>(&mut |expr| {
-        vars.extend(expr.kind().get_eval_var());
-        ControlFlow::Continue(())
-    });
-}
-
 fn collect_bool_hard_arith_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
     let _ = expr.visit_exprs::<()>(&mut |expr| {
-        if is_hard_arith_node(expr) {
+        if expr.kind().is_hard_arith() {
             expr.collect_eval_vars(vars);
         }
         ControlFlow::Continue(())
@@ -1099,7 +1054,7 @@ pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<Symb
 
     let mut vars = SymbolicVars::default();
     for constraint in constraints {
-        collect_bool_fallback_vars(constraint, &mut vars);
+        constraint.collect_eval_vars(&mut vars);
         if vars.len() > FALLBACK_MODEL_MAX_VARS {
             return None;
         }
