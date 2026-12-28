@@ -773,7 +773,7 @@ Allowed calls: any
         .args(["--rpc-url", &rpc])
         .assert_success()
         .stdout_eq(str![[r#"
-✓ Accounts store         could not read [..]/wallet/store.json; using explicit root/key
+✓ Accounts store         could not read [..]/foundry/store.json; using explicit root/key
 ✓ RPC reachable          chain id 31337
 ✓ Chain ID match         using explicit root 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 and key 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 on RPC chain 31337
 ! Local signing          not verified; using explicit root/key absent from the Accounts store
