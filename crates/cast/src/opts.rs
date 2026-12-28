@@ -22,6 +22,7 @@ use crate::cmd::{
     keychain::{KeyAuthorizationSubcommand, KeychainSubcommand},
     logs::LogsArgs,
     mktx::MakeTxArgs,
+    multicall::MulticallArgs,
     permit2::Permit2Subcommand,
     receive_policy::ReceivePolicySubcommand,
     rpc::RpcArgs,
@@ -433,6 +434,17 @@ pub enum TransactionSubcommand {
     /// - cast call $TOKEN "transfer(address,uint256)" vitalik.eth 100 --trace
     #[command(verbatim_doc_comment, visible_alias = "c")]
     Call(CallArgs),
+
+    /// Perform many calls in one request through Multicall3, all at the same block
+    ///
+    /// Prints one line per call, in order. Each call runs with Multicall3 as msg.sender, and
+    /// Multicall3's own getEthBalance(address) reads native balances.
+    ///
+    /// Examples:
+    /// - cast multicall --call "$TOKEN::totalSupply()(uint256)" --call "$TOKEN::decimals()(uint8)"
+    /// - cast multicall --call "$MULTICALL3::getEthBalance(address)(uint256):$ALICE" -b 19000000
+    #[command(verbatim_doc_comment)]
+    Multicall(MulticallArgs),
 
     /// Build and sign a transaction
     ///

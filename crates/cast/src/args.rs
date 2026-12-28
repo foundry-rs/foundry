@@ -1069,6 +1069,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
 
         // Calls & transactions
         CastSubcommand::Transaction(TransactionSubcommand::Call(cmd)) => cmd.run().await?,
+        CastSubcommand::Transaction(TransactionSubcommand::Multicall(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::Estimate(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::MakeTx(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::PublishTx {
