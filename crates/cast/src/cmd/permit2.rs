@@ -2,24 +2,22 @@ use std::str::FromStr;
 
 use crate::{
     cmd::{
-        erc20::{
-            permit::{PermitKind, PermitRequest, permit2_domain},
-            resolve, send,
-        },
-        rpc_provider,
+        permit::{PermitKind, PermitRequest},
+        resolve, rpc_provider, send,
     },
     tx::{SendTxOpts, TxParams},
 };
 use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
+use alloy_network::Network;
 use alloy_primitives::{
     Address, U256, address,
     aliases::{U48, U160},
 };
 use alloy_provider::Provider;
-use alloy_sol_types::sol;
+use alloy_sol_types::{Eip712Domain, sol};
 use clap::{Args, Parser};
-use eyre::Result;
+use eyre::{Result, WrapErr, ensure};
 use foundry_cli::{json::print_json_success, opts::RpcOpts, utils::parse_uint};
 use foundry_common::shell;
 use serde::Serialize;
@@ -278,21 +276,18 @@ impl Permit2Subcommand {
                 }
             }
             Self::Approve { token, spender, amount, expiration, permit2, send_tx, tx } => {
-                let token = resolve(&send_tx.eth.rpc, token).await?;
-                let spender = resolve(&send_tx.eth.rpc, spender).await?;
+                let [token, spender] = resolve(&send_tx.eth.rpc, [token, spender]).await?;
                 let call = IPermit2::approveCall { token, spender, amount, expiration };
                 send(permit2.verified(&send_tx.eth.rpc).await?, call, send_tx, tx).await
             }
             Self::Lockdown { token, spender, permit2, send_tx, tx } => {
-                let token = resolve(&send_tx.eth.rpc, token).await?;
-                let spender = resolve(&send_tx.eth.rpc, spender).await?;
+                let [token, spender] = resolve(&send_tx.eth.rpc, [token, spender]).await?;
                 let approvals = vec![IPermit2::TokenSpenderPair { token, spender }];
                 let permit2 = permit2.verified(&send_tx.eth.rpc).await?;
                 send(permit2, IPermit2::lockdownCall { approvals }, send_tx, tx).await
             }
             Self::InvalidateNonces { token, spender, new_nonce, permit2, send_tx, tx } => {
-                let token = resolve(&send_tx.eth.rpc, token).await?;
-                let spender = resolve(&send_tx.eth.rpc, spender).await?;
+                let [token, spender] = resolve(&send_tx.eth.rpc, [token, spender]).await?;
                 let call = IPermit2::invalidateNoncesCall { token, spender, newNonce: new_nonce };
                 send(permit2.verified(&send_tx.eth.rpc).await?, call, send_tx, tx).await
             }
@@ -316,4 +311,27 @@ impl Permit2Subcommand {
             }
         }
     }
+}
+
+/// Builds the Permit2 EIP-712 domain and checks that the contract at `permit2` uses it.
+pub(crate) async fn permit2_domain<N: Network>(
+    provider: &impl Provider<N>,
+    permit2: Address,
+    chain_id: U256,
+) -> Result<Eip712Domain> {
+    let domain = Eip712Domain {
+        name: Some("Permit2".into()),
+        chain_id: Some(chain_id),
+        verifying_contract: Some(permit2),
+        ..Default::default()
+    };
+    let separator =
+        IPermit2::new(permit2, provider).DOMAIN_SEPARATOR().call().await.wrap_err_with(|| {
+            format!("Could not read DOMAIN_SEPARATOR() from Permit2 at {permit2}; set --permit2")
+        })?;
+    ensure!(
+        domain.separator() == separator,
+        "The contract at {permit2} does not use the Permit2 EIP-712 domain; set --permit2"
+    );
+    Ok(domain)
 }
