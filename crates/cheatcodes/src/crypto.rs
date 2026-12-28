@@ -878,44 +878,34 @@ fn parse_private_key_p256(private_key: &U256) -> Result<P256SigningKey> {
     Ok(P256SigningKey::from_bytes((&private_key.to_be_bytes()).into())?)
 }
 
-fn parse_signing_key_ed25519(private_key: &B256) -> Result<Ed25519SigningKey> {
-    Ed25519SigningKey::try_from(private_key.as_slice())
-        .map_err(|e| fmt_err!("invalid Ed25519 private key: {e}"))
-}
-
 fn create_ed25519_key(salt: &B256) -> Result {
-    let signing_key = parse_signing_key_ed25519(salt)?;
-    let public_key = B256::from_slice(signing_key.verification_key().as_ref());
+    let public_key = B256::from(Ed25519SigningKey::from(salt.0).verification_key().to_bytes());
     Ok((public_key, *salt).abi_encode())
 }
 
 fn public_key_ed25519(private_key: &B256) -> Result {
-    let signing_key = parse_signing_key_ed25519(private_key)?;
-    Ok(B256::from_slice(signing_key.verification_key().as_ref()).abi_encode())
+    Ok(B256::from(Ed25519SigningKey::from(private_key.0).verification_key().to_bytes())
+        .abi_encode())
 }
 
 fn sign_ed25519(namespace: &[u8], message: &[u8], private_key: &B256) -> Result {
-    let signing_key = parse_signing_key_ed25519(private_key)?;
+    let signing_key = Ed25519SigningKey::from(private_key.0);
     let combined = [namespace, message].concat();
     let signature: [u8; 64] = signing_key.sign(&combined).into();
     Ok(signature.to_vec().abi_encode())
 }
 
 fn verify_ed25519(signature: &[u8], namespace: &[u8], message: &[u8], public_key: &B256) -> Result {
-    if signature.len() != 64 {
+    let Ok(signature) = Ed25519Signature::try_from(signature) else {
         return Ok(false.abi_encode());
-    }
+    };
 
     let Ok(verification_key) = Ed25519VerificationKey::try_from(public_key.as_slice()) else {
         return Ok(false.abi_encode());
     };
 
-    let Ok(sig_bytes): Result<[u8; 64], _> = signature.try_into() else {
-        return Ok(false.abi_encode());
-    };
-
     let combined = [namespace, message].concat();
-    let valid = verification_key.verify(&Ed25519Signature::from(sig_bytes), &combined).is_ok();
+    let valid = verification_key.verify(&signature, &combined).is_ok();
     Ok(valid.abi_encode())
 }
 
