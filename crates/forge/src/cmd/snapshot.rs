@@ -41,7 +41,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with_all = ["snap", "list", "debug", "mutate"],
+        conflicts_with_all = ["snap", "list", "debug", "mutate", "showmap_out"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -54,7 +54,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with_all = ["diff", "list", "debug", "mutate"],
+        conflicts_with_all = ["diff", "list", "debug", "mutate", "showmap_out"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -120,6 +120,10 @@ impl GasSnapshotArgs {
         // Listing, debugging, and mutation testing leave no gas measurements to snapshot.
         if self.test.list || self.test.debug || self.test.mutate.is_some() {
             return Ok(());
+        }
+        // Showmap replay reports coverage instead of gas, but can still fail.
+        if self.test.showmap_out.is_some() {
+            return outcome.ensure_ok(false);
         }
         if !shell::is_quiet()
             && !outcome.allow_failure
