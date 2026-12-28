@@ -152,7 +152,7 @@ fn next_delegation_nonce<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     authority: Address,
 ) -> Result<u64> {
-    let account_nonce = warm_account_nonce(ccx.evm.state_mut(), &authority)?;
+    let account_nonce = warm_account_nonce(ccx.evm.state_mut(), authority)?;
     let nonce = match ccx
         .state
         .active_delegations

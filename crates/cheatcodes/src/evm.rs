@@ -1345,7 +1345,7 @@ impl Cheatcode for broadcastRawTransactionCall {
             tx.recover_signer().map_err(|err| fmt_err!("failed to recover signer: {err}"))?;
         let from = sender;
         let contract_address = if tx.kind().is_create() {
-            Some(sender.create(warm_account_nonce(ccx.evm.state_mut(), &sender)?))
+            Some(sender.create(warm_account_nonce(ccx.evm.state_mut(), sender)?))
         } else {
             None
         };
@@ -1615,7 +1615,7 @@ pub(super) fn get_nonce<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     address: &Address,
 ) -> Result {
-    Ok(warm_account_nonce(ccx.evm.state_mut(), address)?.abi_encode())
+    Ok(warm_account_nonce(ccx.evm.state_mut(), *address)?.abi_encode())
 }
 
 fn set_prevrandao<FEN: FoundryEvmNetwork>(
@@ -1924,8 +1924,8 @@ pub(super) fn touch_account(state: &mut State<'_>, addr: Address) -> Result<()> 
 }
 
 /// Loads the account, marks it warm and returns its nonce.
-pub(super) fn warm_account_nonce(state: &mut State<'_>, address: &Address) -> Result<u64> {
-    let mut account = state.account(address)?;
+pub(super) fn warm_account_nonce(state: &mut State<'_>, address: Address) -> Result<u64> {
+    let mut account = state.account(&address)?;
     account.warm();
     Ok(account.nonce())
 }
