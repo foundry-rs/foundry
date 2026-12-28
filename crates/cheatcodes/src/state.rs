@@ -173,8 +173,9 @@ impl CheatcodesCore {
         ));
     }
 
-    /// Returns whether random values differ when a call runs again from the same state: no seed is
-    /// configured, and a cheatcode drew a value or storage with arbitrary values can.
+    /// Returns whether random values can differ when a call runs again from the same state: no seed
+    /// is configured, and a cheatcode drew a value or storage with arbitrary values can. A seed set
+    /// for a single run, such as that of a persisted failure, is not taken into account.
     pub fn draws_unseeded_values(&self) -> bool {
         self.config.seed.is_none()
             && (self.test_runner.is_some() || self.arbitrary_storage.is_some())

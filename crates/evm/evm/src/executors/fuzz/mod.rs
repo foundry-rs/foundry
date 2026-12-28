@@ -996,6 +996,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         {
             // The number of runs that the worker completed before this one.
             let runs = worker.runs;
+            // Runs the persisted failure, whose seed must not carry over to the next runs.
+            let mut persisted_executor = None;
             // If counterexample recorded, replay it first, without incrementing runs.
             let (input, fuzz_run, is_persisted_replay) = if worker_id == 0
                 && let Some(failure) = persisted_failure.take()
@@ -1003,7 +1005,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             {
                 let seed = failure.fuzz.seed.or(self.config.seed);
                 Self::set_run_seed(
-                    &mut executor,
+                    persisted_executor.insert(executor.clone()),
                     seed,
                     failure.fuzz.worker.unwrap_or(worker_id as u32) as usize,
                     failure.fuzz.run.unwrap_or(1),
@@ -1086,7 +1088,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
 
             let case_input = input.clone();
             match self.single_fuzz(
-                &mut executor,
+                persisted_executor.as_mut().unwrap_or(&mut executor),
                 func,
                 address,
                 input,
