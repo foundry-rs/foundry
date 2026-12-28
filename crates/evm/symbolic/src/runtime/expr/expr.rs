@@ -1747,19 +1747,35 @@ impl SymExpr {
         &self,
         cx: &mut SymCx,
     ) -> Option<SymBoolExpr> {
+        if let Some(condition) = cx.bitwise_bool_word_condition(self) {
+            return condition;
+        }
+        let mut remaining = MAX_BITWISE_BOOL_WORD_VISITS;
+        let condition = self.bitwise_bool_word_condition_uncached(cx, &mut remaining);
+        // A walk that ran out of budget may succeed once more bit widths are memoized.
+        if remaining > 0 {
+            cx.record_bitwise_bool_word_condition(self.clone(), condition.clone());
+        }
+        condition
+    }
+
+    fn bitwise_bool_word_condition_uncached(
+        &self,
+        cx: &mut SymCx,
+        remaining: &mut usize,
+    ) -> Option<SymBoolExpr> {
         let mut pending = vec![self.clone()];
         let mut seen_words = HashSet::<Self>::default();
         let mut leaf_conditions = IndexSet::<SymBoolExpr>::default();
         let mut bit_widths = HashMap::default();
-        let mut remaining = MAX_BITWISE_BOOL_WORD_VISITS;
         while let Some(word) = pending.pop() {
             if !seen_words.insert(word.clone()) {
                 continue;
             }
-            if remaining == 0 {
+            if *remaining == 0 {
                 return None;
             }
-            remaining -= 1;
+            *remaining -= 1;
 
             if let Some(condition) = word.direct_bool_word_condition(cx) {
                 leaf_conditions.insert(condition);
@@ -1771,7 +1787,7 @@ impl SymExpr {
                 continue;
             }
 
-            if word.unsigned_bits_cached(&mut bit_widths, &mut remaining) == Some(1) {
+            if word.unsigned_bits_cached(&mut bit_widths, remaining) == Some(1) {
                 let zero = Self::zero(cx);
                 let (word, zero) = Self::ordered_commutative_operands(word, zero);
                 let zero_check =

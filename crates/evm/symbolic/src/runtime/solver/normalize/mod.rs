@@ -1,7 +1,7 @@
 //! Constraint and expression normalization for solver queries.
 
 use super::{reasoning::remove_implied_monotonic_constraints, *};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 
 mod mul_div;
 mod polynomial;
@@ -139,7 +139,8 @@ fn normalize_contextually(
         retained.iter().copied(),
         retained.len(),
         false,
-    );
+    )
+    .sealed();
     let normalized_len = normalized.len();
     let normalized = normalize_constraint_batch(
         normalized.into_iter().map(|constraint| {
@@ -764,6 +765,12 @@ pub(super) struct ConstraintContext {
     /// at most `large`, the pairs `(k, large)` in the iteration order of `facts`, built on first
     /// use.
     scaled_order_facts: OnceCell<HashMap<SymExpr, Vec<(SymExpr, SymExpr)>>>,
+    /// Whether the context is complete, so [`Self::interval`] may reuse its results.
+    sealed: bool,
+    /// What [`Self::interval`] returned for each word once the context was sealed. Each call
+    /// starts a fresh walk with the full budget, so its result depends only on the context and
+    /// the word.
+    intervals: RefCell<HashMap<SymExpr, Option<WordInterval>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -904,7 +911,13 @@ impl SignedInterval {
 
 impl ConstraintContext {
     pub(super) fn new(constraints: &[SymBoolExpr]) -> Self {
-        Self::from_constraints(constraints.iter(), constraints.len())
+        Self::from_constraints(constraints.iter(), constraints.len()).sealed()
+    }
+
+    /// Marks the context complete, so no later change can invalidate a cached interval.
+    const fn sealed(mut self) -> Self {
+        self.sealed = true;
+        self
     }
 
     /// Decides whether `predicate` is implied true or false by the facts in this context.
@@ -982,7 +995,7 @@ impl ConstraintContext {
         for constraint in supporting {
             context.record_scaled_zero_fact(cx, constraint);
         }
-        context
+        context.sealed()
     }
 
     /// Builds a context for refuting the whole conjunction, which also learns the products that
@@ -992,9 +1005,9 @@ impl ConstraintContext {
     /// stays asserted. This context must not justify removing or rewriting a conjunct; use
     /// [`Self::for_rewrite`] for that.
     pub(super) fn for_refutation(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> Self {
-        let mut context = Self::new(constraints);
+        let mut context = Self::from_constraints(constraints.iter(), constraints.len());
         context.record_non_wrapping_products(cx, constraints.iter());
-        context
+        context.sealed()
     }
 
     fn from_constraints_with_lower_bounds<'a>(
@@ -1003,6 +1016,11 @@ impl ConstraintContext {
         promote_unsigned_bounds: bool,
     ) -> Self {
         let mut context = Self::default();
+        // Each conjunct is a fact, and most bound a word, so the maps would otherwise grow by
+        // rehashing in every context built for a group.
+        context.facts.reserve(constraint_count);
+        context.upper_bounds.reserve(constraint_count);
+        context.lower_bounds.reserve(constraint_count);
         for constraint in constraints.clone() {
             mark_conjuncts(constraint, &mut context.facts);
             context.record_exact_value_constraint(constraint);
@@ -2148,8 +2166,15 @@ impl ConstraintContext {
     }
 
     fn interval(&self, expr: &SymExpr) -> Option<WordInterval> {
-        let mut walk = IntervalWalk::new();
-        self.interval_cached(expr, &mut walk)
+        if !self.sealed {
+            return self.interval_cached(expr, &mut IntervalWalk::new());
+        }
+        if let Some(interval) = self.intervals.borrow().get(expr) {
+            return *interval;
+        }
+        let interval = self.interval_cached(expr, &mut IntervalWalk::new());
+        self.intervals.borrow_mut().insert(expr.clone(), interval);
+        interval
     }
 
     fn interval_cached(&self, expr: &SymExpr, walk: &mut IntervalWalk) -> Option<WordInterval> {
@@ -3264,6 +3289,10 @@ impl ConstraintContext {
     /// Learns multiplication safety from a retained successful overflow guard.
     fn record_non_wrapping_product(&mut self, cx: &mut SymCx, constraint: &SymBoolExpr) -> bool {
         let fact = bitwise_bool_word_fact(cx, constraint).unwrap_or_else(|| constraint.clone());
+        // Every guard shape below divides by a factor, and negating a term keeps its words.
+        if !fact.contains_udiv() {
+            return false;
+        }
         let factors = if let Some(factors) = self.checked_product_factors(&fact, None) {
             Some(factors)
         } else if let Some(factors) = Self::division_guard_factors(&fact) {
