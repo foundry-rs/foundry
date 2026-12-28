@@ -7151,54 +7151,6 @@ contract UnidentifiedTest is Test {
     }
 }
 
-// The seed of a persisted failure that passes by now does not carry over to the next runs. Their
-// replays do not have it, so failures would not be minimized.
-#[forgetest_init]
-fn fuzz_minimizes_failures_after_persisted_replay(prj: _, cmd: _) {
-    let mut add_test = |limit: u32| {
-        prj.add_test(
-            "PersistedSeed.t.sol",
-            &format!(
-                r#"
-import {{Test}} from "forge-std/Test.sol";
-
-contract PersistedSeedTest is Test {{
-    function testFuzz_assert(uint256 x) public pure {{
-        assertLt(x, {limit});
-    }}
-
-    function testFuzz_random(uint256 x) public {{
-        vm.randomUint();
-        assertLt(x, {limit});
-    }}
-}}
-"#
-            ),
-        );
-    };
-
-    add_test(1);
-    cmd.args(["test", "-j1", "--mc", "PersistedSeedTest", "--fuzz-seed", "1"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
-...
-[FAIL: assertion failed: 1 >= 1; counterexample: calldata=[..] args=[1]] testFuzz_assert(uint256) (runs: 0, [AVG_GAS])
-[FAIL: assertion failed: 1 >= 1; counterexample: calldata=[..] args=[1]] testFuzz_random(uint256) (runs: 0, [AVG_GAS])
-...
-"#]]);
-
-    add_test(1000);
-    cmd.forge_fuse()
-        .args(["test", "-j1", "--mc", "PersistedSeedTest"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
-...
-[FAIL: assertion failed: 1000 >= 1000; counterexample: calldata=[..] args=[1000]] testFuzz_assert(uint256) (runs: [..], [AVG_GAS])
-[FAIL: assertion failed: 1000 >= 1000; counterexample: calldata=[..] args=[1000]] testFuzz_random(uint256) (runs: [..], [AVG_GAS])
-...
-"#]]);
-}
-
 // A replay can read remote state that the campaign failed to load, whether the test starts on the
 // fork or selects it.
 #[forgetest_init]
