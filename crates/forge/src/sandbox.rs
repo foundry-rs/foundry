@@ -486,10 +486,11 @@ pub(crate) fn run_session(
     }
     let status = match timeout {
         Some(timeout) => {
-            let deadline = Instant::now() + Duration::from_secs(timeout);
+            let timeout = Duration::from_secs(timeout);
+            let start = Instant::now();
             loop {
                 match child.try_wait() {
-                    Ok(None) if Instant::now() < deadline => thread::sleep(SESSION_POLL),
+                    Ok(None) if start.elapsed() < timeout => thread::sleep(SESSION_POLL),
                     status => break status,
                 }
             }
