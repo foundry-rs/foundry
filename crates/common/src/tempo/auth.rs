@@ -15,7 +15,7 @@ use eyre::{Result, eyre};
 use reqwest::{StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
+    env, fs,
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -135,6 +135,12 @@ pub async fn ensure_access_key(cfg: EnsureAccessKeyConfig) -> Result<AccessKeyOu
     let client =
         reqwest::Client::builder().timeout(REQUEST_TIMEOUT).redirect(Policy::none()).build()?;
 
+    let store = tempo_accounts_store()?;
+    if let Some(dir) = store.path().parent() {
+        fs::create_dir_all(dir)
+            .and_then(|()| tempfile::NamedTempFile::new_in(dir))
+            .map_err(|error| eyre!("cannot save the access key in {}: {error}", dir.display()))?;
+    }
     let request = key_authorization_request(&cfg, key_address, unix_now());
     let code = request_device_code(&client, &tempo_id, &request).await?;
     show_device_code(&code, cfg.no_browser);
@@ -147,7 +153,7 @@ pub async fn ensure_access_key(cfg: EnsureAccessKeyConfig) -> Result<AccessKeyOu
     }
 
     let (account, signed) = approved_key_authorization(approval, &cfg, &request)?;
-    tempo_accounts_store()?.upsert_secp256k1_access_key(account, &signer, &signed)?;
+    store.upsert_secp256k1_access_key(account, &signer, &signed)?;
     Ok(AccessKeyOutcome { wallet_address: account, key_address, chain_id: cfg.chain_id })
 }
 
@@ -1174,5 +1180,25 @@ mod tests {
         );
         // SAFETY: serialized by the guard.
         unsafe { env::remove_var(TEMPO_HOME_ENV) };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_fails_before_device_code_when_store_is_unwritable() {
+        let _guard = test_env_mutex().lock().await;
+        let home = tempfile::NamedTempFile::new().unwrap();
+        // SAFETY: serialized by the guard.
+        unsafe { env::set_var(TEMPO_HOME_ENV, home.path()) };
+        let cfg = EnsureAccessKeyConfig {
+            tempo_id_url: "http://127.0.0.1:1".to_owned(),
+            no_browser: true,
+            ..EnsureAccessKeyConfig::from_env(4217)
+        };
+        let error = ensure_access_key(cfg).await.unwrap_err().to_string();
+        // SAFETY: serialized by the guard.
+        unsafe { env::remove_var(TEMPO_HOME_ENV) };
+
+        let dir = home.path().join("foundry");
+        let expected = format!("cannot save the access key in {}: ", dir.display());
+        assert!(error.starts_with(&expected), "{error}");
     }
 }
