@@ -630,6 +630,11 @@ snapbox = { version = "1.2", features = ["json", "regex", "term-svg"] }
 idna_adapter = "=1.1.0"
 
 [patch.crates-io]
+# 1.0.0 with the `Inspector::frame_end` hook of https://github.com/alloy-rs/evm2/pull/1299, until a release has it. The
+# URL has a second slash because the section for alloy-rs/evm2 below cannot point at the source that it patches.
+evm2 = { git = "https://github.com//alloy-rs/evm2", rev = "5f08be94f9d4a922a697d3bf2d69e029b3538531" }
+evm2-inspectors = { git = "https://github.com//alloy-rs/evm2", rev = "5f08be94f9d4a922a697d3bf2d69e029b3538531" }
+evm2-macros = { git = "https://github.com//alloy-rs/evm2", rev = "5f08be94f9d4a922a697d3bf2d69e029b3538531" }
 # Always point solar at a release tag, never a branch revision.
 solar-compiler = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-cli = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
@@ -690,9 +695,9 @@ reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev 
 ignored = ["idna_adapter", "cast", "chisel", "forge", "alloy-contract"]
 
 # The tempo, reth, reth-core and evm2-networks git revisions this pins still depend on evm2 from git; use the
-# 1.0.0 release from crates.io so the graph has one evm2. Patches do not apply to crates that depend on Foundry
-# over git, so those must copy this section until these git dependencies use the crates.io release.
+# revision that `patch.crates-io` pins so the graph has one evm2. Patches do not apply to crates that depend on Foundry
+# over git, so those must copy both sections until these git dependencies use the crates.io release.
 [patch."https://github.com/alloy-rs/evm2"]
-evm2 = "1.0.0"
-evm2-inspectors = "1.0.0"
-evm2-macros = "1.0.0"
+evm2 = { git = "https://github.com//alloy-rs/evm2", rev = "5f08be94f9d4a922a697d3bf2d69e029b3538531" }
+evm2-inspectors = { git = "https://github.com//alloy-rs/evm2", rev = "5f08be94f9d4a922a697d3bf2d69e029b3538531" }
+evm2-macros = { git = "https://github.com//alloy-rs/evm2", rev = "5f08be94f9d4a922a697d3bf2d69e029b3538531" }

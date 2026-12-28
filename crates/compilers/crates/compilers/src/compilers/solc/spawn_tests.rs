@@ -280,3 +280,12 @@ async fn real_solc_recovers_from_busy_executable() {
         }
     }
 }
+
+#[test]
+fn configure_cmd_tunes_allocator() {
+    let cmd = Solc::new_with_version("solc", Version::new(0, 8, 18)).configure_cmd();
+    let tunables = cmd.get_envs().find(|(name, _)| *name == "GLIBC_TUNABLES");
+    // Solc inherits a value set by the user.
+    let expected = std::env::var_os("GLIBC_TUNABLES").is_none().then_some(SOLC_GLIBC_TUNABLES);
+    assert_eq!(tunables.and_then(|(_, value)| value), expected.map(AsRef::as_ref));
+}

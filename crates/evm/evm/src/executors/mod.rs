@@ -1439,7 +1439,7 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The logs emitted during the call
     pub logs: Vec<Log>,
     /// The labels assigned to addresses during the call
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     /// The traces of the call
     pub traces: Option<SparsedTraceArena>,
     /// Runtime bytecodes for contracts seen in the trace, used by debug source mapping.
@@ -1538,7 +1538,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             gas_refunded: 0,
             stipend: 0,
             logs: Vec::new(),
-            labels: HashMap::default(),
+            labels: Default::default(),
             traces: None,
             debug_bytecodes: HashMap::default(),
             line_coverage: None,
@@ -2991,6 +2991,7 @@ mod tests {
             Some(Instant::now()),
         );
         executor.inspector_mut().set_execution_cancellation(cancellation);
+        executor.inspector_mut().collect_line_coverage(true);
 
         let target = Address::repeat_byte(0x11);
         executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
@@ -3014,7 +3015,12 @@ mod tests {
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        let result =
+            assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        // Line coverage does not count the instructions of the nested frame, which did not run.
+        let coverage = result.line_coverage.unwrap();
+        let hits = coverage.values().map(|map| map.instruction_hits().iter().collect::<Vec<_>>());
+        assert_eq!(hits.collect::<Vec<_>>(), [(0..9).map(|pc| (pc, 1)).collect::<Vec<_>>()]);
     }
 
     #[test]
