@@ -10,7 +10,7 @@ use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
 use alloy_primitives::U256;
 use alloy_sol_types::sol;
-use clap::Parser;
+use clap::{Args, Parser};
 use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
@@ -81,12 +81,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         owner: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
 
         #[command(flatten)]
         overrides: CallOverrideOpts,
@@ -149,12 +145,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         spender: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token name.
@@ -164,12 +156,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token symbol.
@@ -179,12 +167,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token decimals.
@@ -194,12 +178,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query ERC20 token total supply.
@@ -209,12 +189,8 @@ pub enum Erc20Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Mint ERC20 tokens (if the token supports minting).
@@ -260,7 +236,7 @@ impl Erc20Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Permit(args) => args.run().await,
-            Self::Allowance { token, owner, spender, block, rpc } => {
+            Self::Allowance { token, owner, spender, read: ReadOpts { block, rpc } } => {
                 let (provider, erc20) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let spender = spender.resolve(&provider).await?;
@@ -268,26 +244,26 @@ impl Erc20Subcommand {
                     erc20.allowance(owner, spender).block(block.unwrap_or_default()).call().await?;
                 print_amount(allowance)
             }
-            Self::Balance { token, owner, block, rpc, overrides } => {
+            Self::Balance { token, owner, read: ReadOpts { block, rpc }, overrides } => {
                 let (provider, erc20) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let call = erc20.balanceOf(owner).block(block.unwrap_or_default());
                 let balance = overrides.apply(call.call())?.await?;
                 print_scalar(balance.to_string())
             }
-            Self::Name { token, block, rpc } => {
+            Self::Name { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_scalar(erc20.name().block(block.unwrap_or_default()).call().await?)
             }
-            Self::Symbol { token, block, rpc } => {
+            Self::Symbol { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_scalar(erc20.symbol().block(block.unwrap_or_default()).call().await?)
             }
-            Self::Decimals { token, block, rpc } => {
+            Self::Decimals { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_scalar(erc20.decimals().block(block.unwrap_or_default()).call().await?)
             }
-            Self::TotalSupply { token, block, rpc } => {
+            Self::TotalSupply { token, read: ReadOpts { block, rpc } } => {
                 let (_, erc20) = token_at(&rpc, token).await?;
                 print_amount(erc20.totalSupply().block(block.unwrap_or_default()).call().await?)
             }
@@ -329,4 +305,15 @@ pub(crate) fn print_amount(amount: U256) -> Result<()> {
     } else {
         sh_println!("{}", format_uint_exp(amount))
     }
+}
+
+/// The block and RPC options of a read-only token or vault query.
+#[derive(Args, Clone, Debug)]
+pub struct ReadOpts {
+    /// The block height to query at.
+    #[arg(long, short = 'B')]
+    pub block: Option<BlockId>,
+
+    #[command(flatten)]
+    pub rpc: RpcOpts,
 }

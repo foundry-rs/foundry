@@ -1,10 +1,9 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{resolve, rpc_provider, send},
+    cmd::{erc20::ReadOpts, resolve, rpc_provider, send},
     tx::{SendTxOpts, TxParams},
 };
-use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
 use alloy_primitives::{B256, Bytes, U256};
@@ -43,12 +42,8 @@ pub enum Erc1155Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         id: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query the metadata URI of a token.
@@ -64,12 +59,8 @@ pub enum Erc1155Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         id: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query whether an operator may manage all of an owner's tokens.
@@ -86,12 +77,8 @@ pub enum Erc1155Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         operator: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Transfer units of one token with safeTransferFrom, which reverts unless a contract
@@ -187,19 +174,19 @@ pub enum Erc1155Subcommand {
 impl Erc1155Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Balance { token, owner, id, block, rpc } => {
+            Self::Balance { token, owner, id, read: ReadOpts { block, rpc } } => {
                 let (provider, token) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let balance =
                     token.balanceOf(owner, id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(balance.to_string())
             }
-            Self::Uri { token, id, block, rpc } => {
+            Self::Uri { token, id, read: ReadOpts { block, rpc } } => {
                 let (_, token) = token_at(&rpc, token).await?;
                 let uri = token.uri(id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(substitute_id(&uri, id))
             }
-            Self::IsApprovedForAll { token, owner, operator, block, rpc } => {
+            Self::IsApprovedForAll { token, owner, operator, read: ReadOpts { block, rpc } } => {
                 let (provider, token) = token_at(&rpc, token).await?;
                 let owner = owner.resolve(&provider).await?;
                 let operator = operator.resolve(&provider).await?;
