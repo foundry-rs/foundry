@@ -58,6 +58,8 @@ pub(crate) struct SymCx {
     pending_address_alias_split: Option<Option<(SymExpr, Vec<SymExpr>)>>,
     /// Keys of `symbolic.dynamic_lengths` that set the length of an input.
     used_length_keys: HashSet<String>,
+    /// The constraints whose facts a path query built last, with those facts.
+    pub(in crate::runtime) constraint_facts: Option<(Box<[SymBoolExpr]>, Arc<ConstraintFacts>)>,
 }
 
 pub(crate) struct SavedConcreteSplitRecorder {
@@ -110,6 +112,7 @@ impl SymCx {
             pending_concrete_ite_split: None,
             pending_address_alias_split: None,
             used_length_keys: HashSet::default(),
+            constraint_facts: None,
         }
     }
 
