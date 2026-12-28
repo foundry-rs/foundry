@@ -417,15 +417,7 @@ fn all_whitespace(s: &str, col: CharPos) -> Option<usize> {
 /// Returns `Some(k)` where `k` is the byte offset of the first non-whitespace char. Returns `k = 0`
 /// if `s` starts with a non-whitespace char. If `s` only contains whitespaces, returns `None`.
 fn first_non_whitespace(s: &str) -> Option<usize> {
-    let mut len = 0;
-    for (i, ch) in s.char_indices() {
-        if ch.is_whitespace() {
-            len = ch.len_utf8()
-        } else {
-            return if i == 0 { Some(0) } else { Some(i + 1 - len) };
-        }
-    }
-    None
+    s.char_indices().find(|(_, ch)| !ch.is_whitespace()).map(|(i, _)| i)
 }
 
 /// Returns a slice of `s` with a whitespace prefix removed based on `col`. If the first `col` chars
