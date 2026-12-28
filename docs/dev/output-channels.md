@@ -96,6 +96,7 @@ Each row's status is one of:
 | Command                | Text mode stdout                                     | `--json` stdout                                                | Status |
 | ---------------------- | ---------------------------------------------------- | -------------------------------------------------------------- | ------ |
 | `cast call`            | Return value (hex / decoded)                         | JSON of return value                                           | migrated |
+| `cast multicall`       | One record per call: its decoded return values, tab-separated, or its raw return data when the signature has no return types; an empty line for a call that failed under `--allow-failure` | Success envelope containing an array with one `{ success, return_data, decoded?, error? }` per call; without `--allow-failure`, a failed call makes it a failure envelope with the same array and code `multicall.call_failed` | migrated |
 | `cast send`            | Receipt (or tx hash with `--async`)                  | JSON receipt (or hex tx hash with `--async`)                   | migrated |
 | `cast tempo zone deposit/withdraw` | Source-chain transaction hash (also when waiting for L1) | Source-chain receipt | migrated |
 | `cast tempo zone earn encode-deposit/encode-redeem` | Callback bytes | Success envelope containing callback bytes | migrated |
