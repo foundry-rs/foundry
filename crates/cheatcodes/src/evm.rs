@@ -1482,9 +1482,7 @@ impl Cheatcode for executeTransactionCall {
             return Err(fmt_err!("transaction execution failed: {err}"));
         }
         // The nested transaction validates with a chain ID `vm.chainId` set in the running one.
-        if let Some(chain_id) =
-            ccx.state.env_overrides.get(ccx.active_fork_id()).and_then(|o| o.chain_id)
-        {
+        if let Some(chain_id) = ccx.state.env_overrides.chain_id(ccx.active_fork_id()) {
             env.set_chain_id(chain_id);
         }
         let default_version = EvmFactoryFor::<FEN>::default().version(env.spec, env.chain_id());
