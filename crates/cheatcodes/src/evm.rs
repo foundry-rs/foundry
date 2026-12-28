@@ -34,7 +34,7 @@ use foundry_evm_core::{
     constants::{CALLER, CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS, TEST_CONTRACT_ADDRESS},
     eip2935::{
         HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE, forward_fill_start,
-        history_storage_slot, history_storage_value,
+        history_storage_slot, history_storage_value, history_window_start,
     },
     evm::{
         EvmEnvFor, EvmFactoryFor, ExecutionPhase, FoundryEvmFactory, FoundryEvmNetwork,
@@ -1416,8 +1416,7 @@ impl Cheatcode for setBlockhashCall {
         ccx.state.block_hashes_set = true;
         let current_block = ccx.block_number();
         if ccx.spec().into() >= SpecId::PRAGUE
-            && blockNumber < current_block
-            && current_block - blockNumber <= U256::from(HISTORY_SERVE_WINDOW)
+            && (history_window_start(current_block)..current_block).contains(&blockNumber)
         {
             set_eip2935_blockhash(ccx.evm.state_mut(), blockNumber, blockHash)?;
         }
@@ -2579,8 +2578,8 @@ fn get_contract_data<'a, FEN: FoundryEvmNetwork>(
     }
 
     // Try to find the artifact by deployed code
-    let code_bytes = code.original_bytes();
-    if let Some(result) = artifacts.find_by_deployed_code_exact(&code_bytes) {
+    let code_bytes = code.original_byte_slice();
+    if let Some(result) = artifacts.find_by_deployed_code_exact(code_bytes) {
         return Some(result);
     }
 
@@ -2601,7 +2600,7 @@ fn get_contract_data<'a, FEN: FoundryEvmNetwork>(
     }
 
     // Fallback to fuzzy matching if exact match fails
-    artifacts.find_by_deployed_code(&code_bytes)
+    artifacts.find_by_deployed_code(code_bytes)
 }
 
 /// Returns the storage layout of the contract at `target`.

@@ -327,7 +327,7 @@ fn stringify(data: &[u8]) -> String {
 
 fn decode_revert(revert: Vec<u8>) -> Vec<u8> {
     if matches!(
-        revert.get(..4).map(|s| s.try_into().unwrap()),
+        revert.first_chunk::<4>().copied(),
         Some(Vm::CheatcodeError::SELECTOR | alloy_sol_types::Revert::SELECTOR)
     ) && let Ok(decoded) = Vec::<u8>::abi_decode(&revert[4..])
     {
