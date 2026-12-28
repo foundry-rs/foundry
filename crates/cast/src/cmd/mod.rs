@@ -126,6 +126,7 @@ pub mod create2;
 pub mod creation_code;
 #[cfg(any(feature = "base", feature = "optimism"))]
 pub mod da_estimate;
+pub mod erc1155;
 pub mod erc20;
 pub mod erc4626;
 pub mod erc721;

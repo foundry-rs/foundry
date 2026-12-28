@@ -40,6 +40,7 @@ extern crate foundry_test_utils;
 
 mod configurable_account;
 mod configurable_key_auth;
+mod erc1155;
 mod erc20;
 mod erc4626;
 mod erc721;
