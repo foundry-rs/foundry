@@ -1205,10 +1205,7 @@ impl SmtLibSubprocessSolver {
         if first_line(output) != "sat" {
             return false;
         }
-        let mut vars = SymbolicVars::default();
-        for constraint in smt_constraints {
-            constraint.collect_vars(&mut vars);
-        }
+        let vars = collect_constraint_vars(smt_constraints);
         let found = parse_model_for_vars(cx, output, vars).is_ok_and(|model| {
             !eval_model_constraints(smt_constraints, &model)
                 && congruence.add_broken_pairs(cx, &model, &mut self.broken_hash_pairs)
@@ -1246,10 +1243,7 @@ impl SmtLibSubprocessSolver {
     ) -> Result<String, SymbolicError> {
         self.smt_queries += 1;
         let build_started = Instant::now();
-        let mut vars = SymbolicVars::default();
-        for constraint in smt_constraints {
-            constraint.collect_vars(&mut vars);
-        }
+        let vars = collect_constraint_vars(smt_constraints);
 
         let configured_commands = self.commands()?.to_vec();
         let ordered_commands = self.portfolio_scheduler.ordered_commands(&configured_commands);
@@ -1493,10 +1487,8 @@ where
 /// hash that takes its value from the model, because equal inputs could then hash differently.
 fn is_witness(cx: &SymCx, constraints: &[SymBoolExpr], model: &SymbolicModel) -> bool {
     eval_model_constraints(constraints, model)
-        && !constraints.iter().any(|constraint| {
-            constraint.visit_bool(|expr| {
-                matches!(expr.kind(), SymExprKind::GasLeft(_) | SymExprKind::Hash { .. })
-            })
+        && !constraints_visit_bool(constraints, |expr| {
+            matches!(expr.kind(), SymExprKind::GasLeft(_) | SymExprKind::Hash { .. })
         })
         && model_storage_consistent(cx, constraints, model)
 }
@@ -1509,11 +1501,12 @@ fn zero_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
     {
         return None;
     }
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_eval_vars(&mut vars);
-    }
-    Some(vars.into_iter().map(|var| (var, U256::ZERO)).collect())
+    Some(
+        collect_constraint_eval_vars(constraints)
+            .into_iter()
+            .map(|var| (var, U256::ZERO))
+            .collect(),
+    )
 }
 
 /// Returns the single-variable or else the bounded fallback witness of `working_smt` that
@@ -1618,10 +1611,8 @@ fn remove_witnessed_isolated_hash_constraints(
     cx: &mut SymCx,
     constraints: Vec<SymBoolExpr>,
 ) -> (Vec<SymBoolExpr>, Option<CongruencePlan>) {
-    if !constraints.iter().any(|constraint| {
-        constraint.visit_bool(|expr| {
-            matches!(expr.kind(), SymExprKind::Keccak { .. } | SymExprKind::Hash { .. })
-        })
+    if !constraints_visit_bool(&constraints, |expr| {
+        matches!(expr.kind(), SymExprKind::Keccak { .. } | SymExprKind::Hash { .. })
     }) {
         return (constraints, Some(CongruencePlan::default()));
     }
@@ -1683,6 +1674,43 @@ pub(super) fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicV
         ControlFlow::Continue(())
     });
     contains_hash
+}
+
+/// Returns the variables of `constraints` in the order that [`SymBoolExpr::collect_vars`] on each
+/// in turn collects them, visiting the nodes that the constraints share once.
+fn collect_constraint_vars<'a>(
+    constraints: impl IntoIterator<Item = &'a SymBoolExpr>,
+) -> SymbolicVars {
+    let mut vars = SymbolicVars::default();
+    let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
+        vars.extend(expr.kind().get_var());
+        ControlFlow::Continue(())
+    });
+    vars
+}
+
+/// Returns the evaluation variables of `constraints` in the order that
+/// [`SymBoolExpr::collect_eval_vars`] on each in turn collects them, visiting the nodes that the
+/// constraints share once.
+fn collect_constraint_eval_vars(constraints: &[SymBoolExpr]) -> SymbolicVars {
+    let mut vars = SymbolicVars::default();
+    let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
+        vars.extend(expr.kind().get_eval_var());
+        ControlFlow::Continue(())
+    });
+    vars
+}
+
+/// Returns whether any word node of `constraints` satisfies `visitor`, visiting the nodes that the
+/// constraints share once.
+fn constraints_visit_bool(
+    constraints: &[SymBoolExpr],
+    mut visitor: impl FnMut(&SymExpr) -> bool,
+) -> bool {
+    visit_unique(std::iter::empty(), constraints, |expr| {
+        if visitor(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })
+    .is_break()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2983,10 +3011,7 @@ fn parse_and_validate_model(
     output: &str,
     constraints: &[SymBoolExpr],
 ) -> Result<SymbolicModel, SymbolicError> {
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_vars(&mut vars);
-    }
+    let vars = collect_constraint_vars(constraints);
     validate_parsed_model(constraints, parse_model_for_vars(cx, output, vars)?)
 }
 
@@ -2997,10 +3022,7 @@ fn parse_model_for_plan(
     working_smt: &[SymBoolExpr],
     plan: &StorageConsistencyPlan,
 ) -> Result<SymbolicModel, SymbolicError> {
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints.iter().chain(working_smt) {
-        constraint.collect_vars(&mut vars);
-    }
+    let mut vars = collect_constraint_vars(constraints.iter().chain(working_smt));
     plan.collect_key_vars(&mut vars);
     parse_model_for_vars(cx, output, vars)
 }
