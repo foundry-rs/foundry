@@ -203,6 +203,17 @@ async fn get_block_receipts_assigns_log_indices() {
     assert_eq!((logs.len(), logs[3].block_number, logs[3].log_index), (4, Some(2), Some(0)));
     assert_eq!(api.logs(Filter::new().from_block(0)).await.unwrap(), mined_logs);
 
+    // Only an explicit `pending` upper bound includes the pending block for installed filters.
+    for (filter, expected) in [
+        (Filter::new().from_block(pending).to_block(pending), &logs[3..]),
+        (Filter::new().from_block(0).to_block(pending), &logs[..]),
+        (Filter::new().from_block(0).to_block(BlockNumberOrTag::Latest), &mined_logs[..]),
+        (Filter::new().from_block(0).to_block(2), &mined_logs[..]),
+    ] {
+        let id = api.new_filter(filter).await.unwrap();
+        assert_eq!(api.get_filter_logs(&id).await.unwrap(), expected);
+    }
+
     let receipts = api.block_receipts(BlockId::latest()).await.unwrap().unwrap();
     assert_eq!(receipts.len(), 3);
     let log_indices = receipts

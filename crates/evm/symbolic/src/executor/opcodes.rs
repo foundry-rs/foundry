@@ -782,6 +782,15 @@ impl SymbolicExecutor {
                 state.stack.push(hash)?;
             }
             opcode::BALANCE | opcode::EXTCODESIZE | opcode::EXTCODEHASH => {
+                let parts = match op {
+                    opcode::BALANCE => &[][..],
+                    opcode::EXTCODESIZE => &[AccountPart::Code],
+                    _ => &[AccountPart::Code, AccountPart::Nonce],
+                };
+                let target = state.stack.peek(0)?.clone();
+                if self.fork_on_late_state(executor, state, worklist, &target, parts) {
+                    return Ok(StepOutcome::Forked);
+                }
                 let target = state.stack.pop()?;
                 let target = self.fixed_address_word(state, target)?;
                 let value = match op {
@@ -802,6 +811,11 @@ impl SymbolicExecutor {
                     self.guard_stack_memory_range(executor, state, worklist, 1, 3)?
                 {
                     return Ok(outcome);
+                }
+                let target = state.stack.peek(0)?.clone();
+                if self.fork_on_late_state(executor, state, worklist, &target, &[AccountPart::Code])
+                {
+                    return Ok(StepOutcome::Forked);
                 }
                 let target = state.stack.pop()?;
                 let target = self.fixed_address_word(state, target)?;

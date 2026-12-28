@@ -45,7 +45,9 @@ mod erc20;
 mod erc4626;
 mod erc721;
 mod keychain;
+mod permit2;
 mod post_quantum;
+mod price_feed;
 mod read_networks;
 mod remote_trace;
 mod run_bal;
@@ -143,6 +145,7 @@ mod logs;
 mod mktx;
 #[cfg(feature = "monad")]
 mod monad;
+mod multicall;
 mod receipt;
 mod rpc;
 mod run;

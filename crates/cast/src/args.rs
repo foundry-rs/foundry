@@ -20,7 +20,7 @@ use alloy_network::{BlockResponse, Ethereum, Network, eip2718::Decodable2718};
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, LogData, Selector, TxHash, U64, U256,
     eip191_hash_message, hex, keccak256,
-    utils::{ParseUnits, Unit, UnitsError},
+    utils::{ParseUnits, Unit, UnitsError, format_ether},
 };
 use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
@@ -632,11 +632,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                              such as PathUSD ({PATH_USD_ADDRESS}) or OUSD ({OUSD_ADDRESS})"
                         )?;
                     }
-                    let out = if ether {
-                        ParseUnits::U256(value).format_units(Unit::ETHER)
-                    } else {
-                        value.to_string()
-                    };
+                    let out = if ether { format_ether(value) } else { value.to_string() };
                     print_scalar(out)?;
                 }
             }
@@ -866,7 +862,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let computed = if let Some(init_code_hash) = init_code_hash {
                 address.create2(salt, init_code_hash)
             } else if let Some(init_code) = init_code {
-                address.create2(salt, keccak256(hex::decode(init_code)?))
+                address.create2_from_code(salt, hex::decode(init_code)?)
             } else {
                 // CREATE addresses depend on the deployer nonce, which is fetched over RPC.
                 let nonce = match nonce {
@@ -1069,6 +1065,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
 
         // Calls & transactions
         CastSubcommand::Transaction(TransactionSubcommand::Call(cmd)) => cmd.run().await?,
+        CastSubcommand::Transaction(TransactionSubcommand::Multicall(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::Estimate(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::MakeTx(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::PublishTx {
@@ -1426,6 +1423,8 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Erc4626 { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc721 { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc1155 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::Permit2 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::PriceFeed(cmd)) => cmd.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::ReceivePolicy { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip403 { command }) => command.run().await?,

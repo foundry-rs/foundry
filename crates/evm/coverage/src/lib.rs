@@ -358,11 +358,6 @@ const fn ends_block(opcode: u8) -> bool {
     )
 }
 
-/// Returns the program counter of the instruction after the `opcode` at `pc`.
-const fn next_pc(pc: usize, opcode: u8) -> usize {
-    pc + 1 + OpCode::new_or_unknown(opcode).immediate_size() as usize
-}
-
 /// Hit data for an address.
 ///
 /// Counts how often each basic block of a contract's bytecode ran. A block starts at the first
@@ -426,7 +421,7 @@ impl HitMap {
                 if ends_block(opcode) {
                     break;
                 }
-                pc = next_pc(pc, opcode);
+                pc = self.next_pc(pc, opcode);
                 if self.is_jumpdest(pc) {
                     break;
                 }
@@ -478,6 +473,17 @@ impl HitMap {
     #[inline]
     fn is_jumpdest(&self, pc: usize) -> bool {
         self.bytecode.get(pc) == Some(&op::JUMPDEST)
+    }
+
+    /// Returns the program counter of the instruction after the `opcode` at `pc`.
+    ///
+    /// The immediate of `DUPN`, `SWAPN` and `EXCHANGE` can be a `JUMPDEST`, which starts a block.
+    /// No instruction runs after them then, since such an immediate is invalid.
+    pub(crate) fn next_pc(&self, pc: usize, opcode: u8) -> usize {
+        if matches!(opcode, op::DUPN | op::SWAPN | op::EXCHANGE) && self.is_jumpdest(pc + 1) {
+            return pc + 1;
+        }
+        pc + 1 + OpCode::new_or_unknown(opcode).immediate_size() as usize
     }
 
     /// Grows `pending` to include `pc`.

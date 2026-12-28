@@ -39,7 +39,7 @@ use ed25519_consensus::{
     VerificationKey as Ed25519VerificationKey,
 };
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, marker::PhantomData, sync::Arc};
 use tempo_primitives::transaction::{
     ConfigurableAccountConfig as TempoAccountConfig, ConfigurableAccountOwner as TempoAccountOwner,
     ConfigurableAccountSignature, KeychainSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURES,
@@ -55,9 +55,43 @@ const PRIVATE_KEY_SIGNER_CACHE_LIMIT: usize = 64;
 const THREAD_SIGNERS_LIMIT: usize = 256;
 
 thread_local! {
-    /// The signers that this thread derived. Unlike the state's signers, they outlive the fuzz run
-    /// that needed them, and most runs of a test use the same keys, such as those of `makeAddr`.
-    static THREAD_SIGNERS: RefCell<HashMap<U256, PrivateKeySigner>> = RefCell::default();
+    /// The signers that this thread derived, while it [remembers them](ThreadSigners).
+    static THREAD_SIGNERS: RefCell<Option<HashMap<U256, PrivateKeySigner>>> =
+        const { RefCell::new(None) };
+}
+
+/// Lets this thread remember the signers that cheatcodes derive from private keys while alive.
+///
+/// Fuzz and invariant campaigns hold one in each of their workers. Unlike the state's signers, the
+/// remembered ones outlive the run that needed them, and most runs of a test use the same keys,
+/// such as those of `makeAddr`. Other executions, such as scripts, can use the key of a real
+/// account, which must not stay in memory after them.
+#[derive(Debug)]
+pub struct ThreadSigners {
+    /// Whether no surrounding guard remembers the signers already.
+    outermost: bool,
+    /// Keeps the guard on its thread, whose signers it drops.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl ThreadSigners {
+    /// Starts to remember the signers of this thread, unless a surrounding guard already does.
+    pub fn remember() -> Self {
+        let outermost = THREAD_SIGNERS.with_borrow_mut(|signers| {
+            let outermost = signers.is_none();
+            signers.get_or_insert_default();
+            outermost
+        });
+        Self { outermost, _not_send: PhantomData }
+    }
+}
+
+impl Drop for ThreadSigners {
+    fn drop(&mut self) {
+        if self.outermost {
+            THREAD_SIGNERS.set(None);
+        }
+    }
 }
 
 impl Cheatcode for createWallet_0Call {
@@ -453,9 +487,9 @@ impl Cheatcode for verifyEd25519Call {
 fn create_wallet(private_key: &U256, label: Option<&str>, state: &mut CheatcodesCore) -> Result {
     let (addr, pub_key_x, pub_key_y) = with_private_key_signer(state, private_key, |wallet| {
         let addr = wallet.address();
-        let pub_key = wallet.credential().verifying_key().as_affine().to_encoded_point(false);
-        let pub_key_x = U256::from_be_bytes((*pub_key.x().unwrap()).into());
-        let pub_key_y = U256::from_be_bytes((*pub_key.y().unwrap()).into());
+        let pub_key = wallet.public_key();
+        let pub_key_x = U256::from_be_slice(&pub_key[..32]);
+        let pub_key_y = U256::from_be_slice(&pub_key[32..]);
         Ok((addr, pub_key_x, pub_key_y))
     })?;
 
@@ -918,16 +952,19 @@ fn verify_ed25519(signature: &[u8], namespace: &[u8], message: &[u8], public_key
     Ok(valid.abi_encode())
 }
 
+/// Returns the signer of `private_key`, which the thread may [remember](ThreadSigners).
 pub(super) fn parse_wallet(private_key: &U256) -> Result<PrivateKeySigner> {
     THREAD_SIGNERS.with_borrow_mut(|signers| {
-        if let Some(signer) = signers.get(private_key) {
+        if let Some(signer) = signers.as_ref().and_then(|signers| signers.get(private_key)) {
             return Ok(signer.clone());
         }
         let signer = PrivateKeySigner::from(parse_private_key(private_key)?);
-        if signers.len() == THREAD_SIGNERS_LIMIT {
-            signers.clear();
+        if let Some(signers) = signers {
+            if signers.len() == THREAD_SIGNERS_LIMIT {
+                signers.clear();
+            }
+            signers.insert(*private_key, signer.clone());
         }
-        signers.insert(*private_key, signer.clone());
         Ok(signer)
     })
 }
@@ -1301,13 +1338,16 @@ mod tests {
     #[test]
     fn private_key_signers_are_cached_for_repeated_lookup() {
         let private_key = U256::from(0xB0Bu64);
+        let remembered =
+            || THREAD_SIGNERS.with_borrow(|signers| signers.as_ref().map(|signers| signers.len()));
         let mut state = CheatcodesCore::default();
 
         let first =
             with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
                 .unwrap();
         assert_eq!(state.private_key_signers.len(), 1);
-        assert!(THREAD_SIGNERS.with_borrow(|signers| signers.contains_key(&private_key)));
+        // The thread only remembers signers in campaigns.
+        assert_eq!(remembered(), None);
 
         let second =
             with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
@@ -1315,13 +1355,22 @@ mod tests {
         assert_eq!(state.private_key_signers.len(), 1);
         assert_eq!(first, second);
 
-        // Another state gets the signer that the thread remembers.
-        let mut state = CheatcodesCore::default();
-        let third =
-            with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
-                .unwrap();
-        assert_eq!(state.private_key_signers.len(), 1);
-        assert_eq!(first, third);
+        // In a campaign, another state gets the signer that the thread remembers.
+        let campaign = ThreadSigners::remember();
+        for _ in 0..2 {
+            let mut state = CheatcodesCore::default();
+            let third =
+                with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
+                    .unwrap();
+            assert_eq!(state.private_key_signers.len(), 1);
+            assert_eq!(first, third);
+            assert_eq!(remembered(), Some(1));
+        }
+        // A campaign that the thread runs meanwhile leaves them to the first one.
+        drop(ThreadSigners::remember());
+        assert_eq!(remembered(), Some(1));
+        drop(campaign);
+        assert_eq!(remembered(), None);
     }
 
     #[test]

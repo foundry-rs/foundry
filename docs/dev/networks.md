@@ -119,8 +119,13 @@ state. Then implement the integration in layers.
    required.
 3. Add the concrete `FoundryEvmNetwork` and `FoundryEvmFactory` adapter under
    `crates/evm/core/src/evm/`. Implement `FoundryTxConversion` and `FoundryExecutionHooks` on the
-   evm2 type family. Keep conversions between RPC types and execution types at this boundary;
-   running-state hooks must use the supplied EVM, not a reconstructed factory.
+   evm2 type family. Build the opcode tables with `edgecov::with_instrumentation`, so that
+   `EDGECOV` and `CMPLOG` work, and choose one with `edgecov::select_config`, so that campaign
+   timeouts and interrupts can stop a running call. A network with the base opcode table uses
+   `edgecov::execution_config` instead. Add the factory to the test
+   `networks_add_only_instrumentation_to_their_opcode_tables`. Keep conversions between RPC types
+   and execution types at this boundary; running-state hooks must use the supplied EVM, not a
+   reconstructed factory.
 4. Thread the associated spec, block, transaction, halt, context, and journal types through typed
    execution code. Keep custom-family state and algorithms in concrete implementations instead of
    adding optional custom state to the generic backend. Avoid converting back to Ethereum types in
@@ -190,12 +195,13 @@ some hardforks. A fork that executes at a later hardfork than its block's needs 
 into the fork's accepted state, not the journal, and an earlier spec does not undo them. Anvil
 applies them when it sets up its fork.
 
-Isolated calls, `vm.executeTransaction`, and `vm.transact` run as nested transactions on an EVM
-that [`ExecutionLifecycle::nested_evm`](../../crates/evm/core/src/evm/lifecycle.rs) builds from
-the running transaction's state, with network extension state derived from the running EVM. Their
-transaction context remains distinct: an isolated call belongs to its enclosing transaction and
-continues its derived state (`FoundryEvmExt::set_preserve_transaction_state`), while
-`executeTransaction` runs a fresh one.
+Isolated calls, `vm.executeTransaction`, and `vm.transact` run as nested transactions on their own
+EVM, with network extension state derived from the running EVM.
+[`ExecutionLifecycle::nested_evm`](../../crates/evm/core/src/evm/lifecycle.rs) copies the running
+transaction's state into it; for an isolated call, `ExecutionLifecycle::isolated_evm` reads that
+state in place instead. Their transaction context remains distinct: an isolated call belongs to its
+enclosing transaction and continues its derived state
+(`FoundryEvmExt::set_preserve_transaction_state`), while `executeTransaction` runs a fresh one.
 
 Historical replay retains the RPC envelope's system classification after transaction conversion.
 Replay deliberately skips system envelopes unsupported by the selected execution family without

@@ -609,6 +609,10 @@ impl SymbolicExecutor {
             }
         }
 
+        // The recorded split runs the cheatcode call again.
+        if self.record_late_state_split(executor, state, &creator_word, &[AccountPart::Nonce]) {
+            return Ok(StepOutcome::Continue);
+        }
         let nonce = state.world.nonce(executor, creator)?;
         // EIP-2681: the create fails at a `u64::MAX` creator nonce, so the cheatcode reverts.
         if nonce == u64::MAX {
@@ -618,6 +622,10 @@ impl SymbolicExecutor {
         }
         let created = creator.create(nonce);
         let created_word = SymExpr::constant(&mut self.cx, address_word(created));
+        let parts = [AccountPart::Code, AccountPart::Nonce, AccountPart::Storage];
+        if self.record_late_state_split(executor, state, &created_word, &parts) {
+            return Ok(StepOutcome::Continue);
+        }
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
@@ -1063,6 +1071,35 @@ impl SymbolicExecutor {
             if in_size < 4 + 32 * vm_params(selector).len() {
                 return Ok(words);
             }
+            let used_parts = match selector {
+                getNonce_0Call::SELECTOR
+                | setNonceCall::SELECTOR
+                | setNonceUnsafeCall::SELECTOR
+                | resetNonceCall::SELECTOR => {
+                    &[AccountPart::Code, AccountPart::Nonce, AccountPart::Storage][..]
+                }
+                loadCall::SELECTOR => &[AccountPart::Storage],
+                etchCall::SELECTOR
+                | storeCall::SELECTOR
+                | setArbitraryStorage_0Call::SELECTOR
+                | setArbitraryStorage_1Call::SELECTOR
+                | mockCall_0Call::SELECTOR
+                | mockCall_1Call::SELECTOR
+                | mockCall_2Call::SELECTOR
+                | mockCall_3Call::SELECTOR
+                | mockCallRevert_0Call::SELECTOR
+                | mockCallRevert_1Call::SELECTOR
+                | mockCallRevert_2Call::SELECTOR
+                | mockCallRevert_3Call::SELECTOR
+                | mockCalls_0Call::SELECTOR
+                | mockCalls_1Call::SELECTOR => &[AccountPart::Code, AccountPart::Storage],
+                _ => &[],
+            };
+            if !used_parts.is_empty() {
+                // The caller forks on the recorded split.
+                let account = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
+                self.record_late_state_split(executor, state, &account, used_parts);
+            }
             let store = selector == storeCall::SELECTOR;
             let store_word = store
                 .then(|| read_abi_word_arg(&mut self.cx, memory, args_offset, 0))
@@ -1155,6 +1192,8 @@ impl SymbolicExecutor {
             )
         {
             let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
+            let parts = [AccountPart::Code, AccountPart::Storage];
+            self.record_late_state_split(executor, state, &word, &parts);
             words = self.known_pranked_words(executor, state, std::slice::from_ref(&word), words);
         }
         if !state.world.has_guarded_addresses() {
@@ -2512,28 +2551,22 @@ impl SymbolicExecutor {
                 let word = state
                     .link_known_symbolic_address_alias(&mut self.cx, &word)
                     .address_operand(&mut self.cx);
-                let exists = if let Some(account) = state.world.resolve_address(&word) {
+                // Only reads the address, so a free one takes no alias, which later reads would
+                // resolve to an empty account. A fixed one may be the account that a persistent
+                // free address names.
+                let mut accounts = state.persistent_accounts.iter().copied().collect::<Vec<_>>();
+                accounts.sort_unstable();
+                for &account in &accounts {
                     state.world.record_state_read(account);
-                    let exists = state.persistent_accounts.contains(&account);
-                    SymExpr::constant(&mut self.cx, U256::from(exists))
-                } else {
-                    // Only reads the address, so a free one takes no alias, which later reads
-                    // would resolve to an empty account.
-                    let mut accounts =
-                        state.persistent_accounts.iter().copied().collect::<Vec<_>>();
-                    accounts.sort_unstable();
-                    for &account in &accounts {
-                        state.world.record_state_read(account);
-                    }
-                    let conditions = accounts
-                        .into_iter()
-                        .map(|account| {
-                            state.world.symbolic_address_condition(&mut self.cx, &word, account)
-                        })
-                        .collect();
-                    let exists = SymBoolExpr::or(&mut self.cx, conditions);
-                    SymExpr::bool_word(&mut self.cx, exists)
-                };
+                }
+                let conditions = accounts
+                    .into_iter()
+                    .map(|account| {
+                        state.world.symbolic_address_condition(&mut self.cx, &word, account)
+                    })
+                    .collect();
+                let exists = SymBoolExpr::or(&mut self.cx, conditions);
+                let exists = SymExpr::bool_word(&mut self.cx, exists);
                 Ok(CheatcodeOutcome::Continue(vec![exists]))
             }
             activeForkCall::SELECTOR => {

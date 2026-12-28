@@ -2917,7 +2917,10 @@ impl EthApi<FoundryNetwork> {
         } else {
             let transaction = self.sign_request(&from, typed_tx)?;
             self.ensure_typed_transaction_supported(&transaction)?;
-            Ok(PendingTransaction::new(transaction)?)
+            // The key of `from` signed the transaction, or `from` is the sender of an unsigned
+            // deposit, so the sender needs no recovery.
+            debug_assert_eq!(transaction.recover().ok(), Some(from));
+            Ok(PendingTransaction::with_sender(transaction.into(), from))
         }
     }
 
@@ -4226,6 +4229,10 @@ impl EthApi<FoundryNetwork> {
         if to_block > best {
             return Err(BlockchainError::BlockOutOfRange(best, to_block));
         }
+        self.inner_logs(filter).await
+    }
+
+    async fn inner_logs(&self, filter: Filter) -> Result<Vec<Log>> {
         if filter.block_option.get_to_block().is_some_and(BlockNumber::is_pending) {
             let transactions = self.pool.ready_transactions().collect();
             return self.backend.logs_with_pending_block(filter, transactions).await;
@@ -4313,7 +4320,7 @@ impl EthApi<FoundryNetwork> {
     pub async fn get_filter_logs(&self, id: &str) -> Result<Vec<Log>> {
         rpc_info!("eth_getFilterLogs");
         if let Some(filter) = self.filters.get_log_filter(id).await {
-            self.backend.logs(filter).await
+            self.inner_logs(filter).await
         } else {
             Err(BlockchainError::FilterNotFound)
         }

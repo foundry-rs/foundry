@@ -25,12 +25,12 @@
 use crate::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER},
     evm::{
-        BackingDb, BlockContext, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
-        ExecutionLifecycle, ExecutionPhase, ForkDb, ForkInfo, ForkPosition, FoundryDatabase,
-        FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork, FoundryExecutionHooks,
-        FoundryTxConversion, PersistentWrite, PreparedTx, SpecFor, StoredExt,
-        TransactionRequestFor, TxFor, TxResultFor, TypesFor, block_txs, evm_env, full_transactions,
-        merge_untracked_nested_changes,
+        BackingDb, BlockContext, CapturedState, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor,
+        ExecutedNested, ExecutionLifecycle, ExecutionPhase, ForkDb, ForkInfo, ForkPosition,
+        FoundryDatabase, FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork,
+        FoundryExecutionHooks, FoundryTxConversion, LocalDb, PersistentWrite, PreparedTx, SpecFor,
+        StoredExt, TransactionRequestFor, TxFor, TxResultFor, TypesFor, block_txs, evm_env,
+        full_transactions, merge_untracked_nested_changes, set_block_hash,
     },
     fork::{BlockEnv, CreateFork, Fork as RemoteFork, ForkId, ForkResult, MultiFork},
     opts::{EvmOpts, ExecutionSpecContext},
@@ -54,8 +54,7 @@ use evm2::{
     EvmFeatures, Inspector,
     bytecode::Bytecode,
     evm::{
-        AccountInfo, Cache, DbResult, DynDatabase, EmptyDB, InMemoryDB, PendingState, State,
-        StateSnapshot,
+        AccountInfo, Cache, DbResult, DynDatabase, InMemoryDB, PendingState, State,
         bal::{Bal, BlockAccessIndex},
     },
 };
@@ -202,7 +201,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         );
 
         let track = fork.evm_opts.networks.is_monad();
-        let mut backend = Self::with_fork_manager(forks, EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(forks, LocalDb::default(), env);
         let id = backend.insert_prepared_fork(fork.url, resolved, env, track)?;
         let mut evm = backend.lifecycle.create_evm();
         backend.lifecycle.select_fork(&mut evm, Some(id), ExecutionPhase::Boundary)?;
@@ -220,7 +219,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         env: EvmEnvFor<FEN>,
     ) -> eyre::Result<Self> {
         trace!(target: "backend", forking_mode=?fork.is_some(), "creating executor backend");
-        let mut backend = Self::with_fork_manager(forks, EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(forks, LocalDb::default(), env);
         if let Some(fork) = fork {
             let track = fork.evm_opts.networks.is_monad();
             let id = backend.insert_fork(fork, Some(env), track)?;
@@ -276,7 +275,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Network state can depend on the hardfork, such as Tempo's genesis, so a test contract pinned
     /// to another hardfork needs its own seed.
     pub fn clone_empty_with_env(&self, env: EvmEnvFor<FEN>) -> Self {
-        let mut backend = Self::with_fork_manager(self.forks.clone(), EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(self.forks.clone(), LocalDb::default(), env);
         backend.set_networks(self.networks);
         backend
     }
@@ -987,7 +986,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             source_chain_id,
             self.networks,
         );
-        apply_chain_specific_tx_replay_env_changes_for_chain(&mut env, source_chain_id);
+        self.replay_env(&mut env, source_chain_id);
         env.initial_call_depth = depth - TypesFor::<FEN>::tx_call_depth_offset(&tx);
 
         // Networks with block-position state only replay the transaction that immediately follows
@@ -1208,7 +1207,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
 
     /// Sets the hash of block `number` in the running context.
     pub fn set_blockhash(&self, number: U256, hash: B256, evm: &mut FoundryEvmFor<'_, FEN>) {
-        evm.state_mut().overlay_db_mut().insert_block_hash(&number, &hash);
+        set_block_hash(evm.state_mut(), number, hash);
     }
 
     /// Refetches `field` of `address` from the active fork's remote, after an out-of-band RPC
@@ -1333,7 +1332,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         evm: &mut FoundryEvmFor<'_, FEN>,
         action: RevertStateSnapshotAction,
         phase: ExecutionPhase,
-    ) -> Option<StateSnapshot> {
+    ) -> Option<CapturedState> {
         trace!(?id, "revert snapshot");
         if !self.lifecycle.has_snapshot(id) {
             warn!(target: "backend", "No snapshot to revert for {}", id);
@@ -1487,6 +1486,20 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         self.lifecycle.factory().env_with_spec(env, spec)
     }
 
+    /// Adapts `env` to replay mined transactions of the chain `source_chain_id` as the chain ran
+    /// them.
+    ///
+    /// Under EIP-8037 the EIP-7825 cap divides a transaction's gas into regular gas and the state
+    /// gas reservoir instead of limiting it, so the replay keeps the network's cap even where
+    /// Foundry lifts it.
+    fn replay_env(&self, env: &mut EvmEnvFor<FEN>, source_chain_id: ChainId) {
+        if env.version.feature(EvmFeatures::EIP8037) {
+            env.version.tx_gas_limit_cap =
+                self.lifecycle.factory().version(env.spec, source_chain_id).tx_gas_limit_cap;
+        }
+        apply_chain_specific_tx_replay_env_changes_for_chain(env, source_chain_id);
+    }
+
     fn fork_source_chain_id(&self, id: LocalForkId) -> eyre::Result<ChainId> {
         self.lifecycle
             .forks()
@@ -1621,7 +1634,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         source_chain_id: ChainId,
     ) -> eyre::Result<Cache> {
         let transactions = full_transactions(block)?;
-        apply_chain_specific_tx_replay_env_changes_for_chain(&mut env, source_chain_id);
+        self.replay_env(&mut env, source_chain_id);
 
         let now = Instant::now();
         let mut evm = self.lifecycle.factory().create_evm(db.clone_backing(), env);
