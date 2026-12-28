@@ -218,7 +218,6 @@ pub(crate) fn handle_expect_revert(
                 _ => {
                     // The revert doesn't match our criteria, which means it's a different revert
                     // For expectRevert with count=0, any revert should fail the test
-
                     // Provide more specific error messages based on what was expected
                     if let Some(reverter) = expected_revert.reverter {
                         if expected_revert.reason.is_some() {
