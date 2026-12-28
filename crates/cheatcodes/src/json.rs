@@ -633,8 +633,7 @@ fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSo
             } else {
                 // Fallback to alphabetical sorting if no matching struct is found.
                 // See: [#3647](https://github.com/foundry-rs/foundry/pull/3647)
-                let ordered_object: BTreeMap<_, _> =
-                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let ordered_object: BTreeMap<_, _> = map.iter().collect();
                 ordered_object
                     .values()
                     .map(|value| _json_value_to_token(value, defs))
