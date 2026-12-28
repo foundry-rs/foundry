@@ -2,7 +2,7 @@
 //! endpoints opened.
 
 use alloy_primitives::{Address, B256, utils::format_units};
-use alloy_provider::RootProvider;
+use alloy_provider::{Provider, RootProvider};
 use clap::{Parser, Subcommand};
 use eyre::{Result, WrapErr, bail, eyre};
 use foundry_cli::json::{
@@ -347,6 +347,14 @@ async fn close_channel(
 ) -> Result<Option<ClosedChannel>> {
     let (session, store) = session_provider(rpc_url, target, settlement_rpc_url)?;
     let chain = RootProvider::<TempoNetwork>::new_http(session.rpc_url().clone());
+    // Another network shows no deposit for this channel, which would read as closed.
+    let rpc_chain_id = chain.get_chain_id().await?;
+    if rpc_chain_id != target.chain_id {
+        bail!(
+            "the settlement RPC is on chain {rpc_chain_id}, but the channel is on chain {}",
+            target.chain_id
+        );
+    }
     if read_on_chain_channel_state(&chain, target.channel_id).await?.deposit == 0 {
         if let Some(kept) = forget(&store, &chain, rpc_url, target).await? {
             bail!("the chain shows no deposit in this channel, but it was kept: {kept}");

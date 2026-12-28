@@ -55,11 +55,13 @@ struct Mock {
     payee: Address,
     /// On-chain channel deposit.
     deposit: u128,
+    /// The chain ID the chain RPC reports.
+    chain_id: u64,
 }
 
 impl Default for Mock {
     fn default() -> Self {
-        Self { refuse_close: false, payee: PAYEE, deposit: DEPOSIT }
+        Self { refuse_close: false, payee: PAYEE, deposit: DEPOSIT, chain_id: CHAIN_ID }
     }
 }
 
@@ -70,6 +72,7 @@ struct MockServer {
     challenge: String,
     refuse_close: bool,
     deposit: Mutex<u128>,
+    chain_id: u64,
     /// Every credential the paid RPC received.
     credentials: Mutex<Vec<Value>>,
 }
@@ -107,6 +110,7 @@ impl MockServer {
             challenge: format_www_authenticate(&challenge).unwrap(),
             refuse_close: mock.refuse_close,
             deposit: Mutex::new(mock.deposit),
+            chain_id: mock.chain_id,
             credentials: Mutex::default(),
         });
         let app = Router::new()
@@ -166,7 +170,7 @@ async fn chain_rpc(
     Json(request): Json<Value>,
 ) -> Json<Value> {
     let result = match request["method"].as_str().unwrap() {
-        "eth_chainId" => json!(format!("{CHAIN_ID:#x}")),
+        "eth_chainId" => json!(format!("{:#x}", server.chain_id)),
         // `getChannelState` returns (settled, deposit, closeRequestedAt).
         "eth_call" => {
             let deposit = *server.deposit.lock().unwrap();
@@ -432,6 +436,30 @@ async fn tempo_session_close_forgets_channel_already_closed_on_chain(cmd: _) {
         ));
     assert!(server.credentials().is_empty());
     session(&mut cmd, tempo_home.path()).arg("list").assert_success().stdout_eq("");
+}
+
+#[casttest]
+async fn tempo_session_close_keeps_channel_when_settlement_rpc_is_another_chain(cmd: _) {
+    // Another network shows no deposit for the channel.
+    let server = MockServer::spawn(Mock { deposit: 0, chain_id: 4217, ..Default::default() }).await;
+    let tempo_home = tempfile::tempdir().unwrap();
+    let channel_id = write_stores(tempo_home.path(), &server).await;
+
+    session(&mut cmd, tempo_home.path())
+        .args(["close", &channel_id.to_string(), "--rpc-url", &server.rpc_url()])
+        .args(["--settlement-rpc-url", &server.chain_url()])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(format!(
+            "Error: failed to close channel {channel_id}: the settlement RPC is on chain 4217, \
+             but the channel is on chain {CHAIN_ID}\nError: failed to close 1 of 1 session \
+             channels\n"
+        ));
+    assert!(server.credentials().is_empty());
+    session(&mut cmd, tempo_home.path())
+        .arg("list")
+        .assert_success()
+        .stdout_eq(channel_row(&server, channel_id));
 }
 
 #[casttest]
