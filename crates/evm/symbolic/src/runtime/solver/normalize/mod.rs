@@ -1,6 +1,6 @@
 //! Constraint and expression normalization for solver queries.
 
-use super::*;
+use super::{reasoning::remove_implied_monotonic_constraints, *};
 use std::cell::RefCell;
 
 mod mul_div;
@@ -25,6 +25,11 @@ pub(super) struct NormalizationCache {
     requires_independent_context: HashMap<SymBoolExpr, bool>,
     /// Independent groups of conjuncts, simplified. The queries of a path differ in few groups.
     groups: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
+    /// Whole conjunctions, normalized. A branch normalizes the same set several times: its
+    /// feasibility check, the complement check of its sibling, and its model.
+    sets: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
+    /// Normalized conjunctions without the comparisons the others imply.
+    without_implied_monotonic: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
 }
 
 impl NormalizationCache {
@@ -32,6 +37,23 @@ impl NormalizationCache {
         self.normalized.clear();
         self.requires_independent_context.clear();
         self.groups.clear();
+        self.sets.clear();
+        self.without_implied_monotonic.clear();
+    }
+
+    /// Returns the memoized [`remove_implied_monotonic_constraints`] of a normalized conjunction.
+    pub(super) fn remove_implied_monotonic_constraints(
+        &mut self,
+        constraints: Vec<SymBoolExpr>,
+    ) -> Vec<SymBoolExpr> {
+        if let Some(reduced) = self.without_implied_monotonic.get(&constraints) {
+            return reduced.clone();
+        }
+        let reduced = remove_implied_monotonic_constraints(constraints.clone());
+        if self.without_implied_monotonic.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.without_implied_monotonic.insert(constraints, reduced.clone());
+        }
+        reduced
     }
 
     /// Returns the memoized context-dependence classification of one conjunct.
@@ -49,6 +71,22 @@ impl NormalizationCache {
 
 /// Reuses context-free normalization results while retaining per-query contextual rewrites.
 pub(super) fn normalize_constraints_for_solver_cached(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    cache: &mut NormalizationCache,
+) -> Vec<SymBoolExpr> {
+    if let Some(normalized) = cache.sets.get(constraints) {
+        return normalized.clone();
+    }
+    let normalized = normalize_constraints_for_solver_uncached(cx, constraints, cache);
+    // A run that timed out may have skipped rewrites, so only complete results are reused.
+    if cache.sets.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out() {
+        cache.sets.insert(constraints.to_vec(), normalized.clone());
+    }
+    normalized
+}
+
+fn normalize_constraints_for_solver_uncached(
     cx: &mut SymCx,
     constraints: &[SymBoolExpr],
     cache: &mut NormalizationCache,

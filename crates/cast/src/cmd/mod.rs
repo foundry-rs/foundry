@@ -180,6 +180,7 @@ pub mod keychain;
 pub mod logs;
 pub(crate) mod miner;
 pub mod mktx;
+pub mod multicall;
 pub(crate) mod permit;
 pub mod permit2;
 pub mod price_feed;

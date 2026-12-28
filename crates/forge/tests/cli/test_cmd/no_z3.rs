@@ -1678,3 +1678,271 @@ contract SymbolicUnknownNotRevertAll is Test {
         "{control}"
     );
 }
+
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_persistent_solver_sessions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPersistentSession.t.sol",
+        r#"
+contract SymbolicPersistentSession {
+    // Three nonlinear semiprime branches so local fallback cannot decide them and every run issues
+    // multiple SMT queries.
+    function checkMultiQuery(uint256 a, uint256 b, uint8 mode) public pure {
+        if (mode == 0) {
+            if (
+                a > 1 && b > 1
+                    && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
+            ) {
+                assert(false);
+            }
+        } else if (mode == 1) {
+            if (
+                a > 1 && b > 1
+                    && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e603
+            ) {
+                assert(false);
+            }
+        } else {
+            if (
+                a > 1 && b > 1
+                    && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e607
+            ) {
+                assert(false);
+            }
+        }
+    }
+}
+"#,
+    );
+    prj.update_config(|config| {
+        config.symbolic.integer_encoding = foundry_config::SymbolicIntegerEncoding::Off;
+    });
+    cmd.arg("build").assert_success();
+
+    let base_path = std::env::var("PATH").unwrap();
+
+    // 1. Bitwuzla >= 0.10.0 reuses one persistent process across `(reset)` with quoted echo output.
+    let bin_v10 = prj.root().join("bin-v10");
+    std::fs::create_dir(&bin_v10).unwrap();
+    let v10_pids = prj.root().join("bitwuzla-v10.pids");
+    let bitwuzla_v10 = bin_v10.join("bitwuzla");
+    std::fs::write(
+        &bitwuzla_v10,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.10.0\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+while IFS= read -r line; do
+    case "$line" in
+        "(check-sat)") printf 'unsat\n' ;;
+        "(echo \"foundry-query-complete\")") printf '"foundry-query-complete"\n' ;;
+    esac
+done
+"#,
+            v10_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bitwuzla_v10, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_v10.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver",
+            "bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
+    let pids = std::fs::read_to_string(&v10_pids).unwrap();
+    assert_eq!(
+        pids.lines().count(),
+        1,
+        "expected bitwuzla >= 0.10.0 to reuse one persistent session across {smt_queries} queries, got:\n{pids}"
+    );
+
+    // 2. Bitwuzla < 0.10.0 stays one-shot per query to avoid the upstream `(reset)` UAF.
+    let bin_v09 = prj.root().join("bin-v09");
+    std::fs::create_dir(&bin_v09).unwrap();
+    let v09_pids = prj.root().join("bitwuzla-v09.pids");
+    let bitwuzla_v09 = bin_v09.join("bitwuzla");
+    std::fs::write(
+        &bitwuzla_v09,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.9.1\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+cat >/dev/null
+printf 'unsat\n'
+"#,
+            v09_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bitwuzla_v09, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_v09.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver",
+            "bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
+    let pids = std::fs::read_to_string(&v09_pids).unwrap();
+    assert_eq!(
+        pids.lines().count() as u64,
+        smt_queries,
+        "expected bitwuzla 0.9.1 to spawn one process per query, got:\n{pids}"
+    );
+
+    // 3. Portfolio mode reuses persistent sessions for both z3 and bitwuzla >= 0.10.0.
+    let bin_port = prj.root().join("bin-port");
+    std::fs::create_dir(&bin_port).unwrap();
+    let port_z3_pids = prj.root().join("port-z3.pids");
+    let port_bz_pids = prj.root().join("port-bz.pids");
+    let mock_z3 = bin_port.join("z3");
+    std::fs::write(
+        &mock_z3,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'Z3 version 4.13.0\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+while IFS= read -r line; do
+    case "$line" in
+        "(check-sat)") printf 'unsat\n' ;;
+        "(echo \"foundry-query-complete\")") printf 'foundry-query-complete\n' ;;
+    esac
+done
+"#,
+            port_z3_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_z3, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mock_bz = bin_port.join("bitwuzla");
+    std::fs::write(
+        &mock_bz,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.11.0\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+while IFS= read -r line; do
+    case "$line" in
+        "(check-sat)") printf 'unsat\n' ;;
+        "(echo \"foundry-query-complete\")") printf '"foundry-query-complete"\n' ;;
+    esac
+done
+"#,
+            port_bz_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_bz, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_port.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver-portfolio",
+            "z3,bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
+    let z3_pids = std::fs::read_to_string(&port_z3_pids).unwrap();
+    let bz_pids = std::fs::read_to_string(&port_bz_pids).unwrap();
+    assert_eq!(
+        z3_pids.lines().count(),
+        1,
+        "expected z3 portfolio session reuse across {smt_queries} queries, got:\n{z3_pids}"
+    );
+    assert_eq!(
+        bz_pids.lines().count(),
+        1,
+        "expected bitwuzla portfolio session reuse across {smt_queries} queries, got:\n{bz_pids}"
+    );
+
+    // 4. A crashed persistent session falls back to a one-shot process cleanly.
+    let bin_crash = prj.root().join("bin-crash");
+    std::fs::create_dir(&bin_crash).unwrap();
+    let mock_crash = bin_crash.join("bitwuzla");
+    std::fs::write(
+        &mock_crash,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.10.0\n'
+    exit 0
+fi
+IFS= read -r first_line || exit 1
+if [ "$first_line" = "(reset)" ]; then
+    exit 1
+fi
+cat >/dev/null
+printf 'unsat\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_crash, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_crash.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver",
+            "bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+}

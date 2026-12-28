@@ -145,6 +145,7 @@ mod logs;
 mod mktx;
 #[cfg(feature = "monad")]
 mod monad;
+mod multicall;
 mod receipt;
 mod rpc;
 mod run;
