@@ -19,10 +19,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     ops::{ControlFlow, Range},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 mod data;
@@ -41,8 +38,8 @@ use deps::{ConstructorContext, PreprocessorDependencies, remove_bytecode_depende
 /// See <https://github.com/foundry-rs/foundry/pull/10010>.
 #[derive(Clone, Debug, Default)]
 pub struct DynamicTestLinkingPreprocessor {
-    /// Set when preprocessing changes any compiler input. Shared by clones.
-    rewrote_sources: Arc<AtomicBool>,
+    /// Source units that preprocessing changed or generated. Shared by clones.
+    rewritten_sources: Arc<Mutex<HashSet<PathBuf>>>,
     /// One warning per compiler job that disabled DTL; printed after a successful compile.
     /// Skipping the print when solc fails avoids duplicating solc's own diagnostics
     /// (see <https://github.com/foundry-rs/foundry/issues/17913>).
@@ -52,7 +49,12 @@ pub struct DynamicTestLinkingPreprocessor {
 impl DynamicTestLinkingPreprocessor {
     /// Returns whether preprocessing changed any compiler input.
     pub fn rewrote_sources(&self) -> bool {
-        self.rewrote_sources.load(Ordering::Relaxed)
+        self.rewritten_sources.lock().is_ok_and(|sources| !sources.is_empty())
+    }
+
+    /// Returns whether preprocessing changed or generated the given source unit.
+    pub fn rewrote_source(&self, source_unit: &Path) -> bool {
+        self.rewritten_sources.lock().is_ok_and(|sources| sources.contains(source_unit))
     }
 
     /// Takes the pending "dynamic test linking disabled" warnings.
@@ -66,7 +68,7 @@ impl DynamicTestLinkingPreprocessor {
 
 impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
     fn cache_version(&self) -> u64 {
-        14
+        16
     }
 
     fn preprocess(
@@ -103,6 +105,17 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
             return Ok(());
         }
 
+        let mut parser_paths = paths.clone();
+        parser_paths.include_paths.extend(input.cli_settings.include_paths.iter().cloned());
+
+        // External functions of the generated interface take `memory` parameters, which Solidity
+        // supports since 0.6.9. Older sources stay native and can embed any of their imports.
+        if input.version < semver::Version::new(0, 6, 9) {
+            trace!(version = %input.version, "compiler does not support dynamic test linking");
+            track_native_imports(&parser_paths, &input.input.sources, mocks, preprocessor_state);
+            return Ok(());
+        }
+
         let constructor_context = ConstructorContext {
             abi_coder_v2: input.version >= semver::Version::new(0, 8, 0),
             // Without an explicit target, preserve native validation rather than guessing the
@@ -112,6 +125,8 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
                 .settings
                 .evm_version
                 .is_some_and(|version| version >= EvmVersion::Constantinople),
+            // A generated free function encodes the constructor arguments.
+            supports_free_functions: input.version >= semver::Version::new(0, 7, 1),
         };
         // Avoid the via-IR address-return stack error with uint160, retaining canonical ABI checks.
         // Keep this compatibility workaround scoped to the verified compiler releases.
@@ -125,8 +140,6 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
             );
         let original_sources = input.input.sources.clone();
         let mut updates = Updates::default();
-        let mut parser_paths = paths.clone();
-        parser_paths.include_paths.extend(input.cli_settings.include_paths.iter().cloned());
         let mut compiler =
             foundry_compilers::resolver::parse::SolParser::new(parser_paths.with_language_ref())
                 .into_compiler();
@@ -183,8 +196,12 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
                 source_units,
             );
 
-            // Extend existing sources with preprocessor deploy helper sources.
-            sources.extend(create_deploy_helpers(gcx, constructor_context, &data));
+            // Extend existing sources with preprocessor deploy helper sources. A compiler without
+            // free functions can't parse them and doesn't need them, because deployments with
+            // constructor arguments stay native there.
+            if constructor_context.supports_free_functions {
+                sources.extend(create_deploy_helpers(gcx, constructor_context, &data));
+            }
 
             // Generate and apply preprocessor source updates.
             updates =
@@ -203,13 +220,12 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
                 warn!("dynamic test linking analysis failed; using native bytecode");
             }
             input.input.sources = original_sources;
-            let dependencies = native_import_dependencies(&parser_paths, &input.input.sources);
-            let affected = dependencies.len();
-            for (path, state) in dependencies {
-                if preprocessor_state.update(path.clone(), Some(state)) {
-                    mocks.remove(&path);
-                }
-            }
+            let affected = track_native_imports(
+                &parser_paths,
+                &input.input.sources,
+                mocks,
+                preprocessor_state,
+            );
             if affected > 0 {
                 let reason = reason
                     .as_deref()
@@ -226,8 +242,15 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
         } else {
             // Lets source locations reported by the compiler be mapped back to the files on disk.
             preprocessor_state.record_source_updates(&updates);
-            if input.input.sources != original_sources {
-                self.rewrote_sources.store(true, Ordering::Relaxed);
+            if let Ok(mut rewritten) = self.rewritten_sources.lock() {
+                rewritten.extend(
+                    input
+                        .input
+                        .sources
+                        .iter()
+                        .filter(|(path, source)| original_sources.get(*path) != Some(*source))
+                        .map(|(path, _)| path.clone()),
+                );
             }
         }
 
@@ -248,18 +271,18 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
         previous: &BTreeSet<PathBuf>,
         current: &BTreeSet<PathBuf>,
     ) -> bool {
-        if !current.is_subset(previous) {
-            return true;
-        }
         // Rewriting reads source units only to require a unique artifact path suffix and to avoid
-        // deploy helper path collisions. A removal affects neither unless the removed unit is a
-        // helper path or ends with another unit's path.
-        previous.difference(current).any(|removed| {
-            let mut suffix = removed.components();
-            is_deploy_helper_path(removed)
+        // deploy helper path collisions. An added or removed unit affects neither unless it is a
+        // helper path or ends with the path of another previous unit, since a cached test can
+        // only depend on previous units. An unchanged test cannot reference a new unit without an
+        // import change, which invalidates it anyway.
+        let is_relevant = |unit: &PathBuf| {
+            let mut suffix = unit.components();
+            is_deploy_helper_path(unit)
                 || std::iter::from_fn(|| suffix.next().map(|_| suffix.as_path()))
                     .any(|suffix| !suffix.as_os_str().is_empty() && previous.contains(suffix))
-        })
+        };
+        current.symmetric_difference(previous).any(is_relevant)
     }
 }
 
@@ -340,7 +363,25 @@ impl Preprocessor<MultiCompiler> for DynamicTestLinkingPreprocessor {
     }
 }
 
-/// Tracks transitive imports of unmodified tests and scripts after analysis fails.
+/// Records transitive imports of unmodified tests and scripts, so that they compile again when an
+/// import changes. Returns the number of tests and scripts.
+fn track_native_imports(
+    paths: &ProjectPathsConfig<SolcLanguage>,
+    sources: &foundry_compilers::artifacts::Sources,
+    mocks: &mut HashSet<PathBuf>,
+    preprocessor_state: &mut PreprocessorState,
+) -> usize {
+    let dependencies = native_import_dependencies(paths, sources);
+    let affected = dependencies.len();
+    for (path, state) in dependencies {
+        if preprocessor_state.update(path.clone(), Some(state)) {
+            mocks.remove(&path);
+        }
+    }
+    affected
+}
+
+/// Returns transitive imports of unmodified tests and scripts.
 fn native_import_dependencies(
     paths: &ProjectPathsConfig<SolcLanguage>,
     sources: &foundry_compilers::artifacts::Sources,
@@ -1022,6 +1063,48 @@ mod tests {
                 if workaround { 0 } else { 8 }
             );
             assert_eq!(source.matches("payable(address(").count(), usize::from(workaround));
+        }
+    }
+
+    #[test]
+    fn rewriting_requires_compiler_support() {
+        // External functions accept `memory` parameters since 0.6.9, which the generated interface
+        // needs, and free functions, which encode constructor arguments, exist since 0.7.1.
+        for (version, rewrites, rewrites_arguments) in [
+            ("0.4.26", false, false),
+            ("0.5.17", false, false),
+            ("0.6.8", false, false),
+            ("0.6.9", true, false),
+            ("0.7.0", true, false),
+            ("0.7.1", true, true),
+        ] {
+            let (_root, paths, mut input) = input();
+            input.version = version.parse().unwrap();
+            input.input.sources = [
+                ("src/Dep.sol", "contract Dep {}"),
+                ("src/Args.sol", "contract Args { constructor(uint256 n) public {} }"),
+                (
+                    "test/Deploy.sol",
+                    "pragma experimental ABIEncoderV2; import '../src/Dep.sol'; import '../src/Args.sol'; contract Deploy { function deploy() public returns (bytes memory) { new Dep(); new Args(7); return type(Dep).creationCode; } }",
+                ),
+            ]
+            .into_iter()
+            .map(|(path, source)| (PathBuf::from(path), Source::new(source)))
+            .collect();
+            let original = input.input.sources.clone();
+            <DynamicTestLinkingPreprocessor as Preprocessor<SolcCompiler>>::preprocess(
+                &DynamicTestLinkingPreprocessor::default(),
+                &SolcCompiler::default(),
+                &mut input,
+                &paths,
+                &mut HashSet::new(),
+            )
+            .unwrap();
+            let source = &input.input.sources[&PathBuf::from("test/Deploy.sol")].content;
+            assert_eq!(!source.contains("new Dep()"), rewrites, "{version}");
+            assert_eq!(!source.contains("type(Dep).creationCode"), rewrites, "{version}");
+            assert_eq!(!source.contains("new Args(7)"), rewrites_arguments, "{version}");
+            assert_eq!(input.input.sources != original, rewrites, "{version}");
         }
     }
 

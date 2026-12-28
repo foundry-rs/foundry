@@ -53,9 +53,10 @@ use foundry_evm_core::{
         CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS, MAGIC_ASSUME,
     },
     evm::{
-        BlockEnvFor, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork, InterpreterFor,
-        MessageFor, MessageResultFor, PersistentWrite, SnapshotRestores, SpecFor,
-        TransactionRequestFor, TxFor, TxResultFor, restore_access_warmth,
+        BlockEnvFor, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork,
+        FoundryExecutionHooks, InterpreterFor, MessageFor, MessageResultFor, PersistentWrite,
+        PrecompileStorageAccess, SnapshotRestores, SpecFor, TransactionRequestFor, TxFor,
+        TxResultFor, TypesFor, restore_access_warmth,
     },
     utils::opcodes,
 };
@@ -67,13 +68,15 @@ use rand::Rng;
 use std::{
     cmp::max,
     collections::{BTreeMap, VecDeque},
-    fmt::Debug,
+    fmt::{Debug, Display},
     ops::Range,
     sync::{Arc, OnceLock, atomic::Ordering},
 };
 
 mod env_overrides;
 pub use env_overrides::EnvOverrideState;
+
+mod repeat;
 
 pub mod analysis;
 pub use analysis::CheatcodeAnalysis;
@@ -287,9 +290,6 @@ struct StorageHookInspectorState {
 pub struct GasMetering {
     /// True if gas metering is paused.
     pub paused: bool,
-    /// True if gas metering was resumed or reset during the test.
-    /// Used to reconcile gas when frame ends (if spent less than refunded).
-    pub touched: bool,
     /// True if gas metering should be reset to frame limit.
     pub reset: bool,
     /// Stores paused gas frames.
@@ -341,19 +341,14 @@ impl GasMetering {
 
     /// Resume paused gas metering.
     pub fn resume(&mut self) {
-        if self.paused {
-            self.paused = false;
-            self.touched = true;
-        }
+        self.paused = false;
         self.paused_frames.clear();
     }
 
     /// Reset gas to limit.
     pub fn reset(&mut self) {
-        self.paused = false;
-        self.touched = true;
+        self.resume();
         self.reset = true;
-        self.paused_frames.clear();
     }
 
     /// Preserves the receipt gas of an isolated transaction for gas snapshots.
@@ -440,20 +435,10 @@ impl ArbitraryStorage {
         self.explicit_slots.get(&address).is_some_and(|slots| slots.contains(&slot))
     }
 
-    /// Returns addresses explicitly marked with arbitrary storage.
-    fn targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.values.keys().copied()
-    }
-
     /// Returns addresses explicitly marked with arbitrary storage and whether nonzero slots are
     /// overwritten.
     fn target_overwrite_modes(&self) -> impl Iterator<Item = (Address, bool)> + '_ {
         self.values.keys().map(|address| (*address, self.overwrites.contains(address)))
-    }
-
-    /// Returns addresses that copy storage from arbitrary-storage targets.
-    fn copied_targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.copies.keys().copied()
     }
 
     /// Returns copied arbitrary-storage targets and their source address.
@@ -536,6 +521,7 @@ struct CreatedAccountsFrame {
     kind: CreatedAccountsFrameKind,
     depth: usize,
     checkpoint: usize,
+    unexpected_native_value: bool,
     /// Recorded log count when the frame started.
     recorded_logs: usize,
     /// Recorded log buffer generation when the frame started.
@@ -555,6 +541,7 @@ struct CreatedAccountChange {
 struct CreatedAccountsSnapshot {
     fork_id: Option<LocalForkId>,
     bindings: AddressHashMap<usize>,
+    unexpected_native_value: bool,
 }
 
 /// The gas prices `vm.nextCallGasPrice` set, each scoped to the frame that set it.
@@ -762,6 +749,10 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Unlike the global failure slot, this survives reverts, so callers still see the failure
     /// when the asserting call reverts afterwards.
     pub failed_assertion: Option<String>,
+    /// Failure of the last direct operation with native value, for empty revert diagnostics.
+    pub native_value_revert: Option<String>,
+    /// A successful use of native value that has not been rolled back.
+    pub unexpected_native_value: bool,
     /// Records failures by call site while set, so minimizers can tell failures apart.
     pub failure_trace: Option<FailureTrace>,
     /// Records where each call failed while set, so a replay can check it failed the same way.
@@ -771,6 +762,13 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub skip_host_effects: bool,
     /// Whether a cheatcode with effects outside the EVM was applied or skipped.
     pub had_host_effects: bool,
+    /// Whether the current call may give another result, or has an effect that is lost, if it is
+    /// not run again although nothing it loaded changed.
+    ///
+    /// Set by most cheatcodes, by creating a contract, whose address depends on a nonce, by
+    /// isolated calls whose loads are not all part of the current call's, and by precompiles that
+    /// read state outside of accounts.
+    pub unrepeatable: bool,
 
     /// Gas metering state.
     pub gas_metering: GasMetering,
@@ -818,13 +816,16 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub script_address: Option<Address>,
     /// Signatures identifier for decoding events and functions
     signatures_identifier: OnceLock<Option<SignaturesIdentifier>>,
-    /// Used to determine whether the broadcasted call has dynamic gas limit.
-    pub dynamic_gas_limit: bool,
+    /// Explicit CALL gas before the EIP-150 cap and value transfer stipend.
+    fixed_gas_limit: Option<u64>,
     // Custom execution evm version.
     pub execution_evm_version: Option<SpecFor<FEN>>,
 
     /// Per-fork opcode environment overrides and their state-snapshot copies.
     pub env_overrides: EnvOverrideState,
+
+    /// Whether `vm.setBlockhash` ever ran, after which a `BLOCKHASH` can change within a block.
+    pub block_hashes_set: bool,
 
     /// Per-state-snapshot copies of [`Self::fork_block_number_override`].
     pub fork_block_number_override_snapshots: HashMap<U256, Option<u64>>,
@@ -842,6 +843,12 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The isolated call's own nested transaction pays no fees; transactions that cheatcodes
     /// execute inside it start from this environment instead.
     pub isolation_env: Option<EvmEnvFor<FEN>>,
+
+    /// Accounts and slots that the transaction an isolated call runs in loaded before the call.
+    ///
+    /// The backend only records them once a cheatcode needs them, as that copies a backend shared
+    /// between executions.
+    pub isolation_loaded: Vec<(Address, Vec<U256>)>,
 
     /// Whether a replay is running whose fork-context changes cannot be merged into its parent.
     pub in_replay: bool,
@@ -939,10 +946,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             frame_rollback: Default::default(),
             persistent_write_snapshots: Default::default(),
             failed_assertion: None,
+            native_value_revert: None,
+            unexpected_native_value: false,
             failure_trace: Default::default(),
             failure_provenance: Default::default(),
             skip_host_effects: false,
             had_host_effects: false,
+            unrepeatable: false,
             gas_metering: Default::default(),
             gas_snapshots: Default::default(),
             pc: Default::default(),
@@ -961,12 +971,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             deprecated: Default::default(),
             script_address: Default::default(),
             signatures_identifier: Default::default(),
-            dynamic_gas_limit: Default::default(),
+            fixed_gas_limit: None,
             execution_evm_version: None,
             env_overrides: Default::default(),
+            block_hashes_set: false,
             fork_block_number_override_snapshots: Default::default(),
             in_isolation_context: false,
             isolation_env: None,
+            isolation_loaded: Default::default(),
             in_replay: false,
             deploy_code_depth: None,
             deploy_code_create_state_gas: 0,
@@ -1119,8 +1131,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         fork_id: Option<LocalForkId>,
     ) {
         let bindings = self.created_account_bindings(fork_id);
-        self.created_accounts_snapshots
-            .insert(snapshot_id, CreatedAccountsSnapshot { fork_id, bindings });
+        self.created_accounts_snapshots.insert(
+            snapshot_id,
+            CreatedAccountsSnapshot {
+                fork_id,
+                bindings,
+                unexpected_native_value: self.unexpected_native_value,
+            },
+        );
     }
 
     /// Restores creation ordering from a state snapshot.
@@ -1131,6 +1149,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.created_accounts_snapshots.get(&snapshot_id).cloned()
         };
         if let Some(snapshot) = snapshot {
+            self.unexpected_native_value = snapshot.unexpected_native_value;
             self.created_account_bindings.retain(|(fork_id, _), _| *fork_id != snapshot.fork_id);
             self.created_account_bindings.extend(
                 snapshot
@@ -1162,15 +1181,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.created_account_bindings.clear();
             self.created_account_changes.clear();
             self.created_accounts_frames.clear();
-            // Earlier snapshots contain no creations from the new root transaction.
+            // Earlier snapshots predate the new root transaction.
             for snapshot in self.created_accounts_snapshots.values_mut() {
                 snapshot.bindings.clear();
+                snapshot.unexpected_native_value = false;
             }
         }
         self.created_accounts_frames.push(CreatedAccountsFrame {
             kind,
             depth,
             checkpoint: self.created_account_changes.len(),
+            unexpected_native_value: self.unexpected_native_value,
             recorded_logs: self.core.recorded_logs.as_ref().map_or(0, Vec::len),
             recorded_logs_generation: self.core.recorded_logs_generation,
         });
@@ -1193,6 +1214,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let checkpoint = frame.checkpoint;
         self.created_accounts_frames.pop();
         if !success {
+            self.unexpected_native_value = frame.unexpected_native_value;
             // Logs of a failed frame are reverted. If the buffer was replaced inside the frame,
             // every log it holds was recorded by the frame.
             if let Some(logs) = &mut self.core.recorded_logs {
@@ -1266,6 +1288,30 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
+    /// Restores overrides before revert handling can exit the call or create hook early.
+    #[inline]
+    fn restore_call_overrides(&mut self, depth: usize, tx_origin: Address) {
+        if let Some(prank) = self.get_prank(depth).copied()
+            && depth == prank.depth
+        {
+            self.set_origin(tx_origin, prank.prank_origin);
+            if prank.single_call {
+                self.pranks.remove(&depth);
+            }
+        }
+
+        self.restore_next_call_gas_price(depth);
+
+        if let Some(broadcast) = self.broadcast.clone()
+            && depth == broadcast.depth
+        {
+            self.set_origin(tx_origin, broadcast.original_origin);
+            if broadcast.single_call {
+                self.broadcast = None;
+            }
+        }
+    }
+
     /// Adds a delegation to the active delegations list.
     pub fn add_delegation(&mut self, authorization: SignedAuthorization) {
         self.active_delegations.push(authorization);
@@ -1302,10 +1348,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // ensure the caller is allowed to execute cheatcodes,
         // but only if the backend is in forking mode
         let db = backend.backend();
-        db.ensure_cheatcode_access_forking_mode(&caller)?;
-        if interp.message().depth < message.depth {
-            db.ensure_cheatcode_access_forking_mode(&interp.message().code_address)?;
+        let mut access = db.ensure_cheatcode_access_forking_mode(&caller);
+        if access.is_ok() && interp.message().depth < message.depth {
+            access = db.ensure_cheatcode_access_forking_mode(&interp.message().code_address);
         }
+        // The caller can gain access before the call is run again.
+        self.unrepeatable |= access.is_err();
+        access?;
 
         let result = apply_dispatch(
             &decoded,
@@ -1336,6 +1385,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         gas: &mut GasTracker,
     ) -> Result {
         let caller = message.caller;
+        self.unrepeatable = true;
 
         // ensure the caller is allowed to execute cheatcodes,
         // but only if the backend is in forking mode
@@ -1436,6 +1486,24 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         data
     }
 
+    /// Records the storage accesses native precompiles made since the last call boundary, or
+    /// discards them when not recording.
+    fn record_precompile_storage_accesses(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+        TypesFor::<FEN>::track_precompile_storage_accesses(interp.host(), |access| {
+            if !self.recording_accesses {
+                return;
+            }
+            match access {
+                PrecompileStorageAccess::Read { address, slot } => {
+                    self.accesses.record_read(address, slot)
+                }
+                PrecompileStorageAccess::Write { address, slot } => {
+                    self.accesses.record_write(address, slot)
+                }
+            }
+        });
+    }
+
     /// Handles a call, accounting for whether the executor will isolate it as a transaction.
     ///
     /// If `isolate_call` is true, the executor owns the transaction nonce increment when the call
@@ -1448,9 +1516,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         executor: &mut dyn CheatcodesExecutor<FEN>,
         isolate_call: bool,
     ) -> Option<MessageResultFor<FEN>> {
+        // Settles accesses made outside any call, such as by fee handling, before cheatcodes run.
+        self.record_precompile_storage_accesses(interp);
         let tx_origin = interp.host().tx_env().origin;
         let curr_depth = usize::from(call.depth);
         let is_root = curr_depth == self.root_depth;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Call, curr_depth);
         if is_root {
             self.root_call_target = Some(call.destination);
@@ -1480,6 +1551,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
         }
 
+        // Consume the CALL operand before a cheatcode can issue a nested call.
+        let fixed_gas_limit = self.fixed_gas_limit.take();
         let target = call.destination;
         // Cheatcodes return the gas they did not spend, as `message_result` does.
         let mut gas = GasTracker::new(call.gas_limit);
@@ -1510,9 +1583,60 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return Some(MessageResultExt { stop, gas, output, ..Default::default() });
         }
 
+        // The precompile's answer depends on the senders of earlier transactions.
+        #[cfg(feature = "monad")]
+        if call.code_address == monad_evm2::reserve_balance::RESERVE_BALANCE_ADDRESS {
+            self.unrepeatable = true;
+        }
+
         if target == HARDHAT_CONSOLE_ADDRESS {
             return None;
         }
+
+        // The symbolic engine treats the `svm.*` helpers as cheatcodes, so a call to one leaves a
+        // pending prank or expectation to the next call.
+        if let Some(replay) = &mut self.core.symbolic_replay
+            && matches!(call.kind, MessageKind::Call | MessageKind::StaticCall)
+        {
+            let input = call.input.to_bytes(interp.memory());
+            if replay.is_helper_call(target, &input) {
+                let state = interp.host().state_mut();
+                let db = backend.backend();
+                let arbitrary = self.core.arbitrary_storage.as_ref();
+                let answer = replay.answer_helper(&input, |account| {
+                    let mut slots = db.lifecycle().loaded_storage(state, &account);
+                    // An isolated call finds the writes of the transaction around it here.
+                    if let Some(outer) = state.overlay_db().cache.storage.get(&account) {
+                        slots.extend(outer.slots.keys());
+                    }
+                    let mut changed = BTreeMap::new();
+                    for slot in slots {
+                        // An arbitrary slot had its value before it was drawn.
+                        let before = match arbitrary.and_then(|it| it.cached_value(account, slot)) {
+                            Some(drawn) => drawn,
+                            None => db.storage(account, slot).ok()?,
+                        };
+                        let value = state.storage_slot_untracked(&account, &slot).ok()?;
+                        if value != before {
+                            changed.insert(slot, value);
+                        }
+                    }
+                    Some(changed)
+                });
+                let (stop, output) = match answer {
+                    Some(data) => (InstrStop::Return, data),
+                    None => (
+                        InstrStop::Revert,
+                        Error::encode("symbolic replay has no value for this call"),
+                    ),
+                };
+                return Some(MessageResultExt { stop, gas, output, ..Default::default() });
+            }
+        }
+
+        // A callee can take or restore a snapshot before returning. Failed frames restore the flag.
+        self.unexpected_native_value |= self.core.config.evm_opts.deny_native_value
+            && transfer_value(call).is_some_and(|value| !value.is_zero());
 
         // `expectRevert`: track max call depth. This is also done in `initialize_interp`, but
         // precompile calls don't create an interpreter frame so we must also track it here.
@@ -1629,11 +1753,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         // Apply our broadcast
         if let Some(broadcast) = &mut self.broadcast {
-            // Additional check as transfers in forge scripts seem to be estimated at 2300
-            // by revm leading to "Intrinsic gas too low" failure when simulated on chain.
-            let is_fixed_gas_limit = call.gas_limit >= 21_000 && !self.dynamic_gas_limit;
-            self.dynamic_gas_limit = false;
-
             // We only apply a broadcast *to a specific depth*.
             //
             // We do this because any subsequent contract calls *must* exist on chain and
@@ -1695,8 +1814,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         .with_input(input)
                         .with_nonce(nonce)
                         .with_chain_id(chain_id);
-                    if is_fixed_gas_limit {
-                        tx_req.set_gas_limit(call.gas_limit)
+                    if let Some(gas_limit) = fixed_gas_limit {
+                        tx_req.set_gas_limit(gas_limit);
                     }
 
                     let active_delegations = std::mem::take(&mut self.active_delegations);
@@ -1867,11 +1986,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         None
     }
 
-    /// Returns addresses explicitly marked with arbitrary storage.
-    pub fn arbitrary_storage_targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::targets)
-    }
-
     /// Returns addresses explicitly marked with arbitrary storage and whether nonzero slots are
     /// overwritten.
     pub fn arbitrary_storage_target_overwrite_modes(
@@ -1882,11 +1996,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .as_ref()
             .into_iter()
             .flat_map(ArbitraryStorage::target_overwrite_modes)
-    }
-
-    /// Returns addresses that copy storage from arbitrary-storage targets.
-    pub fn arbitrary_storage_copied_targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::copied_targets)
     }
 
     /// Returns copied arbitrary-storage targets and their source address.
@@ -1919,9 +2028,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         slot: U256,
         value: U256,
     ) {
-        if let Some(storage) = &mut self.core.arbitrary_storage {
-            storage.replay_values.insert((address, slot), value);
-        }
+        self.core.arbitrary_storage().replay_values.insert((address, slot), value);
     }
 
     /// Draws a value for a slot of an arbitrary-storage address or copied target: its replay
@@ -2102,10 +2209,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return OpcodeSet::ALL;
         }
         let mut steps = OpcodeSet::EMPTY;
-        // After a resume or reset, the gas check runs when a frame returns or reverts.
-        if self.gas_metering.touched {
-            steps = steps.union(FRAME_END_OPCODES);
-        }
         if self.recorded_account_diffs_stack.is_some() {
             steps = steps.union(STATE_DIFF_OPCODES);
         }
@@ -2115,6 +2218,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // Mapping recording reads the stored slot and the 32- or 64-byte hash that derives it.
         if self.core.mapping_slots.is_some() {
             steps = steps.union(opcodes([op::SSTORE, op::KECCAK256]));
+        }
+        // Symbolic setup recording reads the input of each 32- or 64-byte hash.
+        if self.core.record_symbolic_setup {
+            steps = steps.union(opcodes([op::KECCAK256]));
         }
         // A log that fails `expectEmit` reverts its frame in the `step_end` of the instruction
         // that emitted it.
@@ -2269,22 +2376,24 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.check_mem_opcodes(interp, depth as u64);
         }
 
-        if self.core.mapping_slots.is_some() || !self.mapping_storage_store_hooks.is_empty() {
+        if self.core.mapping_slots.is_some()
+            || !self.mapping_storage_store_hooks.is_empty()
+            || self.core.record_symbolic_setup
+        {
             // `startMappingRecording`: record SSTORE.
             if let Some(mapping_slots) = &mut self.core.mapping_slots {
                 mapping_step(mapping_slots, interp);
             }
 
             let account = interp.message().destination;
-            let mapping_hook_active = self.active_storage_hook.is_none()
-                && self
-                    .mapping_storage_store_hooks
-                    .get(&account)
-                    .is_some_and(|hooks| !hooks.is_empty());
+            let mapping_hook_active =
+                self.active_storage_hook.is_none() && self.has_mapping_storage_store_hooks(account);
             if mapping_hook_active {
                 mapping_step(&mut self.storage_hook_mapping_slots, interp);
             }
-            self.pending_mapping_hash = if self.core.mapping_slots.is_some() || mapping_hook_active
+            self.pending_mapping_hash = if self.core.mapping_slots.is_some()
+                || mapping_hook_active
+                || self.core.record_symbolic_setup
             {
                 capture_mapping_hash(interp)
             } else {
@@ -2377,10 +2486,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.meter_gas_end(interp);
         }
 
-        if self.gas_metering.touched {
-            self.meter_gas_check(interp);
-        }
-
         // `setArbitraryStorage` and `copyStorage`: add arbitrary values to storage.
         if self.core.arbitrary_storage.is_some() {
             self.arbitrary_storage_end(interp);
@@ -2392,12 +2497,20 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             if let Some(mapping_slots) = &mut self.core.mapping_slots {
                 record_mapping_hash(mapping_slots, interp, pending);
             }
+            // Symbolic tests compare hashed storage slots and values with the hashes setup made.
+            // A hash left out only leaves its slot unrecognized, so the recording is bounded.
+            if self.core.record_symbolic_setup
+                && let Some(hash) = interp.stack().peek(0)
+                && self.core.setup_keccak_preimages.len() < MAX_SETUP_KECCAK_PREIMAGES
+                && !self.core.setup_keccak_preimages.contains_key(&B256::from(hash))
+            {
+                let input =
+                    Bytes::copy_from_slice(interp.memory().slice(pending.offset, pending.size));
+                Arc::make_mut(&mut self.core.setup_keccak_preimages).insert(hash.into(), input);
+            }
             // Storage hooks resolve only mapping entries, whose slots are 64-byte hashes.
             if pending.size == 0x40
-                && self
-                    .mapping_storage_store_hooks
-                    .get(&pending.address)
-                    .is_some_and(|hooks| !hooks.is_empty())
+                && self.has_mapping_storage_store_hooks(pending.address)
                 && self.active_storage_hook.is_none()
             {
                 record_mapping_hash(&mut self.storage_hook_mapping_slots, interp, pending);
@@ -2568,6 +2681,23 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
+    /// Keep the original failure as context without changing the EVM return data.
+    pub fn record_payment_failure(&mut self, call: &MessageFor<FEN>, reason: impl Display) {
+        if !call.value.is_zero()
+            && self.deploy_code_caller_depth(usize::from(call.depth)) == self.root_depth + 1
+            && self.expected_revert.is_none()
+        {
+            self.native_value_revert = Some(reason.to_string());
+        }
+    }
+
+    /// Called after `contract` self-destructs, with the balance it held.
+    pub fn selfdestruct_hook(&mut self, contract: &Address, target: &Address, value: &U256) {
+        // A contract that names itself as the target pays nobody.
+        self.unexpected_native_value |=
+            self.core.config.evm_opts.deny_native_value && contract != target && !value.is_zero();
+    }
+
     /// Called after a call message executes.
     pub fn call_end_hook(
         &mut self,
@@ -2576,6 +2706,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         outcome: &mut MessageResultFor<FEN>,
         backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
+        self.record_precompile_storage_accesses(interp);
         let curr_depth = usize::from(call.depth);
         self.drop_next_call_gas_price(curr_depth);
         let halted_frame_gas = self
@@ -2599,6 +2730,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         #[cfg(feature = "monad")]
         let cheatcode_call = cheatcode_call
             || crate::monad::is_monad_cheatcode_call(self.extra_cheatcode_addresses, target);
+        let cheatcode_call = cheatcode_call
+            || self
+                .core
+                .symbolic_replay
+                .as_mut()
+                .is_some_and(|replay| std::mem::take(&mut replay.answered_helper));
         let tx_origin = interp.host().tx_env().origin;
 
         self.finish_created_accounts_frame(
@@ -2607,34 +2744,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             curr_depth,
         );
 
-        // Clean up pranks/broadcasts if it's not a cheatcode call end. We shouldn't do
-        // it for cheatcode calls because they are not applied for cheatcodes in the `call` hook.
-        // This should be placed before the revert handling, because we might exit early there
+        // The call hook does not apply overrides to cheatcode calls.
         if !cheatcode_call {
-            // Clean up pranks
-            if let Some(prank) = self.get_prank(curr_depth).copied()
-                && curr_depth == prank.depth
-            {
-                self.set_origin(tx_origin, prank.prank_origin);
-
-                // Clean single-call prank once we have returned to the original depth
-                if prank.single_call {
-                    self.pranks.remove(&curr_depth);
-                }
-            }
-
-            self.restore_next_call_gas_price(curr_depth);
-
-            // Clean up broadcast
-            if let Some(broadcast) = self.broadcast.clone()
-                && curr_depth == broadcast.depth
-            {
-                self.set_origin(tx_origin, broadcast.original_origin);
-
-                // Clean single-call broadcast once we have returned to the original depth
-                if broadcast.single_call {
-                    let _ = self.broadcast.take();
-                }
+            self.restore_call_overrides(curr_depth, tx_origin);
+            if outcome.stop == InstrStop::OutOfFunds {
+                self.record_payment_failure(call, "insufficient funds");
             }
         }
 
@@ -2877,7 +2991,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let curr_depth = usize::from(input.depth);
         let creator = self.take_create_creator(interp, input);
         let is_root = curr_depth == self.root_depth;
+        self.unrepeatable = true;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Create, curr_depth);
+        self.unexpected_native_value |=
+            self.core.config.evm_opts.deny_native_value && !input.value.is_zero();
         if is_root {
             self.root_call_target = None;
             self.applied_access_list = None;
@@ -2989,7 +3107,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         input.code_address = input.destination;
 
-        if self.core.record_create2_deployments && input.kind == MessageKind::Create2 {
+        if self.core.record_symbolic_setup && input.kind == MessageKind::Create2 {
             Arc::make_mut(&mut self.core.create2_deployments).push(
                 input.destination,
                 input.caller,
@@ -3076,30 +3194,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             curr_depth,
         );
 
-        // Clean up pranks
-        if let Some(prank) = self.get_prank(curr_depth).copied()
-            && curr_depth == prank.depth
-        {
-            self.set_origin(tx_origin, prank.prank_origin);
-
-            // Clean single-call prank once we have returned to the original depth
-            if prank.single_call {
-                self.pranks.remove(&curr_depth);
-            }
-        }
-
-        self.restore_next_call_gas_price(curr_depth);
-
-        // Clean up broadcasts
-        if let Some(broadcast) = self.broadcast.clone()
-            && curr_depth == broadcast.depth
-        {
-            self.set_origin(tx_origin, broadcast.original_origin);
-
-            // Clean single-call broadcast once we have returned to the original depth
-            if broadcast.single_call {
-                std::mem::take(&mut self.broadcast);
-            }
+        self.restore_call_overrides(curr_depth, tx_origin);
+        if outcome.stop == InstrStop::OutOfFunds {
+            self.record_payment_failure(call, "insufficient funds");
         }
 
         // Handle expected reverts.
@@ -3149,7 +3246,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         if expected_revert.actual_count < expected_revert.count {
                             // Reset so the next iteration's innermost CREATE wins again.
                             expected_revert.reverted_by = None;
-                            self.expected_revert = Some(expected_revert.clone());
+                            self.expected_revert = Some(expected_revert);
                         }
 
                         if !succeeded {
@@ -3376,24 +3473,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         gas.memory_mut().expansion_cost = current.memory().expansion_cost;
         interp.set_gas(gas);
         self.gas_metering.reset = false;
-    }
-
-    #[cold]
-    fn meter_gas_check(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        // The caller discards the gas and refund of a halting frame, so whichever other hook steps
-        // the halting instruction, its gas stays as the protocol leaves it.
-        if interp.result().is_err_and(|stop| !stop.is_halt()) {
-            // Reset gas if spent is less than refunded.
-            // This can happen if gas was paused / resumed or reset.
-            // https://github.com/foundry-rs/foundry/issues/4370
-            let gas = interp.gas();
-            if gas.spent() < u64::try_from(gas.refunded()).unwrap_or_default() {
-                interp.set_gas(Gas::new_with_execution_gas_and_reservoir(
-                    gas.limit(),
-                    gas.reservoir(),
-                ));
-            }
-        }
     }
 
     /// Applies opcode-level overrides for `BASEFEE`, `GASPRICE`, `BLOBHASH` and `CHAINID`.
@@ -3682,17 +3761,16 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// Records storage slots reads and writes.
     #[cold]
     fn record_accesses(&mut self, interp: &InterpreterFor<'_, '_, FEN>) {
-        let access = &mut self.accesses;
-        match interp.opcode() {
-            op::SLOAD => {
-                let key = try_or_return!(interp.stack().peek(0));
-                access.record_read(interp.message().destination, key);
-            }
-            op::SSTORE => {
-                let key = try_or_return!(interp.stack().peek(0));
-                access.record_write(interp.message().destination, key);
-            }
-            _ => {}
+        let opcode = interp.opcode();
+        if !matches!(opcode, op::SLOAD | op::SSTORE) {
+            return;
+        }
+        let key = try_or_return!(interp.stack().peek(0));
+        let target = interp.message().destination;
+        if opcode == op::SSTORE {
+            self.accesses.record_write(target, key);
+        } else {
+            self.accesses.record_read(target, key);
         }
     }
 
@@ -3768,48 +3846,26 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 });
             }
 
-            op::SLOAD => {
+            op::SLOAD | op::SSTORE => {
                 let Some(last) = account_accesses.last_mut() else { return };
 
                 let key = try_or_return!(interp.stack().peek(0));
-
-                // Try to include present value for informational purposes, otherwise assume
-                // it's not set (zero value). The read does not warm the slot for the actual
-                // SLOAD opcode.
-                let present_value = interp
-                    .host()
-                    .state_mut()
-                    .storage_slot_untracked(&accessor, &key)
-                    .unwrap_or_default();
-                let access = crate::Vm::StorageAccess {
-                    account: accessor,
-                    slot: key.into(),
-                    isWrite: false,
-                    previousValue: present_value.into(),
-                    newValue: present_value.into(),
-                    reverted: false,
-                };
-                append_storage_access(last, access, depth);
-            }
-            op::SSTORE => {
-                let Some(last) = account_accesses.last_mut() else { return };
-
-                let key = try_or_return!(interp.stack().peek(0));
-                let value = try_or_return!(interp.stack().peek(1));
-                // Try to load the slot's previous value, otherwise, assume it's not set (zero
-                // value). The read does not warm the slot for the actual SSTORE opcode.
+                let is_write = opcode == op::SSTORE;
+                let new_value =
+                    if is_write { Some(try_or_return!(interp.stack().peek(1))) } else { None };
+                // Try to load the slot's present value, otherwise assume it's not set (zero
+                // value). The read does not warm the slot for the actual opcode.
                 let previous_value = interp
                     .host()
                     .state_mut()
                     .storage_slot_untracked(&accessor, &key)
                     .unwrap_or_default();
-
                 let access = crate::Vm::StorageAccess {
                     account: accessor,
                     slot: key.into(),
-                    isWrite: true,
+                    isWrite: is_write,
                     previousValue: previous_value.into(),
-                    newValue: value.into(),
+                    newValue: new_value.unwrap_or(previous_value).into(),
                     reverted: false,
                 };
                 append_storage_access(last, access, depth);
@@ -3877,186 +3933,102 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return;
         };
 
-        // The `mem_opcode_match` macro is used to match the current opcode against a list of
-        // opcodes that can mutate memory (either directly or expansion via reading). If the
-        // opcode is a match, the memory offsets that are being written to are checked to be
-        // within the allowed ranges. If not, the test is failed and the transaction is
-        // reverted. For all opcodes that can mutate memory aside from MSTORE,
-        // MSTORE8, and MLOAD, the size and destination offset are on the stack, and
-        // the macro expands all of these cases. For MSTORE, MSTORE8, and MLOAD, the
-        // size of the memory write is implicit, so these cases are hard-coded.
-        macro_rules! mem_opcode_match {
-            ($(($opcode:ident, $offset_depth:expr, $size_depth:expr, $writes:expr)),* $(,)?) => {
-                match interpreter.opcode() {
-                    ////////////////////////////////////////////////////////////////
-                    //    OPERATIONS THAT CAN EXPAND/MUTATE MEMORY BY WRITING     //
-                    ////////////////////////////////////////////////////////////////
-
-                    op::MSTORE => {
-                        // The offset of the mstore operation is at the top of the stack.
-                        let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain [offset, offset + 32), memory has been
-                        // unexpectedly mutated.
-                        if !ranges.iter().any(|range| {
-                            range.contains(&offset) && range.contains(&(offset + 31))
-                        }) {
-                            // SPECIAL CASE: When the compiler attempts to store the selector for
-                            // `stopExpectSafeMemory`, this is allowed. It will do so at the current free memory
-                            // pointer, which could have been updated to the exclusive upper bound during
-                            // execution.
-                            let value = try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>();
-                            if value[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
-                                return
-                            }
-
-                            disallowed_mem_write(offset, 32, interpreter, ranges);
-                            return
-                        }
+        let opcode = interpreter.opcode();
+        let (offset_depth, size_depth, writes) = match opcode {
+            // MLOAD only checks the starting offset for expansion, unlike reads with a
+            // size on the stack.
+            op::MSTORE | op::MLOAD => {
+                let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
+                if opcode == op::MLOAD && offset < interpreter.memory().len() as u64 {
+                    return;
+                }
+                if ranges
+                    .iter()
+                    .any(|range| range.contains(&offset) && range.contains(&(offset + 31)))
+                {
+                    return;
+                }
+                // Allow storing the stop selector at the free memory pointer.
+                if opcode == op::MSTORE {
+                    let value = try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>();
+                    if value[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
+                        return;
                     }
-                    op::MSTORE8 => {
-                        // The offset of the mstore8 operation is at the top of the stack.
-                        let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain the offset, memory has been
-                        // unexpectedly mutated.
-                        if !ranges.iter().any(|range| range.contains(&offset)) {
-                            disallowed_mem_write(offset, 1, interpreter, ranges);
-                            return
-                        }
+                }
+                disallowed_mem_write(offset, 32, interpreter, ranges);
+                return;
+            }
+            op::MSTORE8 => {
+                let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
+                if !ranges.iter().any(|range| range.contains(&offset)) {
+                    disallowed_mem_write(offset, 1, interpreter, ranges);
+                }
+                return;
+            }
+            op::CALLDATACOPY | op::CODECOPY | op::RETURNDATACOPY => (0, 2, true),
+            op::EXTCODECOPY => (1, 3, true),
+            op::CALL | op::CALLCODE => (5, 6, true),
+            op::STATICCALL | op::DELEGATECALL => (4, 5, true),
+            op::KECCAK256
+            | op::LOG0
+            | op::LOG1
+            | op::LOG2
+            | op::LOG3
+            | op::LOG4
+            | op::RETURN
+            | op::REVERT => (0, 1, false),
+            op::CREATE | op::CREATE2 => (1, 2, false),
+            _ => return,
+        };
+        let offset = try_or_return!(interpreter.stack().peek(offset_depth)).saturating_to::<u64>();
+        let size = try_or_return!(interpreter.stack().peek(size_depth)).saturating_to::<u64>();
+        if ranges.iter().any(|range| {
+            range.contains(&offset) && range.contains(&(offset + size.saturating_sub(1)))
+        }) {
+            return;
+        }
+        // Reads outside the allowed ranges are fine unless they expand memory.
+        if !writes
+            && [offset, (offset + size).saturating_sub(1)]
+                .into_iter()
+                .all(|at| at < interpreter.memory().len() as u64)
+        {
+            return;
+        }
+        // Allow the call to stopExpectSafeMemory itself. CALL has not expanded input memory yet.
+        if opcode == op::CALL {
+            let to = Address::from_word(
+                try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>().into(),
+            );
+            if to == CHEATCODE_ADDRESS {
+                let args_offset =
+                    try_or_return!(interpreter.stack().peek(3)).saturating_to::<usize>();
+                let args_size =
+                    try_or_return!(interpreter.stack().peek(4)).saturating_to::<usize>();
+                if args_size >= SELECTOR_LEN
+                    && args_offset.saturating_add(args_size) <= interpreter.memory().len()
+                {
+                    let memory_word = interpreter.memory().slice(args_offset, args_size);
+                    if memory_word[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
+                        return;
                     }
-
-                    ////////////////////////////////////////////////////////////////
-                    //        OPERATIONS THAT CAN EXPAND MEMORY BY READING        //
-                    ////////////////////////////////////////////////////////////////
-
-                    op::MLOAD => {
-                        // The offset of the mload operation is at the top of the stack
-                        let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
-
-                        // If the offset being loaded is >= than the memory size, the
-                        // memory is being expanded. If none of the allowed ranges contain
-                        // [offset, offset + 32), memory has been unexpectedly mutated.
-                        if offset >= interpreter.memory().len() as u64 && !ranges.iter().any(|range| {
-                            range.contains(&offset) && range.contains(&(offset + 31))
-                        }) {
-                            disallowed_mem_write(offset, 32, interpreter, ranges);
-                            return
-                        }
-                    }
-
-                    ////////////////////////////////////////////////////////////////
-                    //          OPERATIONS WITH OFFSET AND SIZE ON STACK          //
-                    ////////////////////////////////////////////////////////////////
-
-                    op::CALL => {
-                        // The destination offset of the operation is the fifth element on the stack.
-                        let dest_offset = try_or_return!(interpreter.stack().peek(5)).saturating_to::<u64>();
-
-                        // The size of the data that will be copied is the sixth element on the stack.
-                        let size = try_or_return!(interpreter.stack().peek(6)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain [dest_offset, dest_offset + size),
-                        // memory outside of the expected ranges has been touched. If the opcode
-                        // only reads from memory, this is okay as long as the memory is not expanded.
-                        let fail_cond = !ranges.iter().any(|range| {
-                            range.contains(&dest_offset) &&
-                                range.contains(&(dest_offset + size.saturating_sub(1)))
-                        });
-
-                        // If the failure condition is met, set the output buffer to a revert string
-                        // that gives information about the allowed ranges and revert.
-                        if fail_cond {
-                            // SPECIAL CASE: When a call to `stopExpectSafeMemory` is performed, this is allowed.
-                            // It allocated calldata at the current free memory pointer, and will attempt to read
-                            // from this memory region to perform the call.
-                            let to = Address::from_word(try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>().into());
-                            if to == CHEATCODE_ADDRESS {
-                                let args_offset = try_or_return!(interpreter.stack().peek(3)).saturating_to::<usize>();
-                                let args_size = try_or_return!(interpreter.stack().peek(4)).saturating_to::<usize>();
-                                // CALL has not expanded input memory yet.
-                                if args_size >= SELECTOR_LEN
-                                    && args_offset.saturating_add(args_size) <= interpreter.memory().len()
-                                {
-                                    let memory_word = interpreter.memory().slice(args_offset, args_size);
-                                    if memory_word[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
-                                        return
-                                    }
-                                }
-                            }
-
-                            disallowed_mem_write(dest_offset, size, interpreter, ranges);
-                            return
-                        }
-                    }
-
-                    $(op::$opcode => {
-                        // The destination offset of the operation.
-                        let dest_offset = try_or_return!(interpreter.stack().peek($offset_depth)).saturating_to::<u64>();
-
-                        // The size of the data that will be copied.
-                        let size = try_or_return!(interpreter.stack().peek($size_depth)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain [dest_offset, dest_offset + size),
-                        // memory outside of the expected ranges has been touched. If the opcode
-                        // only reads from memory, this is okay as long as the memory is not expanded.
-                        let fail_cond = !ranges.iter().any(|range| {
-                                range.contains(&dest_offset) &&
-                                    range.contains(&(dest_offset + size.saturating_sub(1)))
-                            }) && ($writes ||
-                                [dest_offset, (dest_offset + size).saturating_sub(1)].into_iter().any(|offset| {
-                                    offset >= interpreter.memory().len() as u64
-                                })
-                            );
-
-                        // If the failure condition is met, set the output buffer to a revert string
-                        // that gives information about the allowed ranges and revert.
-                        if fail_cond {
-                            disallowed_mem_write(dest_offset, size, interpreter, ranges);
-                            return
-                        }
-                    })*
-
-                    _ => {}
                 }
             }
         }
-
-        // Check if the current opcode can write to memory, and if so, check if the memory
-        // being written to is registered as safe to modify.
-        mem_opcode_match!(
-            (CALLDATACOPY, 0, 2, true),
-            (CODECOPY, 0, 2, true),
-            (RETURNDATACOPY, 0, 2, true),
-            (EXTCODECOPY, 1, 3, true),
-            (CALLCODE, 5, 6, true),
-            (STATICCALL, 4, 5, true),
-            (DELEGATECALL, 4, 5, true),
-            (KECCAK256, 0, 1, false),
-            (LOG0, 0, 1, false),
-            (LOG1, 0, 1, false),
-            (LOG2, 0, 1, false),
-            (LOG3, 0, 1, false),
-            (LOG4, 0, 1, false),
-            (CREATE, 1, 2, false),
-            (CREATE2, 1, 2, false),
-            (RETURN, 0, 1, false),
-            (REVERT, 0, 1, false),
-        );
+        disallowed_mem_write(offset, size, interpreter, ranges);
     }
 
     #[cold]
     fn set_gas_limit_type(&mut self, interpreter: &InterpreterFor<'_, '_, FEN>) {
         match interpreter.opcode() {
-            // Both creation opcodes forward remaining gas, even when rewritten to factory calls.
-            op::CREATE | op::CREATE2 => self.dynamic_gas_limit = true,
             op::CALL => {
                 // If first element of the stack is close to current remaining gas then assume
                 // dynamic gas limit.
-                self.dynamic_gas_limit = try_or_return!(interpreter.stack().peek(0))
-                    >= U256::from(interpreter.gas().remaining().saturating_sub(100))
+                let gas = interpreter.stack().peek(0).map(|gas| gas.saturating_to());
+                let fixed = 21_000..interpreter.gas().remaining().saturating_sub(100);
+                self.fixed_gas_limit = gas.filter(|gas| fixed.contains(gas));
             }
-            _ => self.dynamic_gas_limit = false,
+            _ => self.fixed_gas_limit = None,
         }
     }
 }
@@ -4099,10 +4071,6 @@ const LOG_EMITTING_OPCODES: OpcodeSet = opcodes([
     op::SELFDESTRUCT,
 ]);
 
-/// The instructions that end a frame with a result its caller reads: a halt discards the gas and
-/// refund of the frame.
-const FRAME_END_OPCODES: OpcodeSet = opcodes([op::STOP, op::RETURN, op::REVERT, op::SELFDESTRUCT]);
-
 /// The instructions that `startStateDiffRecording` records.
 const STATE_DIFF_OPCODES: OpcodeSet = opcodes([
     op::SELFDESTRUCT,
@@ -4138,6 +4106,9 @@ const MEMORY_OPCODES: OpcodeSet = opcodes([
     op::RETURN,
     op::REVERT,
 ]);
+
+/// Most Keccak preimages recorded while a test contract that may run symbolically is set up.
+const MAX_SETUP_KECCAK_PREIMAGES: usize = 1 << 16;
 
 /// Returns true if the kind of account access is a call.
 const fn access_is_call(kind: crate::Vm::AccountAccessKind) -> bool {
@@ -4178,12 +4149,88 @@ const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<
     T::CHEATCODE
 }
 
-const fn cheatcode_id(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.id
-}
-
-const fn cheatcode_signature(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.signature
+/// Applies `calls` if its result depends on nothing but its arguments, and returns `None` for any
+/// other cheatcode.
+///
+/// The list is explicit because cheatcodes that need no context may still access host state.
+pub fn apply_pure_cheatcode(calls: &Vm::VmCalls) -> Option<Result> {
+    macro_rules! apply {
+        ($($variant:ident),* $(,)?) => {
+            match calls {
+                $(Vm::VmCalls::$variant(cheat) => cheat
+                    .apply_context_free()
+                    .map_err(|error| error.with_cheatcode_name(cheatcode_of(cheat))),)*
+                _ => return None,
+            }
+        };
+    }
+    Some(apply!(
+        signP256,
+        publicKeyP256,
+        sort,
+        keyExists,
+        keyExistsJson,
+        parseJsonKeys,
+        parseJsonArrayLength,
+        parseJsonUint_0,
+        parseJsonUint_1,
+        parseJsonUintArray_0,
+        parseJsonUintArray_1,
+        parseJsonInt_0,
+        parseJsonInt_1,
+        parseJsonIntArray_0,
+        parseJsonIntArray_1,
+        parseJsonBool_0,
+        parseJsonBool_1,
+        parseJsonBoolArray_0,
+        parseJsonBoolArray_1,
+        parseJsonAddress_0,
+        parseJsonAddress_1,
+        parseJsonAddressArray_0,
+        parseJsonAddressArray_1,
+        parseJsonString_0,
+        parseJsonString_1,
+        parseJsonStringArray_0,
+        parseJsonStringArray_1,
+        parseJsonBytes_0,
+        parseJsonBytes_1,
+        parseJsonBytesArray_0,
+        parseJsonBytesArray_1,
+        parseJsonBytes32_0,
+        parseJsonBytes32_1,
+        parseJsonBytes32Array_0,
+        parseJsonBytes32Array_1,
+        keyExistsToml,
+        parseTomlKeys,
+        parseTomlUint_0,
+        parseTomlUint_1,
+        parseTomlUintArray_0,
+        parseTomlUintArray_1,
+        parseTomlInt_0,
+        parseTomlInt_1,
+        parseTomlIntArray_0,
+        parseTomlIntArray_1,
+        parseTomlBool_0,
+        parseTomlBool_1,
+        parseTomlBoolArray_0,
+        parseTomlBoolArray_1,
+        parseTomlAddress_0,
+        parseTomlAddress_1,
+        parseTomlAddressArray_0,
+        parseTomlAddressArray_1,
+        parseTomlString_0,
+        parseTomlString_1,
+        parseTomlStringArray_0,
+        parseTomlStringArray_1,
+        parseTomlBytes_0,
+        parseTomlBytes_1,
+        parseTomlBytesArray_0,
+        parseTomlBytesArray_1,
+        parseTomlBytes32_0,
+        parseTomlBytes32_1,
+        parseTomlBytes32Array_0,
+        parseTomlBytes32Array_1,
+    ))
 }
 
 /// Decodes a cheatcode call, reporting an unknown selector as a `Vm` interface mismatch.
@@ -4217,12 +4264,13 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     }
     let cheat = vm_calls!(get_cheatcode);
 
-    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheatcode_id(cheat)).entered();
-    trace!(target: "cheatcodes", cheat = %cheatcode_signature(cheat), "applying");
+    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.func.id).entered();
+    trace!(target: "cheatcodes", cheat = %cheat.func.signature, "applying");
 
     if let spec::Status::Deprecated(replacement) = cheat.status {
-        ccx.state.deprecated.insert(cheatcode_signature(cheat), replacement);
+        ccx.state.deprecated.insert(cheat.func.signature, replacement);
     }
+    ccx.state.unrepeatable |= !repeat::is_repeatable(calls, cheat);
 
     // Monomorphized dispatch: calls apply_full directly, no trait objects.
     macro_rules! dispatch {
@@ -4397,40 +4445,26 @@ mod tests {
         cheats
     }
 
-    fn create_inputs() -> MessageFor<EthEvmNetwork> {
-        MessageFor::<EthEvmNetwork> {
+    #[test]
+    fn create2_factory_requires_flag_and_matching_broadcast_depth() {
+        let input = MessageFor::<EthEvmNetwork> {
             kind: MessageKind::Create,
             gas_limit: 100_000,
             ..Default::default()
+        };
+        for (flag, broadcast_depth, expected) in [
+            (false, Some(1), false),
+            (true, None, false),
+            (true, Some(2), false),
+            (true, Some(1), true),
+        ] {
+            let broadcast = broadcast_depth.map(|depth| Broadcast { depth, ..Default::default() });
+            assert_eq!(
+                cheats(flag, broadcast).should_use_create2_factory(1, &input),
+                expected,
+                "flag={flag}, broadcast_depth={broadcast_depth:?}",
+            );
         }
-    }
-
-    fn broadcast_at(depth: usize) -> Broadcast {
-        Broadcast { depth, ..Default::default() }
-    }
-
-    #[test]
-    fn flag_off_with_broadcast_returns_false() {
-        let mut cheats = cheats(false, Some(broadcast_at(1)));
-        assert!(!cheats.should_use_create2_factory(1, &create_inputs()));
-    }
-
-    #[test]
-    fn flag_on_without_broadcast_returns_false() {
-        let mut cheats = cheats(true, None);
-        assert!(!cheats.should_use_create2_factory(1, &create_inputs()));
-    }
-
-    #[test]
-    fn flag_on_with_broadcast_depth_mismatch_returns_false() {
-        let mut cheats = cheats(true, Some(broadcast_at(2)));
-        assert!(!cheats.should_use_create2_factory(1, &create_inputs()));
-    }
-
-    #[test]
-    fn flag_on_with_broadcast_depth_match_returns_true() {
-        let mut cheats = cheats(true, Some(broadcast_at(1)));
-        assert!(cheats.should_use_create2_factory(1, &create_inputs()));
     }
 
     #[test]
@@ -4448,10 +4482,6 @@ mod tests {
         assert_eq!(cheats.steps(), [op::SLOAD, op::SSTORE].into_iter().collect());
 
         cheats.recording_accesses = false;
-        cheats.gas_metering.touched = true;
-        assert_eq!(cheats.steps(), opcodes([op::STOP, op::RETURN, op::REVERT, op::SELFDESTRUCT]));
-
-        cheats.gas_metering.touched = false;
         cheats.recorded_account_diffs_stack = Some(Vec::new());
         assert_eq!(
             cheats.steps(),

@@ -1,4 +1,4 @@
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, FromArgMatches, Parser};
 use foundry_common::{
     shell::{ColorChoice, OutputFormat, OutputMode, Shell, Verbosity},
     version::{IS_NIGHTLY_VERSION, NIGHTLY_VERSION_WARNING_MESSAGE},
@@ -47,7 +47,8 @@ pub struct GlobalArgs {
     #[arg(help_heading = "Display options", global = true, long, value_enum)]
     color: Option<ColorChoice>,
 
-    /// Number of threads to use. Specifying 0 defaults to the number of logical cores.
+    /// Number of threads to use; also caps parallel solc processes. Specifying 0 defaults to the
+    /// number of logical cores.
     #[arg(global = true, long, short = 'j', visible_alias = "jobs")]
     threads: Option<usize>,
 
@@ -67,6 +68,14 @@ impl GlobalArgs {
             foundry_cli_markdown::print_help_markdown::<C>();
             std::process::exit(0);
         }
+    }
+
+    /// Select the output format for a fatal setup error without initializing the runtime.
+    /// Keep the original error even if the command line is incomplete.
+    pub fn init_error_shell<C: clap::CommandFactory>() -> Option<clap::ArgMatches> {
+        let matches = C::command().ignore_errors(true).try_get_matches().ok()?;
+        Self::from_arg_matches(&matches).ok()?.shell().set();
+        Some(matches)
     }
 
     /// Initialize the global options.

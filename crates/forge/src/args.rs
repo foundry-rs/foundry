@@ -4,15 +4,27 @@ use crate::{
 };
 use clap::{CommandFactory, Parser};
 use eyre::Result;
-use foundry_cli::utils;
+use foundry_cli::{
+    json::{JsonEnvelope, JsonMessage, print_json},
+    opts::GlobalArgs,
+    utils,
+};
 use foundry_common::{sh_warn, shell};
 use foundry_evm::inspectors::cheatcodes::{ForgeContext, set_execution_context};
 
 /// Run the `forge` command line interface.
 pub fn run() -> Result<()> {
-    foundry_cli::opts::GlobalArgs::check_markdown_help::<Forge>();
+    GlobalArgs::check_markdown_help::<Forge>();
 
-    let warnings = setup()?;
+    let warnings = setup().inspect_err(|err| {
+        if let Some(matches) = GlobalArgs::init_error_shell::<Forge>()
+            && matches.subcommand_name() == Some("script")
+            && shell::is_json()
+        {
+            let error = JsonMessage::error("config.error", err.to_string());
+            let _ = print_json(&JsonEnvelope::error(error));
+        }
+    })?;
 
     let args = Forge::parse();
     args.global.init()?;
@@ -25,7 +37,7 @@ pub fn run() -> Result<()> {
 
 /// Setup the global logger and other utilities.
 pub fn setup() -> Result<Vec<String>> {
-    let warnings = utils::common_setup();
+    let warnings = utils::common_setup()?;
     utils::subscriber();
 
     Ok(warnings)

@@ -67,7 +67,7 @@ static DEFAULT_LINT_SPECIFIC_CONFIG: LazyLock<LintSpecificConfig> =
 
 /// IDs of the lints that also run on files under the configured test and script directories.
 pub const TEST_AND_SCRIPT_LINTS: &[&str] =
-    &["unsafe-cheatcode", "environment-read-across-mutation"];
+    &["unsafe-cheatcode", "environment-read-across-mutation", "nested-call-after-expect-revert"];
 
 struct OwnedLintPolicy {
     inline: Option<Arc<InlineConfig<Vec<String>>>>,

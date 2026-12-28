@@ -322,11 +322,11 @@ async fn token_at(
     Ok((provider.clone(), IERC20::new(token, provider)))
 }
 
-async fn resolve(rpc: &RpcOpts, account: NameOrAddress) -> Result<Address> {
+pub(super) async fn resolve(rpc: &RpcOpts, account: NameOrAddress) -> Result<Address> {
     Ok(account.resolve(&rpc_provider(rpc)?).await?)
 }
 
-async fn send(
+pub(super) async fn send(
     token: NameOrAddress,
     call: impl SolCall,
     send_tx: SendTxOpts,

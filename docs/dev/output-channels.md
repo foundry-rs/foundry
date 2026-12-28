@@ -123,7 +123,7 @@ Each row's status is one of:
 | `cast da-estimate`     | Gas estimate                                         | JSON                                                           | migrated |
 | `cast find-block`      | Block number                                         | JSON                                                           | migrated |
 | `cast mktx`            | Signed RLP                                           | JSON                                                           | migrated |
-| `cast batch-mktx`      | Signed RLP (or unsigned RLP with `--raw-unsigned`)   | n/a                                                            | migrated |
+| `cast batch-mktx`      | Signed RLP (or unsigned RLP with `--raw-unsigned`)   | JSON                                                           | migrated |
 | `cast batch-send`      | Receipt (or tx hash with `--async`)                  | JSON receipt (or hex tx hash with `--async`)                   | migrated |
 
 When a `cast --json` command fails, it prints a failure envelope whose first

@@ -449,8 +449,18 @@ fn test_fork_backtrace(prj: _, cmd: _) {
 
     prj.add_test("ForkBacktrace.t.sol", include_str!("../fixtures/backtraces/ForkBacktrace.t.sol"));
 
+    // Naming the forked contracts needs a live lookup, which
+    // `flaky_fork_backtrace_with_etherscan_names` covers.
     let output = cmd
-        .args(["test", "-vvvvv", "--fork-url", &fork_url, "--match-contract", "ForkBacktraceTest"])
+        .args([
+            "test",
+            "-vvvvv",
+            "--fork-url",
+            &fork_url,
+            "--match-contract",
+            "ForkBacktraceTest",
+            "--disable-external-identification",
+        ])
         .assert_failure();
 
     output.stdout_eq(str![[r#"
@@ -803,6 +813,13 @@ contract Expander {
             mstore(0xffffffffff, v)
         }
     }
+
+    function expandAfterTstore() external {
+        assembly {
+            tstore(0, 1)
+            mstore(0xffffffffff, 1)
+        }
+    }
 }
 "#,
     );
@@ -816,6 +833,11 @@ contract ExpanderTest {
         Expander expander = new Expander();
         expander.expand();
     }
+
+    function test_ExpandAfterTstore() public {
+        Expander expander = new Expander();
+        expander.expandAfterTstore();
+    }
 }
 "#,
     );
@@ -825,6 +847,10 @@ contract ExpanderTest {
 Backtrace:
   at Expander.expand
   at ExpanderTest.test_Expand (test/Expander.t.sol:9:9)
+...
+Backtrace:
+  at Expander.expandAfterTstore
+  at ExpanderTest.test_ExpandAfterTstore (test/Expander.t.sol:14:9)
 ...
 "#]]);
 }

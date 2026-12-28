@@ -1843,3 +1843,47 @@ async fn load_state_keeps_configured_gas_limit_fork() {
     let (api, _handle) = spawn(config.with_init_state(Some(state))).await;
     assert_eq!(pending_gas_limit(&api).await, 100_000_000);
 }
+
+// Code that starts with the EIP-7702 magic but is not a valid delegation, such as code deployed
+// before London or a mistyped delegation, is kept as legacy code.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_malformed_delegation_code() {
+    let code = bytes!("ef0100000000000000000000000000000000000000000000000000000000000000000001");
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    let loaded = address!("0000000000000000000000000000000000007701");
+    let mut state = serde_json::to_value(api.serialized_state(false).await.unwrap()).unwrap();
+    state["accounts"][loaded.to_string()] =
+        json!({ "nonce": 0, "balance": "0x0", "code": code, "storage": {} });
+    assert!(api.anvil_load_state(serde_json::to_vec(&state).unwrap().into()).await.unwrap());
+    assert_eq!(provider.get_code_at(loaded).await.unwrap(), code);
+
+    let set = address!("0000000000000000000000000000000000007702");
+    api.anvil_set_code(set, code.clone()).await.unwrap();
+    assert_eq!(provider.get_code_at(set).await.unwrap(), code);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remining_after_rewind_preserves_pruned_history() {
+    for rollback in [false, true] {
+        let (api, _handle) = spawn(NodeConfig::test().set_pruned_history(Some(Some(3)))).await;
+        for _ in 0..3 {
+            if rollback {
+                api.mine_one().await.unwrap();
+                api.anvil_rollback(None).await.unwrap();
+            } else {
+                let snapshot = api.evm_snapshot().await.unwrap();
+                api.mine_one().await.unwrap();
+                assert!(api.evm_revert(snapshot).await.unwrap());
+            }
+        }
+
+        let address = Address::random();
+        api.anvil_set_balance(address, U256::ONE).await.unwrap();
+        api.mine_one().await.unwrap();
+        api.anvil_set_balance(address, U256::ZERO).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert_eq!(api.balance(address, Some(BlockId::number(0))).await.unwrap(), U256::ONE);
+    }
+}

@@ -206,7 +206,8 @@ where
                     if miner.is_stale(pause_epoch) {
                         return (Ok(None), backend, generation, block_time);
                     }
-                    let transactions = pool.ready_transactions().take(selected).collect::<Vec<_>>();
+                    let transactions =
+                        pool.mineable_transactions().take(selected).collect::<Vec<_>>();
                     if selected > 0 && transactions.is_empty() {
                         return (Ok(None), backend, generation, block_time);
                     }
@@ -216,8 +217,9 @@ where
                     let result = backend
                         .mine_block_locked(transactions, false, !block_time)
                         .await
-                        .map(|outcome| {
+                        .map(|mut outcome| {
                             let block_number = outcome.block_number;
+                            pool.add_expired_transactions(&mut outcome);
                             if let Some(delay) = pool.on_mined_block(outcome) {
                                 miner.retry_ready_transactions(delay);
                             }

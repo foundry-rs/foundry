@@ -17,6 +17,7 @@ use foundry_compilers_core::{
 use itertools::Itertools;
 use solar::parse::Cursor;
 use std::{
+    cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
     hash::Hash,
     path::{Path, PathBuf},
@@ -40,8 +41,9 @@ impl ItemLocation {
         Some(Self { path, start, end })
     }
 
-    const fn length(&self) -> usize {
-        self.end - self.start
+    /// Replaces the item with `replacement` in the flattened output.
+    fn replace_with(&self, updates: &mut Updates, replacement: String) {
+        updates.entry(self.path.clone()).or_default().insert((self.start, self.end, replacement));
     }
 }
 
@@ -342,17 +344,17 @@ impl Flattener {
         };
 
         // Convert all ASTs from artifacts to strongly typed ASTs
-        let mut asts: Vec<(PathBuf, SourceUnit)> = Vec::new();
-        for (path, ast) in output.sources.0.iter().filter_map(|(path, files)| {
-            let source = source_with_ast(files, &target_build_id);
-            if let Some(ast) = source.and_then(|source| source.source_file.ast.as_ref())
+        let mut asts = Vec::new();
+        for (path, files) in &output.sources.0 {
+            if let Some(ast) = source_with_ast(files, &target_build_id)
+                .and_then(|source| source.source_file.ast.as_ref())
                 && sources.contains_key(path)
             {
-                return Some((path, ast));
+                asts.push((
+                    PathBuf::from(path),
+                    serde_json::from_str(&serde_json::to_string(ast)?)?,
+                ));
             }
-            None
-        }) {
-            asts.push((PathBuf::from(path), serde_json::from_str(&serde_json::to_string(ast)?)?));
         }
 
         // Prune intermediary-only sources. If semantic resolution fails, retain the complete
@@ -396,16 +398,7 @@ impl Flattener {
         let target_pragmas = self.process_pragmas(&mut updates);
         let target_license = self.process_licenses(&mut updates);
 
-        self.flatten_result(updates, target_pragmas, target_license).get_flattened_target()
-    }
-
-    fn flatten_result(
-        self,
-        updates: Updates,
-        target_pragmas: Vec<String>,
-        target_license: Option<String>,
-    ) -> FlatteningResult {
-        FlatteningResult::new(self, updates, target_pragmas, target_license)
+        FlatteningResult::new(self, updates, target_pragmas, target_license).get_flattened_target()
     }
 
     /// Appends a comment with the file name to the beginning of each source.
@@ -513,19 +506,11 @@ impl Flattener {
                     ]);
                     definition_name = format!("{definition_name}.{name}");
                 } else {
-                    updates.entry(loc.path.clone()).or_default().insert((
-                        loc.start,
-                        loc.end,
-                        definition_name.clone(),
-                    ));
+                    loc.replace_with(updates, definition_name.clone());
                 }
                 if let Some(references) = references.get(&(*id as isize)) {
                     for loc in references {
-                        updates.entry(loc.path.clone()).or_default().insert((
-                            loc.start,
-                            loc.end,
-                            definition_name.clone(),
-                        ));
+                        loc.replace_with(updates, definition_name.clone());
                     }
                 }
 
@@ -603,35 +588,28 @@ impl Flattener {
         let contract_level_definitions = self.collect_contract_level_definitions();
 
         for (path, ast) in &self.asts {
-            for node in &ast.nodes {
-                let mut collector =
-                    ReferencesCollector { path: self.target.clone(), references: HashMap::new() };
+            let mut collector =
+                ReferencesCollector { path: self.target.clone(), references: HashMap::new() };
+            ast.walk(&mut collector);
 
-                node.walk(&mut collector);
-
-                let references = collector.references;
-
-                for (id, locs) in references {
-                    if let Some((name, contract_id)) =
-                        contract_level_definitions.get(&(id as usize))
-                    {
-                        for loc in &locs {
-                            // If child item is referenced directly by it's name it's either defined
-                            // in the same contract or in one of it's base contracts, so we don't
-                            // have to change anything.
-                            // Comparing lengths is enough because such items cannot be aliased.
-                            if loc.length() == name.len() {
-                                continue;
-                            }
-                            // If it was referenced somehow else, we rename it to `Parent.Child`
-                            // format.
-                            let parent_name = top_level_names.get(contract_id).unwrap();
-                            updates.entry(path.clone()).or_default().insert((
-                                loc.start,
-                                loc.end,
-                                format!("{parent_name}.{name}"),
-                            ));
+            for (id, locs) in collector.references {
+                if let Some((name, contract_id)) = contract_level_definitions.get(&(id as usize)) {
+                    for loc in &locs {
+                        // If child item is referenced directly by it's name it's either defined
+                        // in the same contract or in one of it's base contracts, so we don't have
+                        // to change anything.
+                        // Comparing lengths is enough because such items cannot be aliased.
+                        if loc.end - loc.start == name.len() {
+                            continue;
                         }
+                        // If it was referenced somehow else, we rename it to `Parent.Child`
+                        // format.
+                        let parent_name = top_level_names.get(contract_id).unwrap();
+                        updates.entry(path.clone()).or_default().insert((
+                            loc.start,
+                            loc.end,
+                            format!("{parent_name}.{name}"),
+                        ));
                     }
                 }
             }
@@ -871,28 +849,9 @@ impl Flattener {
 
     /// Removes all imports from all sources.
     fn remove_imports(&self, updates: &mut Updates) {
-        for loc in self.collect_imports() {
-            updates.entry(loc.path.clone()).or_default().insert((
-                loc.start,
-                loc.end,
-                String::new(),
-            ));
+        for loc in self.collect_parts(|part| matches!(part, SourceUnitPart::ImportDirective(_))) {
+            loc.replace_with(updates, String::new());
         }
-    }
-
-    // Collects all imports locations.
-    fn collect_imports(&self) -> HashSet<ItemLocation> {
-        self.asts
-            .iter()
-            .flat_map(|(path, ast)| {
-                ast.nodes.iter().filter_map(|node| match node {
-                    SourceUnitPart::ImportDirective(import) => {
-                        ItemLocation::try_from_source_loc(&import.src, path.clone())
-                    }
-                    _ => None,
-                })
-            })
-            .collect()
     }
 
     /// Removes all pragma directives from all sources. Returns Vec with experimental and combined
@@ -900,49 +859,30 @@ impl Flattener {
     fn process_pragmas(&self, updates: &mut Updates) -> Vec<String> {
         let mut abicoder_v2 = None;
 
-        let pragmas = self.collect_pragmas();
+        let pragmas = self.collect_parts(|part| matches!(part, SourceUnitPart::PragmaDirective(_)));
         let mut version_pragmas = Vec::new();
 
         for loc in &pragmas {
             let pragma_content = self.read_location(loc);
             if pragma_content.contains("experimental") || pragma_content.contains("abicoder") {
-                if abicoder_v2.is_none() {
-                    abicoder_v2 = Some(self.read_location(loc).to_string());
-                }
+                abicoder_v2.get_or_insert_with(|| pragma_content.to_string());
             } else if pragma_content.contains("solidity") {
                 version_pragmas.push(pragma_content);
             }
 
-            updates.entry(loc.path.clone()).or_default().insert((
-                loc.start,
-                loc.end,
-                String::new(),
-            ));
+            loc.replace_with(updates, String::new());
         }
 
-        let mut pragmas = Vec::new();
-
-        if let Some(version_pragma) = combine_version_pragmas(&version_pragmas) {
-            pragmas.push(version_pragma);
-        }
-
-        if let Some(pragma) = abicoder_v2 {
-            pragmas.push(pragma);
-        }
-
-        pragmas
+        combine_version_pragmas(&version_pragmas).into_iter().chain(abicoder_v2).collect()
     }
 
-    // Collects all pragma directives locations.
-    fn collect_pragmas(&self) -> HashSet<ItemLocation> {
+    // Collects the locations of all source unit parts that match `filter`.
+    fn collect_parts(&self, filter: impl Fn(&SourceUnitPart) -> bool) -> HashSet<ItemLocation> {
         self.asts
             .iter()
             .flat_map(|(path, ast)| {
-                ast.nodes.iter().filter_map(|node| match node {
-                    SourceUnitPart::PragmaDirective(import) => {
-                        ItemLocation::try_from_source_loc(&import.src, path.clone())
-                    }
-                    _ => None,
+                ast.nodes.iter().filter(|part| filter(part)).filter_map(|part| {
+                    ItemLocation::try_from_source_loc(source_unit_part_src(part), path.clone())
                 })
             })
             .collect()
@@ -961,11 +901,7 @@ impl Flattener {
                 let license = comment[license_start..].split(['\n', '\r']).next().unwrap();
                 target_license = Some(license.split("*/").next().unwrap().trim().to_string());
             }
-            updates.entry(loc.path.clone()).or_default().insert((
-                loc.start,
-                loc.end,
-                String::new(),
-            ));
+            loc.replace_with(updates, String::new());
         }
 
         target_license
@@ -1191,39 +1127,30 @@ pub fn collect_ordered_deps<P: SourceParser<ParsedSource: MaybeSolData>>(
         paths_with_deps_count.push((path_deps.len(), path));
     }
 
+    // Order by dependency count, then by file name when both have one, then by path.
     paths_with_deps_count.sort_by(|(count_0, path_0), (count_1, path_1)| {
-        // Compare dependency counts
-        match count_0.cmp(count_1) {
-            o if !o.is_eq() => return o,
-            _ => {}
-        };
-
-        // Try comparing file names
-        if let Some((name_0, name_1)) = path_0.file_name().zip(path_1.file_name()) {
-            match name_0.cmp(name_1) {
-                o if !o.is_eq() => return o,
-                _ => {}
-            }
-        }
-
-        // If both filenames and dependency counts are equal, fallback to comparing file paths
-        path_0.cmp(path_1)
+        count_0
+            .cmp(count_1)
+            .then_with(|| {
+                path_0
+                    .file_name()
+                    .zip(path_1.file_name())
+                    .map_or(Ordering::Equal, |(a, b)| a.cmp(b))
+            })
+            .then_with(|| path_0.cmp(path_1))
     });
 
-    let mut ordered_deps =
-        paths_with_deps_count.into_iter().map(|(_, path)| path).collect::<Vec<_>>();
-
-    ordered_deps.push(path.to_path_buf());
-
-    Ok(ordered_deps)
+    Ok(paths_with_deps_count
+        .into_iter()
+        .map(|(_, path)| path)
+        .chain([path.to_path_buf()])
+        .collect())
 }
 
 pub fn combine_version_pragmas(pragmas: &[impl AsRef<str>]) -> Option<String> {
     let versions = pragmas
         .iter()
-        .map(AsRef::as_ref)
-        .filter_map(SolData::parse_version_pragma)
-        .filter_map(Result::ok)
+        .filter_map(|pragma| SolData::parse_version_pragma(pragma.as_ref())?.ok())
         .flat_map(|req| req.comparators)
         .map(|comp| comp.to_string())
         .collect::<BTreeSet<_>>();

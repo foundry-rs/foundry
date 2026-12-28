@@ -14,7 +14,7 @@ use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{CliAuthorizationList, EthereumOpts, TempoOpts, TransactionOpts},
     utils::{
-        self, apply_gas_estimate_multiplier, gas_cap_hardfork, parse_ether_value,
+        self, apply_gas_estimate_multiplier, estimate_gas_and_cap_hardfork, parse_ether_value,
         parse_function_args, parse_uint,
     },
 };
@@ -22,15 +22,11 @@ use foundry_common::{
     FoundryTransactionBuilder, TransactionReceiptWithRevertReason,
     fmt::*,
     get_pretty_receipt_w_reason_attr,
-    provider::{
-        fee::{estimate_eip1559_fees, resolve_broadcast_eip1559_fees},
-        set_chain_poll_interval,
-    },
+    provider::{fee::fill_transaction_gas_fees, set_chain_poll_interval},
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
-        explain_fee_allowance_error, inferred_fee_token, is_tempo_hardfork_active, lane_nonce,
-        resolve_and_set_fee_token,
+        ensure_expiring_nonce_discriminator_active, explain_fee_allowance_error,
+        inferred_fee_token, is_tempo_hardfork_active, lane_nonce, resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
@@ -130,13 +126,6 @@ pub struct TxParams {
 }
 
 impl TxParams {
-    pub(crate) fn apply<N: Network>(&self, tx: &mut N::TransactionRequest, legacy: bool)
-    where
-        N::TransactionRequest: FoundryTransactionBuilder<N>,
-    {
-        self.clone().into_transaction_opts().apply::<N>(tx, legacy);
-    }
-
     /// Converts the shared compact transaction options into the full `cast send` options.
     pub(crate) fn into_transaction_opts(self) -> TransactionOpts {
         TransactionOpts {
@@ -251,7 +240,7 @@ pub(crate) async fn read_only_sender<N: Network>(
 ) -> Result<(SenderKind<'static>, bool, Option<TempoAccountsWallet>)> {
     crate::tempo::ensure_session_not_browser(&tx.tempo, browser.browser)?;
     if let Some(session) = tx.tempo.session_signer_for_wallet(&wallet, chain_id)? {
-        crate::tempo::ensure_no_configurable_account(&tx.tempo, "a Tempo session")?;
+        crate::tempo::ensure_no_account_signer(&tx.tempo, "a Tempo session")?;
         return Ok((session.access_key.account().into(), false, Some(session.access_key)));
     }
 
@@ -1008,13 +997,13 @@ where
         if blob && tx.max_fee_per_blob_gas().is_none() {
             tx.set_max_fee_per_blob_gas(provider.get_blob_base_fee().await?)
         }
-        fill_transaction_gas_fees(provider, tx, legacy, browser, eip1559_fee_estimate).await
+        fill_transaction_gas_fees(provider, tx, legacy, browser, eip1559_fee_estimate, false).await
     }
 
     /// Estimate tx gas from provider call. Tries to decode custom error if execution reverted.
     ///
     /// A transaction a fee payer sponsors is estimated with the fee token `sponsor` pays with, when
-    /// known, see [`estimate_sponsored_gas`].
+    /// known, see [`estimate_gas_and_cap_hardfork`].
     async fn estimate_gas(
         provider: &P,
         request: N::TransactionRequest,
@@ -1023,22 +1012,15 @@ where
         sponsor: Option<Address>,
     ) -> Result<u64> {
         let chain_id = request.chain_id();
-        let estimated = if sponsored {
-            // The sponsored estimate reads the hardfork, which the cap reuses.
-            match estimate_sponsored_gas(provider, request.clone(), sponsor, None).await {
-                Ok((estimated, resolved)) => Ok((
-                    estimated,
-                    gas_cap_hardfork(provider, chain_id, multiplier, resolved).await,
-                )),
-                Err(err) => Err(err),
-            }
-        } else {
-            let estimate = async { provider.estimate_gas(request.clone()).await };
-            let cap_hardfork =
-                async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
-            // The hardfork only caps a successful estimate, so a failed one returns without it.
-            tokio::try_join!(estimate, cap_hardfork)
-        };
+        let estimated = estimate_gas_and_cap_hardfork(
+            provider,
+            request.clone(),
+            chain_id,
+            multiplier,
+            sponsored,
+            sponsor,
+        )
+        .await;
         let err = match estimated {
             Ok((estimated, hardfork)) => {
                 return apply_gas_estimate_multiplier(estimated, multiplier, chain_id, hardfork);
@@ -1080,66 +1062,6 @@ where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
     TxBuilderInner::<N, P>::estimate_gas(provider, request, multiplier, sponsored, None).await
-}
-
-/// Fills gas price or EIP-1559 fee fields from the provider and validates the final pair.
-pub(crate) async fn fill_transaction_gas_fees<N: Network, P: Provider<N>>(
-    provider: &P,
-    tx: &mut N::TransactionRequest,
-    legacy: bool,
-    browser: bool,
-    eip1559_fee_estimate: Eip1559FeeEstimatePreset,
-) -> Result<()>
-where
-    N::TransactionRequest: FoundryTransactionBuilder<N>,
-{
-    if legacy {
-        if tx.gas_price().is_none() {
-            tx.set_gas_price(provider.get_gas_price().await?);
-        }
-        return Ok(());
-    }
-
-    if tx.max_fee_per_gas().is_none() || tx.max_priority_fee_per_gas().is_none() {
-        let mut estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await?;
-        // Only a Tempo network's request type pays fees in a fee token.
-        let tempo = tx.supports_fee_token();
-        if tempo {
-            estimate = estimate.for_tempo(eip1559_fee_estimate);
-        }
-
-        // Only honor the browser-suggested tip when the user has not pinned a
-        // priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees` ignores a
-        // lower tip.
-        let browser_suggested_tip = if browser
-            && tx.max_priority_fee_per_gas().is_none()
-            && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
-        {
-            provider.get_max_priority_fee_per_gas().await.ok()
-        } else {
-            None
-        };
-
-        // The user's `--gas-price`/`--priority-gas-price` are already set on `tx`; passing them
-        // builds `maxFeePerGas` from the tip that is sent.
-        let estimate = resolve_broadcast_eip1559_fees(
-            estimate,
-            tx.max_fee_per_gas(),
-            tx.max_priority_fee_per_gas(),
-            browser_suggested_tip,
-        )?;
-        tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-        tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-    }
-
-    if let (Some(max_fee), Some(priority)) = (tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()) {
-        eyre::ensure!(
-            priority <= max_fee,
-            "max priority fee per gas ({priority}) cannot exceed max fee per gas ({max_fee})"
-        );
-    }
-
-    Ok(())
 }
 
 /// Custom errors decoded by this process, by revert data, so a later decoding finds them even when

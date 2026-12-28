@@ -140,7 +140,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
     ) -> impl Iterator<Item = &'a Function> + 'b {
         let matcher = self.test_function_matcher();
         self.matching_contracts(filter)
-            .flat_map(move |(id, c)| matcher.matching_test_functions(filter, id, &c.abi))
+            .flat_map(move |(id, c)| matcher.matching_test_functions(filter, id, &c.abi, false))
     }
 
     /// Returns an iterator over all test functions in contracts that match the filter.
@@ -151,7 +151,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
         let matcher = self.test_function_matcher();
         self.contracts
             .iter()
-            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_contract(&id.name))
+            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_artifact(id))
             .flat_map(move |(id, c)| {
                 matcher.test_functions(id.identifier(), &c.abi, |_, _, kind| kind.is_any_test())
             })
@@ -179,14 +179,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
         let mut out = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (id, c) in self.matching_contracts(filter) {
             let tests = matcher
-                .test_functions(id.identifier(), &c.abi, |contract_id, func, kind| {
-                    (!fuzz_only
-                        || matches!(
-                            kind,
-                            TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest
-                        ))
-                        && filter.matches_test_function_kind_in_contract(contract_id, func, kind)
-                })
+                .matching_test_functions(filter, id, &c.abi, fuzz_only)
                 .map(&format_test)
                 .collect::<Vec<_>>();
             if !tests.is_empty() {
@@ -345,8 +338,8 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
     /// fails to resolve, so that the runner reports the error during setup.
     ///
     /// Only contract-level config selects the backend's hardfork: a function-level hardfork pin
-    /// runs over network state seeded at its contract's hardfork, since `setUp` runs once per
-    /// contract.
+    /// runs over local network state seeded at its contract's hardfork, since `setUp` runs once per
+    /// contract. A fork still gets the state changes of a later pin, see [`Executor::set_spec_id`].
     fn contract_tcfg(&self, identifier: &str) -> Cow<'_, TestRunnerConfig<FEN>> {
         if !self.tcfg.inline_config.contains_contract(identifier) {
             return Cow::Borrowed(&self.tcfg);
@@ -1093,15 +1086,17 @@ impl<'a> TestFunctionMatcher<'a> {
         })
     }
 
-    /// Returns the test functions of `abi` that match `filter`.
-    fn matching_test_functions<'b>(
+    /// Returns matching tests, optionally restricted to fuzz tests and invariants.
+    pub(crate) fn matching_test_functions<'b>(
         self,
         filter: &dyn TestFilter,
         id: &ArtifactId,
         abi: &'b JsonAbi,
+        fuzz_only: bool,
     ) -> impl Iterator<Item = &'b Function> {
         self.test_functions(id.identifier(), abi, move |contract_id, func, kind| {
-            filter.matches_test_function_kind_in_contract(contract_id, func, kind)
+            (!fuzz_only || kind.is_fuzz_test() || kind.is_invariant_test())
+                && filter.matches_test_function_kind_in_contract(contract_id, func, kind)
         })
     }
 
@@ -1151,8 +1146,8 @@ impl<'a> TestFunctionMatcher<'a> {
     ) -> bool {
         external_artifact_is_test_eligible(&id.build_id)
             && filter.matches_path(&id.source)
-            && filter.matches_contract(&id.name)
-            && self.matching_test_functions(filter, id, abi).next().is_some()
+            && filter.matches_artifact(id)
+            && self.matching_test_functions(filter, id, abi, false).next().is_some()
     }
 }
 

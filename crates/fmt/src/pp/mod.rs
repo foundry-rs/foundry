@@ -41,7 +41,6 @@ enum IndentStyle {
 pub(crate) struct BreakToken {
     pub(crate) offset: isize,
     pub(crate) blank_space: usize,
-    pub(crate) pre_break: Option<&'static str>,
     pub(crate) post_break: Option<&'static str>,
     pub(crate) if_nonempty: bool,
     pub(crate) never_break: bool,
@@ -453,10 +452,6 @@ impl Printer {
                 self.out.push('·');
             }
         } else {
-            if let Some(pre_break) = token.pre_break {
-                self.print_indent();
-                self.out.push_str(pre_break);
-            }
             if DEBUG {
                 self.out.push('·');
             }

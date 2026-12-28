@@ -1,4 +1,4 @@
-use super::assert_symbolic;
+use super::{assert_symbolic, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // KEVM/Kontrol-style opcode semantic smoke test for CREATE2 + RETURNDATACOPY.
@@ -30,12 +30,12 @@ contract KevmOpcodeSemantics {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkCreate2AndReturndata"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkCreate2AndReturndata"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/KevmOpcodeSemantics.t.sol:KevmOpcodeSemantics
 [PASS] checkCreate2AndReturndata(bytes32) ([METRICS])
 ...
-"#]]);
+"#]],
+    );
 }

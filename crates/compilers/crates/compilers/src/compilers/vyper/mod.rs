@@ -8,7 +8,6 @@ use foundry_compilers_core::error::{Result, SolcError};
 use semver::Version;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
@@ -152,24 +151,8 @@ impl Vyper {
         trace!(input=%serde_json::to_string(input).unwrap_or_else(|e| e.to_string()));
         debug!(?cmd, "compiling");
 
-        let mut child = cmd.spawn().map_err(self.map_io_err())?;
-        debug!("spawned");
-
-        {
-            let mut stdin = io::BufWriter::new(child.stdin.take().unwrap());
-            serde_json::to_writer(&mut stdin, input)?;
-            stdin.flush().map_err(self.map_io_err())?;
-        }
-        debug!("wrote JSON input to stdin");
-
-        let output = child.wait_with_output().map_err(self.map_io_err())?;
-        debug!(%output.status, output.stderr = ?String::from_utf8_lossy(&output.stderr), "finished");
-
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            Err(SolcError::solc_output(&output))
-        }
+        let child = cmd.spawn().map_err(|err| SolcError::io(err, &self.path))?;
+        super::solc::write_standard_json(child, input, &self.path)
     }
 
     /// Invokes `vyper --version` and parses the output as a SemVer [`Version`].
@@ -192,10 +175,6 @@ impl Vyper {
                 Err(SolcError::solc_output(&output))
             }
         })
-    }
-
-    fn map_io_err(&self) -> impl FnOnce(std::io::Error) -> SolcError + '_ {
-        move |err| SolcError::io(err, &self.path)
     }
 }
 

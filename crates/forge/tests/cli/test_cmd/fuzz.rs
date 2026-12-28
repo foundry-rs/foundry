@@ -5459,6 +5459,34 @@ contract StaleFailureTest {
 }
 
 #[forgetest_init]
+fn gas_report_counts_each_fuzz_sample_once(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+
+    // Each run reads and writes once. setUp also writes once.
+    let report = |runs: u32| {
+        serde_json::json!([{
+            "contract": "src/Counter.sol:Counter",
+            "functions": {
+                "number()": { "calls": runs, "...": "{...}" },
+                "setNumber(uint256)": { "calls": runs + 1, "...": "{...}" }
+            },
+            "...": "{...}"
+        }])
+        .to_string()
+    };
+    cmd.args(["test", "--mt", "testFuzz_SetNumber", "--fuzz-runs", "2", "--gas-report", "--json"])
+        .assert_json_stdout(report(2));
+
+    let abi = artifact_abi(prj.root(), "out/Counter.t.sol/CounterTest.json");
+    let calldata = calldata_for(&abi, "testFuzz_SetNumber", 1);
+    prj.create_file("failure.json", &serde_json::json!({ "calldata": calldata }).to_string());
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--mt", "testFuzz_SetNumber"])
+        .args(["--fuzz-input-file", "failure.json", "--gas-report", "--json"])
+        .assert_json_stdout(report(1));
+}
+
+#[forgetest_init]
 fn fuzz_basic(prj: _, cmd: _) {
     prj.add_test(
         "Fuzz.t.sol",
@@ -6365,6 +6393,7 @@ abstract contract FuzzCaseIsolation is Test {
     uint256 counter;
 
     function setUp() public virtual {
+        vm.label(TARGET, "owner");
         counter = 7;
         vm.warp(123);
         vm.roll(456);
@@ -6380,11 +6409,13 @@ abstract contract FuzzCaseIsolation is Test {
 
     function testFuzzRejectedCaseIsolation(bool accept) public {
         checkAndMutate();
+        vm.label(TARGET, accept ? "recipient" : "rejected");
         // Rejection must discard both EVM writes and cheatcode environment and prank changes.
         vm.assume(accept);
     }
 
     function checkAndMutate() internal {
+        assertEq(vm.getLabel(TARGET), "owner");
         require(counter == 7, "case storage leaked");
         require(block.timestamp == 123, "case timestamp leaked");
         require(block.number == 456, "case block leaked");
@@ -6442,6 +6473,21 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
 
+"#]]);
+
+    cmd.arg("--json").assert_json_stdout(str![[r#"
+{
+  "test/FuzzCaseIsolation.t.sol:LocalFuzzCaseIsolationTest": {
+    "test_results": {
+      "testFuzzRejectedCaseIsolation(bool)": {
+        "labeled_addresses": { "0x0000000000000000000000000000000000010000": "recipient" },
+        "...": "{...}"
+      },
+      "...": "{...}"
+    },
+    "...": "{...}"
+  }
+}
 "#]]);
 }
 
@@ -6829,7 +6875,8 @@ contract FuzzMetricsTest is Test {
    "#,
     );
 
-    let output = cmd.args(["test", "--json"]).assert_success();
+    // The campaign keeps every worker busy until its timeout, so do not start one per core.
+    let output = cmd.args(["test", "--json", "-j2"]).assert_success();
     serde_json::from_slice::<Value>(&output.get_output().stdout).unwrap();
     output.stderr_eq(str![[r#"
 ...

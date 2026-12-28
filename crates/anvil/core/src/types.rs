@@ -1,8 +1,7 @@
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types::TransactionRequest;
-use alloy_serde::WithOtherFields;
-use foundry_common::serde_helpers::deserialize_number;
+use alloy_serde::{WithOtherFields, json_rpc};
 use serde::{Deserialize, Serialize};
 
 /// Represents the options used in `anvil_reorg`
@@ -109,7 +108,7 @@ pub struct TempoTokenMint {
     /// The account receiving the tokens.
     pub to: Address,
     /// The amount in the token's smallest units.
-    #[serde(deserialize_with = "deserialize_number")]
+    #[serde(deserialize_with = "json_rpc::deserialize")]
     pub amount: U256,
 }
 

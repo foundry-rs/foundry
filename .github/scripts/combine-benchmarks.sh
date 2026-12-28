@@ -87,10 +87,10 @@ extract_benchmark_table() {
     local found_table=0
 
     while IFS= read -r line; do
-        if [[ "$line" =~ ^##[[:space:]]+"$section" ]]; then
+        if [[ "$line" =~ ^##[[:space:]]+"$section"[[:space:]]*$ ]]; then
             in_section=1
             continue
-        elif [[ $in_section -eq 1 && "$line" =~ ^##[[:space:]] && ! "$line" =~ ^##[[:space:]]+"$section" ]]; then
+        elif [[ $in_section -eq 1 && "$line" =~ ^##[[:space:]] ]]; then
             break
         elif [[ $in_section -eq 1 ]]; then
             # Skip empty lines before table

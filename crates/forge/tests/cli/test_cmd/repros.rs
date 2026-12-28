@@ -1209,6 +1209,98 @@ Ran 1 test for test/Issue12803Multi.t.sol:Issue12803MultiTest
     ]]);
 }
 
+// https://github.com/foundry-rs/foundry/issues/19148
+// Gas spent after `resumeGasMetering` or `resetGasMetering` is kept when a frame refunds more than
+// it spends after that point, as in 1.9.0.
+#[forgetest_init]
+fn issue_19148(prj: _, cmd: _) {
+    prj.add_test(
+        "Issue19148.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
+
+contract Child {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    uint256 x;
+
+    function pauseResume() external {
+        vm.pauseGasMetering();
+        x = 2;
+        vm.resumeGasMetering();
+        delete x;
+    }
+
+    function reset() external {
+        x = 2;
+        vm.resetGasMetering();
+        delete x;
+    }
+}
+
+contract Issue19148RootTest is Test {
+    uint256 a;
+    uint256 b;
+    uint256 c;
+    uint256 s;
+
+    function work() internal {
+        for (uint256 i; i < 8; i++) {
+            s = uint256(keccak256(abi.encode(s, i)));
+        }
+    }
+
+    // Seed state while paused, then measure work that clears it.
+    function test_rootWork() public {
+        vm.pauseGasMetering();
+        a = 1;
+        b = 1;
+        c = 1;
+        vm.resumeGasMetering();
+        work();
+        delete a;
+        delete b;
+        delete c;
+    }
+}
+
+contract Issue19148NestedTest is Test {
+    Child child;
+
+    function setUp() public {
+        child = new Child();
+    }
+
+    function test_nestedPauseResume() public {
+        child.pauseResume();
+        assertEq(vm.lastFrameGas().gasTotalUsed, 24234);
+    }
+
+    function test_nestedReset() public {
+        uint256 start = gasleft();
+        child.reset();
+        assertEq(start - gasleft(), 26244);
+    }
+}
+"#,
+    );
+
+    for evm_version in ["prague", "cancun"] {
+        cmd.forge_fuse()
+            .args(["test", "--evm-version", evm_version, "--mt", "test_root"])
+            .with_no_redact()
+            .assert_success()
+            .stdout_eq(str![[r#"
+...
+[PASS] test_rootWork() (gas: 20220)
+...
+"#]]);
+        cmd.forge_fuse()
+            .args(["test", "--evm-version", evm_version, "--mt", "test_nested"])
+            .assert_success();
+    }
+}
+
 #[forgetest]
 async fn revert_in_memory_snapshot_clears_active_fork(prj: _, cmd: _) {
     let (_api, handle) = spawn(NodeConfig::test().with_chain_id(Some(4242u64))).await;

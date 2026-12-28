@@ -1,11 +1,11 @@
 //! genesis.json tests
 
-use crate::fork::fork_config;
+use crate::fork::{fork_config, fork_of};
 use alloy_consensus::{BlobTransactionSidecar, SidecarBuilder, SimpleCoder};
 use alloy_eips::eip4844::DATA_GAS_PER_BLOB;
 use alloy_genesis::Genesis;
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionBuilder4844};
-use alloy_primitives::{Address, U256, address, b256, bytes};
+use alloy_primitives::{Address, U256, address, b256, bytes, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{BlockNumberOrTag, TransactionRequest};
 use alloy_serde::WithOtherFields;
@@ -121,50 +121,60 @@ async fn applies_genesis_header() {
     assert_eq!(block.header.gas_limit, 10_000_000);
 }
 
+// The default genesis header commits to the state that Anvil applies at genesis, so a proof at the
+// genesis block verifies against it. A memory reset builds the same genesis block.
+#[tokio::test(flavor = "multi_thread")]
+async fn genesis_header_commits_to_genesis_state() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let account = handle.dev_accounts().next().unwrap();
+    let earliest = BlockNumberOrTag::Earliest;
+
+    for reset in [false, true] {
+        if reset {
+            api.anvil_reset(None).await.unwrap();
+        }
+        let genesis = provider.get_block_by_number(earliest).await.unwrap().unwrap();
+        let proof = provider.get_proof(account, vec![]).block_id(earliest.into()).await.unwrap();
+        assert_eq!(keccak256(&proof.account_proof[0]), genesis.header.state_root);
+
+        // The next block builds on the genesis hash, and `BLOCKHASH` returns it.
+        // PUSH0 BLOCKHASH PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN.
+        let blockhash = Address::random();
+        api.anvil_set_code(blockhash, bytes!("5f405f5260205ff3")).await.unwrap();
+        api.mine_one().await.unwrap();
+        let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        assert_eq!(block.header.parent_hash, genesis.header.hash);
+        let call = WithOtherFields::new(TransactionRequest::default().to(blockhash));
+        assert_eq!(provider.call(call).await.unwrap()[..], genesis.header.hash[..]);
+    }
+}
+
 // <https://github.com/foundry-rs/foundry/issues/10059>
 // <https://github.com/foundry-rs/foundry/issues/10238>
 #[tokio::test(flavor = "multi_thread")]
 async fn chain_id_precedence() {
     // Order: --chain-id > fork-chain-id > Genesis > default.
 
-    // --chain-id > Genesis.
     let genesis: Genesis = serde_json::from_str(GENESIS).unwrap();
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_genesis(Some(genesis.clone())).with_chain_id(Some(300u64)))
-            .await;
-    let provider = handle.http_provider();
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, 300u64);
+    let chain_id_of = async |config: NodeConfig| {
+        let (_api, handle) = spawn(config).await;
+        handle.http_provider().get_chain_id().await.unwrap()
+    };
 
-    // fork > Genesis.
-    let (_api, handle) = spawn(fork_config().with_genesis(Some(genesis.clone()))).await;
-    let provider = handle.http_provider();
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, 1);
-
-    // --chain-id > fork.
-    let (_api, handle) = spawn(fork_config().with_chain_id(Some(300u64))).await;
-    let provider = handle.http_provider();
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, 300u64);
-
-    // fork
-    let (_api, handle) = spawn(fork_config()).await;
-    let provider = handle.http_provider();
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, 1);
-
-    // Genesis
-    let (_api, handle) = spawn(NodeConfig::test().with_genesis(Some(genesis))).await;
-    let provider = handle.http_provider();
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, 19763u64);
-
-    // default
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-    let chain_id = provider.get_chain_id().await.unwrap();
-    assert_eq!(chain_id, 31337);
+    let chain_id = chain_id_of(
+        NodeConfig::test().with_genesis(Some(genesis.clone())).with_chain_id(Some(300u64)),
+    )
+    .await;
+    assert_eq!(chain_id, 300u64, "--chain-id > Genesis");
+    let chain_id = chain_id_of(fork_config().with_genesis(Some(genesis.clone()))).await;
+    assert_eq!(chain_id, 1, "fork > Genesis");
+    let chain_id = chain_id_of(fork_config().with_chain_id(Some(300u64))).await;
+    assert_eq!(chain_id, 300u64, "--chain-id > fork");
+    assert_eq!(chain_id_of(fork_config()).await, 1, "fork");
+    let chain_id = chain_id_of(NodeConfig::test().with_genesis(Some(genesis))).await;
+    assert_eq!(chain_id, 19763u64, "Genesis");
+    assert_eq!(chain_id_of(NodeConfig::test()).await, 31337, "default");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -236,16 +246,12 @@ async fn follows_genesis_fork_schedule() {
     send_seven_blobs(&handle).await;
     api.anvil_reset(None).await.unwrap();
     send_seven_blobs(&handle).await;
-    let (_api, fork) =
-        spawn(NodeConfig::test().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    let (_api, fork) = spawn(fork_of(handle.http_endpoint())).await;
     send_seven_blobs(&fork).await;
     // Osaka fixes the per-transaction limit at six, whatever the endpoint reports.
-    let (_api, fork) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(handle.http_endpoint()))
-            .with_hardfork(Some(EthereumHardfork::Osaka.into())),
-    )
-    .await;
+    let (_api, fork) =
+        spawn(fork_of(handle.http_endpoint()).with_hardfork(Some(EthereumHardfork::Osaka.into())))
+            .await;
     let error = fork.http_provider().send_transaction(seven_blob_tx(&fork)).await.unwrap_err();
     assert_eq!(
         error.to_string(),

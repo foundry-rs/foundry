@@ -25,13 +25,14 @@ use foundry_evm_core::{
     },
     fork::CreateFork,
 };
+use std::mem;
 
 pub use Vm::ForgeContext;
 pub use config::CheatsConfig;
 pub use error::{Error, ErrorKind, Result};
 pub use inspector::{
     BroadcastableTransaction, BroadcastableTransactions, Cheatcodes, CheatcodesExecutor,
-    StorageHook, decode_cheatcode_call, message_result, revert_frame,
+    StorageHook, apply_pure_cheatcode, decode_cheatcode_call, message_result, revert_frame,
 };
 pub use spec::{CheatcodeDef, Vm};
 
@@ -57,6 +58,7 @@ mod expected_emit;
 mod external_storage;
 
 mod fs;
+pub use fs::get_artifact_code;
 
 mod inspector;
 pub use inspector::CheatcodeAnalysis;
@@ -71,7 +73,7 @@ mod script;
 pub use script::{Wallets, WalletsInner};
 
 mod state;
-pub use state::CheatcodesCore;
+pub use state::{CheatcodesCore, SymbolicReplay};
 
 mod string;
 pub use string::parse_value;
@@ -206,6 +208,27 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
     #[inline]
     pub(crate) fn evm_db_mut(&mut self) -> (&mut FoundryEvmFor<'evm, FEN>, &mut Backend<FEN>) {
         (&mut *self.evm, self.backend.backend_mut())
+    }
+
+    /// Returns the slots of `address` loaded in the running transaction, or before an isolated call
+    /// in the transaction around it.
+    pub(crate) fn loaded_storage(&self, address: &Address) -> Vec<U256> {
+        let mut slots = self.db().lifecycle().loaded_storage(self.evm.state(), address);
+        for (loaded, keys) in &self.state.isolation_loaded {
+            if loaded == address {
+                slots.extend(keys);
+            }
+        }
+        slots
+    }
+
+    /// Records what the transaction around an isolated call loaded before the call as loaded, for
+    /// cheatcodes that replace the running state.
+    pub(crate) fn record_isolation_loaded(&mut self) {
+        let loaded = mem::take(&mut self.state.isolation_loaded);
+        if !loaded.is_empty() {
+            self.db_mut().record_loaded(loaded);
+        }
     }
 
     /// Returns the current call depth.

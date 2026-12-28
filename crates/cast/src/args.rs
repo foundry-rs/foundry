@@ -24,7 +24,7 @@ use alloy_primitives::{
 };
 use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
-use alloy_rpc_types::BlockId;
+use alloy_rpc_types::{BlockId, EIP1186AccountProofResponse};
 use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
@@ -34,7 +34,7 @@ use foundry_cli::{
         JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
         print_scalar, print_tokens, print_tokens_with_warnings,
     },
-    opts::RpcOpts,
+    opts::{GlobalArgs, RpcOpts},
     utils::{self, LoadConfig},
 };
 use foundry_common::{
@@ -42,9 +42,10 @@ use foundry_common::{
     abi::{
         abi_decode_calldata, abi_decode_event_data, encode_function_args,
         encode_function_args_packed, encode_function_args_raw, get_error, get_event, get_func,
+        reconstruct_event_params,
     },
     fmt::{
-        UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
+        EthValue, UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
@@ -119,9 +120,11 @@ macro_rules! with_network_provider {
 
 /// Run the `cast` command-line interface.
 pub fn run() -> Result<()> {
-    foundry_cli::opts::GlobalArgs::check_markdown_help::<CastArgs>();
+    GlobalArgs::check_markdown_help::<CastArgs>();
 
-    let warnings = setup()?;
+    let warnings = setup().inspect_err(|_| {
+        let _ = GlobalArgs::init_error_shell::<CastArgs>();
+    })?;
 
     let args = CastArgs::parse();
     args.global.init()?;
@@ -140,7 +143,7 @@ pub fn run() -> Result<()> {
 
 /// Setup the global logger and other utilities.
 pub fn setup() -> Result<Vec<String>> {
-    let warnings = utils::common_setup();
+    let warnings = utils::common_setup()?;
     utils::subscriber();
 
     Ok(warnings)
@@ -214,6 +217,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             };
             let out = values.map(strip_0x).collect::<String>();
             eyre::ensure!(hex::check_raw(&out), "invalid hex data: {out}");
+            eyre::ensure!(out.len().is_multiple_of(2), "odd number of digits: {out}");
             print_scalar(format!("0x{out}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromBin) => {
@@ -227,6 +231,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
+            eyre::ensure!(output.len().is_multiple_of(2), "odd number of digits: {output}");
             print_scalar(format!("0x{output}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToCheckSumAddress {
@@ -287,8 +292,12 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToRlp { value }) => {
             let value = stdin::unwrap_line(value)?;
-            let val =
-                serde_json::from_str(&value).unwrap_or_else(|_| serde_json::Value::String(value));
+            // JSON treats bare hex like `1e10` as an exponent. Keep the original bytes.
+            let val = if value.contains(['e', 'E']) && hex::check(&value).is_ok() {
+                serde_json::Value::String(value)
+            } else {
+                serde_json::from_str(&value).unwrap_or_else(|_| serde_json::Value::String(value))
+            };
             let item = crate::rlp_converter::Item::value_to_item(&val)?;
             print_scalar(hex::encode_prefixed(encode(item)))?;
         }
@@ -396,25 +405,20 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_tokens_with_warnings(&values, warnings)?;
         }
         CastSubcommand::Abi(AbiSubcommand::AbiEncode { sig, packed, args }) => {
-            let out = if packed {
-                // If the signature is a tuple, we need to prefix it to make it a function
-                let sig = if sig.trim_start().starts_with('(') { format!("foo{sig}") } else { sig };
-
-                let func = get_func(&sig)?;
-                let encoded = encode_function_args_packed(&func, &args).map_err(|e| {
-                    let e = with_trailing_flag_hint(e, func.inputs.len(), &args);
-                    eyre::eyre!("Could not ABI encode the function and arguments: {e}")
-                })?;
-                hex::encode_prefixed(encoded)
+            // If the signature is a tuple, we need to prefix it to make it a function
+            let sig =
+                if packed && sig.trim_start().starts_with('(') { format!("foo{sig}") } else { sig };
+            let func = get_func(&sig)?;
+            let encoded = if packed {
+                encode_function_args_packed(&func, &args)
             } else {
-                let func = get_func(&sig)?;
-                let encoded = encode_function_args_raw(&func, &args).map_err(|e| {
-                    let e = with_trailing_flag_hint(e, func.inputs.len(), &args);
-                    eyre::eyre!("Could not ABI encode the function and arguments: {e}")
-                })?;
-                hex::encode_prefixed(encoded)
-            };
-            print_scalar(out)?;
+                encode_function_args_raw(&func, &args)
+            }
+            .map_err(|e| {
+                let e = with_trailing_flag_hint(e, func.inputs.len(), &args);
+                eyre::eyre!("Could not ABI encode the function and arguments: {e}")
+            })?;
+            print_scalar(hex::encode_prefixed(encoded))?;
         }
         CastSubcommand::Abi(AbiSubcommand::AbiEncodeEvent { sig, args }) => {
             let event = get_event(&sig)?;
@@ -441,7 +445,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let mut data_tokens = Vec::new();
             for (input, token) in event.inputs.iter().zip(tokens) {
                 if input.indexed {
-                    topics.push(encode_event_topic(&token));
+                    topics.push(token.encode_topic());
                 } else {
                     data_tokens.push(token);
                 }
@@ -503,17 +507,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 if topics.is_empty() {
                     abi_decode_event_data(&event, &data)?
                 } else {
-                    let decoded = event.decode_log_parts(topics, &data)?;
-                    let mut indexed = decoded.indexed.into_iter();
-                    let mut body = decoded.body.into_iter();
-                    event
-                        .inputs
-                        .iter()
-                        .map(|input| {
-                            if input.indexed { indexed.next() } else { body.next() }
-                                .expect("decoded event has a value for each input")
-                        })
-                        .collect()
+                    reconstruct_event_params(&event, &event.decode_log_parts(topics, &data)?)
                 }
             } else {
                 let data = strip_0x(&data);
@@ -522,12 +516,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 else {
                     eyre::bail!("No matching event signature found for selector `{selector}`");
                 };
-                // Keep `--json` stdout a single JSON document.
-                if shell::is_json() {
-                    let _ = sh_eprintln!("{}", event.signature());
-                } else {
-                    let _ = sh_println!("{}", event.signature());
-                }
+                print_identified_signature(&event.signature());
                 let expected = event.selector();
                 eyre::ensure!(
                     expected == selector,
@@ -561,12 +550,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 else {
                     eyre::bail!("No matching error signature found for selector `{selector}`");
                 };
-                // Keep `--json` stdout a single JSON document.
-                if shell::is_json() {
-                    let _ = sh_eprintln!("{}", error.signature());
-                } else {
-                    let _ = sh_println!("{}", error.signature());
-                }
+                print_identified_signature(&error.signature());
                 error
             };
             print_tokens(&error.decode_error(&hex::decode(data)?)?.body)?;
@@ -808,25 +792,19 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 ),
             ];
 
-            let genesis_hash = provider
-                .get_block_by_number(0.into())
-                .await?
-                .ok_or_eyre("block not found")?
-                .header
-                .hash
-                .to_string();
-            let chain = match genesis_hash.as_str() {
+            let block_hash = async |number: u64| -> Result<String> {
+                Ok(provider
+                    .get_block_by_number(number.into())
+                    .await?
+                    .ok_or_eyre("block not found")?
+                    .header
+                    .hash
+                    .to_string())
+            };
+            let chain = match block_hash(0).await?.as_str() {
                 // Ethereum and Ethereum Classic share the genesis block and split at the DAO fork.
                 "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3" => {
-                    match provider
-                        .get_block_by_number(1920000.into())
-                        .await?
-                        .ok_or_eyre("block not found")?
-                        .header
-                        .hash
-                        .to_string()
-                        .as_str()
-                    {
+                    match block_hash(1920000).await?.as_str() {
                         "0x94365e3a8c0b35089c1d1195081fe7489b528a84b22199c916180db8b28ade7f" => {
                             "etclive"
                         }
@@ -835,15 +813,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
                 // Avalanche and Fuji share the genesis block.
                 "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b" => {
-                    match provider
-                        .get_block_by_number(1.into())
-                        .await?
-                        .ok_or_eyre("block not found")?
-                        .header
-                        .hash
-                        .to_string()
-                        .as_str()
-                    {
+                    match block_hash(1).await?.as_str() {
                         "0x738639479dc82d199365626f90caa82f7eafcfe9ed354b456fb3d294597ceb53" => {
                             "avalanche-fuji"
                         }
@@ -1051,26 +1021,10 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             )?;
         }
         CastSubcommand::Query(QuerySubcommand::Codehash { block, who, slots, rpc }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
-            print_scalar(
-                provider
-                    .get_proof(who, slots)
-                    .block_id(block.unwrap_or_default())
-                    .await?
-                    .code_hash
-                    .to_string(),
-            )?;
+            print_scalar(account_proof(&rpc, who, slots, block).await?.code_hash.to_string())?;
         }
         CastSubcommand::Query(QuerySubcommand::StorageRoot { block, who, slots, rpc }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
-            print_scalar(
-                provider
-                    .get_proof(who, slots)
-                    .block_id(block.unwrap_or_default())
-                    .await?
-                    .storage_hash
-                    .to_string(),
-            )?;
+            print_scalar(account_proof(&rpc, who, slots, block).await?.storage_hash.to_string())?;
         }
         CastSubcommand::Query(QuerySubcommand::ChannelId {
             payer,
@@ -1108,10 +1062,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(format!("{channel_id:#x}"))?;
         }
         CastSubcommand::Query(QuerySubcommand::Proof { address, slots, rpc, block }) => {
-            let (provider, address) = rpc_provider_and_address(&rpc, address).await?;
-            let value =
-                provider.get_proof(address, slots).block_id(block.unwrap_or_default()).await?;
-            print_json_object(value)?;
+            print_json_object(account_proof(&rpc, address, slots, block).await?)?;
         }
         CastSubcommand::Query(QuerySubcommand::Rpc(cmd)) => cmd.run().await?,
         CastSubcommand::Query(QuerySubcommand::Storage(cmd)) => cmd.run().await?,
@@ -1233,10 +1184,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         // 4Byte
         CastSubcommand::Abi(AbiSubcommand::FourByte { selector }) => {
             let selector = stdin::unwrap_line(selector)?;
-            let sigs = with_local_first(
-                local_function_signature(selector).await?,
-                decode_function_selector(selector).await,
-            )?;
+            let sigs = function_signatures(selector).await?;
             if sigs.is_empty() {
                 eyre::bail!("No matching function signatures found for selector `{selector}`");
             }
@@ -1249,11 +1197,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let calldata = stdin::unwrap_line(calldata)?;
 
             if calldata.len() == 10 {
-                let selector = calldata.parse()?;
-                let sigs = with_local_first(
-                    local_function_signature(selector).await?,
-                    decode_function_selector(selector).await,
-                )?;
+                let sigs = function_signatures(calldata.parse()?).await?;
                 if sigs.is_empty() {
                     eyre::bail!("No matching function signatures found for calldata `{calldata}`");
                 }
@@ -1480,6 +1424,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::TxPool { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc4626 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::Erc721 { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::ReceivePolicy { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip403 { command }) => command.run().await?,
@@ -1504,6 +1449,17 @@ async fn rpc_provider_and_address(
     let provider = rpc_provider(rpc)?;
     let who = who.resolve(&provider).await?;
     Ok((provider, who))
+}
+
+/// Fetches the EIP-1186 proof of `who` and its storage `slots` at `block`.
+async fn account_proof(
+    rpc: &RpcOpts,
+    who: NameOrAddress,
+    slots: Vec<B256>,
+    block: Option<BlockId>,
+) -> Result<EIP1186AccountProofResponse> {
+    let (provider, who) = rpc_provider_and_address(rpc, who).await?;
+    Ok(provider.get_proof(who, slots).block_id(block.unwrap_or_default()).await?)
 }
 
 /// Resolves `who` when given, otherwise returns `default`.
@@ -1592,7 +1548,18 @@ where
             add_configurable_account_details(&mut tx_json);
             let value =
                 tx_json.get(&field).ok_or_else(|| eyre::eyre!("invalid tx field: {field}"))?;
+            // The table prints these quantities in decimal. `--json` keeps the RPC encoding.
+            // `type` keeps it on every network too, although the row of a known type is decimal.
+            let is_quantity = matches!(
+                field.as_str(),
+                "chainId"
+                    | "maxFeePerBlobGas"
+                    | "maxFeePerGas"
+                    | "maxPriorityFeePerGas"
+                    | "yParity"
+            );
             match value {
+                value if is_quantity && !shell::is_json() => EthValue::from(value.clone()).pretty(),
                 serde_json::Value::String(value) => value.clone(),
                 value => value.to_string(),
             }
@@ -1793,6 +1760,16 @@ fn find_optimized_selector(
         .ok_or_eyre("No selector found")
 }
 
+/// Prints a signature identified from its selector, to stderr under `--json` to keep stdout a
+/// single JSON document.
+fn print_identified_signature(signature: &str) {
+    if shell::is_json() {
+        let _ = sh_eprintln!("{signature}");
+    } else {
+        let _ = sh_println!("{signature}");
+    }
+}
+
 fn strip_0x(s: &str) -> &str {
     s.strip_prefix("0x").unwrap_or(s)
 }
@@ -1810,44 +1787,6 @@ fn with_trailing_flag_hint(err: eyre::Report, expected: usize, args: &[String]) 
     }
 }
 
-/// Encodes the topic of an indexed event parameter.
-///
-/// Value types are encoded as their 32-byte word. Reference types are hashed over the special
-/// in-place encoding defined for indexed event parameters, which differs from regular ABI
-/// encoding: `string` and `bytes` contribute their raw contents, and array or struct members are
-/// concatenated recursively without any offsets or length prefixes.
-///
-/// See <https://docs.soliditylang.org/en/latest/abi-spec.html#encoding-of-indexed-event-parameters>
-pub(super) fn encode_event_topic(value: &DynSolValue) -> B256 {
-    if let Some(word) = value.as_word() {
-        return word;
-    }
-    // Top-level `string` and `bytes` hash their raw contents without padding.
-    if let Some(bytes) = value.as_packed_seq() {
-        return keccak256(bytes);
-    }
-    let mut preimage = Vec::new();
-    encode_event_topic_preimage(value, &mut preimage);
-    keccak256(preimage)
-}
-
-/// Encodes a value into the in-place preimage of an indexed event parameter: words as-is,
-/// `string`/`bytes` right-padded to a multiple of 32 bytes, and sequences as the concatenation of
-/// their encoded members.
-fn encode_event_topic_preimage(value: &DynSolValue, out: &mut Vec<u8>) {
-    if let Some(word) = value.as_word() {
-        out.extend_from_slice(word.as_slice());
-    } else if let Some(bytes) = value.as_packed_seq() {
-        let pad = bytes.len().next_multiple_of(32) - bytes.len();
-        out.extend_from_slice(bytes);
-        out.resize(out.len() + pad, 0);
-    } else if let Some(values) = value.as_fixed_seq().or_else(|| value.as_array()) {
-        for value in values {
-            encode_event_topic_preimage(value, out);
-        }
-    }
-}
-
 /// Returns the signature of a function selector from the local signatures cache, which
 /// `forge build` and trace decoding populate.
 ///
@@ -1859,6 +1798,14 @@ async fn local_function_signature(selector: Selector) -> Result<Option<String>> 
         .await
         .pop()
         .flatten())
+}
+
+/// Returns the signatures of a function selector, from the local cache first, then remotely.
+async fn function_signatures(selector: Selector) -> Result<Vec<String>> {
+    with_local_first(
+        local_function_signature(selector).await?,
+        decode_function_selector(selector).await,
+    )
 }
 
 /// Lists a signature from the local cache first, followed by the other signatures found remotely.
@@ -1982,7 +1929,6 @@ fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
 mod tests {
     use super::*;
     use alloy_json_rpc::ErrorPayload;
-    use alloy_sol_types::{EventTopic, sol_data};
     use alloy_transport::TransportErrorKind;
 
     #[test]
@@ -2040,83 +1986,6 @@ mod tests {
             assert_eq!(get_selector(&optimized, 0).unwrap().0, selector, "{optimized}");
             assert!(selector.starts_with("0x00"));
         }
-    }
-
-    /// Compares [`super::encode_event_topic`] against alloy's static [`EventTopic`]
-    /// implementation, which `sol!`-generated events use to compute indexed topics.
-    #[test]
-    fn encode_event_topic_matches_static_encoding() {
-        let uint = |n: u64| DynSolValue::Uint(U256::from(n), 256);
-        let string = |s: &str| DynSolValue::String(s.into());
-        let topic = |v: &DynSolValue| super::encode_event_topic(v);
-
-        let long = "abcdefghijklmnopqrstuvwxyz0123456789abcd";
-        for s in ["", "hello", long] {
-            assert_eq!(
-                topic(&string(s)),
-                <sol_data::String as EventTopic>::encode_topic(&s.to_string()).0,
-                "string {s:?}"
-            );
-        }
-
-        let bytes = hex::decode("deadbeef").unwrap();
-        assert_eq!(
-            topic(&DynSolValue::Bytes(bytes.clone())),
-            <sol_data::Bytes as EventTopic>::encode_topic(&Bytes::from(bytes)).0,
-        );
-
-        let addr = Address::repeat_byte(0x42);
-        assert_eq!(
-            topic(&DynSolValue::Address(addr)),
-            <sol_data::Address as EventTopic>::encode_topic(&addr).0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Array(vec![uint(1), uint(2)])),
-            <sol_data::Array<sol_data::Uint<256>> as EventTopic>::encode_topic(&vec![
-                U256::ONE,
-                U256::from(2)
-            ])
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::FixedArray(vec![uint(7), uint(9)])),
-            <sol_data::FixedArray<sol_data::Uint<256>, 2> as EventTopic>::encode_topic(&[
-                U256::from(7),
-                U256::from(9)
-            ])
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Array(vec![string("alpha"), string(long)])),
-            <sol_data::Array<sol_data::String> as EventTopic>::encode_topic(&vec![
-                "alpha".to_string(),
-                long.to_string()
-            ])
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Tuple(vec![uint(7), string("hello")])),
-            <(sol_data::Uint<256>, sol_data::String) as EventTopic>::encode_topic(&(
-                U256::from(7),
-                "hello".to_string()
-            ))
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Array(vec![
-                DynSolValue::Array(vec![uint(1)]),
-                DynSolValue::Array(vec![uint(2), uint(3)]),
-            ])),
-            <sol_data::Array<sol_data::Array<sol_data::Uint<256>>> as EventTopic>::encode_topic(
-                &vec![vec![U256::ONE], vec![U256::from(2), U256::from(3)]]
-            )
-            .0,
-        );
     }
 
     #[test]

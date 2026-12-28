@@ -27,6 +27,7 @@ use eyre::{Result, WrapErr};
 use foundry_common::provider::{ProviderBuilder, RetryProvider};
 use foundry_primitives::FoundryNetwork;
 use futures::{FutureExt, TryFutureExt};
+use itertools::Itertools;
 use parking_lot::Mutex;
 use server::try_spawn_ipc;
 use std::{
@@ -212,8 +213,7 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
 
     let miner = Miner::new(mode.with_coalescing_window(config.transaction_coalescing_window));
 
-    let dev_signer: Box<dyn EthSigner<foundry_primitives::FoundryNetwork>> =
-        Box::new(DevSigner::new(signer_accounts));
+    let dev_signer: Box<dyn EthSigner<FoundryNetwork>> = Box::new(DevSigner::new(signer_accounts));
     let mut signers = vec![dev_signer];
     if let Some(genesis) = genesis {
         let genesis_signers = genesis
@@ -357,14 +357,7 @@ impl NodeHandle {
             if let Some(ipc_path) = self.ipc_path() {
                 sh_println!("IPC path: {ipc_path}")?;
             }
-            sh_println!(
-                "Listening on {}",
-                self.addresses
-                    .iter()
-                    .map(|addr| { addr.to_string() })
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            )?;
+            sh_println!("Listening on {}", self.addresses.iter().join(", "))?;
         }
         Ok(())
     }

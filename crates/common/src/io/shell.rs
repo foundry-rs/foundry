@@ -6,6 +6,10 @@ use super::style::*;
 use anstream::AutoStream;
 use anstyle::Style;
 use clap::ValueEnum;
+use comfy_table::{
+    Table,
+    presets::{ASCII_FULL, ASCII_MARKDOWN},
+};
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -61,6 +65,17 @@ pub fn is_json() -> bool {
 /// Returns whether the output format is [`OutputFormat::Markdown`].
 pub fn is_markdown() -> bool {
     Shell::get().is_markdown()
+}
+
+/// Returns a table styled for the output format: Markdown, or ASCII with rounded corners.
+pub fn table() -> Table {
+    let mut table = Table::new();
+    if is_markdown() {
+        table.load_style(ASCII_MARKDOWN);
+    } else {
+        table.load_style(ASCII_FULL.with_rounded_corners());
+    }
+    table
 }
 
 /// The global shell instance.

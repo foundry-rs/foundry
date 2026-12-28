@@ -101,25 +101,19 @@ impl<'a> InvariantRunCtx<'a> {
         } else {
             self.calldata.last().map(|call| sequence_call_failure_site(call, &call_result))
         };
-        let campaign_failure = site.zip(call_result.raw_failure());
-        let origin = broken_fn.name.as_str();
         FailedInvariantCaseData {
-            test_error: TestError::Fail(
-                format!("{origin}, reason: {revert_reason}").into(),
-                self.calldata.to_vec(),
-            ),
-            return_reason: "".into(),
-            revert_reason,
-            addr: self.contract.address,
-            calldata: broken_fn.selector().into(),
             inner_sequence: inner_sequence.to_vec(),
-            shrink_run_limit: self.config.shrink_run_limit,
-            fail_on_revert,
-            assertion_failure,
             fork_block_number: call_result.fork_block_number,
-            campaign_failure,
-            after_invariant: false,
-            unchecked_invariants: Vec::new(),
+            campaign_failure: site.zip(call_result.raw_failure()),
+            ..FailedInvariantCaseData::new(
+                self.contract.address,
+                broken_fn,
+                self.calldata.to_vec(),
+                revert_reason,
+                self.config,
+                fail_on_revert,
+                assertion_failure,
+            )
         }
     }
 
@@ -137,10 +131,11 @@ impl<'a> InvariantRunCtx<'a> {
         {
             return message.clone();
         }
-        let revert_reason = RevertDecoder::new()
+        let rd = RevertDecoder::new()
             .with_abis(self.targeted_contracts.targets().values().map(|c| &c.abi))
-            .with_abi(self.contract.abi)
-            .decode(call_result.result.as_ref(), call_result.exit_reason);
+            .with_abi(self.contract.abi);
+        let revert_reason =
+            call_result.revert_reason(&rd).unwrap_or_else(|| EMPTY_REVERT_DATA.to_owned());
         // Non-reverting assertion failures surface through Foundry's failure flags, not
         // revert data — fall back so invariant output is not blank.
         let needs_fallback = matches!(revert_reason.as_str(), "" | EMPTY_REVERT_DATA);
@@ -200,16 +195,15 @@ pub(crate) fn record_handler_assertion_bug<FEN: FoundryEvmNetwork>(
             calldata: inputs,
         }
         .decode_revert_reason(&call_result, true);
-        let call_sequence = inputs.clone();
-        let original_sequence_len = call_sequence.len();
         failures.record_handler_failure(HandlerAssertionFailure {
-            reverter: handler_target,
-            selector: handler_selector,
-            call_sequence,
-            original_sequence_len,
-            revert_reason,
             fork_block_number: call_result.fork_block_number,
-            edge_fingerprint: fingerprint,
+            ..HandlerAssertionFailure::from_replayed_sequence(
+                inputs.clone(),
+                handler_target,
+                handler_selector,
+                fingerprint,
+                revert_reason,
+            )
         });
     }
 
@@ -361,11 +355,7 @@ impl InvariantFailures {
         {
             case.unchecked_invariants.clone_from(&self.unchecked_invariants);
         }
-        let prev = self.failures.insert(FailureKey::Invariant(invariant.name.clone()), failure);
-        self.revision = self.revision.wrapping_add(1);
-        if prev.is_none() {
-            self.invariant_count += 1;
-        }
+        self.insert(FailureKey::Invariant(invariant.name.clone()), failure);
     }
 
     pub fn has_failure(&self, invariant: &Function) -> bool {
@@ -378,12 +368,6 @@ impl InvariantFailures {
             return None;
         }
         self.failures.get(&FailureKey::Invariant(invariant.name.clone()))
-    }
-
-    /// Recorded revert reason for `invariant`, or empty when none. Used by failure events
-    /// so the metrics payload mirrors the persisted failure.
-    pub fn broken_reason(&self, invariant: &Function) -> String {
-        self.get_failure(invariant).and_then(|e| e.revert_reason()).unwrap_or_default()
     }
 
     pub const fn can_continue(&self, invariants: usize) -> bool {
@@ -417,14 +401,10 @@ impl InvariantFailures {
     pub fn record_handler_failure(&mut self, failure: HandlerAssertionFailure) {
         let site = (failure.reverter, failure.selector);
         if !handler_site_already_minimal(&self.failures, site, failure.call_sequence.len()) {
-            let prev = self.failures.insert(
+            self.insert(
                 FailureKey::Handler(site.0, site.1),
                 InvariantFuzzError::HandlerAssertion(failure),
             );
-            self.revision = self.revision.wrapping_add(1);
-            if prev.is_none() {
-                self.handler_count += 1;
-            }
         }
     }
 
@@ -436,16 +416,20 @@ impl InvariantFailures {
         selector: Selector,
         err: InvariantFuzzError,
     ) {
-        let prev = self.failures.insert(FailureKey::Handler(target, selector), err);
-        self.revision = self.revision.wrapping_add(1);
-        if prev.is_none() {
-            self.handler_count += 1;
-        }
+        self.insert(FailureKey::Handler(target, selector), err);
     }
 
-    /// Returns true if a handler bug has already been recorded for the given site.
-    pub fn has_handler_failure(&self, target: Address, selector: Selector) -> bool {
-        self.failures.contains_key(&FailureKey::Handler(target, selector))
+    /// Inserts or replaces the failure at `key`, counting a new one.
+    fn insert(&mut self, key: FailureKey, err: InvariantFuzzError) {
+        let invariant = matches!(key, FailureKey::Invariant(_));
+        if self.failures.insert(key, err).is_none() {
+            if invariant {
+                self.invariant_count += 1;
+            } else {
+                self.handler_count += 1;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -483,26 +467,15 @@ impl InvariantFuzzError {
         assertion_failure: bool,
         is_revert: bool,
     ) -> Self {
-        let revert_reason = reason.unwrap_or_default();
-        let origin = invariant.name.as_str();
-        let failure = FailedInvariantCaseData {
-            test_error: TestError::Fail(
-                format!("{origin}, reason: {revert_reason}").into(),
-                call_sequence,
-            ),
-            return_reason: "".into(),
-            revert_reason,
-            addr: invariant_address,
-            calldata: invariant.selector().into(),
-            inner_sequence: Vec::new(),
-            shrink_run_limit: config.shrink_run_limit,
+        let failure = FailedInvariantCaseData::new(
+            invariant_address,
+            invariant,
+            call_sequence,
+            reason.unwrap_or_default(),
+            config,
             fail_on_revert,
             assertion_failure,
-            fork_block_number: None,
-            campaign_failure: None,
-            after_invariant: false,
-            unchecked_invariants: Vec::new(),
-        };
+        );
         if is_revert { Self::Revert(failure) } else { Self::BrokenInvariant(failure) }
     }
 
@@ -578,6 +551,44 @@ pub struct FailedInvariantCaseData {
     /// Invariants that the campaign did not check after any call of the failing sequence, because
     /// they broke before it.
     pub unchecked_invariants: Vec<String>,
+}
+
+impl FailedInvariantCaseData {
+    /// Failure of `invariant`, checked at `addr`, after `call_sequence`.
+    fn new(
+        addr: Address,
+        invariant: &Function,
+        call_sequence: Vec<BasicTxDetails>,
+        revert_reason: String,
+        config: &InvariantConfig,
+        fail_on_revert: bool,
+        assertion_failure: bool,
+    ) -> Self {
+        Self {
+            test_error: invariant_test_error(invariant, &revert_reason, call_sequence),
+            return_reason: "".into(),
+            revert_reason,
+            addr,
+            calldata: invariant.selector().into(),
+            inner_sequence: Vec::new(),
+            shrink_run_limit: config.shrink_run_limit,
+            fail_on_revert,
+            assertion_failure,
+            fork_block_number: None,
+            campaign_failure: None,
+            after_invariant: false,
+            unchecked_invariants: Vec::new(),
+        }
+    }
+}
+
+/// Test error of a failure of `invariant` after `call_sequence`, explained by `revert_reason`.
+pub(super) fn invariant_test_error(
+    invariant: &Function,
+    revert_reason: &str,
+    call_sequence: Vec<BasicTxDetails>,
+) -> TestError<Vec<BasicTxDetails>> {
+    TestError::Fail(format!("{}, reason: {revert_reason}", invariant.name).into(), call_sequence)
 }
 
 #[cfg(test)]

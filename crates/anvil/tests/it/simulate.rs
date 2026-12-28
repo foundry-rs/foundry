@@ -16,6 +16,7 @@ use alloy_eips::{
     },
 };
 use alloy_genesis::Genesis;
+use alloy_network::AnyNetwork;
 use alloy_primitives::{Address, B256, Bloom, Bytes, Log, TxKind, U256, address};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
@@ -131,13 +132,10 @@ async fn test_simulate_block_access_list_hash_rpc() {
     let expected_hash = compute_block_access_list_hash(&expected);
 
     for hardfork in [EthereumHardfork::Osaka, EthereumHardfork::Amsterdam] {
-        let (_api, handle) =
-            spawn(NodeConfig::test().with_hardfork(Some(hardfork.into())).with_base_fee(Some(0)))
-                .await;
+        let (_api, handle) = spawn(zero_base_fee_config(hardfork)).await;
         for trace_transfers in [false, true] {
-            let response = rpc_request(
+            let response = simulate_ok(
                 &handle.http_endpoint(),
-                "eth_simulateV1",
                 json!([{
                     "blockStateCalls": [block.clone(), block.clone(), {}],
                     "traceTransfers": trace_transfers,
@@ -145,7 +143,6 @@ async fn test_simulate_block_access_list_hash_rpc() {
                 }, "latest"]),
             )
             .await;
-            assert!(response.get("error").is_none(), "{response}");
             let blocks = response["result"].as_array().unwrap();
             assert_eq!(blocks.len(), 3);
             for block in &blocks[..2] {
@@ -173,14 +170,9 @@ async fn test_simulate_block_access_list_hash_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_includes_block_size_rpc() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{"blockStateCalls": [{}]}, "latest"]),
-    )
-    .await;
+    let response =
+        simulate_ok(&handle.http_endpoint(), json!([{"blockStateCalls": [{}]}, "latest"])).await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert!(quantity(&response["result"][0]["size"]) > 0);
 }
 
@@ -215,15 +207,12 @@ async fn test_fork_simulate_native_transfers_rpc() {
         validation: false,
         ..Default::default()
     };
-    let response =
-        rpc_request(&handle.http_endpoint(), "eth_simulateV1", json!([payload, "latest"])).await;
-    assert!(response.get("error").is_none(), "{response}");
+    simulate_ok(&handle.http_endpoint(), json!([payload, "latest"])).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_simulate_multiple_blocks_rpc() {
-    let (source_api, source_handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Shanghai.into()))).await;
+    let (source_api, source_handle) = spawn(hardfork_config(EthereumHardfork::Shanghai)).await;
     let contract = Address::with_last_byte(0x42);
     source_api
         .anvil_set_code(
@@ -254,36 +243,29 @@ async fn test_fork_simulate_multiple_blocks_rpc() {
     });
 
     let (_, fork_handle) = spawn(
-        NodeConfig::test()
-            .with_hardfork(Some(EthereumHardfork::Shanghai.into()))
+        hardfork_config(EthereumHardfork::Shanghai)
             .with_eth_rpc_url(Some(source_handle.http_endpoint()))
             .with_fork_block_number(Some(1u64)),
     )
     .await;
-    let response =
-        rpc_request(&fork_handle.http_endpoint(), "eth_simulateV1", json!([payload, "latest"]))
-            .await;
-    assert!(response.get("error").is_none(), "{response}");
+    simulate_ok(&fork_handle.http_endpoint(), json!([payload, "latest"])).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_simulate_post_merge_block_context_rpc() {
-    let (source_api, source_handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()))).await;
+    let (source_api, source_handle) = spawn(hardfork_config(EthereumHardfork::Prague)).await;
     source_api.anvil_set_next_block_prevrandao(B256::repeat_byte(0x42)).await.unwrap();
     source_api.mine_one().await.unwrap();
 
     let (_, fork_handle) = spawn(
-        NodeConfig::test()
-            .with_hardfork(Some(EthereumHardfork::Prague.into()))
+        hardfork_config(EthereumHardfork::Prague)
             .with_eth_rpc_url(Some(source_handle.http_endpoint()))
             .with_fork_block_number(Some(1u64)),
     )
     .await;
     let contract = "0xc000000000000000000000000000000000000000";
-    let response = rpc_request(
+    let response = simulate_ok(
         &fork_handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -294,7 +276,6 @@ async fn test_fork_simulate_post_merge_block_context_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
 
     let block = &response["result"][0];
     assert_eq!(block["difficulty"], "0x0");
@@ -310,9 +291,8 @@ async fn test_simulate_v1_moves_precompiles_per_block_rpc() {
     let destination = "0x0000000000000000000000000000000000123456";
     let return_42 = "0x000000000000000000000000000000000000000000000000000000000000002a";
 
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -337,7 +317,6 @@ async fn test_simulate_v1_moves_precompiles_per_block_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
 
     let blocks = response["result"].as_array().unwrap();
     assert_eq!(blocks[0]["calls"][0]["returnData"], return_42);
@@ -358,9 +337,8 @@ async fn test_simulate_v1_code_override_replaces_precompile_rpc() {
         "input": "0x1234"
     });
 
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -372,7 +350,6 @@ async fn test_simulate_v1_code_override_replaces_precompile_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
 
     let blocks = response["result"].as_array().unwrap();
     assert_eq!(blocks[0]["calls"][0]["returnData"], format!("0x{:064x}", 42));
@@ -382,8 +359,7 @@ async fn test_simulate_v1_code_override_replaces_precompile_rpc() {
 // Block-start and block-end system calls see the block's precompile overrides.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_v1_precompile_override_applies_to_system_calls_rpc() {
-    let (_, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()))).await;
+    let (_, handle) = spawn(hardfork_config(EthereumHardfork::Prague)).await;
     let identity = "0x0000000000000000000000000000000000000004";
     // Returns one 76-byte withdrawal request.
     let word = "aa".repeat(32);
@@ -393,9 +369,8 @@ async fn test_simulate_v1_precompile_override_applies_to_system_calls_rpc() {
     // Stores the identity output size when called by the system address, otherwise returns it.
     let history_code = "0x3373fffffffffffffffffffffffffffffffffffffffe146022575f545f5260205ff35b5f5f5f5f5f60045af1503d5f5500";
 
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -411,7 +386,6 @@ async fn test_simulate_v1_precompile_override_applies_to_system_calls_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
 
     let block = &response["result"][0];
     assert_eq!(block["calls"][0]["returnData"], format!("0x{:064x}", 76));
@@ -443,9 +417,8 @@ async fn test_simulate_v1_preserves_precompile_warming_rpc() {
             "maxFeePerBlobGas": "0x0"
         }),
     ] {
-        let response = rpc_request(
+        let response = simulate_ok(
             &handle.http_endpoint(),
-            "eth_simulateV1",
             json!([{"blockStateCalls": [{
                 "stateOverrides": {
                     source: {"movePrecompileToAddress": destination},
@@ -455,7 +428,6 @@ async fn test_simulate_v1_preserves_precompile_warming_rpc() {
             }]}, "latest"]),
         )
         .await;
-        assert!(response.get("error").is_none(), "{response}");
 
         let return_data = response["result"][0]["calls"][0]["returnData"].as_str().unwrap();
         let return_data = alloy_primitives::hex::decode(&return_data[2..]).unwrap();
@@ -506,15 +478,14 @@ async fn test_simulate_v1_validates_precompile_moves_rpc() {
     ];
 
     for (params, expected_code) in cases {
-        let response = rpc_request(&endpoint, "eth_simulateV1", params).await;
+        let response = simulate(&endpoint, params).await;
         assert_eq!(response["error"]["code"], expected_code, "{response}");
     }
 
     // Moving two precompiles to the same destination is allowed, as in geth: the higher source
     // (SHA-256) is served there and no longer at its own address.
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{"blockStateCalls": [{
             "stateOverrides": {
                 precompile_one: {"movePrecompileToAddress": destination},
@@ -524,7 +495,6 @@ async fn test_simulate_v1_validates_precompile_moves_rpc() {
         }]}, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let calls = &response["result"][0]["calls"];
     assert_eq!(
         calls[0]["returnData"],
@@ -532,11 +502,9 @@ async fn test_simulate_v1_validates_precompile_moves_rpc() {
     );
     assert_eq!(calls[1]["returnData"], "0x");
 
-    let (_, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Homestead.into()))).await;
-    let response = rpc_request(
+    let (_, handle) = spawn(hardfork_config(EthereumHardfork::Homestead)).await;
+    let response = simulate(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{"blockStateCalls": [{"stateOverrides": {
             "0x0000000000000000000000000000000000000005": {
                 "movePrecompileToAddress": destination
@@ -554,56 +522,27 @@ fn dyn_precompile(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_simulate_v1_rejects_precompile_moves_on_tempo_rpc() {
-    let (_, handle) = spawn(NodeConfig::test_tempo()).await;
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{"blockStateCalls": [{"stateOverrides": {
-            "0x0000000000000000000000000000000000000004": {
-                "movePrecompileToAddress": "0x0000000000000000000000000000000000123456"
-            }
-        }}]}, "latest"]),
-    )
-    .await;
+async fn test_simulate_v1_rejects_precompile_moves_on_custom_networks_rpc() {
+    for (network, config) in [
+        ("tempo", NodeConfig::test_tempo()),
+        #[cfg(feature = "monad")]
+        ("monad", NodeConfig::test_monad()),
+        #[cfg(feature = "optimism")]
+        ("optimism", NodeConfig::test().with_optimism()),
+    ] {
+        let (_, handle) = spawn(config).await;
+        let response = simulate(
+            &handle.http_endpoint(),
+            json!([{"blockStateCalls": [{"stateOverrides": {
+                "0x0000000000000000000000000000000000000004": {
+                    "movePrecompileToAddress": "0x0000000000000000000000000000000000123456"
+                }
+            }}]}, "latest"]),
+        )
+        .await;
 
-    assert_eq!(response["error"]["code"], -32000, "{response}");
-}
-
-#[cfg(feature = "monad")]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_simulate_v1_rejects_precompile_moves_on_monad_rpc() {
-    let (_, handle) = spawn(NodeConfig::test_monad()).await;
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{"blockStateCalls": [{"stateOverrides": {
-            "0x0000000000000000000000000000000000000004": {
-                "movePrecompileToAddress": "0x0000000000000000000000000000000000123456"
-            }
-        }}]}, "latest"]),
-    )
-    .await;
-
-    assert_eq!(response["error"]["code"], -32000, "{response}");
-}
-
-#[cfg(feature = "optimism")]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_simulate_v1_rejects_precompile_moves_on_optimism_rpc() {
-    let (_, handle) = spawn(NodeConfig::test().with_optimism()).await;
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{"blockStateCalls": [{"stateOverrides": {
-            "0x0000000000000000000000000000000000000004": {
-                "movePrecompileToAddress": "0x0000000000000000000000000000000000123456"
-            }
-        }}]}, "latest"]),
-    )
-    .await;
-
-    assert_eq!(response["error"]["code"], -32000, "{response}");
+        assert_eq!(response["error"]["code"], -32000, "{network}: {response}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -625,9 +564,8 @@ async fn test_fork_simulate_normalizes_delegated_block_sequence_rpc() {
     let base = rpc_request(&endpoint, "eth_getBlockByNumber", json!(["0x1", false])).await;
     let base_number = quantity(&base["result"]["number"]);
     let base_timestamp = quantity(&base["result"]["timestamp"]);
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "blockOverrides": {"number": format!("{:#x}", base_number + 3)}
@@ -635,7 +573,6 @@ async fn test_fork_simulate_normalizes_delegated_block_sequence_rpc() {
         }, "0x1"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
 
     let blocks = response["result"].as_array().unwrap();
     assert_eq!(blocks.len(), 3);
@@ -666,7 +603,7 @@ async fn test_fork_simulate_normalizes_delegated_block_sequence_rpc() {
         ),
     ];
     for (params, code) in cases {
-        let response = rpc_request(&endpoint, "eth_simulateV1", params).await;
+        let response = simulate(&endpoint, params).await;
         assert_eq!(response["error"]["code"], code, "{response}");
     }
 }
@@ -708,13 +645,9 @@ async fn test_fork_simulate_preserves_delegated_base_selector_rpc() {
     rpc_request(&endpoint, "eth_getBlockByHash", json!([hash_selector, false])).await;
     rpc_request(&endpoint, "eth_getBlockByHash", json!([canonical_hash, false])).await;
 
-    let response = rpc_request(
-        &endpoint,
-        "eth_simulateV1",
-        json!([{"blockStateCalls": [{}]}, {"blockHash": hash_selector}]),
-    )
-    .await;
-    assert!(response.get("error").is_none(), "{response}");
+    let response =
+        simulate_ok(&endpoint, json!([{"blockStateCalls": [{}]}, {"blockHash": hash_selector}]))
+            .await;
     assert_eq!(
         quantity(&response["result"][0]["timestamp"]),
         quantity(&hash_base["result"]["timestamp"]) + 7
@@ -731,9 +664,7 @@ async fn test_fork_simulate_preserves_delegated_base_selector_rpc() {
 
     // Cache a noncanonical block at the selected height before using a numeric selector.
     rpc_request(&endpoint, "eth_getBlockByHash", json!([hash_selector, false])).await;
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [{}]}, "0x1"])).await;
-    assert!(response.get("error").is_none(), "{response}");
+    let response = simulate_ok(&endpoint, json!([{"blockStateCalls": [{}]}, "0x1"])).await;
     assert_eq!(
         quantity(&response["result"][0]["timestamp"]),
         quantity(&canonical_base["result"]["timestamp"]) + 7
@@ -759,14 +690,9 @@ async fn test_fork_simulate_pins_delegated_tag_selector_rpc() {
 
     // Advance the upstream safe tag beyond the fork while the local tag remains at block 2.
     origin_api.anvil_mine(Some(U256::from(4)), None).await.unwrap();
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{"blockStateCalls": [{}]}, "safe"]),
-    )
-    .await;
+    let response =
+        simulate_ok(&handle.http_endpoint(), json!([{"blockStateCalls": [{}]}, "safe"])).await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(quantity(&response["result"][0]["number"]), 3);
 }
 
@@ -779,9 +705,8 @@ async fn test_simulate_normalizes_block_sequence_rpc() {
     let base_number = quantity(&base["number"]);
     let base_timestamp = quantity(&base["timestamp"]);
 
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -800,7 +725,6 @@ async fn test_simulate_normalizes_block_sequence_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let blocks = response["result"].as_array().unwrap();
 
     let expected = [
@@ -836,32 +760,20 @@ async fn test_simulate_uses_configured_block_interval_rpc() {
         let base = rpc_request(&endpoint, "eth_getBlockByNumber", json!(["latest", false])).await;
         let base_timestamp = quantity(&base["result"]["timestamp"]);
 
-        let response = rpc_request(
-            &endpoint,
-            "eth_simulateV1",
-            json!([{"blockStateCalls": [{}, {}]}, "latest"]),
-        )
-        .await;
+        let response = simulate(&endpoint, json!([{"blockStateCalls": [{}, {}]}, "latest"])).await;
         let blocks = response["result"].as_array().unwrap();
         assert_eq!(quantity(&blocks[0]["timestamp"]), base_timestamp + 2);
         assert_eq!(quantity(&blocks[1]["timestamp"]), base_timestamp + 4);
 
         api.evm_set_block_timestamp_interval(7).unwrap();
-        let response = rpc_request(
-            &endpoint,
-            "eth_simulateV1",
-            json!([{"blockStateCalls": [{}, {}]}, "latest"]),
-        )
-        .await;
+        let response = simulate(&endpoint, json!([{"blockStateCalls": [{}, {}]}, "latest"])).await;
         let blocks = response["result"].as_array().unwrap();
         assert_eq!(quantity(&blocks[0]["timestamp"]), base_timestamp + 7);
         assert_eq!(quantity(&blocks[1]["timestamp"]), base_timestamp + 14);
         assert!(api.evm_remove_block_timestamp_interval().unwrap());
 
         api.anvil_set_interval_mining(3).unwrap();
-        let response =
-            rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [{}]}, "latest"]))
-                .await;
+        let response = simulate(&endpoint, json!([{"blockStateCalls": [{}]}, "latest"])).await;
         assert_eq!(quantity(&response["result"][0]["timestamp"]), base_timestamp + 3);
     }
 }
@@ -904,7 +816,7 @@ async fn test_simulate_rejects_invalid_block_sequence_rpc() {
     ];
 
     for (params, code) in cases {
-        let response = rpc_request(&endpoint, "eth_simulateV1", params).await;
+        let response = simulate(&endpoint, params).await;
         assert_eq!(response["error"]["code"], code, "{response}");
     }
 }
@@ -915,9 +827,8 @@ async fn test_simulate_chains_block_hashes_rpc() {
     let endpoint = handle.http_endpoint();
     let base = rpc_request(&endpoint, "eth_getBlockByNumber", json!(["latest", false])).await;
     let base_hash = base["result"]["hash"].clone();
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -944,7 +855,6 @@ async fn test_simulate_chains_block_hashes_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let blocks = response["result"].as_array().unwrap();
 
     assert_eq!(blocks[0]["parentHash"], base_hash);
@@ -962,9 +872,8 @@ async fn test_simulate_includes_prevrandao_in_chained_hash_rpc() {
 
     for random in [42, 43] {
         let random = format!("0x{random:064x}");
-        let response = rpc_request(
+        let response = simulate_ok(
             &endpoint,
-            "eth_simulateV1",
             json!([{
                 "blockStateCalls": [
                     {
@@ -980,7 +889,6 @@ async fn test_simulate_includes_prevrandao_in_chained_hash_rpc() {
             }, "latest"]),
         )
         .await;
-        assert!(response.get("error").is_none(), "{response}");
         let blocks = response["result"].as_array().unwrap();
 
         assert_eq!(blocks[0]["mixHash"], random);
@@ -1000,9 +908,8 @@ async fn test_simulate_scopes_block_hash_overrides_rpc() {
     let base_hash = base["result"]["hash"].clone();
     let fake_hash = format!("0x{}", "42".repeat(32));
     let contract = "0xc000000000000000000000000000000000000000";
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -1021,7 +928,6 @@ async fn test_simulate_scopes_block_hash_overrides_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let blocks = response["result"].as_array().unwrap();
 
     assert_eq!(blocks[0]["calls"][0]["returnData"], fake_hash);
@@ -1030,16 +936,15 @@ async fn test_simulate_scopes_block_hash_overrides_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_inherits_parent_block_context_rpc() {
-    let config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::London.into()));
+    let config = hardfork_config(EthereumHardfork::London);
     let (_api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
     let contract = "0xc000000000000000000000000000000000000000";
     let fee_recipient = "0xc200000000000000000000000000000000000000";
     let gas_limit = 1_000_000;
     let difficulty = 42;
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -1058,7 +963,6 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let blocks = response["result"].as_array().unwrap();
     let return_data = format!(
         "0x{gas_limit:064x}{}{}{difficulty:064x}",
@@ -1080,9 +984,8 @@ async fn test_simulate_rejects_post_merge_difficulty_override_rpc() {
     let number = api.block_number().unwrap().to::<u64>() + 2;
     let unfunded = Address::with_last_byte(0xaa);
     // As in geth, the override is rejected before the first block's failing call runs.
-    let response = rpc_request(
+    let response = simulate(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{"blockStateCalls": [
             {"calls": [{"from": unfunded, "to": unfunded, "value": "0x1"}]},
             {"blockOverrides": {"difficulty": "0x1"}}
@@ -1099,15 +1002,12 @@ async fn test_simulate_rejects_post_merge_difficulty_override_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_scopes_block_overrides_and_derives_base_fee_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Cancun);
     let (_api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
     let random = format!("0x{:064x}", 42);
-    let response = rpc_request(
+    let response = simulate(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -1138,9 +1038,8 @@ async fn test_simulate_scopes_block_overrides_and_derives_base_fee_rpc() {
     assert_eq!(blocks[0]["calls"][0]["returnData"], format!("0x{:064x}{:064x}{:064x}", 42, 10, 21));
     assert_eq!(blocks[1]["calls"][0]["returnData"], format!("0x{:064x}{:064x}{:064x}", 0, 0, 1));
 
-    let response = rpc_request(
+    let response = simulate(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {"blockOverrides": {"baseFeePerGas": "0x3e8"}},
@@ -1156,11 +1055,9 @@ async fn test_simulate_scopes_block_overrides_and_derives_base_fee_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_pre_london_blocks_keep_base_fee_disabled_rpc() {
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Berlin.into()))).await;
-    let response = rpc_request(
+    let (_api, handle) = spawn(hardfork_config(EthereumHardfork::Berlin)).await;
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{}, {}],
             "validation": true
@@ -1168,7 +1065,6 @@ async fn test_simulate_pre_london_blocks_keep_base_fee_disabled_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     let blocks = response["result"].as_array().unwrap();
     assert_eq!(blocks.len(), 2);
     assert!(blocks.iter().all(|block| block.get("baseFeePerGas").is_none()));
@@ -1180,10 +1076,8 @@ async fn test_simulate_derives_from_historical_base_rpc() {
     api.mine_one().await.unwrap();
     let endpoint = handle.http_endpoint();
     let genesis = rpc_request(&endpoint, "eth_getBlockByNumber", json!(["0x0", false])).await;
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [{}]}, "0x0"])).await;
+    let response = simulate_ok(&endpoint, json!([{"blockStateCalls": [{}]}, "0x0"])).await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["number"], "0x1");
     assert_eq!(response["result"][0]["parentHash"], genesis["result"]["hash"]);
     assert_eq!(
@@ -1194,14 +1088,11 @@ async fn test_simulate_derives_from_historical_base_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_returns_unchanged_state_root_rpc() {
-    let (api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Shanghai.into()))).await;
+    let (api, handle) = spawn(hardfork_config(EthereumHardfork::Shanghai)).await;
     let endpoint = handle.http_endpoint();
     let state_root = api.state_root().await.unwrap();
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [{}]}])).await;
+    let response = simulate_ok(&endpoint, json!([{"blockStateCalls": [{}]}])).await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_ne!(
         response["result"][0]["stateRoot"],
         "0x0000000000000000000000000000000000000000000000000000000000000000"
@@ -1217,7 +1108,7 @@ async fn test_simulate_returns_unchanged_state_root_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulated_and_mined_ethereum_transitions_match_rpc() {
     for hardfork in [EthereumHardfork::Cancun, EthereumHardfork::Prague] {
-        let (api, handle) = spawn(NodeConfig::test().with_hardfork(Some(hardfork.into()))).await;
+        let (api, handle) = spawn(hardfork_config(hardfork)).await;
         let provider = handle.http_provider();
         let genesis = provider
             .get_block_by_number(BlockNumberOrTag::Number(0))
@@ -1262,8 +1153,7 @@ async fn test_simulated_and_mined_ethereum_transitions_match_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_preserves_beacon_root_override_rpc() {
-    let (_, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()))).await;
+    let (_, handle) = spawn(hardfork_config(EthereumHardfork::Cancun)).await;
     let provider = handle.http_provider();
     let genesis = provider
         .get_block_by_number(BlockNumberOrTag::Number(0))
@@ -1272,9 +1162,8 @@ async fn test_simulate_preserves_beacon_root_override_rpc() {
         .expect("genesis block should exist");
     let timestamp = genesis.header.timestamp + 12;
     let beacon_root = B256::repeat_byte(0x42);
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "blockOverrides": {
@@ -1285,9 +1174,8 @@ async fn test_simulate_preserves_beacon_root_override_rpc() {
         }]),
     )
     .await;
-    let default_root_response = rpc_request(
+    let default_root_response = simulate(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "blockOverrides": {"time": format!("0x{timestamp:x}")}
@@ -1296,7 +1184,6 @@ async fn test_simulate_preserves_beacon_root_override_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["parentBeaconBlockRoot"], beacon_root.to_string());
     assert_ne!(response["result"][0]["stateRoot"], default_root_response["result"][0]["stateRoot"]);
 }
@@ -1346,8 +1233,7 @@ impl PrecompileFactory for PerBlockRequestPrecompileFactory {
 async fn test_multiblock_simulation_applies_transitions_per_block_rpc() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (api, _) = spawn(
-        NodeConfig::test()
-            .with_hardfork(Some(EthereumHardfork::Prague.into()))
+        hardfork_config(EthereumHardfork::Prague)
             .with_precompile_factory(PerBlockRequestPrecompileFactory(Arc::clone(&calls))),
     )
     .await;
@@ -1398,8 +1284,7 @@ async fn test_multiblock_simulation_applies_transitions_per_block_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulated_and_mined_prague_request_hashes_match_rpc() {
     let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_hardfork(Some(EthereumHardfork::Prague.into()))
+        hardfork_config(EthereumHardfork::Prague)
             .with_precompile_factory(RequestOutputPrecompileFactory),
     )
     .await;
@@ -1529,15 +1414,13 @@ impl PrecompileFactory for FailingWithdrawalPrecompileFactory {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_discards_candidate_after_post_block_failure_rpc() {
     let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_hardfork(Some(EthereumHardfork::Prague.into()))
+        hardfork_config(EthereumHardfork::Prague)
             .with_precompile_factory(FailingWithdrawalPrecompileFactory),
     )
     .await;
     let state_root = api.state_root().await.unwrap();
-    let response = rpc_request(
+    let response = simulate(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{"blockStateCalls": [{
             "stateOverrides": {
                 "0xc000000000000000000000000000000000000000": {"balance": "0x1"}
@@ -1556,24 +1439,18 @@ async fn test_simulate_empty_state_override_preserves_root_rpc() {
     let (_, handle) = spawn(NodeConfig::test()).await;
     let endpoint = handle.http_endpoint();
     let account = Address::with_last_byte(0x42).to_string();
-    let without_override =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [{}]}])).await;
-    let with_empty_override = rpc_request(
+    let without_override = simulate_ok(&endpoint, json!([{"blockStateCalls": [{}]}])).await;
+    let with_empty_override = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{"blockStateCalls": [{"stateOverrides": {(account.clone()): {}}}]}]),
     )
     .await;
-    let with_empty_state_diff = rpc_request(
+    let with_empty_state_diff = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{"blockStateCalls": [{"stateOverrides": {(account): {"stateDiff": {}}}}]}]),
     )
     .await;
 
-    assert!(without_override.get("error").is_none(), "{without_override}");
-    assert!(with_empty_override.get("error").is_none(), "{with_empty_override}");
-    assert!(with_empty_state_diff.get("error").is_none(), "{with_empty_state_diff}");
     assert_eq!(
         without_override["result"][0]["stateRoot"],
         with_empty_override["result"][0]["stateRoot"]
@@ -1586,19 +1463,13 @@ async fn test_simulate_empty_state_override_preserves_root_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_selfdestruct_state_root_matches_mined_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::London.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::London);
     let (api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
     let sender = handle.dev_accounts().next().unwrap();
     let contract = address!("0xc000000000000000000000000000000000000000");
     let beneficiary = address!("0xc100000000000000000000000000000000000000");
-    let mut code = vec![0x73];
-    code.extend_from_slice(beneficiary.as_slice());
-    code.push(0xff);
-
-    api.anvil_set_code(contract, code.into()).await.unwrap();
+    api.anvil_set_code(contract, selfdestruct_code(beneficiary)).await.unwrap();
     api.anvil_set_balance(contract, U256::ONE).await.unwrap();
     api.anvil_set_storage_at(contract, U256::ZERO, B256::with_last_byte(42)).await.unwrap();
     api.mine_one().await.unwrap();
@@ -1616,9 +1487,8 @@ async fn test_simulate_selfdestruct_state_root_matches_mined_rpc() {
         "gasPrice": "0x0",
         "value": "0x1"
     });
-    let simulated = rpc_request(
+    let simulated = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {"calls": [selfdestruct.clone()]},
@@ -1628,41 +1498,34 @@ async fn test_simulate_selfdestruct_state_root_matches_mined_rpc() {
         }]),
     )
     .await;
-    assert!(simulated.get("error").is_none(), "{simulated}");
     assert_eq!(simulated["result"][0]["calls"][0]["status"], "0x1");
     assert_eq!(simulated["result"][1]["calls"][0]["status"], "0x1");
 
-    handle
-        .http_provider()
-        .send_transaction(WithOtherFields::new(TransactionRequest {
+    send(
+        &handle.http_provider(),
+        TransactionRequest {
             from: Some(sender),
             to: Some(TxKind::Call(contract)),
             gas: Some(100_000),
             gas_price: Some(0),
             ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let first_mined =
         rpc_request(&endpoint, "eth_getBlockByNumber", json!(["latest", false])).await;
-    handle
-        .http_provider()
-        .send_transaction(WithOtherFields::new(TransactionRequest {
+    send(
+        &handle.http_provider(),
+        TransactionRequest {
             from: Some(sender),
             to: Some(TxKind::Call(contract)),
             value: Some(U256::ONE),
             gas: Some(21_000),
             gas_price: Some(0),
             ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let second_mined =
         rpc_request(&endpoint, "eth_getBlockByNumber", json!(["latest", false])).await;
     let code = rpc_request(&endpoint, "eth_getCode", json!([contract, "latest"])).await;
@@ -1681,36 +1544,26 @@ async fn test_simulate_selfdestruct_state_root_matches_mined_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_storage_written_after_selfdestruct_rpc() {
-    let (api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Shanghai.into()))).await;
+    let (api, handle) = spawn(hardfork_config(EthereumHardfork::Shanghai)).await;
     let endpoint = handle.http_endpoint();
     let sender = handle.dev_accounts().next().unwrap();
     let contract = Address::with_last_byte(0x42);
     api.anvil_set_code(contract, Bytes::from_static(&[0x60, 0x00, 0xff])).await.unwrap();
-    handle
-        .http_provider()
-        .send_transaction(WithOtherFields::new(TransactionRequest {
+    send(
+        &handle.http_provider(),
+        TransactionRequest {
             from: Some(sender),
             to: Some(TxKind::Call(contract)),
             gas: Some(100_000),
             ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     api.anvil_set_storage_at(contract, U256::ONE, B256::with_last_byte(5)).await.unwrap();
 
     let transfer = json!({"calls": [{"from": sender, "to": contract, "value": "0x1"}]});
-    let single =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [transfer.clone()]}]))
-            .await;
-    let multiple =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [{}, transfer]}]))
-            .await;
-    assert!(single.get("error").is_none(), "{single}");
-    assert!(multiple.get("error").is_none(), "{multiple}");
+    let single = simulate_ok(&endpoint, json!([{"blockStateCalls": [transfer.clone()]}])).await;
+    let multiple = simulate_ok(&endpoint, json!([{"blockStateCalls": [{}, transfer]}])).await;
     assert_eq!(single["result"][0]["calls"][0]["status"], "0x1");
     assert_eq!(multiple["result"][1]["calls"][0]["status"], "0x1");
     // Shanghai has no block-level system writes: the empty block cannot affect state.
@@ -1720,20 +1573,14 @@ async fn test_simulate_storage_written_after_selfdestruct_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_state_override_preserves_selfdestructed_storage_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::London.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::London);
     let (api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
     let sender = handle.dev_accounts().next().unwrap();
     let contract = address!("0xc000000000000000000000000000000000000000");
     let contract_key = contract.to_string();
     let beneficiary = address!("0xc100000000000000000000000000000000000000");
-    let mut selfdestruct_code = vec![0x73];
-    selfdestruct_code.extend_from_slice(beneficiary.as_slice());
-    selfdestruct_code.push(0xff);
-
-    api.anvil_set_code(contract, selfdestruct_code.into()).await.unwrap();
+    api.anvil_set_code(contract, selfdestruct_code(beneficiary)).await.unwrap();
     api.anvil_set_balance(contract, U256::ONE).await.unwrap();
     api.anvil_set_storage_at(contract, U256::ZERO, B256::with_last_byte(42)).await.unwrap();
     api.mine_one().await.unwrap();
@@ -1750,9 +1597,8 @@ async fn test_simulate_state_override_preserves_selfdestructed_storage_rpc() {
         "gas": "0x186a0",
         "gasPrice": "0x0"
     });
-    let code_only = rpc_request(
+    let code_only = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {"calls": [selfdestruct.clone()]},
@@ -1767,9 +1613,8 @@ async fn test_simulate_state_override_preserves_selfdestructed_storage_rpc() {
         }]),
     )
     .await;
-    let cleared_state = rpc_request(
+    let cleared_state = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {"calls": [selfdestruct]},
@@ -1788,8 +1633,6 @@ async fn test_simulate_state_override_preserves_selfdestructed_storage_rpc() {
     )
     .await;
 
-    assert!(code_only.get("error").is_none(), "{code_only}");
-    assert!(cleared_state.get("error").is_none(), "{cleared_state}");
     assert_eq!(code_only["result"][1]["calls"][0]["returnData"], B256::ZERO.to_string());
     assert_eq!(cleared_state["result"][1]["calls"][0]["returnData"], B256::ZERO.to_string());
     assert_eq!(code_only["result"][1]["stateRoot"], cleared_state["result"][1]["stateRoot"]);
@@ -1797,35 +1640,26 @@ async fn test_simulate_state_override_preserves_selfdestructed_storage_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_historical_tombstone_matches_latest_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Frontier.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Frontier);
     let (api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
     let sender = handle.dev_accounts().next().unwrap();
     let contract = address!("0xc000000000000000000000000000000000000000");
     let beneficiary = address!("0xc100000000000000000000000000000000000000");
-    let mut code = vec![0x73];
-    code.extend_from_slice(beneficiary.as_slice());
-    code.push(0xff);
-
-    api.anvil_set_code(contract, code.into()).await.unwrap();
+    api.anvil_set_code(contract, selfdestruct_code(beneficiary)).await.unwrap();
     api.anvil_set_balance(contract, U256::ONE).await.unwrap();
     api.mine_one().await.unwrap();
-    handle
-        .http_provider()
-        .send_transaction(WithOtherFields::new(TransactionRequest {
+    send(
+        &handle.http_provider(),
+        TransactionRequest {
             from: Some(sender),
             to: Some(TxKind::Call(contract)),
             gas: Some(100_000),
             gas_price: Some(0),
             ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let historical_base =
         rpc_request(&endpoint, "eth_getBlockByNumber", json!(["latest", false])).await;
     api.mine_one().await.unwrap();
@@ -1844,33 +1678,26 @@ async fn test_simulate_historical_tombstone_matches_latest_rpc() {
         }],
         "validation": true
     }]);
-    let historical = rpc_request(
+    let historical = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([payload[0].clone(), historical_base["result"]["number"].clone()]),
     )
     .await;
-    let latest =
-        rpc_request(&endpoint, "eth_simulateV1", json!([payload[0].clone(), "latest"])).await;
+    let latest = simulate_ok(&endpoint, json!([payload[0].clone(), "latest"])).await;
 
-    assert!(historical.get("error").is_none(), "{historical}");
-    assert!(latest.get("error").is_none(), "{latest}");
     assert_eq!(historical["result"][0]["stateRoot"], latest["result"][0]["stateRoot"]);
 
-    handle
-        .http_provider()
-        .send_transaction(WithOtherFields::new(TransactionRequest {
+    send(
+        &handle.http_provider(),
+        TransactionRequest {
             from: Some(sender),
             to: Some(TxKind::Call(contract)),
             gas: Some(21_000),
             gas_price: Some(0),
             ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let mined = rpc_request(&endpoint, "eth_getBlockByNumber", json!(["latest", false])).await;
     assert_eq!(latest["result"][0]["stateRoot"], mined["result"]["stateRoot"]);
 }
@@ -1881,11 +1708,8 @@ async fn test_simulate_derives_from_pending_base_rpc() {
     api.evm_set_block_timestamp_interval(12).unwrap();
     let endpoint = handle.http_endpoint();
     let pending = rpc_request(&endpoint, "eth_getBlockByNumber", json!(["pending", false])).await;
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": [{}]}, "pending"]))
-            .await;
+    let response = simulate_ok(&endpoint, json!([{"blockStateCalls": [{}]}, "pending"])).await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(
         quantity(&response["result"][0]["number"]),
         quantity(&pending["result"]["number"]) + 1
@@ -1917,9 +1741,8 @@ async fn test_simulate_executes_on_pending_state_rpc() {
     code.extend_from_slice(receiver.as_slice());
     code.extend_from_slice(&[0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
     let reader = address!("c200000000000000000000000000000000000000");
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {(reader.to_string()): {"code": Bytes::from(code)}},
@@ -1929,7 +1752,6 @@ async fn test_simulate_executes_on_pending_state_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(
         response["result"][0]["calls"][0]["returnData"],
         B256::with_last_byte(1).to_string()
@@ -1941,9 +1763,8 @@ async fn test_simulate_finalizes_call_and_transaction_metadata_rpc() {
     let (_, handle) = spawn(NodeConfig::test()).await;
     let sender = handle.dev_accounts().next().unwrap();
     let gas_price = "0x3b9aca00";
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "calls": [
@@ -1976,7 +1797,6 @@ async fn test_simulate_finalizes_call_and_transaction_metadata_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     let block = &response["result"][0];
     let calls = block["calls"].as_array().unwrap();
     let transactions = block["transactions"].as_array().unwrap();
@@ -2007,21 +1827,17 @@ async fn test_simulate_finalizes_call_and_transaction_metadata_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_prague_max_used_gas_includes_calldata_floor_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Prague.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Prague);
     let (_, handle) = spawn(config).await;
     let input = format!("0x{}", "ff".repeat(1_000));
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{"blockStateCalls": [{"calls": [{
             "to": "0xc100000000000000000000000000000000000000",
             "input": input
         }]}]}, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let call = &response["result"][0]["calls"][0];
 
     assert_eq!(call["gasUsed"], "0xee48");
@@ -2030,14 +1846,9 @@ async fn test_simulate_prague_max_used_gas_includes_calldata_floor_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_max_used_gas_before_refund_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Cancun);
     let (_, handle) = spawn(config).await;
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{
+    let response = simulate(&handle.http_endpoint(), json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
                     "0xc200000000000000000000000000000000000000": {
@@ -2063,9 +1874,8 @@ async fn test_simulate_max_used_gas_before_refund_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_reports_non_gas_halts_rpc() {
     let (_, handle) = spawn(NodeConfig::test()).await;
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -2077,7 +1887,6 @@ async fn test_simulate_reports_non_gas_halts_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     let error = &response["result"][0]["calls"][0]["error"];
     assert_eq!(error["code"], -32015);
     assert!(error["message"].as_str().unwrap().starts_with("vm execution error:"));
@@ -2174,8 +1983,7 @@ async fn test_simulate_rejects_call_above_remaining_block_gas() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_tracks_amsterdam_gas_dimensions_separately() {
-    let (api, _) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let (api, _) = spawn(hardfork_config(EthereumHardfork::Amsterdam)).await;
     let sender = address!("0xc000000000000000000000000000000000000000");
     let receiver = address!("0xc100000000000000000000000000000000000000");
     let storage = address!("0xc200000000000000000000000000000000000000");
@@ -2225,9 +2033,8 @@ async fn test_simulate_tracks_amsterdam_gas_dimensions_separately() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_create_calls_rpc() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {},
@@ -2245,7 +2052,6 @@ async fn test_simulate_create_calls_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["calls"], json!([]));
     assert_eq!(response["result"][0]["transactions"], json!([]));
 
@@ -2270,9 +2076,7 @@ async fn test_simulate_create_calls_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_trace_transfer_response_logs_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Cancun);
     let (_api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
     let payload = json!({
@@ -2291,9 +2095,7 @@ async fn test_simulate_trace_transfer_response_logs_rpc() {
         }],
         "traceTransfers": true
     });
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([payload.clone(), "latest"])).await;
-    assert!(response.get("error").is_none(), "{response}");
+    let response = simulate_ok(&endpoint, json!([payload.clone(), "latest"])).await;
     assert_eq!(response["result"][0]["logsBloom"], format!("0x{}", "00".repeat(256)));
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(logs.len(), 2);
@@ -2329,19 +2131,16 @@ async fn test_simulate_trace_transfer_response_logs_rpc() {
 
     let mut payload = payload;
     payload["traceTransfers"] = json!(false);
-    let response = rpc_request(&endpoint, "eth_simulateV1", json!([payload, "latest"])).await;
+    let response = simulate(&endpoint, json!([payload, "latest"])).await;
     assert_eq!(response["result"][0]["calls"][0]["logs"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_preserves_amsterdam_transfer_logs_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Amsterdam);
     let (_api, handle) = spawn(config).await;
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -2358,7 +2157,6 @@ async fn test_simulate_preserves_amsterdam_transfer_logs_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_ne!(response["result"][0]["logsBloom"], format!("0x{}", "00".repeat(256)));
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(logs.len(), 1);
@@ -2368,13 +2166,10 @@ async fn test_simulate_preserves_amsterdam_transfer_logs_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_trace_transfer_excludes_callcode_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Cancun);
     let (_api, handle) = spawn(config).await;
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -2390,20 +2185,16 @@ async fn test_simulate_trace_transfer_excludes_callcode_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["calls"][0]["status"], "0x1");
     assert_eq!(response["result"][0]["calls"][0]["logs"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_trace_transfer_create_nonce_overflow_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Cancun);
     let (_api, handle) = spawn(config).await;
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -2420,7 +2211,6 @@ async fn test_simulate_trace_transfer_create_nonce_overflow_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["calls"][0]["status"], "0x1");
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(logs.len(), 1);
@@ -2430,13 +2220,10 @@ async fn test_simulate_trace_transfer_create_nonce_overflow_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_trace_create_and_selfdestruct_transfers_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Cancun);
     let (_api, handle) = spawn(config).await;
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -2463,7 +2250,6 @@ async fn test_simulate_trace_create_and_selfdestruct_transfers_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let calls = response["result"][0]["calls"].as_array().unwrap();
     assert!(calls.iter().all(|call| call["status"] == "0x1"));
     for (index, sender) in [
@@ -2502,15 +2288,10 @@ async fn test_simulate_trace_create_and_selfdestruct_transfers_rpc() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
-    let config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_base_fee(Some(0));
+    let config = zero_base_fee_config(EthereumHardfork::Cancun);
     let (_api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
-    let response = rpc_request(
-        &endpoint,
-        "eth_simulateV1",
-        json!([{
+    let response = simulate_ok(&endpoint, json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
                     "0xc200000000000000000000000000000000000000": {
@@ -2527,7 +2308,6 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(
         logs.iter()
@@ -2571,10 +2351,7 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
         }],
         "traceTransfers": true
     });
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([reverted_log_payload.clone(), "latest"]))
-            .await;
-    assert!(response.get("error").is_none(), "{response}");
+    let response = simulate_ok(&endpoint, json!([reverted_log_payload.clone(), "latest"])).await;
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(
         logs.iter()
@@ -2610,9 +2387,7 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
 
     let mut reverted_log_payload = reverted_log_payload;
     reverted_log_payload["traceTransfers"] = json!(false);
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([reverted_log_payload, "latest"])).await;
-    assert!(response.get("error").is_none(), "{response}");
+    let response = simulate_ok(&endpoint, json!([reverted_log_payload, "latest"])).await;
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(
         logs.iter().map(|log| log["logIndex"].clone()).collect::<Vec<_>>(),
@@ -2635,9 +2410,8 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
         vec![json!("0x2")]
     );
 
-    let response = rpc_request(
+    let response = simulate(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {
@@ -2671,9 +2445,8 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_validation_defaults_base_fee_to_zero() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let response = rpc_request(
+    let response = simulate(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {},
@@ -2693,9 +2466,8 @@ async fn test_simulate_validation_defaults_base_fee_to_zero() {
 async fn test_simulate_tip_only_call_pays_base_fee_plus_tip() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let sender = handle.dev_accounts().next().unwrap();
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "blockOverrides": {"baseFeePerGas": "0x9"},
@@ -2712,7 +2484,6 @@ async fn test_simulate_tip_only_call_pays_base_fee_plus_tip() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["calls"][0]["status"], "0x1");
     assert_eq!(response["result"][0]["transactions"][0]["maxFeePerGas"], "0xb");
 }
@@ -2721,9 +2492,8 @@ async fn test_simulate_tip_only_call_pays_base_fee_plus_tip() {
 async fn test_simulate_transfer_traces_do_not_change_header_bloom() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let sender = handle.dev_accounts().next().unwrap();
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "calls": [{
@@ -2737,7 +2507,6 @@ async fn test_simulate_transfer_traces_do_not_change_header_bloom() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(
         response["result"][0]["calls"][0]["logs"][0]["address"],
         "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
@@ -2770,8 +2539,7 @@ async fn test_simulate_preserves_canonical_transfer_emitter_log() {
         }],
         "traceTransfers": true
     });
-    let traced = rpc_request(&endpoint, "eth_simulateV1", json!([payload.clone(), "latest"])).await;
-    assert!(traced.get("error").is_none(), "{traced}");
+    let traced = simulate_ok(&endpoint, json!([payload.clone(), "latest"])).await;
     assert_eq!(traced["result"][0]["calls"][0]["logs"].as_array().unwrap().len(), 1);
     assert_ne!(
         serde_json::from_value::<Bloom>(traced["result"][0]["logsBloom"].clone()).unwrap(),
@@ -2779,7 +2547,7 @@ async fn test_simulate_preserves_canonical_transfer_emitter_log() {
     );
 
     payload["traceTransfers"] = json!(false);
-    let untraced = rpc_request(&endpoint, "eth_simulateV1", json!([payload, "latest"])).await;
+    let untraced = simulate(&endpoint, json!([payload, "latest"])).await;
     assert_eq!(traced["result"][0]["logsBloom"], untraced["result"][0]["logsBloom"]);
     assert_eq!(traced["result"][0]["receiptsRoot"], untraced["result"][0]["receiptsRoot"]);
 }
@@ -2790,9 +2558,8 @@ async fn test_simulate_resolves_nonces_from_state() {
     let endpoint = handle.http_endpoint();
     let sender = "0xc000000000000000000000000000000000000000";
     let receiver = "0xc100000000000000000000000000000000000000";
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "blockOverrides": {"baseFeePerGas": "0x0"},
@@ -2810,14 +2577,12 @@ async fn test_simulate_resolves_nonces_from_state() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["transactions"][0]["nonce"], "0x7");
     assert_eq!(response["result"][0]["transactions"][1]["nonce"], "0x8");
 
     // A call at nonce 2^64 - 1 fails with the geth error, whose wording the guard sets.
-    let response = rpc_request(
+    let response = simulate(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "blockOverrides": {"baseFeePerGas": "0x0"},
@@ -2840,9 +2605,8 @@ async fn test_simulate_resolves_nonces_from_state() {
 
     // The cap also holds without validation, for creations and calls alike.
     for call in [json!({"from": sender}), json!({"from": sender, "to": receiver, "nonce": "0x5"})] {
-        let response = rpc_request(
+        let response = simulate(
             &endpoint,
-            "eth_simulateV1",
             json!([{
                 "blockStateCalls": [{
                     "stateOverrides": {(sender): {"nonce": "0xffffffffffffffff"}},
@@ -2855,9 +2619,8 @@ async fn test_simulate_resolves_nonces_from_state() {
     }
 
     // Without validation an explicit transaction nonce of 2^64 - 1 is still accepted.
-    let response = rpc_request(
+    let response = simulate_ok(
         &endpoint,
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
                 "stateOverrides": {(sender): {"nonce": "0x7"}},
@@ -2870,7 +2633,6 @@ async fn test_simulate_resolves_nonces_from_state() {
         }, "latest"]),
     )
     .await;
-    assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["transactions"][0]["nonce"], "0xffffffffffffffff");
     assert_eq!(response["result"][0]["transactions"][1]["nonce"], "0x8");
 }
@@ -2951,7 +2713,7 @@ async fn test_simulate_maps_validation_errors() {
     ];
 
     for (params, code) in cases {
-        let response = rpc_request(&endpoint, "eth_simulateV1", params).await;
+        let response = simulate(&endpoint, params).await;
         assert_eq!(response["error"]["code"], code, "{response}");
     }
 }
@@ -2961,32 +2723,23 @@ async fn test_simulate_enforces_request_block_limits_rpc() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let endpoint = handle.http_endpoint();
 
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": []}, "latest"])).await;
+    let response = simulate(&endpoint, json!([{"blockStateCalls": []}, "latest"])).await;
     assert_eq!(response["error"], json!({"code": -32602, "message": "empty input"}));
 
     let blocks = vec![json!({}); 256];
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": blocks}, "latest"]))
-            .await;
+    let response = simulate(&endpoint, json!([{"blockStateCalls": blocks}, "latest"])).await;
     assert_eq!(response["result"].as_array().unwrap().len(), 256);
 
     let blocks = vec![json!({}); 257];
-    let response =
-        rpc_request(&endpoint, "eth_simulateV1", json!([{"blockStateCalls": blocks}, "latest"]))
-            .await;
+    let response = simulate(&endpoint, json!([{"blockStateCalls": blocks}, "latest"])).await;
     assert_eq!(response["error"], json!({"code": -38026, "message": "too many blocks"}));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_future_base_block_returns_header_not_found_rpc() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{"blockStateCalls": [{}]}, "0x1"]),
-    )
-    .await;
+    let response =
+        simulate(&handle.http_endpoint(), json!([{"blockStateCalls": [{}]}, "0x1"])).await;
 
     assert_eq!(response["error"], json!({"code": -32000, "message": "header not found"}));
 }
@@ -2998,9 +2751,8 @@ async fn test_simulate_enforces_request_gas_budget_rpc() {
     let sender = "0xc000000000000000000000000000000000000000";
     let receiver = "0xc100000000000000000000000000000000000000";
     let reverter = "0xc200000000000000000000000000000000000000";
-    let response = rpc_request(
+    let response = simulate_ok(
         &handle.http_endpoint(),
-        "eth_simulateV1",
         json!([{
             "blockStateCalls": [
                 {
@@ -3018,7 +2770,6 @@ async fn test_simulate_enforces_request_gas_budget_rpc() {
     )
     .await;
 
-    assert!(response.get("error").is_none(), "{response}");
     let blocks = response["result"].as_array().unwrap();
     assert_eq!(blocks[0]["calls"][0]["status"], "0x0");
     assert_eq!(blocks[0]["transactions"][0]["gas"], "0x2faf080");
@@ -3031,6 +2782,24 @@ async fn test_simulate_enforces_request_gas_budget_rpc() {
         blocks[1]["transactions"][0]["gas"],
         format!("0x{:x}", 50_000_000 - failed_call_gas)
     );
+}
+
+/// Returns runtime code that self-destructs to `beneficiary`.
+fn selfdestruct_code(beneficiary: Address) -> Bytes {
+    [&[0x73], beneficiary.as_slice(), &[0xff]].concat().into()
+}
+
+fn hardfork_config(hardfork: EthereumHardfork) -> NodeConfig {
+    NodeConfig::test().with_hardfork(Some(hardfork.into()))
+}
+
+fn zero_base_fee_config(hardfork: EthereumHardfork) -> NodeConfig {
+    hardfork_config(hardfork).with_base_fee(Some(0))
+}
+
+/// Sends `tx` and waits for its receipt.
+async fn send(provider: &impl Provider<AnyNetwork>, tx: TransactionRequest) {
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
 }
 
 async fn rpc_request(endpoint: &str, method: &str, params: Value) -> Value {
@@ -3047,6 +2816,18 @@ async fn rpc_request(endpoint: &str, method: &str, params: Value) -> Value {
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     response.json().await.unwrap()
+}
+
+/// Calls `eth_simulateV1` with `params` and returns the JSON-RPC response.
+async fn simulate(endpoint: &str, params: Value) -> Value {
+    rpc_request(endpoint, "eth_simulateV1", params).await
+}
+
+/// Like [`simulate`], but asserts that the call succeeded.
+async fn simulate_ok(endpoint: &str, params: Value) -> Value {
+    let response = simulate(endpoint, params).await;
+    assert!(response.get("error").is_none(), "{response}");
+    response
 }
 
 async fn spawn_hash_aware_rpc_proxy(
@@ -3097,8 +2878,7 @@ fn quantity(value: &Value) -> u64 {
 // <https://github.com/foundry-rs/foundry/issues/17716>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_amsterdam_state_gas_reservoir() {
-    let (api, _) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let (api, _) = spawn(hardfork_config(EthereumHardfork::Amsterdam)).await;
     let sender = address!("0xc000000000000000000000000000000000000000");
     let contract = address!("0xc200000000000000000000000000000000000000");
     let payload = SimulatePayload {

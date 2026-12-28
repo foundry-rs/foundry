@@ -21,22 +21,22 @@ use alloy_primitives::{
     utils::format_units,
 };
 use alloy_provider::Provider;
-use dialoguer::Confirm;
 use eyre::{Context, Result};
 use forge_script_sequence::{ScriptSequence, TransactionWithMetadata};
 use foundry_cheatcodes::Wallets;
 use foundry_cli::utils::{has_different_gas_calc, now};
 use foundry_common::{
-    ContractData, ContractsByArtifact, provider::fee::resolve_broadcast_eip1559_fees, shell,
-    tempo::known_fee_token_symbol,
+    ContractData, ContractsByArtifact, TransactionMaybeSigned,
+    provider::fee::resolve_broadcast_eip1559_fees, shell, tempo::known_fee_token_symbol,
 };
 use foundry_config::Eip1559FeeEstimatePreset;
 use foundry_evm::{
-    core::evm::FoundryEvmNetwork,
+    core::evm::{FoundryEvmNetwork, tx_gas_limit_cap},
+    executors::Executor,
     hardforks::ExecutionSpec,
     traces::{
-        CallTraceDecoder, Traces, debug::ContractSources, decode_trace_arena, prune_trace_depth,
-        render_trace_arena_inner,
+        CallTraceDecoder, Traces, debug::ContractSources, decode_trace_arena,
+        render_trace_arena_with_depth,
     },
 };
 use foundry_wallets::wallet_browser::signer::BrowserSigner;
@@ -85,6 +85,40 @@ impl<N: Network> SimulatedTransaction<N> {
     /// Classifies a successful execution of `transaction`.
     const fn succeeded(transaction: TransactionWithMetadata<N>, no_code: bool) -> Self {
         if no_code { Self::NoCode(transaction) } else { Self::Succeeded(transaction) }
+    }
+}
+
+/// Runs the broadcastable transactions of one RPC in order, committing each one.
+trait Simulation<FEN: FoundryEvmNetwork> {
+    /// Executes and commits `transaction`.
+    fn simulate(
+        &mut self,
+        transaction: &TransactionMaybeSigned<FEN::Network>,
+        is_fixed_gas_limit: bool,
+    ) -> Result<ScriptResult<FEN::Network>>;
+
+    /// Moves to the next block, for `--slow`.
+    fn advance_block(&mut self);
+
+    /// Returns the executor holding the simulated state.
+    fn executor(&self) -> &Executor<FEN>;
+}
+
+impl<FEN: FoundryEvmNetwork> Simulation<FEN> for ScriptRunner<FEN> {
+    fn simulate(
+        &mut self,
+        transaction: &TransactionMaybeSigned<FEN::Network>,
+        is_fixed_gas_limit: bool,
+    ) -> Result<ScriptResult<FEN::Network>> {
+        Self::simulate(self, transaction, is_fixed_gas_limit)
+    }
+
+    fn advance_block(&mut self) {
+        self.executor.evm_env_mut().block.number += U256::ONE;
+    }
+
+    fn executor(&self) -> &Executor<FEN> {
+        &self.executor
     }
 }
 
@@ -226,10 +260,10 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
 
     /// Executes every transaction in its RPC-specific simulation context and collects gas usage
     /// and metadata.
-    async fn simulate_and_fill_with_contexts(
+    async fn simulate_and_fill_with_contexts<R: Simulation<FEN>>(
         &self,
         transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
-        mut contexts: HashMap<String, RpcSimulationContext<ScriptRunner<FEN>>>,
+        mut contexts: HashMap<String, RpcSimulationContext<R>>,
     ) -> Result<VecDeque<TransactionWithMetadata<FEN::Network>>> {
         trace!(target: "script", "executing onchain simulation");
 
@@ -257,11 +291,11 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
 
                 // Simulate mining the transaction if the user passes `--slow`.
                 if self.args.slow {
-                    runner.executor.evm_env_mut().block.number += U256::ONE;
+                    runner.advance_block();
                 }
 
                 let is_noop_tx = if let Some(to) = to {
-                    runner.executor.is_empty_code(to)? && tx.value().unwrap_or_default().is_zero()
+                    runner.executor().is_empty_code(to)? && tx.value().unwrap_or_default().is_zero()
                 } else {
                     false
                 };
@@ -314,12 +348,14 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                 let decoder = &contexts.get(&rpc).expect("invalid rpc url").decoder;
                 for (_, trace) in &mut traces {
                     decode_trace_arena(trace, decoder).await;
-                    if let Some(trace_depth) = tracing.trace_depth {
-                        prune_trace_depth(trace, trace_depth);
-                    }
                     sh_println!(
                         "{}",
-                        render_trace_arena_inner(trace, false, tracing.verbosity > 4)
+                        render_trace_arena_with_depth(
+                            trace,
+                            false,
+                            tracing.verbosity > 4,
+                            tracing.trace_depth
+                        )
                     )?;
                 }
             }
@@ -333,19 +369,8 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                         "Script contains a transaction to {to} which does not contain any code."
                     )?;
 
-                    // Only prompt if we're broadcasting and we've not disabled interactivity.
-                    if self.args.should_broadcast() && !self.args.non_interactive {
-                        if !dialoguer::console::Term::stderr().is_term() {
-                            eyre::bail!(
-                                "transaction to {to} has no code; pass --non-interactive to continue without confirmation"
-                            );
-                        }
-                        if !Confirm::new()
-                            .with_prompt("Do you wish to continue?".to_string())
-                            .interact()?
-                        {
-                            eyre::bail!("User canceled the script.");
-                        }
+                    if self.args.should_broadcast() {
+                        self.args.confirm_broadcast(&format!("transaction to {to} has no code"))?;
                     }
 
                     final_txs.push_back(tx);
@@ -710,6 +735,7 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
         let mut new_sequence = VecDeque::new();
         let mut manager = ProvidersManager::<FEN::Network>::default();
         let mut sequences = vec![];
+        let mut above_gas_cap = false;
 
         // Peeking is used to check if the next rpc url is different. If so, it creates a
         // [`ScriptSequence`] from all the collected transactions up to this point.
@@ -797,6 +823,29 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                 *total_gas += tx.gas().expect("gas is set");
             }
 
+            // The chain rejects such a transaction only once it is sent, after the ones before it.
+            if let Some(gas) = tx.tx().gas()
+                && let Some(cap) = tx_gas_limit_cap(
+                    provider_info.chain,
+                    now().as_secs(),
+                    self.execution_artifacts.rpc_data.hardforks.get(&tx_rpc).copied(),
+                )
+                && gas > u128::from(cap)
+            {
+                above_gas_cap = true;
+                let mut name = tx
+                    .contract_name
+                    .clone()
+                    .unwrap_or_else(|| tx.contract_address.unwrap_or_default().to_string());
+                if let Some(function) = &tx.function {
+                    name = format!("{name}.{function}");
+                }
+                sh_warn!(
+                    "`{name}` is above the transaction gas limit of chain {} ({gas} > {cap}).",
+                    provider_info.chain
+                )?;
+            }
+
             new_sequence.push_back(tx);
             // We only create a [`ScriptSequence`] object when we collect all the rpc related
             // transactions.
@@ -812,6 +861,12 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
             sequences.push(sequence);
 
             new_sequence = VecDeque::new();
+        }
+
+        if above_gas_cap && self.args.should_broadcast() {
+            self.args.confirm_broadcast(
+                "transaction above the chain's transaction gas limit requires confirmation",
+            )?;
         }
 
         if !self.args.skip_simulation {

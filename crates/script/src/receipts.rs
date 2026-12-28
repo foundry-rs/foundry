@@ -50,67 +50,55 @@ pub async fn check_tx_status<N: Network>(
     let warned = AtomicBool::new(false);
     let result = retry::Retry::new_no_delay(3)
         .run_async_until_break(|| async {
-            match PendingTransactionBuilder::new(provider.clone(), hash)
+            let receipt_error = match PendingTransactionBuilder::new(provider.clone(), hash)
                 .with_timeout(Some(Duration::from_secs(timeout)))
                 .with_required_confirmations(confirmations)
                 .get_receipt()
                 .await
             {
-                Ok(receipt) => {
-                    if is_mined_receipt_for(&receipt, hash) {
-                        return Ok(receipt.into());
-                    }
+                Ok(receipt) if is_mined_receipt_for(&receipt, hash) => return Ok(receipt.into()),
+                other => other.err(),
+            };
 
-                    // Receipt is pending or foreign, try to sleep and retry a few times
-                    match provider.get_transaction_by_hash(hash).await {
-                        Ok(Some(_)) => {
-                            // Sleep for a short time to allow the transaction to be mined
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            // Transaction is still known to the node, retry
-                            Err(RetryError::Retry(PendingReceiptError { tx_hash: hash }.into()))
-                        }
-                        Ok(None) => {
-                            // Transaction is not known to the node, mark it as dropped
-                            Ok(TxStatus::Dropped)
-                        }
-                        Err(err) => {
-                            let message = format!(
-                                "failed to check if transaction {hash} is still known to the node: {err}"
-                            );
-                            Err(RetryError::Retry(eyre::Report::new(err).wrap_err(message)))
-                        }
-                    }
-                }
-                Err(e) => match provider.get_transaction_by_hash(hash).await {
-                    Ok(Some(_)) => match e {
-                        PendingTransactionError::TxWatcher(WatchTxError::Timeout) => {
-                            // Waiting is unbounded, so name the transaction once; progress bars
-                            // are hidden outside a terminal and redrawn over plain output in one.
-                            if !warned.swap(true, Ordering::Relaxed) {
-                                progress.suspend(|| {
-                                    let _ = sh_warn!(
-                                        "Transaction {hash} has not been mined after {timeout}s; still waiting for its receipt."
-                                    );
-                                });
-                            }
-                            Err(RetryError::Continue(eyre!(
-                                "tx is still known to the node, waiting for receipt"
-                            )))
-                        }
-                        // Keep the transport error itself in the chain, which the transparent
-                        // wrapper would hide, so `--json` can code it.
-                        PendingTransactionError::TransportError(err) => {
-                            Err(RetryError::Retry(err.into()))
-                        }
-                        _ => Err(RetryError::Retry(e.into())),
-                    },
-                    Ok(None) => Ok(TxStatus::Dropped),
-                    Err(err) => {
-                        let message = format!(
+            match provider.get_transaction_by_hash(hash).await {
+                Ok(None) => Ok(TxStatus::Dropped),
+                Err(err) => {
+                    let message = match receipt_error {
+                        None => format!(
+                            "failed to check if transaction {hash} is still known to the node: {err}"
+                        ),
+                        Some(e) => format!(
                             "failed to check if transaction {hash} is still known to the node after receipt error: {err}; receipt error: {e}"
-                        );
-                        Err(RetryError::Retry(eyre::Report::new(err).wrap_err(message)))
+                        ),
+                    };
+                    Err(RetryError::Retry(eyre::Report::new(err).wrap_err(message)))
+                }
+                Ok(Some(_)) => match receipt_error {
+                    // The receipt is pending or foreign. Give the node time to mine the transaction.
+                    None => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        Err(RetryError::Retry(PendingReceiptError { tx_hash: hash }.into()))
                     }
+                    Some(PendingTransactionError::TxWatcher(WatchTxError::Timeout)) => {
+                        // Waiting is unbounded, so name the transaction once; progress bars
+                        // are hidden outside a terminal and redrawn over plain output in one.
+                        if !warned.swap(true, Ordering::Relaxed) {
+                            progress.suspend(|| {
+                                let _ = sh_warn!(
+                                    "Transaction {hash} has not been mined after {timeout}s; still waiting for its receipt."
+                                );
+                            });
+                        }
+                        Err(RetryError::Continue(eyre!(
+                            "tx is still known to the node, waiting for receipt"
+                        )))
+                    }
+                    // Keep the transport error itself in the chain, which the transparent
+                    // wrapper would hide, so `--json` can code it.
+                    Some(PendingTransactionError::TransportError(err)) => {
+                        Err(RetryError::Retry(err.into()))
+                    }
+                    Some(e) => Err(RetryError::Retry(e.into())),
                 },
             }
         })

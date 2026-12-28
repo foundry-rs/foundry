@@ -63,9 +63,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_disconnect_wallet() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
 
         // Check that the transaction request queue is empty
         check_transaction_request_queue_empty(&client, &server).await;
@@ -100,9 +98,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_switch_wallet() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
 
         // Connect Alice, assert connected
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
@@ -123,9 +119,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_transaction_response_both_hash_and_error_rejected() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Enqueue a tx
@@ -158,9 +152,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_transaction_response_neither_hash_nor_error_rejected() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (tx_request_id, tx_request) = create_browser_transaction_request();
@@ -188,9 +180,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_transaction_response_zero_hash_rejected() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (tx_request_id, tx_request) = create_browser_transaction_request();
@@ -223,9 +213,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_transaction_client_accept() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (tx_request_id, tx_request) = create_browser_transaction_request();
@@ -259,9 +247,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_transaction_client_not_requested() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Create a random transaction response without a matching request
@@ -295,9 +281,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_transaction_invalid_response_format() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Simulate the wallet sending a response with an invalid UUID
@@ -321,9 +305,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_transaction_client_reject() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Create a browser transaction request
@@ -363,9 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_transaction_failure_is_not_a_rejection() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (tx_request_id, tx_request) = create_browser_transaction_request();
@@ -396,9 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_multiple_transaction_requests() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Create multiple browser transaction requests
@@ -511,9 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_chain_switch_success_updates_connection() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let handle = wait_for_chain_switch(&server, 10).await;
@@ -550,9 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_chain_switch_client_reject() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let handle = wait_for_chain_switch(&server, 10).await;
@@ -596,9 +570,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_chain_switch_response_both_chain_id_and_error_rejected() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let _handle = wait_for_chain_switch(&server, 10).await;
@@ -640,9 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_chain_switch_response_wrong_chain_rejected() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let handle = wait_for_chain_switch(&server, 10).await;
@@ -695,9 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_sign_response_both_signature_and_error_rejected() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (sign_request_id, sign_request) = create_browser_sign_request();
@@ -729,9 +697,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_sign_response_neither_hash_nor_error_rejected() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (sign_request_id, sign_request) = create_browser_sign_request();
@@ -759,9 +725,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_sign_client_accept() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (sign_request_id, sign_request) = create_browser_sign_request();
@@ -795,9 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_sign_client_not_requested() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Create a random signing response without a matching request
@@ -831,9 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_sign_invalid_response_format() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Simulate the wallet sending a response with an invalid UUID
@@ -857,9 +817,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_sign_client_reject() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (sign_request_id, sign_request) = create_browser_sign_request();
@@ -894,9 +852,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_multiple_sign_requests() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // Create multiple browser sign requests
@@ -999,9 +955,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_consecutive_transactions_in_one_session() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         // First transaction.
@@ -1071,9 +1025,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_disconnect_fails_pending_transaction_request() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (tx_id, tx) = create_browser_transaction_request();
@@ -1099,9 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_disconnect_fails_pending_signing_request() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
 
         let (sign_id, sign_req) = create_browser_sign_request();
@@ -1125,9 +1075,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_endpoint_reports_state() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
 
         // Initially alive but not connected.
         let resp = client
@@ -1198,9 +1146,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_browser_signer_personal_message() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         let port = server.port();
         let connection = Connection::new(ALICE, 1);
         connect_wallet(&client, &server, connection).await;
@@ -1248,9 +1194,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_browser_signer_rejects_personal_message_signature_from_other_account() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         let port = server.port();
         let connection = Connection::new(ALICE, 1);
         connect_wallet(&client, &server, connection).await;
@@ -1272,9 +1216,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_browser_signer_typed_data_and_errors() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         let port = server.port();
         let connection = Connection::new(ALICE, 1);
         connect_wallet(&client, &server, connection).await;
@@ -1379,9 +1321,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_browser_signer_rejects_typed_data_signature_from_other_account() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
+        let (server, client) = start_server().await;
         let port = server.port();
         let connection = Connection::new(ALICE, 1);
         connect_wallet(&client, &server, connection).await;
@@ -1405,6 +1345,13 @@ mod tests {
     /// Helper to create a default browser wallet server.
     fn create_server<N: Network>() -> BrowserWalletServer<N> {
         BrowserWalletServer::new(0, false, DEFAULT_TIMEOUT, DEFAULT_DEVELOPMENT)
+    }
+
+    async fn start_server() -> (BrowserWalletServer<Ethereum>, reqwest::Client) {
+        let mut server = create_server();
+        let client = client_with_token(&server);
+        server.start().await.unwrap();
+        (server, client)
     }
 
     /// Helper to create a reqwest client with the session token header.

@@ -4,6 +4,7 @@ use crate::{
     cmd::{erc20::print_amount, rpc_provider, send::SendTxArgs},
     tx::{SendTxOpts, TxParams},
 };
+use alloy_contract::SolCallBuilder;
 use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
@@ -826,10 +827,72 @@ enum CheckStatus {
 }
 
 #[derive(Debug, Serialize)]
-struct CompatibilityCheck {
-    name: String,
+struct Check {
+    name: &'static str,
     status: CheckStatus,
     detail: String,
+}
+
+impl Check {
+    fn new(name: &'static str, status: CheckStatus, detail: impl Into<String>) -> Self {
+        Self { name, status, detail: detail.into() }
+    }
+
+    fn required<T>(name: &'static str, result: alloy_contract::Result<T>) -> Self {
+        if result.is_ok() {
+            Self::new(name, CheckStatus::Pass, "call succeeded")
+        } else {
+            Self::new(name, CheckStatus::Fail, "call failed or returned incompatible data")
+        }
+    }
+
+    fn conversion(name: &'static str, result: alloy_contract::Result<U256>) -> Self {
+        match result {
+            Ok(value) if value.is_zero() => Self::new(name, CheckStatus::Pass, "returned zero"),
+            Ok(value) => Self::new(
+                name,
+                CheckStatus::Warn,
+                format!("returned {value}; zero input normally converts to zero"),
+            ),
+            Err(_) => {
+                Self::new(name, CheckStatus::Fail, "call failed or returned incompatible data")
+            }
+        }
+    }
+
+    fn preview(
+        name: &'static str,
+        request_kind: &str,
+        async_supported: bool,
+        result: alloy_contract::Result<U256>,
+    ) -> Self {
+        if async_supported {
+            let detail = if result.is_ok() {
+                format!(
+                    "vault advertises asynchronous ERC-7540 {request_kind} support, which requires \
+                     this preview to revert"
+                )
+            } else {
+                format!(
+                    "reverted as required by advertised asynchronous ERC-7540 {request_kind} support"
+                )
+            };
+            return Self::new(name, CheckStatus::Warn, detail);
+        }
+        match result {
+            Ok(value) if value.is_zero() => Self::new(name, CheckStatus::Pass, "returned zero"),
+            Ok(value) => Self::new(
+                name,
+                CheckStatus::Warn,
+                format!("returned {value}; a zero-amount preview normally returns zero"),
+            ),
+            Err(_) => Self::new(
+                name,
+                CheckStatus::Fail,
+                "call failed or returned incompatible data without advertised ERC-7540 support",
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -841,7 +904,7 @@ struct CompatibilityReport {
     passed: usize,
     warnings: usize,
     failed: usize,
-    checks: Vec<CompatibilityCheck>,
+    checks: Vec<Check>,
 }
 
 const CHECK_DISCLAIMER: &str = "This probes read-call behavior only; it does not prove state-changing selector coverage or \
@@ -963,6 +1026,14 @@ async fn vault_at(rpc: &RpcOpts, vault: NameOrAddress) -> Result<(RetryProvider,
     Ok((provider.clone(), IERC4626::new(vault, provider)))
 }
 
+// Own the builder so concurrent reads can borrow it for the duration of the call.
+async fn call_at<C: SolCall>(
+    block: BlockId,
+    call: SolCallBuilder<impl Provider<AnyNetwork>, C, AnyNetwork>,
+) -> alloy_contract::Result<C::Return> {
+    call.block(block).call().await
+}
+
 async fn has_shares(vault: &Vault, owner: Address, block: BlockId) -> bool {
     vault.balanceOf(owner).block(block).call().await.is_ok_and(|shares| !shares.is_zero())
 }
@@ -986,19 +1057,13 @@ async fn show_info(
     let vault = *contract.address();
     let block = block.unwrap_or_default();
 
-    let name_call = contract.name().block(block);
-    let symbol_call = contract.symbol().block(block);
-    let decimals_call = contract.decimals().block(block);
-    let asset_call = contract.asset().block(block);
-    let total_assets_call = contract.totalAssets().block(block);
-    let total_supply_call = contract.totalSupply().block(block);
     let (name, symbol, decimals, asset, total_assets, total_supply) = tokio::join!(
-        name_call.call(),
-        symbol_call.call(),
-        decimals_call.call(),
-        asset_call.call(),
-        total_assets_call.call(),
-        total_supply_call.call(),
+        call_at(block, contract.name()),
+        call_at(block, contract.symbol()),
+        call_at(block, contract.decimals()),
+        call_at(block, contract.asset()),
+        call_at(block, contract.totalAssets()),
+        call_at(block, contract.totalSupply()),
     );
 
     let asset = asset.wrap_err("asset() call failed")?;
@@ -1014,11 +1079,11 @@ async fn show_info(
         (None, None, Some(NATIVE_ASSET_DECIMALS))
     } else {
         let asset_contract = IERC20Metadata::new(asset, &provider);
-        let name_call = asset_contract.name().block(block);
-        let symbol_call = asset_contract.symbol().block(block);
-        let decimals_call = asset_contract.decimals().block(block);
-        let (name, symbol, decimals) =
-            tokio::join!(name_call.call(), symbol_call.call(), decimals_call.call());
+        let (name, symbol, decimals) = tokio::join!(
+            call_at(block, asset_contract.name()),
+            call_at(block, asset_contract.symbol()),
+            call_at(block, asset_contract.decimals()),
+        );
         (name.ok(), symbol.ok(), decimals.ok())
     };
 
@@ -1065,19 +1130,13 @@ async fn show_position(
     let owner = owner.resolve(&provider).await?;
     let block = block.unwrap_or_default();
 
-    let asset_call = contract.asset().block(block);
-    let symbol_call = contract.symbol().block(block);
-    let decimals_call = contract.decimals().block(block);
-    let balance_call = contract.balanceOf(owner).block(block);
-    let max_withdraw_call = contract.maxWithdraw(owner).block(block);
-    let max_redeem_call = contract.maxRedeem(owner).block(block);
     let (asset, share_symbol, share_decimals, share_balance, max_withdraw, max_redeem) = tokio::join!(
-        asset_call.call(),
-        symbol_call.call(),
-        decimals_call.call(),
-        balance_call.call(),
-        max_withdraw_call.call(),
-        max_redeem_call.call(),
+        call_at(block, contract.asset()),
+        call_at(block, contract.symbol()),
+        call_at(block, contract.decimals()),
+        call_at(block, contract.balanceOf(owner)),
+        call_at(block, contract.maxWithdraw(owner)),
+        call_at(block, contract.maxRedeem(owner)),
     );
 
     let asset = asset.wrap_err("asset() call failed")?;
@@ -1099,9 +1158,10 @@ async fn show_position(
         (None, Some(NATIVE_ASSET_DECIMALS))
     } else {
         let asset_contract = IERC20Metadata::new(asset, &provider);
-        let symbol_call = asset_contract.symbol().block(block);
-        let decimals_call = asset_contract.decimals().block(block);
-        let (symbol, decimals) = tokio::join!(symbol_call.call(), decimals_call.call());
+        let (symbol, decimals) = tokio::join!(
+            call_at(block, asset_contract.symbol()),
+            call_at(block, asset_contract.decimals()),
+        );
         (symbol.ok(), decimals.ok())
     };
 
@@ -1147,28 +1207,7 @@ async fn check_compatibility(
     };
     let block = block.unwrap_or_default();
 
-    let code_call = provider.get_code_at(vault).block_id(block);
-    let asset_call = contract.asset().block(block);
-    let total_assets_call = contract.totalAssets().block(block);
-    let convert_to_shares_call = contract.convertToShares(U256::ZERO).block(block);
-    let convert_to_assets_call = contract.convertToAssets(U256::ZERO).block(block);
-    let max_deposit_call = contract.maxDeposit(account).block(block);
-    let preview_deposit_call = contract.previewDeposit(U256::ZERO).block(block);
-    let max_mint_call = contract.maxMint(account).block(block);
-    let preview_mint_call = contract.previewMint(U256::ZERO).block(block);
-    let max_withdraw_call = contract.maxWithdraw(account).block(block);
-    let preview_withdraw_call = contract.previewWithdraw(U256::ZERO).block(block);
-    let max_redeem_call = contract.maxRedeem(account).block(block);
-    let preview_redeem_call = contract.previewRedeem(U256::ZERO).block(block);
-    let name_call = contract.name().block(block);
-    let symbol_call = contract.symbol().block(block);
-    let decimals_call = contract.decimals().block(block);
-    let total_supply_call = contract.totalSupply().block(block);
-    let balance_call = contract.balanceOf(account).block(block);
-    let allowance_call = contract.allowance(account, vault).block(block);
     let erc165 = IERC165::new(vault, &provider);
-    let async_deposit_call = erc165.supportsInterface(ERC7540_ASYNC_DEPOSIT_INTERFACE).block(block);
-    let async_redeem_call = erc165.supportsInterface(ERC7540_ASYNC_REDEEM_INTERFACE).block(block);
     let (
         code,
         asset,
@@ -1192,117 +1231,89 @@ async fn check_compatibility(
         async_deposit,
         async_redeem,
     ) = tokio::join!(
-        code_call,
-        asset_call.call(),
-        total_assets_call.call(),
-        convert_to_shares_call.call(),
-        convert_to_assets_call.call(),
-        max_deposit_call.call(),
-        preview_deposit_call.call(),
-        max_mint_call.call(),
-        preview_mint_call.call(),
-        max_withdraw_call.call(),
-        preview_withdraw_call.call(),
-        max_redeem_call.call(),
-        preview_redeem_call.call(),
-        name_call.call(),
-        symbol_call.call(),
-        decimals_call.call(),
-        total_supply_call.call(),
-        balance_call.call(),
-        allowance_call.call(),
-        async_deposit_call.call(),
-        async_redeem_call.call(),
+        provider.get_code_at(vault).block_id(block),
+        call_at(block, contract.asset()),
+        call_at(block, contract.totalAssets()),
+        call_at(block, contract.convertToShares(U256::ZERO)),
+        call_at(block, contract.convertToAssets(U256::ZERO)),
+        call_at(block, contract.maxDeposit(account)),
+        call_at(block, contract.previewDeposit(U256::ZERO)),
+        call_at(block, contract.maxMint(account)),
+        call_at(block, contract.previewMint(U256::ZERO)),
+        call_at(block, contract.maxWithdraw(account)),
+        call_at(block, contract.previewWithdraw(U256::ZERO)),
+        call_at(block, contract.maxRedeem(account)),
+        call_at(block, contract.previewRedeem(U256::ZERO)),
+        call_at(block, contract.name()),
+        call_at(block, contract.symbol()),
+        call_at(block, contract.decimals()),
+        call_at(block, contract.totalSupply()),
+        call_at(block, contract.balanceOf(account)),
+        call_at(block, contract.allowance(account, vault)),
+        call_at(block, erc165.supportsInterface(ERC7540_ASYNC_DEPOSIT_INTERFACE)),
+        call_at(block, erc165.supportsInterface(ERC7540_ASYNC_REDEEM_INTERFACE)),
     );
     let async_deposit = async_deposit.unwrap_or(false);
     let async_redeem = async_redeem.unwrap_or(false);
 
-    let mut checks = Vec::new();
-    match code {
-        Ok(code) if !code.is_empty() => push_check(
-            &mut checks,
-            "contract code",
-            CheckStatus::Pass,
-            "contract bytecode is present",
-        ),
-        Ok(_) => push_check(
-            &mut checks,
-            "contract code",
-            CheckStatus::Fail,
-            "no contract bytecode was found",
-        ),
-        Err(_) => push_check(
-            &mut checks,
-            "contract code",
-            CheckStatus::Fail,
-            "contract bytecode could not be read",
-        ),
-    }
+    let (status, detail) = match code {
+        Ok(code) if !code.is_empty() => (CheckStatus::Pass, "contract bytecode is present"),
+        Ok(_) => (CheckStatus::Fail, "no contract bytecode was found"),
+        Err(_) => (CheckStatus::Fail, "contract bytecode could not be read"),
+    };
+    let mut checks = vec![Check::new("contract code", status, detail)];
 
-    if let Ok(asset) = asset {
-        if asset.is_zero() {
-            push_check(&mut checks, "asset()", CheckStatus::Fail, "returned the zero address");
-        } else if asset == NATIVE_ASSET {
-            push_check(
-                &mut checks,
+    match asset {
+        Ok(asset) if asset.is_zero() => {
+            checks.push(Check::new("asset()", CheckStatus::Fail, "returned the zero address"));
+        }
+        Ok(NATIVE_ASSET) => {
+            checks.push(Check::new(
                 "asset()",
                 CheckStatus::Warn,
                 "returned the ERC-7535 native-asset sentinel",
-            );
-        } else {
-            push_check(&mut checks, "asset()", CheckStatus::Pass, format!("returned {asset}"));
-            match provider.get_code_at(asset).block_id(block).await {
-                Ok(code) if !code.is_empty() => push_check(
-                    &mut checks,
-                    "asset contract",
-                    CheckStatus::Pass,
-                    "underlying asset bytecode is present",
-                ),
-                Ok(_) => push_check(
-                    &mut checks,
-                    "asset contract",
+            ));
+        }
+        Ok(asset) => {
+            checks.push(Check::new("asset()", CheckStatus::Pass, format!("returned {asset}")));
+            let (status, detail) = match provider.get_code_at(asset).block_id(block).await {
+                Ok(code) if !code.is_empty() => {
+                    (CheckStatus::Pass, "underlying asset bytecode is present")
+                }
+                Ok(_) => (
                     CheckStatus::Warn,
                     "underlying asset has no bytecode and may be a system contract or precompile",
                 ),
-                Err(_) => push_check(
-                    &mut checks,
-                    "asset contract",
-                    CheckStatus::Warn,
-                    "underlying asset bytecode could not be read",
-                ),
-            }
-            record_required(
-                &mut checks,
+                Err(_) => (CheckStatus::Warn, "underlying asset bytecode could not be read"),
+            };
+            checks.push(Check::new("asset contract", status, detail));
+            checks.push(Check::required(
                 "asset balanceOf(address)",
                 IERC20Metadata::new(asset, &provider).balanceOf(vault).block(block).call().await,
-            );
+            ));
         }
-    } else {
-        push_check(
-            &mut checks,
-            "asset()",
-            CheckStatus::Fail,
-            "call failed or returned incompatible data",
-        );
+        err @ Err(_) => checks.push(Check::required("asset()", err)),
     }
 
-    record_required(&mut checks, "totalAssets()", total_assets);
-    record_required(&mut checks, "totalSupply()", total_supply);
-    record_required(&mut checks, "balanceOf(address)", balance);
-    record_required(&mut checks, "allowance(address,address)", allowance);
-    record_zero_conversion(&mut checks, "convertToShares(0)", convert_to_shares);
-    record_zero_conversion(&mut checks, "convertToAssets(0)", convert_to_assets);
-    record_required(&mut checks, "maxDeposit(address)", max_deposit);
-    record_preview(&mut checks, "previewDeposit(0)", "deposit", async_deposit, preview_deposit);
-    record_required(&mut checks, "maxMint(address)", max_mint);
-    record_preview(&mut checks, "previewMint(0)", "deposit", async_deposit, preview_mint);
-    record_required(&mut checks, "maxWithdraw(address)", max_withdraw);
-    record_preview(&mut checks, "previewWithdraw(0)", "redeem", async_redeem, preview_withdraw);
-    record_required(&mut checks, "maxRedeem(address)", max_redeem);
-    record_preview(&mut checks, "previewRedeem(0)", "redeem", async_redeem, preview_redeem);
-    record_required(&mut checks, "name()", name);
-    record_required(&mut checks, "symbol()", symbol);
-    record_required(&mut checks, "decimals()", decimals);
+    checks.extend([
+        Check::required("totalAssets()", total_assets),
+        Check::required("totalSupply()", total_supply),
+        Check::required("balanceOf(address)", balance),
+        Check::required("allowance(address,address)", allowance),
+        Check::conversion("convertToShares(0)", convert_to_shares),
+        Check::conversion("convertToAssets(0)", convert_to_assets),
+        Check::required("maxDeposit(address)", max_deposit),
+        Check::preview("previewDeposit(0)", "deposit", async_deposit, preview_deposit),
+        Check::required("maxMint(address)", max_mint),
+        Check::preview("previewMint(0)", "deposit", async_deposit, preview_mint),
+        Check::required("maxWithdraw(address)", max_withdraw),
+        Check::preview("previewWithdraw(0)", "redeem", async_redeem, preview_withdraw),
+        Check::required("maxRedeem(address)", max_redeem),
+        Check::preview("previewRedeem(0)", "redeem", async_redeem, preview_redeem),
+        Check::required("name()", name),
+        Check::required("symbol()", symbol),
+        Check::required("decimals()", decimals),
+    ]);
 
     let passed = checks.iter().filter(|check| matches!(check.status, CheckStatus::Pass)).count();
     let warnings = checks.iter().filter(|check| matches!(check.status, CheckStatus::Warn)).count();
@@ -1450,92 +1461,6 @@ fn display_amount(amount: &TokenAmount, human: bool, symbol: Option<&str>) -> St
 /// `10^decimals`, or `None` when it overflows.
 fn decimal_unit(decimals: u8) -> Option<U256> {
     U256::from(10).checked_pow(U256::from(decimals))
-}
-
-fn push_check(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: impl Into<String>,
-    status: CheckStatus,
-    detail: impl Into<String>,
-) {
-    checks.push(CompatibilityCheck { name: name.into(), status, detail: detail.into() });
-}
-
-fn record_required<T, E>(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: &str,
-    result: std::result::Result<T, E>,
-) {
-    let (status, detail) = if result.is_ok() {
-        (CheckStatus::Pass, "call succeeded")
-    } else {
-        (CheckStatus::Fail, "call failed or returned incompatible data")
-    };
-    push_check(checks, name, status, detail);
-}
-
-fn record_zero_conversion<E>(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: &str,
-    result: std::result::Result<U256, E>,
-) {
-    match result {
-        Ok(value) if value.is_zero() => {
-            push_check(checks, name, CheckStatus::Pass, "returned zero")
-        }
-        Ok(value) => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!("returned {value}; zero input normally converts to zero"),
-        ),
-        Err(_) => {
-            push_check(checks, name, CheckStatus::Fail, "call failed or returned incompatible data")
-        }
-    }
-}
-
-fn record_preview<E>(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: &str,
-    request_kind: &str,
-    async_supported: bool,
-    result: std::result::Result<U256, E>,
-) {
-    match result {
-        Ok(_) if async_supported => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!(
-                "vault advertises asynchronous ERC-7540 {request_kind} support, which requires \
-                 this preview to revert"
-            ),
-        ),
-        Ok(value) if value.is_zero() => {
-            push_check(checks, name, CheckStatus::Pass, "returned zero")
-        }
-        Ok(value) => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!("returned {value}; a zero-amount preview normally returns zero"),
-        ),
-        Err(_) if async_supported => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!(
-                "reverted as required by advertised asynchronous ERC-7540 {request_kind} support"
-            ),
-        ),
-        Err(_) => push_check(
-            checks,
-            name,
-            CheckStatus::Fail,
-            "call failed or returned incompatible data without advertised ERC-7540 support",
-        ),
-    }
 }
 
 fn warn_if_zero_entry_max(method: &str, amount: U256) -> Result<()> {

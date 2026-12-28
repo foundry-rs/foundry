@@ -18,7 +18,7 @@ use foundry_evm::{
     opts::EvmOpts,
     traces::{
         CallTraceDecoder, TraceKind, Traces, decode_trace_arena, identifier::SignaturesCache,
-        prune_trace_depth, render_trace_arena_inner, trace_arena_at_depth,
+        render_trace_arena_with_depth,
     },
 };
 use std::{
@@ -215,6 +215,10 @@ pub trait LoadConfig {
         let figment = self.figment();
 
         let mut evm_opts = figment.extract::<EvmOpts>().map_err(ExtractConfigError::new)?;
+        // An explicit balance may equal the default. The test network can be selected later.
+        evm_opts.initial_balance_is_default = evm_opts.initial_balance
+            == Config::DEFAULT_INITIAL_BALANCE
+            && figment.find_metadata("initial_balance").is_some_and(|m| m.name == "Foundry Config");
         let config = Config::from_provider(figment)?.sanitized();
 
         if config.networks != Default::default() {
@@ -350,17 +354,10 @@ pub async fn print_traces(
     for (_, arena) in traces {
         decode_trace_arena(arena, decoder).await;
 
-        if shell::is_json()
-            && let Some(trace_depth) = trace_depth
-        {
-            let arena = trace_arena_at_depth(arena, trace_depth);
-            sh_println!("{}", render_trace_arena_inner(&arena, verbose, state_changes))?;
-        } else {
-            if let Some(trace_depth) = trace_depth {
-                prune_trace_depth(arena, trace_depth);
-            }
-            sh_println!("{}", render_trace_arena_inner(arena, verbose, state_changes))?;
-        }
+        sh_println!(
+            "{}",
+            render_trace_arena_with_depth(arena, verbose, state_changes, trace_depth)
+        )?;
     }
 
     if shell::is_json() {

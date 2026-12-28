@@ -21,6 +21,63 @@ use std::{
 
 const EQ_REL_DELTA_RESOLUTION: U256 = uint!(18_U256);
 
+/// A number that approximate assertions compare by its distance to another.
+trait AssertNum: Copy + fmt::Display {
+    /// Formats the number with `decimals` decimals.
+    fn format_units(&self, decimals: &U256) -> String;
+
+    /// Returns the absolute difference to `other`.
+    fn delta(self, other: Self) -> U256;
+
+    /// Returns the absolute value.
+    fn magnitude(self) -> U256;
+
+    fn is_zero(self) -> bool;
+}
+
+impl AssertNum for U256 {
+    fn format_units(&self, decimals: &U256) -> String {
+        format_units_uint(self, decimals)
+    }
+
+    fn delta(self, other: Self) -> U256 {
+        self.abs_diff(other)
+    }
+
+    fn magnitude(self) -> U256 {
+        self
+    }
+
+    fn is_zero(self) -> bool {
+        Self::is_zero(&self)
+    }
+}
+
+impl AssertNum for I256 {
+    fn format_units(&self, decimals: &U256) -> String {
+        format_units_int(self, decimals)
+    }
+
+    fn delta(self, other: Self) -> U256 {
+        let (left_sign, left_abs) = self.into_sign_and_abs();
+        let (right_sign, right_abs) = other.into_sign_and_abs();
+
+        if left_sign == right_sign {
+            if left_abs > right_abs { left_abs - right_abs } else { right_abs - left_abs }
+        } else {
+            left_abs.wrapping_add(right_abs)
+        }
+    }
+
+    fn magnitude(self) -> U256 {
+        self.unsigned_abs()
+    }
+
+    fn is_zero(self) -> bool {
+        Self::is_zero(&self)
+    }
+}
+
 struct ComparisonAssertionError<'a, T> {
     kind: AssertionKind,
     left: &'a T,
@@ -79,15 +136,9 @@ impl<T: fmt::Display> ComparisonAssertionError<'_, Vec<T>> {
     }
 }
 
-impl ComparisonAssertionError<'_, U256> {
+impl<T: AssertNum> ComparisonAssertionError<'_, T> {
     fn format_with_decimals(&self, decimals: &U256) -> String {
-        self.format_values(|v| format_units_uint(v, decimals))
-    }
-}
-
-impl ComparisonAssertionError<'_, I256> {
-    fn format_with_decimals(&self, decimals: &U256) -> String {
-        self.format_values(|v| format_units_int(v, decimals))
+        self.format_values(|v| v.format_units(decimals))
     }
 }
 
@@ -100,24 +151,12 @@ struct EqAbsAssertionError<T, D> {
     real_delta: D,
 }
 
-impl EqAbsAssertionError<U256, U256> {
+impl<T: AssertNum> EqAbsAssertionError<T, U256> {
     fn format_with_decimals(&self, decimals: &U256) -> String {
         format!(
             "{} !~= {} (max delta: {}, real delta: {})",
-            format_units_uint(&self.left, decimals),
-            format_units_uint(&self.right, decimals),
-            format_units_uint(&self.max_delta, decimals),
-            format_units_uint(&self.real_delta, decimals),
-        )
-    }
-}
-
-impl EqAbsAssertionError<I256, U256> {
-    fn format_with_decimals(&self, decimals: &U256) -> String {
-        format!(
-            "{} !~= {} (max delta: {}, real delta: {})",
-            format_units_int(&self.left, decimals),
-            format_units_int(&self.right, decimals),
+            self.left.format_units(decimals),
+            self.right.format_units(decimals),
             format_units_uint(&self.max_delta, decimals),
             format_units_uint(&self.real_delta, decimals),
         )
@@ -164,28 +203,13 @@ enum EqRelAssertionError<T> {
     Overflow,
 }
 
-impl EqRelAssertionError<U256> {
+impl<T: AssertNum> EqRelAssertionError<T> {
     fn format_with_decimals(&self, decimals: &U256) -> String {
         match self {
             Self::Failure(f) => format!(
                 "{} !~= {} (max delta: {}, real delta: {})",
-                format_units_uint(&f.left, decimals),
-                format_units_uint(&f.right, decimals),
-                format_delta_percent(&f.max_delta),
-                f.real_delta,
-            ),
-            Self::Overflow => self.to_string(),
-        }
-    }
-}
-
-impl EqRelAssertionError<I256> {
-    fn format_with_decimals(&self, decimals: &U256) -> String {
-        match self {
-            Self::Failure(f) => format!(
-                "{} !~= {} (max delta: {}, real delta: {})",
-                format_units_int(&f.left, decimals),
-                format_units_int(&f.right, decimals),
+                f.left.format_units(decimals),
+                f.right.format_units(decimals),
                 format_delta_percent(&f.max_delta),
                 f.real_delta,
             ),
@@ -322,7 +346,7 @@ impl_assertions! {
 }
 
 impl_assertions! {
-    |left, right| assert_eq(left, right),
+    |left, right| assert_cmp(AssertionKind::Eq, left, right),
     ComparisonAssertionError::format_for_values,
     (assertEq_0Call, assertEq_1Call),
     (assertEq_2Call, assertEq_3Call),
@@ -334,7 +358,7 @@ impl_assertions! {
 }
 
 impl_assertions! {
-    |left, right| assert_eq(left, right),
+    |left, right| assert_cmp(AssertionKind::Eq, left, right),
     ComparisonAssertionError::format_for_arrays,
     (assertEq_14Call, assertEq_15Call),
     (assertEq_16Call, assertEq_17Call),
@@ -346,14 +370,14 @@ impl_assertions! {
 }
 
 impl_assertions! {
-    |left, right, decimals| assert_eq(left, right),
+    |left, right, decimals| assert_cmp(AssertionKind::Eq, left, right),
     |e| e.format_with_decimals(decimals),
     (assertEqDecimal_0Call, assertEqDecimal_1Call),
     (assertEqDecimal_2Call, assertEqDecimal_3Call),
 }
 
 impl_assertions! {
-    |left, right| assert_not_eq(left, right),
+    |left, right| assert_cmp(AssertionKind::Ne, left, right),
     ComparisonAssertionError::format_for_values,
     (assertNotEq_0Call, assertNotEq_1Call),
     (assertNotEq_2Call, assertNotEq_3Call),
@@ -365,7 +389,7 @@ impl_assertions! {
 }
 
 impl_assertions! {
-    |left, right| assert_not_eq(left, right),
+    |left, right| assert_cmp(AssertionKind::Ne, left, right),
     ComparisonAssertionError::format_for_arrays,
     (assertNotEq_14Call, assertNotEq_15Call),
     (assertNotEq_16Call, assertNotEq_17Call),
@@ -377,108 +401,108 @@ impl_assertions! {
 }
 
 impl_assertions! {
-    |left, right, decimals| assert_not_eq(left, right),
+    |left, right, decimals| assert_cmp(AssertionKind::Ne, left, right),
     |e| e.format_with_decimals(decimals),
     (assertNotEqDecimal_0Call, assertNotEqDecimal_1Call),
     (assertNotEqDecimal_2Call, assertNotEqDecimal_3Call),
 }
 
 impl_assertions! {
-    |left, right| assert_gt(left, right),
+    |left, right| assert_cmp(AssertionKind::Gt, left, right),
     ComparisonAssertionError::format_for_values,
     (assertGt_0Call, assertGt_1Call),
     (assertGt_2Call, assertGt_3Call),
 }
 
 impl_assertions! {
-    |left, right, decimals| assert_gt(left, right),
+    |left, right, decimals| assert_cmp(AssertionKind::Gt, left, right),
     |e| e.format_with_decimals(decimals),
     (assertGtDecimal_0Call, assertGtDecimal_1Call),
     (assertGtDecimal_2Call, assertGtDecimal_3Call),
 }
 
 impl_assertions! {
-    |left, right| assert_ge(left, right),
+    |left, right| assert_cmp(AssertionKind::Ge, left, right),
     ComparisonAssertionError::format_for_values,
     (assertGe_0Call, assertGe_1Call),
     (assertGe_2Call, assertGe_3Call),
 }
 
 impl_assertions! {
-    |left, right, decimals| assert_ge(left, right),
+    |left, right, decimals| assert_cmp(AssertionKind::Ge, left, right),
     |e| e.format_with_decimals(decimals),
     (assertGeDecimal_0Call, assertGeDecimal_1Call),
     (assertGeDecimal_2Call, assertGeDecimal_3Call),
 }
 
 impl_assertions! {
-    |left, right| assert_lt(left, right),
+    |left, right| assert_cmp(AssertionKind::Lt, left, right),
     ComparisonAssertionError::format_for_values,
     (assertLt_0Call, assertLt_1Call),
     (assertLt_2Call, assertLt_3Call),
 }
 
 impl_assertions! {
-    |left, right, decimals| assert_lt(left, right),
+    |left, right, decimals| assert_cmp(AssertionKind::Lt, left, right),
     |e| e.format_with_decimals(decimals),
     (assertLtDecimal_0Call, assertLtDecimal_1Call),
     (assertLtDecimal_2Call, assertLtDecimal_3Call),
 }
 
 impl_assertions! {
-    |left, right| assert_le(left, right),
+    |left, right| assert_cmp(AssertionKind::Le, left, right),
     ComparisonAssertionError::format_for_values,
     (assertLe_0Call, assertLe_1Call),
     (assertLe_2Call, assertLe_3Call),
 }
 
 impl_assertions! {
-    |left, right, decimals| assert_le(left, right),
+    |left, right, decimals| assert_cmp(AssertionKind::Le, left, right),
     |e| e.format_with_decimals(decimals),
     (assertLeDecimal_0Call, assertLeDecimal_1Call),
     (assertLeDecimal_2Call, assertLeDecimal_3Call),
 }
 
 impl_assertions! {
-    |left, right, maxDelta| uint_assert_approx_eq_abs(*left, *right, *maxDelta),
+    |left, right, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
     (assertApproxEqAbs_0Call, assertApproxEqAbs_1Call),
 }
 
 impl_assertions! {
-    |left, right, maxDelta| int_assert_approx_eq_abs(*left, *right, *maxDelta),
+    |left, right, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
     (assertApproxEqAbs_2Call, assertApproxEqAbs_3Call),
 }
 
 impl_assertions! {
-    |left, right, decimals, maxDelta| uint_assert_approx_eq_abs(*left, *right, *maxDelta),
+    |left, right, decimals, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
     |e| e.format_with_decimals(decimals),
     (assertApproxEqAbsDecimal_0Call, assertApproxEqAbsDecimal_1Call),
 }
 
 impl_assertions! {
-    |left, right, decimals, maxDelta| int_assert_approx_eq_abs(*left, *right, *maxDelta),
+    |left, right, decimals, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
     |e| e.format_with_decimals(decimals),
     (assertApproxEqAbsDecimal_2Call, assertApproxEqAbsDecimal_3Call),
 }
 
 impl_assertions! {
-    |left, right, maxPercentDelta| uint_assert_approx_eq_rel(*left, *right, *maxPercentDelta),
+    |left, right, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
     (assertApproxEqRel_0Call, assertApproxEqRel_1Call),
 }
 
 impl_assertions! {
-    |left, right, maxPercentDelta| int_assert_approx_eq_rel(*left, *right, *maxPercentDelta),
+    |left, right, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
     (assertApproxEqRel_2Call, assertApproxEqRel_3Call),
 }
 
 impl_assertions! {
-    |left, right, decimals, maxPercentDelta| uint_assert_approx_eq_rel(*left, *right, *maxPercentDelta),
+    |left, right, decimals, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
     |e| e.format_with_decimals(decimals),
     (assertApproxEqRelDecimal_0Call, assertApproxEqRelDecimal_1Call),
 }
 
 impl_assertions! {
-    |left, right, decimals, maxPercentDelta| int_assert_approx_eq_rel(*left, *right, *maxPercentDelta),
+    |left, right, decimals, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
     |e| e.format_with_decimals(decimals),
     (assertApproxEqRelDecimal_2Call, assertApproxEqRelDecimal_3Call),
 }
@@ -491,63 +515,20 @@ const fn assert_false(condition: bool) -> Result<(), ()> {
     assert_true(!condition)
 }
 
-fn assert_eq<'a, T: PartialEq>(left: &'a T, right: &'a T) -> ComparisonResult<'a, T> {
-    if left == right {
-        Ok(())
-    } else {
-        Err(ComparisonAssertionError { kind: AssertionKind::Eq, left, right })
-    }
-}
-
-fn assert_not_eq<'a, T: PartialEq>(left: &'a T, right: &'a T) -> ComparisonResult<'a, T> {
-    if left == right {
-        Err(ComparisonAssertionError { kind: AssertionKind::Ne, left, right })
-    } else {
-        Ok(())
-    }
-}
-
-fn assert_gt<'a, T: PartialOrd>(left: &'a T, right: &'a T) -> ComparisonResult<'a, T> {
-    if left > right {
-        Ok(())
-    } else {
-        Err(ComparisonAssertionError { kind: AssertionKind::Gt, left, right })
-    }
-}
-
-fn assert_ge<'a, T: PartialOrd>(left: &'a T, right: &'a T) -> ComparisonResult<'a, T> {
-    if left >= right {
-        Ok(())
-    } else {
-        Err(ComparisonAssertionError { kind: AssertionKind::Ge, left, right })
-    }
-}
-
-fn assert_lt<'a, T: PartialOrd>(left: &'a T, right: &'a T) -> ComparisonResult<'a, T> {
-    if left < right {
-        Ok(())
-    } else {
-        Err(ComparisonAssertionError { kind: AssertionKind::Lt, left, right })
-    }
-}
-
-fn assert_le<'a, T: PartialOrd>(left: &'a T, right: &'a T) -> ComparisonResult<'a, T> {
-    if left <= right {
-        Ok(())
-    } else {
-        Err(ComparisonAssertionError { kind: AssertionKind::Le, left, right })
-    }
-}
-
-fn get_delta_int(left: I256, right: I256) -> U256 {
-    let (left_sign, left_abs) = left.into_sign_and_abs();
-    let (right_sign, right_abs) = right.into_sign_and_abs();
-
-    if left_sign == right_sign {
-        if left_abs > right_abs { left_abs - right_abs } else { right_abs - left_abs }
-    } else {
-        left_abs.wrapping_add(right_abs)
-    }
+fn assert_cmp<'a, T: PartialOrd>(
+    kind: AssertionKind,
+    left: &'a T,
+    right: &'a T,
+) -> ComparisonResult<'a, T> {
+    let holds = match kind {
+        AssertionKind::Eq => left == right,
+        AssertionKind::Ne => left != right,
+        AssertionKind::Gt => left > right,
+        AssertionKind::Ge => left >= right,
+        AssertionKind::Lt => left < right,
+        AssertionKind::Le => left <= right,
+    };
+    if holds { Ok(()) } else { Err(ComparisonAssertionError { kind, left, right }) }
 }
 
 /// Calculates the relative delta for an absolute difference.
@@ -559,12 +540,12 @@ fn calc_delta_full<T>(abs_diff: U256, right: U256) -> Result<U256, EqRelAssertio
     U256::checked_from_limbs_slice(delta.as_limbs()).ok_or(EqRelAssertionError::Overflow)
 }
 
-fn uint_assert_approx_eq_abs(
-    left: U256,
-    right: U256,
+fn assert_approx_eq_abs<T: AssertNum>(
+    left: T,
+    right: T,
     max_delta: U256,
-) -> Result<(), Box<EqAbsAssertionError<U256, U256>>> {
-    let delta = left.abs_diff(right);
+) -> Result<(), Box<EqAbsAssertionError<T, U256>>> {
+    let delta = left.delta(right);
 
     if delta <= max_delta {
         Ok(())
@@ -573,25 +554,11 @@ fn uint_assert_approx_eq_abs(
     }
 }
 
-fn int_assert_approx_eq_abs(
-    left: I256,
-    right: I256,
+fn assert_approx_eq_rel<T: AssertNum>(
+    left: T,
+    right: T,
     max_delta: U256,
-) -> Result<(), Box<EqAbsAssertionError<I256, U256>>> {
-    let delta = get_delta_int(left, right);
-
-    if delta <= max_delta {
-        Ok(())
-    } else {
-        Err(Box::new(EqAbsAssertionError { left, right, max_delta, real_delta: delta }))
-    }
-}
-
-fn uint_assert_approx_eq_rel(
-    left: U256,
-    right: U256,
-    max_delta: U256,
-) -> Result<(), EqRelAssertionError<U256>> {
+) -> Result<(), EqRelAssertionError<T>> {
     if right.is_zero() {
         if left.is_zero() {
             return Ok(());
@@ -604,38 +571,7 @@ fn uint_assert_approx_eq_rel(
         })));
     }
 
-    let delta = calc_delta_full::<U256>(left.abs_diff(right), right)?;
-
-    if delta <= max_delta {
-        Ok(())
-    } else {
-        Err(EqRelAssertionError::Failure(Box::new(EqRelAssertionFailure {
-            left,
-            right,
-            max_delta,
-            real_delta: EqRelDelta::Defined(delta),
-        })))
-    }
-}
-
-fn int_assert_approx_eq_rel(
-    left: I256,
-    right: I256,
-    max_delta: U256,
-) -> Result<(), EqRelAssertionError<I256>> {
-    if right.is_zero() {
-        if left.is_zero() {
-            return Ok(());
-        }
-        return Err(EqRelAssertionError::Failure(Box::new(EqRelAssertionFailure {
-            left,
-            right,
-            max_delta,
-            real_delta: EqRelDelta::Undefined,
-        })));
-    }
-
-    let delta = calc_delta_full::<I256>(get_delta_int(left, right), right.unsigned_abs())?;
+    let delta = calc_delta_full::<T>(left.delta(right), right.magnitude())?;
 
     if delta <= max_delta {
         Ok(())

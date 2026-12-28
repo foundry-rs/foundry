@@ -99,13 +99,21 @@ impl RpcOpts {
         let mut dict = self.common.dict();
         // `self.url(None)` already accounts for `flashbots` and the `ETH_RPC_URL` env var,
         // so a single insert here covers both.
-        if let Ok(Some(url)) = self.url(None) {
+        if let Ok(Some(url)) = self.url(None)
+            && (self.flashbots
+                || self.common.rpc_url.is_some()
+                || Config::option_outranks_env("eth_rpc_url", &url.to_string(), "ETH_RPC_URL"))
+        {
             dict.insert("eth_rpc_url".into(), url.into_owned().into());
         }
-        if let Ok(Some(jwt)) = self.jwt(None) {
-            dict.insert("eth_rpc_jwt".into(), jwt.into_owned().into());
+        if let Some(jwt) = &self.jwt_secret
+            && Config::option_outranks_env("eth_rpc_jwt", jwt, "ETH_RPC_JWT_SECRET")
+        {
+            dict.insert("eth_rpc_jwt".into(), jwt.clone().into());
         }
-        if let Some(headers) = &self.rpc_headers {
+        if let Some(headers) = &self.rpc_headers
+            && Config::option_outranks_env("eth_rpc_headers", &headers.join(","), "ETH_RPC_HEADERS")
+        {
             dict.insert("eth_rpc_headers".into(), headers.clone().into());
         }
         if self.curl {
@@ -168,11 +176,15 @@ impl EtherscanOpts {
 
     pub fn dict(&self) -> Dict {
         let mut dict = Dict::new();
-        if let Some(key) = self.key() {
+        if let Some(key) = self.key()
+            && Config::option_outranks_env("etherscan_api_key", &key, "ETHERSCAN_API_KEY")
+        {
             dict.insert("etherscan_api_key".into(), key.into());
         }
 
-        if let Some(chain) = self.chain {
+        if let Some(chain) = self.chain
+            && Config::option_outranks_env("chain_id", &chain, "CHAIN")
+        {
             dict.insert("chain_id".into(), chain.id().into());
         }
         dict
@@ -204,7 +216,9 @@ impl figment::Provider for EthereumOpts {
         let mut dict = self.etherscan.dict();
         dict.extend(self.rpc.dict());
 
-        if let Some(from) = self.wallet.from {
+        if let Some(from) = self.wallet.from
+            && Config::option_outranks_env("sender", &from, "ETH_FROM")
+        {
             dict.insert("sender".to_string(), from.to_string().into());
         }
 

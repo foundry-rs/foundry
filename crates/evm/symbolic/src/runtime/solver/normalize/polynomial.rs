@@ -13,24 +13,21 @@ pub(super) fn polynomial_identity(left: &SymExpr, right: &SymExpr) -> bool {
 }
 
 fn polynomial_normalization_can_help(expr: &SymExpr) -> bool {
+    let is_sum = |expr: &SymExpr| {
+        matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::Add | SymBinOp::Sub, ..))
+    };
+    let is_product = |expr: &SymExpr| {
+        matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::Mul, ..))
+            || matches!(
+                expr.kind(),
+                SymExprKind::BinOp(SymBinOp::Shl, _, shift)
+                    if shift.as_const().is_some_and(|shift| shift < U256::from(256))
+            )
+    };
     let crosses_sum_product_boundary = match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
-            matches!(left.kind(), SymExprKind::BinOp(SymBinOp::Add | SymBinOp::Sub, ..))
-                || matches!(right.kind(), SymExprKind::BinOp(SymBinOp::Add | SymBinOp::Sub, ..))
-        }
+        SymExprKind::BinOp(SymBinOp::Mul, left, right) => is_sum(left) || is_sum(right),
         SymExprKind::BinOp(SymBinOp::Add | SymBinOp::Sub, left, right) => {
-            matches!(left.kind(), SymExprKind::BinOp(SymBinOp::Mul, ..))
-                || matches!(right.kind(), SymExprKind::BinOp(SymBinOp::Mul, ..))
-                || matches!(
-                    left.kind(),
-                    SymExprKind::BinOp(SymBinOp::Shl, _, shift)
-                        if shift.as_const().is_some_and(|shift| shift < U256::from(256))
-                )
-                || matches!(
-                    right.kind(),
-                    SymExprKind::BinOp(SymBinOp::Shl, _, shift)
-                        if shift.as_const().is_some_and(|shift| shift < U256::from(256))
-                )
+            is_product(left) || is_product(right)
         }
         _ => false,
     };
@@ -122,34 +119,34 @@ impl Polynomial {
             return None;
         }
         *remaining -= 1;
-        let polynomial =
-            (|| match expr.kind() {
-                SymExprKind::Const(value) => Some(Self::constant(*value)),
-                SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                    Self::from_expr_cached(left, polynomials, remaining)?
-                        .add(Self::from_expr_cached(right, polynomials, remaining)?)
+        let polynomial = (|| match expr.kind() {
+            SymExprKind::Const(value) => Some(Self::constant(*value)),
+            SymExprKind::BinOp(
+                op @ (SymBinOp::Add | SymBinOp::Sub | SymBinOp::Mul),
+                left,
+                right,
+            ) => {
+                let left = Self::from_expr_cached(left, polynomials, remaining)?;
+                let right = Self::from_expr_cached(right, polynomials, remaining)?;
+                match op {
+                    SymBinOp::Add => left.add_scaled(right, U256::ONE),
+                    SymBinOp::Sub => left.add_scaled(right, U256::MAX),
+                    _ => left.mul(right),
                 }
-                SymExprKind::BinOp(SymBinOp::Sub, left, right) => {
-                    Self::from_expr_cached(left, polynomials, remaining)?
-                        .sub(Self::from_expr_cached(right, polynomials, remaining)?)
-                }
-                SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
-                    Self::from_expr_cached(left, polynomials, remaining)?
-                        .mul(Self::from_expr_cached(right, polynomials, remaining)?)
-                }
-                SymExprKind::BinOp(SymBinOp::Shl, value, shift)
-                    if let Some(shift) = shift.as_const()
-                        && shift < U256::from(256) =>
-                {
-                    let coefficient = U256::ONE << usize::try_from(shift).ok()?;
-                    Self::from_expr_cached(value, polynomials, remaining)?
-                        .mul(Self::constant(coefficient))
-                }
-                _ => {
-                    let terms = HashMap::from_iter([(vec![expr.clone()], U256::ONE)]);
-                    Some(Self { terms })
-                }
-            })();
+            }
+            SymExprKind::BinOp(SymBinOp::Shl, value, shift)
+                if let Some(shift) = shift.as_const()
+                    && shift < U256::from(256) =>
+            {
+                let coefficient = U256::ONE << usize::try_from(shift).ok()?;
+                Self::from_expr_cached(value, polynomials, remaining)?
+                    .mul(Self::constant(coefficient))
+            }
+            _ => {
+                let terms = HashMap::from_iter([(vec![expr.clone()], U256::ONE)]);
+                Some(Self { terms })
+            }
+        })();
         polynomials.insert(expr.clone(), polynomial.clone());
         polynomial
     }
@@ -162,19 +159,10 @@ impl Polynomial {
         Self { terms }
     }
 
-    fn add(mut self, right: Self) -> Option<Self> {
+    /// Adds `scale * right`, where a `scale` of `MAX` is `-1` in the word ring.
+    fn add_scaled(mut self, right: Self, scale: U256) -> Option<Self> {
         for (monomial, coefficient) in right.terms {
-            self.add_term(monomial, coefficient);
-            if self.terms.len() > MAX_POLYNOMIAL_TERMS {
-                return None;
-            }
-        }
-        Some(self)
-    }
-
-    fn sub(mut self, right: Self) -> Option<Self> {
-        for (monomial, coefficient) in right.terms {
-            self.add_term(monomial, U256::ZERO.wrapping_sub(coefficient));
+            self.add_term(monomial, coefficient.wrapping_mul(scale));
             if self.terms.len() > MAX_POLYNOMIAL_TERMS {
                 return None;
             }

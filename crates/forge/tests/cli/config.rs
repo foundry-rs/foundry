@@ -93,6 +93,7 @@ prompt_timeout = 120
 sender = "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38"
 tx_origin = "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38"
 initial_balance = "0xffffffffffffffffffffffff"
+deny_tempo_native_value = false
 block_number = 1
 fork_state_by_number = false
 gas_limit = 1073741824
@@ -286,7 +287,7 @@ frontier_limit = 256
 solver = "z3"
 integer_encoding = "auto"
 timeout = 30
-max_depth = 10000
+max_depth = 100000
 max_paths = 1024
 invariant_depth = 10
 exploration_order = "bfs"
@@ -449,6 +450,7 @@ fn can_extract_config_values(prj: _, cmd: _) {
         sender: address!("00a329c0648769A73afAc7F9381D08FB43dBEA72"),
         tx_origin: address!("00a329c0648769A73afAc7F9F81E08FB43dBEA72"),
         initial_balance: U256::from(0xffffffffffffffffffffffffu128),
+        deny_tempo_native_value: true,
         block_number: U256::from(10),
         fork_block_number: Some(200),
         fork_state_by_number: true,
@@ -777,6 +779,47 @@ fn eth_rpc_url_env_does_not_set_fork_url(prj: _) {
         config.eth_rpc_url, None,
         "bare ETH_RPC_URL must not propagate to forge config (regression #14538)"
     );
+}
+
+#[forgetest]
+fn flags_override_environment_variables(prj: _, cmd: _) {
+    fs::write(prj.root().join(Config::FILE_NAME), "[profile.default]\n[profile.ci]\n").unwrap();
+    let mut config = |args: &[&str]| {
+        cmd.forge_fuse().args(["config", "--json"]).args(args);
+        cmd.env("FOUNDRY_ETH_RPC_URL", "http://127.0.0.1:1");
+        cmd.env("FOUNDRY_ETH_RPC_TIMEOUT", "1");
+        cmd.env("FOUNDRY_HARDFORK", "tempo:T14");
+        cmd.env("FOUNDRY_OPTIMIZER_RUNS", "1");
+        cmd.env("FOUNDRY_OUT", "env");
+        // `--rpc-timeout` reads this one, which ranks below `FOUNDRY_ETH_RPC_TIMEOUT`.
+        cmd.env("ETH_RPC_TIMEOUT", "3");
+        let output = cmd.assert_success();
+        let config: Config = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        (
+            config.eth_rpc_url.unwrap(),
+            config.eth_rpc_timeout.unwrap(),
+            config.hardfork.map(String::from).unwrap(),
+            config.optimizer_runs.unwrap(),
+            config.out,
+        )
+    };
+    for profile in ["default", "ci"] {
+        let args = ["--profile", profile];
+        assert_eq!(
+            config(&args),
+            ("http://127.0.0.1:1".into(), 1, "tempo:T14".into(), 1, "env".into())
+        );
+        let args = [
+            &args[..],
+            &["--rpc-url", "http://127.0.0.1:2", "--rpc-timeout", "2"],
+            &["--hardfork", "tempo:T12", "--optimizer-runs", "2", "--out", "flag"],
+        ]
+        .concat();
+        assert_eq!(
+            config(&args),
+            ("http://127.0.0.1:2".into(), 2, "tempo:T12".into(), 2, "flag".into())
+        );
+    }
 }
 
 // checks that we can set various config values
@@ -2504,7 +2547,7 @@ fn test_default_config(prj: _, cmd: _) {
     "solver": "z3",
     "integer_encoding": "auto",
     "timeout": 30,
-    "max_depth": 10000,
+    "max_depth": 100000,
     "max_paths": 1024,
     "invariant_depth": 10,
     "exploration_order": "bfs",
@@ -2552,6 +2595,7 @@ fn test_default_config(prj: _, cmd: _) {
   "sender": "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38",
   "tx_origin": "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38",
   "initial_balance": "0xffffffffffffffffffffffff",
+  "deny_tempo_native_value": false,
   "block_number": 1,
   "fork_block_number": null,
   "fork_state_by_number": false,
@@ -3166,7 +3210,10 @@ contract Core is Test {
 import {Test} from "./utils/Test.sol";
 
 contract Withdraw is Test {
-    function testWithdraw() public { vm.snapshotValue("Core", "withdraw", 3); }
+    function testWithdraw() public {
+        vm.skip(vm.envOr("SKIP_WITHDRAW", false));
+        vm.snapshotValue("Core", "withdraw", 3);
+    }
 }
 "#,
     );
@@ -3208,6 +3255,7 @@ test = "test/unit"
         (&[], Some(("FOUNDRY_TEST", "test/unit"))),
         (&[], Some(("DAPP_TEST", "test/unit"))),
         (&[], Some(("DAPP_TEST_TEST", "test/unit"))),
+        (&[], Some(("SKIP_WITHDRAW", "true"))),
     ] {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
         let cmd = cmd.forge_fuse().arg("test").args(args);
@@ -3285,6 +3333,35 @@ test = "test/integration"
   "unit": "1"
 }"#]]
     );
+}
+
+#[forgetest]
+fn test_gas_snapshot_conflict_across_tests(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Snapshots.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+contract Snapshots is Test {
+    function testA() public { vm.snapshotValue("Core", "deposit", 2); }
+    function testZ() public { vm.snapshotValue("Core", "deposit", 1); }
+}
+"#,
+    );
+    let error = "Error: conflicting gas snapshot [Core][deposit] across tests: 2 and 1\n";
+    cmd.args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"]).assert_success();
+    cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(error);
+    assert!(!prj.root().join("snapshots/Core.json").exists());
+
+    let baseline = r#"{"deposit":"1"}"#;
+    let path = prj.create_file("snapshots/Core.json", baseline);
+    for emit in ["--gas-snapshot-emit=true", "--gas-snapshot-emit=false"] {
+        cmd.forge_fuse()
+            .args(["test", "--gas-snapshot-check=true", emit])
+            .assert_failure()
+            .stderr_eq(error);
+        assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    }
 }
 
 #[forgetest]
@@ -3690,8 +3767,8 @@ fn test_fail_fast_config(prj: _, cmd: _) {
     }
 
     prj.update_config(|config| {
-        // Set large timeout for fuzzed tests so test campaign won't stop if fail fast not passed.
-        config.fuzz.timeout = Some(3600);
+        // Do not limit the runs of the fuzz test, so that only fail fast can stop it.
+        config.fuzz.runs = u32::MAX;
     });
     prj.add_test(
         "AnotherCounterTest.sol",

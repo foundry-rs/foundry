@@ -5,6 +5,7 @@ use foundry_evm_core::evm::FoundryEvmNetwork;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, VecDeque},
+    slice,
 };
 
 /// Mocked call data.
@@ -53,61 +54,28 @@ impl Cheatcode for clearMockedCallsCall {
 impl Cheatcode for mockCall_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, data, returnData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(&mut ccx.state.core.mocked_calls, callee, data, None, returnData, false);
-        Ok(Default::default())
+        mock(ccx, callee, data, None, slice::from_ref(returnData), false)
     }
 }
 
 impl Cheatcode for mockCall_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, msgValue, data, returnData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(
-            &mut ccx.state.core.mocked_calls,
-            callee,
-            data,
-            Some(msgValue),
-            returnData,
-            false,
-        );
-        Ok(Default::default())
+        mock(ccx, callee, data, Some(msgValue), slice::from_ref(returnData), false)
     }
 }
 
 impl Cheatcode for mockCall_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, data, returnData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(
-            &mut ccx.state.core.mocked_calls,
-            callee,
-            &Bytes::from(*data),
-            None,
-            returnData,
-            false,
-        );
-        Ok(Default::default())
+        mock(ccx, callee, &Bytes::from(*data), None, slice::from_ref(returnData), false)
     }
 }
 
 impl Cheatcode for mockCall_3Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, msgValue, data, returnData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(
-            &mut ccx.state.core.mocked_calls,
-            callee,
-            &Bytes::from(*data),
-            Some(msgValue),
-            returnData,
-            false,
-        );
-        Ok(Default::default())
+        mock(ccx, callee, &Bytes::from(*data), Some(msgValue), slice::from_ref(returnData), false)
     }
 }
 
@@ -115,10 +83,10 @@ impl Cheatcode for mockCall_4Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, data, returnData, injectCode } = self;
         if *injectCode {
-            let _ = make_acc_non_empty(callee, ccx)?;
+            make_acc_non_empty(callee, ccx)?;
         }
-
-        mock_call(&mut ccx.state.core.mocked_calls, callee, data, None, returnData, false);
+        let returns = slice::from_ref(returnData);
+        mock_calls(&mut ccx.state.core.mocked_calls, callee, data, None, returns, false);
         Ok(Default::default())
     }
 }
@@ -126,81 +94,42 @@ impl Cheatcode for mockCall_4Call {
 impl Cheatcode for mockCalls_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, data, returnData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_calls(&mut ccx.state.core.mocked_calls, callee, data, None, returnData, false);
-        Ok(Default::default())
+        mock(ccx, callee, data, None, returnData, false)
     }
 }
 
 impl Cheatcode for mockCalls_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, msgValue, data, returnData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_calls(
-            &mut ccx.state.core.mocked_calls,
-            callee,
-            data,
-            Some(msgValue),
-            returnData,
-            false,
-        );
-        Ok(Default::default())
+        mock(ccx, callee, data, Some(msgValue), returnData, false)
     }
 }
 
 impl Cheatcode for mockCallRevert_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, data, revertData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(&mut ccx.state.core.mocked_calls, callee, data, None, revertData, true);
-        Ok(Default::default())
+        mock(ccx, callee, data, None, slice::from_ref(revertData), true)
     }
 }
 
 impl Cheatcode for mockCallRevert_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, msgValue, data, revertData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(&mut ccx.state.core.mocked_calls, callee, data, Some(msgValue), revertData, true);
-        Ok(Default::default())
+        mock(ccx, callee, data, Some(msgValue), slice::from_ref(revertData), true)
     }
 }
 
 impl Cheatcode for mockCallRevert_2Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, data, revertData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(
-            &mut ccx.state.core.mocked_calls,
-            callee,
-            &Bytes::from(*data),
-            None,
-            revertData,
-            true,
-        );
-        Ok(Default::default())
+        mock(ccx, callee, &Bytes::from(*data), None, slice::from_ref(revertData), true)
     }
 }
 
 impl Cheatcode for mockCallRevert_3Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { callee, msgValue, data, revertData } = self;
-        let _ = make_acc_non_empty(callee, ccx)?;
-
-        mock_call(
-            &mut ccx.state.core.mocked_calls,
-            callee,
-            &Bytes::from(*data),
-            Some(msgValue),
-            revertData,
-            true,
-        );
-        Ok(Default::default())
+        mock(ccx, callee, &Bytes::from(*data), Some(msgValue), slice::from_ref(revertData), true)
     }
 }
 
@@ -213,15 +142,19 @@ impl Cheatcode for mockFunctionCall {
     }
 }
 
-fn mock_call(
-    mocks: &mut HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
+/// Makes `callee` non-empty and mocks its calls matching `cdata` and `value` to return `rdata`,
+/// or revert with it if `reverts`.
+fn mock<FEN: FoundryEvmNetwork>(
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
     callee: &Address,
     cdata: &Bytes,
     value: Option<&U256>,
-    rdata: &Bytes,
+    rdata: &[Bytes],
     reverts: bool,
-) {
-    mock_calls(mocks, callee, cdata, value, std::slice::from_ref(rdata), reverts)
+) -> Result {
+    make_acc_non_empty(callee, ccx)?;
+    mock_calls(&mut ccx.state.core.mocked_calls, callee, cdata, value, rdata, reverts);
+    Ok(Default::default())
 }
 
 fn mock_calls(
@@ -243,14 +176,13 @@ fn mock_calls(
 fn make_acc_non_empty<FEN: FoundryEvmNetwork>(
     callee: &Address,
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
-) -> Result {
+) -> Result<()> {
     let mut account = ccx.evm.state_mut().account(callee)?;
     account.warm();
     if account.load_code()?.is_empty() {
         account.set_code_slow(Bytecode::new_raw(Bytes::from_static(&[0u8])));
     }
-
-    Ok(Default::default())
+    Ok(())
 }
 
 /// Finds the return data queue of the mock matching a call.

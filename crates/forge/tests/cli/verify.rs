@@ -16,7 +16,7 @@ use axum::{
 use forge_script_sequence::ScriptSequence;
 use foundry_cli::utils::parse_json;
 use foundry_common::retry::Retry;
-use foundry_compilers::PathStyle;
+use foundry_compilers::{PathStyle, artifacts::BytecodeHash};
 use foundry_evm::traces::CallKind;
 use foundry_test_utils::{
     forgetest,
@@ -1425,4 +1425,122 @@ chain 2222: Not all (0 / 1) contracts were verified!
     assert_eq!(*submissions.lock().unwrap(), ["src/Contracts.sol:Alpha", "src/Contracts.sol:Beta"]);
     assert_eq!(transactions1.lock().unwrap().len(), 1);
     assert_eq!(transactions2.lock().unwrap().len(), 1);
+}
+
+// Finding the contract by its deployed code reuses the build cache.
+#[forgetest_init]
+async fn verify_by_address_reuses_build_cache(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let pk = hex::encode(handle.dev_wallets().next().unwrap().credential().to_bytes());
+    cmd.arg("build").assert_success();
+
+    let create = cmd
+        .forge_fuse()
+        .args(["create", "src/Counter.sol:Counter", "--broadcast", "--json", "--rpc-url"])
+        .args([rpc.as_str(), "--private-key", pk.as_str()])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let create = serde_json::from_str::<serde_json::Value>(&create).unwrap();
+    let address = create["deployedTo"].as_str().unwrap();
+    let counter = address.to_string();
+
+    let input = cmd
+        .forge_fuse()
+        .args(["verify-contract", address, "--show-standard-json-input", "--rpc-url"])
+        .arg(rpc.as_str())
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let input = serde_json::from_str::<serde_json::Value>(input.trim()).unwrap();
+    let sources = input["sources"].as_object().unwrap().keys().collect::<Vec<_>>();
+    assert_eq!(sources, ["src/Counter.sol"]);
+
+    cmd.forge_fuse().arg("build").assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+"#]]);
+
+    // Dynamic test linking rewrites a test contract that deploys another, so it is found natively,
+    // even though a source copy matches it apart from metadata.
+    prj.add_source(
+        "CounterFactoryCopy.sol",
+        r#"
+import {Counter} from "./Counter.sol";
+
+contract CounterFactoryCopy {
+    function make() external returns (Counter) {
+        return new Counter();
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "CounterFactory.t.sol",
+        r#"
+import {Counter} from "../src/Counter.sol";
+
+contract CounterFactory {
+    function make() external returns (Counter) {
+        return new Counter();
+    }
+}
+"#,
+    );
+    let create = cmd
+        .forge_fuse()
+        .args(["create", "test/CounterFactory.t.sol:CounterFactory", "--broadcast", "--json"])
+        .args(["--rpc-url", rpc.as_str(), "--private-key", pk.as_str()])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let create = serde_json::from_str::<serde_json::Value>(&create).unwrap();
+    let address = create["deployedTo"].as_str().unwrap();
+    let input = cmd
+        .forge_fuse()
+        .args(["verify-contract", address, "--show-standard-json-input", "--rpc-url"])
+        .arg(rpc.as_str())
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let input = serde_json::from_str::<serde_json::Value>(input.trim()).unwrap();
+    let mut sources = input["sources"].as_object().unwrap().keys().collect::<Vec<_>>();
+    sources.sort();
+    assert_eq!(sources, ["src/Counter.sol", "test/CounterFactory.t.sol"]);
+
+    // A native build's cache is kept with `--no-dynamic-test-linking`.
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success();
+    cmd.forge_fuse()
+        .args(["verify-contract", &counter, "--show-standard-json-input", "--rpc-url"])
+        .args([rpc.as_str(), "--no-dynamic-test-linking"])
+        .assert_success();
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success().stdout_eq(str![
+        [r#"
+No files changed, compilation skipped
+
+"#]
+    ]);
+
+    // Without a metadata hash, the source copy and the test factory match exactly, so the lookup
+    // stays ambiguous instead of picking the copy that dynamic linking leaves unchanged.
+    prj.update_config(|config| config.bytecode_hash = BytecodeHash::None);
+    let create = cmd
+        .forge_fuse()
+        .args(["create", "test/CounterFactory.t.sol:CounterFactory", "--broadcast", "--json"])
+        .args(["--rpc-url", rpc.as_str(), "--private-key", pk.as_str()])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let create = serde_json::from_str::<serde_json::Value>(&create).unwrap();
+    let address = create["deployedTo"].as_str().unwrap();
+    cmd.forge_fuse()
+        .args(["verify-contract", address, "--show-standard-json-input", "--rpc-url"])
+        .arg(rpc.as_str())
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Multiple local contracts match the deployed bytecode exactly. Specify the contract as <path>:<contract>
+
+"#]]);
 }

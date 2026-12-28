@@ -66,7 +66,7 @@ pub use foundry_fork_db::{
     AccountFetchPolicy, BlockchainDb, ForkBlock, ForkBlockEnv, SharedBackend,
     cache::BlockchainDbMeta,
 };
-use std::{collections::BTreeMap, mem, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, mem, ops::RangeInclusive, sync::Arc, time::Instant};
 
 mod diagnostic;
 pub use diagnostic::RevertDiagnostic;
@@ -370,11 +370,19 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         &mut self.lifecycle.active_mut().env
     }
 
-    /// Sets the spec of the active context, keeping Foundry's execution policy.
+    /// Sets the spec of the active context, keeping Foundry's execution policy. An active fork gets
+    /// the state its network gives the spec, such as the zone contracts of a later Tempo hardfork.
     pub fn set_spec_id(&mut self, spec: impl Into<SpecFor<FEN>>) -> &mut Self {
-        let env = self.evm_env();
-        *self.evm_env_mut() = self.lifecycle.factory().env_with_spec(env, spec.into());
+        let env = self.lifecycle.factory().env_with_spec(self.evm_env(), spec.into());
+        self.lifecycle.set_context_env(self.lifecycle.forks().active(), env);
         self
+    }
+
+    /// Reapplies the state the active fork's network gives its spec, such as after replacing
+    /// accounts with the ones the remote holds.
+    pub fn upgrade_fork(&mut self) {
+        let active = self.lifecycle.forks().active();
+        self.lifecycle.upgrade_fork(active);
     }
 
     // ---- Executions ----
@@ -417,6 +425,12 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         warmth: Vec<(Option<U256>, AddressMap<HashSet<U256>>)>,
     ) {
         self.lifecycle.restore_persistent_warmth(warmth);
+    }
+
+    /// Adds what the transaction around an isolated call loaded before the call, see
+    /// [`ExecutionLifecycle::record_loaded`].
+    pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
+        self.lifecycle.record_loaded(loaded);
     }
 
     /// Executes `tx` over the active context with `inspector` and accepts its state.
@@ -476,6 +490,34 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Returns a block hash of the active context.
     pub fn block_hash(&self, number: U256) -> DbResult<B256> {
         self.lifecycle.accepted_db().get_block_hash(&number)
+    }
+
+    /// Returns whether the active context's accepted state has the values that every account and
+    /// storage slot in `loaded`, a transaction's detached state, had when the transaction started.
+    ///
+    /// Ignores changed nonces that make no difference to a transaction that creates no contracts,
+    /// since every isolated call increments the nonce of its caller.
+    ///
+    /// Returns `false` if a value cannot be read.
+    pub fn has_original_values(&self, loaded: &PendingState) -> bool {
+        // Not the nonces of an empty account or one that can run out of them.
+        const ORDINARY_NONCES: RangeInclusive<u64> = 1..=u64::MAX / 2;
+
+        let mut db = self.lifecycle.accepted_db();
+        loaded.account_changes().all(|account| {
+            let Ok(mut info) = db.get_account(&account.address) else { return false };
+            if let (Some(info), Some(original)) = (&mut info, account.original)
+                && ORDINARY_NONCES.contains(&info.nonce)
+                && ORDINARY_NONCES.contains(&original.nonce)
+            {
+                info.nonce = original.nonce;
+            }
+            info.as_ref() == account.original
+                && account.storage.slots.iter().all(|(slot, loaded)| {
+                    db.get_storage(&account.address, slot)
+                        .is_ok_and(|value| value == loaded.value.original)
+                })
+        })
     }
 
     /// Inserts account info into the active context's accepted state.
@@ -790,11 +832,10 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             return Ok(());
         }
         let running = evm_env(evm);
-        let factory = self.lifecycle.factory().clone();
-        let context = self.lifecycle.forks_mut().context_mut(Some(id)).expect("fork exists");
-        let mut env = factory.env_with_spec(context.env, running.spec);
+        let context = self.lifecycle.forks().context(Some(id)).expect("fork exists");
+        let mut env = self.lifecycle.factory().env_with_spec(context.env, running.spec);
         env.set_feature(EvmFeatures::FEE_CHARGE, running.version.feature(EvmFeatures::FEE_CHARGE));
-        context.env = env;
+        self.lifecycle.set_context_env(Some(id), env);
         self.lifecycle.select_fork(evm, Some(id), phase)
     }
 
@@ -819,7 +860,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         } else {
             None
         };
-        let db = ForkDb::new(backend, remote.context().source_chain_id);
+        let db = ForkDb::new(backend, remote.context().source_chain_id, remote.hardfork());
         self.roll_lifecycle_fork(evm, id, db, env, None, phase)?;
         let block = Some(remote.number());
         self.set_fork_info(
@@ -1274,7 +1315,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
 
     // ---- Snapshots ----
 
-    /// Captures the running context and every fork, and returns the snapshot ID.
+    /// Captures the running context and returns the snapshot ID.
     pub fn snapshot_state(&mut self, evm: &mut FoundryEvmFor<'_, FEN>) -> U256 {
         let id = self.lifecycle.snapshot(evm);
         trace!(target: "backend", "Created new snapshot {}", id);
@@ -1353,7 +1394,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         let ForkResult { id, backend, fork: remote } = resolved;
         let cursor =
             if track { Some(self.block_end_cursor(&backend, &remote, &env)?) } else { None };
-        let db = ForkDb::new(backend, remote.context().source_chain_id);
+        let db = ForkDb::new(backend, remote.context().source_chain_id, remote.hardfork());
         let info = ForkInfo {
             id,
             url,
@@ -1536,7 +1577,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             .roll_fork_exact_with_bal(info.id.clone(), target.fork_block, target.mined)?;
         let source_chain_id = remote.context().source_chain_id;
         let env = self.fork_env(&options.evm_opts, &remote, &target.block, spec);
-        let db = ForkDb::new(backend, source_chain_id);
+        let db = ForkDb::new(backend, source_chain_id, remote.hardfork());
         let mut cursor = None;
         let replayed = target.mined && target.index.is_some_and(|index| index > 0);
         let cache = if target.mined {

@@ -1,5 +1,8 @@
 use crate::{
-    cmd::test::{CampaignArgs, FilterArgs, FuzzMinimizeReplaySession, ShowmapDomainArg, TestArgs},
+    cmd::test::{
+        CampaignArgs, FilterArgs, FuzzMinimizeReplaySession, ShowmapDomainArg, TempoTestArgs,
+        TestArgs,
+    },
     multi_runner::{
         FuzzMinimizeEdgeIndices, FuzzMinimizeMode, FuzzMinimizeObservation, ShowmapConfig,
     },
@@ -108,6 +111,9 @@ pub struct FuzzRunArgs {
 
     #[command(flatten)]
     pub(crate) campaign: CampaignArgs,
+
+    #[command(flatten)]
+    pub(crate) tempo: TempoTestArgs,
 
     #[command(flatten)]
     pub(crate) evm: EvmArgs,
