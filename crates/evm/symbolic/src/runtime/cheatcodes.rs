@@ -973,8 +973,7 @@ pub(crate) fn sign_hash_words(
 ) -> Result<Vec<SymExpr>, SymbolicError> {
     let reason = if compact { "symbolic vm.signCompact" } else { "symbolic vm.sign" };
     let signer = private_key_signer(private_key)?;
-    let sig = signer
-        .sign_hash_sync(&B256::from(digest))
+    let sig = sign_message(signer.to_bytes(), B256::from(digest))
         .map_err(|_| SymbolicError::Unsupported(reason))?;
     let words = if compact {
         sig.as_erc2098().as_chunks::<32>().0.iter().map(|word| U256::from_be_bytes(*word)).collect()

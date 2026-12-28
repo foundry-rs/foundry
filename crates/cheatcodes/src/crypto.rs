@@ -1,9 +1,10 @@
 //! Implementations of [`Crypto`](spec::Group::Crypto) Cheatcodes.
 
 use crate::{Cheatcode, CheatcodesCore, Error, Result, Vm::*};
+use alloy_consensus::crypto::secp256k1::sign_message;
 use alloy_dyn_abi::TypedData;
 use alloy_primitives::{Address, B256, U256, keccak256, map::HashMap};
-use alloy_signer::{Signer, SignerSync};
+use alloy_signer::{Error as SignerError, Signer};
 use alloy_signer_local::{
     MnemonicBuilder, PrivateKeySigner,
     coins_bip39::{
@@ -497,7 +498,8 @@ fn sign_cached(
 
 fn sign_hash(wallet: &PrivateKeySigner, digest: &B256) -> Result<alloy_primitives::Signature> {
     // The `ecrecover` precompile does not use EIP-155. No chain ID is needed.
-    let sig = wallet.sign_hash_sync(digest)?;
+    // `sign_message` uses libsecp256k1, which signs faster than the wallet itself.
+    let sig = sign_message(wallet.to_bytes(), *digest).map_err(SignerError::other)?;
     debug_assert_eq!(sig.recover_address_from_prehash(digest)?, wallet.address());
     Ok(sig)
 }

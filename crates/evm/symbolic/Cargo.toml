@@ -22,12 +22,12 @@ foundry-evm.workspace = true
 
 evm2.workspace = true
 
+alloy-consensus = { workspace = true, features = ["k256"] }
 alloy-dyn-abi.workspace = true
 alloy-json-abi.workspace = true
 alloy-network.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
 alloy-sol-types.workspace = true
-alloy-signer.workspace = true
 alloy-signer-local = { workspace = true, features = ["mnemonic"] }
 
 base64.workspace = true

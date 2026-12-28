@@ -2,6 +2,7 @@
 
 #![warn(unused_crate_dependencies)]
 
+use alloy_consensus::crypto::secp256k1::sign_message;
 use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
@@ -9,7 +10,6 @@ use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, U256, U512, address, hex, keccak256,
     map::{HashMap, HashSet, IndexMap, IndexSet},
 };
-use alloy_signer::SignerSync;
 use alloy_signer_local::{
     PrivateKeySigner,
     coins_bip39::{English, Wordlist},
