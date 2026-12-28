@@ -872,7 +872,7 @@ impl Cheatcode for etchCall {
         if *target == HISTORY_STORAGE_ADDRESS
             && !is_forked
             && bytecode.hash_slow() != keccak256(&HISTORY_STORAGE_CODE)
-            && state.account(target)?.code_hash() == keccak256(&HISTORY_STORAGE_CODE)
+            && has_eip2935_history(state)?
         {
             clear_eip2935_history_storage(state, features)?;
         }
@@ -992,9 +992,9 @@ impl Cheatcode for accessListCall {
         let Self { access } = self;
         let access_list = access
             .iter()
-            .map(|item| {
-                let keys = item.storageKeys.iter().map(|key| B256::from(*key)).collect_vec();
-                alloy_rpc_types::AccessListItem { address: item.target, storage_keys: keys }
+            .map(|item| alloy_rpc_types::AccessListItem {
+                address: item.target,
+                storage_keys: item.storageKeys.clone(),
             })
             .collect_vec();
         state.access_list = Some(alloy_rpc_types::AccessList::from(access_list));
@@ -1277,16 +1277,14 @@ impl Cheatcode for getStorageSlotsCall {
             if let Ok(value) =
                 warm_storage_slot(ccx.evm.state_mut(), target, slot).map(|s| s.current())
             {
-                let value_bytes = value.to_be_bytes::<32>();
-                let length_byte = value_bytes[31];
                 // Check if it's a long bytes/string (LSB is 1)
-                if length_byte & 1 == 1 {
+                if is_long_string(value) {
                     // Calculate data slots for long bytes/string
                     let length: U256 = value >> 1;
                     let length = usize::try_from(length)
                         .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
                     let num_data_slots = length.div_ceil(32);
-                    let data_start = Into::<U256>::into(keccak256(B256::from(slot).0));
+                    let data_start = solidity_dynamic_data_slot(slot);
 
                     for i in 0..num_data_slots {
                         slots.push(data_start + U256::from(i));
@@ -2206,17 +2204,14 @@ pub(crate) fn append_storage_access(
         } else {
             let depth = last.first().unwrap().depth;
             let last_record = last.last_mut().unwrap();
-            if last_record.kind as u8 == crate::Vm::AccountAccessKind::Resume as u8
+            if matches!(last_record.kind, crate::Vm::AccountAccessKind::Resume)
                 && last_record.depth == depth
             {
                 last_record.storageAccesses.push(storage_access);
             } else {
                 let entry = last.first().unwrap();
                 let resume_record = crate::Vm::AccountAccess {
-                    chainInfo: crate::Vm::ChainInfo {
-                        forkId: entry.chainInfo.forkId,
-                        chainId: entry.chainInfo.chainId,
-                    },
+                    chainInfo: entry.chainInfo.clone(),
                     accessor: entry.accessor,
                     account: entry.account,
                     kind: crate::Vm::AccountAccessKind::Resume,
