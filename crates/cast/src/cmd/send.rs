@@ -874,7 +874,7 @@ where
         tx.set_fee_token(fee_token);
         tx.reset_gas_limit();
         let gas_limit =
-            tx::estimate_gas_limit(provider, tx.clone(), gas_estimate_multiplier, true).await?;
+            tx::estimate_gas_limit(provider, tx.clone(), gas_estimate_multiplier).await?;
         tx.set_gas_limit(gas_limit);
         guard = Some(RelayFeeTokenGuard::new(fee_token));
         estimated_again = true;

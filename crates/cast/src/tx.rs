@@ -1051,17 +1051,16 @@ where
 }
 
 /// Estimates the gas limit of `request` the way [`CastTxBuilder`] fills it, for a transaction a
-/// Tempo fee payer signs afterwards when `sponsored`.
+/// Tempo fee payer signs afterwards.
 pub(crate) async fn estimate_gas_limit<N: Network, P: Provider<N>>(
     provider: &P,
     request: N::TransactionRequest,
     multiplier: Option<u64>,
-    sponsored: bool,
 ) -> Result<u64>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
-    TxBuilderInner::<N, P>::estimate_gas(provider, request, multiplier, sponsored, None).await
+    TxBuilderInner::<N, P>::estimate_gas(provider, request, multiplier, true, None).await
 }
 
 /// Custom errors decoded by this process, by revert data, so a later decoding finds them even when
