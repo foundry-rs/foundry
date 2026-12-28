@@ -1883,10 +1883,11 @@ fi
         "{res}"
     );
 
-    // 5. Opt-in: after the leader builds a 2-win lead on fast `unsat` queries and then stalls so
-    // the second solver overtakes it twice with rescue `unsat`, `overtaken` decays the leader's
-    // stale wins and promotes the second solver to slot #1 by query 5 so the leader is not
-    // launched again.
+    // 5. Opt-in: the leader wins query 1 fast (<100ms, positive speed bonus) and stalls on query 2
+    // so the rescue solver overtakes it after 120ms (zero speed bonus, score 8000). Without
+    // `overtaken` decay the leader's faster query-1 win (>8000) deterministically keeps it in slot
+    // #1 on query 3; with `overtaken` decay its decayed score (<=7700) drops below 8000 so the
+    // rescue solver moves to slot #1 for queries 3..5 and the leader is not launched again.
     let leader_count = prj.root().join("leader-wins-then-stalls.count");
     let leader_wins_then_stalls = write_script(
         "leader-wins-then-stalls.sh",
@@ -1896,7 +1897,7 @@ if [ "$1" = "--version" ]; then exit 0; fi
 printf 'x\n' >> "{count}"
 n=$(wc -l < "{count}" | tr -d ' ')
 cat >/dev/null
-if [ "$n" -gt 2 ]; then
+if [ "$n" -gt 1 ]; then
     exec sleep 10
 fi
 printf 'unsat\n'
@@ -1904,9 +1905,26 @@ printf 'unsat\n'
             count = leader_count.display()
         ),
     );
+    let rescue_count = prj.root().join("rescue-unsat.count");
+    let rescue_unsat = write_script(
+        "rescue-unsat.sh",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+printf 'x\n' >> "{count}"
+n=$(wc -l < "{count}" | tr -d ' ')
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+    sleep 0.12
+fi
+printf 'unsat\n'
+"#,
+            count = rescue_count.display()
+        ),
+    );
     prj.update_config(|config| {
         config.symbolic.solver_portfolio =
-            vec![leader_wins_then_stalls.display().to_string(), fast_unsat.display().to_string()];
+            vec![leader_wins_then_stalls.display().to_string(), rescue_unsat.display().to_string()];
         config.symbolic.solver_portfolio_first_unsat = true;
         config.symbolic.timeout = Some(10);
     });
@@ -1930,7 +1948,7 @@ printf 'unsat\n'
     assert_eq!(smt_queries, 5, "expected 5 SMT queries, got {res}");
     let launches = std::fs::read_to_string(&leader_count).unwrap().lines().count();
     assert_eq!(
-        launches, 4,
-        "expected leader to be demoted after 2 overtakes despite 2 earlier wins, launched {launches} times across {smt_queries} queries"
+        launches, 2,
+        "expected leader to be demoted after 1 overtake despite faster query-1 win, launched {launches} times across {smt_queries} queries"
     );
 }
