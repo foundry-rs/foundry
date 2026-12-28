@@ -1,7 +1,8 @@
 //! User-visible state snapshots.
 
 use super::{
-    AcceptedView, BackingDb, EvmEnv, ForkInfo, Parked, PersistentWrite, SendableExt, StoredExt,
+    AcceptedView, BackingDb, EvmEnv, ForkInfo, Parked, PersistentWrite, RunningView, SendableExt,
+    StoredExt,
 };
 use alloy_primitives::U256;
 use evm2::{
@@ -26,6 +27,7 @@ pub struct CapturedState {
 impl CapturedState {
     /// Copies `state`, which must not read another running transaction's state in place.
     pub(super) fn new(state: &State<'_>) -> Self {
+        debug_assert!(RunningView::of(state.initial()).is_none());
         Self { state: state.snapshot(), accepted: AcceptedView::cache_of(state.initial()).cloned() }
     }
 

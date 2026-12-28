@@ -244,7 +244,7 @@ fn lifecycle() {
 
 /// A lifecycle over `db` and the transaction and environment of an isolated call in it.
 fn isolation_setup(
-    db: InMemoryDB,
+    db: impl BackingDb,
 ) -> (ExecutionLifecycle<EthEvmFactory>, Recovered<TxFor<EthEvmNetwork>>, EvmEnvFor<EthEvmNetwork>)
 {
     let factory = EthEvmFactory::default();
@@ -260,7 +260,7 @@ fn isolation_setup(
 fn isolated_calls_read_the_running_state_in_place() {
     let [committed_code, new_code] = [bytes!("6001600055"), bytes!("6002600055")];
     let caller = Address::with_last_byte(0xCA);
-    let accounts: [_; 15] = array::from_fn(|i| Address::with_last_byte(i as u8 + 1));
+    let accounts: [_; 17] = array::from_fn(|i| Address::with_last_byte(i as u8 + 1));
     let [
         loaded,
         changed,
@@ -269,6 +269,8 @@ fn isolated_calls_read_the_running_state_in_place() {
         resumed,
         wiped,
         unloaded,
+        refreshed,
+        evicted,
         new,
         funded,
         known,
@@ -278,14 +280,14 @@ fn isolated_calls_read_the_running_state_in_place() {
         gone,
         _unknown,
     ] = accounts;
-    let existing = &accounts[..7];
+    let existing = &accounts[..9];
     let keys = [0u64, 1, 2, 3].map(U256::from);
     let mut db = db_with(&[(caller, ETHER)], 0);
     for address in existing {
         db.insert_account_info(address, AccountInfo::default().with_balance(U256::ONE));
     }
     // The remote of a fork can hold storage of an account that it holds as empty.
-    for address in &accounts[..14] {
+    for address in &accounts[..16] {
         db.insert_account_storage(address, &keys[3], &U256::from(40));
     }
     let (mut lifecycle, tx, env) = isolation_setup(db);
@@ -329,6 +331,17 @@ fn isolated_calls_read_the_running_state_in_place() {
     account.set_nonce(3);
     account.set_code_slow(Bytecode::new_raw(new_code.clone()));
     drop(account);
+    // `vm.rpc` refreshes the accepted account, which stays in place if the running transaction then
+    // sets the account back to what it started with.
+    let mut account = state.account(&refreshed).unwrap();
+    account.set_balance(U256::from(2));
+    account.set_balance(U256::ONE);
+    drop(account);
+    let accounts_mut = &mut state.overlay_db_mut().cache.accounts;
+    accounts_mut.get_mut(&refreshed).unwrap().as_mut().unwrap().balance = U256::from(2);
+    // The running transaction can hold accounts that its database does not cache.
+    state.account(&evicted).unwrap();
+    state.overlay_db_mut().cache.accounts.remove(&evicted);
     // A creation discards the storage the account held before.
     create(state, &created);
     state.storage_slot(&created, keys[0]).unwrap();
@@ -388,6 +401,8 @@ fn isolated_calls_read_the_running_state_in_place() {
             [10, 20, 0, 40],
             [10, 0, 32, 0],
             [10, 20, 0, 40],
+            [10, 20, 0, 40],
+            [10, 20, 0, 40],
             [12, 0, 0, 0],
             [0, 0, 0, 40],
             [0, 0, 0, 40],
@@ -399,6 +414,7 @@ fn isolated_calls_read_the_running_state_in_place() {
         ],
     );
     assert_eq!([&expected[1].1, &expected[6].1], [&Some(new_code), &Some(committed_code)]);
+    assert_eq!(expected[7].0.as_ref().unwrap().balance, U256::from(2));
     drop(isolated);
 
     // The running transaction does not cache what the isolated call read.
@@ -413,6 +429,49 @@ fn isolated_calls_read_the_running_state_in_place() {
     assert_eq!(read(&mut isolated), expected);
     drop(isolated);
     assert_eq!(read(&mut lifecycle.nested_evm(&mut evm, &tx, Some(env), None)), expected);
+}
+
+/// An isolated call does not read the storage that the creation of an account discarded, which a
+/// fork would request from the remote.
+#[test]
+fn isolated_calls_read_no_discarded_storage() {
+    /// A database that must never be asked for storage.
+    #[derive(Clone)]
+    struct NoStorageDb(InMemoryDB);
+
+    impl DynDatabase for NoStorageDb {
+        fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+            self.0.get_account(address)
+        }
+
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode> {
+            self.0.get_code_by_hash(code_hash)
+        }
+
+        fn get_storage(&mut self, address: &Address, key: &U256) -> DbResult<U256> {
+            unreachable!("fetched slot {key} of {address}")
+        }
+
+        fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
+            self.0.get_block_hash(number)
+        }
+    }
+
+    impl FoundryDatabase for NoStorageDb {}
+
+    let [caller, created] = [0xCA, 0xCB].map(Address::with_last_byte);
+    let db = NoStorageDb(db_with(&[(caller, ETHER), (created, 1)], 0));
+    let (lifecycle, tx, env) = isolation_setup(db);
+    let mut evm = lifecycle.create_evm();
+    let features = evm.version().features;
+    let state = evm.state_mut();
+    assert!(state.create_account(&caller, &created, &U256::ZERO, features).unwrap().is_ok());
+    assert!(state.storage_slot(&created, U256::ZERO).unwrap().current().is_zero());
+
+    let mut isolated = lifecycle.isolated_evm(&mut evm, &tx, env);
+    assert!(RunningView::of(isolated.database()).is_some());
+    let slot = isolated.state_mut().storage_slot_untracked(&created, &U256::ZERO).unwrap();
+    assert!(slot.is_zero());
 }
 
 /// An isolated call runs on a copy of a running state that it cannot read in place.

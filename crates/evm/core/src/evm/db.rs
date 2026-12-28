@@ -613,12 +613,28 @@ impl<'a, 'db> RunningView<'a, 'db> {
 
 impl DynDatabase for RunningView<'_, '_> {
     fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
-        let cached = self.state.overlay_db().cache.accounts.contains_key(address);
-        let account = self.state.account_info_untracked(address);
-        if !cached {
-            self.state.overlay_db_mut().cache.accounts.remove(address);
+        let cached = self.state.overlay_db().cache.accounts.get(address).cloned();
+        let running = self.state.account_info_untracked(address)?;
+        // Reading an account that the running transaction did not load caches it.
+        let unloaded = cached.is_none()
+            && self.state.overlay_db_mut().cache.accounts.remove(address).is_some();
+        if unloaded || cached.as_ref() == Some(&running) {
+            return Ok(running);
         }
-        account
+        // Committing writes the accounts that changed. It leaves the accepted info of the others in
+        // place, which differs from the loaded one if `vm.rpc` refreshed it before the running
+        // transaction set the account back to what it started with.
+        let account = self.state.account(address)?;
+        if account.get() != account.original() {
+            return Ok(running);
+        }
+        drop(account);
+        let overlay = self.state.overlay_db_mut();
+        let accepted = overlay.get_account(address);
+        if cached.is_none() {
+            overlay.cache.accounts.remove(address);
+        }
+        accepted
     }
 
     fn get_code_by_hash(&mut self, hash: &B256) -> DbResult<Bytecode> {
@@ -636,16 +652,15 @@ impl DynDatabase for RunningView<'_, '_> {
             if storage.is_wiped() || storage.into_slot(*key)?.get().is_changed() {
                 return Ok(current);
             }
-            // It leaves the accepted value of other slots in place, unless it drops the storage
-            // that the account held before the running transaction created it. The loaded value
-            // differs from the accepted one if the slot was first read during a creation of its
-            // account that was reverted since.
-            let accepted =
-                self.uncached(address, key, |state| state.read_committed_storage(address, key))?;
-            if !accepted.is_zero() && self.discards_storage(address)? {
+            // It drops the storage that the account held before the running transaction created it,
+            // which must not be read: a fork would request it from the remote.
+            if self.discards_storage(address)? {
                 return Ok(Word::ZERO);
             }
-            accepted
+            // It leaves the accepted value of other slots in place. The loaded value differs from
+            // the accepted one if the slot was first read during a creation of its account that was
+            // reverted since.
+            self.uncached(address, key, |state| state.read_committed_storage(address, key))?
         } else {
             self.uncached(address, key, |state| state.storage_slot_untracked(address, key))?
         };
