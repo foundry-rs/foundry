@@ -16,6 +16,7 @@ use alloy_primitives::{
     },
 };
 use analysis::SourceAnalysis;
+use evm2::interpreter::{op, opcode::OpCode};
 use eyre::Result;
 use foundry_compilers::artifacts::sourcemap::SourceMap;
 use semver::Version;
@@ -183,7 +184,7 @@ impl CoverageReport {
             self.analyses.get_mut(&contract_id.build_id).map(SourceAnalysis::all_items_mut);
         if let Some(anchors) = self.anchors.get(contract_id) {
             let anchors = if is_deployed_code { &anchors.1 } else { &anchors.0 };
-            for (anchor, hits) in anchors.hits(hit_map) {
+            for (anchor, hits) in anchors.hits(&hit_map.instruction_hits()) {
                 items
                     .as_deref_mut()
                     .and_then(|items| items.get_mut(anchor.item_id as usize))
@@ -216,7 +217,7 @@ impl CoverageReport {
         let anchors = if is_deployed_code { &anchors.1 } else { &anchors.0 };
 
         let mut hits_by_item = BTreeMap::<u32, u32>::new();
-        for (anchor, hits) in anchors.hits(hit_map) {
+        for (anchor, hits) in anchors.hits(&hit_map.instruction_hits()) {
             *hits_by_item.entry(anchor.item_id).or_default() += hits.get();
         }
         if let Some(anchors) = self.execution_anchors.get(contract_id) {
@@ -349,13 +350,33 @@ impl CallHits {
     }
 }
 
+/// Returns whether no instruction follows `opcode` in its basic block.
+const fn ends_block(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        op::STOP | op::JUMP | op::JUMPI | op::RETURN | op::REVERT | op::INVALID | op::SELFDESTRUCT
+    )
+}
+
+/// Returns the program counter of the instruction after the `opcode` at `pc`.
+const fn next_pc(pc: usize, opcode: u8) -> usize {
+    pc + 1 + OpCode::new_or_unknown(opcode).immediate_size() as usize
+}
+
 /// Hit data for an address.
 ///
-/// Contains low-level data about hit counters for the instructions in the bytecode of a contract.
+/// Counts how often each basic block of a contract's bytecode ran. A block starts at the first
+/// instruction of the code, at a `JUMPDEST`, or after a `JUMPI`, and runs up to the instruction
+/// that ends it or to the next `JUMPDEST`. [`Self::instruction_hits`] derives the
+/// hits of the instructions.
 #[derive(Clone, Debug)]
 pub struct HitMap {
-    hits: FxHashMap<u32, u32>,
-    /// Hits by program counter, not yet flushed into `hits`.
+    /// Hits of each block, by the program counter of its first instruction.
+    blocks: FxHashMap<u32, u32>,
+    /// How often a frame stopped inside a block, by the program counter of the first instruction
+    /// that did not run.
+    stops: FxHashMap<u32, u32>,
+    /// Hits by program counter, not yet flushed into `blocks`.
     pending: Vec<u32>,
     /// Program counters hit in `pending`.
     pcs: Vec<u32>,
@@ -372,7 +393,8 @@ impl HitMap {
     pub fn new(bytecode: Bytes) -> Self {
         Self {
             bytecode,
-            hits: Default::default(),
+            blocks: Default::default(),
+            stops: Default::default(),
             pending: Vec::new(),
             pcs: Vec::new(),
             creations: 0,
@@ -388,25 +410,38 @@ impl HitMap {
         &self.bytecode
     }
 
-    /// Returns the number of hits for the given program counter.
-    #[inline]
-    pub fn get(&self, pc: u32) -> Option<NonZeroU32> {
-        NonZeroU32::new(self.hits.get(&pc).copied().unwrap_or(0))
+    /// Returns the hits of each instruction of the recorded blocks.
+    pub fn instruction_hits(&self) -> InstructionHits {
+        let mut instructions = InstructionHits(vec![0; self.bytecode.len()]);
+        for (&start, &hits) in &self.blocks {
+            let (mut pc, mut hits) = (start as usize, hits);
+            loop {
+                hits = hits.saturating_sub(self.stops.get(&(pc as u32)).copied().unwrap_or(0));
+                if hits == 0 {
+                    break;
+                }
+                instructions.add(pc, hits);
+                // Running past the end of the code executes an implicit `STOP`.
+                let opcode = self.bytecode.get(pc).copied().unwrap_or(op::STOP);
+                if ends_block(opcode) {
+                    break;
+                }
+                pc = next_pc(pc, opcode);
+                if self.is_jumpdest(pc) {
+                    break;
+                }
+            }
+        }
+        instructions
     }
 
-    /// Increase the hit counter by 1 for the given program counter.
-    #[inline]
-    pub fn hit(&mut self, pc: u32) {
-        self.hits(pc, 1)
-    }
-
-    /// Increase the hit counter by `hits` for the given program counter.
+    /// Increase the hit counter by `hits` for the block at the given program counter.
     #[inline]
     pub fn hits(&mut self, pc: u32, hits: u32) {
-        *self.hits.entry(pc).or_default() += hits;
+        *self.blocks.entry(pc).or_default() += hits;
     }
 
-    /// Records a hit, visible after [`Self::flush`].
+    /// Records a hit of the block at `pc`, visible after [`Self::flush`].
     ///
     /// Saturates, so a counter never returns to zero and adds its PC to `pcs` again.
     #[inline]
@@ -421,6 +456,30 @@ impl HitMap {
         }
     }
 
+    /// Records a hit of the block at `pc`, which was entered without a jump.
+    ///
+    /// Does nothing at a `JUMPDEST`, which is recorded when it runs.
+    #[inline]
+    pub(crate) fn record_entry(&mut self, pc: usize) {
+        if !self.is_jumpdest(pc) {
+            self.record(pc);
+        }
+    }
+
+    /// Records that a frame stopped before the instruction at `pc`, but ran the one before it.
+    ///
+    /// Does nothing at a `JUMPDEST`, where the block of the instruction before it ends anyway.
+    pub(crate) fn stop_before(&mut self, pc: usize) {
+        if !self.is_jumpdest(pc) {
+            *self.stops.entry(pc as u32).or_default() += 1;
+        }
+    }
+
+    #[inline]
+    fn is_jumpdest(&self, pc: usize) -> bool {
+        self.bytecode.get(pc) == Some(&op::JUMPDEST)
+    }
+
     /// Grows `pending` to include `pc`.
     #[cold]
     #[inline(never)]
@@ -429,7 +488,7 @@ impl HitMap {
         self.record(pc);
     }
 
-    /// Moves the recorded hits into `hits`.
+    /// Moves the recorded hits into `blocks`.
     pub(crate) fn flush(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         let pcs = std::mem::take(&mut self.pcs);
@@ -452,25 +511,22 @@ impl HitMap {
         self.creations += 1;
     }
 
-    /// Reserve space for additional hits.
-    #[inline]
-    pub fn reserve(&mut self, additional: usize) {
-        self.hits.reserve(additional);
-    }
-
     /// Reserves space for `incoming` program counters, most of which are usually present.
     ///
     /// Reserving space for all of them doubles the capacity of a map that already has them. A
     /// coverage run keeps one map per contract for each test, so the spare capacity adds up.
     fn reserve_new(&mut self, incoming: usize) {
-        self.reserve(incoming.saturating_sub(self.len()));
+        self.blocks.reserve(incoming.saturating_sub(self.blocks.len()));
     }
 
     /// Merge another hitmap into this, assuming the bytecode is consistent
     pub fn merge(&mut self, other: &Self) {
-        self.reserve_new(other.len());
-        for (pc, hits) in other.iter() {
+        self.reserve_new(other.blocks.len());
+        for (&pc, &hits) in &other.blocks {
             self.hits(pc, hits);
+        }
+        for (&pc, &stops) in &other.stops {
+            *self.stops.entry(pc).or_default() += stops;
         }
         self.creations += other.creations;
         self.empty_calls.merge(other.empty_calls);
@@ -479,23 +535,33 @@ impl HitMap {
             self.selector_calls.entry(selector).or_default().merge(hits);
         }
     }
+}
 
-    /// Returns an iterator over all the program counters and their hit counts.
+/// The number of times each instruction of a bytecode ran, by program counter.
+///
+/// Created by [`HitMap::instruction_hits`].
+#[derive(Clone, Debug)]
+pub struct InstructionHits(Vec<u32>);
+
+impl InstructionHits {
+    /// Returns the number of hits for the given program counter.
+    #[inline]
+    pub fn get(&self, pc: u32) -> Option<NonZeroU32> {
+        self.0.get(pc as usize).copied().and_then(NonZeroU32::new)
+    }
+
+    /// Returns an iterator over all the program counters hit and their hit counts.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.hits.iter().map(|(&pc, &hits)| (pc, hits))
+        (0..).zip(self.0.iter().copied()).filter(|&(_, hits)| hits != 0)
     }
 
-    /// Returns the number of program counters hit in the hitmap.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.hits.len()
-    }
-
-    /// Returns `true` if the hitmap is empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.hits.is_empty()
+    fn add(&mut self, pc: usize, hits: u32) {
+        // The implicit `STOP` is past the end of the code.
+        if pc >= self.0.len() {
+            self.0.resize(pc + 1, 0);
+        }
+        self.0[pc] += hits;
     }
 }
 
@@ -547,9 +613,9 @@ pub struct ItemAnchors {
 impl ItemAnchors {
     fn hits<'a>(
         &'a self,
-        hit_map: &'a HitMap,
+        hits: &'a InstructionHits,
     ) -> impl Iterator<Item = (&'a ItemAnchor, NonZeroU32)> {
-        let get = |pc| hit_map.get(pc).map_or(0, NonZeroU32::get);
+        let get = |pc| hits.get(pc).map_or(0, NonZeroU32::get);
         self.anchors.iter().enumerate().filter_map(move |(index, anchor)| {
             let entries = self.entries.get(&index).map_or(0u32, |jumps| {
                 jumps.iter().fold(0u32, |sum, &(jump, conditional)| {
@@ -991,7 +1057,10 @@ mod tests {
             hit_map.hits(10, 2);
             hit_map.hits(11, 2);
 
-            let hits = anchors.hits(&hit_map).map(|(_, hits)| hits.get()).collect::<Vec<_>>();
+            let hits = anchors
+                .hits(&hit_map.instruction_hits())
+                .map(|(_, hits)| hits.get())
+                .collect::<Vec<_>>();
             let expected = if taken_hits == 0 { vec![5] } else { vec![5, taken_hits] };
             assert_eq!(hits, expected);
         }
@@ -1019,7 +1088,10 @@ mod tests {
         // The conditional jump runs 3 times and jumps twice.
         hit_map.hits(40, 3);
         hit_map.hits(41, 1);
-        let hits = anchors.hits(&hit_map).map(|(_, hits)| hits.get()).collect::<Vec<_>>();
+        let hits = anchors
+            .hits(&hit_map.instruction_hits())
+            .map(|(_, hits)| hits.get())
+            .collect::<Vec<_>>();
         assert_eq!(hits, [2, 3]);
     }
 
@@ -1031,9 +1103,9 @@ mod tests {
         };
         assert_eq!(anchors.jumps.capacity(), 0);
         let mut hit_map = HitMap::new(Bytes::new());
-        assert_eq!(anchors.hits(&hit_map).count(), 0);
+        assert_eq!(anchors.hits(&hit_map.instruction_hits()).count(), 0);
         hit_map.hits(20, 3);
-        assert_eq!(anchors.hits(&hit_map).next().unwrap().1.get(), 3);
+        assert_eq!(anchors.hits(&hit_map.instruction_hits()).next().unwrap().1.get(), 3);
     }
 
     #[test]
@@ -1044,6 +1116,6 @@ mod tests {
         hit_map.record(0);
         hit_map.record(0);
         hit_map.flush();
-        assert_eq!(hit_map.iter().collect::<Vec<_>>(), [(0, u32::MAX)]);
+        assert_eq!(hit_map.instruction_hits().iter().collect::<Vec<_>>(), [(0, u32::MAX)]);
     }
 }
