@@ -2,7 +2,8 @@ use alloy_primitives::Address;
 use clap::Parser;
 use eyre::{Result, eyre};
 use foundry_common::tempo::{
-    EnsureAccessKeyConfig, decode_key_authorization, ensure_access_key, tempo_accounts_store,
+    EnsureAccessKeyConfig, PATH_USD_ADDRESS, decode_key_authorization, ensure_access_key,
+    tempo_accounts_store,
 };
 use foundry_wallets::{error::PrivateKeyError, utils::create_local_signer};
 use std::{convert::Infallible, fmt, str::FromStr};
@@ -34,7 +35,8 @@ pub enum TempoSubcommand {
     ///
     /// Generates a local access key and prints a code to confirm on Tempo ID's
     /// device page, where you approve the key with your passkey. The key may
-    /// spend up to 10 pathUSD and expires after 30 days. It is saved to
+    /// spend up to 10 pathUSD, and up to 10 of `--token` when it names another
+    /// stablecoin, and expires after 30 days. It is saved to
     /// `~/.foundry/tempo/store.json` (`$TEMPO_HOME/foundry/store.json` when
     /// `TEMPO_HOME` is set). Also runs automatically on a 402 from a Tempo RPC
     /// when no local key is configured.
@@ -48,6 +50,10 @@ pub enum TempoSubcommand {
         /// Print the device page's URL to stderr instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
+
+        /// Stablecoin that the key pays with, beside the pathUSD that pays its fees.
+        #[arg(long, value_name = "ADDRESS", default_value_t = PATH_USD_ADDRESS)]
+        token: Address,
     },
 
     /// Import a signed secp256k1 access key into Foundry's Tempo Accounts store.
@@ -74,8 +80,8 @@ impl TempoSubcommand {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Zone(args) => args.run().await,
-            Self::Login { chain_id, no_browser } => {
-                let mut cfg = EnsureAccessKeyConfig::from_env(chain_id);
+            Self::Login { chain_id, no_browser, token } => {
+                let mut cfg = EnsureAccessKeyConfig::from_env(chain_id).with_token(token);
                 cfg.no_browser |= no_browser;
                 let outcome = ensure_access_key(cfg).await?;
                 let _ = foundry_common::sh_status!(
