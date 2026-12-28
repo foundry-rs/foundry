@@ -568,6 +568,8 @@ fn to_fixed_point(cmd: _) {
     cmd.cast_fuse().args(["to-fixed-point", "0", "-10"]).assert_success().stdout_eq("-10.\n");
     cmd.cast_fuse().args(["to-fixed-point", "1", "-10"]).assert_success().stdout_eq("-1.0\n");
     cmd.cast_fuse().args(["to-fixed-point", "2", "-10"]).assert_success().stdout_eq("-0.10\n");
+    cmd.cast_fuse().args(["to-fixed-point", "2", "-0"]).assert_success().stdout_eq("0.00\n");
+    cmd.cast_fuse().args(["to-fixed-point", "2", "-0x0"]).assert_success().stdout_eq("0.00\n");
 }
 
 #[casttest]
