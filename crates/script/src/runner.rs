@@ -18,7 +18,7 @@ use foundry_evm::{
     opts::EvmOpts,
     traces::{TraceKind, Traces},
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 /// Drives script execution
 #[derive(Debug)]
@@ -296,7 +296,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
                 exit_reason,
                 success,
                 gas_used,
-                labeled_addresses,
+                labeled_addresses: Arc::unwrap_or_clone(labeled_addresses),
                 debug_bytecodes: self.maybe_debug_bytecodes(debug_bytecodes),
                 transactions,
                 logs,
@@ -524,7 +524,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
                     vec![(TraceKind::Execution, traces)]
                 })
                 .unwrap_or_default(),
-            labeled_addresses: labels,
+            labeled_addresses: Arc::unwrap_or_clone(labels),
             transactions,
             exit_reason,
             address: None,

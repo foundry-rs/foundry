@@ -407,6 +407,47 @@ Ran 1 test for test/WipedStorage.t.sol:WipedStorageTest
 "#]]);
 }
 
+// Whether an isolated call takes a snapshot does not change what it reads from an account that the
+// test sets back to what it started with after `vm.rpc` changed it.
+#[forgetest_init]
+async fn isolated_calls_read_refreshed_accounts(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    prj.update_config(|config| config.isolate = true);
+    prj.add_test(
+        "RefreshedAccount.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract RefreshedAccountTest is Test {
+    address constant ACCOUNT = address(0x1234);
+
+    function test_refreshed_account() public {
+        vm.rpc("anvil_setBalance", string.concat("[\"", vm.toString(ACCOUNT), "\", \"0x1\"]"));
+        assertEq(ACCOUNT.balance, 1);
+        vm.rpc("anvil_setBalance", string.concat("[\"", vm.toString(ACCOUNT), "\", \"0x2\"]"));
+        vm.deal(ACCOUNT, 1);
+        assertEq(this.readBalance(false), this.readBalance(true));
+        assertEq(this.readBalance(true), this.readBalance(false));
+    }
+
+    function readBalance(bool snapshot) external returns (uint256) {
+        if (snapshot) vm.snapshotState();
+        return ACCOUNT.balance;
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--fork-url", &handle.http_endpoint()]).assert_success().stdout_eq(str![[
+        r#"
+...
+Ran 1 test for test/RefreshedAccount.t.sol:RefreshedAccountTest
+[PASS] test_refreshed_account() ([GAS])
+...
+"#
+    ]]);
+}
+
 // https://github.com/foundry-rs/foundry/issues/3189
 #[forgetest_init]
 fn issue_3189(prj: _, cmd: _) {

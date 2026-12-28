@@ -188,7 +188,9 @@ jobs:
           cache-bin: false
           # Each lockfile change adds artifacts to the restored archive, so start over every week.
           prefix-key: v1-rust-${{ needs.matrices.outputs.cache-week }}
-          # All cases build the same artifacts, and `external` usually finishes first.
+          # All cases build the same artifacts, and `external` usually finishes first. If it fails,
+          # the next run saves them. `cache-on-failure` would also save what a failed build leaves
+          # behind, and an archive is never replaced under the same key.
           save-if: ${{ contains(matrix.name, 'external') }}
           workspaces: . -> ${{ steps.windows-target.outputs.cache-target || 'target' }}
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
