@@ -867,7 +867,7 @@ fn validate_private_key<C: ecdsa::PrimeCurve>(private_key: &U256) -> Result<()> 
     Ok(())
 }
 
-fn parse_private_key(private_key: &U256) -> Result<SigningKey> {
+pub(super) fn parse_private_key(private_key: &U256) -> Result<SigningKey> {
     validate_private_key::<k256::Secp256k1>(private_key)?;
     Ok(SigningKey::from_bytes((&private_key.to_be_bytes()).into())?)
 }
@@ -918,7 +918,8 @@ fn verify_ed25519(signature: &[u8], namespace: &[u8], message: &[u8], public_key
     Ok(valid.abi_encode())
 }
 
-pub(super) fn parse_wallet(private_key: &U256) -> Result<PrivateKeySigner> {
+/// Returns the signer of `private_key`, which the thread remembers.
+fn parse_wallet(private_key: &U256) -> Result<PrivateKeySigner> {
     THREAD_SIGNERS.with_borrow_mut(|signers| {
         if let Some(signer) = signers.get(private_key) {
             return Ok(signer.clone());

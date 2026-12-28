@@ -1,6 +1,9 @@
 //! Implementations of [`Scripting`](spec::Group::Scripting) cheatcodes.
 
-use crate::{Cheatcode, CheatcodesCore, CheatsCtxt, Result, Vm::*, evm::touch_account};
+use crate::{
+    Cheatcode, CheatcodesCore, CheatsCtxt, Result, Vm::*, crypto::parse_private_key,
+    evm::touch_account,
+};
 use alloy_consensus::{SidecarBuilder, SimpleCoder};
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
@@ -399,7 +402,8 @@ fn broadcast_key<FEN: FoundryEvmNetwork>(
     private_key: &U256,
     single_call: bool,
 ) -> Result {
-    let wallet = super::crypto::parse_wallet(private_key)?;
+    // Not `parse_wallet`, which would keep the key of a real account until the thread ends.
+    let wallet = PrivateKeySigner::from(parse_private_key(private_key)?);
     broadcast(ccx, Some(&wallet.address()), single_call)?;
     ccx.state.core.wallets().add_local_signer(wallet);
     Ok(Default::default())
