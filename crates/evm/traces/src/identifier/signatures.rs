@@ -13,10 +13,14 @@ use foundry_config::Config;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::BufWriter,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::RwLock;
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 
 /// Cache for function, event and error signatures. Used by [`SignaturesIdentifier`].
 #[derive(Debug, Default, Deserialize)]
@@ -105,16 +109,66 @@ impl SignaturesCache {
     /// Saves the cache to a file.
     #[instrument(target = "evm::traces", name = "SignaturesCache::save", skip(self))]
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            warn!(target: "evm::traces", ?parent, %err, "failed to create cache");
-        }
-        if let Err(err) = fs::write_json_file(path, self) {
-            warn!(target: "evm::traces", %err, "failed to flush signature cache");
+        if let Err(err) = self.save_atomic(path) {
+            warn!(target: "evm::traces", ?path, %err, "failed to flush signature cache");
         } else {
             trace!(target: "evm::traces", "flushed signature cache")
         }
+    }
+
+    fn save_atomic(&self, path: &Path) -> Result<()> {
+        // Follow an existing symlink instead of replacing it with the cache.
+        let target = if path.is_symlink() {
+            if !path.try_exists()? {
+                // A dangling link has no previous cache to preserve.
+                return Ok(fs::write_json_file(path, self)?);
+            }
+            fs::canonicalize_path(path)?
+        } else {
+            path.to_owned()
+        };
+        let parent = target.parent().ok_or_else(|| eyre::eyre!("missing cache directory"))?;
+        fs::create_dir_all(parent)?;
+        let existing = target.metadata().ok();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".signatures");
+        #[cfg(unix)]
+        if existing.is_none() {
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let tmp = builder.tempfile_in(parent)?;
+        if let Some(metadata) = &existing {
+            eyre::ensure!(metadata.is_file(), "not a regular cache file");
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+        }
+        // Keep the previous cache readable until the entire replacement has been flushed.
+        let mut writer = BufWriter::new(tmp);
+        serde_json::to_writer(&mut writer, self)?;
+        let tmp = writer.into_inner()?;
+        if let Some(metadata) = existing {
+            let file = tmp.as_file();
+            #[cfg(unix)]
+            {
+                let current = file.metadata()?;
+                let same_owner = (current.uid(), current.gid()) == (metadata.uid(), metadata.gid());
+                let permissions = std::fs::Permissions::from_mode(metadata.mode() & 0o777);
+                // A shared cache may be writable even if we cannot reproduce its ownership or mode.
+                if (!same_owner
+                    && fchown(file, Some(metadata.uid()), Some(metadata.gid())).is_err())
+                    || file.set_permissions(permissions).is_err()
+                {
+                    return Ok(fs::write_json_file(&target, self)?);
+                }
+            }
+            #[cfg(not(unix))]
+            file.set_permissions(metadata.permissions())?;
+        }
+        // The cache cannot be replaced while another handle holds it open on Windows, so write
+        // it in place.
+        if tmp.persist(&target).is_err() {
+            fs::write_json_file(&target, self)?;
+        }
+        Ok(())
     }
 
     /// Updates the cache from an ABI.
@@ -454,6 +508,46 @@ mod tests {
         let identifier = SignaturesIdentifier::from_config(&config).unwrap();
 
         assert!(identifier.0.client.is_none());
+    }
+
+    #[test]
+    fn saving_preserves_in_flight_signature_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signatures");
+        let mut cache = SignaturesCache::default();
+        cache.save(&path);
+        // An open handle makes the second save write in place on Windows.
+        let reader = std::fs::File::open(&path).unwrap();
+
+        let selector = SelectorKind::Function(Selector::ZERO);
+        cache.insert(selector, "foo()".into());
+        cache.save(&path);
+
+        assert!(SignaturesCache::load(&path).contains_key(&selector));
+        if cfg!(unix) {
+            let previous: SignaturesCache = serde_json::from_reader(reader).unwrap();
+            assert!(!previous.contains_key(&selector));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_preserves_signature_cache_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signatures");
+        let file = std::fs::File::create(&path).unwrap();
+        // Keep group write access for containers that can change owners but cannot bypass modes.
+        file.set_permissions(std::fs::Permissions::from_mode(0o660)).unwrap();
+        // Exercise replacement of another user's cache when running as root.
+        if file.metadata().unwrap().uid() == 0 {
+            // A restricted container may lack permission to change owners.
+            let _ = fchown(&file, Some(1000), None);
+        }
+        let before = file.metadata().unwrap();
+        SignaturesCache::default().save_atomic(&path).unwrap();
+        let after = path.metadata().unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
     }
 
     #[test]
