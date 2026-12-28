@@ -292,15 +292,20 @@ impl TempoOpts {
         self.has_sponsor_submission() || self.sponsor_url.is_some() || self.print_sponsor_hash
     }
 
-    /// Rejects a Tempo sponsor for a `--browser` send, before any signer or wallet starts.
+    /// Rejects Tempo transaction options for a `--browser` send, before any signer or wallet
+    /// starts.
     ///
     /// A browser wallet signs a standard EVM transaction, which carries no fee payer signature,
-    /// so the sender would pay the fee instead of the sponsor.
-    pub fn ensure_browser_unsponsored(&self, browser: bool) -> Result<()> {
+    /// so the sender would pay the fee instead of the sponsor, and drops every other Tempo field.
+    pub fn ensure_browser_compatible(&self, browser: bool) -> Result<()> {
         eyre::ensure!(
             !browser || !self.has_sponsor_submission(),
             "--tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM \
              transactions, which a sponsor cannot pay for"
+        );
+        eyre::ensure!(
+            !browser || !self.is_tempo(),
+            foundry_common::tempo::BROWSER_TEMPO_OPTIONS_ERROR
         );
         Ok(())
     }

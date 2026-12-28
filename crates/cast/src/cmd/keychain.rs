@@ -3173,7 +3173,7 @@ pub(crate) async fn send_keychain_tx(
             "browser wallets cannot approve as a configurable account owner"
         );
         ensure_no_account_signer(&tx_opts.tempo, "--browser")?;
-        tx_opts.tempo.ensure_browser_unsponsored(true)?;
+        tx_opts.tempo.ensure_browser_compatible(true)?;
         resolve_keychain_root_signer(send_tx, expected_from, print_sponsor_hash).await?
     } else {
         // Only the account's owners can manage its keys.
