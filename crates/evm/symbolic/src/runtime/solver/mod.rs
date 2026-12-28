@@ -164,6 +164,10 @@ pub(crate) struct SmtLibSubprocessSolver {
     replayable_storage: SymbolicVars,
     normalization_cache: NormalizationCache,
     sat_cache: HashMap<Vec<SymBoolExpr>, bool>,
+    /// Unsat constraint sets indexed by one anchor conjunct (the one with the smallest bucket at
+    /// insertion time) so subset lookups only inspect sets sharing a conjunct with the query.
+    unsat_by_anchor: HashMap<SymBoolExpr, Vec<Vec<SymBoolExpr>>>,
+    unsat_index_entries: usize,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
     /// Joins the models of the constraint groups that the current call finds satisfiable.
     witness: SymbolicModel,
@@ -211,6 +215,8 @@ impl SmtLibSubprocessSolver {
             replayable_storage: SymbolicVars::default(),
             normalization_cache: NormalizationCache::default(),
             sat_cache: HashMap::default(),
+            unsat_by_anchor: HashMap::default(),
+            unsat_index_entries: 0,
             model_cache: HashMap::default(),
             witness: SymbolicModel::default(),
             hard_arith_fallback_misses: HashSet::default(),
@@ -260,6 +266,8 @@ impl SmtLibSubprocessSolver {
     pub(crate) fn clear_context_caches(&mut self) {
         self.normalization_cache.clear();
         self.sat_cache.clear();
+        self.unsat_by_anchor.clear();
+        self.unsat_index_entries = 0;
         self.model_cache.clear();
         self.hard_arith_fallback_misses.clear();
         self.skip_symbolic_len_axioms = false;
@@ -422,8 +430,8 @@ impl SmtLibSubprocessSolver {
             return Err(self.path_unsat());
         }
         if self.has_cached_unsat_subset(&cache_key) {
-            self.cache_sat_result(cache_key.clone(), false);
             self.model_cache.remove(&cache_key);
+            self.cache_unsat_superset(cache_key);
             trace!("model: normalized unsat subset cache hit");
             return Err(self.path_unsat());
         }
@@ -662,7 +670,7 @@ impl SmtLibSubprocessSolver {
         if self.has_cached_unsat_subset(&cache_key) {
             self.sat_cache_hits += 1;
             trace!("is_sat: normalized unsat subset cache hit");
-            self.cache_sat_result(cache_key, false);
+            self.cache_unsat_superset(cache_key);
             return Ok(BranchFeasibility::Unsat);
         }
         if defer_hard_arith_without_witness
@@ -678,7 +686,8 @@ impl SmtLibSubprocessSolver {
                 complement.push(condition.clone().not(cx));
                 let normalized_complement =
                     normalize_sat_constraints(cx, &complement, &mut self.normalization_cache);
-                self.has_cached_unsat_subset(&normalized_complement)
+                self.sat_cache.get(&normalized_complement) == Some(&false)
+                    || self.has_cached_unsat_subset(&normalized_complement)
             }
         {
             self.sat_cache_hits += 1;
@@ -732,7 +741,7 @@ impl SmtLibSubprocessSolver {
                         GroupSplitMode::None,
                     ) {
                         Ok(BranchFeasibility::Unsat) => {
-                            self.cache_sat_result(cache_key, false);
+                            self.cache_unsat_superset(cache_key);
                             return Ok(BranchFeasibility::Unsat);
                         }
                         Ok(BranchFeasibility::Sat) => {}
@@ -969,7 +978,7 @@ impl SmtLibSubprocessSolver {
                 child_split_mode,
             ) {
                 Ok(BranchFeasibility::Unsat) => {
-                    self.cache_sat_result(cache_key.to_vec(), false);
+                    self.cache_unsat_superset(cache_key.to_vec());
                     return Ok(BranchFeasibility::Unsat);
                 }
                 Ok(BranchFeasibility::NeedsSolver) if feasibility.is_ok() => {
@@ -1018,7 +1027,31 @@ impl SmtLibSubprocessSolver {
     }
 
     fn cache_sat_result(&mut self, key: Vec<SymBoolExpr>, result: bool) {
+        if !result && self.sat_cache.get(&key) != Some(&false) {
+            self.index_unsat_key(&key);
+        }
         cache_result(&mut self.sat_cache, key, result, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
+    }
+
+    /// Caches an exact `sat_cache` entry for a conjunction already known to have an unsat subset,
+    /// without re-indexing the redundant superset in `unsat_by_anchor`.
+    fn cache_unsat_superset(&mut self, key: Vec<SymBoolExpr>) {
+        cache_result(&mut self.sat_cache, key, false, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
+    }
+
+    fn index_unsat_key(&mut self, key: &[SymBoolExpr]) {
+        if self.unsat_index_entries >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            return;
+        }
+        let Some(anchor) = key
+            .iter()
+            .min_by_key(|expr| self.unsat_by_anchor.get(*expr).map_or(0, Vec::len))
+            .cloned()
+        else {
+            return;
+        };
+        self.unsat_by_anchor.entry(anchor).or_default().push(key.to_vec());
+        self.unsat_index_entries += 1;
     }
 
     fn cache_model_result(&mut self, key: Vec<SymBoolExpr>, model: SymbolicModel) {
@@ -1054,9 +1087,14 @@ impl SmtLibSubprocessSolver {
 
     /// Returns whether an already-proved unsat constraint set is a subset of `key`.
     fn has_cached_unsat_subset(&self, key: &[SymBoolExpr]) -> bool {
-        self.sat_cache
-            .iter()
-            .any(|(cached_key, result)| !*result && sorted_bool_exprs_are_subset(cached_key, key))
+        if self.unsat_by_anchor.is_empty() {
+            return false;
+        }
+        key.iter().any(|expr| {
+            self.unsat_by_anchor.get(expr).is_some_and(|entries| {
+                entries.iter().any(|cached_key| sorted_bool_exprs_are_subset(cached_key, key))
+            })
+        })
     }
 
     /// Sends already-normalized constraints with their hash congruence axioms to the configured
