@@ -423,6 +423,39 @@ impl SymbolicExecutor {
             .is_some_and(|value| value.is_zero())
     }
 
+    /// Forks the current step, which began at `start` and uses `parts` of the account at `word`, on
+    /// [`PathState::late_state_condition`]. Returns whether it forked.
+    pub(super) fn fork_on_late_state(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        start: &PathState,
+        worklist: &mut VecDeque<PathState>,
+        word: &SymExpr,
+        parts: &[AccountPart],
+    ) -> bool {
+        let Some(named) = start.late_state_condition(&mut self.cx, executor, word, parts) else {
+            return false;
+        };
+        self.fork_current_step_on_condition(start, worklist, named);
+        true
+    }
+
+    /// Like [`Self::fork_on_late_state`], but records the condition for the split on which the
+    /// current cheatcode call forks. Returns whether it did.
+    pub(super) fn record_late_state_split(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        word: &SymExpr,
+        parts: &[AccountPart],
+    ) -> bool {
+        let Some(named) = state.late_state_condition(&mut self.cx, executor, word, parts) else {
+            return false;
+        };
+        self.cx.record_concrete_ite_split(named);
+        true
+    }
+
     pub(super) fn fork_current_step_on_condition(
         &mut self,
         state: &PathState,

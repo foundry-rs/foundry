@@ -19,7 +19,7 @@ use foundry_cli::{
 };
 use foundry_common::{provider::RetryProvider, shell};
 
-mod permit;
+pub(crate) mod permit;
 
 sol! {
     #[sol(rpc)]
@@ -58,7 +58,7 @@ pub enum Erc20Subcommand {
     /// Uses EIP-5267 domain discovery when available. Otherwise uses name(), version "1", the
     /// RPC chain ID, and the token address. --domain-name and --domain-version override the name
     /// and version. The resulting domain must match DOMAIN_SEPARATOR() before signing.
-    /// DAI-style permits and Permit2 are not supported.
+    /// DAI-style permits are not supported; use `cast permit2 permit` for Permit2.
     ///
     /// Example:
     /// ```text
