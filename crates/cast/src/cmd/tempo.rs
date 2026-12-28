@@ -7,6 +7,7 @@ use std::{convert::Infallible, fmt, str::FromStr};
 use tempo_alloy::accounts::TempoAccountsStore;
 use tempo_primitives::transaction::SignedKeyAuthorization;
 
+mod session;
 mod zone;
 
 /// Tempo-specific commands.
@@ -64,6 +65,16 @@ pub enum TempoSubcommand {
         #[arg(long)]
         authorization: String,
     },
+
+    /// List and close the MPP session channels that paid RPC endpoints opened.
+    ///
+    /// A paid RPC that charges per request opens a session channel on Tempo and locks a deposit
+    /// in it. Channels never close on their own: the escrow does not expire them and servers do
+    /// not close idle ones, so the deposit stays locked until the channel is closed. `close` asks
+    /// the server's payee to close cooperatively, which refunds the unspent deposit at once.
+    /// Otherwise the account's root key can call `requestClose` on the escrow and `withdraw`
+    /// after its 15-minute grace period; an access key cannot.
+    Session(session::SessionArgs),
 }
 
 impl TempoSubcommand {
@@ -107,6 +118,7 @@ impl TempoSubcommand {
                 );
                 Ok(())
             }
+            Self::Session(args) => args.run().await,
         }
     }
 }
