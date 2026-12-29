@@ -24,7 +24,7 @@ use foundry_evm_networks::NetworkConfigs;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::{self, Write},
     ops::{Deref, DerefMut},
 };
@@ -233,7 +233,7 @@ impl SparsedTraceArena {
                 cur_ignore_end: &mut Option<(usize, usize)>,
             ) {
                 let mut internal_calls = Vec::new();
-                let mut items_to_remove = BTreeSet::new();
+                let mut items_to_remove = Vec::new();
                 // Item 0 is an additional None item before the ordering to handle the beginning
                 // of the trace. The ordering of this node only changes after the loop.
                 for item_idx in 0..=nodes[node_idx].ordering.len() {
@@ -272,7 +272,7 @@ impl SparsedTraceArena {
                                 }
                                 // only remove start if end should be removed as well
                                 if *remove_start && remove {
-                                    items_to_remove.insert(*start_item_idx);
+                                    items_to_remove.push(*start_item_idx);
                                 } else {
                                     remove = false;
                                 }
@@ -284,7 +284,7 @@ impl SparsedTraceArena {
                     }
 
                     if remove {
-                        items_to_remove.insert(item_idx);
+                        items_to_remove.push(item_idx);
                     }
 
                     if let Some((end_node, end_step_idx)) = cur_ignore_end
@@ -295,9 +295,24 @@ impl SparsedTraceArena {
                     }
                 }
 
-                for (offset, item_idx) in items_to_remove.into_iter().enumerate() {
-                    nodes[node_idx].ordering.remove(item_idx - offset - 1);
+                // Internal call starts are queued at the end of the call, possibly out of order.
+                items_to_remove.sort_unstable();
+                let mut removed = items_to_remove.into_iter();
+                let Some(mut read) = removed.next() else { return };
+
+                // Each one-based index points just past the removed item in the ordering.
+                // Move only the visible runs between removals, then shift the tail once.
+                let ordering = &mut nodes[node_idx].ordering;
+                let mut write = read - 1;
+                for next in removed {
+                    let end = next - 1;
+                    if read < end {
+                        ordering.copy_within(read..end, write);
+                        write += end - read;
+                    }
+                    read = next;
                 }
+                ordering.drain(write..read);
             }
 
             clear_node(arena.nodes_mut(), 0, &self.ignored, &mut None);
@@ -1313,6 +1328,30 @@ mod tests {
             Some("call to non-contract address 0x0000000000000000000000000000000000000000")
         );
         assert!(render_trace_arena(&deserialized).contains("call to non-contract address"));
+    }
+
+    #[test]
+    fn resolve_arena_preserves_order_around_ignored_internal_calls() {
+        let mut arena = CallTraceArena::default();
+        let root = &mut arena.nodes_mut()[0];
+        root.ordering = (0..7).map(TraceMemberOrder::Step).collect();
+        root.trace.steps = vec![storage_step(OpCode::JUMP); 7];
+        *root.trace.steps[1].decoded_mut() = DecodedTraceStep::InternalCall(
+            DecodedInternalCall { func_name: "f".into(), args: None, return_data: None },
+            3,
+        );
+        let traces = SparsedTraceArena {
+            arena,
+            ignored: HashMap::from_iter([((0, 2), (0, 4)), ((0, 6), (0, 6))]),
+            diagnostics: Default::default(),
+            transient_storage: Default::default(),
+            debug_steps: None,
+        };
+
+        assert_eq!(
+            traces.resolve_arena().nodes()[0].ordering,
+            [TraceMemberOrder::Step(0), TraceMemberOrder::Step(4), TraceMemberOrder::Step(6)]
+        );
     }
 
     #[test]
