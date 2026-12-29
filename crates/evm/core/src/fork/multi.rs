@@ -927,12 +927,23 @@ pub(super) fn cache_file_name(source_id: B256) -> String {
 
 /// Returns the cache file of a block in a chain cache directory, `<block>/storage-<source>.json`,
 /// so each endpoint keeps its own state of the block, as anvil does.
+///
+/// Returns a cache file an earlier version kept at `<block>` when it cannot be moved, such as in a
+/// read-only cache, and holds this endpoint's state.
 fn block_cache_file(chain_dir: &Path, number: u64, source_id: B256) -> PathBuf {
     let dir = chain_dir.join(number.to_string());
     if dir.is_file() {
         migrate_legacy_cache_file(&dir);
+        if dir.is_file() && legacy_source_id(&dir) == Some(source_id) {
+            return dir;
+        }
     }
     dir.join(cache_file_name(source_id))
+}
+
+/// Returns the endpoint a cache file records.
+fn legacy_source_id(path: &Path) -> Option<B256> {
+    JsonBlockCacheDB::<BlockEnv>::load(path).ok()?.meta().read().source_id
 }
 
 /// Moves the cache file an earlier version kept where a block's folder goes into that folder,
@@ -948,10 +959,7 @@ fn migrate_legacy_cache_file(dir: &Path) {
         let _ = fs::rename(&tmp, dir);
         return;
     }
-    let source_id = JsonBlockCacheDB::<BlockEnv>::load(&tmp)
-        .ok()
-        .and_then(|cache| cache.meta().read().source_id);
-    if let Some(source_id) = source_id
+    if let Some(source_id) = legacy_source_id(&tmp)
         && fs::create_dir_all(dir).is_ok()
         && fs::rename(&tmp, dir.join(cache_file_name(source_id))).is_ok()
     {
@@ -1009,6 +1017,9 @@ mod tests {
     };
     use futures::{channel::oneshot, task::noop_waker_ref};
     use std::sync::mpsc::{Receiver as OneshotReceiver, TryRecvError};
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn context(block_number: u64) -> ForkContext {
         ForkContext {
@@ -1738,5 +1749,25 @@ mod tests {
         block_cache_file(&chain_dir, 8, own);
         assert_eq!(std::fs::read_dir(&chain_dir).unwrap().count(), 1);
         std::fs::remove_dir_all(chain_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_cache_file_reads_legacy_file_in_read_only_cache() {
+        let chain_dir =
+            std::env::temp_dir().join(format!("foundry-block-cache-{}", B256::random()));
+        let source = B256::with_last_byte(1);
+        let meta = BlockchainDbMeta::new(BlockEnv::default(), "http://node".to_string())
+            .with_fork_identity(B256::ZERO, source);
+        BlockchainDb::new(meta, Some(chain_dir.join("7"))).cache().flush();
+        std::fs::set_permissions(&chain_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Only this endpoint's state is read from the file that stays in place.
+        let file = block_cache_file(&chain_dir, 7, source);
+        let other = block_cache_file(&chain_dir, 7, B256::with_last_byte(2));
+        std::fs::set_permissions(&chain_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&chain_dir).unwrap();
+        assert_eq!(file, chain_dir.join("7"));
+        assert_eq!(other, chain_dir.join("7").join(cache_file_name(B256::with_last_byte(2))));
     }
 }
