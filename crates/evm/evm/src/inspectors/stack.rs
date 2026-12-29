@@ -1523,11 +1523,13 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         // are checked, so checking loads no others.
         let resumed =
             backend.backend().lifecycle().resumed_created().copied().collect::<AddressSet>();
+        let in_place = backend.backend().lifecycle().isolates_in_place(evm, &env);
         let state = evm.state_mut();
-        let loaded = loaded_slots(state);
+        let loaded_accounts =
+            state.loaded_accounts().map(|(address, _)| *address).collect::<Vec<_>>();
         let mut held = AddressSet::default();
         let mut cold = AddressSet::default();
-        for (address, _) in &loaded {
+        for address in &loaded_accounts {
             let (created, warm) = state
                 .account(address)
                 .map_or((false, false), |account| (account.is_created(), account.is_warm()));
@@ -1538,6 +1540,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 cold.insert(*address);
             }
         }
+        // A call that reads the running state in place leaves copying what it loaded to its first
+        // cheatcode, if any.
+        let loaded = if in_place { Vec::new() } else { loaded_slots(state) };
         // The nested transaction continues the running one's network extension state, such as
         // Monad's reserve balance context and tracker.
         let mut child = backend.backend().lifecycle().isolated_evm(evm, &tx, env);
@@ -1565,6 +1570,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.in_isolation_context = true;
             cheats.isolation_env = Some(outer_env);
             cheats.isolation_loaded = loaded;
+            cheats.isolation_loaded_in_place = in_place;
             let root_call_target = mem::replace(
                 &mut cheats.root_call_target,
                 (!is_create).then_some(message.destination),
@@ -1633,6 +1639,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.origin_override = previous;
             cheats.in_isolation_context = false;
             cheats.isolation_env = None;
+            // A call that ran no cheatcode replaced no state, so it needs no copy of what the
+            // running transaction loaded.
+            cheats.isolation_loaded_in_place = false;
             cheats.root_call_target = root_call_target;
             // The running transaction only loads what is still warm of the nested one, so not the
             // slots that only reverted calls accessed.

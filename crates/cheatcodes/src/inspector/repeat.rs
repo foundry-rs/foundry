@@ -111,6 +111,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             in_isolation_context: _,
             isolation_env: _,
             isolation_loaded: _,
+            isolation_loaded_in_place: _,
             in_replay: _,
             deploy_code_depth: _,
             deploy_code_create_state_gas: _,

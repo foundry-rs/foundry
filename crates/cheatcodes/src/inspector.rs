@@ -57,7 +57,7 @@ use foundry_evm_core::{
         BlockEnvFor, CapturedState, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork,
         FoundryExecutionHooks, InterpreterFor, MessageFor, MessageResultFor, PersistentWrite,
         PrecompileStorageAccess, SnapshotRestores, SpecFor, TransactionRequestFor, TxFor,
-        TxResultFor, TypesFor, restore_access_warmth,
+        TxResultFor, TypesFor, restore_access_warmth, running_loaded_slots,
     },
     utils::opcodes,
 };
@@ -848,8 +848,16 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Accounts and slots that the transaction an isolated call runs in loaded before the call.
     ///
     /// The backend only records them once a cheatcode needs them, as that copies a backend shared
-    /// between executions.
+    /// between executions. Empty until the call's first cheatcode while
+    /// [`Self::isolation_loaded_in_place`] is set.
     pub isolation_loaded: Vec<(Address, Vec<U256>)>,
+
+    /// Whether [`Self::isolation_loaded`] is still to be read from the running transaction, which
+    /// the isolated call reads in place.
+    ///
+    /// That transaction loads nothing while the call runs, and only cheatcodes read what it loaded
+    /// or replace the state the call reads it through, so the call's first cheatcode copies it.
+    pub isolation_loaded_in_place: bool,
 
     /// Whether a replay is running whose fork-context changes cannot be merged into its parent.
     pub in_replay: bool,
@@ -980,6 +988,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             in_isolation_context: false,
             isolation_env: None,
             isolation_loaded: Default::default(),
+            isolation_loaded_in_place: false,
             in_replay: false,
             deploy_code_depth: None,
             deploy_code_create_state_gas: 0,
@@ -4197,6 +4206,12 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
 
     let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.func.id).entered();
     trace!(target: "cheatcodes", cheat = %cheat.func.signature, "applying");
+
+    if std::mem::take(&mut ccx.state.isolation_loaded_in_place) {
+        let loaded = running_loaded_slots(ccx.evm.state());
+        debug_assert!(loaded.is_some(), "an isolated call lost the running state it reads");
+        ccx.state.isolation_loaded = loaded.unwrap_or_default();
+    }
 
     if let spec::Status::Deprecated(replacement) = cheat.status {
         ccx.state.deprecated.insert(cheat.func.signature, replacement);
