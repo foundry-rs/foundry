@@ -11,8 +11,6 @@ use itertools::Itertools;
 use tempo_contracts::precompiles::ISignatureVerifier;
 use tempo_precompiles::SIGNATURE_VERIFIER_ADDRESS;
 
-use super::revert_handlers::RevertParameters;
-
 /// Tracks call expectations by target address.
 pub type ExpectedCallTracker = HashMap<Address, ExpectedCallsForTarget>;
 
@@ -618,20 +616,6 @@ impl Cheatcode for expectSafeMemoryCallCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { min, max } = *self;
         expect_safe_memory(ccx.state, min, max, (ccx.depth() + 1).try_into()?)
-    }
-}
-
-impl RevertParameters for ExpectedRevert {
-    fn reverter(&self) -> Option<Address> {
-        self.reverter
-    }
-
-    fn reason(&self) -> Option<&[u8]> {
-        self.reason.as_ref().map(|b| &***b)
-    }
-
-    fn partial_match(&self) -> bool {
-        self.partial_match
     }
 }
 
