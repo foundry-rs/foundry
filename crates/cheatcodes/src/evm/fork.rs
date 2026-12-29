@@ -600,9 +600,7 @@ fn refresh_active_fork_state<FEN: FoundryEvmNetwork>(
     };
 
     let Ok(params) = serde_json::from_str::<serde_json::Value>(params) else { return Ok(()) };
-    let Some(address) =
-        params.get(0).and_then(|v| v.as_str()).and_then(|s| s.parse::<Address>().ok())
-    else {
+    let Some(address) = params[0].as_str().and_then(|s| s.parse::<Address>().ok()) else {
         return Ok(());
     };
 
@@ -610,9 +608,7 @@ fn refresh_active_fork_state<FEN: FoundryEvmNetwork>(
     if let Some(field) = account_field {
         db.refresh_fork_account(address, field, evm)?;
     } else {
-        let Some(slot) =
-            params.get(1).and_then(|v| v.as_str()).and_then(|s| s.parse::<U256>().ok())
-        else {
+        let Some(slot) = params[1].as_str().and_then(|s| s.parse::<U256>().ok()) else {
             return Ok(());
         };
         if let Some(write) = db.refresh_fork_storage(address, slot, evm)? {
