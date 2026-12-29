@@ -2186,11 +2186,24 @@ impl<'ast> State<'_, 'ast> {
                 self.print_try_stmt(span.lo(), expr, clauses)
             }
             ast::StmtKind::UncheckedBlock(block) => {
-                self.print_word_at(span.lo(), "unchecked ");
-                // The block prints its brace from the cursor.
-                let brace_pos = self.find_uncommented_char(span, '{');
-                self.cursor.advance_to(brace_pos.unwrap(), true);
-                self.print_block(block, stmt.span);
+                let brace_pos = self.find_opening_brace(span).unwrap();
+                if self.peek_comment_before(brace_pos).is_some()
+                    && self.inline_config.is_disabled(Span::new(brace_pos, brace_pos + BytePos(1)))
+                {
+                    // The brace's line is copied from the brace, so its comments go before it.
+                    self.print_word_at(span.lo(), "unchecked");
+                    if !self.print_span_if_disabled(self.cursor.span(brace_pos)) {
+                        self.print_comments(brace_pos, CommentConfig::default());
+                    }
+                } else {
+                    self.print_word_at(span.lo(), "unchecked ");
+                }
+                // Copy a disabled block as a whole, or its braces are printed twice.
+                if !self.print_span_if_disabled(span.with_lo(brace_pos)) {
+                    // The block prints its brace from the cursor.
+                    self.print_word_at(brace_pos, "");
+                    self.print_block(block, stmt.span);
+                }
             }
             ast::StmtKind::While(cond, body) => {
                 // Check if blocks should be inlined and update cache if necessary
@@ -2698,7 +2711,8 @@ impl<'ast> State<'_, 'ast> {
         then: &'ast ast::Stmt<'ast>,
         inline: bool,
     ) {
-        if !self.handle_span(cond.span.until(then.span), true) {
+        // Include the keyword, or a copy that starts at the condition drops it.
+        if !self.handle_span(Span::new(if_pos, then.span.lo()), true) {
             self.print_if_cond("if", if_pos, cond, then.span.lo());
             // The condition leaves the cursor past the start of the body. When only whitespace
             // follows `)`, move the cursor back after it so the separator below checks that

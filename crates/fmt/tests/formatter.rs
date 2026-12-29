@@ -445,6 +445,59 @@ fn disabled_line_inside_statement_prints_keywords_once() {
 }
 
 #[test]
+fn disabled_line_after_split_keyword_keeps_code() {
+    // The keyword ends a line and the disabled line after it is copied verbatim. The copy must not
+    // drop the start of that line, join it to the keyword, or put it inside a comment.
+    let source = r#"contract C {
+    function f(uint256 kind) internal {
+        if (kind == 1) {
+            a();
+        } else
+            if (kind == 2)   b(); // forgefmt: disable-line
+        unchecked // forgefmt: disable-line
+        {   total = kind   * 2; } // forgefmt: disable-line
+        unchecked // comment
+        {   total = kind   * 2; // forgefmt: disable-line
+            total   += 1;
+        }
+        // forgefmt: disable-next-line
+        foo = new
+            Foo(kind,   total); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        delete
+            values[  kind]; // forgefmt: disable-line
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 kind) internal {
+        if (kind == 1) {
+            a();
+        } else if (kind == 2)   b(); // forgefmt: disable-line
+        unchecked // forgefmt: disable-line
+        {   total = kind   * 2; } // forgefmt: disable-line
+        unchecked // comment
+        {   total = kind   * 2; // forgefmt: disable-line
+            total += 1;
+        }
+        // forgefmt: disable-next-line
+        foo = new
+            Foo(kind,   total); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        delete
+            values[  kind]; // forgefmt: disable-line
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config.clone()), expected);
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
+}
+
+#[test]
 fn narrow_multiline_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external {
