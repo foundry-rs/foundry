@@ -254,7 +254,7 @@ fn upsert_toml_value(document: &mut DocumentMut, value: &str, key: &str) -> Resu
         for segment in path_to_parent {
             let is_inline = current_level.is_inline_table();
             let Some(table) = current_level.as_table_like_mut() else {
-                return Err(fmt_err!("path segment '{segment}' does not resolve to an object."));
+                bail!("path segment '{segment}' does not resolve to an object.");
             };
             if !table.contains_key(segment) {
                 let mut intermediary = Table::new();
@@ -266,7 +266,7 @@ fn upsert_toml_value(document: &mut DocumentMut, value: &str, key: &str) -> Resu
 
         let is_inline = current_level.is_inline_table();
         let Some(parent) = current_level.as_table_like_mut() else {
-            return Err(fmt_err!("final destination is not an object, cannot insert key."));
+            bail!("final destination is not an object, cannot insert key.");
         };
 
         let mut item = json_to_toml_item(parse_json_or_string(value))?;

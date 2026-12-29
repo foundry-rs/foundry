@@ -1420,10 +1420,8 @@ impl Cheatcode for executeTransactionCall {
         executor: &mut dyn CheatcodesExecutor<FEN>,
     ) -> Result {
         // Block in script contexts.
-        if let Some(ctx) = FORGE_CONTEXT.get()
-            && *ctx == ForgeContext::ScriptGroup
-        {
-            return Err(fmt_err!("executeTransaction is not allowed in forge script"));
+        if FORGE_CONTEXT.get() == Some(&ForgeContext::ScriptGroup) {
+            bail!("executeTransaction is not allowed in forge script");
         }
 
         // Decode the RLP-encoded signed transaction.
@@ -1460,7 +1458,7 @@ impl Cheatcode for executeTransactionCall {
             .map_or(U256::ZERO, |account| account.balance);
         if balance < value {
             let err = transaction_error(HandlerError::InsufficientFunds { fee: value, balance });
-            return Err(fmt_err!("transaction execution failed: {err}"));
+            bail!("transaction execution failed: {err}");
         }
         // The nested transaction validates with a chain ID `vm.chainId` set in the running one.
         if let Some(chain_id) = ccx.state.env_overrides.chain_id(ccx.active_fork_id()) {
@@ -1496,12 +1494,9 @@ impl Cheatcode for executeTransactionCall {
         // Return output bytes.
         if !res.status {
             if res.stop.is_revert() {
-                return Err(fmt_err!(
-                    "transaction reverted: {}",
-                    hex::encode_prefixed(&res.output)
-                ));
+                bail!("transaction reverted: {}", hex::encode_prefixed(&res.output));
             }
-            return Err(fmt_err!("transaction halted: {:?}", res.stop));
+            bail!("transaction halted: {:?}", res.stop);
         }
 
         Ok(res.output.abi_encode())

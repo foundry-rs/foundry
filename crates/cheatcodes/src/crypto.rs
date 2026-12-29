@@ -694,7 +694,7 @@ fn sign_with_nonce(
     )
     .map_err(|e| fmt_err!("sign_prehashed failed: {e}"))?;
     let Some(recid) = recid else {
-        return Err(fmt_err!("failed to determine recovery id for signature"));
+        bail!("failed to determine recovery id for signature");
     };
     Ok((sig, recid).into())
 }
@@ -742,9 +742,7 @@ fn with_wallet_signer<R>(
     let default_signer =
         wallets.provided_sender.map(|sender| wallets.sender_owner.unwrap_or(sender));
     let signers = wallets.multi_wallet.signers()?;
-    if signers.is_empty() {
-        bail!("no wallets available");
-    }
+    ensure!(!signers.is_empty(), "no wallets available");
 
     let signer = if let Some(signer) = signer {
         signer
