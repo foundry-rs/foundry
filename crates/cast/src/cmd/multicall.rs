@@ -22,11 +22,6 @@ use foundry_common::{
     fmt::{format_token, serialize_value_as_json},
     shell,
 };
-use foundry_config::{
-    Config,
-    figment::{self, Metadata, Profile, value::Dict},
-    impl_figment_convert_cast,
-};
 use serde_json::{Value, json};
 use tempo_contracts::Multicall3;
 
@@ -69,19 +64,7 @@ pub struct MulticallArgs {
     etherscan: EtherscanOpts,
 }
 
-impl_figment_convert_cast!(MulticallArgs);
-
-impl figment::Provider for MulticallArgs {
-    fn metadata(&self) -> Metadata {
-        Metadata::named("MulticallArgs")
-    }
-
-    fn data(&self) -> Result<figment::value::Map<Profile, Dict>, figment::Error> {
-        let mut dict = self.rpc.dict();
-        dict.extend(self.etherscan.dict());
-        Ok(figment::value::Map::from([(Config::selected_profile(), dict)]))
-    }
-}
+foundry_config::impl_figment_convert!(MulticallArgs, etherscan, rpc);
 
 /// The outcome of one batched call.
 struct CallOutcome {
