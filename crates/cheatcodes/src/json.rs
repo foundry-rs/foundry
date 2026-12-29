@@ -532,11 +532,7 @@ fn strip_json_comments(json: &str) -> Result<Cow<'_, str>> {
 }
 
 fn json_to_sol(defs: Option<&StructDefinitions>, json: &[&Value]) -> Result<Vec<DynSolValue>> {
-    let mut sol = Vec::with_capacity(json.len());
-    for value in json {
-        sol.push(json_value_to_token(value, defs)?);
-    }
-    Ok(sol)
+    json.iter().map(|value| json_value_to_token(value, defs)).collect()
 }
 
 fn select<'a>(value: &'a Value, mut path: &str) -> Result<Vec<&'a Value>> {
@@ -576,11 +572,7 @@ pub(super) fn json_value_to_token(
     value: &Value,
     defs: Option<&StructDefinitions>,
 ) -> Result<DynSolValue> {
-    if let Some(defs) = defs {
-        _json_value_to_token(value, defs)
-    } else {
-        _json_value_to_token(value, &StructDefinitions::default())
-    }
+    _json_value_to_token(value, defs.unwrap_or(&StructDefinitions::default()))
 }
 
 fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSolValue> {
@@ -854,22 +846,17 @@ pub(super) fn upsert_json_value(data: &mut Value, value: &str, key: &str) -> Res
         let mut current_level = data;
 
         for segment in path_to_parent {
-            if !current_level.is_object() {
-                return Err(fmt_err!("path segment '{segment}' does not resolve to an object."));
-            }
-            current_level = current_level
-                .as_object_mut()
-                .unwrap()
-                .entry(segment.clone())
-                .or_insert(Value::Object(Map::new()));
+            let Some(obj) = current_level.as_object_mut() else {
+                bail!("path segment '{segment}' does not resolve to an object.");
+            };
+            current_level = obj.entry(segment.clone()).or_insert(Value::Object(Map::new()));
         }
 
         // Upsert the new value
-        if let Some(parent_obj) = current_level.as_object_mut() {
-            parent_obj.insert(key_to_insert.clone(), parse_json_or_string(value));
-        } else {
-            return Err(fmt_err!("final destination is not an object, cannot insert key."));
-        }
+        let Some(parent_obj) = current_level.as_object_mut() else {
+            bail!("final destination is not an object, cannot insert key.");
+        };
+        parent_obj.insert(key_to_insert.clone(), parse_json_or_string(value));
     }
 
     Ok(())

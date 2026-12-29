@@ -39,9 +39,7 @@ fn recursive_flatten_call_trace<'a>(
 ) {
     // Once node_idx exceeds node_start_idx, start recording steps
     // for all the recursive processing.
-    if !*record_started && node_idx >= node_start_idx {
-        *record_started = true;
-    }
+    *record_started |= node_idx >= node_start_idx;
 
     let node = &arena.nodes()[node_idx];
 
@@ -96,17 +94,15 @@ fn get_memory_input_for_opcode(
     stack: Option<&[U256]>,
     memory: Option<&RecordedMemory>,
 ) -> Bytes {
-    let mut memory_input = Bytes::new();
-    let Some(stack_data) = stack else { return memory_input };
-    let Some(memory_data) = memory else { return memory_input };
-
-    if let Some(accesses) = get_buffer_accesses(opcode, stack_data)
+    if let Some(stack_data) = stack
+        && let Some(memory_data) = memory
+        && let Some(accesses) = get_buffer_accesses(opcode, stack_data)
         && let Some((BufferKind::Memory, access)) = accesses.read
     {
-        memory_input = get_slice_from_memory(memory_data.as_bytes(), access.offset, access.len);
-    };
-
-    memory_input
+        get_slice_from_memory(memory_data.as_bytes(), access.offset, access.len)
+    } else {
+        Bytes::new()
+    }
 }
 
 // The expected `stack` here is from the trace stack, where the top of the stack
@@ -118,8 +114,7 @@ fn get_stack_inputs_for_opcode(opcode: u8, stack: Option<&[U256]>) -> Vec<U256> 
     let Some(op) = OpCode::new(opcode) else { return Vec::new() };
     let Some(stack_data) = stack else { return Vec::new() };
 
-    let stack_input_size = (op.inputs() as usize).min(stack_data.len());
-    stack_data.iter().rev().take(stack_input_size).copied().collect()
+    stack_data.iter().rev().take(op.inputs() as usize).copied().collect()
 }
 
 fn get_slice_from_memory(memory: &Bytes, start_index: usize, size: usize) -> Bytes {
