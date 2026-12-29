@@ -40,10 +40,16 @@ impl SymbolicExecutor {
             // The fork may have fixed a word.
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
-        if state.prank.has_active() {
+        if state.next_call_prank(&mut self.cx, false).is_some() {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
-            state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+            state.resolve_prank_addresses(
+                &mut self.cx,
+                executor,
+                false,
+                true,
+                self.equivalence.is_some(),
+            );
             let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
             if let Some((canonical, existing_words)) = recorded_alias_split {
@@ -96,6 +102,7 @@ impl SymbolicExecutor {
             return Ok(outcome);
         }
 
+        let start = state.world.has_symbolic_address_aliases().then(|| state.clone());
         let value = state.stack.pop()?;
         let offset = state.stack.pop()?;
         let size = state.stack.pop()?;
@@ -126,7 +133,7 @@ impl SymbolicExecutor {
         // not model.
         if matches!(kind, CreateKind::Create2)
             && executor.always_use_create_2_factory
-            && (state.call_depth == 0 || state.prank.has_active())
+            && state.uses_create2_factory()
         {
             return Err(SymbolicError::Unsupported(
                 "CREATE2 through the CREATE2 factory with `always_use_create_2_factory`",
@@ -136,9 +143,14 @@ impl SymbolicExecutor {
         // Like Forge, a prank sets the creator: the constructor's `msg.sender`, the account whose
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
-        let inherited_prank = state.callers();
-        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
-        let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
+        state.resolve_prank_addresses(
+            &mut self.cx,
+            executor,
+            false,
+            true,
+            self.equivalence.is_some(),
+        );
+        let (creator, creator_word, callee_pranks) = state.prank_next_call(&mut self.cx, false);
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
         if creator != state.address
@@ -167,9 +179,21 @@ impl SymbolicExecutor {
         {
             state.memory.read_bytes(&mut self.cx, offset, *len)
         } else {
-            size.read_from_memory(&mut self.cx, &state.memory, offset)
+            size.read_from_memory(&mut self.cx, state, offset)
         };
-        let initcode = SymCode::from_bytes(&mut self.cx, bytes);
+        let size = size.size_word(&mut self.cx);
+        let initcode = SymCode::with_size_word(&mut self.cx, bytes, size);
+        if let Some(start) = &start
+            && self.fork_on_late_state(
+                executor,
+                start,
+                worklist,
+                &creator_word,
+                &[AccountPart::Nonce],
+            )
+        {
+            return Ok(StepOutcome::Forked);
+        }
         let nonce = state.world.nonce(executor, creator)?;
         if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
             return Ok(StepOutcome::Continue);
@@ -183,22 +207,32 @@ impl SymbolicExecutor {
 
         // A create that fails before this point leaves no address behind.
         let (created_word, created) = match kind {
-            CreateKind::Create => {
-                let address = creator.create(nonce);
-                (SymExpr::constant(&mut self.cx, address_word(address)), address)
-            }
+            CreateKind::Create => create_address_word(&mut self.cx, state, creator, nonce),
             CreateKind::Create2 => create2_address_word(
                 &mut self.cx,
                 state,
                 creator,
                 salt.expect("CREATE2 salt exists"),
                 &initcode,
-                match &size {
-                    BoundedCopySize::Concrete(_) => None,
-                    BoundedCopySize::Symbolic { size, .. } => Some(size),
-                },
             )?,
         };
+
+        if let Some(mut start) = start {
+            // The value transfer above may have queued its failure.
+            start.constraints.clone_from(&state.constraints);
+            let parts = [AccountPart::Code, AccountPart::Nonce, AccountPart::Storage];
+            if self.fork_on_late_state(executor, &start, worklist, &created_word, &parts) {
+                return Ok(StepOutcome::Forked);
+            }
+        }
+
+        let taken = state.world.has_unknown_code_or_nonce(
+            &mut self.cx,
+            executor,
+            created_word.clone(),
+            created,
+        )?;
+        state.link_account_constraints();
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
@@ -217,6 +251,7 @@ impl SymbolicExecutor {
             executor,
             &created_word,
             created,
+            matches!(kind, CreateKind::Create).then_some(creator),
         )?;
         let mut failures = Vec::new();
         let mut collides = false;
@@ -226,10 +261,12 @@ impl SymbolicExecutor {
             let mut failure = state.clone();
             failure.constraints.push(collision);
             if self.is_sat_with_state(state, &failure.constraints)? {
-                // A CREATE2 succeeds at an account that holds only a balance and keeps it, which
-                // the created account does not model.
+                // A creation succeeds at an account that holds only a balance or storage and keeps
+                // it, which the created account does not model.
                 if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
-                    self.defer_incomplete("CREATE2 at an address that may already hold a balance");
+                    self.defer_incomplete(
+                        "creation at an address that may already hold a balance or storage",
+                    );
                     continue;
                 }
                 collides = true;
@@ -255,6 +292,22 @@ impl SymbolicExecutor {
         worklist.extend(failures);
         state.constraints = success_constraints;
 
+        // In an equivalence check, the address may also have code or a nonce from before the run
+        // or from a call into unknown code.
+        let free = taken.clone().not(&mut self.cx);
+        if let Some(constraints) = self.constraints_for_condition(state, taken)? {
+            let mut failure = state.clone();
+            failure.constraints = constraints;
+            failure.world = failure_world.clone();
+            self.fail_create_before_frame(executor, &mut failure)?;
+            let Some(constraints) = self.constraints_for_condition(state, free)? else {
+                *state = failure;
+                return Ok(StepOutcome::Continue);
+            };
+            worklist.push_back(failure);
+            state.constraints = constraints;
+        }
+
         let calldata = SymBytes::empty(&mut self.cx);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
         let mut frame =
@@ -266,20 +319,16 @@ impl SymbolicExecutor {
         let isolated =
             matches!(kind, CreateKind::Create) && state.starts_isolated_transaction(executor);
         let mut child = state.child(frame);
-        child.prank.inherited = inherited_prank;
+        child.pranks = callee_pranks;
         child.world = failure_world.clone();
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
         }
-        if let Some((origin, origin_word)) = pranked_origin {
-            child.origin = origin;
-            child.origin_word = origin_word;
-        }
-        child.world.mark_current_transaction_created(created);
-        child.persistent_writes.push(PersistentWrite::Created(created));
+        child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);
-        child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
+        child.world.transfer(&mut self.cx, executor, creator, created, value.clone(), false)?;
+        self.log_transfer(executor, &mut child, creator, created, value)?;
 
         let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
@@ -290,7 +339,8 @@ impl SymbolicExecutor {
         for mut outcome in outcomes {
             // Forge records a CREATE as the reverter only when it reverts, not when it halts, such
             // as on the runtime code checks below.
-            let failed_callee = matches!(outcome.status, CallStatus::Revert).then_some(created);
+            let failed_callee =
+                matches!(outcome.status, CallStatus::Revert).then(|| created_word.clone());
             let runtime = &outcome.state.frame.return_data;
             let spec_id = executor.spec_id;
             if matches!(outcome.status, CallStatus::Success)
@@ -313,7 +363,7 @@ impl SymbolicExecutor {
                 state,
                 &failure_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 None,
             )? {
                 JoinedCallOutcome::Failure(mut parent) => {
@@ -342,23 +392,22 @@ impl SymbolicExecutor {
                     let runtime = &child.frame.return_data;
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&failure_world);
-                    }
-                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
-                    // code stays deployed and `expectCreate` does not count it.
-                    if unmet_expected_revert.is_none() {
-                        self.observe_expected_create(&mut parent, creator, kind, runtime)?;
+                        parent.world.end_isolated_transaction(&failure_world);
                     }
                     if !parent.world.is_destroyed(created) {
                         parent.world.install_code(created, runtime.to_code(&mut self.cx)?);
                     }
+                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
+                    // code stays deployed and `expectCreate` does not count it.
                     if let Some(reason) = unmet_expected_revert {
                         parent.return_data = error_string_return_data(&mut self.cx, reason);
                         parent.stack.push(SymExpr::zero(&mut self.cx))?;
+                        parents.push_back(parent);
                     } else {
                         parent.stack.push(created_word.clone())?;
+                        parents
+                            .extend(self.observe_expected_create(parent, creator, kind, runtime)?);
                     }
-                    parents.push_back(parent);
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {
                     parent.return_data = child.frame.return_data;

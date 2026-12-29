@@ -175,8 +175,8 @@ impl ArtifactOutput for ConfigurableArtifacts {
     type Artifact = ConfigurableContractArtifact;
     type CompilerContract = Contract;
 
-    fn read_cached_artifact(path: &Path) -> Result<Self::Artifact, SolcError> {
-        utils::read_json_file_with(path, ConfigurableContractArtifact::from_json)
+    fn parse_cached_abi(json: &str) -> serde_json::Result<Self::Artifact> {
+        ConfigurableContractArtifact::abi_from_json(json)
     }
 
     /// Writes extra files for compiled artifact based on [Self::additional_files]

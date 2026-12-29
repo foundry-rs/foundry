@@ -13,6 +13,7 @@ use crate::cmd::{
     creation_code::CreationCodeArgs,
     erc20::Erc20Subcommand,
     erc721::Erc721Subcommand,
+    erc1155::Erc1155Subcommand,
     erc4626::Erc4626Subcommand,
     estimate::EstimateArgs,
     events::EventsArgs,
@@ -21,6 +22,9 @@ use crate::cmd::{
     keychain::{KeyAuthorizationSubcommand, KeychainSubcommand},
     logs::LogsArgs,
     mktx::MakeTxArgs,
+    multicall::MulticallArgs,
+    permit2::Permit2Subcommand,
+    price_feed::PriceFeedArgs,
     receive_policy::ReceivePolicySubcommand,
     rpc::RpcArgs,
     run::RunArgs,
@@ -431,6 +435,17 @@ pub enum TransactionSubcommand {
     /// - cast call $TOKEN "transfer(address,uint256)" vitalik.eth 100 --trace
     #[command(verbatim_doc_comment, visible_alias = "c")]
     Call(CallArgs),
+
+    /// Perform many calls in one request through Multicall3, all at the same block
+    ///
+    /// Prints one line per call, in order. Each call runs with Multicall3 as msg.sender, and
+    /// Multicall3's own getEthBalance(address) reads native balances.
+    ///
+    /// Examples:
+    /// - cast multicall --call "$TOKEN::totalSupply()(uint256)" --call "$TOKEN::decimals()(uint8)"
+    /// - cast multicall --call "$MULTICALL3::getEthBalance(address)(uint256):$ALICE" -b 19000000
+    #[command(verbatim_doc_comment)]
+    Multicall(MulticallArgs),
 
     /// Build and sign a transaction
     ///
@@ -1494,6 +1509,38 @@ pub enum MiscSubcommand {
         #[command(subcommand)]
         command: Erc721Subcommand,
     },
+
+    /// ERC-1155 multi-token operations.
+    #[command(name = "erc1155")]
+    Erc1155 {
+        #[command(subcommand)]
+        command: Erc1155Subcommand,
+    },
+
+    /// Permit2 allowance operations.
+    #[command(name = "permit2")]
+    Permit2 {
+        #[command(subcommand)]
+        command: Permit2Subcommand,
+    },
+
+    /// Read a Chainlink AggregatorV3 price feed.
+    ///
+    /// Prints the price scaled by the feed's decimals, the round ID, updatedAt as a Unix
+    /// timestamp, the age of the answer in seconds at the queried block, and the feed
+    /// description, separated by tabs.
+    ///
+    /// Fails when the round is incomplete (updatedAt is 0) or the answer is older than
+    /// --max-age. Warns on stderr when the answer is not positive, was carried over from an
+    /// earlier round (answeredInRound < roundId, which current Chainlink feeds never report),
+    /// or is dated after the queried block.
+    ///
+    /// Example:
+    /// ```text
+    /// cast price-feed 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419 --max-age 3600 --rpc-url $RPC_URL
+    /// ```
+    #[command(verbatim_doc_comment)]
+    PriceFeed(PriceFeedArgs),
 
     /// TIP-20 token operations (Tempo).
     #[command(visible_alias = "tip20")]

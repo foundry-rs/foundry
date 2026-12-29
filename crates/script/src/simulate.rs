@@ -21,6 +21,7 @@ use alloy_primitives::{
     utils::format_units,
 };
 use alloy_provider::Provider;
+use evm2::EvmFeatures;
 use eyre::{Context, Result};
 use forge_script_sequence::{ScriptSequence, TransactionWithMetadata};
 use foundry_cheatcodes::Wallets;
@@ -31,7 +32,7 @@ use foundry_common::{
 };
 use foundry_config::Eip1559FeeEstimatePreset;
 use foundry_evm::{
-    core::evm::{FoundryEvmNetwork, tx_gas_limit_cap},
+    core::evm::{EvmFactoryFor, FoundryEvmFactory, FoundryEvmNetwork, tx_gas_limit_cap},
     executors::Executor,
     hardforks::ExecutionSpec,
     traces::{
@@ -137,7 +138,15 @@ async fn build_rpc_simulation_context<FEN: FoundryEvmNetwork>(
 ) -> Result<(String, RpcSimulationContext<ScriptRunner<FEN>>)> {
     let mut script_config = script_config.clone();
     script_config.select_rpc(rpc.clone()).await?;
-    let runner = script_config._get_runner(None, false, false).await?;
+    let mut runner = script_config._get_runner(None, false, false).await?;
+    // Under EIP-8037 the EIP-7825 cap divides a transaction's gas into regular gas and the state
+    // gas reservoir instead of limiting it, so the simulation keeps the network's cap to give each
+    // transaction the regular gas the chain gives it.
+    let env = runner.executor.evm_env_mut();
+    if env.version.feature(EvmFeatures::EIP8037) {
+        env.version.tx_gas_limit_cap =
+            EvmFactoryFor::<FEN>::default().version(env.spec, env.chain_id()).tx_gas_limit_cap;
+    }
     let decoder = build_trace_decoder_for_context(
         args,
         &script_config,

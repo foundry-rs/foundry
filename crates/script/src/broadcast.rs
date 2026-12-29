@@ -160,7 +160,7 @@ where
                         warn!(
                             "Expected nonce ({tx_nonce}) is ahead of provider nonce ({nonce}). Retrying in 1 second..."
                         );
-                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                        tokio::time::sleep(retry_delay(1)).await;
                     }
                     Ordering::Equal => {
                         // Nonces are equal, we can proceed.
@@ -936,7 +936,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 .evm_opts
                 .networks
                 .is_tempo()
-                .then(TempoAccountsWallet::try_from_default_store)
+                .then(foundry_common::tempo::try_tempo_accounts_wallet)
                 .transpose()?
                 .flatten();
 
@@ -1594,7 +1594,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     progress.lock().set_status(&format!(
                                         "retrying transaction {res:?} (attempt {attempt})"
                                     ));
-                                    tokio::time::sleep(Duration::from_millis(1000 * attempt)).await;
+                                    tokio::time::sleep(retry_delay(attempt)).await;
                                     let r = kind.clone().send(provider).await;
                                     (r, kind, attempt, original_res.or(Some(res)), index)
                                 }));
@@ -2083,7 +2083,7 @@ impl BundledState<TempoEvmNetwork> {
             } else {
                 // Try the Tempo Accounts store only for Tempo broadcasts.
                 if self.script_config.evm_opts.networks.is_tempo()
-                    && let Some(wallet) = TempoAccountsWallet::try_from_default_store()?
+                    && let Some(wallet) = foundry_common::tempo::try_tempo_accounts_wallet()?
                     && wallet.has_account(sender)?
                 {
                     BatchSigner::TempoKeychain(Box::new(wallet.with_chain_id(chain_id)))
@@ -2571,6 +2571,17 @@ fn fee_totals(receipts: impl IntoIterator<Item = (u64, u128)>) -> (u64, Option<u
 /// Describes the failed script run that `--resume` performed to collect missing signers.
 fn resume_script_failure(error: &str) -> String {
     format!("Resume re-ran the script to collect signers, but it failed: {error}")
+}
+
+/// Returns how long to wait before the given retry while broadcasting: one second per attempt.
+///
+/// Tests that exhaust the retries shorten that second with `FOUNDRY_SCRIPT_RETRY_DELAY_MS`.
+fn retry_delay(attempt: u64) -> Duration {
+    let base = std::env::var("FOUNDRY_SCRIPT_RETRY_DELAY_MS")
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+        .unwrap_or(1000);
+    Duration::from_millis(base * attempt)
 }
 
 impl<FEN: FoundryEvmNetwork> BroadcastedState<FEN> {

@@ -26,6 +26,7 @@ use foundry_cheatcodes::CheatcodesBackend;
 use foundry_common::FoundryTransactionBuilder;
 use foundry_evm_core::{
     backend::{Backend, BackendResult, CowBackend, GLOBAL_FAIL_SLOT, handler_error},
+    cancellation::{Cancellation, CancellationGuard},
     constants::{
         CALLER, CHEATCODE_ADDRESS, CHEATCODE_CONTRACT_HASH, DEFAULT_CREATE2_DEPLOYER,
         DEFAULT_CREATE2_DEPLOYER_CODE, DEFAULT_CREATE2_DEPLOYER_DEPLOYER,
@@ -186,6 +187,11 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
             }
         }
 
+        // The backend can have been forked before the spec was resolved.
+        if backend.is_forked_mode() {
+            backend.set_spec_id(evm_env.spec);
+        }
+
         Self {
             backend: Arc::new(backend),
             evm_env,
@@ -257,9 +263,14 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         self.evm_env.spec
     }
 
-    /// Sets the EVM spec and updates spec-dependent gas parameters.
+    /// Sets the EVM spec and updates spec-dependent gas parameters. An active fork gets the state
+    /// its network gives the spec, see [`Backend::set_spec_id`].
     pub fn set_spec_id(&mut self, spec_id: SpecFor<FEN>) {
         self.evm_env = EvmFactoryFor::<FEN>::default().env_with_spec(self.evm_env, spec_id);
+        // Clones a shared backend only for a new spec.
+        if self.backend.is_forked_mode() && self.backend.evm_env().spec != spec_id {
+            self.backend_mut().set_spec_id(spec_id);
+        }
     }
 
     /// Returns the gas limit for calls and deployments.
@@ -383,6 +394,9 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
     /// This is used to set up the EVM state based on the prestate trace from
     /// `debug_traceTransaction`, which provides all accounts and storage slots
     /// that will be accessed during transaction execution.
+    ///
+    /// The trace holds the code the node executed with, so a fork running at a later hardfork gets
+    /// that hardfork's contracts again.
     pub fn apply_prestate_trace(
         &mut self,
         prestate: std::collections::BTreeMap<Address, alloy_rpc_types::trace::geth::AccountState>,
@@ -400,6 +414,7 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
                 backend.insert_account_storage(address, slot.into(), value.into());
             }
         }
+        backend.upgrade_fork();
         Ok(())
     }
 
@@ -679,10 +694,12 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
         self.call_tx_with_init(evm_env, tx, ext, None, self.inspector().clone())
     }
 
-    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance inspectors.
+    /// Performs a raw call like [`Self::call_raw`], but without the fuzz guidance and line coverage
+    /// inspectors.
     ///
-    /// The call collects no edge coverage, comparison operands, or dictionary values, so use it
-    /// for calls whose instrumentation output is discarded, such as invariant predicate checks.
+    /// The call collects no edge or line coverage, comparison operands, or dictionary values, so
+    /// use it for calls whose instrumentation output is discarded, such as invariant predicate
+    /// checks.
     pub fn call_raw_without_fuzz_instrumentation(
         &self,
         from: Address,
@@ -1238,7 +1255,7 @@ struct Execution<FEN: FoundryEvmNetwork> {
     state: PendingState,
     /// The environment after the transaction.
     env: EvmEnvFor<FEN>,
-    /// Whether the inspectors halted the execution due to cancellation.
+    /// Whether the cancellation stopped the execution.
     cancelled: bool,
 }
 
@@ -1255,6 +1272,8 @@ fn execute<FEN: FoundryEvmNetwork>(
     let edgecov_opcode = stack.inner.edgecov_opcode;
     let instrumented_edges = stack.inner.instrumented_edges;
     let instrumented_cmp_log = stack.inner.instrumented_cmp_log;
+    // The EVM only polls a cancellation that was active when it was created.
+    let cancellation = CancellationGuard::new(stack.inner.execution_cancellation.clone());
     let mut evm = backend.backend().create_evm();
     install_env::<FEN>(backend.backend(), &mut evm, env);
     match ext {
@@ -1283,10 +1302,8 @@ fn execute<FEN: FoundryEvmNetwork>(
     {
         env = EvmFactoryFor::<FEN>::default().env_with_spec(env, spec);
     }
-    Ok((
-        Execution { result, state: pending_state, env, cancelled: stack.execution_cancelled() },
-        evm,
-    ))
+    let cancelled = cancellation.cancelled();
+    Ok((Execution { result, state: pending_state, env, cancelled }, evm))
 }
 
 /// Returns the default environment of `FEN`.
@@ -1401,7 +1418,7 @@ impl<FEN: FoundryEvmNetwork> From<DeployResult<FEN>> for RawCallResult<FEN> {
 pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The status of the call
     pub exit_reason: Option<InstrStop>,
-    /// Whether the call was halted by the execution cancellation inspector.
+    /// Whether the execution cancellation stopped the call.
     pub execution_cancelled: bool,
     /// Whether the call reverted or not
     pub reverted: bool,
@@ -1422,7 +1439,7 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The logs emitted during the call
     pub logs: Vec<Log>,
     /// The labels assigned to addresses during the call
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     /// The traces of the call
     pub traces: Option<SparsedTraceArena>,
     /// Runtime bytecodes for contracts seen in the trace, used by debug source mapping.
@@ -1498,6 +1515,10 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     ///
     /// `None` when not recorded, or when a frame halted, such as on an invalid jump, at an
     /// instruction that is not recorded.
+    ///
+    /// With [`InspectorStack::collect_campaign_failure_provenance`], sites are only recorded from
+    /// the first cheatcode that can give a replay another result. Such a halt before it can be
+    /// left to the replay, whose provenance is `None`.
     pub failure_provenance: Option<B256>,
     /// Whether the call may give another result, or has an effect that is lost, if it is not run
     /// again although nothing in `state_changeset` changed. See
@@ -1521,7 +1542,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             gas_refunded: 0,
             stipend: 0,
             logs: Vec::new(),
-            labels: HashMap::default(),
+            labels: Default::default(),
             traces: None,
             debug_bytecodes: HashMap::default(),
             line_coverage: None,
@@ -2089,23 +2110,6 @@ impl EvmExecutionCancellation {
         Self::Campaign { early_exit, stop, deadline }
     }
 
-    /// Returns whether execution should stop, optionally polling a campaign deadline.
-    pub(crate) fn should_stop(&self, poll_deadline: bool) -> bool {
-        match self {
-            Self::EarlyExit(early_exit) => early_exit.should_stop(),
-            Self::Campaign { early_exit, stop, deadline } => {
-                if early_exit.should_stop() || stop.load(Ordering::Relaxed) {
-                    return true;
-                }
-                if poll_deadline && deadline.is_some_and(|deadline| Instant::now() > deadline) {
-                    stop.store(true, Ordering::Relaxed);
-                    return true;
-                }
-                false
-            }
-        }
-    }
-
     pub(crate) fn request_stop(&self) {
         if let Self::Campaign { stop, .. } = self {
             stop.store(true, Ordering::Relaxed);
@@ -2120,6 +2124,24 @@ impl EvmExecutionCancellation {
     pub(crate) const fn early_exit_ref(&self) -> &EarlyExit {
         match self {
             Self::EarlyExit(early_exit) | Self::Campaign { early_exit, .. } => early_exit,
+        }
+    }
+}
+
+impl Cancellation for EvmExecutionCancellation {
+    fn should_stop(&self) -> bool {
+        match self {
+            Self::EarlyExit(early_exit) => early_exit.should_stop(),
+            Self::Campaign { early_exit, stop, deadline } => {
+                if early_exit.should_stop() || stop.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                    stop.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }
         }
     }
 }
@@ -2157,15 +2179,16 @@ mod tests {
     use super::*;
     use crate::inspectors::{EdgeCovHit, EdgeKey};
     use alloy_eips::eip4788::SYSTEM_ADDRESS;
-    use alloy_primitives::{address, bytes};
+    use alloy_primitives::{address, bytes, hex};
     use alloy_rpc_types::TransactionRequest;
-    use evm2::{OpcodeSet, SpecId, interpreter::opcode::OpCode};
+    use evm2::{EvmFeatures, OpcodeSet, SpecId, interpreter::opcode::OpCode};
     use foundry_cheatcodes::{
         CheatsConfig,
         Vm::{
             assertEq_1Call, assertGt_0Call, assertLt_0Call, assertTrue_1Call,
-            broadcastRawTransactionCall, loadCall, mockCallRevert_1Call,
-            revertToStateAndDeleteCall, revertToStateCall, snapshotStateCall, storeCall,
+            broadcastRawTransactionCall, isIsolateModeCall, loadCall, mockCallRevert_1Call,
+            projectRootCall, randomUint_0Call, revertToStateAndDeleteCall, revertToStateCall,
+            sleepCall, snapshotStateCall, storeCall,
         },
     };
     use foundry_config::Config;
@@ -2860,13 +2883,14 @@ mod tests {
 
     #[test]
     fn early_exit_interrupts_active_evm_execution() {
-        const GAS_LIMIT: u64 = 1 << 24;
+        const GAS_LIMIT: u64 = 1 << 30;
         let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(GAS_LIMIT));
+        executor.evm_env_mut().version.tx_gas_limit_cap = u64::MAX;
         let early_exit = EarlyExit::new(false);
         executor.inspector_mut().set_early_exit(early_exit.clone());
 
         let target = Address::repeat_byte(0x11);
-        // JUMPDEST; PUSH1 0; JUMP loops until the inspector observes the interrupt.
+        // JUMPDEST; PUSH1 0; JUMP loops until `JUMPDEST` observes the interrupt.
         executor
             .set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])))
             .unwrap();
@@ -2894,6 +2918,42 @@ mod tests {
     }
 
     #[test]
+    fn early_exit_interrupts_isolated_calls() {
+        const GAS_LIMIT: u64 = 1 << 24;
+        let mut executor = eth_executor(
+            ExecutorBuilder::default()
+                .inspectors(|stack| stack.enable_isolation(true))
+                .gas_limit(GAS_LIMIT),
+        );
+        // An isolated call is a transaction from the calling contract.
+        executor.evm_env_mut().set_feature(EvmFeatures::EIP3607, false);
+        let early_exit = EarlyExit::new(false);
+        executor.inspector_mut().set_early_exit(early_exit.clone());
+
+        let target = Address::repeat_byte(0x11);
+        // CALLDATASIZE; PUSH1 14; JUMPI; PUSH0; PUSH0; PUSH1 1; PUSH0; PUSH0; ADDRESS; GAS; CALL;
+        // STOP calls itself with a byte of calldata, which loops over JUMPDEST; PUSH1 14; JUMP.
+        let code = hex!("36600e575f5f60015f5f305af1005b600e56");
+        executor.set_code(target, Bytecode::new_raw(Bytes::from(code))).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        executor.inspector_mut().set_early_exit_test_gate(entered_tx, release_rx, 14);
+        let handle = thread::spawn(move || {
+            executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap()
+        });
+        // The start of the isolated call polls as well, so wait until it loops.
+        entered_rx.recv().unwrap();
+        early_exit.record_ctrl_c();
+        release_tx.send(()).unwrap();
+
+        let result = handle.join().unwrap();
+        assert!(result.execution_cancelled);
+        assert!(!result.reverted);
+        assert!(result.gas_used < GAS_LIMIT / 2, "the isolated call ran out of gas");
+    }
+
+    #[test]
     fn completed_execution_is_not_retroactively_cancelled() {
         let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(1 << 24));
         let early_exit = EarlyExit::new(false);
@@ -2908,6 +2968,24 @@ mod tests {
         assert!(!result.reverted);
     }
 
+    #[test]
+    fn surrounding_cancellation_does_not_stop_other_executions() {
+        let stop = Arc::new(AtomicBool::new(true));
+        let cancellation = EvmExecutionCancellation::campaign(EarlyExit::new(false), stop, None);
+        let surrounding = CancellationGuard::new(Some(Arc::new(cancellation)));
+
+        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(1 << 20));
+        let target = Address::repeat_byte(0x11);
+        // JUMPDEST; PUSH0; JUMP loops until it runs out of gas.
+        executor
+            .set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x5f, 0x56])))
+            .unwrap();
+        let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
+        assert!(!result.execution_cancelled);
+        assert_eq!(result.exit_reason, Some(InstrStop::OutOfGas));
+        assert!(!surrounding.cancelled());
+    }
+
     const DEADLINE_GAS_LIMIT: u64 = 1 << 24;
 
     fn assert_campaign_deadline(code: &'static [u8]) -> RawCallResult {
@@ -2918,6 +2996,7 @@ mod tests {
             Some(Instant::now()),
         );
         executor.inspector_mut().set_execution_cancellation(cancellation);
+        executor.inspector_mut().collect_line_coverage(true);
 
         let target = Address::repeat_byte(0x11);
         executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
@@ -2941,7 +3020,59 @@ mod tests {
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        let result =
+            assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        // Line coverage does not count the instructions of the nested frame, which did not run.
+        let coverage = result.line_coverage.unwrap();
+        let hits = coverage.values().map(|map| map.instruction_hits().iter().collect::<Vec<_>>());
+        assert_eq!(hits.collect::<Vec<_>>(), [(0..9).map(|pc| (pc, 1)).collect::<Vec<_>>()]);
+    }
+
+    #[test]
+    fn campaign_deadline_is_polled_after_every_call() {
+        let mut executor = eth_executor(
+            ExecutorBuilder::default()
+                .inspectors(|stack| stack.cheatcodes(cheats_config()).logs(false))
+                .gas_limit(DEADLINE_GAS_LIMIT),
+        );
+        let target = Address::repeat_byte(0x11);
+        // Loop over a log and a call that forwards the calldata to the cheatcodes: JUMPDEST; PUSH0;
+        // PUSH0; LOG0; CALLDATASIZE; PUSH0; PUSH0; CALLDATACOPY; PUSH0; PUSH0; CALLDATASIZE; PUSH0;
+        // PUSH0; PUSH20 cheatcodes; GAS; CALL; POP; PUSH0; JUMP.
+        let mut code = vec![
+            0x5b, 0x5f, 0x5f, 0xa0, 0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x5f, 0x73,
+        ];
+        code.extend_from_slice(CHEATCODE_ADDRESS.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x5f, 0x56]);
+        executor.set_code(target, Bytecode::new_raw(code.into())).unwrap();
+
+        executor.inspector_mut().set_execution_deadline(
+            EarlyExit::new(false),
+            Instant::now() + Duration::from_millis(50),
+        );
+        let sleep = sleepCall { duration: U256::from(10) }.abi_encode();
+        let result = executor.transact_raw(CALLER, target, sleep.into(), U256::ZERO).unwrap();
+        assert!(result.execution_cancelled);
+        // Five sleeps reach the deadline, or fewer on a busy machine.
+        assert!(result.logs.len() <= 5, "{} calls", result.logs.len());
+    }
+
+    #[test]
+    fn calls_without_fuzz_instrumentation_collect_no_line_coverage() {
+        let mut executor = eth_executor(
+            ExecutorBuilder::default()
+                .inspectors(|stack| stack.line_coverage(true))
+                .gas_limit(1 << 24),
+        );
+        let target = Address::repeat_byte(0x11);
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x00]))).unwrap();
+
+        let call = executor.call_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
+        assert_eq!(call.line_coverage.unwrap().len(), 1);
+        let call = executor
+            .call_raw_without_fuzz_instrumentation(CALLER, target, Bytes::new(), U256::ZERO)
+            .unwrap();
+        assert!(call.line_coverage.is_none());
     }
 
     #[test]
@@ -3523,7 +3654,8 @@ mod tests {
             sites,
             branch,
             checks,
-        ] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b]
+            caller,
+        ] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c]
             .map(Address::with_last_byte);
         // Jump to the calldata and revert empty at pc 6 from 3, or at pc 10 from 7.
         let code =
@@ -3611,13 +3743,78 @@ mod tests {
         executor.inspector_mut().collect_failure_identity(false);
         assert_eq!(raw_failures(&mut executor).map(Option::unwrap), anchors);
 
+        // A fuzz campaign only records sites once a cheatcode can give a replay from the same state
+        // another result. Each run calls a cheatcode, then its target, and reverts empty.
+        executor.inspector_mut().collect_campaign_failure_provenance();
+        for (cheatcode, seed, records_sites) in [
+            (isIsolateModeCall::SELECTOR, None, false),
+            (projectRootCall::SELECTOR, None, true),
+            (randomUint_0Call::SELECTOR, None, true),
+            (randomUint_0Call::SELECTOR, Some(U256::ONE), false),
+        ] {
+            let core = &mut executor.inspector_mut().cheatcodes.as_mut().unwrap().core;
+            Arc::make_mut(&mut core.config).seed = seed;
+            let failures = |executor: &mut Executor<EthEvmNetwork>| {
+                runs.clone().map(|(target, calldata)| {
+                    // A branch that only the replay steps: PUSH0, PUSH0, JUMPI.
+                    let mut code = vec![0x5f, 0x5f, 0x57];
+                    // PUSH4 cheatcode, PUSH0, MSTORE, CALL(GAS, CHEATCODE_ADDRESS, 0, 28, 4, 0, 0).
+                    code.push(0x63);
+                    code.extend_from_slice(&cheatcode);
+                    code.extend_from_slice(&[
+                        0x5f, 0x52, 0x5f, 0x5f, 0x60, 4, 0x60, 28, 0x5f, 0x73,
+                    ]);
+                    code.extend_from_slice(CHEATCODE_ADDRESS.as_slice());
+                    code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+                    code.extend_from_slice(&forwarder(target, 1)[..32]);
+                    code.extend_from_slice(&[0x5f, 0x5f, 0xfd]);
+                    executor.set_code(caller, Bytecode::new_raw(code.into())).unwrap();
+                    let result =
+                        executor.call_raw(CALLER, caller, calldata.into(), U256::ZERO).unwrap();
+                    result.raw_failure().unwrap()
+                })
+            };
+            let campaign = failures(&mut executor);
+            for [a, b] in campaign.as_chunks::<2>().0 {
+                assert_eq!(a.provenance != b.provenance, records_sites);
+                assert_eq!(a.gas_used, b.gas_used);
+            }
+            // The replay steps every instruction, but records the same.
+            executor.inspector_mut().collect_failure_identity(true);
+            assert_eq!(failures(&mut executor), campaign);
+            executor.inspector_mut().collect_failure_identity(false);
+        }
+
         // A halt's instruction is not recorded, so replays of a call that halted cannot be
-        // checked.
-        executor.set_code(halt, Bytecode::new_raw(Bytes::from_static(&[0x5f, 0x56]))).unwrap();
+        // checked, unless it is an `INVALID` or a `REVERT` that halts, here on an empty stack. A
+        // campaign does not step them, so it leaves this to its replay, which running out of gas
+        // does not need.
         executor.set_code(forward, Bytecode::new_raw(forwarder(halt, 1))).unwrap();
-        let result = executor.call_raw(CALLER, forward, Bytes::new(), U256::ZERO).unwrap();
-        assert_eq!(result.exit_reason, Some(InstrStop::Revert));
-        assert_eq!(result.raw_failure(), None);
+        // Calls the callee without gas and reverts empty.
+        let mut out_of_gas = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73];
+        out_of_gas.extend_from_slice(callee.as_slice());
+        out_of_gas.extend_from_slice(&[0x5f, 0xf1, 0x5f, 0x5f, 0xfd]);
+        for (code, needs_replay, known) in [
+            (vec![0x5f, 0x56], true, false),
+            (out_of_gas, false, false),
+            (vec![0xfe], true, true),
+            (vec![0xfd], true, true),
+        ] {
+            executor.set_code(halt, Bytecode::new_raw(code.into())).unwrap();
+            let raw_failure = |executor: &mut Executor<EthEvmNetwork>| {
+                let result = executor.call_raw(CALLER, forward, Bytes::new(), U256::ZERO).unwrap();
+                assert_eq!(result.exit_reason, Some(InstrStop::Revert));
+                result.raw_failure()
+            };
+            executor.inspector_mut().collect_failure_provenance(true);
+            assert_eq!(raw_failure(&mut executor).is_some(), known);
+            executor.inspector_mut().collect_campaign_failure_provenance();
+            let campaign = raw_failure(&mut executor);
+            assert_eq!(campaign.is_some(), needs_replay);
+            executor.inspector_mut().collect_failure_identity(true);
+            assert_eq!(raw_failure(&mut executor), campaign.filter(|_| known));
+            executor.inspector_mut().collect_failure_identity(false);
+        }
 
         // Each pair differs only in where it failed.
         for [a, b] in anchors.as_chunks::<2>().0 {

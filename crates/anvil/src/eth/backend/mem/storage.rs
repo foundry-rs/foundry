@@ -192,6 +192,15 @@ impl InMemoryBlockStates {
         self.states.get(hash)
     }
 
+    /// Returns the state for the given `hash` if it can be read without loading it from disk.
+    ///
+    /// Unlike [`Self::get_state`], this also finds the structurally shared states of the secondary
+    /// tier, which stay in memory.
+    pub(crate) fn get_loaded_state(&self, hash: &B256) -> Option<&StateDb> {
+        self.get_state(hash)
+            .or_else(|| self.on_disk_states.get(hash).filter(|state| state.is_persistent()))
+    }
+
     /// Returns on-disk state for the given `hash` if present
     pub fn get_on_disk_state(&mut self, hash: &B256) -> Option<&StateDb> {
         if let Some(state) = self.on_disk_states.get_mut(hash) {
@@ -376,6 +385,18 @@ impl<N: Network> BlockchainStorage<N> {
             total_difficulty,
             ..Self::empty()
         }
+    }
+
+    /// Sets the state root of the genesis block, which changes the genesis hash.
+    ///
+    /// The genesis block must be the only block.
+    pub fn set_genesis_state_root(&mut self, state_root: B256) {
+        let Some(mut block) = self.blocks.remove(&self.genesis_hash) else { return };
+        match &mut block.header {
+            FoundryHeader::Tempo(header) => header.inner.state_root = state_root,
+            FoundryHeader::Ethereum(header) => header.state_root = state_root,
+        }
+        self.best_hash = self.insert_block(block);
     }
 
     /// Unwind the chain state back to the given block in storage.

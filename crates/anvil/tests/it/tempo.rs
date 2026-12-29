@@ -139,8 +139,7 @@ use anvil::eth::backend::tempo_consensus::TempoConsensus;
 use foundry_test_utils::assert_data_eq;
 #[cfg(feature = "cli")]
 use std::{
-    net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -285,6 +284,42 @@ fn anvil_binary() -> PathBuf {
     }
 
     foundry_test_utils::cargo_profile_dir().join("anvil")
+}
+
+/// Starts the Anvil CLI on a free port and returns its endpoint. Its output goes to the files
+/// `stdout` and `stderr` in `dir`.
+#[cfg(feature = "cli")]
+async fn spawn_anvil_cli(dir: &Path, args: &[&str]) -> (ChildGuard, String) {
+    let stdout = dir.join("stdout");
+    let stderr = dir.join("stderr");
+    let mut child = ChildGuard(
+        Command::new(anvil_binary())
+            .args(args)
+            .args(["--host", "127.0.0.1", "--port", "0", "--color", "never"])
+            .env("RUST_LOG", "off")
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&stdout).unwrap())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let output = std::fs::read_to_string(&stdout).unwrap();
+            if let Some(address) =
+                output.lines().find_map(|line| line.strip_prefix("Listening on "))
+            {
+                break format!("http://{address}");
+            }
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!("anvil exited with {status}: {}", std::fs::read_to_string(&stderr).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("anvil should finish startup");
+    (child, endpoint)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1525,45 +1560,10 @@ async fn test_tempo_t5_implicit_approvals_are_hardfork_gated() {
 #[cfg(feature = "cli")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_anvil_cli_tempo_t5_hardfork_precompile_smoke() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let port_arg = port.to_string();
-
-    let mut child = ChildGuard(
-        Command::new(anvil_binary())
-            .args([
-                "--network",
-                "tempo",
-                "--hardfork",
-                "tempo:T5",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port_arg,
-                "-q",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn anvil --hardfork tempo:T5"),
-    );
-
-    let endpoint = format!("http://127.0.0.1:{port}");
+    let temp = tempfile::tempdir().unwrap();
+    let (_child, endpoint) =
+        spawn_anvil_cli(temp.path(), &["--network", "tempo", "--hardfork", "tempo:T5"]).await;
     let provider = http_provider(&endpoint);
-    let mut ready = false;
-    for _ in 0..100 {
-        if provider.get_chain_id().await.is_ok() {
-            ready = true;
-            break;
-        }
-        if let Some(status) = child.0.try_wait().unwrap() {
-            panic!("anvil exited before serving RPC: {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(ready, "anvil --hardfork tempo:T5 should start serving RPC");
 
     let registry = IAddressRegistryRpc::new(ADDRESS_REGISTRY_ADDRESS, &provider);
     assert!(registry.isImplicitlyApproved(TIP20_CHANNEL_RESERVE_ADDRESS).call().await.unwrap());
@@ -1575,45 +1575,10 @@ async fn test_anvil_cli_tempo_t5_hardfork_precompile_smoke() {
 #[cfg(feature = "cli")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_anvil_cli_tempo_t6_hardfork_receive_policy_guard_smoke() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let port_arg = port.to_string();
-
-    let mut child = ChildGuard(
-        Command::new(anvil_binary())
-            .args([
-                "--network",
-                "tempo",
-                "--hardfork",
-                "tempo:T6",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port_arg,
-                "-q",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn anvil --hardfork tempo:T6"),
-    );
-
-    let endpoint = format!("http://127.0.0.1:{port}");
+    let temp = tempfile::tempdir().unwrap();
+    let (_child, endpoint) =
+        spawn_anvil_cli(temp.path(), &["--network", "tempo", "--hardfork", "tempo:T6"]).await;
     let provider = http_provider(&endpoint);
-    let mut ready = false;
-    for _ in 0..100 {
-        if provider.get_chain_id().await.is_ok() {
-            ready = true;
-            break;
-        }
-        if let Some(status) = child.0.try_wait().unwrap() {
-            panic!("anvil exited before serving RPC: {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(ready, "anvil --hardfork tempo:T6 should start serving RPC");
 
     let receipt = IReceivePolicyGuard::ClaimReceiptV1::new(
         PATH_USD,
@@ -3631,6 +3596,48 @@ async fn test_tempo_trace_call_many_distinguishes_expiring_nonce_transactions() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_debug_trace_call_many_distinguishes_expiring_nonce_transactions() {
+    for hardfork in [TempoHardfork::T1, TempoHardfork::T1B] {
+        let (_api, handle) = spawn(
+            NodeConfig::test_tempo()
+                .with_hardfork(Some(hardfork.into()))
+                .with_genesis_timestamp(Some(1u64)),
+        )
+        .await;
+        let provider = handle.http_provider();
+        let from = handle.dev_accounts().next().unwrap();
+        let request = |target| {
+            serde_json::json!({
+                "from": from,
+                "type": "0x76",
+                "nonceKey": U256::MAX,
+                "gas": "0x1e8480",
+                "validBefore": 25,
+                "calls": [{"to": target, "value": "0x0", "input": "0x"}],
+            })
+        };
+
+        let response = provider
+            .raw_request::<_, serde_json::Value>(
+                "debug_traceCallMany".into(),
+                (
+                    serde_json::json!([{
+                        "transactions": [request(Address::random()), request(Address::random())],
+                    }]),
+                    serde_json::json!({}),
+                    serde_json::json!({"tracer": "callTracer"}),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let traces = response[0].as_array().unwrap();
+        assert_eq!(traces.len(), 2, "{hardfork:?}: {response}");
+        assert!(traces.iter().all(|trace| trace["error"].is_null()), "{hardfork:?}: {response}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_call_supports_top_level_create() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
     let provider = handle.http_provider();
@@ -5185,12 +5192,13 @@ async fn test_tempo_nonzero_lane_pending_tx_does_not_advance_scalar_nonce() {
 
     let tempo_tx = TempoTransaction {
         nonce_key: U256::from(42),
-        nonce: 7,
+        nonce: 0,
         ..alpha_fee_tx(chain_id, base_fee, vec![path_usd_call(calldata)])
     };
 
     let encoded = sign_tempo(&signer, tempo_tx).await;
     let _ = provider.send_raw_transaction(&encoded).await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 
     let pending_nonce =
         provider.get_transaction_count(from).block_id(BlockId::pending()).await.unwrap();
@@ -8625,49 +8633,21 @@ async fn tempo_consensus_single_block_epochs_announce_before_rotation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tempo_consensus_cli_seed_and_epoch_length() {
     let temp = tempfile::tempdir().unwrap();
-    let stdout = temp.path().join("stdout");
     let stderr = temp.path().join("stderr");
     let seed = B256::repeat_byte(0x42);
-    let mut child = ChildGuard(
-        Command::new(anvil_binary())
-            .args([
-                "--network",
-                "tempo",
-                "--tempo.epoch-length",
-                "3",
-                "--tempo.consensus-seed",
-                &seed.to_string(),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--no-mining",
-                "--color",
-                "never",
-            ])
-            .env("RUST_LOG", "off")
-            .stdin(Stdio::null())
-            .stdout(std::fs::File::create(&stdout).unwrap())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let output = std::fs::read_to_string(&stdout).unwrap();
-            if let Some(address) =
-                output.lines().find_map(|line| line.strip_prefix("Listening on "))
-            {
-                break format!("http://{address}");
-            }
-            if let Some(status) = child.0.try_wait().unwrap() {
-                panic!("anvil exited with {status}: {}", std::fs::read_to_string(&stderr).unwrap());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("anvil should finish startup");
+    let (child, endpoint) = spawn_anvil_cli(
+        temp.path(),
+        &[
+            "--network",
+            "tempo",
+            "--tempo.epoch-length",
+            "3",
+            "--tempo.consensus-seed",
+            &seed.to_string(),
+            "--no-mining",
+        ],
+    )
+    .await;
     let provider = http_provider(&endpoint);
     let identity = tempo_consensus_identity(&provider).await;
     let expected = TempoConsensus::new(seed, NonZeroU64::new(3).unwrap()).identity();

@@ -16,6 +16,7 @@ use foundry_cli::{
     utils::{self, LoadConfig},
 };
 use foundry_common::{
+    abi::reconstruct_event_params,
     fmt::{UIfmt, format_token},
     shell,
 };
@@ -513,11 +514,9 @@ fn format_log(log: &Log, event: Option<&Event>) -> (String, bool) {
 /// Formats decoded event parameters in declaration order.
 fn format_log_params(event: &Event, log: &Log) -> Option<String> {
     let decoded = event.decode_log(log.data()).ok()?;
-    let mut indexed = decoded.indexed.iter();
-    let mut body = decoded.body.iter();
+    let values = reconstruct_event_params(event, &decoded);
     let mut result = String::from("\ndecoded:");
-    for (i, input) in event.inputs.iter().enumerate() {
-        let value = if input.indexed { indexed.next() } else { body.next() }?;
+    for (i, (input, value)) in event.inputs.iter().zip(&values).enumerate() {
         let name = if input.name.is_empty() { format!("param{i}") } else { input.name.clone() };
         write!(result, "\n\t{name}: {}", format_token(value)).ok()?;
     }

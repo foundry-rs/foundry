@@ -946,8 +946,8 @@ async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
     );
 }
 
-// A browser wallet cannot carry a sponsor's signature, and a permit is signed before its
-// transaction is built, so these fail before the wallet is asked to sign anything.
+// A browser wallet drops Tempo transaction fields and cannot carry a sponsor's signature, so these
+// fail before the wallet starts, even with a zero nonce key or `--legacy`.
 #[casttest]
 fn browser_rejects_tempo_options_before_signing(cmd: _) {
     let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -958,8 +958,17 @@ fn browser_rejects_tempo_options_before_signing(cmd: _) {
                          standard EVM transactions, which a sponsor cannot pay for";
     let tempo_error = "Tempo transaction options cannot be combined with --browser: browser \
                        wallets sign standard EVM transactions";
+    let send = ["send", to, "0x"];
+    let legacy = ["--legacy", "--tempo.valid-before", "99999999999"];
     for (args, error) in [
-        ([&["send", to, "0x"][..], &sponsor].concat(), sponsor_error),
+        ([&send[..], &sponsor].concat(), sponsor_error),
+        ([&send[..], &["--tempo.fee-token", to]].concat(), tempo_error),
+        ([&send[..], &["--tempo.nonce-key", "0"]].concat(), tempo_error),
+        ([&send[..], &["--tempo.expires", "60"]].concat(), tempo_error),
+        ([&send[..], &["--tempo.valid-after", "1"]].concat(), tempo_error),
+        ([&send[..], &["--tempo.key-id", to]].concat(), tempo_error),
+        ([&send[..], &legacy].concat(), tempo_error),
+        (vec!["keychain", "revoke", to, "--tempo.nonce-key", "2"], tempo_error),
         ([&permit[..], &sponsor].concat(), tempo_error),
         ([&permit[..], &["--tempo.fee-token", to]].concat(), tempo_error),
         ([&permit[..], &["--tempo.nonce-key", "0"]].concat(), tempo_error),
@@ -969,34 +978,6 @@ fn browser_rejects_tempo_options_before_signing(cmd: _) {
             .args(["--browser", "--browser-disable-open", "--rpc-url", "http://127.0.0.1:1"])
             .assert_failure()
             .stderr_eq(format!("Error: {error}\n"));
-    }
-}
-
-// A browser wallet drops Tempo transaction fields, so a send or keychain change that would be a
-// Tempo transaction fails before the wallet sees it, even with a zero nonce key or `--legacy`.
-#[casttest]
-async fn browser_rejects_tempo_transactions(prj: _) {
-    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
-    let rpc = handle.http_endpoint();
-    let from = handle.dev_accounts().next().unwrap();
-    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
-    let legacy = ["--legacy", "--tempo.valid-before", "99999999999", "--gas-limit", "100000"];
-    for (command, args) in [
-        (&["send", to, "0x"][..], &["--tempo.nonce-key", "0"][..]),
-        (&["send", to, "0x"], &legacy),
-        (&["keychain", "revoke", to], &["--tempo.nonce-key", "2", "--gas-limit", "100000"]),
-    ] {
-        let error = browser_wallet_request(&prj, &rpc, from, command, args).await.unwrap_err();
-        assert_data_eq!(
-            error,
-            str![[r#"
-Waiting for wallet connection...
-Wallet connected: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-Chain ID: 31337
-Error: Tempo transaction options cannot be combined with --browser: browser wallets sign standard EVM transactions
-
-"#]]
-        );
     }
 }
 

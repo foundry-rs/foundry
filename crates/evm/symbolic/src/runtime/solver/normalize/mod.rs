@@ -1,6 +1,7 @@
 //! Constraint and expression normalization for solver queries.
 
-use super::*;
+use super::{reasoning::remove_implied_monotonic_constraints, *};
+use std::cell::{OnceCell, RefCell};
 
 mod mul_div;
 mod polynomial;
@@ -22,12 +23,37 @@ pub(super) use mul_div::{shift_power, shifted_operands};
 pub(super) struct NormalizationCache {
     normalized: HashMap<SymBoolExpr, SymBoolExpr>,
     requires_independent_context: HashMap<SymBoolExpr, bool>,
+    /// Independent groups of conjuncts, simplified. The queries of a path differ in few groups.
+    groups: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
+    /// Whole conjunctions, normalized. A branch normalizes the same set several times: its
+    /// feasibility check, the complement check of its sibling, and its model.
+    sets: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
+    /// Normalized conjunctions without the comparisons the others imply.
+    without_implied_monotonic: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
 }
 
 impl NormalizationCache {
     pub(super) fn clear(&mut self) {
         self.normalized.clear();
         self.requires_independent_context.clear();
+        self.groups.clear();
+        self.sets.clear();
+        self.without_implied_monotonic.clear();
+    }
+
+    /// Returns the memoized [`remove_implied_monotonic_constraints`] of a normalized conjunction.
+    pub(super) fn remove_implied_monotonic_constraints(
+        &mut self,
+        constraints: Vec<SymBoolExpr>,
+    ) -> Vec<SymBoolExpr> {
+        if let Some(reduced) = self.without_implied_monotonic.get(&constraints) {
+            return reduced.clone();
+        }
+        let reduced = remove_implied_monotonic_constraints(constraints.clone());
+        if self.without_implied_monotonic.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.without_implied_monotonic.insert(constraints, reduced.clone());
+        }
+        reduced
     }
 
     /// Returns the memoized context-dependence classification of one conjunct.
@@ -49,6 +75,22 @@ pub(super) fn normalize_constraints_for_solver_cached(
     constraints: &[SymBoolExpr],
     cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
+    if let Some(normalized) = cache.sets.get(constraints) {
+        return normalized.clone();
+    }
+    let normalized = normalize_constraints_for_solver_uncached(cx, constraints, cache);
+    // A run that timed out may have skipped rewrites, so only complete results are reused.
+    if cache.sets.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out() {
+        cache.sets.insert(constraints.to_vec(), normalized.clone());
+    }
+    normalized
+}
+
+fn normalize_constraints_for_solver_uncached(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    cache: &mut NormalizationCache,
+) -> Vec<SymBoolExpr> {
     let mut changed_conjuncts = HashSet::default();
     let normalized = normalize_constraint_batch(
         constraints.iter().map(|constraint| {
@@ -56,7 +98,8 @@ pub(super) fn normalize_constraints_for_solver_cached(
                 normalized.clone()
             } else {
                 let normalized = normalize_bool_for_solver(cx, constraint.clone());
-                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out()
+                {
                     cache.normalized.insert(constraint.clone(), normalized.clone());
                 }
                 normalized
@@ -68,21 +111,20 @@ pub(super) fn normalize_constraints_for_solver_cached(
         }),
         constraints.len(),
     );
-    normalize_contextually(cx, normalized, &changed_conjuncts, |constraint| {
-        cache.requires_independent_context(constraint)
-    })
+    normalize_contextually(cx, normalized, &changed_conjuncts, cache)
 }
 
 /// Applies context-dependent rewrites to an already context-free-normalized conjunction.
 fn normalize_contextually(
     cx: &mut SymCx,
-    normalized: Vec<SymBoolExpr>,
+    mut normalized: Vec<SymBoolExpr>,
     changed_conjuncts: &HashSet<SymBoolExpr>,
-    mut requires_independent_context: impl FnMut(&SymBoolExpr) -> bool,
+    cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
     if matches!(normalized.as_slice(), [expr] if expr.as_const() == Some(false)) {
         return normalized;
     }
+    drop_looser_bounds(&mut normalized);
 
     // Context-dependent rewrites must not contribute facts to the context that proves them. Mark
     // candidates by syntax rather than by whether the full context happens to prove a rewrite:
@@ -91,13 +133,14 @@ fn normalize_contextually(
     // iterates its input on every propagation round, and classification walks the whole DAG.
     let retained = normalized
         .iter()
-        .filter(|constraint| !requires_independent_context(constraint))
+        .filter(|constraint| !cache.requires_independent_context(constraint))
         .collect::<Vec<_>>();
     let context = ConstraintContext::from_constraints_with_lower_bounds(
         retained.iter().copied(),
         retained.len(),
         false,
-    );
+    )
+    .sealed();
     let normalized_len = normalized.len();
     let normalized = normalize_constraint_batch(
         normalized.into_iter().map(|constraint| {
@@ -106,20 +149,71 @@ fn normalize_contextually(
         }),
         normalized_len,
     );
-    normalize_bounded_comparisons(cx, normalized)
+    normalize_bounded_comparisons(cx, &normalized, cache)
+}
+
+/// Drops each comparison of a word with a constant that a tighter one implies, such as `3 < x` next
+/// to `7 < x`. Each round of a loop up to `x` leaves such a comparison on the path, and the passes
+/// that follow compare each conjunct with all others.
+fn drop_looser_bounds(constraints: &mut Vec<SymBoolExpr>) {
+    // The word, whether the constant is below it, and whether the comparison is strict.
+    let constant_bound = |constraint: &SymBoolExpr| {
+        let (small, large, strict) = literal_order(constraint)?;
+        match (small.as_const(), large.as_const()) {
+            (Some(bound), None) => Some(((large.clone(), true, strict), bound)),
+            (None, Some(bound)) => Some(((small.clone(), false, strict), bound)),
+            _ => None,
+        }
+    };
+    let mut tightest = HashMap::<_, U256>::default();
+    for (key, bound) in constraints.iter().filter_map(constant_bound) {
+        let is_lower = key.1;
+        let tightest = tightest.entry(key).or_insert(bound);
+        *tightest = if is_lower { bound.max(*tightest) } else { bound.min(*tightest) };
+    }
+    constraints.retain(|constraint| {
+        constant_bound(constraint).is_none_or(|(key, bound)| tightest[&key] == bound)
+    });
 }
 
 /// Simplifies predicates using only the other, still-retained conjuncts.
+///
+/// Each conjunct gets a context of all the others, so the work grows quadratically with their
+/// number. A fact applies only to an expression that contains its operands, so conjuncts that share
+/// no symbol cannot simplify each other, and each group of conjuncts that do is simplified alone.
 fn normalize_bounded_comparisons(
     cx: &mut SymCx,
-    mut constraints: Vec<SymBoolExpr>,
+    constraints: &[SymBoolExpr],
+    cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
+    let mut normalized = Vec::with_capacity(constraints.len());
+    for group in independent_constraint_groups(constraints, &CongruencePlan::default()) {
+        let group = if let Some(simplified) = cache.groups.get(&group) {
+            simplified.clone()
+        } else {
+            let simplified = normalize_bounded_group(cx, group.clone());
+            if cache.groups.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out() {
+                cache.groups.insert(group, simplified.clone());
+            }
+            simplified
+        };
+        if matches!(group.as_slice(), [expr] if expr.as_const() == Some(false)) {
+            return group;
+        }
+        normalized.extend(group);
+    }
+    // Restore the order of the whole conjunction, which cache keys rely on.
+    sort_dedup_bool_exprs(&mut normalized);
+    normalized
+}
+
+fn normalize_bounded_group(cx: &mut SymCx, mut constraints: Vec<SymBoolExpr>) -> Vec<SymBoolExpr> {
     // Later predicates can expose guards needed by earlier ones. Revisit the retained
     // conjunction, but bound the work; unfinished simplification is still sound SMT input.
     for _ in 0..MAX_CONTEXTUAL_PASSES {
         let previous = constraints.clone();
         let mut index = 0;
-        while index < constraints.len() {
+        while index < constraints.len() && !cx.timed_out() {
             let context = ConstraintContext::for_rewrite(cx, &constraints, index);
             constraints[index] = context.normalize_bool(cx, constraints[index].clone(), false);
             // Revisit each newly exposed conjunct with the retained supporting facts. Otherwise a
@@ -405,6 +499,8 @@ fn absorb_negated_disjuncts(cx: &mut SymCx, condition: &SymBoolExpr) -> Option<S
 }
 
 /// Returns whether every expression in `subset` appears in `superset`.
+///
+/// Both slices must be strictly sorted (sorted and deduplicated) according to [`bool_expr_cmp`].
 pub(super) fn sorted_bool_exprs_are_subset(
     subset: &[SymBoolExpr],
     superset: &[SymBoolExpr],
@@ -412,13 +508,32 @@ pub(super) fn sorted_bool_exprs_are_subset(
     if subset.len() > superset.len() {
         return false;
     }
+    debug_assert!(subset.windows(2).all(|pair| bool_expr_cmp(&pair[0], &pair[1]).is_lt()));
+    debug_assert!(superset.windows(2).all(|pair| bool_expr_cmp(&pair[0], &pair[1]).is_lt()));
 
-    let superset: HashSet<_> = superset.iter().collect();
-    subset.iter().all(|expected| superset.contains(expected))
+    let mut sup = superset.iter();
+    for expected in subset {
+        loop {
+            let Some(candidate) = sup.next() else {
+                return false;
+            };
+            match bool_expr_cmp(candidate, expected) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => break,
+                std::cmp::Ordering::Greater => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Normalizes one boolean expression into an equivalent, solver-friendlier form.
+///
+/// Every rewrite is optional, so once the run has timed out, the rest stays as it is.
 pub(crate) fn normalize_bool_for_solver(cx: &mut SymCx, expr: SymBoolExpr) -> SymBoolExpr {
+    if cx.timed_out() {
+        return expr;
+    }
     expr.fold(cx, &mut normalize_bool_node_for_solver)
 }
 
@@ -646,6 +761,16 @@ pub(super) struct ConstraintContext {
     strict_order_facts: HashSet<(SymExpr, SymExpr)>,
     /// The least signed upper bound each word is asserted to have, by a `<s` conjunct.
     signed_upper_bounds: HashMap<SymExpr, I256>,
+    /// For each factor `x` of a product `x * k` that a literal `<=` or `<` conjunct asserts to be
+    /// at most `large`, the pairs `(k, large)` in the iteration order of `facts`, built on first
+    /// use.
+    scaled_order_facts: OnceCell<HashMap<SymExpr, Vec<(SymExpr, SymExpr)>>>,
+    /// Whether the context is complete, so [`Self::interval`] may reuse its results.
+    sealed: bool,
+    /// What [`Self::interval`] returned for each word once the context was sealed. Each call
+    /// starts a fresh walk with the full budget, so its result depends only on the context and
+    /// the word.
+    intervals: RefCell<HashMap<SymExpr, Option<WordInterval>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -786,7 +911,13 @@ impl SignedInterval {
 
 impl ConstraintContext {
     pub(super) fn new(constraints: &[SymBoolExpr]) -> Self {
-        Self::from_constraints(constraints.iter(), constraints.len())
+        Self::from_constraints(constraints.iter(), constraints.len()).sealed()
+    }
+
+    /// Marks the context complete, so no later change can invalidate a cached interval.
+    const fn sealed(mut self) -> Self {
+        self.sealed = true;
+        self
     }
 
     /// Decides whether `predicate` is implied true or false by the facts in this context.
@@ -803,7 +934,7 @@ impl ConstraintContext {
         match predicate.kind() {
             SymBoolExprKind::Const(value) => Some(*value),
             SymBoolExprKind::Not(inner) => self.decide_predicate(cx, inner).map(|value| !value),
-            SymBoolExprKind::And(terms) => {
+            SymBoolExprKind::And(terms) => ensure_sufficient_stack(|| {
                 let mut all_true = true;
                 for term in terms.iter() {
                     match self.decide_predicate(cx, term) {
@@ -813,7 +944,7 @@ impl ConstraintContext {
                     }
                 }
                 all_true.then_some(true)
-            }
+            }),
             SymBoolExprKind::Cmp(op, left, right) => {
                 if *op == SymCmpOp::Eq
                     && (self.strict_order_facts.contains(&(left.clone(), right.clone()))
@@ -864,7 +995,7 @@ impl ConstraintContext {
         for constraint in supporting {
             context.record_scaled_zero_fact(cx, constraint);
         }
-        context
+        context.sealed()
     }
 
     /// Builds a context for refuting the whole conjunction, which also learns the products that
@@ -874,9 +1005,9 @@ impl ConstraintContext {
     /// stays asserted. This context must not justify removing or rewriting a conjunct; use
     /// [`Self::for_rewrite`] for that.
     pub(super) fn for_refutation(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> Self {
-        let mut context = Self::new(constraints);
+        let mut context = Self::from_constraints(constraints.iter(), constraints.len());
         context.record_non_wrapping_products(cx, constraints.iter());
-        context
+        context.sealed()
     }
 
     fn from_constraints_with_lower_bounds<'a>(
@@ -885,6 +1016,11 @@ impl ConstraintContext {
         promote_unsigned_bounds: bool,
     ) -> Self {
         let mut context = Self::default();
+        // Each conjunct is a fact, and most bound a word, so the maps would otherwise grow by
+        // rehashing in every context built for a group.
+        context.facts.reserve(constraint_count);
+        context.upper_bounds.reserve(constraint_count);
+        context.lower_bounds.reserve(constraint_count);
         for constraint in constraints.clone() {
             mark_conjuncts(constraint, &mut context.facts);
             context.record_exact_value_constraint(constraint);
@@ -1336,9 +1472,21 @@ impl ConstraintContext {
     }
 
     fn bounded_bool_value(&self, expr: &SymBoolExpr) -> Option<bool> {
+        self.bounded_bool_value_cached(expr, &mut HashMap::default())
+    }
+
+    /// Like [`Self::bounded_bool_value`]. `conjunctions` keeps the value of each conjunction, so
+    /// one that several others share is decided once.
+    fn bounded_bool_value_cached(
+        &self,
+        expr: &SymBoolExpr,
+        conjunctions: &mut HashMap<SymBoolExpr, Option<bool>>,
+    ) -> Option<bool> {
         match expr.kind() {
             SymBoolExprKind::Const(value) => Some(*value),
-            SymBoolExprKind::Not(value) => self.bounded_bool_value(value).map(|value| !value),
+            SymBoolExprKind::Not(value) => {
+                self.bounded_bool_value_cached(value, conjunctions).map(|value| !value)
+            }
             SymBoolExprKind::Cmp(op, left, right) => {
                 // Solmate's `mulDivDown` overflow guard `MAX / y < x` is false once `x * y`
                 // cannot overflow, as `x * y <= MAX` implies `x <= MAX / y` for `y != 0`.
@@ -1414,17 +1562,24 @@ impl ConstraintContext {
             }
             // Decides a conjunction such as unoptimized checked multiplication's
             // `x != 0 && x <= MAX / c`.
-            SymBoolExprKind::And(terms) => {
+            SymBoolExprKind::And(terms) => ensure_sufficient_stack(|| {
+                if let Some(value) = conjunctions.get(expr) {
+                    return *value;
+                }
                 let mut value = Some(true);
                 for term in terms.iter() {
-                    match self.bounded_bool_value(term) {
-                        Some(false) => return Some(false),
+                    match self.bounded_bool_value_cached(term, conjunctions) {
+                        Some(false) => {
+                            value = Some(false);
+                            break;
+                        }
                         Some(true) => {}
                         None => value = None,
                     }
                 }
+                conjunctions.insert(expr.clone(), value);
                 value
-            }
+            }),
         }
     }
 
@@ -2011,8 +2166,15 @@ impl ConstraintContext {
     }
 
     fn interval(&self, expr: &SymExpr) -> Option<WordInterval> {
-        let mut walk = IntervalWalk::new();
-        self.interval_cached(expr, &mut walk)
+        if !self.sealed {
+            return self.interval_cached(expr, &mut IntervalWalk::new());
+        }
+        if let Some(interval) = self.intervals.borrow().get(expr) {
+            return *interval;
+        }
+        let interval = self.interval_cached(expr, &mut IntervalWalk::new());
+        self.intervals.borrow_mut().insert(expr.clone(), interval);
+        interval
     }
 
     fn interval_cached(&self, expr: &SymExpr, walk: &mut IntervalWalk) -> Option<WordInterval> {
@@ -2519,6 +2681,9 @@ pub(crate) fn normalize_expr_for_solver(cx: &mut SymCx, expr: SymExpr) -> SymExp
     if let Some(normalized) = cx.solver_normalized_word(&expr) {
         return normalized;
     }
+    if cx.timed_out() {
+        return expr;
+    }
     let normalized = expr.fold(cx, &mut normalize_expr_node_for_solver);
     cx.record_solver_normalized_word(expr, normalized.clone());
     normalized
@@ -2821,17 +2986,26 @@ impl SymExpr {
             });
         }
         let SymExprKind::Ite(condition, then_expr, else_expr) = self.kind() else { return None };
+        // Arms can share `ite`s, such as when each word is a choice between all earlier ones.
+        if let Some(check) = cx.solver_zero_check(self, nonzero) {
+            return check;
+        }
+        if cx.timed_out() {
+            return None;
+        }
         let branch = |cx: &mut SymCx, expr: &Self| {
-            expr.normalize_zero_check_for_solver(cx, nonzero).unwrap_or_else(|| {
-                let expr = normalize_expr_for_solver(cx, expr.clone());
-                let zero = Self::zero(cx);
-                let zero_check = SymBoolExpr::eq(cx, expr, zero);
-                if nonzero { zero_check.not(cx) } else { zero_check }
-            })
+            ensure_sufficient_stack(|| expr.normalize_zero_check_for_solver(cx, nonzero))
+                .unwrap_or_else(|| {
+                    let expr = normalize_expr_for_solver(cx, expr.clone());
+                    let zero = Self::zero(cx);
+                    let zero_check = SymBoolExpr::eq(cx, expr, zero);
+                    if nonzero { zero_check.not(cx) } else { zero_check }
+                })
         };
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
         if then_check.contains_udiv() || else_check.contains_udiv() {
+            cx.record_solver_zero_check(self.clone(), nonzero, None);
             return None;
         }
         // `ite(c, a, b) == 0 => (c && a == 0) || (!c && b == 0)`, and likewise for `!= 0`.
@@ -2839,14 +3013,15 @@ impl SymExpr {
         let then_condition = SymBoolExpr::and(cx, vec![condition.clone(), then_check]);
         let not_condition = condition.not(cx);
         let else_condition = SymBoolExpr::and(cx, vec![not_condition, else_check]);
-        Some(SymBoolExpr::or(cx, vec![then_condition, else_condition]))
+        let check = SymBoolExpr::or(cx, vec![then_condition, else_condition]);
+        cx.record_solver_zero_check(self.clone(), nonzero, Some(check.clone()));
+        Some(check)
     }
 }
 
 impl ConstraintContext {
     fn word_bool_always_true(&self, cx: &mut SymCx, expr: &SymExpr) -> bool {
-        let mut terms = Vec::new();
-        expr.push_or_terms(&mut terms);
+        let terms = expr.or_terms();
         if terms.len() <= 1 {
             return false;
         }
@@ -3114,6 +3289,10 @@ impl ConstraintContext {
     /// Learns multiplication safety from a retained successful overflow guard.
     fn record_non_wrapping_product(&mut self, cx: &mut SymCx, constraint: &SymBoolExpr) -> bool {
         let fact = bitwise_bool_word_fact(cx, constraint).unwrap_or_else(|| constraint.clone());
+        // Every guard shape below divides by a factor, and negating a term keeps its words.
+        if !fact.contains_udiv() {
+            return false;
+        }
         let factors = if let Some(factors) = self.checked_product_factors(&fact, None) {
             Some(factors)
         } else if let Some(factors) = Self::division_guard_factors(&fact) {

@@ -15,6 +15,7 @@ use alloy_signer_local::PrivateKeySigner;
 use anvil::{NodeConfig, spawn};
 use foundry_common::provider::RetryProvider;
 use foundry_evm_hardforks::EthereumHardfork;
+use std::sync::Arc;
 
 const DEAD: Address = address!("0x000000000000000000000000000000000000dEaD");
 const LOG_DATA: alloy_primitives::Bytes = bytes!("11112222");
@@ -375,4 +376,29 @@ async fn rejects_empty_authorization_list() {
     let err = err.as_error_resp().unwrap();
     assert_eq!(err.code, -32003);
     assert_eq!(err.message, "EIP-7702 authorization list is empty");
+}
+
+// A transaction with an authorization by its own sender raises the nonce by two. Mining commits the
+// block before the pool drops the transaction, which must not leave a stale pending nonce.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_nonce_includes_mined_self_authorization() {
+    let (api, handle) = spawn(prague().with_no_mining(true)).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let wallet = handle.dev_wallets().next().unwrap();
+    let from = wallet.address();
+    let tx = TransactionRequest {
+        authorization_list: Some(vec![sign_authorization(&wallet, DEAD, 1)]),
+        ..Default::default()
+    }
+    .with_from(from)
+    .with_to(from);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    let tx = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
+
+    // Mine the transaction without removing it from the pool.
+    api.backend.mine_block(vec![Arc::new(tx.try_into().unwrap())]).await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+
+    assert_eq!(provider.get_transaction_count(from).await.unwrap(), 2);
+    assert_eq!(provider.get_transaction_count(from).pending().await.unwrap(), 2);
 }

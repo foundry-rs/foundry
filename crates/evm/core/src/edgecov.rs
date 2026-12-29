@@ -12,6 +12,7 @@
 //! once it ran. Hits and operands are kept per thread in dense tables indexed by ID, and taken
 //! once the call ends.
 
+use crate::cancellation::{self, poll_at_jumpdests};
 use alloy_primitives::{Address, U256};
 use evm2::{
     EvmConfig, EvmTypesHost, ExecutionConfig, OpcodeConfig, SpecId, Version,
@@ -254,34 +255,57 @@ fn cmplog(cx: _) -> Result {
     })
 }
 
-/// Adds the `EDGECOV` and `CMPLOG` instructions to `config`.
+/// Adds Foundry's instructions to `config`: the `EDGECOV` and `CMPLOG` probes and, if
+/// `cancellable`, the [`cancellation`] polls at `JUMPDEST`.
 pub(crate) const fn with_instrumentation<T: EvmTypesHost>(
     mut config: OpcodeConfig<T>,
+    cancellable: bool,
 ) -> OpcodeConfig<T> {
     config.set_instruction::<edgecov<T>>(EDGECOV, 0);
     config.set_instruction::<cmplog<T>>(CMPLOG, 0);
+    if cancellable {
+        poll_at_jumpdests(&mut config);
+    }
     config
 }
 
-/// The base opcode table of `BASE_SPEC_ID` with the instrumentation opcodes.
-struct InstrumentedConfig<T, const BASE_SPEC_ID: u32>(PhantomData<fn() -> T>);
+/// Returns the execution config of `Cancellable` if the execution that runs on this thread can be
+/// cancelled, and of `C` otherwise.
+pub(crate) fn select_config<T, C, Cancellable>() -> ExecutionConfig<T>
+where
+    T: EvmTypesHost,
+    C: EvmConfig<T>,
+    Cancellable: EvmConfig<T>,
+{
+    if cancellation::is_active() {
+        ExecutionConfig::for_config::<Cancellable>()
+    } else {
+        ExecutionConfig::for_config::<C>()
+    }
+}
 
-impl<T: EvmTypesHost, const BASE_SPEC_ID: u32> EvmConfig<T>
-    for InstrumentedConfig<T, BASE_SPEC_ID>
+/// The base opcode table of `BASE_SPEC_ID` with the instrumentation.
+struct InstrumentedConfig<T, const BASE_SPEC_ID: u32, const CANCELLABLE: bool>(
+    PhantomData<fn() -> T>,
+);
+
+impl<T: EvmTypesHost, const BASE_SPEC_ID: u32, const CANCELLABLE: bool> EvmConfig<T>
+    for InstrumentedConfig<T, BASE_SPEC_ID, CANCELLABLE>
 {
     const BASE_SPEC_ID: SpecId = SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid base spec id");
     const OPCODE_CONFIG: &'static OpcodeConfig<T> =
-        &with_instrumentation(OpcodeConfig::base::<Self>());
+        &with_instrumentation(OpcodeConfig::base::<Self>(), CANCELLABLE);
 }
 
-/// The execution config of a network that runs the base opcode table, with the instrumentation
-/// opcodes.
+/// The execution config of a network that runs the base opcode table, with the instrumentation.
 pub(crate) fn execution_config<T: EvmTypesHost>(
     spec: T::SpecId,
     version: Version,
 ) -> ExecutionConfig<T> {
-    evm2::spec_to_generic!(spec.into(), |BASE_SPEC_ID| ExecutionConfig::for_config::<
-        InstrumentedConfig<T, BASE_SPEC_ID>,
+    evm2::spec_to_generic!(spec.into(), |BASE_SPEC_ID| select_config::<
+        T,
+        InstrumentedConfig<T, BASE_SPEC_ID, false>,
+        InstrumentedConfig<T, BASE_SPEC_ID, true>,
     >()
     .with_version(version))
 }
@@ -289,8 +313,12 @@ pub(crate) fn execution_config<T: EvmTypesHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evm::{EthEvmFactory, FoundryEvmFactory, SpecOf};
+    use crate::{
+        cancellation::{Cancellation, CancellationGuard},
+        evm::{EthEvmFactory, FoundryEvmFactory, SpecOf},
+    };
     use evm2::OpcodeChange;
+    use std::sync::Arc;
     use tempo_evm::TempoEvmFactory;
 
     fn hits(ids: &[u32]) -> Vec<InstrumentedEdgeHit> {
@@ -317,30 +345,48 @@ mod tests {
         assert_eq!(probe_id(U256::MAX), None);
     }
 
-    /// Asserts that `F`'s opcode table is its network's default table plus the probes.
-    fn assert_adds_only_probes<F: FoundryEvmFactory>() {
-        let spec = SpecOf::<F>::default();
+    #[derive(Debug)]
+    struct NeverCancelled;
+
+    impl Cancellation for NeverCancelled {
+        fn should_stop(&self) -> bool {
+            false
+        }
+    }
+
+    /// Asserts that `F`'s opcode table for `spec` is its network's default table plus the probes
+    /// and, in an execution that can be cancelled, the polls.
+    fn assert_adds_only_instrumentation<F: FoundryEvmFactory>(spec: SpecOf<F>) {
         let version = F::default().version(spec, 1);
-        let ours = F::default().execution_config(spec, version).opcode_view();
         let default =
             ExecutionConfig::<F::Types>::for_spec_and_version(spec, version).opcode_view();
-        for opcode in 0..=u8::MAX {
-            let expected = match opcode {
-                EDGECOV | CMPLOG => OpcodeChange::Instruction,
-                _ => default.change(opcode),
-            };
-            assert_eq!(ours.change(opcode), expected, "opcode {opcode:#04x}");
-            assert_eq!(ours.static_gas(opcode), default.static_gas(opcode), "opcode {opcode:#04x}");
+        for cancellable in [false, true] {
+            let _guard = CancellationGuard::new(cancellable.then(|| Arc::new(NeverCancelled)));
+            let ours = F::default().execution_config(spec, version).opcode_view();
+            for opcode in 0..=u8::MAX {
+                let expected = match opcode {
+                    EDGECOV | CMPLOG => OpcodeChange::Instruction,
+                    op::JUMPDEST if cancellable => OpcodeChange::Instruction,
+                    _ => default.change(opcode),
+                };
+                assert_eq!(ours.change(opcode), expected, "opcode {opcode:#04x}");
+                let gas = default.static_gas(opcode);
+                assert_eq!(ours.static_gas(opcode), gas, "opcode {opcode:#04x}");
+            }
         }
     }
 
     #[test]
-    fn networks_add_only_probes_to_their_opcode_tables() {
-        assert_adds_only_probes::<EthEvmFactory>();
-        assert_adds_only_probes::<TempoEvmFactory>();
+    fn networks_add_only_instrumentation_to_their_opcode_tables() {
+        assert_adds_only_instrumentation::<EthEvmFactory>(Default::default());
+        assert_adds_only_instrumentation::<TempoEvmFactory>(Default::default());
         #[cfg(feature = "optimism")]
-        assert_adds_only_probes::<op_evm2::OpEvmFactory>();
+        assert_adds_only_instrumentation::<op_evm2::OpEvmFactory>(Default::default());
         #[cfg(feature = "base")]
-        assert_adds_only_probes::<base_evm2::BaseEvmFactory>();
+        assert_adds_only_instrumentation::<base_evm2::BaseEvmFactory>(Default::default());
+        #[cfg(feature = "monad")]
+        for spec in monad_evm2::MonadHardfork::ALL {
+            assert_adds_only_instrumentation::<monad_evm2::MonadEvmFactory>(spec);
+        }
     }
 }

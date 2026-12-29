@@ -541,20 +541,6 @@ impl RunArgs {
         // the chain accepted.
         fork.evm_env.set_feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK, false);
 
-        // By default do not enforce transaction gas limits imposed by Osaka (EIP-7825) and
-        // Amsterdam (EIP-8037).
-        // Users can opt-in to enable these limits by setting `enable_tx_gas_limit` to true.
-        if !self.enable_tx_gas_limit {
-            fork.evm_env.version.tx_gas_limit_cap = u64::MAX;
-            fork.evm_env.version.tx_total_gas_cap = u64::MAX;
-        }
-
-        // Replays enforce the chain's contract size limits rather than Foundry's unlimited
-        // default.
-        let default_version =
-            EvmFactoryFor::<FEN>::default().version(fork.evm_env.spec, fork.evm_env.chain_id());
-        fork.evm_env.version.max_code_size = default_version.max_code_size;
-        fork.evm_env.version.max_initcode_size = default_version.max_initcode_size;
         fork.evm_env.block.number = U256::from(tx_block_number);
 
         let mut parent_beacon_block_root = None;
@@ -586,6 +572,18 @@ impl RunArgs {
         }
         fork.resolve_spec(&config, evm_version);
         fork.extend_precompile_labels(&mut config);
+
+        // Replays enforce the chain's contract size limits rather than Foundry's unlimited
+        // default. Under EIP-8037 the EIP-7825 cap divides a transaction's gas into regular gas and
+        // the state gas reservoir instead of limiting it, so the replay keeps the chain's cap to
+        // divide it like the chain.
+        let default_version =
+            EvmFactoryFor::<FEN>::default().version(fork.evm_env.spec, fork.evm_env.chain_id());
+        fork.evm_env.version.max_code_size = default_version.max_code_size;
+        fork.evm_env.version.max_initcode_size = default_version.max_initcode_size;
+        if fork.evm_env.version.feature(EvmFeatures::EIP8037) {
+            fork.evm_env.version.tx_gas_limit_cap = default_version.tx_gas_limit_cap;
+        }
 
         apply_chain_specific_tx_replay_env_changes_for_chain(&mut fork.evm_env, chain.id());
 
@@ -1323,6 +1321,10 @@ impl figment::Provider for RunArgs {
 
         if let Some(hardfork) = self.hardfork {
             map.insert("hardfork".into(), figment::value::Value::serialize(hardfork)?);
+        }
+
+        if self.enable_tx_gas_limit {
+            map.insert("enable_tx_gas_limit".into(), true.into());
         }
 
         Ok(Map::from([(Config::selected_profile(), map)]))

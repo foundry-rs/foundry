@@ -20,7 +20,7 @@ use alloy_network::{BlockResponse, Ethereum, Network, eip2718::Decodable2718};
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, LogData, Selector, TxHash, U64, U256,
     eip191_hash_message, hex, keccak256,
-    utils::{ParseUnits, Unit, UnitsError},
+    utils::{ParseUnits, Unit, UnitsError, format_ether},
 };
 use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
@@ -42,9 +42,10 @@ use foundry_common::{
     abi::{
         abi_decode_calldata, abi_decode_event_data, encode_function_args,
         encode_function_args_packed, encode_function_args_raw, get_error, get_event, get_func,
+        reconstruct_event_params,
     },
     fmt::{
-        UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
+        EthValue, UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
@@ -230,6 +231,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
+            eyre::ensure!(output.len().is_multiple_of(2), "odd number of digits: {output}");
             print_scalar(format!("0x{output}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToCheckSumAddress {
@@ -505,17 +507,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 if topics.is_empty() {
                     abi_decode_event_data(&event, &data)?
                 } else {
-                    let decoded = event.decode_log_parts(topics, &data)?;
-                    let mut indexed = decoded.indexed.into_iter();
-                    let mut body = decoded.body.into_iter();
-                    event
-                        .inputs
-                        .iter()
-                        .map(|input| {
-                            if input.indexed { indexed.next() } else { body.next() }
-                                .expect("decoded event has a value for each input")
-                        })
-                        .collect()
+                    reconstruct_event_params(&event, &event.decode_log_parts(topics, &data)?)
                 }
             } else {
                 let data = strip_0x(&data);
@@ -640,11 +632,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                              such as PathUSD ({PATH_USD_ADDRESS}) or OUSD ({OUSD_ADDRESS})"
                         )?;
                     }
-                    let out = if ether {
-                        ParseUnits::U256(value).format_units(Unit::ETHER)
-                    } else {
-                        value.to_string()
-                    };
+                    let out = if ether { format_ether(value) } else { value.to_string() };
                     print_scalar(out)?;
                 }
             }
@@ -874,7 +862,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let computed = if let Some(init_code_hash) = init_code_hash {
                 address.create2(salt, init_code_hash)
             } else if let Some(init_code) = init_code {
-                address.create2(salt, keccak256(hex::decode(init_code)?))
+                address.create2_from_code(salt, hex::decode(init_code)?)
             } else {
                 // CREATE addresses depend on the deployer nonce, which is fetched over RPC.
                 let nonce = match nonce {
@@ -1077,6 +1065,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
 
         // Calls & transactions
         CastSubcommand::Transaction(TransactionSubcommand::Call(cmd)) => cmd.run().await?,
+        CastSubcommand::Transaction(TransactionSubcommand::Multicall(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::Estimate(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::MakeTx(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::PublishTx {
@@ -1433,6 +1422,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Erc20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc4626 { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc721 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::Erc1155 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::Permit2 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::PriceFeed(cmd)) => cmd.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::ReceivePolicy { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip403 { command }) => command.run().await?,
@@ -1556,7 +1548,18 @@ where
             add_configurable_account_details(&mut tx_json);
             let value =
                 tx_json.get(&field).ok_or_else(|| eyre::eyre!("invalid tx field: {field}"))?;
+            // The table prints these quantities in decimal. `--json` keeps the RPC encoding.
+            // `type` keeps it on every network too, although the row of a known type is decimal.
+            let is_quantity = matches!(
+                field.as_str(),
+                "chainId"
+                    | "maxFeePerBlobGas"
+                    | "maxFeePerGas"
+                    | "maxPriorityFeePerGas"
+                    | "yParity"
+            );
             match value {
+                value if is_quantity && !shell::is_json() => EthValue::from(value.clone()).pretty(),
                 serde_json::Value::String(value) => value.clone(),
                 value => value.to_string(),
             }
@@ -1892,7 +1895,7 @@ fn transport_error(err: &eyre::Report) -> Option<&TransportError> {
 
 /// Returns whether a node reported a revert in answer to an RPC request, with its revert data
 /// when known.
-fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
+pub(crate) fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
     // An HTTP error response can still carry the JSON-RPC error.
     let response;
     let payload = match error.as_error_resp() {

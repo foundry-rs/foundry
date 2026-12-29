@@ -269,7 +269,7 @@ impl CallArgs {
             if self.command.is_some() {
                 eyre::bail!("--create cannot be combined with --curl");
             }
-            return self.run_curl().await;
+            return self.run_curl();
         }
 
         let figment = self.rpc.clone().into_figment(self.with_local_artifacts).merge(&self);
@@ -826,7 +826,11 @@ impl CallArgs {
         if response == "0x"
             && !delegate
             && let Some(contract_address) = tx.to()
-            && provider.get_code_at(contract_address).await?.is_empty()
+            && provider
+                .get_code_at(contract_address)
+                .block_id(block.unwrap_or_default())
+                .await
+                .is_ok_and(|code| code.is_empty())
         {
             sh_warn!("Contract code is empty")?;
         }
@@ -835,7 +839,7 @@ impl CallArgs {
     }
 
     /// Handle --curl mode by generating curl command without any RPC interaction.
-    async fn run_curl(self) -> Result<()> {
+    fn run_curl(self) -> Result<()> {
         let figment = self.rpc.clone().into_figment(self.with_local_artifacts).merge(&self);
         let config = load_config_from_provider(figment)?;
         let has_tempo_session = self.tx.tempo.session_id()?.is_some();

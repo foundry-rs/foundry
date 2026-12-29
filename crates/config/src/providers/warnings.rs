@@ -59,7 +59,7 @@ const RPC_STORAGE_CACHING_KEYS: &[&str] = &["chains", "endpoints", "path"];
 /// Allowed keys for SymbolicConfig.
 /// Required because some compatibility aliases and empty length collections are skipped by default
 /// serialization, but they are still valid user-facing config keys.
-const SYMBOLIC_KEYS: &[&str] = &[
+pub(crate) const SYMBOLIC_KEYS: &[&str] = &[
     "enabled",
     "seed_corpus",
     "use_fuzz_corpus",
@@ -74,6 +74,7 @@ const SYMBOLIC_KEYS: &[&str] = &[
     "solver",
     "solver_command",
     "solver_portfolio",
+    "solver_portfolio_first_unsat",
     "integer_encoding",
     "timeout",
     "loop",

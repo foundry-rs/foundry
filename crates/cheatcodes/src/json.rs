@@ -7,10 +7,7 @@ use alloy_sol_types::SolValue;
 use foundry_common::{fmt::StructDefinitions, fs};
 use foundry_config::fs_permissions::FsAccessKind;
 use serde_json::{Map, Value};
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{borrow::Cow, collections::BTreeSet};
 
 impl Cheatcode for keyExistsCall {
     fn apply_context_free(&self) -> Result {
@@ -328,7 +325,7 @@ impl Cheatcode for writeJson_1Call {
         let data_path = state.config.ensure_path_allowed(path, FsAccessKind::Read)?;
         let mut data = if data_path.exists() {
             let data_string = fs::locked_read_to_string(&data_path)?;
-            serde_json::from_str(&data_string).unwrap_or_else(|_| Value::String(data_string))
+            parse_json_or_string(&data_string)
         } else {
             Value::Object(Default::default())
         };
@@ -535,11 +532,7 @@ fn strip_json_comments(json: &str) -> Result<Cow<'_, str>> {
 }
 
 fn json_to_sol(defs: Option<&StructDefinitions>, json: &[&Value]) -> Result<Vec<DynSolValue>> {
-    let mut sol = Vec::with_capacity(json.len());
-    for value in json {
-        sol.push(json_value_to_token(value, defs)?);
-    }
-    Ok(sol)
+    json.iter().map(|value| json_value_to_token(value, defs)).collect()
 }
 
 fn select<'a>(value: &'a Value, mut path: &str) -> Result<Vec<&'a Value>> {
@@ -579,11 +572,7 @@ pub(super) fn json_value_to_token(
     value: &Value,
     defs: Option<&StructDefinitions>,
 ) -> Result<DynSolValue> {
-    if let Some(defs) = defs {
-        _json_value_to_token(value, defs)
-    } else {
-        _json_value_to_token(value, &StructDefinitions::default())
-    }
+    _json_value_to_token(value, defs.unwrap_or(&StructDefinitions::default()))
 }
 
 fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSolValue> {
@@ -633,11 +622,8 @@ fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSo
             } else {
                 // Fallback to alphabetical sorting if no matching struct is found.
                 // See: [#3647](https://github.com/foundry-rs/foundry/pull/3647)
-                let ordered_object: BTreeMap<_, _> =
-                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                ordered_object
-                    .values()
-                    .map(|value| _json_value_to_token(value, defs))
+                keys.iter()
+                    .map(|key| _json_value_to_token(&map[*key], defs))
                     .collect::<Result<_>>()
                     .map(DynSolValue::Tuple)
             }
@@ -860,22 +846,17 @@ pub(super) fn upsert_json_value(data: &mut Value, value: &str, key: &str) -> Res
         let mut current_level = data;
 
         for segment in path_to_parent {
-            if !current_level.is_object() {
-                return Err(fmt_err!("path segment '{segment}' does not resolve to an object."));
-            }
-            current_level = current_level
-                .as_object_mut()
-                .unwrap()
-                .entry(segment.clone())
-                .or_insert(Value::Object(Map::new()));
+            let Some(obj) = current_level.as_object_mut() else {
+                bail!("path segment '{segment}' does not resolve to an object.");
+            };
+            current_level = obj.entry(segment.clone()).or_insert(Value::Object(Map::new()));
         }
 
         // Upsert the new value
-        if let Some(parent_obj) = current_level.as_object_mut() {
-            parent_obj.insert(key_to_insert.clone(), parse_json_or_string(value));
-        } else {
-            return Err(fmt_err!("final destination is not an object, cannot insert key."));
-        }
+        let Some(parent_obj) = current_level.as_object_mut() else {
+            bail!("final destination is not an object, cannot insert key.");
+        };
+        parent_obj.insert(key_to_insert.clone(), parse_json_or_string(value));
     }
 
     Ok(())

@@ -21,7 +21,7 @@ use alloy_provider::{
     ext::{DebugApi, TxPoolApi},
 };
 use alloy_rpc_types::{
-    AccountInfo, BlockId, BlockNumberOrTag, Filter, Index,
+    AccountInfo, BlockId, BlockNumberOrTag, Filter, Index, Log,
     anvil::Forking,
     request::{TransactionInput, TransactionRequest},
     state::EvmOverrides,
@@ -78,6 +78,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 
 #[cfg(feature = "optimism")]
 use foundry_evm_hardforks::OpHardfork;
@@ -3264,18 +3265,28 @@ fn chain_fork(chain_id: u64, url: String) -> NodeConfig {
 }
 
 /// An origin on `chain_id` that funds `address` with `balance`.
-fn funded_origin(
+fn funded_origin(chain_id: u64, address: Address, balance: U256) -> NodeConfig {
+    NodeConfig::test()
+        .with_chain_id(Some(chain_id))
+        .with_funded_accounts([(address, balance)].into_iter().collect())
+}
+
+/// Spawns an origin on `chain_id` and then sets the balance of `address` to `balance`.
+///
+/// The genesis header commits to the genesis state, so origins that fund `address` at genesis
+/// have different genesis blocks. These origins share the genesis block and differ only in state.
+async fn spawn_origin_with_balance(
     chain_id: u64,
-    genesis_timestamp: Option<u64>,
+    genesis_timestamp: u64,
     address: Address,
     balance: U256,
-) -> NodeConfig {
-    let config = NodeConfig::test().with_chain_id(Some(chain_id));
-    let config = match genesis_timestamp {
-        Some(timestamp) => config.with_genesis_timestamp(Some(timestamp)),
-        None => config,
-    };
-    config.with_funded_accounts([(address, balance)].into_iter().collect())
+) -> (EthApi<FoundryNetwork>, NodeHandle) {
+    let config = NodeConfig::test()
+        .with_chain_id(Some(chain_id))
+        .with_genesis_timestamp(Some(genesis_timestamp));
+    let (api, handle) = spawn(config).await;
+    api.anvil_set_balance(address, balance).await.unwrap();
+    (api, handle)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3284,7 +3295,7 @@ async fn test_fork_reset_reuses_cached_remote_state() {
     let balance = U256::from(1337u64);
     let (chain_id, cache_dir) = fresh_chain_cache(address);
 
-    let (_origin_api, origin_handle) = spawn(funded_origin(chain_id, None, address, balance)).await;
+    let (_origin_api, origin_handle) = spawn(funded_origin(chain_id, address, balance)).await;
     let (api, handle) = spawn(chain_fork(chain_id, origin_handle.http_endpoint())).await;
     let provider = handle.http_provider();
     let fork_block_number = api.anvil_node_info().await.unwrap().fork_config.fork_block_number;
@@ -3317,9 +3328,9 @@ async fn test_fork_reset_block_zero_does_not_reuse_cache_for_new_rpc_url() {
 
     async {
         let (_first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (_second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         let (api, handle) = spawn(
             chain_fork(chain_id, first_origin_handle.http_endpoint())
                 .with_fork_block_number(Some(0u64)),
@@ -3359,9 +3370,9 @@ async fn test_fork_reset_does_not_reuse_cache_for_new_rpc_url() {
 
     async {
         let (first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         first_origin_api.mine_one().await.unwrap();
         first_origin_api.mine_one().await.unwrap();
         second_origin_api.mine_one().await.unwrap();
@@ -3420,9 +3431,9 @@ async fn test_fork_reset_after_set_rpc_url_does_not_reuse_old_cache() {
 
     async {
         let (_first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (_second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         let (api, handle) = spawn(chain_fork(chain_id, first_origin_handle.http_endpoint())).await;
         let provider = handle.http_provider();
 
@@ -3446,10 +3457,11 @@ async fn test_fork_reads_uncached_state_from_set_rpc_url() {
     let (chain_id, cache_dir) = fresh_chain_cache(address);
 
     async {
-        let origin =
-            |balance: u64| funded_origin(chain_id, Some(timestamp), address, U256::from(balance));
-        let (_first_origin_api, first_origin_handle) = spawn(origin(1337)).await;
-        let (_second_origin_api, second_origin_handle) = spawn(origin(42)).await;
+        let origin = |balance: u64| {
+            spawn_origin_with_balance(chain_id, timestamp, address, U256::from(balance))
+        };
+        let (_first_origin_api, first_origin_handle) = origin(1337).await;
+        let (_second_origin_api, second_origin_handle) = origin(42).await;
         let (api, handle) = spawn(chain_fork(chain_id, first_origin_handle.http_endpoint())).await;
 
         let provider = handle.http_provider();
@@ -3477,7 +3489,7 @@ async fn test_fork_reset_invalidates_cache_for_same_url_anvil_identity_change() 
 
     async {
         let (origin_api, origin_handle) =
-            spawn(funded_origin(chain_id, None, address, first_balance)).await;
+            spawn(funded_origin(chain_id, address, first_balance)).await;
         let origin_url = origin_handle.http_endpoint();
         let (api, handle) = spawn(chain_fork(chain_id, origin_url.clone())).await;
         let provider = handle.http_provider();
@@ -3593,9 +3605,9 @@ async fn test_fork_reset_to_new_url_does_not_reuse_old_cache() {
 
     async {
         let (_first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (_second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         let (api, handle) = spawn(chain_fork(chain_id, first_origin_handle.http_endpoint())).await;
         let provider = handle.http_provider();
 
@@ -4903,6 +4915,62 @@ async fn test_fork_logs_cache_ignores_filter_set_order() {
 
     provider.get_logs(&filter.topic1(topics)).await.unwrap();
     assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_new_filter_reports_block_mined_during_historic_query() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    origin_api.mine_one().await.unwrap();
+
+    // The proxy holds `eth_getLogs`, so the historic query of the filter waits on the fork.
+    let client = reqwest::Client::new();
+    let origin_url = origin_handle.http_endpoint();
+    let reached = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let router = Router::new().route(
+        "/",
+        post({
+            let (reached, resume) = (reached.clone(), resume.clone());
+            move |Json(request): Json<Value>| {
+                let client = client.clone();
+                let origin_url = origin_url.clone();
+                let (reached, resume) = (reached.clone(), resume.clone());
+                async move {
+                    if request["method"] == "eth_getLogs" {
+                        reached.notify_one();
+                        resume.notified().await;
+                    }
+                    Json(forward_rpc(&client, origin_url, &request).await)
+                }
+            }
+        }),
+    );
+    let (endpoint, _proxy) = serve_router(router).await;
+    let (api, handle) = spawn(fork_of(endpoint)).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_wallets().next().unwrap().address();
+
+    let install = api.new_filter(Filter::new().from_block(0));
+    let mine = async {
+        reached.notified().await;
+        // The init code is `PUSH1 0 PUSH1 0 LOG0 STOP`, so the block has one log.
+        let tx =
+            TransactionRequest::default().from(sender).with_deploy_code(bytes!("60006000a000"));
+        let receipt = send_tx_and_wait(&provider, tx).await;
+        resume.notify_one();
+        receipt
+    };
+    let (filter_id, receipt) = tokio::join!(install, mine);
+    let logs = receipt.inner.inner.logs();
+    assert_eq!(logs.len(), 1);
+
+    // The historic query does not cover the block, so the filter reports its log once.
+    let changes = async |id: String| {
+        provider.client().request::<_, Vec<Log>>("eth_getFilterChanges", (id,)).await.unwrap()
+    };
+    let filter_id = filter_id.unwrap();
+    assert_eq!(changes(filter_id.clone()).await, logs);
+    assert!(changes(filter_id).await.is_empty());
 }
 
 #[test]

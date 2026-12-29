@@ -143,7 +143,7 @@ impl CreateArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
-        self.tx.tempo.ensure_browser_unsponsored(self.browser.browser)?;
+        self.tx.tempo.ensure_browser_compatible(self.browser.browser)?;
         // Tempo rejects keychain transactions whose first call is a CREATE.
         eyre::ensure!(
             self.tx.tempo.configurable_access_key.is_none(),
@@ -471,6 +471,7 @@ impl CreateArgs {
             constructor_args,
             constructor_args_path: None,
             no_auto_detect: false,
+            no_dynamic_test_linking: false,
             use_solc: None,
             num_of_optimizations: None,
             etherscan: EtherscanOpts {
@@ -787,6 +788,7 @@ impl CreateArgs {
             constructor_args,
             constructor_args_path: None,
             no_auto_detect: false,
+            no_dynamic_test_linking: false,
             use_solc: None,
             num_of_optimizations,
             etherscan: EtherscanOpts { key: self.eth.etherscan.key(), chain: Some(chain) },

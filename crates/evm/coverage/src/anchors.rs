@@ -2057,7 +2057,7 @@ mod tests {
         hit_map.hits(10, 1);
         hit_map.hits(12, 1);
         let hits = anchors
-            .hits(&hit_map)
+            .hits(&hit_map.instruction_hits())
             .map(|(anchor, hits)| (anchor.item_id, hits.get()))
             .collect::<Vec<_>>();
         assert_eq!(hits, vec![(0, 1)], "the shared destination must not cover the other guard");
@@ -2187,7 +2187,7 @@ mod tests {
         let anchor = index.alias_return(0, &source_location(10, 20)).unwrap();
         assert_eq!(anchor.instruction, 4);
         let anchors = ItemAnchors { anchors: vec![anchor], ..Default::default() };
-        let uncalled = super::super::HitMap::new(alloy_primitives::Bytes::new());
+        let uncalled = super::super::HitMap::new(alloy_primitives::Bytes::new()).instruction_hits();
         assert_eq!(anchors.hits(&uncalled).count(), 0);
 
         let brace_map = sourcemap::parse("10:20:0;;;29:1:0:o").unwrap();

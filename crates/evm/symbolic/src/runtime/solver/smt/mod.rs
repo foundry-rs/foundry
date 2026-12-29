@@ -91,7 +91,7 @@ impl SmtCsePlan {
         if !self.expr_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
-        match expr.kind() {
+        ensure_sufficient_stack(|| match expr.kind() {
             SymExprKind::Const(_)
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
@@ -117,7 +117,7 @@ impl SmtCsePlan {
                 self.walk_expr(left, bind);
                 self.walk_expr(right, bind);
             }
-        }
+        });
         if bind
             && Self::expr_can_bind(expr)
             && let Some(visit) = self.expr_visits.get_mut(expr)
@@ -132,8 +132,8 @@ impl SmtCsePlan {
         if !self.bool_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
-        match expr.kind() {
-            SymBoolExprKind::Const(_) => return,
+        ensure_sufficient_stack(|| match expr.kind() {
+            SymBoolExprKind::Const(_) => {}
             SymBoolExprKind::Not(value) => self.walk_bool(value, bind),
             SymBoolExprKind::And(values) => {
                 for value in values.iter() {
@@ -144,8 +144,9 @@ impl SmtCsePlan {
                 self.walk_expr(left, bind);
                 self.walk_expr(right, bind);
             }
-        }
+        });
         if bind
+            && expr.as_const().is_none()
             && let Some(visit) = self.bool_visits.get_mut(expr)
             && visit.count > 1
         {
@@ -191,7 +192,7 @@ impl SmtCseWriter<'_> {
             let _ = write!(out, "__sym_expr_{idx}");
             return;
         }
-        self.write_expr_kind(out, expr);
+        ensure_sufficient_stack(|| self.write_expr_kind(out, expr));
     }
 
     fn write_expr_kind(&self, out: &mut String, expr: &SymExpr) {
@@ -306,7 +307,7 @@ impl SmtCseWriter<'_> {
             let _ = write!(out, "__sym_bool_{idx}");
             return;
         }
-        self.write_bool_kind(out, expr);
+        ensure_sufficient_stack(|| self.write_bool_kind(out, expr));
     }
 
     fn write_bool_kind(&self, out: &mut String, expr: &SymBoolExpr) {

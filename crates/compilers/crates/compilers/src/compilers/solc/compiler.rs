@@ -12,6 +12,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -23,6 +24,14 @@ use foundry_compilers_core::utils::canonicalized;
 
 /// Extensions acceptable by solc compiler.
 pub const SOLC_EXTENSIONS: &[&str] = &["sol", "yul"];
+
+/// Settings for the allocator of glibc that speed up Solc, which allocates and frees small objects
+/// all the time: reuse them from the per-thread cache instead of merging and splitting chunks, and
+/// ask for transparent huge pages for the heap.
+///
+/// glibc ignores settings it does not know, and other C libraries ignore all of them. Users
+/// override these in their own `GLIBC_TUNABLES`, such as `glibc.malloc.hugetlb=0`.
+const SOLC_GLIBC_TUNABLES: &str = "glibc.malloc.tcache_count=65535:glibc.malloc.hugetlb=1";
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "spawn_tests.rs"]
@@ -536,6 +545,10 @@ impl Solc {
         cmd.stdin(Stdio::piped()).stderr(Stdio::piped()).stdout(Stdio::piped());
         cmd.args(&self.extra_args);
 
+        if cfg!(target_os = "linux") {
+            cmd.env("GLIBC_TUNABLES", glibc_tunables(std::env::var_os("GLIBC_TUNABLES")));
+        }
+
         if !self.allow_paths.is_empty() {
             cmd.arg("--allow-paths");
             cmd.arg(self.allow_paths.iter().map(|p| p.display()).join(","));
@@ -765,6 +778,17 @@ fn version_from_output(output: Output) -> Result<Version> {
     } else {
         Err(SolcError::solc_output(&output))
     }
+}
+
+/// Returns the `GLIBC_TUNABLES` for Solc: [`SOLC_GLIBC_TUNABLES`], then the user's `tunables`,
+/// which win because glibc applies the last value of a setting.
+fn glibc_tunables(tunables: Option<OsString>) -> OsString {
+    let mut solc = OsString::from(SOLC_GLIBC_TUNABLES);
+    if let Some(tunables) = tunables.filter(|tunables| !tunables.is_empty()) {
+        solc.push(":");
+        solc.push(tunables);
+    }
+    solc
 }
 
 impl AsRef<Path> for Solc {

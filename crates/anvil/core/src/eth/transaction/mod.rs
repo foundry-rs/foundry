@@ -177,17 +177,6 @@ impl<T: SignerRecoverable + TxHashRef + Encodable> PendingTransaction<T> {
         let hash = transaction.hash();
         Self { transaction, sender, hash }
     }
-
-    /// Converts a [`MaybeImpersonatedTransaction`] into a [`PendingTransaction`].
-    pub fn from_maybe_impersonated(
-        transaction: MaybeImpersonatedTransaction<T>,
-    ) -> Result<Self, RecoveryError> {
-        if let Some(impersonated) = transaction.impersonated_sender {
-            Ok(Self::with_impersonated(transaction.transaction, impersonated))
-        } else {
-            Self::new(transaction.transaction)
-        }
-    }
 }
 
 impl<T: Transaction> PendingTransaction<T> {

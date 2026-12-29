@@ -964,7 +964,10 @@ contract CeloTransferTest is Test {
     address recipient = makeAddr("recipient");
 
     function setUp() public {
-        vm.createSelectFork("https://forno.celo.org");
+        // Some nodes behind this endpoint do not know the newest block yet.
+        string memory url = "https://forno.celo.org";
+        uint256 head = vm.parseUint(vm.toString(vm.rpc(url, "eth_blockNumber", "[]")));
+        vm.createSelectFork(url, head - 10);
     }
 
     function testCeloBalance() external {

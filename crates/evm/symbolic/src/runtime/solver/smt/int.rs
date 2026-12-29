@@ -100,9 +100,9 @@ const HALF: &str = "578960446186580977117854925043439539266349923328202820197287
 
 /// Maximum unshared recursion depth accepted by [`IntWriter`] before falling back to bit-vectors.
 ///
-/// Deep unshared arithmetic chains (such as `add(div(mul(v, y), 3), x)` repeated thousands of
-/// times) would otherwise exhaust the call stack; `2048` keeps recursion safely within default
-/// 2 MiB test/worker thread stacks in debug builds while still encoding ~680-step unshared chains.
+/// Every level copies the text of its operands, so the work grows quadratically along deep unshared
+/// arithmetic chains (such as `add(div(mul(v, y), 3), x)` repeated thousands of times); `2048`
+/// still encodes ~680-step unshared chains.
 const MAX_INT_EXPR_DEPTH: usize = 2048;
 
 struct DepthGuard<'a>(&'a Cell<usize>);
@@ -486,7 +486,7 @@ impl IntWriter<'_> {
         if let Some(idx) = self.plan.expr_visits.get(expr).and_then(|visit| visit.binding) {
             return Ok(format!("__sym_expr_{idx}"));
         }
-        self.expr_kind(expr)
+        ensure_sufficient_stack(|| self.expr_kind(expr))
     }
 
     fn expr_kind(&self, expr: &SymExpr) -> Result<String, &'static str> {
@@ -783,7 +783,7 @@ impl IntWriter<'_> {
         if let Some(idx) = self.plan.bool_visits.get(expr).and_then(|visit| visit.binding) {
             return Ok(format!("__sym_bool_{idx}"));
         }
-        self.bool_kind(expr)
+        ensure_sufficient_stack(|| self.bool_kind(expr))
     }
 
     fn bool_kind(&self, expr: &SymBoolExpr) -> Result<String, &'static str> {
@@ -895,7 +895,7 @@ impl IntWriter<'_> {
             return Ok(view.clone());
         }
         let _guard = self.enter_depth()?;
-        let view = self.signed_view_kind(expr)?;
+        let view = ensure_sufficient_stack(|| self.signed_view_kind(expr))?;
         self.signed_views.borrow_mut().insert(expr.clone(), view.clone());
         Ok(view)
     }

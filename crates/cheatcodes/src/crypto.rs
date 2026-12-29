@@ -2,7 +2,7 @@
 
 use crate::{Cheatcode, CheatcodesCore, Error, Result, Vm::*};
 use alloy_dyn_abi::TypedData;
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, U256, keccak256, map::HashMap};
 use alloy_signer::{Signer, SignerSync};
 use alloy_signer_local::{
     MnemonicBuilder, PrivateKeySigner,
@@ -39,7 +39,7 @@ use ed25519_consensus::{
     VerificationKey as Ed25519VerificationKey,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, marker::PhantomData, sync::Arc};
 use tempo_primitives::transaction::{
     ConfigurableAccountConfig as TempoAccountConfig, ConfigurableAccountOwner as TempoAccountOwner,
     ConfigurableAccountSignature, KeychainSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURES,
@@ -50,6 +50,49 @@ use tempo_primitives::transaction::{
 /// The BIP32 default derivation path prefix.
 const DEFAULT_DERIVATION_PATH_PREFIX: &str = "m/44'/60'/0'/0/";
 const PRIVATE_KEY_SIGNER_CACHE_LIMIT: usize = 64;
+
+/// How many signers each thread remembers.
+const THREAD_SIGNERS_LIMIT: usize = 256;
+
+thread_local! {
+    /// The signers that this thread derived, while it [remembers them](ThreadSigners).
+    static THREAD_SIGNERS: RefCell<Option<HashMap<U256, PrivateKeySigner>>> =
+        const { RefCell::new(None) };
+}
+
+/// Lets this thread remember the signers that cheatcodes derive from private keys while alive.
+///
+/// Fuzz and invariant campaigns hold one in each of their workers. Unlike the state's signers, the
+/// remembered ones outlive the run that needed them, and most runs of a test use the same keys,
+/// such as those of `makeAddr`. Other executions, such as scripts, can use the key of a real
+/// account, which must not stay in memory after them.
+#[derive(Debug)]
+pub struct ThreadSigners {
+    /// Whether no surrounding guard remembers the signers already.
+    outermost: bool,
+    /// Keeps the guard on its thread, whose signers it drops.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl ThreadSigners {
+    /// Starts to remember the signers of this thread, unless a surrounding guard already does.
+    pub fn remember() -> Self {
+        let outermost = THREAD_SIGNERS.with_borrow_mut(|signers| {
+            let outermost = signers.is_none();
+            signers.get_or_insert_default();
+            outermost
+        });
+        Self { outermost, _not_send: PhantomData }
+    }
+}
+
+impl Drop for ThreadSigners {
+    fn drop(&mut self) {
+        if self.outermost {
+            THREAD_SIGNERS.set(None);
+        }
+    }
+}
 
 impl Cheatcode for createWallet_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
@@ -444,14 +487,14 @@ impl Cheatcode for verifyEd25519Call {
 fn create_wallet(private_key: &U256, label: Option<&str>, state: &mut CheatcodesCore) -> Result {
     let (addr, pub_key_x, pub_key_y) = with_private_key_signer(state, private_key, |wallet| {
         let addr = wallet.address();
-        let pub_key = wallet.credential().verifying_key().as_affine().to_encoded_point(false);
-        let pub_key_x = U256::from_be_bytes((*pub_key.x().unwrap()).into());
-        let pub_key_y = U256::from_be_bytes((*pub_key.y().unwrap()).into());
+        let pub_key = wallet.public_key();
+        let pub_key_x = U256::from_be_slice(&pub_key[..32]);
+        let pub_key_y = U256::from_be_slice(&pub_key[32..]);
         Ok((addr, pub_key_x, pub_key_y))
     })?;
 
     if let Some(label) = label {
-        state.labels.insert(addr, label.into());
+        Arc::make_mut(&mut state.labels).insert(addr, label.into());
     }
 
     Ok(Wallet { addr, publicKeyX: pub_key_x, publicKeyY: pub_key_y, privateKey: *private_key }
@@ -655,49 +698,16 @@ fn sign_with_nonce(
     let k_scalar = nonzero_scalar(nonce, "nonce")?;
     let z_fb = FieldBytes::from(digest.0);
 
-    // Hazmat signing using the scalar `d` (SignPrimitive is implemented for `Scalar`)
-    // Note: returns (Signature, Option<RecoveryId>)
-    let (sig_raw, recid_opt) =
-        <Scalar as hazmat::SignPrimitive<k256::Secp256k1>>::try_sign_prehashed(
-            &d_scalar, k_scalar, &z_fb,
-        )
-        .map_err(|e| fmt_err!("sign_prehashed failed: {e}"))?;
-
-    // Enforce low-s; if mirrored, parity flips (we’ll account for it below if we use recid)
-    let (sig_low, flipped) =
-        if let Some(norm) = sig_raw.normalize_s() { (norm, true) } else { (sig_raw, false) };
-
-    let r_u256 = U256::from_be_bytes(sig_low.r().to_bytes().into());
-    let s_u256 = U256::from_be_bytes(sig_low.s().to_bytes().into());
-
-    // Determine v parity in {0,1}
-    let v_parity = if let Some(id) = recid_opt {
-        let mut v = id.to_byte() & 1;
-        if flipped {
-            v ^= 1;
-        }
-        v
-    } else {
-        // Fallback: choose parity by recovery to expected address
-        let expected_addr = {
-            let sk: SigningKey = parse_private_key(private_key)?;
-            alloy_signer::utils::secret_key_to_address(&sk)
-        };
-        // Try v = 0
-        let cand0 = alloy_primitives::Signature::new(r_u256, s_u256, false);
-        if cand0.recover_address_from_prehash(digest).ok() == Some(expected_addr) {
-            return Ok(cand0);
-        }
-        // Try v = 1
-        let cand1 = alloy_primitives::Signature::new(r_u256, s_u256, true);
-        if cand1.recover_address_from_prehash(digest).ok() == Some(expected_addr) {
-            return Ok(cand1);
-        }
+    // Hazmat signing using the scalar `d` (SignPrimitive is implemented for `Scalar`). It returns a
+    // low-s signature and the recovery ID that matches it.
+    let (sig, recid) = <Scalar as hazmat::SignPrimitive<k256::Secp256k1>>::try_sign_prehashed(
+        &d_scalar, k_scalar, &z_fb,
+    )
+    .map_err(|e| fmt_err!("sign_prehashed failed: {e}"))?;
+    let Some(recid) = recid else {
         return Err(fmt_err!("failed to determine recovery id for signature"));
     };
-
-    let y_parity = v_parity != 0;
-    Ok(alloy_primitives::Signature::new(r_u256, s_u256, y_parity))
+    Ok((sig, recid).into())
 }
 
 fn sign_with_wallet(
@@ -868,49 +878,52 @@ fn parse_private_key_p256(private_key: &U256) -> Result<P256SigningKey> {
     Ok(P256SigningKey::from_bytes((&private_key.to_be_bytes()).into())?)
 }
 
-fn parse_signing_key_ed25519(private_key: &B256) -> Result<Ed25519SigningKey> {
-    Ed25519SigningKey::try_from(private_key.as_slice())
-        .map_err(|e| fmt_err!("invalid Ed25519 private key: {e}"))
-}
-
 fn create_ed25519_key(salt: &B256) -> Result {
-    let signing_key = parse_signing_key_ed25519(salt)?;
-    let public_key = B256::from_slice(signing_key.verification_key().as_ref());
+    let public_key = B256::from(Ed25519SigningKey::from(salt.0).verification_key().to_bytes());
     Ok((public_key, *salt).abi_encode())
 }
 
 fn public_key_ed25519(private_key: &B256) -> Result {
-    let signing_key = parse_signing_key_ed25519(private_key)?;
-    Ok(B256::from_slice(signing_key.verification_key().as_ref()).abi_encode())
+    Ok(B256::from(Ed25519SigningKey::from(private_key.0).verification_key().to_bytes())
+        .abi_encode())
 }
 
 fn sign_ed25519(namespace: &[u8], message: &[u8], private_key: &B256) -> Result {
-    let signing_key = parse_signing_key_ed25519(private_key)?;
+    let signing_key = Ed25519SigningKey::from(private_key.0);
     let combined = [namespace, message].concat();
     let signature: [u8; 64] = signing_key.sign(&combined).into();
     Ok(signature.to_vec().abi_encode())
 }
 
 fn verify_ed25519(signature: &[u8], namespace: &[u8], message: &[u8], public_key: &B256) -> Result {
-    if signature.len() != 64 {
+    let Ok(signature) = Ed25519Signature::try_from(signature) else {
         return Ok(false.abi_encode());
-    }
+    };
 
     let Ok(verification_key) = Ed25519VerificationKey::try_from(public_key.as_slice()) else {
         return Ok(false.abi_encode());
     };
 
-    let Ok(sig_bytes): Result<[u8; 64], _> = signature.try_into() else {
-        return Ok(false.abi_encode());
-    };
-
     let combined = [namespace, message].concat();
-    let valid = verification_key.verify(&Ed25519Signature::from(sig_bytes), &combined).is_ok();
+    let valid = verification_key.verify(&signature, &combined).is_ok();
     Ok(valid.abi_encode())
 }
 
+/// Returns the signer of `private_key`, which the thread may [remember](ThreadSigners).
 pub(super) fn parse_wallet(private_key: &U256) -> Result<PrivateKeySigner> {
-    parse_private_key(private_key).map(PrivateKeySigner::from)
+    THREAD_SIGNERS.with_borrow_mut(|signers| {
+        if let Some(signer) = signers.as_ref().and_then(|signers| signers.get(private_key)) {
+            return Ok(signer.clone());
+        }
+        let signer = PrivateKeySigner::from(parse_private_key(private_key)?);
+        if let Some(signers) = signers {
+            if signers.len() == THREAD_SIGNERS_LIMIT {
+                signers.clear();
+            }
+            signers.insert(*private_key, signer.clone());
+        }
+        Ok(signer)
+    })
 }
 
 pub(super) fn with_private_key_signer<R>(
@@ -922,7 +935,7 @@ pub(super) fn with_private_key_signer<R>(
         && state.private_key_signers.len() < PRIVATE_KEY_SIGNER_CACHE_LIMIT
     {
         let wallet = parse_wallet(private_key)?;
-        state.private_key_signers.insert(*private_key, wallet);
+        Arc::make_mut(&mut state.private_key_signers).insert(*private_key, wallet);
     }
 
     if let Some(wallet) = state.private_key_signers.get(private_key) {
@@ -1221,6 +1234,10 @@ mod tests {
 
         assert_eq!(sig1.recover_address_from_prehash(&digest).unwrap(), expected);
         assert_eq!(sig2.recover_address_from_prehash(&digest).unwrap(), expected);
+
+        // Both signatures must already be low-s.
+        assert!(sig1.normalize_s().is_none());
+        assert!(sig2.normalize_s().is_none());
     }
 
     #[test]
@@ -1282,18 +1299,39 @@ mod tests {
     #[test]
     fn private_key_signers_are_cached_for_repeated_lookup() {
         let private_key = U256::from(0xB0Bu64);
+        let remembered =
+            || THREAD_SIGNERS.with_borrow(|signers| signers.as_ref().map(|signers| signers.len()));
         let mut state = CheatcodesCore::default();
 
         let first =
             with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
                 .unwrap();
         assert_eq!(state.private_key_signers.len(), 1);
+        // The thread only remembers signers in campaigns.
+        assert_eq!(remembered(), None);
 
         let second =
             with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
                 .unwrap();
         assert_eq!(state.private_key_signers.len(), 1);
         assert_eq!(first, second);
+
+        // In a campaign, another state gets the signer that the thread remembers.
+        let campaign = ThreadSigners::remember();
+        for _ in 0..2 {
+            let mut state = CheatcodesCore::default();
+            let third =
+                with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
+                    .unwrap();
+            assert_eq!(state.private_key_signers.len(), 1);
+            assert_eq!(first, third);
+            assert_eq!(remembered(), Some(1));
+        }
+        // A campaign that the thread runs meanwhile leaves them to the first one.
+        drop(ThreadSigners::remember());
+        assert_eq!(remembered(), Some(1));
+        drop(campaign);
+        assert_eq!(remembered(), None);
     }
 
     #[test]

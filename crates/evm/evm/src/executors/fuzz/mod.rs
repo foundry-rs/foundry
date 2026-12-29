@@ -13,6 +13,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap},
 };
 use eyre::Result;
+use foundry_cheatcodes::ThreadSigners;
 use foundry_common::{sh_eprintln, sh_warn};
 use foundry_config::FuzzConfig;
 use foundry_evm_core::{
@@ -68,7 +69,7 @@ struct WorkerState<FEN: FoundryEvmNetwork> {
     /// Counterexample if this worker found one
     counterexample: Option<(BasicTxDetails, RawCallResult<FEN>)>,
     /// Labels from the last successful case, even when tracing is disabled.
-    labels: AddressHashMap<String>,
+    labels: Arc<AddressHashMap<String>>,
     /// Traces collected by this worker
     ///
     /// Stores up to `max_traces_to_collect` which is `config.gas_report_samples / num_workers`
@@ -103,7 +104,7 @@ impl<FEN: FoundryEvmNetwork> WorkerState<FEN> {
             id: worker_id,
             gas_by_case: Vec::new(),
             counterexample: None,
-            labels: HashMap::default(),
+            labels: Default::default(),
             traces: Vec::new(),
             debug_bytecodes: HashMap::default(),
             breakpoints: None,
@@ -288,9 +289,15 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         // the debug recorder and the shown case runs again with it.
         let recorder = self.executor_f.inspector_mut().debug_recorder.take();
         // Minimization replays the counterexample and needs to know whether it failed where the
-        // campaign did.
+        // campaign did. On a fork, the replay can read other remote state or fail to load it.
         if minimize.is_some() {
-            self.executor_f.inspector_mut().collect_failure_provenance(true);
+            let forked = self.executor_f.backend().is_forked_mode();
+            let inspector = self.executor_f.inspector_mut();
+            if forked {
+                inspector.collect_failure_provenance(true);
+            } else {
+                inspector.collect_campaign_failure_provenance();
+            }
         }
 
         let worker_ids = self.worker_ids();
@@ -889,6 +896,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         progress: Option<&ProgressBar>,
         final_sync: Option<&CorpusSyncCoordinator>,
     ) -> Result<WorkerState<FEN>> {
+        // Most runs use the same private keys.
+        let _signers = ThreadSigners::remember();
         // Prepare
         let fuzz_seed = shared_state.state.fork();
         let generator = TxGenerator::stateless(
@@ -925,8 +934,12 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             replay_target,
         )?;
         let mut executor = self.executor_f.clone();
-        // Stateless calls never commit their cheatcodes back to the worker.
-        executor.inspector_mut().take_labels = true;
+        // Workers run on separate threads, so each gets its own copy of the shared cheatcode state.
+        if rayon::current_num_threads() > 1
+            && let Some(cheatcodes) = &mut executor.inspector_mut().cheatcodes
+        {
+            cheatcodes.core.unshare();
+        }
         let frontier_limit = if self.config.corpus.capture_branch_frontiers() {
             self.config.corpus.frontier_limit
         } else {

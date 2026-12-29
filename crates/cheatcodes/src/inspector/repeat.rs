@@ -110,6 +110,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             fixed_gas_limit: _,
             in_isolation_context: _,
             isolation_env: _,
+            isolation_loaded: _,
             in_replay: _,
             deploy_code_depth: _,
             deploy_code_create_state_gas: _,

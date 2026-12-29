@@ -1,6 +1,10 @@
 //! Implementations of [`Scripting`](spec::Group::Scripting) cheatcodes.
 
-use crate::{Cheatcode, CheatcodesCore, CheatsCtxt, Result, Vm::*, evm::touch_account};
+use crate::{
+    Cheatcode, CheatcodesCore, CheatsCtxt, Result,
+    Vm::*,
+    evm::{touch_account, warm_account_nonce},
+};
 use alloy_consensus::{SidecarBuilder, SimpleCoder};
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
@@ -129,8 +133,7 @@ fn sign_delegation<FEN: FoundryEvmNetwork>(
     let sig = signer.sign_hash_sync(&auth.signature_hash())?;
     // Attach delegation.
     if attach {
-        let signed_auth = SignedAuthorization::new_unchecked(auth, sig.v() as u8, sig.r(), sig.s());
-        write_delegation(ccx, signed_auth)?;
+        write_delegation(ccx, auth.into_signed(sig))?;
     }
     Ok(SignedDelegation {
         v: sig.v() as u8,
@@ -148,11 +151,7 @@ fn next_delegation_nonce<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     authority: Address,
 ) -> Result<u64> {
-    let account_nonce = {
-        let mut account = ccx.evm.state_mut().account(&authority)?;
-        account.warm();
-        account.nonce()
-    };
+    let account_nonce = warm_account_nonce(ccx.evm.state_mut(), authority)?;
     let nonce = match ccx
         .state
         .active_delegations
@@ -259,7 +258,7 @@ impl Cheatcode for getWalletsCall {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Broadcast {
     /// Address of the transaction origin
     pub new_origin: Address,
@@ -369,8 +368,7 @@ fn broadcast<FEN: FoundryEvmNetwork>(
         } else {
             let signers = wallets.multi_wallet.signers()?;
             if signers.len() == 1 {
-                let address = signers.keys().next().unwrap();
-                new_origin = Some(*address);
+                new_origin = signers.keys().next().copied();
             }
         }
     }

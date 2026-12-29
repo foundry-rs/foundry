@@ -17,7 +17,10 @@ pub use call_override::RandomCallGenerator;
 
 mod filters;
 use crate::BasicTxDetails;
-use evm2::evm::AccountChanges;
+use evm2::{
+    bytecode::Bytecode,
+    evm::{AccountChanges, DbResult},
+};
 pub use filters::{ArtifactFilters, SenderFilters};
 use foundry_common::{ContractsByAddress, ContractsByArtifact};
 
@@ -84,14 +87,16 @@ impl FuzzRunIdentifiedContracts {
         targets.fuzzed_functions().map(|(address, function)| (*address, function.clone())).collect()
     }
 
-    /// If targets are updatable, collect all contracts created during an invariant run (which
-    /// haven't been discovered yet).
+    /// If targets are updatable, collect all contracts created or touched during an invariant run
+    /// (which haven't been discovered yet).
     ///
     /// `state_changes` are the call's [`AccountChanges`], as returned by
-    /// `ExecutedTx::account_changes` or `PendingState::account_changes`.
+    /// `ExecutedTx::account_changes` or `PendingState::account_changes`. They hold only new code,
+    /// so `load_code` returns the code that a touched contract had before, by its hash.
     pub fn collect_created_contracts<'a>(
         &self,
         state_changes: impl IntoIterator<Item = AccountChanges<'a>>,
+        load_code: impl Fn(B256) -> DbResult<Bytecode>,
         project_contracts: &ContractsByArtifact,
         setup_contracts: &ContractsByAddress,
         artifact_filters: &ArtifactFilters,
@@ -109,18 +114,27 @@ impl FuzzRunIdentifiedContracts {
             {
                 continue;
             }
-            let Some((code_hash, code)) = changes.code.or_else(|| {
-                changes.current.and_then(|info| Some((info.code_hash, info.code.as_ref()?)))
-            }) else {
+            let Some(info) = changes.current.filter(|info| !info.is_empty_code_hash()) else {
                 continue;
             };
-            if code.is_empty() {
-                continue;
+            {
+                let targets = self.targets.borrow();
+                // `setUp` does not always deploy an excluded contract. Later calls touch a target
+                // again.
+                if targets.excluded.contains(&address)
+                    || (changes.code.is_none() && targets.contains_key(&address))
+                {
+                    continue;
+                }
             }
+            let load_code = || match changes.code {
+                Some((_, code)) => Ok(code.clone()),
+                None => load_code(info.code_hash),
+            };
             let Some(contract) = self.target_contract_for_code(
                 address,
-                code_hash,
-                code.original_byte_slice(),
+                info.code_hash,
+                load_code,
                 project_contracts,
                 artifact_filters,
             )?
@@ -141,7 +155,7 @@ impl FuzzRunIdentifiedContracts {
         &self,
         address: Address,
         code_hash: B256,
-        code: &[u8],
+        load_code: impl FnOnce() -> DbResult<Bytecode>,
         project_contracts: &ContractsByArtifact,
         artifact_filters: &ArtifactFilters,
     ) -> eyre::Result<Option<CachedTargetContract>> {
@@ -151,7 +165,7 @@ impl FuzzRunIdentifiedContracts {
         }
 
         let cached_match = if let Some((artifact, contract_data)) =
-            project_contracts.find_by_deployed_code(code)
+            project_contracts.find_by_deployed_code(load_code()?.original_byte_slice())
         {
             artifact_filters.get_targeted_functions(artifact, &contract_data.abi)?.map(
                 |targeted_functions| CachedTargetContract {
@@ -211,6 +225,8 @@ impl CachedTargetContract {
 pub struct TargetedContracts {
     /// The inner map of targeted contracts.
     pub inner: BTreeMap<Address, TargetedContract>,
+    /// The addresses from `excludeContracts()`. Never added as dynamic targets.
+    pub excluded: Vec<Address>,
 }
 
 impl TargetedContracts {
@@ -576,14 +592,21 @@ pub struct InvariantSettings {
     pub target_senders: Vec<Address>,
     /// Excluded senders for the invariant test.
     pub excluded_senders: Vec<Address>,
+    /// Excluded contracts for the invariant test.
+    #[serde(default)]
+    pub excluded_contracts: Vec<Address>,
     /// Whether the test should fail on any revert.
     pub fail_on_revert: bool,
+    /// Explicit artifact filters for dynamic targets, or `None` when targets are fixed.
+    #[serde(default = "InvariantSettings::default_dynamic_targets")]
+    pub dynamic_targets: Option<ArtifactFilters>,
 }
 
 impl InvariantSettings {
     /// Creates new invariant settings from the given components.
     pub fn new(
         targeted_contracts: &TargetedContracts,
+        dynamic_targets: Option<ArtifactFilters>,
         sender_filters: &SenderFilters,
         fail_on_revert: bool,
     ) -> Self {
@@ -601,18 +624,28 @@ impl InvariantSettings {
         let mut excluded_senders = sender_filters.excluded.clone();
         excluded_senders.sort_unstable();
 
+        let mut excluded_contracts = targeted_contracts.excluded.clone();
+        excluded_contracts.sort_unstable();
+
         Self {
             target_contracts,
             target_selectors,
             target_senders,
             excluded_senders,
+            excluded_contracts,
             fail_on_revert,
+            dynamic_targets,
         }
     }
 
+    // Older failures did not record restrictions on dynamic targets.
+    fn default_dynamic_targets() -> Option<ArtifactFilters> {
+        Some(ArtifactFilters::default())
+    }
+
     /// Compares these settings with another and returns a description of what changed.
-    /// Returns `None` if the settings are equivalent.
-    pub fn diff(&self, other: &Self) -> Option<String> {
+    /// Returns `None` if the settings are equivalent for the persisted call targets.
+    pub fn diff(&self, other: &Self, mut targets: impl Iterator<Item = Address>) -> Option<String> {
         let mut changes = Vec::new();
 
         if self.target_contracts != other.target_contracts {
@@ -647,6 +680,17 @@ impl InvariantSettings {
 
         if self.excluded_senders != other.excluded_senders {
             changes.push("excluded senders changed".to_string());
+        }
+
+        if self.excluded_contracts != other.excluded_contracts {
+            changes.push("excluded contracts changed".to_string());
+        }
+
+        // Dynamic filters cannot affect a sequence that only calls setup targets.
+        if self.dynamic_targets != other.dynamic_targets
+            && targets.any(|addr| !self.target_contracts.contains_key(&addr))
+        {
+            changes.push("dynamic targets changed".to_string());
         }
 
         if self.fail_on_revert != other.fail_on_revert {
@@ -693,10 +737,7 @@ mod tests {
     use super::*;
     use crate::CallDetails;
     use alloy_primitives::U256;
-    use evm2::{
-        bytecode::Bytecode,
-        evm::{AccountInfo, PendingState, StorageOverlay},
-    };
+    use evm2::evm::{AccountInfo, PendingState, StorageOverlay};
     use foundry_compilers::{
         ArtifactId,
         artifacts::{
@@ -900,6 +941,8 @@ mod tests {
         let setup = Address::repeat_byte(0x44);
         let untouched = Address::repeat_byte(0x45);
         let touched = Address::repeat_byte(0x46);
+        let excluded_created = Address::repeat_byte(0x47);
+        let excluded_touched = Address::repeat_byte(0x48);
         let runtime_code = Bytes::from_static(&[0x60, 0x00, 0x56]);
         let project_contracts = project_contracts_with_runtime_code_and_abi(
             "DynamicTarget",
@@ -907,7 +950,8 @@ mod tests {
             JsonAbi::new(),
         );
         let mut targets = TargetedContracts::new();
-        for address in [existing, setup, untouched, touched] {
+        targets.excluded = vec![excluded_created, excluded_touched];
+        for address in [existing, setup, untouched] {
             targets.inner.insert(
                 address,
                 TargetedContract::new("AlreadyTargeted".to_string(), JsonAbi::new()),
@@ -918,12 +962,15 @@ mod tests {
         let mut state = PendingState::default();
         insert_created_account(&mut state, existing, runtime_code.clone());
         insert_created_account(&mut state, setup, runtime_code.clone());
-        let loaded = AccountInfo::default().with_code(Bytecode::new_raw(runtime_code.clone()));
+        let code = Bytecode::new_raw(runtime_code.clone());
+        // The state of a call has no code for an account whose code did not change.
+        let loaded = AccountInfo { code: None, ..AccountInfo::default().with_code(code.clone()) };
         state.insert_account(untouched, Some(loaded.clone()), Some(loaded.clone()));
-        insert_created_account(&mut state, created, runtime_code);
+        insert_created_account(&mut state, created, runtime_code.clone());
+        insert_created_account(&mut state, excluded_created, runtime_code);
         let storage = StorageOverlay::default();
-        let touched_only = AccountChanges {
-            address: touched,
+        let touched_only = [touched, excluded_touched].map(|address| AccountChanges {
+            address,
             original: Some(&loaded),
             current: Some(&loaded),
             created: false,
@@ -931,14 +978,18 @@ mod tests {
             touched: true,
             code: None,
             storage: &storage,
-        };
+        });
         let mut created_contracts = Vec::new();
         let setup_contracts =
             ContractsByAddress::from([(setup, ("Setup".to_string(), JsonAbi::new()))]);
 
         identified
             .collect_created_contracts(
-                state.account_changes().chain([touched_only]),
+                state.account_changes().chain(touched_only),
+                |code_hash| {
+                    assert_eq!(code_hash, loaded.code_hash);
+                    Ok(code.clone())
+                },
                 &project_contracts,
                 &setup_contracts,
                 &ArtifactFilters::default(),
@@ -954,11 +1005,14 @@ mod tests {
         assert_eq!(targets[&touched].identifier, "DynamicTarget");
         assert_eq!(targets[&setup].identifier, "AlreadyTargeted");
         assert_eq!(targets[&untouched].identifier, "AlreadyTargeted");
+        assert!(!targets.contains_key(&excluded_created));
+        assert!(!targets.contains_key(&excluded_touched));
         drop(targets);
 
         identified
             .collect_created_contracts(
-                state.account_changes(),
+                state.account_changes().chain(touched_only),
+                |_| unreachable!(),
                 &Default::default(),
                 &setup_contracts,
                 &ArtifactFilters::default(),
@@ -1000,6 +1054,7 @@ mod tests {
         identified
             .collect_created_contracts(
                 state.account_changes(),
+                |_| unreachable!(),
                 &project_contracts,
                 &ContractsByAddress::default(),
                 &ArtifactFilters::default(),

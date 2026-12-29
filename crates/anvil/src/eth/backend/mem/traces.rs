@@ -354,23 +354,15 @@ impl<N: Network> Backend<N> {
         .map(Some)
     }
 
-    /// Keep the parent state locked during replay, upgrading only for a disk lookup.
+    /// Calls `replay` with the state before `block`, see [`Self::with_block_state`].
     pub(super) fn with_parent_state<T>(
         &self,
         block: &Block,
         replay: impl FnOnce(&StateDb) -> Result<T, BlockchainError>,
     ) -> Result<T, BlockchainError> {
-        let hash = &block.header.parent_hash;
-        let states = self.states.upgradable_read();
-        if let Some(state) = states.get_state(hash) {
-            return replay(state);
-        }
-
-        let mut states = RwLockUpgradableReadGuard::upgrade(states);
-        let state = states
-            .get_on_disk_state(hash)
-            .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-        replay(state)
+        self.with_block_state(&block.header.parent_hash, |state| {
+            replay(state.ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?)
+        })
     }
 
     /// Replays the transactions of a mined block on the parent state and traces each of them.
@@ -436,7 +428,7 @@ impl<N: Network> Backend<N> {
             let mut results = Vec::with_capacity(block.body.transactions.len());
             for (index, (tx, mined)) in block.body.transactions.iter().zip(mined).enumerate() {
                 let mut inspector = inspector(&mined.info);
-                let pending = self.pending_mined_transaction(tx.clone(), &mined.info)?;
+                let pending = PendingTransaction::with_sender(tx.clone(), mined.info.from);
                 let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
                     &cache_db,
@@ -503,8 +495,10 @@ impl<N: Network> Backend<N> {
             let (cache_db, evm_env, hardfork) =
                 self.replay_mined_transaction_prefix(block, mined, parent_state, index)?;
 
-            let target_tx = block.body.transactions[index].clone();
-            let target_tx = self.pending_mined_transaction(target_tx, target)?;
+            let target_tx = PendingTransaction::with_sender(
+                block.body.transactions[index].clone(),
+                target.from,
+            );
             let monad_context = self.active_monad_context_for_mined_block(block, mined)?;
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let mut inspector = inspector(self.build_replay_inspector(target));

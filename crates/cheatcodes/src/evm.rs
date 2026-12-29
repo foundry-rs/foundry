@@ -34,7 +34,7 @@ use foundry_evm_core::{
     constants::{CALLER, CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS, TEST_CONTRACT_ADDRESS},
     eip2935::{
         HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE, forward_fill_start,
-        history_storage_slot, history_storage_value,
+        history_storage_slot, history_storage_value, history_window_start,
     },
     evm::{
         EvmEnvFor, EvmFactoryFor, ExecutionPhase, FoundryEvmFactory, FoundryEvmNetwork,
@@ -55,7 +55,7 @@ use tempo_precompiles::tip20;
 
 mod record_debug_step;
 use foundry_common::fmt::format_token_raw;
-use foundry_config::{ExecutionSpec, evm_spec_id_from_str, fs_permissions::FsAccessKind};
+use foundry_config::{ExecutionSpec, evm_spec_id_from_str};
 use record_debug_step::{convert_call_trace_ctx_to_debug_step, flatten_call_trace};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 
@@ -389,11 +389,8 @@ impl Cheatcode for loadAllocsCall {
         // Let's first assume we're reading a file with only the allocs.
         let allocs: BTreeMap<Address, GenesisAccount> = match read_json_file(path) {
             Ok(allocs) => allocs,
-            Err(_) => {
-                // Let's try and read from a genesis file, and extract allocs.
-                let genesis = read_json_file::<Genesis>(path)?;
-                genesis.alloc
-            }
+            // Let's try and read from a genesis file, and extract allocs.
+            Err(_) => read_json_file::<Genesis>(path)?.alloc,
         };
 
         // Then, load the allocs into the database.
@@ -411,7 +408,7 @@ impl Cheatcode for cloneAccountCall {
         let Self { source, target } = self;
 
         ccx.evm.state_mut().account(source)?.warm();
-        let slots = ccx.db().lifecycle().loaded_storage(ccx.evm.state(), source);
+        let slots = ccx.loaded_storage(source);
         let genesis = genesis_account(ccx.evm.state_mut(), source, slots)?;
         TypesFor::<FEN>::sync_transaction(ccx.evm);
         let (evm, db) = ccx.evm_db_mut();
@@ -426,9 +423,7 @@ impl Cheatcode for cloneAccountCall {
 impl Cheatcode for dumpStateCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { pathToStateJson } = self;
-        let path =
-            ccx.state.core.config.ensure_path_allowed(pathToStateJson, FsAccessKind::Write)?;
-        ccx.state.core.config.ensure_not_foundry_toml(&path)?;
+        let path = ccx.state.core.config.ensure_path_writable(pathToStateJson)?;
 
         let fork_id = ccx.active_fork_id();
         let state = ccx.evm.state_mut();
@@ -444,7 +439,10 @@ impl Cheatcode for dumpStateCall {
                 || key == &ccx.state.core.config.evm_opts.sender
         };
 
-        let accounts = ccx.backend.backend().lifecycle().loaded_state(state);
+        let mut accounts = ccx.backend.backend().lifecycle().loaded_state(state);
+        for (address, slots) in &ccx.state.isolation_loaded {
+            accounts.entry(*address).or_default().extend(slots);
+        }
         let mut alloc = BTreeMap::new();
         for (address, slots) in accounts {
             if skip(&address)
@@ -871,7 +869,7 @@ impl Cheatcode for etchCall {
         if *target == HISTORY_STORAGE_ADDRESS
             && !is_forked
             && bytecode.hash_slow() != keccak256(&HISTORY_STORAGE_CODE)
-            && state.account(target)?.code_hash() == keccak256(&HISTORY_STORAGE_CODE)
+            && has_eip2935_history(state)?
         {
             clear_eip2935_history_storage(state, features)?;
         }
@@ -991,9 +989,9 @@ impl Cheatcode for accessListCall {
         let Self { access } = self;
         let access_list = access
             .iter()
-            .map(|item| {
-                let keys = item.storageKeys.iter().map(|key| B256::from(*key)).collect_vec();
-                alloy_rpc_types::AccessListItem { address: item.target, storage_keys: keys }
+            .map(|item| alloy_rpc_types::AccessListItem {
+                address: item.target,
+                storage_keys: item.storageKeys.clone(),
             })
             .collect_vec();
         state.access_list = Some(alloy_rpc_types::AccessList::from(access_list));
@@ -1045,14 +1043,14 @@ impl Cheatcode for readCallersCall {
 impl Cheatcode for snapshotValue_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name, value } = self;
-        inner_value_snapshot(ccx, None, Some(name), value.to_string())
+        inner_value_snapshot(ccx, None, name, value.to_string())
     }
 }
 
 impl Cheatcode for snapshotValue_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { group, name, value } = self;
-        inner_value_snapshot(ccx, Some(group), Some(name), value.to_string())
+        inner_value_snapshot(ccx, Some(group), name, value.to_string())
     }
 }
 
@@ -1087,14 +1085,14 @@ impl Cheatcode for snapshotGasLastFrame_1Call {
 impl Cheatcode for startSnapshotGas_0Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { name } = self;
-        inner_start_gas_snapshot(ccx, None, Some(name))
+        inner_start_gas_snapshot(ccx, None, name)
     }
 }
 
 impl Cheatcode for startSnapshotGas_1Call {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { group, name } = self;
-        inner_start_gas_snapshot(ccx, Some(group), Some(name))
+        inner_start_gas_snapshot(ccx, Some(group), name)
     }
 }
 
@@ -1237,19 +1235,15 @@ impl Cheatcode for getStorageSlotsCall {
 
         if storage_type.encoding == ENCODING_MAPPING || storage_type.encoding == ENCODING_DYN_ARRAY
         {
-            return Err(fmt_err!(
-                "cannot get storage slots for variables with mapping or dynamic array types"
-            ));
+            bail!("cannot get storage slots for variables with mapping or dynamic array types");
         }
 
         let slot = U256::from_str(&storage.slot).map_err(|_| {
             fmt_err!("invalid slot {} format for variable {variableName}", storage.slot)
         })?;
 
-        let mut slots = Vec::new();
-
         // Always push the base slot
-        slots.push(slot);
+        let mut slots = vec![slot];
 
         if storage_type.encoding == ENCODING_INPLACE {
             // For inplace encoding, calculate the number of slots needed
@@ -1270,27 +1264,20 @@ impl Cheatcode for getStorageSlotsCall {
             }
         }
 
-        if storage_type.encoding == ENCODING_BYTES {
-            // Try to check if it's a long bytes/string by reading the current storage
-            // value
-            if let Ok(value) =
+        // Try to check if it's a long bytes/string (LSB is 1) by reading the current storage value
+        if storage_type.encoding == ENCODING_BYTES
+            && let Ok(value) =
                 warm_storage_slot(ccx.evm.state_mut(), target, slot).map(|s| s.current())
-            {
-                let value_bytes = value.to_be_bytes::<32>();
-                let length_byte = value_bytes[31];
-                // Check if it's a long bytes/string (LSB is 1)
-                if length_byte & 1 == 1 {
-                    // Calculate data slots for long bytes/string
-                    let length: U256 = value >> 1;
-                    let length = usize::try_from(length)
-                        .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
-                    let num_data_slots = length.div_ceil(32);
-                    let data_start = Into::<U256>::into(keccak256(B256::from(slot).0));
+            && is_long_string(value)
+        {
+            // Calculate data slots for long bytes/string
+            let length: U256 = value >> 1;
+            let length = usize::try_from(length)
+                .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
+            let data_start = solidity_dynamic_data_slot(slot);
 
-                    for i in 0..num_data_slots {
-                        slots.push(data_start + U256::from(i));
-                    }
-                }
+            for i in 0..string_chunks(length) {
+                slots.push(data_start + U256::from(i));
             }
         }
 
@@ -1344,11 +1331,8 @@ impl Cheatcode for broadcastRawTransactionCall {
 
         let sender =
             tx.recover_signer().map_err(|err| fmt_err!("failed to recover signer: {err}"))?;
-        let from = sender;
         let contract_address = if tx.kind().is_create() {
-            let mut account = ccx.evm.state_mut().account(&sender)?;
-            account.warm();
-            Some(sender.create(account.nonce()))
+            Some(sender.create(warm_account_nonce(ccx.evm.state_mut(), sender)?))
         } else {
             None
         };
@@ -1396,7 +1380,7 @@ impl Cheatcode for broadcastRawTransactionCall {
         if ccx.state.broadcast.is_some() {
             ccx.state.broadcastable_transactions.push_back(BroadcastableTransaction {
                 rpc: ccx.active_fork_url(),
-                transaction: TransactionMaybeSigned::Signed { tx, from },
+                transaction: TransactionMaybeSigned::Signed { tx, from: sender },
                 contract_address,
             });
         }
@@ -1419,10 +1403,10 @@ impl Cheatcode for setBlockhashCall {
         ccx.state.block_hashes_set = true;
         let current_block = ccx.block_number();
         if ccx.spec().into() >= SpecId::PRAGUE
-            && blockNumber < current_block
-            && current_block - blockNumber <= U256::from(HISTORY_SERVE_WINDOW)
+            && (history_window_start(current_block)..current_block).contains(&blockNumber)
+            && has_eip2935_history(ccx.evm.state_mut())?
         {
-            set_eip2935_blockhash(ccx.evm.state_mut(), blockNumber, blockHash)?;
+            write_eip2935_blockhash(ccx.evm.state_mut(), blockNumber, blockHash)?;
         }
 
         Ok(Default::default())
@@ -1479,9 +1463,7 @@ impl Cheatcode for executeTransactionCall {
             return Err(fmt_err!("transaction execution failed: {err}"));
         }
         // The nested transaction validates with a chain ID `vm.chainId` set in the running one.
-        if let Some(chain_id) =
-            ccx.state.env_overrides.get(ccx.active_fork_id()).and_then(|o| o.chain_id)
-        {
+        if let Some(chain_id) = ccx.state.env_overrides.chain_id(ccx.active_fork_id()) {
             env.set_chain_id(chain_id);
         }
         let default_version = EvmFactoryFor::<FEN>::default().version(env.spec, env.chain_id());
@@ -1540,9 +1522,9 @@ impl Cheatcode for startDebugTraceRecordingCall {
             bail!("debug trace recording was already started");
         }
 
-        let mut info = RecordDebugStepInfo {
-            // will be updated later
-            start_node_idx: 0,
+        let info = RecordDebugStepInfo {
+            // track where the recording starts
+            start_node_idx: tracer.traces().nodes().last().map_or(0, |n| n.idx),
             // keep the original config to revert back later
             original_tracer_config: *tracer.config(),
         };
@@ -1550,11 +1532,6 @@ impl Cheatcode for startDebugTraceRecordingCall {
         // turn on tracer debug configuration for recording
         *tracer.config_mut() =
             TraceRequirements::none().with_debug(true).into_config().expect("cannot be None");
-
-        // track where the recording starts
-        if let Some(last_node) = tracer.traces().nodes().last() {
-            info.start_node_idx = last_node.idx;
-        }
 
         ccx.state.record_debug_steps_info = Some(info);
         Ok(Default::default())
@@ -1576,8 +1553,7 @@ impl Cheatcode for stopAndReturnDebugTraceRecordingCall {
         };
 
         // Use the trace nodes to flatten the call trace
-        let root = tracer.traces();
-        let steps = flatten_call_trace(0, root, record_info.start_node_idx);
+        let steps = flatten_call_trace(tracer.traces(), record_info.start_node_idx);
 
         let debug_steps: Vec<DebugStep> =
             steps.iter().map(|step| convert_call_trace_ctx_to_debug_step(step)).collect();
@@ -1621,10 +1597,7 @@ pub(super) fn get_nonce<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     address: &Address,
 ) -> Result {
-    let mut account = ccx.evm.state_mut().account(address)?;
-    account.warm();
-    let nonce = account.nonce();
-    Ok(nonce.abi_encode())
+    Ok(warm_account_nonce(ccx.evm.state_mut(), *address)?.abi_encode())
 }
 
 fn set_prevrandao<FEN: FoundryEvmNetwork>(
@@ -1641,6 +1614,7 @@ fn set_prevrandao<FEN: FoundryEvmNetwork>(
 }
 
 fn inner_snapshot_state<FEN: FoundryEvmNetwork>(ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+    ccx.record_isolation_loaded();
     let (evm, db) = ccx.evm_db_mut();
     let id = db.snapshot_state(evm);
     let fork_id = ccx.active_fork_id();
@@ -1674,6 +1648,7 @@ fn inner_revert_to_state<FEN: FoundryEvmNetwork>(
     snapshot_id: U256,
     delete: bool,
 ) -> Result {
+    ccx.record_isolation_loaded();
     let fork_id = ccx.active_fork_id();
     let action = if delete {
         RevertStateSnapshotAction::RevertRemove
@@ -1729,7 +1704,7 @@ fn inner_delete_state_snapshots<FEN: FoundryEvmNetwork>(
 fn inner_value_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     group: Option<&str>,
-    name: Option<&str>,
+    name: &str,
     value: String,
 ) -> Result {
     let (group, name) = derive_snapshot_name(ccx, group, name)?;
@@ -1754,14 +1729,14 @@ fn inner_last_gas_snapshot<FEN: FoundryEvmNetwork>(
         ensure!(metering.last_call_gas.is_some(), "no external call was made yet");
         metering.last_call_snapshot_gas_used
     };
-    inner_value_snapshot(ccx, group, Some(name), value.to_string())?;
+    inner_value_snapshot(ccx, group, name, value.to_string())?;
     Ok(value.abi_encode())
 }
 
 fn inner_start_gas_snapshot<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     group: Option<&str>,
-    name: Option<&str>,
+    name: &str,
 ) -> Result {
     // Revert if there is an active gas snapshot as we can only have one active snapshot at a time.
     if let Some((group, name)) = &ccx.state.gas_metering.active_gas_snapshot {
@@ -1840,7 +1815,7 @@ fn inner_stop_gas_snapshot<FEN: FoundryEvmNetwork>(
 fn derive_snapshot_name<FEN: FoundryEvmNetwork>(
     ccx: &CheatsCtxt<'_, '_, FEN>,
     group: Option<&str>,
-    name: Option<&str>,
+    name: &str,
 ) -> Result<(String, String)> {
     let group = match group {
         Some(group) => {
@@ -1860,8 +1835,7 @@ fn derive_snapshot_name<FEN: FoundryEvmNetwork>(
             .name
             .clone(),
     };
-    let name = name.unwrap_or("default").to_owned();
-    Ok((group, name))
+    Ok((group, name.to_owned()))
 }
 
 /// Returns whether `group` is a relative path without empty or dot components.
@@ -1930,6 +1904,13 @@ pub(super) fn touch_account(state: &mut State<'_>, addr: Address) -> Result<()> 
     Ok(())
 }
 
+/// Loads the account, marks it warm and returns its nonce.
+pub(super) fn warm_account_nonce(state: &mut State<'_>, address: Address) -> Result<u64> {
+    let mut account = state.account(&address)?;
+    account.warm();
+    Ok(account.nonce())
+}
+
 /// Sets the nonce of `address`, as a write that survives reverts of the enclosing calls.
 fn set_persistent_nonce<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
@@ -1956,20 +1937,6 @@ fn warm_storage_slot<'s, 'db>(
     let mut slot = state.storage_slot(address, key)?;
     slot.warm();
     Ok(slot)
-}
-
-/// Writes `block_hash` to the EIP-2935 history storage, if the history contract is deployed.
-///
-/// Writes do not warm the history account or slot.
-fn set_eip2935_blockhash(
-    state: &mut State<'_>,
-    block_number: U256,
-    block_hash: B256,
-) -> Result<()> {
-    if has_eip2935_history(state)? {
-        write_eip2935_blockhash(state, block_number, block_hash)?;
-    }
-    Ok(())
 }
 
 /// Returns whether the EIP-2935 history contract is deployed.
@@ -2067,13 +2034,11 @@ fn store_solidity_string(
 
     let slot_start = solidity_dynamic_data_slot(base_slot);
     for (index, chunk) in bytes.chunks(32).enumerate() {
-        let mut chunk_bytes = [0u8; 32];
-        chunk_bytes[..chunk.len()].copy_from_slice(chunk);
         warm_storage_slot(state, &target, slot_start + U256::from(index))
             .map_err(|e| {
                 fmt_err!("failed to store TIP-20 logo URI data: {e}").with_rpc_failure_of(&e)
             })?
-            .set(U256::from_be_bytes(chunk_bytes));
+            .set(B256::right_padding_from(chunk).into());
     }
 
     Ok(Default::default())
@@ -2117,11 +2082,10 @@ fn cleanup_long_string_tail(
 }
 
 fn encode_short_string(bytes: &[u8]) -> U256 {
-    let mut storage_bytes = [0u8; 32];
-    storage_bytes[..bytes.len()].copy_from_slice(bytes);
+    let mut storage_bytes = B256::right_padding_from(bytes);
     storage_bytes[31] =
         u8::try_from(bytes.len() * 2).expect("short Solidity string length tag fits in u8");
-    U256::from_be_bytes(storage_bytes)
+    storage_bytes.into()
 }
 
 fn solidity_dynamic_data_slot(base_slot: U256) -> U256 {
@@ -2203,17 +2167,14 @@ pub(crate) fn append_storage_access(
         } else {
             let depth = last.first().unwrap().depth;
             let last_record = last.last_mut().unwrap();
-            if last_record.kind as u8 == crate::Vm::AccountAccessKind::Resume as u8
+            if matches!(last_record.kind, crate::Vm::AccountAccessKind::Resume)
                 && last_record.depth == depth
             {
                 last_record.storageAccesses.push(storage_access);
             } else {
                 let entry = last.first().unwrap();
                 let resume_record = crate::Vm::AccountAccess {
-                    chainInfo: crate::Vm::ChainInfo {
-                        forkId: entry.chainInfo.forkId,
-                        chainId: entry.chainInfo.chainId,
-                    },
+                    chainInfo: entry.chainInfo.clone(),
                     accessor: entry.accessor,
                     account: entry.account,
                     kind: crate::Vm::AccountAccessKind::Resume,
@@ -2429,132 +2390,123 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
     };
 
     // Now process the records
-    ccx.state
-        .recorded_account_diffs()
-        .filter(|account_access| {
-            !account_access.storageAccesses.is_empty()
-                || account_access.oldBalance != account_access.newBalance
-                || (!account_access.reverted && account_access.oldNonce != account_access.newNonce)
-        })
-        .for_each(|account_access| {
-            // Record account balance diffs.
-            if account_access.oldBalance != account_access.newBalance {
-                let account_diff = state_diffs
-                    .entry(account_access.account)
-                    .or_insert_with(|| new_account_diff(&account_access.account));
-                // Update balance diff. Do not overwrite the initial balance if already set.
-                account_diff
-                    .balance_diff
-                    .get_or_insert(BalanceDiff {
-                        previous_value: account_access.oldBalance,
-                        new_value: account_access.newBalance,
-                    })
-                    .new_value = account_access.newBalance;
-            }
-
-            // Record account nonce diffs.
-            if account_access.oldNonce != account_access.newNonce && !account_access.reverted {
-                let account_diff = state_diffs
-                    .entry(account_access.account)
-                    .or_insert_with(|| new_account_diff(&account_access.account));
-                // Update nonce diff. Do not overwrite the initial nonce if already set.
-                account_diff
-                    .nonce_diff
-                    .get_or_insert(NonceDiff {
-                        previous_value: account_access.oldNonce,
-                        new_value: account_access.newNonce,
-                    })
-                    .new_value = account_access.newNonce;
-            }
-
-            // Collect all storage accesses for this account
-            let raw_changes_by_slot = account_access
-                .storageAccesses
-                .iter()
-                .filter_map(|access| {
-                    (access.isWrite && !access.reverted)
-                        .then_some((access.slot, (access.previousValue, access.newValue)))
+    ccx.state.recorded_account_diffs().for_each(|account_access| {
+        // Record account balance diffs.
+        if account_access.oldBalance != account_access.newBalance {
+            let account_diff = state_diffs
+                .entry(account_access.account)
+                .or_insert_with(|| new_account_diff(&account_access.account));
+            // Update balance diff. Do not overwrite the initial balance if already set.
+            account_diff
+                .balance_diff
+                .get_or_insert(BalanceDiff {
+                    previous_value: account_access.oldBalance,
+                    new_value: account_access.newBalance,
                 })
-                .collect::<BTreeMap<_, _>>();
+                .new_value = account_access.newBalance;
+        }
 
-            // Record account state diffs.
-            for storage_access in &account_access.storageAccesses {
-                if storage_access.isWrite && !storage_access.reverted {
-                    let account_diff = state_diffs
-                        .entry(storage_access.account)
-                        .or_insert_with(|| new_account_diff(&storage_access.account));
-                    let layout = match writers
-                        .get(&storage_access.account)
-                        .and_then(|writers| writers.slots.get(&storage_access.slot))
-                    {
-                        Some(&Some(writer)) if writer != storage_access.account => {
-                            delegated_layouts.get(&(storage_access.account, writer))
-                        }
-                        Some(Some(_)) => storage_layouts.get(&storage_access.account),
-                        _ => None,
-                    };
-                    // Update state diff. Do not overwrite the initial value if already set.
-                    let entry = match account_diff.state_diff.entry(storage_access.slot) {
-                        Entry::Vacant(slot_state_diff) => {
-                            // Get storage layout info for this slot
-                            // Include mapping slots if available for the account
-                            let mapping_slots = ccx
-                                .state
-                                .core
-                                .mapping_slots
-                                .as_ref()
-                                .and_then(|slots| slots.get(&storage_access.account));
+        // Record account nonce diffs.
+        if account_access.oldNonce != account_access.newNonce && !account_access.reverted {
+            let account_diff = state_diffs
+                .entry(account_access.account)
+                .or_insert_with(|| new_account_diff(&account_access.account));
+            // Update nonce diff. Do not overwrite the initial nonce if already set.
+            account_diff
+                .nonce_diff
+                .get_or_insert(NonceDiff {
+                    previous_value: account_access.oldNonce,
+                    new_value: account_access.newNonce,
+                })
+                .new_value = account_access.newNonce;
+        }
 
-                            let slot_info = layout.and_then(|layout| {
-                                let decoder = SlotIdentifier::new(layout.clone());
-                                decoder.identify(&storage_access.slot, mapping_slots).or_else(
-                                    || {
-                                        // Create a map of new values for bytes/string
-                                        // identification. These values are used to determine
-                                        // the length of the data which helps determine how many
-                                        // slots to search
-                                        let current_base_slot_values = raw_changes_by_slot
-                                            .iter()
-                                            .map(|(slot, (_, new_val))| (*slot, *new_val))
-                                            .collect::<B256Map<_>>();
-                                        decoder.identify_bytes_or_string(
-                                            &storage_access.slot,
-                                            &current_base_slot_values,
-                                        )
-                                    },
+        // Collect all storage accesses for this account
+        let raw_changes_by_slot = account_access
+            .storageAccesses
+            .iter()
+            .filter_map(|access| {
+                (access.isWrite && !access.reverted)
+                    .then_some((access.slot, (access.previousValue, access.newValue)))
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        // Record account state diffs.
+        for storage_access in &account_access.storageAccesses {
+            if storage_access.isWrite && !storage_access.reverted {
+                let account_diff = state_diffs
+                    .entry(storage_access.account)
+                    .or_insert_with(|| new_account_diff(&storage_access.account));
+                let layout = match writers
+                    .get(&storage_access.account)
+                    .and_then(|writers| writers.slots.get(&storage_access.slot))
+                {
+                    Some(&Some(writer)) if writer != storage_access.account => {
+                        delegated_layouts.get(&(storage_access.account, writer))
+                    }
+                    Some(Some(_)) => storage_layouts.get(&storage_access.account),
+                    _ => None,
+                };
+                // Update state diff. Do not overwrite the initial value if already set.
+                let entry = match account_diff.state_diff.entry(storage_access.slot) {
+                    Entry::Vacant(slot_state_diff) => {
+                        // Get storage layout info for this slot
+                        // Include mapping slots if available for the account
+                        let mapping_slots = ccx
+                            .state
+                            .core
+                            .mapping_slots
+                            .as_ref()
+                            .and_then(|slots| slots.get(&storage_access.account));
+
+                        let slot_info = layout.and_then(|layout| {
+                            let decoder = SlotIdentifier::new(layout.clone());
+                            decoder.identify(&storage_access.slot, mapping_slots).or_else(|| {
+                                // Create a map of new values for bytes/string
+                                // identification. These values are used to determine
+                                // the length of the data which helps determine how many
+                                // slots to search
+                                let current_base_slot_values = raw_changes_by_slot
+                                    .iter()
+                                    .map(|(slot, (_, new_val))| (*slot, *new_val))
+                                    .collect::<B256Map<_>>();
+                                decoder.identify_bytes_or_string(
+                                    &storage_access.slot,
+                                    &current_base_slot_values,
                                 )
-                            });
-                            // Proxies write the EIP-1967 slots from assembly constants, which no
-                            // layout covers.
-                            let slot_info =
-                                slot_info.or_else(|| identify_eip1967_slot(&storage_access.slot));
-
-                            slot_state_diff.insert(SlotStateDiff {
-                                previous_value: storage_access.previousValue,
-                                new_value: storage_access.newValue,
-                                slot_info,
                             })
-                        }
-                        Entry::Occupied(slot_state_diff) => {
-                            let entry = slot_state_diff.into_mut();
-                            entry.new_value = storage_access.newValue;
-                            entry
-                        }
-                    };
+                        });
+                        // Proxies write the EIP-1967 slots from assembly constants, which no
+                        // layout covers.
+                        let slot_info =
+                            slot_info.or_else(|| identify_eip1967_slot(&storage_access.slot));
 
-                    // Update decoded values if we have slot info
-                    if let Some(slot_info) = &mut entry.slot_info {
-                        slot_info.decode_values(entry.previous_value, storage_access.newValue);
-                        if slot_info.is_bytes_or_string() {
-                            slot_info.decode_bytes_or_string_values(
-                                &storage_access.slot,
-                                &raw_changes_by_slot,
-                            );
-                        }
+                        slot_state_diff.insert(SlotStateDiff {
+                            previous_value: storage_access.previousValue,
+                            new_value: storage_access.newValue,
+                            slot_info,
+                        })
+                    }
+                    Entry::Occupied(slot_state_diff) => {
+                        let entry = slot_state_diff.into_mut();
+                        entry.new_value = storage_access.newValue;
+                        entry
+                    }
+                };
+
+                // Update decoded values if we have slot info
+                if let Some(slot_info) = &mut entry.slot_info {
+                    slot_info.decode_values(entry.previous_value, storage_access.newValue);
+                    if slot_info.is_bytes_or_string() {
+                        slot_info.decode_bytes_or_string_values(
+                            &storage_access.slot,
+                            &raw_changes_by_slot,
+                        );
                     }
                 }
             }
-        });
+        }
+    });
     state_diffs
 }
 
@@ -2582,8 +2534,8 @@ fn get_contract_data<'a, FEN: FoundryEvmNetwork>(
     }
 
     // Try to find the artifact by deployed code
-    let code_bytes = code.original_bytes();
-    if let Some(result) = artifacts.find_by_deployed_code_exact(&code_bytes) {
+    let code_bytes = code.original_byte_slice();
+    if let Some(result) = artifacts.find_by_deployed_code_exact(code_bytes) {
         return Some(result);
     }
 
@@ -2604,7 +2556,7 @@ fn get_contract_data<'a, FEN: FoundryEvmNetwork>(
     }
 
     // Fallback to fuzzy matching if exact match fails
-    artifacts.find_by_deployed_code(&code_bytes)
+    artifacts.find_by_deployed_code(code_bytes)
 }
 
 /// Returns the storage layout of the contract at `target`.

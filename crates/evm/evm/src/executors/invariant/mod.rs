@@ -31,12 +31,13 @@ use campaign::{
 };
 use evm2::evm::PendingState;
 use eyre::{ContextCompat, Result, eyre};
+use foundry_cheatcodes::ThreadSigners;
 use foundry_common::{
     TestFunctionExt,
     contracts::{ContractData, ContractsByAddress, ContractsByArtifact},
     sh_eprintln,
 };
-use foundry_config::{FuzzCorpusConfig, InvariantConfig, InvariantDepthMode, InvariantWorkers};
+use foundry_config::{FuzzCorpusConfig, InvariantConfig, InvariantWorkers};
 use foundry_evm_core::{
     constants::{
         CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS, MAGIC_ASSUME,
@@ -93,8 +94,8 @@ mod shrink;
 pub use shrink::{
     CandidateReplay, CheckSequenceFailureSite, CheckSequenceOptions, CheckSequenceOutcome,
     HandlerReplayOutcome, SequenceShrink, ShrinkCandidateKeys, ShrinkRun, ShrinkRunStats,
-    check_sequence, check_sequence_value, deadline_passed, replay_handler_failure_sequence,
-    reset_shrink_progress, shrink_sequence_by_removing,
+    candidates_cancelled, check_sequence, check_sequence_value, deadline_passed,
+    replay_handler_failure_sequence, reset_shrink_progress, shrink_sequence_by_removing,
 };
 
 mod snapshot;
@@ -212,17 +213,8 @@ fn max_invariant_workers_for_campaign(runs: u32, depth: u32) -> usize {
 }
 
 fn invariant_run_depth(config: &InvariantConfig, runner: &mut TestRunner) -> u32 {
-    match config.depth_mode {
-        InvariantDepthMode::Fixed => config.depth,
-        InvariantDepthMode::Random => {
-            let min_depth = config.min_depth.max(1);
-            if config.depth <= min_depth {
-                config.depth.max(1)
-            } else {
-                runner.rng().random_range(min_depth..=config.depth)
-            }
-        }
-    }
+    let depths = config.run_depths();
+    if depths.start() == depths.end() { *depths.start() } else { runner.rng().random_range(depths) }
 }
 
 fn auto_invariant_worker_count(
@@ -1072,9 +1064,15 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // The campaign deadline must not cancel the initial invariant check, or an initial-state
         // failure is dropped. `prepare_worker` installs it right after that check.
         executor.inspector_mut().set_early_exit(campaign_state.early_exit().clone());
-        // Workers run on separate threads, so each gets its own copy of the active context's code.
+        // Most runs use the same private keys.
+        let _signers = ThreadSigners::remember();
+        // Workers run on separate threads, so each gets its own copy of the active context's code
+        // and of the shared cheatcode state.
         if worker_count > 1 {
             executor.backend_mut().unshare_code();
+            if let Some(cheatcodes) = &mut executor.inspector_mut().cheatcodes {
+                cheatcodes.core.unshare();
+            }
         }
 
         let (mut invariant_test, mut corpus_manager) = Self::prepare_worker(
@@ -1417,6 +1415,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                             if !result.reverted {
                                 collect_data(
                                     &invariant_test,
+                                    &current_run.executor,
                                     &state_changeset,
                                     current_run.inputs.last().expect("checked above"),
                                     &result,
@@ -1438,6 +1437,9 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                             if let Err(error) =
                                 &invariant_test.targeted_contracts.collect_created_contracts(
                                     state_changeset.account_changes(),
+                                    |code_hash| {
+                                        current_run.executor.backend().code_by_hash(code_hash)
+                                    },
                                     project_contracts,
                                     setup_contracts,
                                     &campaign_seed.artifact_filters,
@@ -2002,11 +2004,12 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
     /// during the runs.
     ///
     /// Also excludes any contract without any mutable functions.
+    /// Returns only explicit exclusions so unrelated read-only artifacts do not affect replay.
     ///
     /// Priority:
     ///
     /// targetArtifactSelectors > excludeArtifacts > targetArtifacts
-    pub fn select_contract_artifacts(&mut self, invariant_address: Address) -> Result<()> {
+    fn select_contract_artifacts(&mut self, invariant_address: Address) -> Result<Vec<String>> {
         let targeted_artifact_selectors = self
             .executor
             .call_sol_default(invariant_address, &IInvariantTest::targetArtifactSelectorsCall {});
@@ -2034,6 +2037,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 self.artifact_filters.excluded.push(identifier);
             }
         }
+        let explicit_exclusions = self.artifact_filters.excluded.clone();
 
         // Exclude any artifact without mutable functions.
         for (artifact, contract) in self.project_contracts.iter() {
@@ -2060,7 +2064,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             let identifier = self.validate_selected_contract(contract, &[])?;
             self.artifact_filters.targeted.entry(identifier).or_default();
         }
-        Ok(())
+        Ok(explicit_exclusions)
     }
 
     /// Makes sure that the contract exists in the project. If so, it returns its artifact
@@ -2091,10 +2095,12 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 
     /// Selects senders and contracts based on the contract methods `targetSenders() -> address[]`,
     /// `targetContracts() -> address[]` and `excludeContracts() -> address[]`.
+    /// Returns the explicit artifact filters only when dynamic discovery is enabled.
     pub fn select_contracts_and_senders(
-        &self,
+        &mut self,
         to: Address,
-    ) -> Result<(SenderFilters, FuzzRunIdentifiedContracts)> {
+    ) -> Result<(SenderFilters, FuzzRunIdentifiedContracts, Option<ArtifactFilters>)> {
+        let mut excluded_artifacts = self.select_contract_artifacts(to)?;
         let targeted_senders =
             self.executor.call_sol_default(to, &IInvariantTest::targetSendersCall {});
         let mut excluded_senders =
@@ -2136,7 +2142,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 )
             })
             .collect();
-        let mut contracts = TargetedContracts { inner: contracts };
+        let mut contracts = TargetedContracts { inner: contracts, excluded };
 
         self.target_interfaces(to, &mut contracts)?;
 
@@ -2151,7 +2157,17 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             eyre::bail!("No functions to fuzz.");
         }
 
-        Ok((sender_filters, FuzzRunIdentifiedContracts::new(contracts, selected.is_empty())))
+        let targets = FuzzRunIdentifiedContracts::new(contracts, selected.is_empty());
+        let dynamic_targets = targets.is_updatable.then(|| {
+            let mut targeted = self.artifact_filters.targeted.clone();
+            for selectors in targeted.values_mut() {
+                selectors.sort_unstable();
+                selectors.dedup();
+            }
+            excluded_artifacts.sort_unstable();
+            ArtifactFilters { targeted, excluded: excluded_artifacts }
+        });
+        Ok((sender_filters, targets, dynamic_targets))
     }
 
     /// Excludes registered storage-hook callbacks from implicit invariant targets.
@@ -2381,6 +2397,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 /// randomly generated addresses.
 fn collect_data<FEN: FoundryEvmNetwork>(
     invariant_test: &InvariantTest,
+    executor: &Executor<FEN>,
     state_changeset: &PendingState,
     tx: &BasicTxDetails,
     call_result: &RawCallResult<FEN>,
@@ -2397,6 +2414,7 @@ fn collect_data<FEN: FoundryEvmNetwork>(
             changes.address != tx.sender
                 || changes.current.is_some_and(|info| !info.is_empty_code_hash())
         }),
+        |code_hash| executor.backend().code_by_hash(code_hash),
         run_depth,
     );
 
@@ -2561,6 +2579,7 @@ pub fn execute_tx_and_register_created<FEN: FoundryEvmNetwork>(
 ) -> Result<()> {
     let call_result = execute_and_commit_tx(executor, tx)?;
     dynamic_target_ctx.collect_created(
+        executor,
         targeted_contracts,
         &call_result.state_changeset,
         created_contracts,
@@ -2599,7 +2618,7 @@ mod tests {
     use crate::executors::ExecutorBuilder;
     use evm2::{bytecode::Bytecode, evm::InMemoryDB};
     use foundry_cheatcodes::CheatsConfig;
-    use foundry_config::{FuzzCorpusMutationWeights, FuzzDictionaryConfig};
+    use foundry_config::{FuzzCorpusMutationWeights, FuzzDictionaryConfig, InvariantDepthMode};
     use foundry_evm_core::evm::EthEvmNetwork;
     use foundry_evm_fuzz::CallDetails;
     use proptest::{
@@ -3014,7 +3033,7 @@ mod tests {
                 ])),
             )
             .unwrap();
-        // JUMPDEST; PUSH1 0; JUMP loops until the campaign stop reaches the inspector.
+        // JUMPDEST; PUSH1 0; JUMP loops until the campaign stop reaches it.
         executor
             .set_code(
                 handler_address,

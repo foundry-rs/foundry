@@ -264,7 +264,7 @@ impl SendTxArgs {
         }
         tempo::ensure_session_not_browser(&tx.tempo, send_tx.browser.browser)?;
         let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
-        tx.tempo.ensure_browser_unsponsored(browser_wallet)?;
+        tx.tempo.ensure_browser_compatible(browser_wallet)?;
 
         let print_sponsor_hash = tx.tempo.print_sponsor_hash;
         let sponsor_url = tx.tempo.sponsor_url.clone();
@@ -874,7 +874,7 @@ where
         tx.set_fee_token(fee_token);
         tx.reset_gas_limit();
         let gas_limit =
-            tx::estimate_gas_limit(provider, tx.clone(), gas_estimate_multiplier, true).await?;
+            tx::estimate_sponsored_gas_limit(provider, tx.clone(), gas_estimate_multiplier).await?;
         tx.set_gas_limit(gas_limit);
         guard = Some(RelayFeeTokenGuard::new(fee_token));
         estimated_again = true;

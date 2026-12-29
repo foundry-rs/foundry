@@ -1,5 +1,5 @@
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{Address, U256, map::HashMap};
+use alloy_primitives::{Address, U256, init_keccak_cache, map::HashMap};
 use alloy_provider::{
     Network, Provider, RootProvider, network::AnyNetwork, transport::TransportError,
 };
@@ -53,6 +53,11 @@ pub const STATIC_FUZZ_SEED: [u8; 32] = [
     0x01, 0x00, 0xfa, 0x69, 0xa5, 0xf1, 0x71, 0x0a, 0x95, 0xcd, 0xef, 0x94, 0x88, 0x9b, 0x02, 0x84,
     0x5d, 0x64, 0x0b, 0x19, 0xad, 0xf0, 0xe3, 0x57, 0xb8, 0xd4, 0xbe, 0x7d, 0x49, 0xee, 0x70, 0xe6,
 ];
+
+/// Number of entries of the process-wide keccak256 cache, which take 128 bytes each.
+///
+/// Test suites run slower with a larger cache, such as the default of 16 MiB.
+const KECCAK_CACHE_ENTRIES: usize = 1 << 14;
 
 /// Applies an optional percentage multiplier to a gas estimate for a transaction on `chain_id`.
 ///
@@ -300,6 +305,8 @@ pub fn now() -> Duration {
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
 pub fn common_setup() -> Result<Vec<String>> {
+    // This only has an effect before the first hash is computed.
+    let _ = init_keccak_cache(KECCAK_CACHE_ENTRIES);
     install_crypto_provider();
     crate::handler::install();
     let warnings = load_dotenv()?;
@@ -846,7 +853,7 @@ ignore them in the `.gitignore` file."
         if !gitmodules.is_file() {
             // Removing .gitmodules does not remove gitlinks from the index. Let Git handle
             // any remaining submodules, including those without a .gitmodules mapping.
-            return Ok(false);
+            return Ok(!self.has_gitlinks(paths)?);
         }
 
         let output = Command::new("git")
@@ -874,6 +881,21 @@ ignore them in the `.gitignore` file."
             }
         }
         Ok(true)
+    }
+
+    /// Returns true if the index contains submodules in `paths`, or anywhere if `paths` is empty.
+    ///
+    /// Unlike `git submodule status`, a shell script that starts many processes, this only reads
+    /// the index.
+    fn has_gitlinks(self, paths: &[OsString]) -> Result<bool> {
+        let mut cmd = self.cmd();
+        cmd.args(["ls-files", "--stage", "-z", "--"]);
+        if paths.is_empty() {
+            // Without a path, Git only lists files below the current directory.
+            cmd.arg(":/");
+        }
+        let files = cmd.args(paths).get_stdout_lossy()?;
+        Ok(files.split_terminator('\0').any(|file| file.starts_with("160000 ")))
     }
 
     /// Returns true if the given path has submodules by checking `git submodule status`
@@ -1836,21 +1858,21 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_without_gitmodules() {
+    fn skips_submodule_status_without_submodules() {
         let tmp = tempdir().unwrap();
         let git = Git::new(tmp.path());
         git.init().unwrap();
         fs::write(tmp.path().join("tracked"), "tracked file").unwrap();
         git.add(["tracked"]).unwrap();
 
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
 
         let nested = tmp.path().join("packages/contracts");
         fs::create_dir_all(&nested).unwrap();
         let git = git.root(&nested);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]
@@ -1888,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_in_worktree_without_gitmodules() {
+    fn skips_submodule_status_in_worktree_without_submodules() {
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("main");
         fs::create_dir(&root).unwrap();
@@ -1913,8 +1935,8 @@ mod tests {
 
         assert!(worktree.join(".git").is_file());
         let git = git.root(&worktree);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]
