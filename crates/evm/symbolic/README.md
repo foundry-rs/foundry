@@ -944,8 +944,11 @@ The model matches hevm's:
   A `bool` occupies one bit. The flag covers state variables, struct members,
   fixed-size array elements at constant indices, mapping entries with value-type
   keys, and dynamic array elements, at symbolic indices only if they fit in one
-  slot. Other slots, such as those that only assembly computes, stay fully
-  arbitrary.
+  slot. It also covers the fields of ERC-7201 namespaces, which `forge inspect`
+  adds to the layout for structs annotated with
+  `@custom:storage-location erc7201:<id>`. Other slots, such as namespaces
+  without that annotation and those that only assembly computes, stay fully
+  arbitrary, so these bits can still differ there.
 - The sender, the origin, the call value (unless `--value` fixes it), the
   block number, timestamp, prevrandao, gas limit, base fee, chain ID and
   coinbase, the gas price, the balances of all accounts, and the code sizes and
