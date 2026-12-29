@@ -1285,7 +1285,9 @@ impl<T> BlockRequest<T> {
 
 #[derive(Clone, Copy)]
 struct StateSnapshot {
-    /// The database restarts its IDs on reset, but RPC snapshot IDs must stay unique.
+    /// The database's own snapshot ID. It can differ from the RPC ID: the database restarts its
+    /// IDs on reset and also uses them for temporary snapshots while it loads state. RPC IDs
+    /// stay unique because `StateSnapshots::clear` keeps its counter.
     db_id: U256,
     block_number: u64,
     block_hash: B256,

@@ -49,6 +49,8 @@ impl<T> StateSnapshots<T> {
     }
 
     /// Removes all state snapshots.
+    ///
+    /// Keeps the ID counter, so later snapshots do not reuse the IDs of removed ones.
     pub fn clear(&mut self) {
         self.state_snapshots.clear();
     }
@@ -98,6 +100,11 @@ mod tests {
         assert_eq!(snapshots.remove_at(old), Some("old"));
         assert_eq!(snapshots.remove(old), None);
         assert_eq!(snapshots.get(new), Some(&"new"));
+
+        // Cleared snapshots do not give their IDs to later ones.
+        snapshots.clear();
+        assert!(snapshots.is_empty());
+        assert!(snapshots.insert("fresh") > new);
     }
 
     #[derive(Clone, Debug, ephyra::Arbitrary)]
