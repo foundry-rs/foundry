@@ -59,17 +59,25 @@ pub struct ReadOpts {
     pub rpc: RpcOpts,
 }
 
-/// Resolves `accounts` in order with one provider built from `rpc`.
-pub(crate) async fn resolve<const N: usize>(
+/// Builds the default provider for `rpc` and resolves `accounts` against it, in order.
+pub(crate) async fn rpc_provider_and_addresses<const N: usize>(
     rpc: &RpcOpts,
     accounts: [NameOrAddress; N],
-) -> Result<[Address; N]> {
+) -> Result<(RetryProvider, [Address; N])> {
     let provider = rpc_provider(rpc)?;
     let mut addresses = [Address::ZERO; N];
     for (address, account) in addresses.iter_mut().zip(accounts) {
         *address = account.resolve(&provider).await?;
     }
-    Ok(addresses)
+    Ok((provider, addresses))
+}
+
+/// Resolves `accounts` in order with one provider built from `rpc`.
+pub(crate) async fn resolve<const N: usize>(
+    rpc: &RpcOpts,
+    accounts: [NameOrAddress; N],
+) -> Result<[Address; N]> {
+    Ok(rpc_provider_and_addresses(rpc, accounts).await?.1)
 }
 
 /// Resolves `contract` with the provider for `rpc` and binds it with `new`, such as
@@ -79,8 +87,7 @@ pub(crate) async fn contract_at<C>(
     contract: NameOrAddress,
     new: impl FnOnce(Address, RetryProvider) -> C,
 ) -> Result<(RetryProvider, C)> {
-    let provider = rpc_provider(rpc)?;
-    let address = contract.resolve(&provider).await?;
+    let (provider, [address]) = rpc_provider_and_addresses(rpc, [contract]).await?;
     Ok((provider.clone(), new(address, provider)))
 }
 

@@ -4,7 +4,7 @@ use crate::{
     cmd::{
         ReadOpts,
         permit::{PermitKind, PermitRequest},
-        print_json_success_or, resolve, rpc_provider, send,
+        print_json_success_or, resolve, rpc_provider, rpc_provider_and_addresses, send,
     },
     tx::{SendTxOpts, TxParams},
 };
@@ -250,10 +250,8 @@ impl Permit2Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Allowance { token, owner, spender, permit2, read: ReadOpts { block, rpc } } => {
-                let provider = rpc_provider(&rpc)?;
-                let token = token.resolve(&provider).await?;
-                let owner = owner.resolve(&provider).await?;
-                let spender = spender.resolve(&provider).await?;
+                let (provider, [token, owner, spender]) =
+                    rpc_provider_and_addresses(&rpc, [token, owner, spender]).await?;
                 let allowance = IPermit2::new(permit2.address, &provider)
                     .allowance(owner, token, spender)
                     .block(block.unwrap_or_default())
