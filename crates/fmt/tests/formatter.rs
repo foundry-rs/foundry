@@ -498,6 +498,138 @@ fn disabled_line_after_split_keyword_keeps_code() {
 }
 
 #[test]
+fn disabled_line_after_condition_or_header_keeps_code() {
+    // A condition, a header item, or a declared tuple leaves the cursor next to its closing
+    // parenthesis. A copy that starts there must not drop the start of the disabled line, join it
+    // to the word before it, or change the code around it.
+    let source = r#"interface I {
+    function get(address self) external view
+        returns (  uint256); // forgefmt: disable-line
+    function find(address self) // forgefmt: disable-line
+        returns (  uint256); // forgefmt: disable-line
+    function count(address self) external returns
+        // forgefmt: disable-next-line
+        (  uint256);
+    function set(address self) external returns
+        (  uint256); // forgefmt: disable-line
+}
+
+contract C {
+    function g(uint256 kind)
+        only(  kind) {} // forgefmt: disable-line
+
+    function g(address self)
+        returns (  uint256) // forgefmt: disable-line
+    {
+        a();
+    }
+
+    function g(int256 self) // forgefmt: disable-line
+        returns (  uint256) // forgefmt: disable-line
+    { // forgefmt: disable-line
+        a();
+    }
+
+    function f(uint256 kind) public pure
+        only(  kind) // forgefmt: disable-line
+        returns (uint256)
+    { // forgefmt: disable-line
+        if
+            (kind == 1)   a(); // forgefmt: disable-line
+        if // comment
+        (kind == 2)   a(); // forgefmt: disable-line
+        if (kind == 3)
+        { // forgefmt: disable-line
+            a();
+        }
+        while
+            (  kind > 4) { // forgefmt: disable-line
+            a();
+        }
+        do {
+            a();
+        } while
+            (  kind > 5); // forgefmt: disable-line
+        (uint256 x, uint256 y) =
+            two(  kind); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        (uint256 v,   uint256 w) =
+            two(kind);
+        unchecked
+            /* comment */ {   x = y   * 2; // forgefmt: disable-line
+        }
+    }
+}
+"#;
+    let expected = r#"interface I {
+    function get(address self) external view
+        returns (  uint256); // forgefmt: disable-line
+    function find(address self) // forgefmt: disable-line
+        returns (  uint256); // forgefmt: disable-line
+    function count(address self)
+        external
+        // forgefmt: disable-next-line
+returns         (  uint256);
+    function set(address self) external returns (  uint256); // forgefmt: disable-line
+}
+
+contract C {
+    function g(uint256 kind)
+        only(  kind) {} // forgefmt: disable-line
+
+    function g(address self)
+        returns (  uint256) // forgefmt: disable-line
+    {
+        a();
+    }
+
+    function g(int256 self) // forgefmt: disable-line
+        returns (  uint256) // forgefmt: disable-line
+    { // forgefmt: disable-line
+        a();
+    }
+
+    function f(uint256 kind)
+        public
+        pure
+        only(  kind) // forgefmt: disable-line
+        returns (uint256)
+    { // forgefmt: disable-line
+        if (kind == 1)   a(); // forgefmt: disable-line
+        if // comment
+        (kind == 2)   a(); // forgefmt: disable-line
+        if (kind == 3)
+        { // forgefmt: disable-line
+            a();
+        }
+        while (  kind > 4) { // forgefmt: disable-line
+            a();
+        }
+        do {
+            a();
+        } while (  kind > 5); // forgefmt: disable-line
+        (uint256 x, uint256 y) =
+            two(  kind); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        (uint256 v,   uint256 w) = two(kind);
+        unchecked
+            /* comment */ {   x = y   * 2; // forgefmt: disable-line
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config.clone()), expected);
+    let formatted = format(&source.replace('\n', "\r\n"), path, config.clone());
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
+    // Whitespace before the line break is not part of the disabled line.
+    let formatted = format(&source.replace("pure\n", "pure \n"), path, config);
+    assert_eq!(formatted, expected);
+}
+
+#[test]
 fn narrow_multiline_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external {

@@ -571,6 +571,40 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
+    /// Moves the cursor to the end of the line if only whitespace follows a printed token that ends
+    /// at `hi`, and the next line is disabled. The copy of that line then includes the line break.
+    ///
+    /// The whitespace, which includes the `\r` of a CRLF line break, is not disabled itself. A list
+    /// leaves the cursor one byte past its closing parenthesis, so this can move it back.
+    fn move_cursor_before_disabled_line(&mut self, hi: BytePos) {
+        let rest = &self.file.src[(hi.0 - self.file.start_pos.0) as usize..];
+        let line_break = rest.trim_start_matches([' ', '\t', '\r']);
+        let lf = hi + BytePos((rest.len() - line_break.len()) as u32);
+        if self.cursor.pos <= hi + BytePos(1)
+            && line_break.starts_with('\n')
+            && self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)))
+        {
+            self.cursor.pos = lf;
+        }
+    }
+
+    /// Prints the keyword `w` at `pos` and any comments between it and `next_pos`, where a verbatim
+    /// copy starts.
+    fn print_word_before_copy(&mut self, pos: BytePos, w: &'static str, next_pos: BytePos) {
+        let hi = pos + BytePos(w.len() as u32);
+        self.print_word_at(pos, w);
+        if self.peek_comment_before(next_pos).is_none() {
+            self.print_word_at(hi, " ");
+            return;
+        }
+        // Comments on the disabled line are copied with the line break before them.
+        self.cursor.advance_to(hi, true);
+        self.move_cursor_before_disabled_line(hi);
+        if !self.print_span_if_disabled(self.cursor.span(next_pos)) {
+            self.print_comments(next_pos, CommentConfig::default());
+        }
+    }
+
     fn print_sep(&mut self, sep: Separator) {
         if self.handle_span(
             self.cursor.span(self.cursor.pos + if self.is_at_crlf() { 2 } else { 1 }),

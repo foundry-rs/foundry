@@ -639,11 +639,26 @@ impl<'ast> State<'_, 'ast> {
             ),
         };
         self.print_parameter_list(parameters, parameters.span, params_format);
+        self.move_cursor_before_disabled_line(parameters.span.hi());
         self.end();
 
         // Map attributes to their corresponding comments
-        let (mut map, attributes, first_attrib_pos) =
+        let (mut map, attributes, mut first_attrib_pos) =
             AttributeCommentMapper::new(returns.as_ref(), body_span.lo()).build(self, header);
+        // The `returns` keyword, if it or the list after it is disabled.
+        let disabled_returns = returns.as_ref().and_then(|ret| {
+            let prev_span = attributes.last().map_or(parameters.span, |attrib| attrib.span);
+            let pos = self.find_uncommented_char(prev_span.between(ret.span), 'r')?;
+            let span = Span::new(pos, pos + BytePos("returns".len() as u32));
+            let list_start = ret.span.with_hi(ret.span.lo() + BytePos(1));
+            (self.inline_config.is_disabled(span) || self.inline_config.is_disabled(list_start))
+                .then_some(span)
+        });
+        if attributes.is_empty()
+            && let Some(span) = disabled_returns
+        {
+            first_attrib_pos = span.lo();
+        }
 
         let mut handle_pre_cmnts = |this: &mut Self, span: Span| -> bool {
             if this.inline_config.is_disabled(span)
@@ -708,22 +723,43 @@ impl<'ast> State<'_, 'ast> {
                 }
             }
         }
+        let mut ends_with_comment = false;
         if !skip_returns
             && let Some(ret) = returns
             && !ret.is_empty()
         {
-            if !self.handle_span(self.cursor.span(ret.span.lo()), false) {
+            // Comments after an enabled `returns` are printed first and move the cursor past it.
+            let is_skipped = disabled_returns.is_some_and(|span| {
+                self.cursor.pos > span.lo() && !self.copied.is_some_and(|c| c.contains(span))
+            });
+            if is_skipped || !self.handle_span(self.cursor.span(ret.span.lo()), false) {
                 if !self.is_bol_or_only_ind() && !self.last_token_is_space() {
                     self.print_sep(Separator::Space);
                 }
-                self.cursor.advance_to(ret.span.lo(), true);
-                self.print_word("returns ");
+                if let Some(span) = disabled_returns {
+                    self.print_word_at(span.lo(), "returns ");
+                } else {
+                    self.cursor.advance_to(ret.span.lo(), true);
+                    self.print_word("returns ");
+                }
             }
             self.print_parameter_list(
                 ret,
                 ret.span,
                 ListFormat::consistent(), // .with_cmnts_break(false),
             );
+            self.move_cursor_before_disabled_line(ret.span.hi());
+
+            // A comment that ends the disabled line of the list stays on it, as it can be the
+            // directive that disables the line.
+            if let Some(cmnt) = self.peek_trailing_comment(ret.span.hi(), Some(body_span.lo()))
+                && self.inline_config.is_disabled(cmnt.span.with_lo(ret.span.hi() - BytePos(1)))
+            {
+                self.print_trailing_comment_no_break(ret.span.hi(), Some(body_span.lo()));
+                self.move_cursor_before_disabled_line(self.cursor.pos);
+                self.print_sep(Separator::Hardbreak);
+                ends_with_comment = true;
+            }
         }
 
         // Print fn body
@@ -753,6 +789,9 @@ impl<'ast> State<'_, 'ast> {
                         self.print_comments(body_span.lo(), CommentConfig::skip_ws());
                         self.s.offset(-self.ind);
                     }
+                } else if ends_with_comment {
+                    // The line break after the comment is already printed.
+                    self.s.offset(-self.ind);
                 } else {
                     // If there are no modifiers, overrides, nor returns never break
                     if header.modifiers.is_empty()
@@ -844,6 +883,7 @@ impl<'ast> State<'_, 'ast> {
                     self.cursor.advance_to(span.hi(), true);
                     true
                 };
+                self.move_cursor_before_disabled_line(span.hi());
                 // Print subsequent comments.
                 for cmnt in post_cmnts {
                     let Some(cmnt) = self.handle_comment(cmnt, false) else {
@@ -2190,11 +2230,7 @@ impl<'ast> State<'_, 'ast> {
                 if self.peek_comment_before(brace_pos).is_some()
                     && self.inline_config.is_disabled(Span::new(brace_pos, brace_pos + BytePos(1)))
                 {
-                    // The brace's line is copied from the brace, so its comments go before it.
-                    self.print_word_at(span.lo(), "unchecked");
-                    if !self.print_span_if_disabled(self.cursor.span(brace_pos)) {
-                        self.print_comments(brace_pos, CommentConfig::default());
-                    }
+                    self.print_word_before_copy(span.lo(), "unchecked", brace_pos);
                 } else {
                     self.print_word_at(span.lo(), "unchecked ");
                 }
@@ -2213,8 +2249,9 @@ impl<'ast> State<'_, 'ast> {
                 }
 
                 // Print while cond and its statement
-                self.print_if_cond("while", span.lo(), cond, body.span.lo());
-                self.nbsp();
+                if !self.print_if_cond("while", span.lo(), cond, body.span.lo()) {
+                    self.nbsp();
+                }
                 self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
 
                 // Clear cache if necessary
@@ -2294,33 +2331,43 @@ impl<'ast> State<'_, 'ast> {
     ) {
         let space_left = self.space_left();
 
-        self.s.ibox(self.ind);
-        self.s.ibox(-self.ind);
-        self.print_tuple(
-            vars,
-            span.lo(),
-            init_expr.span.lo(),
-            |this, var| match var {
-                SpannedOption::Some(var) => this.print_var(var, true),
-                SpannedOption::None(span) => {
-                    this.print_comments(span.hi(), CommentConfig::skip_ws().mixed_no_break_post());
-                }
-            },
-            |var| match var {
-                SpannedOption::Some(var) => var.span,
-                // Manually handled by printing the comment when `None`
-                SpannedOption::None(..) => Span::DUMMY,
-            },
-            ListFormat::consistent(),
-        );
-        self.end();
         let vars_hi = match vars.last() {
             Some(SpannedOption::Some(var)) => var.span.hi(),
             Some(SpannedOption::None(span)) => span.hi(),
             None => span.lo(),
         };
-        let eq_pos = self.find_uncommented_char(Span::new(vars_hi, init_expr.span.lo()), '=');
-        self.print_word_at(eq_pos.unwrap(), " =");
+        let eq_pos =
+            self.find_uncommented_char(Span::new(vars_hi, init_expr.span.lo()), '=').unwrap();
+
+        self.s.ibox(self.ind);
+        self.s.ibox(-self.ind);
+        if !self.handle_span(Span::new(span.lo(), eq_pos + BytePos(1)), true) {
+            self.print_tuple(
+                vars,
+                span.lo(),
+                init_expr.span.lo(),
+                |this, var| match var {
+                    SpannedOption::Some(var) => this.print_var(var, true),
+                    SpannedOption::None(span) => {
+                        this.print_comments(
+                            span.hi(),
+                            CommentConfig::skip_ws().mixed_no_break_post(),
+                        );
+                    }
+                },
+                |var| match var {
+                    SpannedOption::Some(var) => var.span,
+                    // Manually handled by printing the comment when `None`
+                    SpannedOption::None(..) => Span::DUMMY,
+                },
+                ListFormat::consistent(),
+            );
+            // The list leaves the cursor past the start of the initializer.
+            self.cursor.pos = eq_pos;
+        }
+        self.end();
+        self.print_word_at(eq_pos, " =");
+        self.move_cursor_before_disabled_line(eq_pos + BytePos(1));
 
         if self.estimate_size(init_expr.span) + self.config.tab_width
             <= std::cmp::max(space_left, self.space_left())
@@ -2712,24 +2759,9 @@ impl<'ast> State<'_, 'ast> {
         inline: bool,
     ) {
         // Include the keyword, or a copy that starts at the condition drops it.
-        if !self.handle_span(Span::new(if_pos, then.span.lo()), true) {
-            self.print_if_cond("if", if_pos, cond, then.span.lo());
-            // The condition leaves the cursor past the start of the body. When only whitespace
-            // follows `)`, move the cursor back after it so the separator below checks that
-            // whitespace, not the first byte of a disabled line inside the body. Skip it when `)`
-            // is disabled, or when the body starts a disabled line it does not end with.
-            let body_lo = then.span.lo();
-            if self.cursor.enabled
-                && let Some(gap) = self.snippet(Span::new(cond.span.hi(), body_lo))
-                && gap.trim() == ")"
-                && let Some(close) = gap.find(')')
-                && let close = cond.span.hi() + BytePos(close as u32)
-                && !self.inline_config.is_disabled(Span::new(close, close + BytePos(1)))
-                && (!self.inline_config.is_disabled(Span::new(body_lo, body_lo + BytePos(1)))
-                    || self.inline_config.is_disabled(then.span))
-            {
-                self.cursor.pos = close + BytePos(1);
-            }
+        if !self.handle_span(Span::new(if_pos, then.span.lo()), true)
+            && !self.print_if_cond("if", if_pos, cond, then.span.lo())
+        {
             // if empty block without comments, ensure braces are inlined
             if let ast::StmtKind::Block(block) = &then.kind
                 && block.is_empty()
@@ -2756,23 +2788,62 @@ impl<'ast> State<'_, 'ast> {
         self.cursor.advance_to(then.span.hi(), true);
     }
 
+    /// Prints a keyword and the condition in parentheses after it.
+    ///
+    /// Returns `true` if the source between the condition and the body at `pos_hi` is disabled and
+    /// has been printed as-is.
     fn print_if_cond(
         &mut self,
         kw: &'static str,
         kw_pos: BytePos,
         cond: &'ast ast::Expr<'ast>,
         pos_hi: BytePos,
-    ) {
-        self.print_word_at(kw_pos, kw);
-        self.print_word_at(kw_pos + BytePos(kw.len() as u32), " ");
-        self.print_tuple(
-            std::slice::from_ref(cond),
-            cond.span.lo(),
-            pos_hi,
-            Self::print_expr,
-            get_span!(),
-            ListFormat::compact().break_cmnts().break_single(is_binary_expr(&cond.kind)),
-        );
+    ) -> bool {
+        let kw_hi = kw_pos + BytePos(kw.len() as u32);
+        let open_pos = self.find_uncommented_char(Span::new(kw_hi, cond.span.lo()), '(').unwrap();
+        let after_cond = Span::new(cond.span.hi(), self.file.end_position());
+        let close_pos = self.find_uncommented_char(after_cond, ')').unwrap();
+        let parens = Span::new(open_pos, close_pos + BytePos(1));
+
+        if self.inline_config.is_disabled(parens) {
+            // Copy the parentheses with the condition, or the copy starts inside them.
+            self.print_word_before_copy(kw_pos, kw, open_pos);
+            let _ = self.print_span_if_disabled(parens);
+        } else {
+            self.print_word_at(kw_pos, kw);
+            self.print_word_at(kw_hi, " ");
+            self.print_tuple(
+                std::slice::from_ref(cond),
+                open_pos,
+                pos_hi,
+                Self::print_expr,
+                get_span!(),
+                ListFormat::compact().break_cmnts().break_single(is_binary_expr(&cond.kind)),
+            );
+        }
+
+        if pos_hi < parens.hi() {
+            return false;
+        }
+        let gap = parens.shrink_to_hi().with_hi(pos_hi);
+        if !self.inline_config.is_disabled(parens.with_lo(cond.span.hi() - BytePos(1))) {
+            // The list leaves the cursor past the start of the body. When only whitespace follows
+            // an enabled `)`, move the cursor back after it so that the caller's separator checks
+            // that whitespace, not the first byte of a disabled line inside the body.
+            if self.cursor.enabled
+                && self.snippet(gap).is_some_and(|gap| gap.trim().is_empty())
+                && !self.inline_config.is_disabled(parens.with_lo(close_pos))
+            {
+                self.cursor.pos = parens.hi();
+                self.move_cursor_before_disabled_line(parens.hi());
+            }
+            return false;
+        }
+        // A copy that ends with the condition goes on up to the body, or a comment before it.
+        self.cursor.pos = parens.hi();
+        let cmnt_pos = self.peek_comment_before(pos_hi).map(|cmnt| cmnt.pos());
+        self.print_span_if_disabled(gap)
+            || cmnt_pos.is_some_and(|pos| self.print_span_if_disabled(gap.with_hi(pos)))
     }
 
     fn print_emit_or_revert(
@@ -2854,7 +2925,18 @@ impl<'ast> State<'_, 'ast> {
             // Reset cache for nested (child) stmts within this (parent) block.
             let inline_parent = self.single_line_stmt.take();
 
-            self.print_word("{");
+            // Copy a disabled brace with the line break before it.
+            let brace_pos = stmt.span.lo();
+            let is_next = matches!(stmt.kind, ast::StmtKind::Block(_))
+                && self.cursor.pos <= brace_pos
+                && self
+                    .snippet(self.cursor.span(brace_pos))
+                    .is_some_and(|gap| gap.trim().is_empty());
+            if !is_next
+                || !self.print_span_if_disabled(Span::new(brace_pos, brace_pos + BytePos(1)))
+            {
+                self.print_word("{");
+            }
             self.print_block_without_braces(stmts, pos_hi, Some(self.ind));
             self.print_word("}");
 
