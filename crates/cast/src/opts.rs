@@ -443,7 +443,7 @@ pub enum TransactionSubcommand {
     ///
     /// Examples:
     /// - cast multicall --call "$TOKEN::totalSupply()(uint256)" --call "$TOKEN::decimals()(uint8)"
-    /// - cast multicall --call "$MULTICALL3::getEthBalance(address)(uint256):$ALICE" -b 19000000
+    /// - cast multicall --call "$MULTICALL3::getEthBalance(address)(uint256):$ALICE" -B 19000000
     #[command(verbatim_doc_comment)]
     Multicall(MulticallArgs),
 
