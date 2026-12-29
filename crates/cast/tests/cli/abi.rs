@@ -432,6 +432,23 @@ fn abi_decode_output(cmd: _) {
         .stdout_eq("1\n");
 }
 
+// A `string` output stays a JSON string in `--json` mode, also when it holds a JSON object.
+#[casttest]
+fn abi_decode_json_keeps_json_object_string(cmd: _) {
+    // `abi.encode('{"id": 1, "id": 2}')`.
+    let data = "0x000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000127b226964223a20312c20226964223a20327d0000000000000000000000000000";
+    cmd.args(["abi-decode", "f()(string)", data, "--json"]).assert_json_stdout(
+        json!({
+            "schema_version": 1,
+            "success": true,
+            "data": [r#"{"id": 1, "id": 2}"#],
+            "errors": [],
+            "warnings": []
+        })
+        .to_string(),
+    );
+}
+
 #[casttest]
 fn abi_and_calldata_decode_mixed_values(cmd: _) {
     let data = "0000000000000000000000008dbd1b711dc621e1404633da156fcc779e1c6f3e000000000000000000000000d9f3c9cc99548bf3b44a43e0a2d07399eb918adc000000000000000000000000000000000000000000000000000000000000002a000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000";

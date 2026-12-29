@@ -151,9 +151,10 @@ pub fn format_token_raw(value: &DynSolValue) -> String {
 
 /// Serializes given [DynSolValue] into a [serde_json::Value].
 ///
-/// If `strict` is `true`, numeric values are serialized according to their Solidity type width:
-/// integers with `bits <= 64` become JSON numbers, while wider integer types are serialized as
-/// strings, even when a particular runtime value would fit into `i64`/`u64`.
+/// If `strict` is `true`, values are serialized according to their Solidity type only:
+/// - integers with `bits <= 64` become JSON numbers, while wider integer types are serialized as
+///   strings, even when a particular runtime value would fit into `i64`/`u64`.
+/// - strings are always serialized as JSON strings, even when they hold a stringified JSON object.
 pub fn serialize_value_as_json(
     value: DynSolValue,
     defs: Option<&StructDefinitions>,
@@ -174,9 +175,9 @@ fn _serialize_value_as_json(
     match value {
         DynSolValue::Bool(b) => Ok(Value::Bool(b)),
         DynSolValue::String(s) => {
-            // Strings are allowed to contain stringified JSON objects, so we try to parse it like
-            // one first.
-            if let Ok(map) = serde_json::from_str(&s) {
+            // In normal mode, strings are allowed to contain stringified JSON objects, so we try
+            // to parse it like one first. In strict mode, a string is always a JSON string.
+            if !strict && let Ok(map) = serde_json::from_str(&s) {
                 Ok(Value::Object(map))
             } else {
                 Ok(Value::String(s))
@@ -356,6 +357,26 @@ mod tests {
                 "1606938044258990275541962092341162602522202993782792835301376"
             ])
         );
+    }
+
+    #[test]
+    fn strict_string_is_not_parsed_as_json_object() {
+        let s = r#"{"name": "Token #1",  "id": 1, "id": 2}"#;
+
+        // In normal mode a string holding a JSON object is nested as an object.
+        let json = serialize_value_as_json(DynSolValue::String(s.into()), None, false).unwrap();
+        assert_eq!(json, serde_json::json!({"name": "Token #1", "id": 2}));
+
+        // In strict mode the string is kept as is, also when nested in other values.
+        let json = serialize_value_as_json(DynSolValue::String(s.into()), None, true).unwrap();
+        assert_eq!(json, serde_json::json!(s));
+
+        let arr = DynSolValue::Array(vec![
+            DynSolValue::String("{}".into()),
+            DynSolValue::String("hello".into()),
+        ]);
+        let json = serialize_value_as_json(arr, None, true).unwrap();
+        assert_eq!(json, serde_json::json!(["{}", "hello"]));
     }
 
     proptest::proptest! {
