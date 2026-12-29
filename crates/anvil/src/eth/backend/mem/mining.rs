@@ -211,12 +211,14 @@ where
         db.commit(&state_changes);
         db.insert_block_hash(U256::from(block_number), block_hash);
         if self.is_tempo() {
-            crate::eth::backend::tempo::fund_fork_test_accounts(
+            // A transaction-hash fork funds its dev accounts here instead of at genesis.
+            let funding = crate::eth::backend::tempo::fund_fork_test_accounts_funding(
                 &mut **db,
                 &evm_env,
                 &self.genesis,
                 self.hardfork(),
             )?;
+            let _ = self.tempo_startup_funding.set(funding);
         }
 
         let BlockInfo { block, transactions, receipts } = block_info;
