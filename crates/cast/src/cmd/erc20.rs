@@ -2,7 +2,10 @@ use foundry_common::fmt::format_uint_exp;
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, call_overrides::CallOverrideOpts, contract_at, resolve, send},
+    cmd::{
+        ReadOpts, call_overrides::CallOverrideOpts, contract_at, print_json_success_or, resolve,
+        send,
+    },
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
@@ -10,11 +13,7 @@ use alloy_primitives::U256;
 use alloy_sol_types::sol;
 use clap::Parser;
 use eyre::Result;
-use foundry_cli::{
-    json::{print_json_success, print_scalar},
-    utils::parse_uint,
-};
-use foundry_common::shell;
+use foundry_cli::{json::print_scalar, utils::parse_uint};
 
 pub(crate) mod permit;
 
@@ -294,9 +293,5 @@ impl Erc20Subcommand {
 
 /// Prints a token amount: the raw decimal string in JSON mode, exponent-annotated otherwise.
 pub(crate) fn print_amount(amount: U256) -> Result<()> {
-    if shell::is_json() {
-        print_json_success(amount.to_string())
-    } else {
-        sh_println!("{}", format_uint_exp(amount))
-    }
+    print_json_success_or(amount.to_string().into(), format_uint_exp(amount))
 }

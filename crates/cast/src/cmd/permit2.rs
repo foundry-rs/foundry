@@ -4,7 +4,7 @@ use crate::{
     cmd::{
         ReadOpts,
         permit::{PermitKind, PermitRequest},
-        resolve, rpc_provider, send,
+        print_json_success_or, resolve, rpc_provider, send,
     },
     tx::{SendTxOpts, TxParams},
 };
@@ -18,8 +18,7 @@ use alloy_provider::Provider;
 use alloy_sol_types::{Eip712Domain, sol};
 use clap::{Args, Parser};
 use eyre::{Result, WrapErr, ensure};
-use foundry_cli::{json::print_json_success, opts::RpcOpts, utils::parse_uint};
-use foundry_common::shell;
+use foundry_cli::{opts::RpcOpts, utils::parse_uint};
 use serde::Serialize;
 use serde_json::json;
 
@@ -260,16 +259,15 @@ impl Permit2Subcommand {
                     .block(block.unwrap_or_default())
                     .call()
                     .await?;
-                if shell::is_json() {
-                    print_json_success(json!({
-                        "amount": allowance.amount.to_string(),
-                        "expiration": allowance.expiration.to_string(),
-                        "nonce": allowance.nonce.to_string(),
-                    }))
-                } else {
-                    let IPermit2::allowanceReturn { amount, expiration, nonce } = allowance;
-                    sh_println!("{amount}\t{expiration}\t{nonce}")
-                }
+                let IPermit2::allowanceReturn { amount, expiration, nonce } = allowance;
+                print_json_success_or(
+                    json!({
+                        "amount": amount.to_string(),
+                        "expiration": expiration.to_string(),
+                        "nonce": nonce.to_string(),
+                    }),
+                    format!("{amount}\t{expiration}\t{nonce}"),
+                )
             }
             Self::Approve { token, spender, amount, expiration, permit2, send_tx, tx } => {
                 let [token, spender] = resolve(&send_tx.eth.rpc, [token, spender]).await?;

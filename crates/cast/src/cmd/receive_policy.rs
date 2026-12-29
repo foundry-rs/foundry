@@ -1,5 +1,8 @@
 use crate::{
-    cmd::{rpc_provider, tip20::send_tip20_transaction, tip403::policy_type_label},
+    cmd::{
+        print_json_success_or, rpc_provider, tip20::send_tip20_transaction,
+        tip403::policy_type_label,
+    },
     tempo::{ensure_tempo_precompile_active, print_payload, tempo_provider},
     tx::{SendTxOpts, TxParams},
 };
@@ -256,9 +259,10 @@ async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
         "recovery_authority": format!("{}", policy.recoveryAuthority),
         "recovery_mode": recovery_mode(policy.recoveryAuthority),
     });
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Account:            {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Account:            {account}\n\
              Has receive policy: {}\n\
              Sender policy ID:   {}\n\
              Sender policy type: {}\n\
@@ -266,16 +270,15 @@ async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
              Token filter type:  {}\n\
              Recovery authority: {}\n\
              Recovery mode:      {}",
-            payload["account"].as_str().unwrap_or_default(),
-            payload["has_receive_policy"].as_bool().unwrap_or_default(),
-            payload["sender_policy_id"],
-            payload["sender_policy_type"].as_str().unwrap_or_default(),
-            payload["token_filter_id"],
-            payload["token_filter_type"].as_str().unwrap_or_default(),
-            payload["recovery_authority"].as_str().unwrap_or_default(),
-            payload["recovery_mode"].as_str().unwrap_or_default(),
-        )
-    })
+            policy.hasReceivePolicy,
+            policy.senderPolicyId,
+            policy_type_label(policy.senderPolicyType),
+            policy.tokenFilterId,
+            policy_type_label(policy.tokenFilterType),
+            policy.recoveryAuthority,
+            recovery_mode(policy.recoveryAuthority),
+        ),
+    )
 }
 
 async fn validate(
@@ -334,24 +337,20 @@ async fn validate(
         result.blockedReason,
         delivery_state,
     );
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Token:          {}\n\
-             Sender:         {}\n\
-             Receiver:       {}\n\
-             Effective recv: {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Token:          {token}\n\
+             Sender:         {sender}\n\
+             Receiver:       {receiver}\n\
+             Effective recv: {effective_receiver}\n\
              Authorized:     {}\n\
              Blocked reason: {}\n\
-             Delivery state: {}",
-            payload["token"].as_str().unwrap_or_default(),
-            payload["sender"].as_str().unwrap_or_default(),
-            payload["receiver"].as_str().unwrap_or_default(),
-            payload["effective_receiver"].as_str().unwrap_or_default(),
-            payload["authorized"].as_bool().unwrap_or_default(),
-            payload["blocked_reason"].as_str().unwrap_or_default(),
-            payload["delivery_state"].as_str().unwrap_or_default(),
-        )
-    })
+             Delivery state: {delivery_state}",
+            result.authorized,
+            blocked_reason(result.blockedReason as u8),
+        ),
+    )
 }
 
 fn validate_payload(

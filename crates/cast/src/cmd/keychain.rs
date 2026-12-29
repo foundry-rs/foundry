@@ -24,7 +24,7 @@ use chrono::DateTime;
 use clap::Parser;
 use eyre::{Result, WrapErr};
 use foundry_cli::{
-    json::{print_json_object, print_json_success},
+    json::print_json_success,
     opts::{RpcOpts, TempoOpts, TransactionOpts},
     utils::{LoadConfig, now, parse_fee_token_address, parse_json, parse_uint, resolve_lane},
 };
@@ -1017,7 +1017,9 @@ fn list_keys(wallet_address: Option<Address>) -> Result<()> {
         .collect();
 
     if shell::is_json() {
-        return print_json_object(entries.iter().map(|e| key_entry_to_json(e)).collect::<Vec<_>>());
+        return print_json_success(
+            entries.iter().map(|e| key_entry_to_json(e)).collect::<Vec<_>>(),
+        );
     }
     if entries.is_empty() {
         return match wallet_address {
@@ -1098,7 +1100,7 @@ async fn run_inspect(
         if provisioned { abi_key_type(info.signatureType) } else { entry.map(|e| e.key_type) };
 
     if shell::is_json() {
-        return print_json_object(json!({
+        return print_json_success(json!({
             "root_account": root_account,
             "key_id": key_address,
             "provisioned": provisioned,
@@ -1143,7 +1145,7 @@ async fn run_check(wallet_address: Address, key_address: Address, rpc: RpcOpts) 
         && is_unusable_self_grant(&provider, wallet_address, key_address).await?;
 
     if shell::is_json() {
-        return print_json_object(json!({
+        return print_json_success(json!({
             "wallet_address": wallet_address,
             "key_address": key_address,
             "provisioned": provisioned,
