@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::cmd::{ReadOpts, print_warnings, rpc_provider};
+use crate::cmd::{ReadOpts, print_warnings, rpc_provider_and_addresses};
 use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::BlockResponse;
@@ -81,8 +81,7 @@ struct PriceFeedRound {
 impl PriceFeedArgs {
     pub async fn run(self) -> Result<()> {
         let Self { feed, round, max_age, read: ReadOpts { block, rpc } } = self;
-        let provider = rpc_provider(&rpc)?;
-        let feed = feed.resolve(&provider).await?;
+        let (provider, [feed]) = rpc_provider_and_addresses(&rpc, [feed]).await?;
 
         // Pin every call to the block whose timestamp the age is measured against.
         let requested = block.unwrap_or_default();

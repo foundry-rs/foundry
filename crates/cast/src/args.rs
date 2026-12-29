@@ -1,6 +1,6 @@
 use crate::{
     base::{Base, NumberWithBase},
-    cmd::{ReadOpts, erc20::IERC20, rpc_provider},
+    cmd::{ReadOpts, erc20::IERC20, rpc_provider, rpc_provider_and_addresses},
     opts::{
         AbiSubcommand, Cast as CastArgs, CastSubcommand, ConversionSubcommand, MiscSubcommand,
         QuerySubcommand, ToBaseArgs, TransactionSubcommand,
@@ -607,7 +607,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             if erc20.is_none() && !overrides.is_empty() {
                 eyre::bail!("call overrides require `--erc20` when using `cast balance`");
             }
-            let (provider, account_addr) = rpc_provider_and_address(&rpc, who).await?;
+            let (provider, [account_addr]) = rpc_provider_and_addresses(&rpc, [who]).await?;
 
             match erc20 {
                 Some(token) => {
@@ -833,7 +833,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             disassemble,
             read: ReadOpts { block, rpc },
         }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
+            let (provider, [who]) = rpc_provider_and_addresses(&rpc, [who]).await?;
             let code = provider.get_code_at(who).block_id(block.unwrap_or_default()).await?;
             print_scalar(if disassemble {
                 crate::cmd::disassemble(&code)?
@@ -842,7 +842,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             })?;
         }
         CastSubcommand::Query(QuerySubcommand::Codesize { who, read: ReadOpts { block, rpc } }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
+            let (provider, [who]) = rpc_provider_and_addresses(&rpc, [who]).await?;
             print_scalar(
                 provider
                     .get_code_at(who)
@@ -1009,16 +1009,16 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             who,
             read: ReadOpts { block, rpc },
         }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
+            let (provider, [who]) = rpc_provider_and_addresses(&rpc, [who]).await?;
             let slot = if beacon { EIP1967_BEACON_SLOT } else { EIP1967_IMPLEMENTATION_SLOT };
             print_scalar(address_at_slot(&provider, who, slot, block).await?)?;
         }
         CastSubcommand::Query(QuerySubcommand::Admin { who, read: ReadOpts { block, rpc } }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
+            let (provider, [who]) = rpc_provider_and_addresses(&rpc, [who]).await?;
             print_scalar(address_at_slot(&provider, who, EIP1967_ADMIN_SLOT, block).await?)?;
         }
         CastSubcommand::Query(QuerySubcommand::Nonce { who, read: ReadOpts { block, rpc } }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
+            let (provider, [who]) = rpc_provider_and_addresses(&rpc, [who]).await?;
             print_scalar(
                 provider.get_transaction_count(who).block_id(block.unwrap_or_default()).await?,
             )?;
@@ -1048,10 +1048,8 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             reserve,
             read: ReadOpts { block, rpc },
         }) => {
-            let provider = rpc_provider(&rpc)?;
-            let payer = payer.resolve(&provider).await?;
-            let payee = payee.resolve(&provider).await?;
-            let token = token.resolve(&provider).await?;
+            let (provider, [payer, payee, token]) =
+                rpc_provider_and_addresses(&rpc, [payer, payee, token]).await?;
             let operator = resolve_or(operator, Address::ZERO, &provider).await?;
             let authorized_signer = resolve_or(authorized_signer, Address::ZERO, &provider).await?;
             let reserve = resolve_or(reserve, TIP20_CHANNEL_RESERVE_ADDRESS, &provider).await?;
@@ -1459,16 +1457,6 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
     Ok(())
 }
 
-/// Builds the default provider for `rpc` and resolves `who` against it.
-async fn rpc_provider_and_address(
-    rpc: &RpcOpts,
-    who: NameOrAddress,
-) -> Result<(RetryProvider, Address)> {
-    let provider = rpc_provider(rpc)?;
-    let who = who.resolve(&provider).await?;
-    Ok((provider, who))
-}
-
 /// Fetches the EIP-1186 proof of `who` and its storage `slots` at `block`.
 async fn account_proof(
     rpc: &RpcOpts,
@@ -1476,7 +1464,7 @@ async fn account_proof(
     slots: Vec<B256>,
     block: Option<BlockId>,
 ) -> Result<EIP1186AccountProofResponse> {
-    let (provider, who) = rpc_provider_and_address(rpc, who).await?;
+    let (provider, [who]) = rpc_provider_and_addresses(rpc, [who]).await?;
     Ok(provider.get_proof(who, slots).block_id(block.unwrap_or_default()).await?)
 }
 

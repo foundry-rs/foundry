@@ -1,7 +1,7 @@
 use crate::{
     cmd::{
-        print_json_success_or, rpc_provider, tip20::send_tip20_transaction,
-        tip403::policy_type_label,
+        print_json_success_or, rpc_provider, rpc_provider_and_addresses,
+        tip20::send_tip20_transaction, tip403::policy_type_label,
     },
     tempo::{ensure_tempo_precompile_active, print_payload, tempo_provider},
     tx::{SendTxOpts, TxParams},
@@ -244,8 +244,7 @@ impl SetArgs {
 }
 
 async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
-    let provider = rpc_provider(&rpc)?;
-    let account = account.resolve(&provider).await?;
+    let (provider, [account]) = rpc_provider_and_addresses(&rpc, [account]).await?;
     let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, provider);
     let policy = registry.receivePolicy(account).call().await?;
 
@@ -287,10 +286,8 @@ async fn validate(
     receiver: NameOrAddress,
     rpc: RpcOpts,
 ) -> Result<()> {
-    let provider = rpc_provider(&rpc)?;
-    let token = token.resolve(&provider).await?;
-    let sender = sender.resolve(&provider).await?;
-    let receiver = receiver.resolve(&provider).await?;
+    let (provider, [token, sender, receiver]) =
+        rpc_provider_and_addresses(&rpc, [token, sender, receiver]).await?;
     // From T15, TIP-20 transfers route a TIP-1094 zone deposit address to its zone's portal, so
     // the receive policy applies to the portal. Before T15 the address is an ordinary receiver,
     // which is also how it is validated when the RPC does not report its hardfork.
