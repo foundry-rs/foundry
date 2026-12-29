@@ -1,8 +1,8 @@
-//! Signing and submitting permits: ERC-2612 permits and Permit2 allowance permits.
+//! Signing and submitting permits: ERC-2612, DAI-style, and Permit2 allowance permits.
 
 use crate::{
     cmd::{
-        erc20::permit::{IERC2612, Permit, erc2612_domain, permitCall},
+        erc20::permit::{IDai, IERC2612, Permit, erc2612_domain, permitCall},
         permit2::{IPermit2, PermitDetails, PermitSingle, permit2_domain},
         send::SendTxArgs,
     },
@@ -42,6 +42,8 @@ use tempo_alloy::TempoNetwork;
 pub(crate) enum PermitKind {
     /// An ERC-2612 permit, verified by the token itself.
     Erc2612 { domain_name: Option<String>, domain_version: Option<String> },
+    /// A DAI-style permit, verified by the token itself, that sets an unlimited or zero allowance.
+    Dai { domain_name: Option<String>, domain_version: Option<String>, allowed: bool },
     /// A Permit2 `PermitSingle`, verified by the Permit2 contract.
     Permit2 { permit2: Address, amount: U160, expiration: U48 },
 }
@@ -50,6 +52,7 @@ impl PermitKind {
     const fn name(&self) -> &'static str {
         match self {
             Self::Erc2612 { .. } => "ERC-2612 permits",
+            Self::Dai { .. } => "DAI-style permits",
             Self::Permit2 { .. } => "Permit2 permits",
         }
     }
@@ -117,7 +120,8 @@ impl PermitRequest {
         let spender = self.spender.resolve(&provider).await?;
         let chain_id = U256::from(rpc_chain_id);
         let domain = match &self.kind {
-            PermitKind::Erc2612 { domain_name, domain_version } => {
+            PermitKind::Erc2612 { domain_name, domain_version }
+            | PermitKind::Dai { domain_name, domain_version, .. } => {
                 let (name, version) = (domain_name.as_deref(), domain_version.as_deref());
                 erc2612_domain(&provider, token, chain_id, name, version).await?
             }
@@ -150,15 +154,22 @@ impl PermitRequest {
             "--from must match the permit signing wallet"
         );
         let (nonce, typed_data, permit2_call) = match &self.kind {
-            PermitKind::Erc2612 { .. } => {
+            PermitKind::Erc2612 { .. } | PermitKind::Dai { .. } => {
                 let nonce = IERC2612::new(token, &provider)
                     .nonces(owner)
                     .call()
                     .await
                     .wrap_err("Could not read ERC-2612 nonces(owner)")?;
-                let permit =
-                    Permit { owner, spender, value: self.amount, nonce, deadline: self.deadline };
-                (nonce, TypedData::from_struct(&permit, Some(domain)), None)
+                let typed_data = if let PermitKind::Dai { allowed, .. } = self.kind {
+                    let expiry = self.deadline;
+                    let permit = IDai::Permit { holder: owner, spender, nonce, expiry, allowed };
+                    TypedData::from_struct(&permit, Some(domain))
+                } else {
+                    let (value, deadline) = (self.amount, self.deadline);
+                    let permit = Permit { owner, spender, value, nonce, deadline };
+                    TypedData::from_struct(&permit, Some(domain))
+                };
+                (nonce, typed_data, None)
             }
             PermitKind::Permit2 { permit2, amount, expiration } => {
                 let nonce = IPermit2::new(*permit2, &provider)
@@ -185,19 +196,18 @@ impl PermitRequest {
                 let call = IPermit2::permitCall { owner, permitSingle: permit_single, signature };
                 (permit2, call.abi_encode())
             }
-            None => (
-                token,
-                permitCall {
-                    owner,
-                    spender,
-                    value: self.amount,
-                    deadline: self.deadline,
-                    v: signature.v_byte(),
-                    r: signature.r().into(),
-                    s: signature.s().into(),
-                }
-                .abi_encode(),
-            ),
+            None => {
+                let (v, r, s) = (signature.v_byte(), signature.r().into(), signature.s().into());
+                let calldata = if let PermitKind::Dai { allowed, .. } = self.kind {
+                    let expiry = self.deadline;
+                    IDai::permitCall { holder: owner, spender, nonce, expiry, allowed, v, r, s }
+                        .abi_encode()
+                } else {
+                    let (value, deadline) = (self.amount, self.deadline);
+                    permitCall { owner, spender, value, deadline, v, r, s }.abi_encode()
+                };
+                (token, calldata)
+            }
         };
         if self.broadcast {
             let send = SendTxArgs::contract_call(target.into(), calldata, self.send_tx, self.tx);
@@ -208,14 +218,15 @@ impl PermitRequest {
             };
         }
         if shell::is_json() {
-            // Permit2 calls the allowance `amount`; ERC-2612 calls it `value`.
-            let amount_key = match self.kind {
-                PermitKind::Erc2612 { .. } => "value",
-                PermitKind::Permit2 { .. } => "amount",
+            // Each permit names the allowance as its signed struct does.
+            let (amount_key, amount) = match self.kind {
+                PermitKind::Erc2612 { .. } => ("value", json!(self.amount.to_string())),
+                PermitKind::Dai { allowed, .. } => ("allowed", json!(allowed)),
+                PermitKind::Permit2 { .. } => ("amount", json!(self.amount.to_string())),
             };
             let mut output = json!({
                 "token": token, "owner": owner, "spender": spender,
-                amount_key: self.amount.to_string(), "nonce": nonce.to_string(),
+                amount_key: amount, "nonce": nonce.to_string(),
                 "deadline": self.deadline.to_string(),
                 "signature": hex::encode_prefixed(signature.as_bytes()),
                 "calldata": hex::encode_prefixed(calldata), "typed_data": typed_data,

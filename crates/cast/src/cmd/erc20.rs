@@ -41,7 +41,7 @@ sol! {
 /// Interact with ERC20 tokens.
 #[derive(Debug, Parser, Clone)]
 pub enum Erc20Subcommand {
-    /// Sign an ERC-2612 approval without sending a transaction, or submit it with --broadcast.
+    /// Sign an ERC-2612 or DAI-style approval without sending it, or submit it with --broadcast.
     ///
     /// The owner is the signing wallet. Amounts are in raw token units and the deadline is an
     /// absolute Unix timestamp in seconds. This does not transfer tokens or deposit into a vault.
@@ -57,7 +57,11 @@ pub enum Erc20Subcommand {
     /// Uses EIP-5267 domain discovery when available. Otherwise uses name(), version "1", the
     /// RPC chain ID, and the token address. --domain-name and --domain-version override the name
     /// and version. The resulting domain must match DOMAIN_SEPARATOR() before signing.
-    /// DAI-style permits are not supported; use `cast permit2 permit` for Permit2.
+    ///
+    /// --dai signs DAI's permit(holder, spender, nonce, expiry, allowed) instead, with the same
+    /// domain resolution. Its AMOUNT must be 0 to revoke or $(cast max-uint) for an unlimited
+    /// allowance, a deadline of 0 never expires, and --json reports `allowed` instead of `value`.
+    /// Use `cast permit2 permit` for Permit2.
     ///
     /// Example:
     /// ```text
@@ -65,6 +69,8 @@ pub enum Erc20Subcommand {
     ///     --account owner --rpc-url $RPC_URL --json
     /// cast erc20 permit $TOKEN $SPENDER 1000000 --deadline $DEADLINE \
     ///     --account owner --rpc-url $RPC_URL --broadcast --async
+    /// cast erc20 permit $DAI $SPENDER $(cast max-uint) --dai --deadline $DEADLINE \
+    ///     --account owner --rpc-url $RPC_URL
     /// ```
     #[command(verbatim_doc_comment)]
     Permit(permit::PermitArgs),
