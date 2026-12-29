@@ -1,4 +1,4 @@
-//! ERC-2612 permits.
+//! ERC-2612 and DAI-style permits.
 
 use crate::{
     cmd::permit::{PermitKind, PermitRequest},
@@ -38,18 +38,35 @@ sol! {
         uint256 nonce;
         uint256 deadline;
     }
+
+    /// DAI's permit, which sets an unlimited or zero allowance.
+    interface IDai {
+        #[derive(Serialize)]
+        struct Permit {
+            address holder;
+            address spender;
+            uint256 nonce;
+            uint256 expiry;
+            bool allowed;
+        }
+
+        function permit(address holder, address spender, uint256 nonce, uint256 expiry,
+            bool allowed, uint8 v, bytes32 r, bytes32 s) external;
+    }
 }
 
-/// Arguments for signing and submitting an ERC-2612 permit.
+/// Arguments for signing and submitting an ERC-2612 or DAI-style permit.
 #[derive(Debug, Clone, Args)]
 pub struct PermitArgs {
-    /// The ERC-2612 token contract address.
+    /// The token contract address.
     #[arg(value_parser = NameOrAddress::from_str)]
     token: NameOrAddress,
     /// The spender authorized by the permit.
     #[arg(value_parser = NameOrAddress::from_str)]
     spender: NameOrAddress,
     /// The allowance to set, in raw token units.
+    ///
+    /// With --dai, 0 revokes the allowance and the maximum uint256 grants an unlimited one.
     #[arg(value_parser = parse_uint::<U256>)]
     amount: U256,
     /// Absolute Unix timestamp in seconds after which the permit cannot be submitted.
@@ -61,6 +78,11 @@ pub struct PermitArgs {
     /// Override the EIP-712 domain version (fallback: "1").
     #[arg(long)]
     domain_version: Option<String>,
+    /// Sign a DAI-style permit, which sets an unlimited or zero allowance.
+    ///
+    /// The deadline becomes DAI's expiry, where 0 means the permit never expires.
+    #[arg(long)]
+    dai: bool,
     /// Submit the permit transaction using the signing wallet.
     #[arg(long)]
     broadcast: bool,
@@ -72,11 +94,22 @@ pub struct PermitArgs {
 
 impl PermitArgs {
     pub(super) async fn run(self) -> Result<()> {
-        self.into_request().run().await
+        self.into_request()?.run().await
     }
 
-    fn into_request(self) -> PermitRequest {
-        PermitRequest {
+    fn into_request(self) -> Result<PermitRequest> {
+        let (domain_name, domain_version) = (self.domain_name, self.domain_version);
+        let kind = if self.dai {
+            // Reject other amounts rather than widen a finite allowance to an unlimited one.
+            ensure!(
+                self.amount.is_zero() || self.amount == U256::MAX,
+                "DAI-style permits set an unlimited or zero allowance; pass $(cast max-uint) or 0"
+            );
+            PermitKind::Dai { domain_name, domain_version, allowed: !self.amount.is_zero() }
+        } else {
+            PermitKind::Erc2612 { domain_name, domain_version }
+        };
+        Ok(PermitRequest {
             token: self.token,
             spender: self.spender,
             amount: self.amount,
@@ -84,11 +117,8 @@ impl PermitArgs {
             broadcast: self.broadcast,
             send_tx: self.send_tx,
             tx: self.tx,
-            kind: PermitKind::Erc2612 {
-                domain_name: self.domain_name,
-                domain_version: self.domain_version,
-            },
-        }
+            kind,
+        })
     }
 }
 
@@ -220,7 +250,7 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(
-                args.into_request().ensure_broadcast_options().unwrap_err().to_string(),
+                args.into_request().unwrap().ensure_broadcast_options().unwrap_err().to_string(),
                 "Transaction options require --broadcast"
             );
         }
@@ -229,7 +259,7 @@ mod tests {
         let Erc20Subcommand::Permit(args) = Erc20Subcommand::try_parse_from(args).unwrap() else {
             unreachable!()
         };
-        assert!(args.into_request().ensure_broadcast_options().is_ok());
+        assert!(args.into_request().unwrap().ensure_broadcast_options().is_ok());
     }
 
     #[test]

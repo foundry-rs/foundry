@@ -641,11 +641,12 @@ async fn erc20_metadata_json(prj: _, cmd: _) {
 async fn setup_permit_test(
     prj: &foundry_test_utils::TestProject,
     cmd: &mut foundry_test_utils::TestCommand,
+    source: &str,
 ) -> (String, String, NodeHandle) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     let rpc = handle.http_endpoint();
     foundry_test_utils::util::initialize(prj.root());
-    prj.add_source("TestToken.sol", include_str!("../fixtures/PermitToken.sol"));
+    prj.add_source("TestToken.sol", source);
     cmd.forge_fuse();
     let token = deploy_test_token(cmd, &rpc, anvil_const::PK1);
     (rpc, token, handle)
@@ -653,7 +654,8 @@ async fn setup_permit_test(
 
 #[casttest]
 async fn erc20_permit_sign_and_relay(prj: _, cmd: _) {
-    let (rpc, token, _handle) = setup_permit_test(&prj, &mut cmd).await;
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     let output = cmd
         .cast_fuse()
         .args([
@@ -756,7 +758,8 @@ async fn erc20_permit_sign_and_relay(prj: _, cmd: _) {
 
 #[casttest]
 async fn erc20_permit_broadcast_and_domain_fallback(prj: _, cmd: _) {
-    let (rpc, token, _handle) = setup_permit_test(&prj, &mut cmd).await;
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     for (version, discovery, extra) in [
         ("2", "true", vec![]),
         ("1", "false", vec![]),
@@ -820,7 +823,8 @@ Error: EIP-712 domain does not match DOMAIN_SEPARATOR(); check --domain-name and
 
 #[casttest]
 async fn erc20_permit_rejects_wrong_owner_and_expired_submission(prj: _, cmd: _) {
-    let (rpc, token, _handle) = setup_permit_test(&prj, &mut cmd).await;
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     cmd.cast_fuse()
         .args([
             "erc20",
@@ -883,4 +887,87 @@ Error: --from must match the permit signing wallet
         get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
         U256::ZERO
     );
+}
+
+#[casttest]
+async fn erc20_permit_dai_relay_and_revoke(prj: _, cmd: _) {
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/DaiPermitToken.sol")).await;
+    let max = U256::MAX.to_string();
+    let permit = |amount: &str, deadline: &str| {
+        [
+            "erc20",
+            "permit",
+            token.as_str(),
+            anvil_const::ADDR2,
+            amount,
+            "--dai",
+            "--deadline",
+            deadline,
+            "--private-key",
+            anvil_const::PK1,
+            "--rpc-url",
+            rpc.as_str(),
+        ]
+        .map(str::to_string)
+    };
+    cmd.cast_fuse().args(permit("123", "4000000000")).assert_failure().stderr_eq(str![[r#"
+Error: DAI-style permits set an unlimited or zero allowance; pass $(cast max-uint) or 0
+
+"#]]);
+
+    let output = cmd
+        .cast_fuse()
+        .args(permit(&max, "4000000000"))
+        .arg("--json")
+        .assert_json_stdout_with_status(
+            true,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": true,
+  "data": {
+    "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+    "owner": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+    "spender": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "allowed": true,
+    "nonce": "0",
+    "deadline": "4000000000",
+    "signature": "[..]",
+    "calldata": "[..]",
+    "typed_data": "{...}"
+  },
+  "errors": [],
+  "warnings": []
+}
+"#]],
+        );
+    // Another account relays the signed permit to the token, which verifies it as DAI does.
+    let output = serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap();
+    let calldata = output["data"]["calldata"].as_str().unwrap();
+    let relay =
+        ["send", &token, "--data", calldata, "--private-key", anvil_const::_PK2, "--rpc-url", &rpc];
+    cmd.cast_fuse().args(relay).assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::MAX
+    );
+    cmd.cast_fuse().args(relay).assert_failure().stderr_eq(str![[r#"
+Error: [..]Dai/invalid-nonce[..]
+
+"#]]);
+
+    // A zero amount signs allowed=false, and DAI treats a zero expiry as never expiring.
+    cmd.cast_fuse().args(permit("0", "0")).arg("--broadcast").assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::ZERO
+    );
+    cmd.cast_fuse()
+        .args(["call", &token, "nonces(address)(uint256)", anvil_const::ADDR1, "--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+2
+
+"#]]);
 }
