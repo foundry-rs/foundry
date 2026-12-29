@@ -1146,12 +1146,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         {
             self.unexpected_native_value = snapshot.unexpected_native_value;
             self.created_account_bindings.retain(|(fork_id, _), _| *fork_id != snapshot.fork_id);
-            self.created_account_bindings.extend(
-                snapshot
-                    .bindings
-                    .into_iter()
-                    .map(|(address, creation)| ((snapshot.fork_id, address), creation)),
-            );
+            self.record_propagated_accounts(snapshot.fork_id, snapshot.bindings);
         }
     }
 
@@ -1496,6 +1491,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         data
     }
 
+    /// Returns the result of `message` reverted with `err`, see [`Self::revert_data`].
+    fn revert_message(
+        &mut self,
+        message: &MessageFor<FEN>,
+        err: Error,
+    ) -> Option<MessageResultFor<FEN>> {
+        Some(message_result(message, InstrStop::Revert, self.revert_data(err)))
+    }
+
     /// Records the storage accesses native precompiles made since the last call boundary, or
     /// discards them when not recording.
     fn record_precompile_storage_accesses(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
@@ -1551,13 +1555,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 Ok((prev, nonce)) => {
                     trace!(target: "cheatcodes", sender=%tx_origin, nonce, prev, "corrected nonce");
                 }
-                Err(err) => {
-                    return Some(message_result(
-                        call,
-                        InstrStop::Revert,
-                        self.revert_data(err.into()),
-                    ));
-                }
+                Err(err) => return self.revert_message(call, err.into()),
             }
         }
 
@@ -1715,13 +1713,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     Ok(false) => {
                         return Some(message_result(call, InstrStop::OutOfFunds, Bytes::new()));
                     }
-                    Err(err) => {
-                        return Some(message_result(
-                            call,
-                            InstrStop::Revert,
-                            self.revert_data(err.into()),
-                        ));
-                    }
+                    Err(err) => return self.revert_message(call, err.into()),
                 }
             }
 
@@ -1820,11 +1812,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         // Ensure blob and delegation are not set for the same tx.
                         if !active_delegations.is_empty() {
                             let msg = "both delegation and blob are active; `attachBlob` and `attachDelegation` are not compatible";
-                            return Some(message_result(
-                                call,
-                                InstrStop::Revert,
-                                Error::encode(msg),
-                            ));
+                            return self.revert_message(call, msg.into());
                         }
                         tx_req.set_blob_sidecar(blob_sidecar);
                     }
@@ -1842,13 +1830,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                                 evm.state(),
                                 writes,
                             ),
-                            Err(err) => {
-                                return Some(message_result(
-                                    call,
-                                    InstrStop::Revert,
-                                    self.revert_data(err),
-                                ));
-                            }
+                            Err(err) => return self.revert_message(call, err),
                         }
                         tx_req.set_authorization_list(active_delegations);
                     }
@@ -3412,13 +3394,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     #[cold]
     fn meter_gas_record(&mut self, interp: &InterpreterFor<'_, '_, FEN>, curr_depth: usize) {
         if interp.result().is_ok() {
-            let isolated_region_gas = match self.gas_metering.pending_isolated_region_gas {
-                Some((depth, charged, used)) if depth == curr_depth => {
-                    self.gas_metering.pending_isolated_region_gas = None;
-                    Some((charged, used))
-                }
-                _ => None,
-            };
+            let isolated_region_gas = self
+                .gas_metering
+                .pending_isolated_region_gas
+                .take_if(|(depth, ..)| *depth == curr_depth)
+                .map(|(_, charged, used)| (charged, used));
             let spent = interp.gas().tracker().spent();
             self.gas_metering.gas_records.iter_mut().for_each(|record| {
                 if curr_depth == record.depth {
