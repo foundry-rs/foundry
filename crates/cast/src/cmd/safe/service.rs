@@ -84,16 +84,13 @@ pub(super) struct SafeDelegatesResponse {
 }
 
 impl SafeTransaction {
-    pub(super) fn number(value: &str, field: &str) -> Result<U256> {
+    fn number(value: &str, field: &str) -> Result<U256> {
         U256::from_str(value).wrap_err_with(|| format!("invalid {field} in transaction"))
     }
 
-    /// Computes a standard Safe transaction hash locally and checks that the contract agrees.
-    pub(super) async fn calculate_hash<P>(&self, provider: &P, chain_id: u64) -> Result<B256>
-    where
-        P: alloy_provider::Provider<Ethereum>,
-    {
-        let transaction = SafeTx {
+    /// Parses the transaction into the struct the Safe contract hashes and executes.
+    fn safe_tx(&self) -> Result<SafeTx> {
+        Ok(SafeTx {
             to: self.to,
             value: Self::number(&self.value, "value")?,
             data: self.data.clone(),
@@ -104,7 +101,28 @@ impl SafeTransaction {
             gasToken: self.gas_token,
             refundReceiver: self.refund_receiver,
             nonce: Self::number(&self.nonce, "nonce")?,
-        };
+        })
+    }
+
+    /// Computes a standard Safe transaction hash locally and checks that the contract agrees.
+    pub(super) async fn calculate_hash<P>(&self, provider: &P, chain_id: u64) -> Result<B256>
+    where
+        P: alloy_provider::Provider<Ethereum>,
+    {
+        self.hash_safe_tx(&self.safe_tx()?, provider, chain_id).await
+    }
+
+    /// Computes the hash of `transaction`, the parsed form of this transaction, like
+    /// [`Self::calculate_hash`].
+    async fn hash_safe_tx<P>(
+        &self,
+        transaction: &SafeTx,
+        provider: &P,
+        chain_id: u64,
+    ) -> Result<B256>
+    where
+        P: alloy_provider::Provider<Ethereum>,
+    {
         let calculated = transaction.eip712_signing_hash(&eip712_domain! {
             chain_id: chain_id,
             verifying_contract: self.safe,
@@ -117,7 +135,7 @@ impl SafeTransaction {
             .getTransactionHash(
                 transaction.to,
                 transaction.value,
-                transaction.data,
+                transaction.data.clone(),
                 transaction.operation,
                 transaction.safeTxGas,
                 transaction.baseGas,
@@ -141,12 +159,14 @@ impl SafeTransaction {
         Ok(remote)
     }
 
+    /// Checks that this transaction belongs to `expected_safe` and matches its stated hash, and
+    /// returns it parsed.
     pub(super) async fn verify_hash<P>(
         &self,
         expected_safe: Address,
         provider: &P,
         chain_id: u64,
-    ) -> Result<()>
+    ) -> Result<SafeTx>
     where
         P: alloy_provider::Provider<Ethereum>,
     {
@@ -156,13 +176,14 @@ impl SafeTransaction {
             self.safe
         );
         ensure!(self.operation <= 1, "invalid Safe operation: {}", self.operation);
-        let calculated = self.calculate_hash(provider, chain_id).await?;
+        let transaction = self.safe_tx()?;
+        let calculated = self.hash_safe_tx(&transaction, provider, chain_id).await?;
         ensure!(
             calculated == self.safe_tx_hash,
             "Safe transaction hash mismatch: service/file returned {}, calculated {calculated}",
             self.safe_tx_hash
         );
-        Ok(())
+        Ok(transaction)
     }
 
     pub(super) fn proposal_body(
