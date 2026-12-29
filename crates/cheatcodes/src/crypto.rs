@@ -118,8 +118,7 @@ impl Cheatcode for createWallet_2Call {
 impl Cheatcode for sign_0Call {
     fn apply_context_free(&self) -> Result {
         let Self { wallet, digest } = self;
-        let sig = sign(&wallet.privateKey, digest)?;
-        Ok(encode_full_sig(sig))
+        Ok(encode_full_sig(sign(&wallet.privateKey, digest)?))
     }
 }
 
@@ -214,8 +213,7 @@ impl Cheatcode for signKeychainConfigurableAccountCall {
 impl Cheatcode for signCompact_0Call {
     fn apply_context_free(&self) -> Result {
         let Self { wallet, digest } = self;
-        let sig = sign(&wallet.privateKey, digest)?;
-        Ok(encode_compact_sig(sig))
+        Ok(encode_compact_sig(sign(&wallet.privateKey, digest)?))
     }
 }
 
@@ -286,48 +284,42 @@ fn inject_wallets(state: &mut CheatcodesCore, wallets: Vec<PrivateKeySigner>) ->
 impl Cheatcode for sign_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { privateKey, digest } = self;
-        let sig = sign_cached(state, privateKey, digest)?;
-        Ok(encode_full_sig(sig))
+        Ok(encode_full_sig(sign_cached(state, privateKey, digest)?))
     }
 }
 
 impl Cheatcode for signCompact_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { privateKey, digest } = self;
-        let sig = sign_cached(state, privateKey, digest)?;
-        Ok(encode_compact_sig(sig))
+        Ok(encode_compact_sig(sign_cached(state, privateKey, digest)?))
     }
 }
 
 impl Cheatcode for sign_2Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { digest } = self;
-        let sig = sign_with_wallet(state, None, digest)?;
-        Ok(encode_full_sig(sig))
+        Ok(encode_full_sig(sign_with_wallet(state, None, digest)?))
     }
 }
 
 impl Cheatcode for signCompact_2Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { digest } = self;
-        let sig = sign_with_wallet(state, None, digest)?;
-        Ok(encode_compact_sig(sig))
+        Ok(encode_compact_sig(sign_with_wallet(state, None, digest)?))
     }
 }
 
 impl Cheatcode for sign_3Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { signer, digest } = self;
-        let sig = sign_with_wallet(state, Some(*signer), digest)?;
-        Ok(encode_full_sig(sig))
+        Ok(encode_full_sig(sign_with_wallet(state, Some(*signer), digest)?))
     }
 }
 
 impl Cheatcode for signCompact_3Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { signer, digest } = self;
-        let sig = sign_with_wallet(state, Some(*signer), digest)?;
-        Ok(encode_compact_sig(sig))
+        Ok(encode_compact_sig(sign_with_wallet(state, Some(*signer), digest)?))
     }
 }
 
@@ -335,24 +327,21 @@ impl Cheatcode for signTypedData_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { privateKey, jsonData } = self;
         let digest = serde_json::from_str::<TypedData>(jsonData)?.eip712_signing_hash()?;
-        let sig = sign_cached(state, privateKey, &digest)?;
-        Ok(encode_full_sig(sig))
+        Ok(encode_full_sig(sign_cached(state, privateKey, &digest)?))
     }
 }
 
 impl Cheatcode for signTypedData_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { jsonData } = self;
-        let sig = sign_typed_data_with_wallet(state, None, jsonData)?;
-        Ok(encode_full_sig(sig))
+        Ok(encode_full_sig(sign_typed_data_with_wallet(state, None, jsonData)?))
     }
 }
 
 impl Cheatcode for signTypedData_2Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { signer, jsonData } = self;
-        let sig = sign_typed_data_with_wallet(state, Some(*signer), jsonData)?;
-        Ok(encode_full_sig(sig))
+        Ok(encode_full_sig(sign_typed_data_with_wallet(state, Some(*signer), jsonData)?))
     }
 }
 
