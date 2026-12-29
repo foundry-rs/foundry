@@ -21,6 +21,11 @@ impl<T> StateSnapshots<T> {
         self.state_snapshots.get(&id)
     }
 
+    /// Iterates over active snapshot IDs and their states.
+    pub fn iter(&self) -> impl Iterator<Item = (&U256, &T)> {
+        self.state_snapshots.iter()
+    }
+
     /// Returns `true` if there are no state snapshots.
     pub fn is_empty(&self) -> bool {
         self.state_snapshots.is_empty()

@@ -10,7 +10,7 @@ impl<N: Network> Backend<N> {
         let mut db = self.db.write().await;
         let num = self.best_number();
         let hash = self.best_hash();
-        let id = db.snapshot_state();
+        let db_id = db.snapshot_state();
         let proof_state = self.tempo_proof_states().and_then(|states| {
             // Explicit snapshots keep the sealed head independently of bounded proof history.
             // Live execution may already contain unmined development edits.
@@ -21,22 +21,20 @@ impl<N: Network> Backend<N> {
             let mut states = RwLockUpgradableReadGuard::upgrade(states);
             states.get_on_disk_state(&hash).and_then(|state| state.maybe_shared_full_db())
         });
+        let id = self.active_state_snapshots.lock().insert(StateSnapshot {
+            db_id,
+            block_number: num,
+            block_hash: hash,
+            fees: self.fees.snapshot(),
+            time: self.time.snapshot(),
+            next_block: self.cheats.next_block_overrides(),
+            replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
+            gas_limit: self.evm_env.read().block_env.gas_limit,
+        });
         if let Some(tempo) = &mut self.blockchain.storage.write().tempo {
             tempo.snapshot(id, proof_state);
         }
         trace!(target: "backend", "creating snapshot {} at {}", id, num);
-        self.active_state_snapshots.lock().insert(
-            id,
-            StateSnapshot {
-                block_number: num,
-                block_hash: hash,
-                fees: self.fees.snapshot(),
-                time: self.time.snapshot(),
-                next_block: self.cheats.next_block_overrides(),
-                replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
-                gas_limit: self.evm_env.read().block_env.gas_limit,
-            },
-        );
         id
     }
 
@@ -54,6 +52,7 @@ impl<N: Network> Backend<N> {
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
         let Some(StateSnapshot {
+            db_id,
             block_number: num,
             block_hash: hash,
             fees,
@@ -61,7 +60,7 @@ impl<N: Network> Backend<N> {
             next_block,
             replayed_block,
             gas_limit,
-        }) = self.active_state_snapshots.lock().get(&id).copied()
+        }) = self.active_state_snapshots.lock().get(id).copied()
         else {
             return Ok(false);
         };
@@ -87,14 +86,10 @@ impl<N: Network> Backend<N> {
                 })
                 .transpose()?
         };
-        if !db.revert_state(id, RevertStateSnapshotAction::RevertRemove) {
+        if !db.revert_state(db_id, RevertStateSnapshotAction::RevertRemove) {
             return Ok(false);
         }
-        {
-            let mut snapshots = self.active_state_snapshots.lock();
-            snapshots.remove(&id);
-            snapshots.retain(|snapshot_id, _| *snapshot_id < id);
-        }
+        self.active_state_snapshots.lock().remove(id);
         // Revert the storage that's newer than the snapshot.
         let (removed_blocks, proof_state) = {
             let mut storage = self.blockchain.storage.write();

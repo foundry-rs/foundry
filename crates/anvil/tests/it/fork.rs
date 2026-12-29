@@ -3583,6 +3583,8 @@ async fn test_fork_resets_invalidate_state_snapshots_without_mutating_new_contex
 
         api.anvil_reset(reset).await.unwrap();
         assert!(api.anvil_metadata().await.unwrap().snapshots.is_empty());
+        let fresh = api.evm_snapshot().await.unwrap();
+        api.anvil_set_balance(marker, U256::from(456)).await.unwrap();
         let info = api.anvil_node_info().await.unwrap();
         let balance = provider.get_balance(marker).await.unwrap();
 
@@ -3592,6 +3594,7 @@ async fn test_fork_resets_invalidate_state_snapshots_without_mutating_new_contex
         assert_eq!(info_after_revert.current_block_hash, info.current_block_hash);
         assert_eq!(info_after_revert.current_block_timestamp, info.current_block_timestamp);
         assert_eq!(provider.get_balance(marker).await.unwrap(), balance);
+        assert!(api.evm_revert(fresh).await.unwrap());
     }
 }
 
