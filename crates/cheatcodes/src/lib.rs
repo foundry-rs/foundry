@@ -190,10 +190,7 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
     pub(crate) fn ensure_etchable(&self, address: &Address) -> Result<()> {
         self.ensure_not_precompile(address)?;
         if self.evm.precompiles().contains(address) {
-            return Err(fmt_err!(
-                "cannot etch precompile {address}: calls to it run native code and ignore etched \
-                 code; use `vm.mockCall` or `vm.mockCallRevert` to change results"
-            ));
+            return Err(fmt_err!("{}", native_precompile_etch_error(address)));
         }
         Ok(())
     }
@@ -374,4 +371,14 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
 #[cold]
 fn precompile_error(address: &Address) -> Error {
     fmt_err!("cannot use precompile {address} as an argument")
+}
+
+/// Returns the `vm.etch` error for an address that runs a native precompile the network does not
+/// register, such as a Tempo token, where etched code would never run.
+#[cold]
+pub fn native_precompile_etch_error(address: &Address) -> String {
+    format!(
+        "cannot etch precompile {address}: calls to it run native code and ignore etched code; \
+         use `vm.mockCall` or `vm.mockCallRevert` to change results"
+    )
 }
