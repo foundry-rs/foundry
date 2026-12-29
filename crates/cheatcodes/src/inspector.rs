@@ -2011,8 +2011,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .unwrap_or_else(|| self.core.rng().random())
     }
 
-    /// Writes a value for a slot of an arbitrary-storage address, its cached or a drawn one, or of
-    /// a copied target, and returns it, or `None` if `address` has neither kind of storage.
+    /// Writes a slot of an arbitrary-storage address with its cached value or a drawn one, or a
+    /// slot of a copy target with its source's value, or a drawn one saved to both, and returns it,
+    /// or `None` if `address` has neither kind of storage.
     pub(crate) fn write_arbitrary_storage_value(
         &mut self,
         state: &mut State<'_>,

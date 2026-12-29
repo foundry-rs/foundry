@@ -332,7 +332,8 @@ impl Cheatcode for loadCall {
         };
 
         // An untouched slot of a target with arbitrary storage loads a random value, and one of a
-        // target that copies storage loads the source's existing arbitrary value.
+        // target that copies storage loads the source's arbitrary value, or a new one saved to
+        // both.
         if is_cold
             && value.is_zero()
             && !ccx.state.is_arbitrary_storage_slot_explicit(target, slot.into())
