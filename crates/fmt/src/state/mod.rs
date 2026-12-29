@@ -525,7 +525,8 @@ impl<'sess> State<'sess, '_> {
     /// cursor and the token, except on a line started by a verbatim copy, which gets no indent:
     /// its disabled source indent is copied instead. A trailing space in `w` stands for one source
     /// space or tab after the token, if there is one, so `w` may also be a lone space after a token
-    /// that ends at `pos`. A token that a verbatim copy already printed is skipped.
+    /// that ends at `pos`, or empty before a token that the caller prints. A token that a verbatim
+    /// copy already printed is skipped.
     fn print_word_at(&mut self, pos: BytePos, mut w: &'static str) {
         let token = Span::new(pos, pos + BytePos(w.trim().len() as u32));
         if !self.cursor.enabled && self.copied.is_some_and(|c| c.contains(token)) {
@@ -562,6 +563,8 @@ impl<'sess> State<'sess, '_> {
             // The next copy starts with this line break, so a trailing space would end the line.
             // A comment there is printed with its own spacing instead.
             w = w.trim_end();
+            // Skip the `\r` of a CRLF line break, as a copy cannot start before the disabled line.
+            self.cursor.advance_to(lf, true);
         }
         if !w.is_empty() {
             self.word(w);
