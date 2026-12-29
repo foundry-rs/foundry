@@ -16,7 +16,7 @@ use alloy_pubsub::{PubSubConnect, PubSubFrontend};
 use alloy_rpc_types_engine::{Claims, JwtSecret};
 use alloy_transport::{
     Authorization, BoxTransport, TransportError, TransportErrorKind, TransportFut,
-    utils::guess_local_url,
+    layers::TimeoutLayer, utils::guess_local_url,
 };
 use alloy_transport_ipc::IpcConnect;
 use alloy_transport_ws::WsConnect;
@@ -37,7 +37,7 @@ use tokio::{
     runtime::{Handle, Id},
     sync::RwLock,
 };
-use tower::Service;
+use tower::{Layer, Service};
 use url::Url;
 
 static HTTP_URL_RE: LazyLock<Regex> =
@@ -439,8 +439,11 @@ impl RuntimeTransport {
                     .call(req)
                     .await
                     .map_err(|error| format_http_transport_error(error, &this.url)),
-                InnerTransport::Ws(mut ws) => ws.call(req).await,
-                InnerTransport::Ipc(mut ipc) => ipc.call(req).await,
+                // Reqwest enforces the timeout on HTTP; pubsub transports wait forever without it.
+                InnerTransport::Ws(ws) => TimeoutLayer::new(this.timeout).layer(ws).call(req).await,
+                InnerTransport::Ipc(ipc) => {
+                    TimeoutLayer::new(this.timeout).layer(ipc).call(req).await
+                }
             }
         })
     }
@@ -1124,5 +1127,30 @@ mod tests {
         server.abort();
         // The live connection is reused, since reconnecting each request costs a handshake.
         assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pubsub_request_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.ipc");
+        let listener = UnixListener::bind(&path).unwrap();
+        // A node that reads requests and never answers them.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            while let Ok(1..) = stream.read(&mut chunk).await {}
+        });
+        let transport = RuntimeTransportBuilder::new(Url::from_file_path(&path).unwrap())
+            .with_timeout(Duration::from_millis(200))
+            .build();
+
+        let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
+        let response = timeout(Duration::from_secs(10), transport.request(request.into()))
+            .await
+            .expect("request outlived its timeout");
+        server.abort();
+        let error = response.unwrap_err();
+        assert!(matches!(error, TransportError::Transport(TransportErrorKind::Timeout(_))));
     }
 }
