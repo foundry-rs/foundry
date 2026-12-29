@@ -160,3 +160,4 @@ mod wallet_keys;
 mod wallet_keystore;
 mod wallet_signing;
 mod wallet_touch_id;
+mod wallet_verify;

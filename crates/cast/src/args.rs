@@ -1895,7 +1895,7 @@ fn transport_error(err: &eyre::Report) -> Option<&TransportError> {
 
 /// Returns whether a node reported a revert in answer to an RPC request, with its revert data
 /// when known.
-fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
+pub(crate) fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
     // An HTTP error response can still carry the JSON-RPC error.
     let response;
     let payload = match error.as_error_resp() {
