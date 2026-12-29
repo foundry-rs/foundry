@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, erc20::print_amount, rpc_provider, send},
+    cmd::{ReadOpts, contract_at, erc20::print_amount, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_contract::SolCallBuilder;
@@ -17,7 +17,6 @@ use foundry_cli::{
     json::{
         JsonError, JsonMessage, print_json_success, print_json_success_with_warnings, print_scalar,
     },
-    opts::RpcOpts,
     utils::parse_uint,
 };
 use foundry_common::{provider::RetryProvider, shell};
@@ -859,27 +858,27 @@ impl Erc4626Subcommand {
             }
             Self::Check { vault, account, read } => check_compatibility(vault, account, read).await,
             Self::Asset { vault, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let asset = vault.asset().block(block.unwrap_or_default()).call().await?;
                 warn_if_native_asset(asset)?;
                 print_scalar(asset.to_string())
             }
             Self::TotalAssets { vault, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 print_amount(vault.totalAssets().block(block.unwrap_or_default()).call().await?)
             }
             Self::ConvertToShares { vault, assets, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.convertToShares(assets).block(block.unwrap_or_default());
                 print_amount(call.call().await?)
             }
             Self::ConvertToAssets { vault, shares, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.convertToAssets(shares).block(block.unwrap_or_default());
                 print_amount(call.call().await?)
             }
             Self::MaxDeposit { vault, receiver, read: ReadOpts { block, rpc } } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let receiver = receiver.resolve(&provider).await?;
                 let assets =
                     vault.maxDeposit(receiver).block(block.unwrap_or_default()).call().await?;
@@ -887,7 +886,7 @@ impl Erc4626Subcommand {
                 print_amount(assets)
             }
             Self::PreviewDeposit { vault, assets, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewDeposit(assets).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Deposit"))?)
             }
@@ -896,7 +895,7 @@ impl Erc4626Subcommand {
                 send(vault, IERC4626::depositCall { assets, receiver }, send_tx, tx).await
             }
             Self::MaxMint { vault, receiver, read: ReadOpts { block, rpc } } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let receiver = receiver.resolve(&provider).await?;
                 let shares =
                     vault.maxMint(receiver).block(block.unwrap_or_default()).call().await?;
@@ -904,7 +903,7 @@ impl Erc4626Subcommand {
                 print_amount(shares)
             }
             Self::PreviewMint { vault, shares, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewMint(shares).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Mint"))?)
             }
@@ -913,7 +912,7 @@ impl Erc4626Subcommand {
                 send(vault, IERC4626::mintCall { shares, receiver }, send_tx, tx).await
             }
             Self::MaxWithdraw { vault, owner, read: ReadOpts { block, rpc } } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let block = block.unwrap_or_default();
                 let assets = vault.maxWithdraw(owner).block(block).call().await?;
@@ -923,7 +922,7 @@ impl Erc4626Subcommand {
                 print_amount(assets)
             }
             Self::PreviewWithdraw { vault, assets, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewWithdraw(assets).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Withdraw"))?)
             }
@@ -933,7 +932,7 @@ impl Erc4626Subcommand {
                 send(vault, call, send_tx, tx).await
             }
             Self::MaxRedeem { vault, owner, read: ReadOpts { block, rpc } } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let block = block.unwrap_or_default();
                 let shares = vault.maxRedeem(owner).block(block).call().await?;
@@ -943,7 +942,7 @@ impl Erc4626Subcommand {
                 print_amount(shares)
             }
             Self::PreviewRedeem { vault, shares, read: ReadOpts { block, rpc } } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewRedeem(shares).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Redeem"))?)
             }
@@ -957,12 +956,6 @@ impl Erc4626Subcommand {
 }
 
 type Vault = IERC4626::IERC4626Instance<RetryProvider, AnyNetwork>;
-
-async fn vault_at(rpc: &RpcOpts, vault: NameOrAddress) -> Result<(RetryProvider, Vault)> {
-    let provider = rpc_provider(rpc)?;
-    let vault = vault.resolve(&provider).await?;
-    Ok((provider.clone(), IERC4626::new(vault, provider)))
-}
 
 // Own the builder so concurrent reads can borrow it for the duration of the call.
 async fn call_at<C: SolCall>(
@@ -986,7 +979,7 @@ fn preview_error(method: &str) -> String {
 }
 
 async fn show_info(vault: NameOrAddress, human: bool, read: ReadOpts) -> Result<()> {
-    let (provider, contract) = vault_at(&read.rpc, vault).await?;
+    let (provider, contract) = contract_at(&read.rpc, vault, IERC4626::new).await?;
     let vault = *contract.address();
     let block = read.block.unwrap_or_default();
 
@@ -1057,7 +1050,7 @@ async fn show_position(
     human: bool,
     read: ReadOpts,
 ) -> Result<()> {
-    let (provider, contract) = vault_at(&read.rpc, vault).await?;
+    let (provider, contract) = contract_at(&read.rpc, vault, IERC4626::new).await?;
     let vault = *contract.address();
     let owner = owner.resolve(&provider).await?;
     let block = read.block.unwrap_or_default();
@@ -1130,7 +1123,7 @@ async fn check_compatibility(
     account: Option<NameOrAddress>,
     read: ReadOpts,
 ) -> Result<()> {
-    let (provider, contract) = vault_at(&read.rpc, vault).await?;
+    let (provider, contract) = contract_at(&read.rpc, vault, IERC4626::new).await?;
     let vault = *contract.address();
     let account = match account {
         Some(account) => account.resolve(&provider).await?,
@@ -1436,7 +1429,7 @@ async fn prepare_write<const N: usize>(
     accounts: [NameOrAddress; N],
     send_tx: &SendTxOpts,
 ) -> Result<[Address; N]> {
-    let (provider, vault) = vault_at(&send_tx.eth.rpc, vault.clone()).await?;
+    let (provider, vault) = contract_at(&send_tx.eth.rpc, vault.clone(), IERC4626::new).await?;
     if let Ok(asset) = vault.asset().call().await {
         warn_if_native_asset(asset)?;
     }

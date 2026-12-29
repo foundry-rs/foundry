@@ -1,17 +1,15 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, resolve, rpc_provider, send},
+    cmd::{ReadOpts, contract_at, resolve, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
-use alloy_network::AnyNetwork;
 use alloy_primitives::{B256, Bytes, U256};
 use alloy_sol_types::sol;
 use clap::Parser;
 use eyre::{Result, ensure};
-use foundry_cli::{json::print_scalar, opts::RpcOpts, utils::parse_uint};
-use foundry_common::provider::RetryProvider;
+use foundry_cli::{json::print_scalar, utils::parse_uint};
 
 sol! {
     #[sol(rpc)]
@@ -175,19 +173,19 @@ impl Erc1155Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Balance { token, owner, id, read: ReadOpts { block, rpc } } => {
-                let (provider, token) = token_at(&rpc, token).await?;
+                let (provider, token) = contract_at(&rpc, token, IERC1155::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let balance =
                     token.balanceOf(owner, id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(balance.to_string())
             }
             Self::Uri { token, id, read: ReadOpts { block, rpc } } => {
-                let (_, token) = token_at(&rpc, token).await?;
+                let (_, token) = contract_at(&rpc, token, IERC1155::new).await?;
                 let uri = token.uri(id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(substitute_id(&uri, id))
             }
             Self::IsApprovedForAll { token, owner, operator, read: ReadOpts { block, rpc } } => {
-                let (provider, token) = token_at(&rpc, token).await?;
+                let (provider, token) = contract_at(&rpc, token, IERC1155::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let operator = operator.resolve(&provider).await?;
                 let approved = token
@@ -219,15 +217,6 @@ impl Erc1155Subcommand {
             }
         }
     }
-}
-
-async fn token_at(
-    rpc: &RpcOpts,
-    token: NameOrAddress,
-) -> Result<(RetryProvider, IERC1155::IERC1155Instance<RetryProvider, AnyNetwork>)> {
-    let provider = rpc_provider(rpc)?;
-    let token = token.resolve(&provider).await?;
-    Ok((provider.clone(), IERC1155::new(token, provider)))
 }
 
 /// Replaces each `{id}` in a metadata URI with the ID as 64 lowercase hex digits.

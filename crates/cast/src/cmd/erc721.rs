@@ -1,17 +1,15 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, resolve, rpc_provider, send},
+    cmd::{ReadOpts, contract_at, resolve, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
-use alloy_network::AnyNetwork;
 use alloy_primitives::{Bytes, U256};
 use alloy_sol_types::sol;
 use clap::Parser;
 use eyre::Result;
-use foundry_cli::{json::print_scalar, opts::RpcOpts, utils::parse_uint};
-use foundry_common::provider::RetryProvider;
+use foundry_cli::{json::print_scalar, utils::parse_uint};
 
 sol! {
     #[sol(rpc)]
@@ -209,29 +207,29 @@ impl Erc721Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::OwnerOf { token, token_id, read: ReadOpts { block, rpc } } => {
-                let (_, nft) = token_at(&rpc, token).await?;
+                let (_, nft) = contract_at(&rpc, token, IERC721::new).await?;
                 let owner = nft.ownerOf(token_id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(owner.to_string())
             }
             Self::Balance { token, owner, read: ReadOpts { block, rpc } } => {
-                let (provider, nft) = token_at(&rpc, token).await?;
+                let (provider, nft) = contract_at(&rpc, token, IERC721::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let balance = nft.balanceOf(owner).block(block.unwrap_or_default()).call().await?;
                 print_scalar(balance.to_string())
             }
             Self::TokenUri { token, token_id, read: ReadOpts { block, rpc } } => {
-                let (_, nft) = token_at(&rpc, token).await?;
+                let (_, nft) = contract_at(&rpc, token, IERC721::new).await?;
                 let uri = nft.tokenURI(token_id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(uri)
             }
             Self::GetApproved { token, token_id, read: ReadOpts { block, rpc } } => {
-                let (_, nft) = token_at(&rpc, token).await?;
+                let (_, nft) = contract_at(&rpc, token, IERC721::new).await?;
                 let approved =
                     nft.getApproved(token_id).block(block.unwrap_or_default()).call().await?;
                 print_scalar(approved.to_string())
             }
             Self::IsApprovedForAll { token, owner, operator, read: ReadOpts { block, rpc } } => {
-                let (provider, nft) = token_at(&rpc, token).await?;
+                let (provider, nft) = contract_at(&rpc, token, IERC721::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let operator = operator.resolve(&provider).await?;
                 let approved = nft
@@ -269,13 +267,4 @@ impl Erc721Subcommand {
             }
         }
     }
-}
-
-async fn token_at(
-    rpc: &RpcOpts,
-    token: NameOrAddress,
-) -> Result<(RetryProvider, IERC721::IERC721Instance<RetryProvider, AnyNetwork>)> {
-    let provider = rpc_provider(rpc)?;
-    let token = token.resolve(&provider).await?;
-    Ok((provider.clone(), IERC721::new(token, provider)))
 }
