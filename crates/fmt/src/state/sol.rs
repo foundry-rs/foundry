@@ -33,6 +33,7 @@ impl<'ast> State<'_, 'ast> {
         if let Some(item) = source_unit.items.first() {
             self.check_crlf(item.span.to(source_unit.items.last().unwrap().span));
         }
+        self.record_expr_int_types(source_unit);
 
         let mut items = source_unit.items.iter().peekable();
         let mut is_first = true;
@@ -315,7 +316,34 @@ impl<'ast> State<'_, 'ast> {
         }
         self.word(" for ");
         if let Some(ty) = ty {
+            // A mapping that breaks indents its body against the enclosing box, so it gets one
+            // here. Other types open their own box.
+            let boxed = is_mapping_ty(ty);
+            if boxed {
+                // Inside the box, a comment before the type moves the break of the box on the
+                // next run. Print it first and glue it to the type; the never-break after it
+                // keeps the type on the last line of the comment. A comment that prints on more
+                // than one line also gets a never-break before it. Without it, the line breaks
+                // of the comment count for a library list and split it. A comment on one line
+                // stays in that measure, so a list that does not fit with it still breaks.
+                if self.peek_comment_before(ty.span.lo()).is_some() {
+                    if self.has_comment_before_with(ty.span.lo(), |cmnt| {
+                        cmnt.is_doc || cmnt.lines.len() > 1
+                    }) {
+                        self.neverbreak();
+                    }
+                    self.print_comments(
+                        ty.span.lo(),
+                        CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
+                    );
+                    self.neverbreak();
+                }
+                self.s.ibox(self.ind);
+            }
             self.print_ty(ty);
+            if boxed {
+                self.end();
+            }
         } else {
             self.word("*");
         }
@@ -1103,7 +1131,7 @@ impl<'ast> State<'_, 'ast> {
         // Alternatively, we could achieve the same behavior with a new box group that supports
         // "continuation" which would only increase indentation if its parent box broke.
         let init_space_left = self.space_left();
-        let mut pre_init_size = self.estimate_size(ty.span);
+        let mut pre_init_size = self.estimate_type_size(ty);
 
         // Non-elementary types use commasep which has its own padding.
         self.s.ibox(0);
@@ -2076,7 +2104,7 @@ impl<'ast> State<'_, 'ast> {
                     s.print_ident(&arg.name);
                     s.word(":");
                     if s.same_source_line(arg.name.span.hi(), arg.value.span.hi())
-                        || !s.print_trailing_comment(arg.name.span.hi(), None)
+                        || !s.print_trailing_comment(arg.name.span.hi(), Some(arg.value.span.lo()))
                     {
                         s.nbsp();
                     }
@@ -2831,19 +2859,24 @@ impl<'ast> State<'_, 'ast> {
 
         // If no decision was made, estimate the length to be formatted.
         // NOTE: conservative check -> worst-case scenario is formatting as multi-line block.
-        let (then_margin, body_len) =
-            if let ast::StmtKind::For { init, cond, next, .. } = &stmt.kind {
-                let header_len = self.estimate_for_header_size(init, cond, next);
-                // A wrapped header can leave clauses beside the closing parenthesis.
-                if header_len >= self.space_left() {
-                    return Decision { outcome: false, is_cached: false };
-                }
-                (header_len, Some(self.estimate_inline_stmt_size(then)))
-            } else {
-                // Keep existing condition layout estimates outside `for` loops.
-                let header_len = 6 + self.estimate_size(cond);
-                (if header_len < self.space_left() { header_len } else { 2 }, None)
-            };
+        let then_margin = if let ast::StmtKind::For { init, cond, next, .. } = &stmt.kind {
+            let header_len = self.estimate_for_header_size(init, cond, next);
+            // A wrapped header can leave clauses beside the closing parenthesis.
+            if header_len >= self.space_left() {
+                return Decision { outcome: false, is_cached: false };
+            }
+            header_len
+        } else {
+            let kw = if matches!(stmt.kind, ast::StmtKind::While(..)) { "while" } else { "if" };
+            // `kw (cond)`.
+            let header_len = kw.len() + 3 + self.estimate_size(cond);
+            // The body follows a header that fits, after a space. A wider header wraps and
+            // leaves the body beside `) `.
+            if header_len <= self.space_left() { header_len + 1 } else { 2 }
+        };
+        // The source of a body can differ in width from its inlined form, so measure it as
+        // printed.
+        let body_len = Some(self.estimate_inline_stmt_size(then));
         if !self.is_inline_stmt(then, then_margin, body_len)
             || els_opt.is_some_and(|els| !self.is_inline_stmt(els, 6, None))
         {
@@ -3099,7 +3132,17 @@ impl<'ast> State<'_, 'ast> {
         } else {
             state.print_stmt_as_block(stmt, stmt.span.hi(), true);
         }
-        state.s.eof().len()
+        // The sizing state has no comments. A line comment inside the braces of the body stays
+        // beside the inlined statement, so add its width and the space before it.
+        let comments_len = self
+            .comments
+            .iter()
+            .skip_while(|cmnt| cmnt.pos() < stmt.span.lo())
+            .take_while(|cmnt| cmnt.pos() < stmt.span.hi())
+            .filter(|cmnt| !cmnt.style.is_blank())
+            .map(|cmnt| 1 + cmnt.lines.iter().map(String::len).sum::<usize>())
+            .sum::<usize>();
+        state.s.eof().len() + comments_len
     }
 
     /// Keeps both the printer and explicit layout decisions unbounded while measuring statements.
@@ -3139,7 +3182,7 @@ impl<'ast> State<'_, 'ast> {
         let returns = header.returns.as_ref().map_or(0, |ret| {
             ret.vars
                 .iter()
-                .fold(0, |len, p| if len != 0 { len + 2 } else { 10 } + self.estimate_size(p.span))
+                .fold(0, |len, p| if len != 0 { len + 2 } else { 10 } + self.estimate_var_size(p))
         });
         // ' {' or ';'
         let end = if body.is_some() { 2 } else { 1 };
@@ -3170,7 +3213,7 @@ impl<'ast> State<'_, 'ast> {
             .parameters
             .vars
             .iter()
-            .fold(0, |len, p| if len != 0 { len + 2 } else { 2 } + self.estimate_size(p.span));
+            .fold(0, |len, p| if len != 0 { len + 2 } else { 2 } + self.estimate_var_size(p));
 
         kw + header.name.map_or(0, |name| self.estimate_size(name.span)) + std::cmp::max(2, params)
     }
@@ -3631,6 +3674,15 @@ fn assignment_member_depth(expr: &ast::Expr<'_>) -> usize {
             assignment_member_depth(child)
         }
         _ => 0,
+    }
+}
+
+/// Returns whether `ty` is a mapping or an array of mappings.
+fn is_mapping_ty(ty: &ast::Type<'_>) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Mapping(..) => true,
+        ast::TypeKind::Array(array) => is_mapping_ty(&array.element),
+        _ => false,
     }
 }
 

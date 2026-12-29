@@ -81,15 +81,7 @@ async fn external_can_fetch_and_cache_contract_source_code() {
 #[tokio::test]
 #[serial]
 async fn external_can_fetch_deposit_contract_source_code_from_blockscout() {
-    let client = Client::builder()
-        .with_url("https://eth.blockscout.com")
-        .unwrap()
-        .with_api_url("https://eth.blockscout.com/api")
-        .unwrap()
-        .with_api_key("test")
-        .build()
-        .unwrap();
-    let meta = client
+    let meta = blockscout_client()
         .contract_source_code("0x00000000219ab540356cBB839Cbe05303d7705Fa".parse().unwrap())
         .await
         .unwrap();
@@ -104,15 +96,7 @@ async fn external_can_fetch_deposit_contract_source_code_from_blockscout() {
 #[tokio::test]
 #[serial]
 async fn external_can_fetch_other_contract_source_code_from_blockscout() {
-    let client = Client::builder()
-        .with_url("https://eth.blockscout.com")
-        .unwrap()
-        .with_api_url("https://eth.blockscout.com/api")
-        .unwrap()
-        .with_api_key("test")
-        .build()
-        .unwrap();
-    let meta = client
+    let meta = blockscout_client()
         .contract_source_code("0xDef1C0ded9bec7F1a1670819833240f027b25EfF".parse().unwrap())
         .await
         .unwrap();
@@ -228,4 +212,23 @@ async fn external_error_when_creation_data_for_eoa() {
         assert!(matches!(err, EtherscanError::ContractNotFound(_)));
     })
     .await
+}
+
+/// Returns a client for the keyed Blockscout API, using the key from `BLOCKSCOUT_API_KEY`.
+///
+/// Public Blockscout explorer hosts such as `eth.blockscout.com` answer scripted requests with a
+/// bot protection challenge, so tests use the keyed API at `https://api.blockscout.com`.
+fn blockscout_client() -> Client {
+    let api_key = std::env::var("BLOCKSCOUT_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+        .expect("BLOCKSCOUT_API_KEY must be set to a key from https://dev.blockscout.com");
+    Client::builder()
+        .with_url("https://eth.blockscout.com")
+        .unwrap()
+        .with_api_url("https://api.blockscout.com/1/api")
+        .unwrap()
+        .with_api_key(api_key)
+        .build()
+        .unwrap()
 }

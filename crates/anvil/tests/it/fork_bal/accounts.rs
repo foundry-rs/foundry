@@ -1,6 +1,6 @@
 //! Account creation and historical deletion across a prefilled fork.
 
-use super::{BalOrigin, CONTRACT, cached_storage, has_cached_account};
+use super::{BalOrigin, CONTRACT, cached_storage, contract_storage, has_cached_account};
 use crate::abi::{COUNTER_INIT_CODE, COUNTER_RUNTIME_CODE};
 use alloy_network::{ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{B256, U256, bytes};
@@ -90,7 +90,7 @@ async fn fork_bal_historical_storage_keeps_local_deletion() {
     .await;
     let deleted_block = BlockId::number(api.block_number().unwrap().to());
     assert!(api.get_code(CONTRACT, None).await.unwrap().is_empty());
-    assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::ZERO);
+    assert_eq!(contract_storage(&api, U256::ZERO).await, B256::ZERO);
 
     api.mine_one().await.unwrap();
     assert_eq!(

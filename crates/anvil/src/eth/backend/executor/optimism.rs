@@ -1,6 +1,6 @@
 //! OP-stack receipt construction for the Anvil block executor.
 
-use alloy_consensus::{Eip658Value, Receipt, ReceiptWithBloom};
+use alloy_consensus::{Eip658Value, Receipt};
 use alloy_primitives::Log;
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::FoundryReceiptEnvelope;
@@ -54,7 +54,14 @@ pub(crate) fn build_deposit_receipt(
     };
     let receipt =
         Receipt { status: Eip658Value::Eip658(success), cumulative_gas_used, logs }.with_bloom();
-    wrap_deposit_receipt(receipt, deposit_nonce, deposit_receipt_version)
+    FoundryReceiptEnvelope::Deposit(OpDepositReceiptWithBloom {
+        receipt: OpDepositReceipt {
+            inner: receipt.receipt,
+            deposit_nonce,
+            deposit_receipt_version,
+        },
+        logs_bloom: receipt.logs_bloom,
+    })
 }
 
 /// Resolves the deposit nonce and receipt version active at `hardfork`.
@@ -82,19 +89,4 @@ fn deposit_metadata(hardfork: FoundryHardfork, caller_nonce: u64) -> (Option<u64
         let _ = (hardfork, caller_nonce);
         (None, None)
     }
-}
-
-fn wrap_deposit_receipt(
-    receipt: ReceiptWithBloom<Receipt>,
-    deposit_nonce: Option<u64>,
-    deposit_receipt_version: Option<u64>,
-) -> FoundryReceiptEnvelope {
-    FoundryReceiptEnvelope::Deposit(OpDepositReceiptWithBloom {
-        receipt: OpDepositReceipt {
-            inner: receipt.receipt,
-            deposit_nonce,
-            deposit_receipt_version,
-        },
-        logs_bloom: receipt.logs_bloom,
-    })
 }

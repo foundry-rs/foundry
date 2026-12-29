@@ -273,7 +273,7 @@ fn set_lhs_taint(gcx: Gcx<'_>, lhs: &Expr<'_>, is_tainted: bool, tainted: &mut T
 }
 
 fn set_taint(gcx: Gcx<'_>, var_id: VariableId, is_tainted: bool, tainted: &mut Tainted) {
-    if gcx.hir.variable(var_id).is_local_or_return() {
+    if gcx.hir.variable(var_id).is_local_variable() {
         if is_tainted {
             tainted.insert(var_id);
         } else {

@@ -12,6 +12,7 @@ mod incorrect_storage_namespace_slot;
 mod incorrect_strict_equality;
 mod locked_ether;
 mod mapping_deletion;
+mod nested_call_after_expect_revert;
 mod non_reentrant_not_first;
 mod tautological_compare;
 mod tautology;
@@ -49,4 +50,6 @@ register_lints!(
         (DuplicateStorageNamespace, late, (DUPLICATE_STORAGE_NAMESPACE));
     incorrect_storage_namespace_slot:
         (IncorrectStorageNamespaceSlot, late, (INCORRECT_STORAGE_NAMESPACE_SLOT));
+    nested_call_after_expect_revert:
+        (NestedCallAfterExpectRevert, late, (NESTED_CALL_AFTER_EXPECT_REVERT));
 );

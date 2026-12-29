@@ -1,13 +1,10 @@
-use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // SWC-104 unchecked low-level call: failure is reachable when the callee
 // returns false, but the caller still marks the operation as complete.
 #[forgetest_init]
 fn swc_unchecked_low_level_call(prj: _, cmd: _) {
-    skip_unless_z3!("swc_unchecked_low_level_call");
-
     prj.add_test(
         "SwcUncheckedCall.t.sol",
         r#"
@@ -27,17 +24,17 @@ contract SwcUncheckedCallTarget {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkUncheckedCall"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkUncheckedCall")))
         .failure()
         .stdout_eq(str![[r#"
 ...
 Failing tests:
 Encountered 1 failing test in test/SwcUncheckedCall.t.sol:SwcUncheckedCallTarget
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkUncheckedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUncheckedCall(address) ([METRICS])
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 "#]]);
 }

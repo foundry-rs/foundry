@@ -3,20 +3,22 @@ use foundry_test_utils::{
     snapbox::{Data, IntoData, assert_data_eq, cmd::OutputAssert},
 };
 use serde_json::Value;
-use std::{path::PathBuf, process::Command};
+use std::path::PathBuf;
 
-pub fn z3_available() -> bool {
-    Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
+pub const fn symbolic_test(pattern: &str) -> [&str; 4] {
+    ["test", "--symbolic", "--match-test", pattern]
 }
 
-#[macro_export]
-macro_rules! skip_unless_z3 {
-    ($name:literal) => {
-        if !$crate::test_cmd::symbolic_helpers::z3_available() {
-            let _ = foundry_common::sh_eprintln!("skipping {} because z3 is not available", $name);
-            return;
-        }
-    };
+pub const fn symbolic_contract(pattern: &str) -> [&str; 4] {
+    ["test", "--symbolic", "--match-contract", pattern]
+}
+
+pub const fn symbolic_test_json(pattern: &str) -> [&str; 5] {
+    ["test", "--symbolic", "--json", "--match-test", pattern]
+}
+
+pub const fn symbolic_contract_json(pattern: &str) -> [&str; 5] {
+    ["test", "--symbolic", "--json", "--match-contract", pattern]
 }
 
 /// Run a symbolic test with redactions that mask solver-dependent / wall-clock

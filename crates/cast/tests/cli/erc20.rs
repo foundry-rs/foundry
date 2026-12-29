@@ -448,150 +448,38 @@ async fn erc20_transfer_incorrect_nonce(prj: _, cmd: _) {
     assert_eq!(balance, transfer_amount); // 2nd transfer failed
 }
 
-// tests that the --curl flag outputs a valid curl command for cast erc20 balance
 #[casttest]
-fn curl_erc20_balance(cmd: _) {
+fn erc20_curl_reads(cmd: _) {
+    let dead = "0xdead000000000000000000000000000000000000";
+    let beef = "0xbeef000000000000000000000000000000000000";
+    let usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
     let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-    let owner = "0xbeef000000000000000000000000000000000000";
 
-    let output = cmd
-        .args(["erc20", "balance", token, owner, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for cast erc20 name
-#[casttest]
-fn curl_erc20_name(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "name", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for cast erc20 decimals
-#[casttest]
-fn curl_erc20_decimals(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "decimals", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for cast erc20 total-supply
-#[casttest]
-fn curl_erc20_total_supply(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "total-supply", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 balance
-#[casttest]
-fn erc20_curl_balance(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-    let owner = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "balance", token, owner, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 name
-#[casttest]
-fn erc20_curl_name(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-
-    let output = cmd
-        .args(["erc20", "name", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 decimals
-#[casttest]
-fn erc20_curl_decimals(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-
-    let output = cmd
-        .args(["erc20", "decimals", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 total-supply
-#[casttest]
-fn erc20_curl_total_supply(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-
-    let output = cmd
-        .args(["erc20", "total-supply", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
+    for (token, owner) in [(dead, beef), (usdc, dead)] {
+        for (method, selector) in [
+            ("balance", "70a08231"),
+            ("name", "06fdde03"),
+            ("decimals", "313ce567"),
+            ("total-supply", "18160ddd"),
+        ] {
+            cmd.cast_fuse().args(["erc20", method, token]);
+            let input = if method == "balance" {
+                cmd.arg(owner);
+                format!("0x{selector}{:0>64}", &owner[2..])
+            } else {
+                format!("0x{selector}")
+            };
+            let payload = serde_json::json!({
+                "method": "eth_call",
+                "params": [{"to": token.to_lowercase(), "input": input}, "latest"],
+                "id": 0,
+                "jsonrpc": "2.0",
+            });
+            cmd.args(["--rpc-url", rpc, "--curl"]).assert_success().stdout_eq(format!(
+                "curl -X POST -H 'Content-Type: application/json' --data-raw '{payload}' '{rpc}/'\n"
+            ));
+        }
+    }
 }
 
 #[casttest]

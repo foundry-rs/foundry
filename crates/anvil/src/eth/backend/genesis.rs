@@ -1,7 +1,7 @@
 //! Genesis settings
 
 use crate::eth::backend::db::{AccountInfo, Bytecode, DatabaseResult, Db};
-use alloy_genesis::{Genesis, GenesisAccount};
+use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 
 /// Genesis settings
@@ -31,13 +31,14 @@ impl GenesisConfig {
 
     /// If an initial `genesis.json` was provided, this applies the account alloc to the db
     pub fn apply_genesis_json_alloc(&self, db: &mut dyn Db) -> DatabaseResult<()> {
-        if let Some(ref genesis) = self.genesis_init {
-            for (addr, mut acc) in genesis.alloc.clone() {
-                let storage = std::mem::take(&mut acc.storage);
-                // insert all accounts
-                db.insert_account(addr, self.genesis_to_account_info(&acc));
-                // insert all storage values
-                for (k, v) in &storage.unwrap_or_default() {
+        if let Some(genesis) = &self.genesis_init {
+            for (&addr, acc) in &genesis.alloc {
+                let code = acc.code.clone().map(Bytecode::from_stored);
+                let code_hash = code.as_ref().map_or(KECCAK256_EMPTY, Bytecode::hash_slow);
+                let info =
+                    AccountInfo::new(acc.balance, acc.nonce.unwrap_or_default(), code_hash, code);
+                db.insert_account(addr, info);
+                for (k, v) in acc.storage.iter().flatten() {
                     db.set_storage_at(addr, *k, *v)?;
                 }
             }
@@ -51,17 +52,5 @@ impl GenesisConfig {
             .as_ref()
             .and_then(|genesis| genesis.alloc.get(&address)?.storage.as_ref())
             .is_some_and(|storage| storage.contains_key(&B256::from(slot)))
-    }
-
-    /// Converts a [`GenesisAccount`] to an [`AccountInfo`]
-    fn genesis_to_account_info(&self, acc: &GenesisAccount) -> AccountInfo {
-        let GenesisAccount { code, balance, nonce, .. } = acc.clone();
-        let code = code.map(Bytecode::new_raw);
-        AccountInfo::new(
-            balance,
-            nonce.unwrap_or_default(),
-            code.as_ref().map(|code| code.hash_slow()).unwrap_or(KECCAK256_EMPTY),
-            code,
-        )
     }
 }

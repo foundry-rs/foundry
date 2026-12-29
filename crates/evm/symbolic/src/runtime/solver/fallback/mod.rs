@@ -2,59 +2,19 @@
 
 use super::{normalize::ConstraintContext, *};
 
-impl SymBoolExpr {
-    pub(crate) fn contains_hard_arith(&self) -> bool {
-        self.visit_bool(is_hard_arith_node)
-    }
-
-    fn contains_symbolic_hash(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::Hash { .. }))
-    }
-}
-
-impl SymExpr {
-    fn contains_var(&self) -> bool {
-        self.visit_bool(|expr| {
-            matches!(
-                expr.kind(),
-                SymExprKind::Var(_) | SymExprKind::Keccak { .. } | SymExprKind::Hash { .. }
-            )
-        })
-    }
-}
-
-fn is_hard_arith_node(expr: &SymExpr) -> bool {
-    match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::Mul | SymBinOp::MulHigh, left, right) => {
-            left.contains_var() && right.contains_var()
-        }
-        SymExprKind::BinOp(
-            SymBinOp::UDiv | SymBinOp::URem | SymBinOp::SDiv | SymBinOp::SRem,
-            left,
-            right,
-        ) => left.contains_var() || right.contains_var(),
-        SymExprKind::TernOp(_, left, right, modulus) => {
-            left.contains_var() || right.contains_var() || modulus.contains_var()
-        }
-        _ => false,
-    }
-}
-
 /// Returns how many variables local hard-arithmetic search assigns when it should run before
 /// asking the solver.
 pub(crate) fn hard_arith_fallback_first_vars(
     cx: &SymCx,
     constraints: &[SymBoolExpr],
 ) -> Option<usize> {
-    if !constraints.iter().any(SymBoolExpr::contains_hard_arith)
-        || constraints.iter().any(SymBoolExpr::contains_symbolic_hash)
-    {
+    if !hard_arith_search_applies(constraints) {
         return None;
     }
 
     let mut vars = SymbolicVars::default();
     for constraint in constraints {
-        collect_bool_fallback_vars(constraint, &mut vars);
+        constraint.collect_eval_vars(&mut vars);
     }
     hard_arith_search_vars(cx, &vars, constraints).map(|vars| vars.len())
 }
@@ -63,54 +23,25 @@ pub(crate) fn hard_arith_fallback_model(
     cx: &SymCx,
     constraints: &[SymBoolExpr],
 ) -> Option<SymbolicModel> {
-    if !constraints.iter().any(SymBoolExpr::contains_hard_arith)
-        || constraints.iter().any(SymBoolExpr::contains_symbolic_hash)
-    {
+    if !hard_arith_search_applies(constraints) {
         return None;
     }
 
     let mut vars = SymbolicVars::default();
-    let mut constants = HashSet::<U256>::default();
     for constraint in constraints {
-        collect_bool_fallback_vars(constraint, &mut vars);
-        collect_bool_constants(constraint, &mut constants);
+        constraint.collect_eval_vars(&mut vars);
     }
-    let mut constants = constants.into_iter().collect::<Vec<_>>();
-    constants.sort_unstable();
+    let constants = sorted_constants(constraints);
     let selected = hard_arith_search_vars(cx, &vars, constraints)?;
-    let constraint_vars = constraints
-        .iter()
-        .map(|constraint| {
-            let mut vars = SymbolicVars::default();
-            constraint.collect_vars(&mut vars);
-            vars
-        })
-        .collect::<Vec<_>>();
-    let constraint_visits = constraints.iter().map(support_constraint_visits).collect::<Vec<_>>();
-    let search = |vars: &[Symbol],
-                  max_assignments: usize,
-                  max_check_visits: usize,
-                  max_support_visits: usize| {
-        let candidates = vars
-            .iter()
-            .map(|var| fallback_candidates_for_var(var, constraints, &constants))
-            .collect::<Option<Vec<_>>>()?;
-        let searched_vars = vars.iter().copied().collect::<SymbolicVars>();
-        let mut model = SymbolicModel::default();
-        let mut assignments = 0usize;
-        let mut check_visits = max_check_visits;
-        let mut support_visits = max_support_visits;
-        FallbackSearch {
+    let constraint_costs = constraint_search_costs(constraints);
+    let search = |vars: &[Symbol], max_assignments, max_check_visits, max_support_visits| {
+        search_model(
             constraints,
-            constraint_vars: &constraint_vars,
-            constraint_visits: &constraint_visits,
-            searched_vars: &searched_vars,
+            &constraint_costs,
             vars,
-            candidates: &candidates,
-            max_assignments,
-        }
-        .model(0, &mut model, &mut assignments, &mut check_visits, &mut support_visits)
-        .ok()
+            &constants,
+            (max_assignments, max_check_visits, max_support_visits),
+        )
     };
     if let Some(model) = search(
         &selected,
@@ -208,6 +139,10 @@ pub(super) fn checked_mul_guard_branch_model(
             candidates.push(candidate);
         }
     }
+    if candidates.is_empty() {
+        return None;
+    }
+    let constraint_costs = constraint_search_costs(constraints);
 
     for (zero_operand, expected, guard_is_true) in candidates {
         let assignments = if guard_is_true {
@@ -224,6 +159,7 @@ pub(super) fn checked_mul_guard_branch_model(
                 let mut model = SymbolicModel::default();
                 if !propagate_fallback_support_constraints(
                     constraints,
+                    &constraint_costs,
                     &mut model,
                     &mut remaining_support_visits,
                 ) {
@@ -245,6 +181,7 @@ pub(super) fn checked_mul_guard_branch_model(
                     }
                     if !propagate_fallback_support_constraints(
                         constraints,
+                        &constraint_costs,
                         &mut model,
                         &mut remaining_support_visits,
                     ) {
@@ -257,9 +194,10 @@ pub(super) fn checked_mul_guard_branch_model(
                 }
                 if valid {
                     if eval_vars.iter().all(|var| model.contains_name(*var)) {
+                        let mut evaluator = ModelEvaluator::new();
                         let valid = original_constraints.iter().all(|constraint| {
                             charge_support_constraint(constraint, &mut remaining_support_visits)
-                                && constraint.eval_model(&model).unwrap_or(false)
+                                && evaluator.eval_bool(&model, constraint).unwrap_or(false)
                         });
                         if valid {
                             return Some(model);
@@ -271,6 +209,7 @@ pub(super) fn checked_mul_guard_branch_model(
                     }
                     if complete_fallback_support_model(
                         constraints,
+                        &constraint_costs,
                         &mut model,
                         &mut remaining_support_visits,
                     ) && complete_model_with_zeroes(
@@ -278,9 +217,10 @@ pub(super) fn checked_mul_guard_branch_model(
                         &mut model,
                         &mut remaining_support_visits,
                     ) {
+                        let mut evaluator = ModelEvaluator::new();
                         let valid = original_constraints.iter().all(|constraint| {
                             charge_support_constraint(constraint, &mut remaining_support_visits)
-                                && constraint.eval_model(&model).unwrap_or(false)
+                                && evaluator.eval_bool(&model, constraint).unwrap_or(false)
                         });
                         if valid {
                             return Some(model);
@@ -297,24 +237,18 @@ pub(super) fn checked_mul_guard_branch_model(
 }
 
 fn checked_mul_guard_branch(constraint: &SymBoolExpr) -> Option<(SymExpr, SymExpr, bool)> {
-    match constraint.kind() {
+    let (inner, guard_is_true) = match constraint.kind() {
+        SymBoolExprKind::Not(inner) => (inner, true),
+        _ => (constraint, false),
+    };
+    let (zero_operand, expected) = match inner.kind() {
         SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
             checked_mul_guard_word_comparison(left, right)
-                .map(|(zero_operand, expected)| (zero_operand, expected, false))
         }
-        SymBoolExprKind::Not(inner) => match inner.kind() {
-            SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-                checked_mul_guard_word_comparison(left, right)
-                    .map(|(zero_operand, expected)| (zero_operand, expected, true))
-            }
-            SymBoolExprKind::And(values) => checked_mul_guard_conjunction(values)
-                .map(|(zero_operand, expected)| (zero_operand, expected, true)),
-            _ => None,
-        },
-        SymBoolExprKind::And(values) => checked_mul_guard_conjunction(values)
-            .map(|(zero_operand, expected)| (zero_operand, expected, false)),
+        SymBoolExprKind::And(values) => checked_mul_guard_conjunction(values),
         _ => None,
-    }
+    }?;
+    Some((zero_operand, expected, guard_is_true))
 }
 
 fn checked_mul_guard_word_comparison(
@@ -540,9 +474,7 @@ fn fallback_candidates_for_var(
 
 struct FallbackSearch<'a> {
     constraints: &'a [SymBoolExpr],
-    constraint_vars: &'a [SymbolicVars],
-    /// Support visits charged for one evaluation of each constraint.
-    constraint_visits: &'a [usize],
+    constraint_costs: &'a [ConstraintCost],
     searched_vars: &'a SymbolicVars,
     vars: &'a [Symbol],
     candidates: &'a [Vec<U256>],
@@ -568,15 +500,27 @@ impl FallbackSearch<'_> {
     ) -> Result<SymbolicModel, Option<SymbolicVars>> {
         if index == self.vars.len() {
             let mut completed = model.clone();
-            if complete_fallback_support_model(self.constraints, &mut completed, support_visits) {
+            if complete_fallback_support_model(
+                self.constraints,
+                self.constraint_costs,
+                &mut completed,
+                support_visits,
+            ) {
                 return Ok(completed);
             }
             // Greedy completion can choose one endpoint before seeing a tighter bound. Retry
             // from the search assignment after intersecting all currently evaluable bounds.
             let mut completed = model.clone();
-            if charge_support_visits(support_visits, self.constraint_visits.iter().sum())
-                && seed_bounded_support_vars(self.constraints, &mut completed)
-                && complete_fallback_support_model(self.constraints, &mut completed, support_visits)
+            if charge_support_visits(
+                support_visits,
+                self.constraint_costs.iter().map(|cost| cost.visits).sum(),
+            ) && seed_bounded_support_vars(self.constraints, &mut completed)
+                && complete_fallback_support_model(
+                    self.constraints,
+                    self.constraint_costs,
+                    &mut completed,
+                    support_visits,
+                )
             {
                 return Ok(completed);
             }
@@ -597,8 +541,7 @@ impl FallbackSearch<'_> {
             model.insert(var, *candidate);
             let Ok(failed_vars) = fallback_partial_model_failed_constraint_vars(
                 self.constraints,
-                self.constraint_vars,
-                self.constraint_visits,
+                self.constraint_costs,
                 self.searched_vars,
                 model,
                 check_visits,
@@ -685,13 +628,19 @@ fn seed_bounded_support_vars(constraints: &[SymBoolExpr], model: &mut SymbolicMo
 
 fn complete_fallback_support_model(
     constraints: &[SymBoolExpr],
+    constraint_costs: &[ConstraintCost],
     model: &mut SymbolicModel,
     remaining_support_visits: &mut usize,
 ) -> bool {
+    let mut evaluator = ModelEvaluator::new();
     for _ in 0..constraints.len() {
-        let Some(mut changed) =
-            complete_support_constraints_once(constraints, model, remaining_support_visits)
-        else {
+        let Some(mut changed) = complete_support_constraints_once(
+            constraints,
+            constraint_costs,
+            model,
+            remaining_support_visits,
+            &mut evaluator,
+        ) else {
             return false;
         };
         if changed {
@@ -699,35 +648,44 @@ fn complete_fallback_support_model(
         }
         // Default checked-add bases to zero only after exact/lower-bound completions had a chance
         // to assign a stronger value required by another constraint.
-        for constraint in constraints {
-            if !charge_support_constraint(constraint, remaining_support_visits) {
+        for (constraint, cost) in constraints.iter().zip(constraint_costs) {
+            if !charge_support_visits(remaining_support_visits, cost.visits) {
                 return false;
             }
-            match constraint.eval_model_if_complete(model) {
-                Ok(Some(true)) => {}
-                Ok(Some(false)) | Err(_) => return false,
-                Ok(None) => {
-                    changed |= complete_default_support_constraint(constraint, model);
+            if cost.eval_vars.iter().all(|var| model.contains_name(*var)) {
+                if !evaluator.eval_bool(model, constraint).unwrap_or(false) {
+                    return false;
                 }
+            } else if complete_support_bool(constraint, model, false, true) {
+                evaluator.clear();
+                changed = true;
             }
         }
         if !changed {
             break;
         }
     }
-    constraints.iter().all(|constraint| {
-        charge_support_constraint(constraint, remaining_support_visits)
-            && constraint.eval_model(model).unwrap_or(false)
+    constraints.iter().zip(constraint_costs).all(|(constraint, cost)| {
+        charge_support_visits(remaining_support_visits, cost.visits)
+            && evaluator.eval_bool(model, constraint).unwrap_or(false)
     })
 }
 
 fn propagate_fallback_support_constraints(
     constraints: &[SymBoolExpr],
+    constraint_costs: &[ConstraintCost],
     model: &mut SymbolicModel,
     remaining_support_visits: &mut usize,
 ) -> bool {
+    let mut evaluator = ModelEvaluator::new();
     for _ in 0..constraints.len() {
-        match complete_support_constraints_once(constraints, model, remaining_support_visits) {
+        match complete_support_constraints_once(
+            constraints,
+            constraint_costs,
+            model,
+            remaining_support_visits,
+            &mut evaluator,
+        ) {
             Some(true) => {}
             Some(false) => return true,
             None => return false,
@@ -736,20 +694,25 @@ fn propagate_fallback_support_constraints(
     true
 }
 
-fn complete_support_constraints_once(
-    constraints: &[SymBoolExpr],
+fn complete_support_constraints_once<'a>(
+    constraints: &'a [SymBoolExpr],
+    constraint_costs: &[ConstraintCost],
     model: &mut SymbolicModel,
     remaining_support_visits: &mut usize,
+    evaluator: &mut ModelEvaluator<'a>,
 ) -> Option<bool> {
     let mut changed = false;
-    for constraint in constraints {
-        if !charge_support_constraint(constraint, remaining_support_visits) {
+    for (constraint, cost) in constraints.iter().zip(constraint_costs) {
+        if !charge_support_visits(remaining_support_visits, cost.visits) {
             return None;
         }
-        match constraint.eval_model_if_complete(model) {
-            Ok(Some(true)) => {}
-            Ok(Some(false)) | Err(_) => return None,
-            Ok(None) => changed |= complete_support_bool(constraint, model, false, false),
+        if cost.eval_vars.iter().all(|var| model.contains_name(*var)) {
+            if !evaluator.eval_bool(model, constraint).unwrap_or(false) {
+                return None;
+            }
+        } else if complete_support_bool(constraint, model, false, false) {
+            evaluator.clear();
+            changed = true;
         }
     }
     Some(changed)
@@ -773,13 +736,6 @@ fn charge_support_constraint(
             ControlFlow::Continue(())
         })
         .is_break()
-}
-
-/// Returns the support visits that `charge_support_constraint` charges for `constraint`.
-fn support_constraint_visits(constraint: &SymBoolExpr) -> usize {
-    let mut remaining_support_visits = usize::MAX;
-    charge_support_constraint(constraint, &mut remaining_support_visits);
-    usize::MAX - remaining_support_visits
 }
 
 /// Charges `visits` support visits, exhausting the budget when it cannot cover them.
@@ -811,13 +767,6 @@ fn complete_model_with_zeroes(
     true
 }
 
-fn complete_default_support_constraint(
-    constraint: &SymBoolExpr,
-    model: &mut SymbolicModel,
-) -> bool {
-    complete_support_bool(constraint, model, false, true)
-}
-
 fn complete_support_bool(
     constraint: &SymBoolExpr,
     model: &mut SymbolicModel,
@@ -841,7 +790,7 @@ fn complete_support_bool(
                 return false;
             };
             if defaults_only {
-                complete_default_support_comparison(op, left, right, model)
+                complete_checked_add_guard(op, left, right, model)
             } else {
                 complete_support_comparison(op, left, right, model)
             }
@@ -884,15 +833,6 @@ fn complete_support_comparison(
         return left.assign_model_value(model, target);
     }
     false
-}
-
-fn complete_default_support_comparison(
-    op: SymCmpOp,
-    left: &SymExpr,
-    right: &SymExpr,
-    model: &mut SymbolicModel,
-) -> bool {
-    complete_checked_add_guard(op, left, right, model)
 }
 
 fn complete_checked_sub_guard(
@@ -942,13 +882,9 @@ fn assign_checked_add_base(sum: &SymExpr, base: &SymExpr, model: &mut SymbolicMo
     let SymExprKind::BinOp(SymBinOp::Add, left, right) = sum.kind() else {
         return false;
     };
-    if left == base && right.eval_model_if_complete(model).ok().flatten().is_some() {
-        return base.assign_model_value(model, U256::ZERO);
-    }
-    if right == base && left.eval_model_if_complete(model).ok().flatten().is_some() {
-        return base.assign_model_value(model, U256::ZERO);
-    }
-    false
+    [(left, right), (right, left)].into_iter().any(|(operand, other)| {
+        operand == base && matches!(other.eval_model_if_complete(model), Ok(Some(_)))
+    }) && base.assign_model_value(model, U256::ZERO)
 }
 
 const fn support_target_for_known_left(op: SymCmpOp, value: U256) -> Option<U256> {
@@ -975,37 +911,31 @@ const fn support_target_for_known_right(op: SymCmpOp, value: U256) -> Option<U25
 /// check visit budget cannot cover the next one.
 fn fallback_partial_model_failed_constraint_vars<'a>(
     constraints: &[SymBoolExpr],
-    constraint_vars: &'a [SymbolicVars],
-    constraint_visits: &[usize],
+    constraint_costs: &'a [ConstraintCost],
     searched_vars: &SymbolicVars,
     model: &SymbolicModel,
     remaining_check_visits: &mut usize,
 ) -> Result<Option<&'a SymbolicVars>, ()> {
-    for ((constraint, vars), visits) in
-        constraints.iter().zip(constraint_vars).zip(constraint_visits)
-    {
-        if vars.is_subset(searched_vars) && vars.iter().all(|var| model.contains_name(*var)) {
-            if !charge_support_visits(remaining_check_visits, *visits) {
+    let mut evaluator = ModelEvaluator::new();
+    for (constraint, cost) in constraints.iter().zip(constraint_costs) {
+        if !cost.has_keccak
+            && cost.eval_vars.is_subset(searched_vars)
+            && cost.eval_vars.iter().all(|var| model.contains_name(*var))
+        {
+            if !charge_support_visits(remaining_check_visits, cost.visits) {
                 return Err(());
             }
-            if !constraint.eval_model(model).unwrap_or(false) {
-                return Ok(Some(vars));
+            if !evaluator.eval_bool(model, constraint).unwrap_or(false) {
+                return Ok(Some(&cost.eval_vars));
             }
         }
     }
     Ok(None)
 }
 
-fn collect_bool_fallback_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
-    let _ = expr.visit_exprs::<()>(&mut |expr| {
-        vars.extend(expr.kind().get_eval_var());
-        ControlFlow::Continue(())
-    });
-}
-
 fn collect_bool_hard_arith_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
     let _ = expr.visit_exprs::<()>(&mut |expr| {
-        if is_hard_arith_node(expr) {
+        if expr.kind().is_hard_arith() {
             expr.collect_eval_vars(vars);
         }
         ControlFlow::Continue(())
@@ -1035,10 +965,15 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
         return None;
     }
 
+    let constraint_costs = constraint_search_costs(constraints);
     let mut model = SymbolicModel::default();
     let mut remaining_support_visits = usize::MAX;
-    if complete_fallback_support_model(constraints, &mut model, &mut remaining_support_visits)
-        && model.len() == 1
+    if complete_fallback_support_model(
+        constraints,
+        &constraint_costs,
+        &mut model,
+        &mut remaining_support_visits,
+    ) && model.len() == 1
         && model.contains_key(&var)
     {
         return Some(model);
@@ -1119,7 +1054,7 @@ pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<Symb
 
     let mut vars = SymbolicVars::default();
     for constraint in constraints {
-        collect_bool_fallback_vars(constraint, &mut vars);
+        constraint.collect_eval_vars(&mut vars);
         if vars.len() > FALLBACK_MODEL_MAX_VARS {
             return None;
         }
@@ -1132,41 +1067,93 @@ pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<Symb
     {
         return None;
     }
+    let constants = sorted_constants(constraints);
+    let vars = vars.into_iter().collect::<Vec<_>>();
+    let constraint_costs = constraint_search_costs(constraints);
+    search_model(
+        constraints,
+        &constraint_costs,
+        &vars,
+        &constants,
+        (
+            FALLBACK_MODEL_MAX_ASSIGNMENTS,
+            FALLBACK_MODEL_MAX_CHECK_VISITS,
+            FALLBACK_MODEL_MAX_SUPPORT_VISITS,
+        ),
+    )
+}
+
+/// Returns whether local hard-arithmetic search applies to `constraints`: they have hard
+/// arithmetic and no symbolic hash.
+fn hard_arith_search_applies(constraints: &[SymBoolExpr]) -> bool {
+    constraints.iter().any(SymBoolExpr::contains_hard_arith)
+        && !constraints.iter().any(SymBoolExpr::contains_symbolic_hash)
+}
+
+/// Returns the distinct constants of `constraints` in ascending order.
+fn sorted_constants(constraints: &[SymBoolExpr]) -> Vec<U256> {
     let mut constants = HashSet::<U256>::default();
     for constraint in constraints {
         collect_bool_constants(constraint, &mut constants);
     }
     let mut constants = constants.into_iter().collect::<Vec<_>>();
     constants.sort_unstable();
-    let vars = vars.into_iter().collect::<Vec<_>>();
-    let candidates = vars
-        .iter()
-        .map(|var| fallback_candidates_for_var(var, constraints, &constants))
-        .collect::<Option<Vec<_>>>()?;
-    let searched_vars = vars.iter().copied().collect::<SymbolicVars>();
-    let constraint_vars = constraints
+    constants
+}
+
+struct ConstraintCost {
+    eval_vars: SymbolicVars,
+    /// Defer `Keccak`-bearing constraints to leaf completion rather than re-evaluating and
+    /// charging their byte-extraction DAGs at intermediate search depths.
+    has_keccak: bool,
+    visits: usize,
+}
+
+/// Returns the evaluation variables and support visit cost of each constraint.
+fn constraint_search_costs(constraints: &[SymBoolExpr]) -> Vec<ConstraintCost> {
+    constraints
         .iter()
         .map(|constraint| {
-            let mut vars = SymbolicVars::default();
-            constraint.collect_vars(&mut vars);
-            vars
+            let mut eval_vars = SymbolicVars::default();
+            let mut has_keccak = false;
+            let mut visits = 1usize;
+            let _ = constraint.visit_exprs::<()>(&mut |expr| {
+                visits += 1;
+                if matches!(expr.kind(), SymExprKind::Keccak { .. }) {
+                    has_keccak = true;
+                }
+                eval_vars.extend(expr.kind().get_eval_var());
+                ControlFlow::Continue(())
+            });
+            ConstraintCost { eval_vars, has_keccak, visits }
         })
-        .collect::<Vec<_>>();
-    let constraint_visits = constraints.iter().map(support_constraint_visits).collect::<Vec<_>>();
-    let search = FallbackSearch {
+        .collect()
+}
+
+/// Runs a `FallbackSearch` over `vars` under the assignment, check visit and support visit
+/// budgets.
+fn search_model(
+    constraints: &[SymBoolExpr],
+    constraint_costs: &[ConstraintCost],
+    vars: &[Symbol],
+    constants: &[U256],
+    (max_assignments, mut check_visits, mut support_visits): (usize, usize, usize),
+) -> Option<SymbolicModel> {
+    let candidates = vars
+        .iter()
+        .map(|var| fallback_candidates_for_var(var, constraints, constants))
+        .collect::<Option<Vec<_>>>()?;
+    let searched_vars = vars.iter().copied().collect::<SymbolicVars>();
+    FallbackSearch {
         constraints,
-        constraint_vars: &constraint_vars,
-        constraint_visits: &constraint_visits,
+        constraint_costs,
         searched_vars: &searched_vars,
-        vars: &vars,
+        vars,
         candidates: &candidates,
-        max_assignments: FALLBACK_MODEL_MAX_ASSIGNMENTS,
-    };
-    let mut model = SymbolicModel::default();
-    let mut assignments = 0usize;
-    let mut check_visits = FALLBACK_MODEL_MAX_CHECK_VISITS;
-    let mut support_visits = FALLBACK_MODEL_MAX_SUPPORT_VISITS;
-    search.model(0, &mut model, &mut assignments, &mut check_visits, &mut support_visits).ok()
+        max_assignments,
+    }
+    .model(0, &mut SymbolicModel::default(), &mut 0, &mut check_visits, &mut support_visits)
+    .ok()
 }
 
 fn push_fallback_candidate(candidates: &mut HashSet<U256>, candidate: U256, hints: MaskHints) {

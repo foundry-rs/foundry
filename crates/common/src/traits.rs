@@ -3,6 +3,7 @@
 use alloy_json_abi::Function;
 use alloy_primitives::Bytes;
 use alloy_sol_types::SolError;
+use foundry_compilers::ArtifactId;
 use std::{fmt, path::Path};
 
 /// Test filter.
@@ -12,6 +13,11 @@ pub trait TestFilter: Send + Sync {
 
     /// Returns whether the contract should be included.
     fn matches_contract(&self, contract_name: &str) -> bool;
+
+    /// Matches a compiled contract whose display name may depend on the other artifacts.
+    fn matches_artifact(&self, id: &ArtifactId) -> bool {
+        self.matches_contract(&id.name)
+    }
 
     /// Returns a contract with the given path should be included.
     fn matches_path(&self, path: &Path) -> bool;
@@ -40,11 +46,6 @@ impl<'a> dyn TestFilter + 'a {
     /// Returns `true` if the function kind is runnable and matches the given filter.
     pub fn matches_test_function_kind(&self, func: &Function, kind: TestFunctionKind) -> bool {
         kind.is_any_test() && self.matches_test(&func.signature())
-    }
-
-    /// Returns `true` if the function is a test function that matches the given filter.
-    pub fn matches_test_function(&self, func: &Function) -> bool {
-        self.matches_test_function_kind(func, func.test_function_kind())
     }
 }
 

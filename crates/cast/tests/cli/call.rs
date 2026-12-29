@@ -306,12 +306,7 @@ fn call_eip7702_auth_disclosure_declined(cmd: _) {
     .stdin("n\n")
     .assert_success()
     .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 // Address-based authorizations are signed by the configured signer even when `--from` is set.
@@ -334,12 +329,7 @@ fn call_eip7702_address_auth_with_from_uses_signer(cmd: _) {
     .stdin("n\n")
     .assert_success()
     .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 #[casttest]
@@ -400,10 +390,7 @@ async fn call_eip7702_auth_disclosure_accepted_and_forced(cmd: _) {
 0x000000000000000000000000000000000000000000000000000000000000002a
 
 "#]])
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] "#]]);
+        .stderr_eq(EIP7702_PROMPT);
 
     cmd.cast_fuse()
         .args(args)
@@ -452,10 +439,7 @@ Continue anyway? [y/N] "#]]);
 0x000000000000000000000000000000000000000000000000000000000000002a
 
 "#]])
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] "#]]);
+        .stderr_eq(EIP7702_PROMPT);
 
     cmd.cast_fuse().args(args).arg("--trace").assert_success().stderr_eq(str![""]);
     cmd.cast_fuse()
@@ -507,24 +491,14 @@ fn call_eip7702_auth_disclosure_routing(cmd: _) {
         .arg("--debug-trace-call")
         .stdin("n\n")
         .assert_success()
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+        .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 
     cmd.cast_fuse()
         .args(base_args)
         .args(["--trace", "--access-list"])
         .stdin("n\n")
         .assert_success()
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+        .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 
     cmd.cast_fuse()
         .args(base_args)
@@ -1021,6 +995,38 @@ Warning: Contract code is empty
 0x
 
 "#]]);
+}
+
+// The empty code check must read the code at the block of the call.
+#[casttest]
+async fn cast_call_checks_code_at_call_block(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    let target = "0x00000000000000000000000000000000000000c0";
+
+    // The target has code at block 1, but not at block 0. Runtime: STOP.
+    api.mine_one().await.unwrap();
+    api.anvil_set_code(target.parse().unwrap(), bytes!("0x00")).await.unwrap();
+
+    cmd.args(["call", target, "--block", "0", "--rpc-url", &endpoint])
+        .assert_success()
+        .stdout_eq(str![[r#"
+0x
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: Contract code is empty
+
+"#]]);
+
+    cmd.cast_fuse()
+        .args(["call", target, "--rpc-url", &endpoint])
+        .assert_success()
+        .stdout_eq(str![[r#"
+0x
+
+"#]])
+        .stderr_eq(str![""]);
 }
 
 // tests that cast call properly applies state diff override

@@ -2243,6 +2243,34 @@ LL │         bytes32 strSlice = bytes32(bytes(str));
 warning[unsafe-typecast]: typecast can truncate values
    ╭▸ ROOT/testdata/UnsafeTypecast.sol:LL:CC
    │
+LL │         bytes4(bytes32("longer than four"));
+   │         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   │
+   ├ note: consider disabling this lint if you're certain the cast is safe
+   │       
+   │       // casting to 'bytes4' is safe because [explain why]
+   │       // forge-lint: disable-next-line(unsafe-typecast)
+   │       
+   │       
+   ╰ help: https://getfoundry.sh/forge/linting/unsafe-typecast
+
+warning[unsafe-typecast]: typecast can truncate values
+   ╭▸ ROOT/testdata/UnsafeTypecast.sol:LL:CC
+   │
+LL │         bytes4(bytes(hex"0102030405"));
+   │         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   │
+   ├ note: consider disabling this lint if you're certain the cast is safe
+   │       
+   │       // casting to 'bytes4' is safe because [explain why]
+   │       // forge-lint: disable-next-line(unsafe-typecast)
+   │       
+   │       
+   ╰ help: https://getfoundry.sh/forge/linting/unsafe-typecast
+
+warning[unsafe-typecast]: typecast can truncate values
+   ╭▸ ROOT/testdata/UnsafeTypecast.sol:LL:CC
+   │
 LL │         uint128 aPlusB = uint128(int128(uint128(a)) + b);
    │                          ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    │

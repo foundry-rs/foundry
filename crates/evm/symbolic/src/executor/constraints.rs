@@ -27,7 +27,7 @@ impl SymbolicExecutor {
 
     /// Forks `vm.assume` and `vm.skip` as Forge runs them: the accepted branch continues, and the
     /// rejected branch reverts the cheatcode call, so a caller can catch the revert and the run
-    /// is discarded only when it reaches the test frame.
+    /// is discarded or skipped only when it reaches the top frame.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn branch_assume_cheatcode_if_needed(
         &mut self,
@@ -47,6 +47,7 @@ impl SymbolicExecutor {
         let cond = memory.load_word(&mut self.cx, in_offset + 4)?;
         let cond = cond.nonzero_bool(&mut self.cx);
         let accepted = if skip { cond.not(&mut self.cx) } else { cond };
+        let mut skip_payload = None;
         let revert_data = if !skip {
             SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec())
         } else if state.call_depth == 0 {
@@ -61,6 +62,7 @@ impl SymbolicExecutor {
                 )?;
                 payload.extend_from_slice(reason.as_bytes());
             }
+            skip_payload = Some(payload.clone());
             SymReturnData::from_concrete_bytes(&mut self.cx, payload)
         } else {
             error_string_return_data(&mut self.cx, "vm.skip: `skip` can only be used at test level")
@@ -71,6 +73,7 @@ impl SymbolicExecutor {
                 complete_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
             }
             Some(false) => {
+                state.skip_payloads.extend(skip_payload);
                 revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, revert_data)?;
             }
             None => {
@@ -89,10 +92,12 @@ impl SymbolicExecutor {
                 )?;
                 worklist.push_back(accepted_state);
                 // The rejected branch runs in place: an uncaught revert discards it without a
-                // solver query. A caught one is checked before it calls out or completes.
+                // solver query, and an uncaught skip is checked only when no path succeeds. A
+                // caught one is checked before it calls out or completes.
                 state.constraints.push(accepted.not(&mut self.cx));
                 state.set_corpus_seed_models(rejected_seed_models);
                 state.defer_feasibility_check();
+                state.skip_payloads.extend(skip_payload);
                 revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, revert_data)?;
             }
         }
@@ -111,14 +116,7 @@ impl SymbolicExecutor {
         {
             return Ok(bound);
         }
-        let mut above_max = state.constraints.clone();
-        above_max.push(SymBoolExpr::cmp_word_const(
-            &mut self.cx,
-            SymCmpOp::Ugt,
-            expr,
-            U256::from(max),
-        ));
-        if self.is_sat_with_state(state, &above_max)? {
+        if self.may_exceed(state, expr, max)? {
             return Err(SymbolicError::Unsupported(reason));
         }
 
@@ -126,14 +124,7 @@ impl SymbolicExecutor {
         let mut high = max;
         while low < high {
             let mid = low + (high - low) / 2;
-            let mut above_mid = state.constraints.clone();
-            above_mid.push(SymBoolExpr::cmp_word_const(
-                &mut self.cx,
-                SymCmpOp::Ugt,
-                expr,
-                U256::from(mid),
-            ));
-            if self.is_sat_with_state(state, &above_mid)? {
+            if self.may_exceed(state, expr, mid)? {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -142,27 +133,37 @@ impl SymbolicExecutor {
         Ok(low)
     }
 
-    pub(super) fn assume_expr_at_least(
+    /// Bounds the symbolic `size` of a memory or copy range by the configured calldata limit.
+    pub(super) fn calldata_size_bound(
         &mut self,
-        state: &mut PathState,
+        state: &PathState,
+        size: &SymExpr,
+        reason: &'static str,
+    ) -> Result<usize, SymbolicError> {
+        self.solver_upper_bound_usize(state, size, self.config.max_calldata_bytes as usize, reason)
+    }
+
+    /// Returns whether `expr > bound` is feasible on `state`.
+    fn may_exceed(
+        &mut self,
+        state: &PathState,
         expr: &SymExpr,
-        min: usize,
+        bound: usize,
     ) -> Result<bool, SymbolicError> {
-        let condition =
-            SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Uge, expr, U256::from(min));
-        match condition.as_const() {
-            Some(value) => Ok(value),
-            None => {
-                let mut constraints = state.constraints.clone();
-                constraints.push(condition);
-                if self.is_sat_with_state(state, &constraints)? {
-                    state.constraints = constraints;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-        }
+        let above =
+            SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ugt, expr, U256::from(bound));
+        self.is_sat_with_extra(state, above)
+    }
+
+    /// Returns whether `state`'s constraints and `condition` are satisfiable together.
+    pub(super) fn is_sat_with_extra(
+        &mut self,
+        state: &PathState,
+        condition: SymBoolExpr,
+    ) -> Result<bool, SymbolicError> {
+        let mut constraints = state.constraints.clone();
+        constraints.push(condition);
+        self.is_sat_with_state(state, &constraints)
     }
 
     /// Proves that every feasible value is at least `min` without restricting the path.
@@ -176,14 +177,9 @@ impl SymbolicExecutor {
             return Ok(true);
         }
 
-        let mut below_min = state.constraints.clone();
-        below_min.push(SymBoolExpr::cmp_word_const(
-            &mut self.cx,
-            SymCmpOp::Ult,
-            expr,
-            U256::from(min),
-        ));
-        Ok(!self.is_sat_with_state(state, &below_min)?)
+        let below_min =
+            SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ult, expr, U256::from(min));
+        Ok(!self.is_sat_with_extra(state, below_min)?)
     }
 
     /// Resolves a path-constant word and proves that no alternate value is feasible.
@@ -195,9 +191,7 @@ impl SymbolicExecutor {
         if let Some(value) = state.constrained_word(&mut self.cx, expr) {
             return Ok(Some(value));
         }
-        if !self.symbolic_gas() && expr.contains_gasleft() {
-            return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-        }
+        self.ensure_gas_modeled(expr)?;
 
         let replayable_storage = state.world.replay_storage_symbols();
         let model = self.solver.model_with_replayable_storage(
@@ -207,21 +201,20 @@ impl SymbolicExecutor {
         )?;
         let value = expr.eval_model(&model)?;
         let differs = SymBoolExpr::eq_word_const(&mut self.cx, expr, value).not(&mut self.cx);
-        let mut constraints = state.constraints.clone();
-        constraints.push(differs);
-        if self.is_sat_with_state(state, &constraints)? { Ok(None) } else { Ok(Some(value)) }
+        Ok((!self.is_sat_with_extra(state, differs)?).then_some(value))
     }
 
     /// Returns the account the path constraints fix the address word `expr` to, so a call or
     /// account read through it sees that account. A word whose alias holds state stands for the
     /// account and stays symbolic, as does a word another stateful alias may name, which only the
     /// symbolic read sees; that read is unsupported when the word's own alias would hide the
-    /// account. A cheatcode address still has to be named concretely.
+    /// account. Outside equivalence mode, a cheatcode address still has to be named concretely.
     pub(super) fn fixed_address_word(
         &mut self,
         state: &PathState,
         expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
+        let expr = expr.address_operand(&mut self.cx);
         if expr.as_const().is_some() || state.world.alias_holds_state(&expr) {
             return Ok(expr);
         }
@@ -229,7 +222,9 @@ impl SymbolicExecutor {
         // Only the low 160 bits name the account.
         let address = word_to_address(value);
         let value = address_word(address);
-        if [CHEATCODE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS].contains(&address) {
+        if self.equivalence.is_none()
+            && [CHEATCODE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS].contains(&address)
+        {
             return Ok(expr);
         }
         let names_address = state
@@ -290,8 +285,10 @@ impl SymbolicExecutor {
         ) else {
             return Err(SymbolicError::Unsupported("symbolic vm.bound range"));
         };
-        let order = |a: &U256, b: &U256| {
-            if signed { I256::from_raw(*a).cmp(&I256::from_raw(*b)) } else { a.cmp(b) }
+        let ordered = if signed {
+            I256::from_raw(min_word) < I256::from_raw(max_word)
+        } else {
+            min_word < max_word
         };
 
         // Signed bounds are expressed as `!(x < min) && !(x > max)`.
@@ -312,7 +309,7 @@ impl SymbolicExecutor {
                 [cmp(cx, SymCmpOp::Uge, min_word), cmp(cx, SymCmpOp::Ule, max_word)]
             }
         };
-        let out_of_range = if order(&min_word, &max_word).is_lt() {
+        let out_of_range = if ordered {
             let in_range = range_conditions(&mut self.cx, &value, false);
             SymBoolExpr::and(&mut self.cx, in_range.into()).not(&mut self.cx)
         } else {
@@ -324,7 +321,9 @@ impl SymbolicExecutor {
             out_of_range,
             &out_offset,
             out_size,
-            |this, reverted| this.bound_revert_data(reverted, &value, min_word, max_word, signed),
+            |this, reverted| {
+                Ok(this.bound_revert_data(reverted, &value, min_word, max_word, signed))
+            },
         )? {
             return Ok(Some(StepOutcome::Continue));
         }

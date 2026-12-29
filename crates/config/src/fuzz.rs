@@ -435,7 +435,13 @@ pub struct FuzzCorpusMutationWeights {
     /// If every `mutation_weight_*` key is 0, all of them fall back to their defaults.
     pub mutation_weight_abi: u32,
     /// Relative weight of the coverage-guided mutation that replaces call arguments with operands
-    /// of comparisons seen during execution.
+    /// of comparisons seen during execution, or with argument values solved to flip them.
+    ///
+    /// Values are solved for calls that add coverage, by running the call again once for each
+    /// `uint`, `int` or `address` word of its static arguments, up to 16 words, with that word
+    /// changed by one. A comparison operand that moves by exactly one with the word is then solved
+    /// for it. These extra calls run only with a corpus directory and EVM edge coverage, and in
+    /// invariant tests only on the first worker and not with `call_override`.
     ///
     /// Mutation strategies are picked in proportion to their weights, and `0` disables a strategy.
     /// If every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM

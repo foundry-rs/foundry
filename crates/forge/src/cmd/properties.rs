@@ -269,7 +269,7 @@ struct Failure {
 }
 
 /// A test of one agent that fails on every seed.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct AgentFailure {
     agent: usize,
     #[serde(flatten)]
@@ -633,19 +633,12 @@ impl Campaign<'_> {
         inputs: &AgentInputs,
         fingerprint: &Fingerprint,
     ) -> Result<()> {
-        let failures = sessions
-            .iter()
-            .flat_map(|session| &session.possible_bugs)
-            .map(|failure| AgentFailure {
-                agent: failure.agent,
-                failure: failure.failure.clone(),
-                file: failure.file.clone(),
-            })
-            .collect::<Vec<_>>();
         // A test that fails only because Forge blocked a cheatcode or its inline config is not
         // evidence of a bug.
-        let (blocked, failures) = failures
-            .into_iter()
+        let (blocked, failures) = sessions
+            .iter()
+            .flat_map(|session| &session.possible_bugs)
+            .cloned()
             .partition::<Vec<_>, _>(|failure| BLOCKED.is_match(&failure.failure.reason));
         let (mut possible_bugs, below_quorum) = group_failures(failures)
             .into_iter()
@@ -786,26 +779,20 @@ impl Campaign<'_> {
                 Some(serde_json::json!({ "agent": session.id, "usage": session.usage? }))
             })
             .collect::<Vec<_>>();
-        if let Some(total) = sessions.iter().filter_map(|session| session.usage).reduce(Usage::add)
-        {
-            sh_println!(
-                "agent usage: {} input tokens, {} output tokens, {:.2} USD",
-                total.input_tokens,
-                total.output_tokens,
-                total.cost_usd
-            )?;
-        }
-        if let Some(total) = possible_bugs
+        let agents = sessions.iter().filter_map(|session| session.usage).reduce(Usage::add);
+        let verifiers = possible_bugs
             .iter()
             .filter_map(|group| group.verification.as_ref()?.usage)
-            .reduce(Usage::add)
-        {
-            sh_println!(
-                "verifier usage: {} input tokens, {} output tokens, {:.2} USD",
-                total.input_tokens,
-                total.output_tokens,
-                total.cost_usd
-            )?;
+            .reduce(Usage::add);
+        for (role, total) in [("agent", agents), ("verifier", verifiers)] {
+            if let Some(total) = total {
+                sh_println!(
+                    "{role} usage: {} input tokens, {} output tokens, {:.2} USD",
+                    total.input_tokens,
+                    total.output_tokens,
+                    total.cost_usd
+                )?;
+            }
         }
 
         fs::create_dir_all(&self.cache_root)?;
@@ -1254,22 +1241,14 @@ fn group_failures(failures: Vec<AgentFailure>) -> Vec<BugGroup> {
         .into_values()
         .map(|mut failures| {
             // A failure with a claim leads, then the failures by agent.
-            failures.sort_by(|a, b| {
-                let key = |failure: &AgentFailure| {
-                    (failure.failure.claim.is_none(), failure.agent, failure.failure.test.clone())
-                };
-                key(a).cmp(&key(b))
-            });
+            failures.sort_by_key(|f| (f.failure.claim.is_none(), f.agent, f.failure.test.clone()));
             let agents = failures.iter().map(|failure| failure.agent).collect::<BTreeSet<_>>();
             BugGroup { agents: agents.into_iter().collect(), failures, verification: None }
         })
         .collect::<Vec<_>>();
-    groups.sort_by(|a, b| {
-        let key = |group: &BugGroup| {
-            let lead = &group.failures[0].failure;
-            (lead.claim.is_none(), Reverse(group.agents.len()), lead.test.clone())
-        };
-        key(a).cmp(&key(b))
+    groups.sort_by_key(|group| {
+        let lead = &group.failures[0].failure;
+        (lead.claim.is_none(), Reverse(group.agents.len()), lead.test.clone())
     });
     groups
 }
@@ -1599,8 +1578,8 @@ fn test_results(output: &Output) -> Result<Vec<(RerunFailure, TestStatus, Option
 fn failure_reason(reason: &str, counterexample: Option<&CounterExample>) -> String {
     let Some(counterexample) = counterexample else { return reason.to_string() };
     let calls = match counterexample {
-        CounterExample::Single(call) => vec![call],
-        CounterExample::Sequence(_, calls) => calls.iter().collect(),
+        CounterExample::Single(call) => std::slice::from_ref(call),
+        CounterExample::Sequence(_, calls) => calls.as_slice(),
     };
     let calls = calls.iter().map(|call| call.to_string().trim().to_string()).collect::<Vec<_>>();
     let counterexample = format!("counterexample: {}", calls.join(", "));

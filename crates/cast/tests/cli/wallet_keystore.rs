@@ -791,6 +791,25 @@ fn wallet_vanity_json_nonce_contract_address(cmd: _) {
         );
 }
 
+// tests that `cast wallet vanity` rejects a prefix and suffix that no address can match instead of
+// generating wallets forever
+#[casttest]
+fn wallet_vanity_rejects_conflicting_patterns(cmd: _) {
+    cmd.args([
+        "wallet",
+        "vanity",
+        "--starts-with",
+        "0000000000000000000000",
+        "--ends-with",
+        "ffffffffffffffffffff",
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: no address can start with 0000000000000000000000 and end with ffffffffffffffffffff
+
+"#]]);
+}
+
 // tests that `cast wallet import` creates a keystore for a private key and that `cast wallet
 // decrypt-keystore` can access it
 #[casttest]
@@ -828,6 +847,8 @@ fn wallet_import_and_decrypt(prj: _, cmd: _) {
     let keystore_file = keystore_path.join(account_name);
 
     assert!(keystore_file.exists());
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&keystore_file).unwrap().permissions().mode() & 0o777, 0o600);
 
     // decrypt the keystore file
     let decrypt_output = cmd.cast_fuse().args([
@@ -885,6 +906,10 @@ fn wallet_change_password(prj: _, cmd: _) {
     let keystore_file = keystore_path.join(account_name);
     assert!(keystore_file.exists());
 
+    // keystores from earlier versions can be readable by other users
+    #[cfg(unix)]
+    fs::set_permissions(&keystore_file, fs::Permissions::from_mode(0o644)).unwrap();
+
     // change the password
     cmd.cast_fuse()
         .args([
@@ -904,6 +929,10 @@ Password for keystore `testAccount` was changed successfully. [ADDRESS]
 
 "#]])
         .stderr_eq(str![""]);
+
+    // the rewritten keystore is restricted to its owner
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&keystore_file).unwrap().permissions().mode() & 0o777, 0o600);
 
     // verify the old password no longer works
     cmd.cast_fuse()
@@ -941,7 +970,7 @@ Password for keystore `testAccount` was changed successfully. [ADDRESS]
 // HOME does not override the default keystore directory on Windows.
 #[cfg(not(windows))]
 #[casttest]
-fn wallet_list_turnkey_skips_local_accounts(prj: _, cmd: _) {
+fn wallet_list_remote_signers_skip_local_accounts(prj: _, cmd: _) {
     let keystores = prj.root().join(".foundry/keystores");
     fs::create_dir_all(&keystores).unwrap();
     fs::write(keystores.join("local-account"), "").unwrap();
@@ -976,6 +1005,20 @@ Error: environment variable not found
 "#]],
             )
             .stderr_eq(str![""]);
+    } else {
+        cmd.assert_success().stdout_eq(str![""]).stderr_eq(str![""]);
+    }
+
+    cmd.cast_fuse();
+    cmd.env("HOME", prj.root());
+    cmd.unset_env("AZURE_KEY_VAULT_KEY_IDS");
+    cmd.unset_env("AZURE_KEY_VAULT_KEY_ID");
+    cmd.args(["wallet", "list", "--azure"]);
+    if cfg!(feature = "azure-key-vault") {
+        cmd.assert_failure().stdout_eq(str![""]).stderr_eq(str![[r#"
+Error: environment variable not found
+
+"#]]);
     } else {
         cmd.assert_success().stdout_eq(str![""]).stderr_eq(str![""]);
     }

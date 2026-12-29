@@ -22,6 +22,7 @@ use solar::{
     sema::{Compiler, CompilerRef, Gcx, hir, output::StorageLayoutOutput},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     io,
     ops::ControlFlow,
@@ -64,7 +65,7 @@ pub fn extend_storage_layouts(
         let gcx = compiler.gcx();
         let contracts = contracts_by_source(gcx, root);
         for (id, layout) in &mut layouts {
-            let source = id.source.strip_prefix(root).unwrap_or(&id.source).to_slash_lossy();
+            let source = source_name(root, &id.source);
             // Artifact names may include compiler version and profile suffixes.
             let name = id.name.split('.').next().unwrap();
             let Some(&contract) = contracts.get(&(source.into_owned(), name.to_owned())) else {
@@ -155,8 +156,7 @@ pub fn find_contract(
     path: &Path,
     name: &str,
 ) -> Option<hir::ContractId> {
-    let source = path.strip_prefix(root).unwrap_or(path).to_slash_lossy().into_owned();
-    contracts_by_source(gcx, root).remove(&(source, name.to_owned()))
+    contracts_by_source(gcx, root).remove(&(source_name(root, path).into_owned(), name.to_owned()))
 }
 
 /// The NatSpec tag content that marks a namespace; cheap to search for in source text.
@@ -209,7 +209,12 @@ fn has_annotation(source: &str) -> bool {
     source.contains(ANNOTATION)
 }
 
-/// Maps `(source, name)` to contracts, with sources relative to `root` and slash-separated.
+/// Match solc's project-relative, slash-separated source names.
+fn source_name<'a>(root: &Path, path: &'a Path) -> Cow<'a, str> {
+    path.strip_prefix(root).unwrap_or(path).to_slash_lossy()
+}
+
+/// Maps `(source, name)` to contracts.
 fn contracts_by_source(gcx: Gcx<'_>, root: &Path) -> HashMap<(String, String), hir::ContractId> {
     gcx.hir
         .contract_ids()
@@ -218,8 +223,7 @@ fn contracts_by_source(gcx: Gcx<'_>, root: &Path) -> HashMap<(String, String), h
             let FileName::Real(path) = &gcx.hir.source(contract.source).file.name else {
                 return None;
             };
-            let source = path.strip_prefix(root).unwrap_or(path).to_slash_lossy().into_owned();
-            Some(((source, contract.name.to_string()), id))
+            Some(((source_name(root, path).into_owned(), contract.name.to_string()), id))
         })
         .collect()
 }
@@ -287,13 +291,9 @@ fn struct_namespace(
 ) -> Result<Option<StorageNamespace>> {
     let strukt = gcx.hir.strukt(id);
     let Some(namespace) = storage_namespace(gcx, strukt)? else { return Ok(None) };
-    // Match solc's project-relative source names.
-    let contract_name = match &gcx.hir.source(gcx.hir.contract(contract).source).file.name {
-        FileName::Real(path) => format!(
-            "{}:{}",
-            path.strip_prefix(root).unwrap_or(path).to_slash_lossy(),
-            gcx.hir.contract(contract).name
-        ),
+    let owner = gcx.hir.contract(contract);
+    let contract_name = match &gcx.hir.source(owner.source).file.name {
+        FileName::Real(path) => format!("{}:{}", source_name(root, path), owner.name),
         _ => gcx.contract_fully_qualified_name(contract).to_string(),
     };
     let slot = crate::erc7201(namespace).into();
@@ -385,6 +385,14 @@ impl<'hir> LibraryReferences<'hir> {
         self.visit_usings(self.gcx.hir.source(contract.source).usings);
     }
 
+    fn add_owners(&mut self, resolutions: &[hir::Res]) {
+        for &resolution in resolutions {
+            if let hir::Res::Item(item) = resolution {
+                self.add_owner(item);
+            }
+        }
+    }
+
     /// Records the library that declares `item`, `item` itself if it is a library, or `item` if
     /// it is a free function.
     fn add_owner(&mut self, item: hir::ItemId) {
@@ -433,11 +441,7 @@ impl<'hir> hir::Visit<'hir> for LibraryReferences<'hir> {
 
     fn visit_expr(&mut self, expr: &'hir hir::Expr<'hir>) -> ControlFlow<Self::BreakValue> {
         if let hir::ExprKind::Ident(resolutions) = expr.kind {
-            for resolution in resolutions {
-                if let hir::Res::Item(item) = *resolution {
-                    self.add_owner(item);
-                }
-            }
+            self.add_owners(resolutions);
         } else if let hir::ExprKind::Member(base, member) = expr.kind {
             let mut names = vec![member];
             let mut root = base.peel_parens();
@@ -454,11 +458,7 @@ impl<'hir> hir::Visit<'hir> for LibraryReferences<'hir> {
                         && let Some(targets) = resolutions.last()
                     {
                         // Keep every overload of namespace-qualified free functions.
-                        for target in targets {
-                            if let hir::Res::Item(item) = *target {
-                                self.add_owner(item);
-                            }
-                        }
+                        self.add_owners(targets);
                     }
                 }
             }
@@ -605,12 +605,12 @@ mod tests {
         compiler: &mut Compiler,
         root: &Path,
         path: &Path,
-        name: Option<&str>,
+        name: &str,
     ) -> Result<Vec<StorageNamespace>> {
         compiler.enter_mut(|compiler| {
             lower(compiler)?;
             let gcx = compiler.gcx();
-            let contract = find_contract(gcx, root, path, name.unwrap()).unwrap();
+            let contract = find_contract(gcx, root, path, name).unwrap();
             let namespaces = collect_storage_layouts(gcx, root, contract)?;
             if gcx.sess.dcx.has_errors().is_err() {
                 return Err(solar_error(gcx.sess));
@@ -636,7 +636,7 @@ mod tests {
             &mut parser_at(source, "test.sol"),
             Path::new(""),
             Path::new("test.sol"),
-            Some(contract),
+            contract,
         )
     }
 
@@ -654,7 +654,7 @@ mod tests {
             &mut parser,
             Path::new("/project"),
             Path::new("/project/src/test.sol"),
-            Some("C"),
+            "C",
         )
         .unwrap();
         let namespace = &namespaces[0];
@@ -674,8 +674,7 @@ mod tests {
             "test.sol",
         );
         let mut inspect = || {
-            erc7201_storage_layouts(&mut parser, Path::new(""), Path::new("test.sol"), Some("C"))
-                .unwrap()
+            erc7201_storage_layouts(&mut parser, Path::new(""), Path::new("test.sol"), "C").unwrap()
         };
         assert_eq!(inspect()[0].layout, inspect()[0].layout);
     }
@@ -890,6 +889,22 @@ mod tests {
         assert_eq!(declarations(source, "C"), ["test.sol:C.Own", "test.sol:Util.Valid"]);
     }
 
+    fn standard_json_layout(compiler: &mut Compiler, path: &str, name: &str) -> StorageLayout {
+        let root = Path::new("");
+        let mut layout = StorageLayout::default();
+        compiler.enter_mut(|compiler| {
+            lower(compiler).unwrap();
+            let gcx = compiler.gcx();
+            let contract = find_contract(gcx, root, Path::new(path), name).unwrap();
+            extend_storage_layout(&mut layout, gcx, root, contract).unwrap();
+        });
+        layout
+    }
+
+    fn fields(layout: &StorageLayout) -> Vec<(&str, &str)> {
+        layout.storage.iter().map(|s| (s.label.as_str(), s.contract.as_str())).collect()
+    }
+
     #[test]
     fn namespace_import_alias() {
         for (import, exports, accessor) in [
@@ -923,22 +938,8 @@ mod tests {
                 ),
             ]);
             let mut compiler = parse_standard_json(&sources, &[]).unwrap();
-            let mut layout = StorageLayout::default();
-            compiler
-                .enter_mut(|compiler| {
-                    lower(compiler)?;
-                    let gcx = compiler.gcx();
-                    let contract =
-                        find_contract(gcx, Path::new(""), Path::new("src/C.sol"), "C").unwrap();
-                    extend_storage_layout(&mut layout, gcx, Path::new(""), contract)
-                })
-                .unwrap();
             assert_eq!(
-                layout
-                    .storage
-                    .iter()
-                    .map(|s| (s.label.as_str(), s.contract.as_str()))
-                    .collect::<Vec<_>>(),
+                fields(&standard_json_layout(&mut compiler, "src/C.sol", "C")),
                 [("example.storage.value", "src/Lib.sol:Storage")],
                 "{import}: {exports} {accessor}"
             );
@@ -994,23 +995,8 @@ mod tests {
                     ("C", vec![("example.storage.value", "src/Lib.sol:Storage")]),
                     ("Unused", vec![]),
                 ] {
-                    let mut layout = StorageLayout::default();
-                    compiler
-                        .enter_mut(|compiler| {
-                            lower(compiler)?;
-                            let gcx = compiler.gcx();
-                            let contract =
-                                find_contract(gcx, Path::new(""), Path::new("src/C.sol"), name)
-                                    .unwrap();
-                            extend_storage_layout(&mut layout, gcx, Path::new(""), contract)
-                        })
-                        .unwrap();
                     assert_eq!(
-                        layout
-                            .storage
-                            .iter()
-                            .map(|s| (s.label.as_str(), s.contract.as_str()))
-                            .collect::<Vec<_>>(),
+                        fields(&standard_json_layout(&mut compiler, "src/C.sol", name)),
                         expected,
                         "{name}: {using} {import} {call}"
                     );
@@ -1182,22 +1168,8 @@ mod tests {
         ]);
         let remappings = ["@oz/=lib/oz/".parse::<Remapping>().unwrap()];
         let mut compiler = parse_standard_json(&sources, &remappings).unwrap();
-        let mut layout = StorageLayout::default();
-        compiler
-            .enter_mut(|compiler| {
-                lower(compiler)?;
-                let gcx = compiler.gcx();
-                let contract =
-                    find_contract(gcx, Path::new(""), Path::new("src/Token.sol"), "Token").unwrap();
-                extend_storage_layout(&mut layout, gcx, Path::new(""), contract)
-            })
-            .unwrap();
         assert_eq!(
-            layout
-                .storage
-                .iter()
-                .map(|s| (s.label.as_str(), s.contract.as_str()))
-                .collect::<Vec<_>>(),
+            fields(&standard_json_layout(&mut compiler, "src/Token.sol", "Token")),
             [
                 ("openzeppelin.storage.ERC20.balances", "lib/oz/Base.sol:Base"),
                 ("openzeppelin.storage.ERC20.totalSupply", "lib/oz/Base.sol:Base"),

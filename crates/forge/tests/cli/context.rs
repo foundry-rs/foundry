@@ -1,5 +1,4 @@
 //! Contains tests for checking forge execution context cheatcodes
-use std::process::Command;
 
 const FORGE_TEST_CONTEXT_CONTRACT: &str = r#"
 import "./test.sol";
@@ -79,9 +78,6 @@ fn can_set_forge_test_coverage_context(prj: _, cmd: _) {
 
 #[forgetest]
 fn symbolic_uses_actual_forge_context(prj: _, cmd: _) {
-    if !Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success()) {
-        return;
-    }
     prj.insert_ds_test();
     prj.add_source(
         "ForgeContextTest.t.sol",

@@ -1,5 +1,8 @@
-use crate::receipts::{
-    PendingReceiptError, TxStatus, check_tx_status, check_tx_status_once, format_receipt,
+use crate::{
+    receipts::{
+        PendingReceiptError, TxStatus, check_tx_status, check_tx_status_once, format_receipt,
+    },
+    sequence::PendingHashes,
 };
 use alloy_chains::Chain;
 use alloy_network::{Network, ReceiptResponse};
@@ -14,7 +17,7 @@ use foundry_cli::utils::init_progress;
 use foundry_common::shell;
 use futures::StreamExt;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use std::{fmt::Write, sync::Arc, time::Duration};
 use yansi::Paint;
 
@@ -167,32 +170,22 @@ impl<S> Polling<S> {
     }
 }
 
-/// Cloneable wrapper around [SequenceProgressState].
-#[derive(Debug, Clone)]
-pub struct SequenceProgress {
-    pub inner: Arc<RwLock<SequenceProgressState>>,
-}
-
-impl SequenceProgress {
-    pub fn new<N: Network>(
-        sequence_idx: usize,
-        sequence: &ScriptSequence<N>,
-        multi: MultiProgress,
-    ) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(SequenceProgressState::new(sequence_idx, sequence, multi))),
-        }
-    }
-}
+type SequenceProgress = Arc<Mutex<SequenceProgressState>>;
 
 /// Container for multiple [SequenceProgress] instances keyed by sequence index.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 pub struct ScriptProgress {
-    state: Arc<RwLock<HashMap<usize, SequenceProgress>>>,
+    state: Mutex<HashMap<usize, SequenceProgress>>,
     multi: MultiProgress,
+    timeout: u64,
+    confirmations: u64,
 }
 
 impl ScriptProgress {
+    pub fn new(timeout: u64, confirmations: u64) -> Self {
+        Self { state: Default::default(), multi: Default::default(), timeout, confirmations }
+    }
+
     /// Returns a [SequenceProgress] instance for the given sequence index. If it doesn't exist,
     /// creates one.
     pub fn get_sequence_progress<N: Network>(
@@ -200,38 +193,29 @@ impl ScriptProgress {
         sequence_idx: usize,
         sequence: &ScriptSequence<N>,
     ) -> SequenceProgress {
-        if let Some(progress) = self.state.read().get(&sequence_idx) {
-            return progress.clone();
-        }
-        let progress = SequenceProgress::new(sequence_idx, sequence, self.multi.clone());
-        self.state.write().insert(sequence_idx, progress.clone());
-        progress
+        self.state
+            .lock()
+            .entry(sequence_idx)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(SequenceProgressState::new(
+                    sequence_idx,
+                    sequence,
+                    self.multi.clone(),
+                )))
+            })
+            .clone()
     }
 
-    /// Traverses a set of pending transactions and either finds receipts, or clears
-    /// them from the deployment sequence.
-    ///
-    /// For each `tx_hash`, we check if it has confirmed. If it has
-    /// confirmed, we push the receipt (if successful) or push an error (if
-    /// revert). If the transaction has not confirmed, but can be found in the
-    /// node's mempool, we wait for its receipt to be available. If the transaction
-    /// has not confirmed, and cannot be found in the mempool, we remove it from
-    /// the `deploy_sequence.pending` vector so that it will be rebroadcast in
-    /// later steps, stop polling, and check every remaining hash once. `blocked_hashes`
-    /// cannot be mined until an earlier transaction is replayed, so they are only checked
-    /// once.
-    #[allow(clippy::too_many_arguments)]
+    /// Records receipts and reverts, clearing dropped transactions only when safe to replay.
+    /// Checks blocked hashes and those left after a drop just once: they may depend on a
+    /// transaction that needs to be replayed first.
     pub async fn wait_for_pending<N: Network>(
         &self,
         sequence_idx: usize,
         deployment_sequence: &mut ScriptSequence<N>,
         provider: &RootProvider<N>,
-        timeout: u64,
-        confirmations: u64,
-        submission_hashes: (&[B256], &[B256]),
-        blocked_hashes: &[B256],
+        hashes: PendingHashes,
     ) -> Result<()> {
-        let (durable_hashes, replayable_hashes) = submission_hashes;
         if deployment_sequence.pending.is_empty() {
             return Ok(());
         }
@@ -239,7 +223,7 @@ impl ScriptProgress {
         let count = deployment_sequence.pending.len();
         let seq_progress = self.get_sequence_progress(sequence_idx, deployment_sequence);
 
-        seq_progress.inner.write().set_status("Waiting for pending transactions");
+        seq_progress.lock().set_status("Waiting for pending transactions");
 
         trace!("Checking status of {count} pending transactions");
 
@@ -249,10 +233,9 @@ impl ScriptProgress {
             deployment_sequence.transactions.iter().position(|tx| tx.hash == Some(*hash))
         });
 
-        let futs = pending
-            .iter()
-            .filter(|hash| !blocked_hashes.contains(hash))
-            .map(|&tx| check_tx_status(provider, tx, timeout, confirmations, &self.multi));
+        let futs = pending.iter().filter(|hash| !hashes.blocked.contains(hash)).map(|&tx| {
+            check_tx_status(provider, tx, self.timeout, self.confirmations, &self.multi)
+        });
         let mut polling = Polling::Waiting(futures::stream::iter(futs).buffer_unordered(10));
         let mut polled = Vec::with_capacity(count);
 
@@ -274,7 +257,8 @@ impl ScriptProgress {
                 }
                 Polling::Sweeping(unpolled) => {
                     let Some(tx_hash) = unpolled.pop() else { break };
-                    let Some(status) = check_tx_status_once(provider, tx_hash, confirmations).await
+                    let Some(status) =
+                        check_tx_status_once(provider, tx_hash, self.confirmations).await
                     else {
                         continue;
                     };
@@ -287,7 +271,7 @@ impl ScriptProgress {
                     if err.downcast_ref::<PendingReceiptError>().is_some() {
                         // We've already retried several times with sleep, but the receipt is still
                         // pending
-                        if durable_hashes.contains(&tx_hash) {
+                        if hashes.durable.contains(&tx_hash) {
                             errors.push(format!(
                                 "Durable submission {tx_hash:?} is still pending; refusing to discard its recovery identity"
                             ));
@@ -296,8 +280,7 @@ impl ScriptProgress {
                             deployment_sequence.remove_pending(tx_hash);
                         }
                         seq_progress
-                            .inner
-                            .write()
+                            .lock()
                             .finish_tx_spinner_with_msg(tx_hash, &err.to_string())?;
                     } else {
                         errors.push(format!(
@@ -305,14 +288,11 @@ impl ScriptProgress {
                         ));
                         receipt_error.get_or_insert(err);
                         receipt_failures += 1;
-                        seq_progress.inner.write().finish_tx_spinner(tx_hash);
+                        seq_progress.lock().finish_tx_spinner(tx_hash);
                     }
                 }
                 Ok(TxStatus::Dropped) => {
-                    if replayable_hashes.contains(&tx_hash) {
-                        deployment_sequence.remove_pending(tx_hash);
-                        discarded_transactions = true;
-                    } else if durable_hashes.contains(&tx_hash) {
+                    if !hashes.replayable.contains(&tx_hash) && hashes.durable.contains(&tx_hash) {
                         errors.push(format!(
                             "Durable submission {tx_hash:?} is not currently visible; refusing to discard its recovery identity"
                         ));
@@ -325,7 +305,7 @@ impl ScriptProgress {
                     let msg = format!(
                         "Transaction {tx_hash:?} is not currently visible to the RPC endpoint."
                     );
-                    seq_progress.inner.write().finish_tx_spinner_with_msg(tx_hash, &msg)?;
+                    seq_progress.lock().finish_tx_spinner_with_msg(tx_hash, &msg)?;
 
                     // A later nonce can stay visible indefinitely behind this transaction, so
                     // stop polling and check every remaining hash once instead.
@@ -339,7 +319,7 @@ impl ScriptProgress {
                         &receipt,
                         Some(deployment_sequence),
                     );
-                    seq_progress.inner.write().finish_tx_spinner_with_msg(tx_hash, &msg)?;
+                    seq_progress.lock().finish_tx_spinner_with_msg(tx_hash, &msg)?;
 
                     deployment_sequence.remove_pending(receipt.transaction_hash());
                     deployment_sequence.add_receipt(receipt);
@@ -356,7 +336,7 @@ impl ScriptProgress {
                         &receipt,
                         Some(deployment_sequence),
                     );
-                    seq_progress.inner.write().finish_tx_spinner_with_msg(tx_hash, &msg)?;
+                    seq_progress.lock().finish_tx_spinner_with_msg(tx_hash, &msg)?;
 
                     errors.push(format!("Transaction Failure: {:?}", receipt.transaction_hash()));
                 }

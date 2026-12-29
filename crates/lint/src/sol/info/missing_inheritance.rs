@@ -1,11 +1,8 @@
 use crate::{
     linter::{Lint, ProjectLintEmitter, ProjectLintPass, ProjectSource},
-    sol::{Severity, SolLint, info::MissingInheritance},
+    sol::{Severity, SolLint, analysis::project_source_indices, info::MissingInheritance},
 };
-use solar::{
-    interface::source_map::FileName,
-    sema::hir::{ContractId, ContractKind, FunctionKind, Hir, ItemId},
-};
+use solar::sema::hir::{ContractId, ContractKind, FunctionKind, Hir, ItemId};
 use std::collections::{BTreeSet, HashMap};
 
 declare_forge_lint!(
@@ -23,14 +20,7 @@ impl<'ast> ProjectLintPass<'ast> for MissingInheritance {
         let gcx = ctx.gcx();
 
         // Only user-provided files are analyzed (and emitted against).
-        let input_source_idx: HashMap<_, _> = gcx
-            .hir
-            .sources_enumerated()
-            .filter_map(|(sid, src)| {
-                let FileName::Real(path) = &src.file.name else { return None };
-                Some((sid, sources.iter().position(|s| &s.path == path)?))
-            })
-            .collect();
+        let input_source_idx = project_source_indices(gcx, sources);
         if input_source_idx.is_empty() {
             return;
         }

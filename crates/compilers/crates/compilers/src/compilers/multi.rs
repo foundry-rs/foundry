@@ -215,6 +215,11 @@ pub struct MultiCompilerSettings {
 impl CompilerSettings for MultiCompilerSettings {
     type Restrictions = MultiCompilerRestrictions;
 
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.solc.can_use_cached_outputs(&other.solc)
+            && self.vyper.can_use_cached_outputs(&other.vyper)
+    }
+
     fn can_use_cached(&self, other: &Self) -> bool {
         self.solc.can_use_cached(&other.solc) && self.vyper.can_use_cached(&other.vyper)
     }
@@ -491,14 +496,9 @@ impl SourceParser for MultiCompilerParser {
     ) -> Result<Vec<(PathBuf, crate::resolver::Node<Self::ParsedSource>)>> {
         let mut vyper = Sources::new();
         sources.retain(|path, source| {
-            if let Ok(lang) = guess_lang(path) {
-                match lang {
-                    MultiCompilerLanguage::Solc(_) => {}
-                    MultiCompilerLanguage::Vyper(_) => {
-                        vyper.insert(path.clone(), source.clone());
-                        return false;
-                    }
-                }
+            if let Ok(MultiCompilerLanguage::Vyper(_)) = guess_lang(path) {
+                vyper.insert(path.clone(), source.clone());
+                return false;
             }
             true
         });

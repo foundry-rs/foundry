@@ -86,12 +86,12 @@ reqwest.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 tower.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 # bin
 foundry-cli.workspace = true
 
 clap = { version = "4", features = ["derive", "env", "unicode", "wrap_help"] }
-comfy-table.workspace = true
 itertools.workspace = true
 regex = { workspace = true, default-features = false }
 rpassword = "7"
@@ -132,14 +132,16 @@ base64.workspace = true
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 [features]
-default = ["jemalloc", "asm-keccak", "optimism"]
+default = ["jemalloc", "asm-keccak", "keccak-cache-global", "optimism"]
 asm-keccak = ["alloy-primitives/asm-keccak"]
+keccak-cache-global = ["alloy-primitives/keccak-cache-global"]
 jemalloc = ["foundry-cli/jemalloc"]
 mimalloc = ["foundry-cli/mimalloc"]
 tracy-allocator = ["foundry-cli/tracy-allocator"]
 aws-kms = ["foundry-wallets/aws-kms"]
 gcp-kms = ["foundry-wallets/gcp-kms"]
 turnkey = ["foundry-wallets/turnkey"]
+azure-key-vault = ["foundry-wallets/azure-key-vault"]
 touch-id = ["foundry-wallets/touch-id"]
 monad = [
     "anvil/monad",

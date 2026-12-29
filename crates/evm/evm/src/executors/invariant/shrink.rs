@@ -190,6 +190,12 @@ fn candidate_executor<'a, FEN: FoundryEvmNetwork>(
     Cow::Owned(executor)
 }
 
+/// Returns whether replays that stop at `early_exit` and `deadline` may have been cancelled by now,
+/// so that their results can't be trusted. Without a `deadline` they always run to their end.
+pub fn candidates_cancelled(early_exit: &EarlyExit, deadline: Option<Instant>) -> bool {
+    deadline.is_some() && (early_exit.should_stop() || deadline_passed(deadline))
+}
+
 /// Shared key set for shrinkers that need to skip duplicate concrete replays.
 #[derive(Clone, Debug)]
 pub struct ShrinkCandidateKeys<K> {
@@ -207,6 +213,7 @@ impl<K: Eq + Hash> ShrinkCandidateKeys<K> {
 }
 
 /// Options controlling how `check_sequence` evaluates a candidate call sequence.
+#[derive(Clone, Copy)]
 pub struct CheckSequenceOptions<'a> {
     pub accumulate_warp_roll: bool,
     pub fail_on_revert: bool,
@@ -241,6 +248,43 @@ pub struct CheckSequenceOutcome {
     pub raw_failure: Option<RawFailure>,
     /// Value-independent identity of the failing call, see [`RawCallResult::failure_identity`].
     pub failure_identity: Option<B256>,
+}
+
+impl CheckSequenceOutcome {
+    /// Outcome of a replay that passed after the calls counted in `counters`.
+    const fn passed(counters: &ReplayCounters, replayed_entirely: bool) -> Self {
+        Self {
+            success: true,
+            replayed_entirely,
+            reason: None,
+            calls_count: counters.calls_executed,
+            reverts: counters.reverts,
+            failure_site: None,
+            sequence_assertion_failure: false,
+            sequence_reverter: None,
+            raw_failure: None,
+            failure_identity: None,
+        }
+    }
+
+    /// Outcome of a replay that failed at `site` with `call_result`, whose failure `reason`
+    /// explains.
+    fn failed<FEN: FoundryEvmNetwork>(
+        counters: &ReplayCounters,
+        replayed_entirely: bool,
+        site: CheckSequenceFailureSite,
+        call_result: RawCallResult<FEN>,
+        reason: impl FnOnce(RawCallResult<FEN>) -> Option<String>,
+    ) -> Self {
+        Self {
+            success: false,
+            failure_site: Some(site),
+            raw_failure: call_result.raw_failure(),
+            failure_identity: call_result.failure_identity,
+            reason: reason(call_result),
+            ..Self::passed(counters, replayed_entirely)
+        }
+    }
 }
 
 pub struct ShrunkSequence {
@@ -441,6 +485,21 @@ where
     A: FnMut(),
 {
     let mut shrinker = SequenceShrink::new(calls_len);
+    let mut try_removing = |run: &mut ShrinkRun, shrinker: &mut SequenceShrink, block: &[usize]| {
+        for &idx in block {
+            shrinker.remove(idx);
+        }
+        let decision = run.try_candidate_decision(|| predicate(shrinker, block[0]));
+        if decision.is_some() {
+            on_attempt();
+        }
+        if decision != Some(true) {
+            for &idx in block {
+                shrinker.restore(idx);
+            }
+        }
+        decision == Some(true)
+    };
 
     let mut chunk = if drop_blocks { calls_len / 2 } else { 0 };
     while chunk >= 2 && run.can_try() && !should_stop() {
@@ -450,20 +509,7 @@ where
             if !run.can_try() || should_stop() {
                 break;
             }
-            for &call_idx in block {
-                shrinker.remove(call_idx);
-            }
-            let decision = run.try_candidate_decision(|| predicate(&shrinker, block[0]));
-            if decision.is_some() {
-                on_attempt();
-            }
-            if decision == Some(true) {
-                accepted_block = true;
-            } else {
-                for &call_idx in block {
-                    shrinker.restore(call_idx);
-                }
-            }
+            accepted_block |= try_removing(run, &mut shrinker, block);
         }
         // The first levels cost a few attempts. Once a level has eight or more blocks and none
         // can go, the needed calls are dense and single removals are the cheaper path.
@@ -477,38 +523,14 @@ where
     // Kept calls tried without an accepted removal since the last change.
     let mut unchanged_candidates = 0usize;
 
-    while run.can_try() {
-        if should_stop() {
-            break;
-        }
-        let included_count = shrinker.included_count();
-        if included_count == 0 || unchanged_candidates >= included_count {
-            break;
-        }
-
-        // Already-removed indices have nothing to drop.
-        if !shrinker.contains(call_idx) {
-            call_idx = shrinker.next_index(call_idx);
-            continue;
-        }
-
-        shrinker.remove(call_idx);
-
-        match run.try_candidate_decision(|| predicate(&shrinker, call_idx)) {
-            Some(true) => {
-                on_attempt();
+    while run.can_try() && !should_stop() && unchanged_candidates < shrinker.included_count() {
+        if shrinker.contains(call_idx) {
+            if try_removing(run, &mut shrinker, &[call_idx]) {
                 unchanged_candidates = 0;
                 if shrinker.included_count() == 1 {
                     break;
                 }
-            }
-            Some(false) => {
-                on_attempt();
-                shrinker.restore(call_idx);
-                unchanged_candidates += 1;
-            }
-            None => {
-                shrinker.restore(call_idx);
+            } else {
                 unchanged_candidates += 1;
             }
         }
@@ -548,9 +570,8 @@ where
         |shrinker, first_removed| {
             progress.update(calls, shrinker, accumulate_warp_roll);
             let decision = predicate(shrinker, first_removed);
-            // The deadline can cancel a candidate's execution, so a decision made after it is not
-            // trusted: the candidate is discarded and the last confirmed sequence stays.
-            if deadline_passed(deadline) {
+            // A cancelled candidate is discarded, and the last confirmed sequence stays.
+            if candidates_cancelled(early_exit, deadline) {
                 return None;
             }
             match decision {
@@ -596,8 +617,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
     // Special case test: the invariant is *unsatisfiable* - it took 0 calls to
     // break the invariant -- consider emitting a warning.
     let (_, success) = call_invariant_function(&candidates, target_address, calldata.clone())?;
-    // A deadline that passed during the check may have cancelled it.
-    if deadline_passed(deadline) {
+    if candidates_cancelled(early_exit, deadline) {
         return Ok(unshrunk());
     }
     if !success {
@@ -605,6 +625,13 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
     }
 
     let accumulate_warp_roll = config.has_delay();
+    let options = CheckSequenceOptions {
+        accumulate_warp_roll,
+        fail_on_revert: config.fail_on_revert,
+        expect_assertion_failure,
+        call_after_invariant: invariant_contract.call_after_invariant,
+        rd,
+    };
     let mut sequence = Vec::with_capacity(calls.len());
     let mut last_result = None;
     let mut last_result_matches_shrinker = true;
@@ -612,13 +639,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
         &candidates,
         calls,
         CheckSequencePolicy {
-            options: CheckSequenceOptions {
-                accumulate_warp_roll,
-                fail_on_revert: config.fail_on_revert,
-                expect_assertion_failure,
-                call_after_invariant: invariant_contract.call_after_invariant,
-                rd,
-            },
+            options,
             test_address: target_address,
             calldata: calldata.clone(),
             identify: None,
@@ -639,17 +660,13 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
         |shrinker, first_removed| {
             sequence.clear();
             sequence.extend(shrinker.current());
-            let result = match replay.check(&sequence, first_removed) {
-                Ok(result) => result,
-                Err(err) => {
-                    last_result_matches_shrinker = false;
-                    return Err(err);
-                }
-            };
-            // Bug still present iff the invariant predicate did not pass. A result after the
-            // deadline may come from a cancelled replay, and `run_shrink_loop` discards it.
+            let result = replay.check(&sequence, first_removed).inspect_err(|_| {
+                last_result_matches_shrinker = false;
+            })?;
+            // Bug still present iff the invariant predicate did not pass. `run_shrink_loop`
+            // discards the result of a cancelled replay.
             let bug_still_present = !result.success;
-            if bug_still_present && !deadline_passed(deadline) {
+            if bug_still_present && !candidates_cancelled(early_exit, deadline) {
                 last_result = Some(result);
                 last_result_matches_shrinker = true;
             }
@@ -660,7 +677,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
     let shrunk = build_shrunk_sequence(calls, &shrinker, accumulate_warp_roll);
     let result = if last_result_matches_shrinker {
         last_result
-    } else if deadline_passed(deadline) {
+    } else if candidates_cancelled(early_exit, deadline) {
         None
     } else {
         match check_sequence(
@@ -669,13 +686,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
             &(0..shrunk.len()).collect::<Vec<_>>(),
             target_address,
             calldata,
-            CheckSequenceOptions {
-                accumulate_warp_roll: false,
-                fail_on_revert: config.fail_on_revert,
-                expect_assertion_failure,
-                call_after_invariant: invariant_contract.call_after_invariant,
-                rd,
-            },
+            CheckSequenceOptions { accumulate_warp_roll: false, ..options },
         ) {
             Ok(result) => Some(result),
             Err(err) => {
@@ -1058,58 +1069,28 @@ impl<FEN: FoundryEvmNetwork> ReplayPolicy<FEN> for CheckSequencePolicy<'_> {
             counters.reverts += 1;
         }
         if did_fail_on_assert(&call_result, &call_result.state_changeset) {
-            let call = &calls[idx];
-            let target = call.call_details.target;
-            let selector = selector_from_calldata(&call.call_details.calldata);
-            let fingerprint =
-                handler_edge_fingerprint(snapshot_edge_fingerprint(&call_result), target, selector);
-            let sequence_reverter = call_result.reverter.or(Some(target));
-            let site = CheckSequenceFailureSite::SequenceCall { target, selector, fingerprint };
-            let (raw_failure, failure_identity) =
-                (call_result.raw_failure(), call_result.failure_identity);
+            let target = calls[idx].call_details.target;
+            let site = sequence_call_site(target, &calls[idx], &call_result);
             return Some(CheckSequenceOutcome {
-                success: false,
-                replayed_entirely: false,
-                reason: assertion_failure_reason(call_result, options.rd),
-                calls_count: counters.calls_executed,
-                reverts: counters.reverts,
-                failure_site: Some(site),
                 sequence_assertion_failure: true,
-                sequence_reverter,
-                raw_failure,
-                failure_identity,
+                sequence_reverter: call_result.reverter.or(Some(target)),
+                ..CheckSequenceOutcome::failed(counters, false, site, call_result, |call_result| {
+                    assertion_failure_reason(call_result, options.rd)
+                })
             });
         }
         if call_result.reverted && options.fail_on_revert {
             if options.expect_assertion_failure {
-                return Some(CheckSequenceOutcome {
-                    success: true,
-                    replayed_entirely: false,
-                    reason: None,
-                    calls_count: counters.calls_executed,
-                    reverts: counters.reverts,
-                    failure_site: None,
-                    sequence_assertion_failure: false,
-                    sequence_reverter: None,
-                    raw_failure: None,
-                    failure_identity: None,
-                });
+                return Some(CheckSequenceOutcome::passed(counters, false));
             }
             let site = sequence_call_failure_site(&calls[idx], &call_result);
-            let (raw_failure, failure_identity) =
-                (call_result.raw_failure(), call_result.failure_identity);
-            return Some(CheckSequenceOutcome {
-                success: false,
-                replayed_entirely: false,
-                reason: call_failure_reason(call_result, options.rd),
-                calls_count: counters.calls_executed,
-                reverts: counters.reverts,
-                failure_site: Some(site),
-                sequence_assertion_failure: false,
-                sequence_reverter: None,
-                raw_failure,
-                failure_identity,
-            });
+            return Some(CheckSequenceOutcome::failed(
+                counters,
+                false,
+                site,
+                call_result,
+                |call_result| call_failure_reason(call_result, options.rd),
+            ));
         }
         None
     }
@@ -1152,19 +1133,6 @@ fn finish_sequence_check<FEN: FoundryEvmNetwork>(
     options: &CheckSequenceOptions<'_>,
     counters: &ReplayCounters,
 ) -> eyre::Result<CheckSequenceOutcome> {
-    let outcome =
-        |success, reason, failure_site, raw_failure, failure_identity| CheckSequenceOutcome {
-            success,
-            replayed_entirely: true,
-            reason,
-            calls_count: counters.calls_executed,
-            reverts: counters.reverts,
-            failure_site,
-            sequence_assertion_failure: false,
-            sequence_reverter: None,
-            raw_failure,
-            failure_identity,
-        };
     let handle_terminal_failure =
         |call_result: RawCallResult<FEN>, site_kind: TerminalFailureSite| {
             let should_ignore_failure = options.expect_assertion_failure
@@ -1172,32 +1140,28 @@ fn finish_sequence_check<FEN: FoundryEvmNetwork>(
                 && !did_fail_on_assert(&call_result, &call_result.state_changeset);
 
             if should_ignore_failure {
-                return outcome(true, None, None, None, None);
+                return CheckSequenceOutcome::passed(counters, true);
             }
 
             let site = terminal_failure_site(site_kind, test_address, &calldata, &call_result);
-            let (raw_failure, failure_identity) =
-                (call_result.raw_failure(), call_result.failure_identity);
-            // Terminal calls follow the live rule: a revert after a caught assertion wins.
-            let reason = call_failure_reason(call_result, options.rd).or_else(|| {
-                options.expect_assertion_failure.then(|| "assertion failed".to_string())
-            });
-
-            outcome(false, reason, Some(site), raw_failure, failure_identity)
+            CheckSequenceOutcome::failed(counters, true, site, call_result, |call_result| {
+                // Terminal calls follow the live rule: a revert after a caught assertion wins.
+                call_failure_reason(call_result, options.rd).or_else(|| {
+                    options.expect_assertion_failure.then(|| "assertion failed".to_string())
+                })
+            })
         };
 
-    let (invariant_result, mut success) =
+    let (invariant_result, success) =
         call_invariant_function(executor, test_address, calldata.clone())?;
     if !success {
         return Ok(handle_terminal_failure(invariant_result, TerminalFailureSite::Invariant));
     }
 
-    // Check after invariant result if invariant is success and `afterInvariant` function is
-    // declared.
-    if success && options.call_after_invariant {
-        let (after_invariant_result, after_invariant_success) =
+    // Check the `afterInvariant` function if it is declared.
+    if options.call_after_invariant {
+        let (after_invariant_result, success) =
             call_after_invariant_function(executor, test_address)?;
-        success = after_invariant_success;
         if !success {
             return Ok(handle_terminal_failure(
                 after_invariant_result,
@@ -1206,7 +1170,7 @@ fn finish_sequence_check<FEN: FoundryEvmNetwork>(
         }
     }
 
-    Ok(outcome(success, None, None, None, None))
+    Ok(CheckSequenceOutcome::passed(counters, true))
 }
 
 #[derive(Clone, Copy)]
@@ -1220,6 +1184,15 @@ pub(super) fn sequence_call_failure_site<FEN: FoundryEvmNetwork>(
     call_result: &RawCallResult<FEN>,
 ) -> CheckSequenceFailureSite {
     let target = call_result.reverter.unwrap_or(call.call_details.target);
+    sequence_call_site(target, call, call_result)
+}
+
+/// Failure site of the sequence `call`, attributed to `target`.
+fn sequence_call_site<FEN: FoundryEvmNetwork>(
+    target: Address,
+    call: &BasicTxDetails,
+    call_result: &RawCallResult<FEN>,
+) -> CheckSequenceFailureSite {
     let selector = selector_from_calldata(&call.call_details.calldata);
     let fingerprint =
         handler_edge_fingerprint(snapshot_edge_fingerprint(call_result), target, selector);
@@ -1316,8 +1289,7 @@ pub(crate) fn shrink_sequence_value<FEN: FoundryEvmNetwork>(
         config.fail_on_revert,
         targets,
     );
-    // A deadline that passed during the check may have cancelled it.
-    if deadline_passed(deadline) {
+    if candidates_cancelled(early_exit, deadline) {
         return Ok((calls.to_vec(), target_value));
     }
     if empty_value? == Some(target_value) {
@@ -1356,8 +1328,8 @@ pub(crate) fn shrink_sequence_value<FEN: FoundryEvmNetwork>(
                 config.fail_on_revert,
                 targets,
             );
-            // A replay after the deadline may have been cancelled, so it is discarded.
-            if deadline_passed(deadline) {
+            // A cancelled replay is discarded.
+            if candidates_cancelled(early_exit, deadline) {
                 return None;
             }
             match value {
@@ -1479,6 +1451,9 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
         calls,
         HandlerReplayPolicy { accumulate_warp_roll, rd: None },
     );
+    let same_failure = |outcome: HandlerReplayOutcome| {
+        outcome.anchor_asserted && outcome.anchor_fingerprint == expected_fingerprint
+    };
     let shrinker = run_shrink_loop(
         config,
         calls,
@@ -1490,8 +1465,7 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
         |shrinker, first_removed| {
             sequence.clear();
             sequence.extend(shrinker.current());
-            let outcome = replay.check(&sequence, first_removed)?;
-            Ok(outcome.anchor_asserted && outcome.anchor_fingerprint == expected_fingerprint)
+            replay.check(&sequence, first_removed).map(same_failure)
         },
     );
 
@@ -1499,39 +1473,27 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
         return Ok(calls.to_vec());
     }
     let shrunk = build_shrunk_sequence(calls, &shrinker, accumulate_warp_roll);
-    // Every removal the shrinker kept was confirmed before the deadline, so once it passed the
-    // shrunk sequence is kept without starting the verifying replay, which would not be cancelled
-    // before its first poll.
-    if deadline_passed(deadline) {
+    // The early exit cancels these replays even without a deadline. Every removal the shrinker
+    // kept was confirmed before, so the shrunk sequence is then kept without starting the
+    // verifying replay, which would not be cancelled before its first poll.
+    let cancelled = || early_exit.should_stop() || deadline_passed(deadline);
+    if cancelled() {
         return Ok(shrunk);
     }
 
-    // Verify shrunk repro; fall back to original on any failure, unless the deadline cancelled the
-    // verification.
+    // Verify shrunk repro; fall back to original on any failure, unless the verification was
+    // cancelled.
     sequence.clear();
     sequence.extend(shrinker.current());
-    let verified = handler_sequence_still_triggers_bug(
+    let verified = replay_handler_failure_sequence(
         candidates.as_ref().clone(),
         calls,
         &sequence,
         accumulate_warp_roll,
-        expected_fingerprint,
+        None,
     )
-    .unwrap_or(false);
-    if verified || deadline_passed(deadline) { Ok(shrunk) } else { Ok(calls.to_vec()) }
-}
-
-/// Shrink predicate: anchor asserts on the same path as the originally recorded bug.
-fn handler_sequence_still_triggers_bug<FEN: FoundryEvmNetwork>(
-    executor: Executor<FEN>,
-    calls: &[BasicTxDetails],
-    sequence: &[usize],
-    accumulate_warp_roll: bool,
-    expected_fingerprint: B256,
-) -> eyre::Result<bool> {
-    let outcome =
-        replay_handler_failure_sequence(executor, calls, sequence, accumulate_warp_roll, None)?;
-    Ok(outcome.anchor_asserted && outcome.anchor_fingerprint == expected_fingerprint)
+    .is_ok_and(same_failure);
+    if verified || cancelled() { Ok(shrunk) } else { Ok(calls.to_vec()) }
 }
 
 /// Executes a call sequence and returns the optimization value (int256) from the invariant
@@ -1640,13 +1602,17 @@ fn handlers_succeeded<FEN: FoundryEvmNetwork>(
 mod tests {
     use super::*;
     use crate::executors::ExecutorBuilder;
+    use alloy_json_abi::JsonAbi;
     use alloy_primitives::hex;
     use alloy_sol_types::{Revert, SolError};
     use evm2::bytecode::Bytecode;
     use foundry_cheatcodes::{CheatsConfig, Vm};
     use foundry_evm_core::{constants::CHEATCODE_ADDRESS, evm::EthEvmNetwork};
     use foundry_evm_fuzz::CallDetails;
-    use std::sync::Arc;
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
 
     fn tx(warp: Option<u64>, roll: Option<u64>) -> BasicTxDetails {
         BasicTxDetails {
@@ -1890,7 +1856,88 @@ mod tests {
     }
 
     #[test]
-    fn handler_shrink_keeps_candidate_confirmed_before_deadline() {
+    fn shrink_discards_checks_cancelled_by_early_exit() {
+        let mut executor = crate::executors::test_executor(
+            ExecutorBuilder::<EthEvmNetwork>::default().gas_limit(1 << 24),
+            Default::default(),
+        );
+        // JUMPDEST; PUSH1 0; JUMP loops until the early exit.
+        let looping = Address::repeat_byte(0x11);
+        executor
+            .set_code(looping, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])))
+            .unwrap();
+        // Empty calldata sets slot zero. Otherwise the call succeeds unless slot zero is set, in
+        // which case it calls `looping` and reverts.
+        let test_address = Address::repeat_byte(0x22);
+        let mut code = hex!("3660095760015f55005b5f54601057005b5f5f5f5f5f73").to_vec();
+        code.extend_from_slice(looping.as_slice());
+        code.extend_from_slice(&hex!("5af15f5ffd"));
+        executor.set_code(test_address, Bytecode::new_raw(code.into())).unwrap();
+        let mut call = tx(None, None);
+        call.call_details.target = test_address;
+        let calls = [call.clone(), call];
+
+        let invariant = Function::parse("invariant()").unwrap();
+        let abi = JsonAbi::new();
+        let invariant_contract =
+            InvariantContract::new(test_address, "test", vec![(&invariant, false)], 0, false, &abi);
+        let config = InvariantConfig::default();
+        let progress = ShrinkProgress::new(&config, None, "test", None, None, false);
+        // The early exit cancels the check without calls if slot zero is already set, and the check
+        // of the first candidate otherwise.
+        for (slot_zero, optimize) in [(1, false), (0, false), (1, true), (0, true)] {
+            executor.set_storage_slot(test_address, U256::ZERO, U256::from(slot_zero)).unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            executor.inspector_mut().set_early_exit_test_gate(entered_tx, release_rx, 0);
+            let early_exit = EarlyExit::new(false);
+            let interrupt = early_exit.clone();
+            let handle = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                interrupt.record_ctrl_c();
+                release_tx.send(()).unwrap();
+            });
+            let deadline = Some(Instant::now() + Duration::from_secs(60));
+            let shrunk = if optimize {
+                let (shrunk, value) = shrink_sequence_value(
+                    &config,
+                    &invariant_contract,
+                    &invariant,
+                    &calls,
+                    &executor,
+                    I256::ONE,
+                    &[],
+                    &progress,
+                    &early_exit,
+                    deadline,
+                )
+                .unwrap();
+                assert_eq!(value, I256::ONE);
+                shrunk
+            } else {
+                let shrunk = shrink_sequence(
+                    &config,
+                    &invariant_contract,
+                    &invariant,
+                    &calls,
+                    false,
+                    &executor,
+                    None,
+                    &progress,
+                    &early_exit,
+                    deadline,
+                )
+                .unwrap();
+                assert!(shrunk.result.is_none());
+                shrunk.calls
+            };
+            handle.join().unwrap();
+            assert_eq!(shrunk, calls);
+        }
+    }
+
+    #[test]
+    fn handler_shrink_keeps_candidate_confirmed_before_cancellation() {
         let mut executor = crate::executors::test_executor(
             ExecutorBuilder::<EthEvmNetwork>::default()
                 .inspectors(|stack| stack.cheatcodes(Arc::new(CheatsConfig::default())))
@@ -1913,7 +1960,7 @@ mod tests {
             call.call_details.calldata = calldata.into();
             call
         };
-        let sleep = std::time::Duration::from_millis(500);
+        let sleep = Duration::from_millis(500);
         let noop = call(vec![]);
         // A call to the cheatcode address itself runs `vm.sleep` before any cancellation poll.
         let mut pause =
@@ -1930,24 +1977,37 @@ mod tests {
             replay_handler_failure_sequence(executor.clone(), &calls, &all, false, None).unwrap();
         assert!(full.anchor_asserted);
 
-        // Dropping the first four calls replays one sleep and is confirmed before the deadline. A
-        // later candidate replays the sleep again and crosses the deadline.
+        // Dropping the first four calls replays one sleep and is confirmed. A later candidate
+        // replays the sleep again, during which the deadline passes or the early exit fires.
         let config = InvariantConfig::default();
         let progress = ShrinkProgress::new(&config, None, "test", None, None, false);
-        let start = Instant::now();
-        let shrunk = shrink_handler_sequence(
-            &config,
-            &calls,
-            full.anchor_fingerprint,
-            &executor,
-            &progress,
-            &EarlyExit::new(false),
-            Some(start + 2 * sleep),
-        )
-        .unwrap();
-        assert_eq!(shrunk, calls[4..]);
-        // A verifying replay after the deadline would sleep again.
-        assert!(start.elapsed() < 2 * sleep + sleep / 2);
+        for timed in [true, false] {
+            let early_exit = EarlyExit::new(false);
+            executor.inspector_mut().set_early_exit(early_exit.clone());
+            let start = Instant::now();
+            let deadline = timed.then(|| start + 2 * sleep);
+            let interrupt = early_exit.clone();
+            let handle = std::thread::spawn(move || {
+                if !timed {
+                    std::thread::sleep(sleep + sleep / 2);
+                    interrupt.record_ctrl_c();
+                }
+            });
+            let shrunk = shrink_handler_sequence(
+                &config,
+                &calls,
+                full.anchor_fingerprint,
+                &executor,
+                &progress,
+                &early_exit,
+                deadline,
+            )
+            .unwrap();
+            handle.join().unwrap();
+            assert_eq!(shrunk, calls[4..]);
+            // A verifying replay after the cancellation would sleep again.
+            assert!(start.elapsed() < 2 * sleep + sleep / 2);
+        }
     }
 
     #[test]

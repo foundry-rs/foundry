@@ -149,7 +149,7 @@ fn ensure_no_explicit_wallet_signer(wallet: &WalletOpts) -> Result<()> {
     Ok(())
 }
 
-trait ExplicitSignerOpts {
+pub(super) trait ExplicitSignerOpts {
     fn has_explicit_signer(&self) -> bool;
 }
 

@@ -117,6 +117,13 @@ where
     assert_eq!(backend.storage(STORE_ADDRESS, U256::ZERO).unwrap(), U256::from(7));
     assert!(!backend.has_cheatcode_access(&caller));
 
+    // A block hash that a cheatcode sets outlives an execution that is not committed.
+    let mut evm = cow.create_evm();
+    let hash = B256::with_last_byte(1);
+    cow.set_blockhash(U256::from(5), hash, &mut evm);
+    cow.park_detached(evm);
+    assert_eq!(cow.create_evm().overlay_db_mut().get_block_hash(&U256::from(5)).unwrap(), hash);
+
     // Allocs are journaled writes of the running transaction.
     let mut evm = backend.create_evm();
     let alloc = Address::with_last_byte(0xA1);

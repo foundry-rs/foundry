@@ -68,6 +68,11 @@ impl<T> StateSnapshots<T> {
     pub fn insert_at(&mut self, state_snapshot: T, id: U256) {
         self.state_snapshots.insert(id, state_snapshot);
     }
+
+    /// Returns the id the next inserted state snapshot gets.
+    pub const fn peek_next_id(&self) -> U256 {
+        self.id
+    }
 }
 
 impl<T> Default for StateSnapshots<T> {

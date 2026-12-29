@@ -41,20 +41,15 @@ impl Cheatcode for getMappingSlotAtCall {
 impl Cheatcode for getMappingKeyAndParentOfCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { target, elementSlot: slot } = self;
-        let mut found = false;
-        let mut key = &B256::ZERO;
-        let mut parent = &B256::ZERO;
-        if let Some(slots) = mapping_slot(state, target) {
-            if let Some(key2) = slots.keys.get(slot) {
-                found = true;
-                key = key2;
-                parent = &slots.parent_slots[slot];
-            } else if let Some((key2, parent2)) = slots.seen_sha3.get(slot) {
-                found = true;
-                key = key2;
-                parent = parent2;
-            }
-        }
+        let (found, key, parent) = mapping_slot(state, target)
+            .and_then(|slots| {
+                slots
+                    .keys
+                    .get(slot)
+                    .map(|key| (key, &slots.parent_slots[slot]))
+                    .or_else(|| slots.seen_sha3.get(slot).map(|(key, parent)| (key, parent)))
+            })
+            .map_or((false, &B256::ZERO, &B256::ZERO), |(key, parent)| (true, key, parent));
         Ok((found, key, parent).abi_encode_params())
     }
 }

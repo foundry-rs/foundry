@@ -4,6 +4,7 @@ use super::{
     service::{SafeServiceOpts, SafeTransaction},
     transaction::SafeSendOpts,
 };
+use crate::tx::poll_interval_parser;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types::Log;
 use alloy_sol_types::{SolCall, SolEvent};
@@ -30,7 +31,7 @@ pub struct ExecuteArgs {
     timeout: Option<u64>,
 
     /// Polling interval for the execution receipt, in seconds.
-    #[arg(long, env = "ETH_POLL_INTERVAL")]
+    #[arg(long, env = "ETH_POLL_INTERVAL", value_parser = poll_interval_parser())]
     poll_interval: Option<u64>,
 
     #[command(flatten)]

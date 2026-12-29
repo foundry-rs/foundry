@@ -1,10 +1,11 @@
 use super::watch::WatchArgs;
 use crate::Lockfile;
+use alloy_primitives::{B256, Keccak256};
 use clap::Parser;
 use eyre::Result;
 use forge_lint::{
     linter::Linter,
-    sol::{DeniedLintDiagnostics, SolidityLinter},
+    sol::{DeniedLintDiagnostics, LintCapture, SolidityLinter, lint_policy_path},
 };
 use foundry_cli::{
     opts::{BuildOpts, configure_pcx_from_solc, get_solar_sources_from_compile_output},
@@ -18,7 +19,7 @@ use foundry_common::{
 use foundry_compilers::{
     CompilationError, FileFilter, Project, ProjectCompileOutput,
     compilers::{Language, multi::MultiCompilerLanguage},
-    solc::SolcLanguage,
+    solc::{SolcLanguage, SolcVersionedInput},
     utils::source_files_iter,
 };
 use foundry_config::{
@@ -30,14 +31,16 @@ use foundry_config::{
     },
     filter::{expand_globs, is_ignored_path},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use solar::{
-    interface::{Session, config::CompileOpts},
+    interface::{Session, SourceMap, config::CompileOpts, source_map::FileName},
     sema::Compiler,
 };
 use soldeer_core::install::DependencyStatus;
 use std::{
+    collections::HashSet,
     fmt::Write,
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -255,8 +258,24 @@ impl BuildArgs {
             if input_files.len() > 1 {
                 opts.threads = opts.threads().get().min(input_files.len()).into();
             }
+            let cache = LintCache::new(config, &input_files, &solar_sources, format_json);
+            // `--force` relints even when cleaning failed to remove the stored result.
+            if !config.force
+                && let Some(cache) = &cache
+                && let Some(result) = cache.replay()
+            {
+                return result;
+            }
+            let linter = linter.with_capture(cache.as_ref().map(LintCache::capture));
+
             let mut compiler =
                 Compiler::new(Session::builder().opts(opts).with_stderr_emitter().build());
+            if let Some(cache) = &cache {
+                let sess = compiler.sess();
+                sess.dcx.set_emitter(Box::new(
+                    cache.capture().human_emitter().source_map(Some(sess.clone_source_map())),
+                ));
+            }
 
             // Load the solar-compatible sources to the pcx before linting
             compiler.enter_mut(|compiler| {
@@ -266,7 +285,11 @@ impl BuildArgs {
                 pcx.parse();
             });
 
-            linter.lint(&input_files, config.deny, &mut compiler)?;
+            let result = linter.lint(&input_files, config.deny, &mut compiler);
+            if let Some(cache) = &cache {
+                cache.store(&compiler.sess().clone_source_map(), &result);
+            }
+            result?;
         }
 
         Ok(())
@@ -422,5 +445,138 @@ impl Provider for BuildArgs {
         }
 
         Ok(Map::from([(Config::selected_profile(), dict)]))
+    }
+}
+
+/// Stored output of a lint-on-build run.
+#[derive(Serialize, Deserialize)]
+struct LintCacheEntry {
+    key: B256,
+    output: String,
+    denied: Option<String>,
+}
+
+/// Replays the last lint-on-build run while all of its inputs are unchanged.
+///
+/// Several lints analyze the whole project (inheritance, internal call graphs), so a result is
+/// only reused when the entire source set, the project paths, the lint configuration and the
+/// binary are unchanged. A new lint input, such as an environment variable or a CLI flag, must be
+/// added to the key in [`Self::new`].
+struct LintCache {
+    path: PathBuf,
+    key: B256,
+    /// Sources whose contents are part of the key.
+    sources: HashSet<PathBuf>,
+    capture: LintCapture,
+}
+
+impl LintCache {
+    /// Returns the cache for this run's inputs, or `None` when caching is off.
+    fn new(
+        config: &Config,
+        input_files: &[PathBuf],
+        solar_sources: &SolcVersionedInput,
+        format_json: bool,
+    ) -> Option<Self> {
+        if !config.cache || std::env::var_os("FOUNDRY_LINT_UI_TESTING").is_some() {
+            return None;
+        }
+        // Development builds can share a version string, so the binary is part of the key too.
+        // Its path tells apart builds whose modification times are pinned, such as in Nix.
+        let exe_path = std::env::current_exe().ok()?;
+        let exe_path = foundry_common::fs::canonicalize_path(&exe_path).unwrap_or(exe_path);
+        let exe = std::fs::metadata(&exe_path).ok()?;
+        let mut hasher = Keccak256::new();
+        let mut hash = |part: &str| {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        };
+        hash(foundry_common::version::SHORT_VERSION);
+        hash(&exe_path.to_string_lossy());
+        hash(&format!("{} {:?}", exe.len(), exe.modified().ok()));
+        hash(&format!("{:?}", std::env::current_dir().ok()));
+        hash(&format!("{:?} {format_json}", LintCapture::stderr_color()));
+        // On Windows, canonicalization only switches existing paths to `/` separators, so the
+        // cache directory created by the first run would otherwise change the key.
+        let mut project_paths = config.project_paths::<SolcLanguage>();
+        project_paths.slash_paths();
+        hash(&format!("{project_paths:?}"));
+        hash(&format!("{:?} {:?}", config.lint, config.deny));
+        hash(&format!("{:?}", solar_sources.cli_settings));
+        hash(&format!("{input_files:?}"));
+        // A retargeted directory symlink can change whether an input gets the test or script
+        // rules.
+        let path_config = config.project_paths();
+        for path in input_files {
+            hash(&format!("{:?}", lint_policy_path(&path_config, path)));
+        }
+        let mut sources = HashSet::new();
+        for (path, source) in &solar_sources.input.sources {
+            hash(&path.to_string_lossy());
+            hash(&source.content);
+            sources.insert(path.clone());
+        }
+        Some(Self {
+            path: config.lint_cache_path(),
+            key: hasher.finalize(),
+            sources,
+            capture: LintCapture::default(),
+        })
+    }
+
+    /// The capture the linter must write into for [`Self::store`] to save the run.
+    fn capture(&self) -> LintCapture {
+        self.capture.clone()
+    }
+
+    /// Prints the stored run and returns its result, or `None` when no run with this key is
+    /// stored.
+    fn replay(&self) -> Option<Result<()>> {
+        let entry = foundry_common::fs::read_json_file::<LintCacheEntry>(&self.path).ok()?;
+        if entry.key != self.key {
+            return None;
+        }
+        // Write the bytes the emitter wrote, bypassing the shell's own color handling.
+        let mut stderr = std::io::stderr().lock();
+        std::io::Write::write_all(&mut stderr, entry.output.as_bytes()).ok()?;
+        Some(match entry.denied {
+            Some(denied) => Err(DeniedLintDiagnostics::new(denied).into()),
+            None => Ok(()),
+        })
+    }
+
+    /// Stores a finished run. Runs that failed for other reasons than denied lints are not stored.
+    fn store(&self, source_map: &SourceMap, result: &Result<()>) {
+        let denied = match result {
+            Ok(()) => None,
+            Err(err) => match err.downcast_ref::<DeniedLintDiagnostics>() {
+                Some(denied) => Some(denied.to_string()),
+                None => return,
+            },
+        };
+        // Solar resolves some imports from disk. Those files are not part of the key, and a new
+        // file on another search path could change how they resolve, so such runs are not stored.
+        if source_map
+            .files()
+            .iter()
+            .any(|file| matches!(&file.name, FileName::Real(path) if !self.sources.contains(path)))
+        {
+            return;
+        }
+        let Some(output) = self.capture.output().and_then(|output| String::from_utf8(output).ok())
+        else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&LintCacheEntry { key: self.key, output, denied })
+        else {
+            return;
+        };
+        let Some(parent) = self.path.parent() else { return };
+        let _ = std::fs::create_dir_all(parent);
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent)
+            && tmp.write_all(&bytes).is_ok()
+        {
+            let _ = tmp.persist(&self.path);
+        }
     }
 }

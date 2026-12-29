@@ -1,7 +1,8 @@
-use crate::{ArtifactId, compilers::CompilerContract};
+use crate::{ArtifactId, artifact_output::remove_first_version, compilers::CompilerContract};
 use foundry_compilers_artifacts::{
     CompactContractBytecode, CompactContractRef, FileToContractsMap,
 };
+use foundry_compilers_core::utils::strip_prefix_owned;
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
@@ -83,10 +84,7 @@ where
         contract_path: &Path,
         contract_name: &str,
     ) -> Option<CompactContractRef<'_>> {
-        self.contracts_with_files().find_map(|(path, name, contract)| {
-            (path == contract_path && name == contract_name)
-                .then(|| contract.as_compact_contract_ref())
-        })
+        self.get(contract_path, contract_name)
     }
 
     /// Removes the _first_ contract with the given name from the set
@@ -101,18 +99,10 @@ where
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove_first(&mut self, contract_name: &str) -> Option<C> {
-        self.0.values_mut().find_map(|all_contracts| {
-            let mut contract = None;
-            if let Some((c, mut contracts)) = all_contracts.remove_entry(contract_name) {
-                if !contracts.is_empty() {
-                    contract = Some(contracts.remove(0).contract);
-                }
-                if !contracts.is_empty() {
-                    all_contracts.insert(c, contracts);
-                }
-            }
-            contract
-        })
+        self.0
+            .values_mut()
+            .find_map(|contracts| remove_first_version(contracts, contract_name))
+            .map(|c| c.contract)
     }
 
     ///  Removes the contract with matching path and name
@@ -127,32 +117,18 @@ where
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove(&mut self, path: &Path, contract_name: &str) -> Option<C> {
-        let (key, mut all_contracts) = self.0.remove_entry(path)?;
-        let mut contract = None;
-        if let Some((c, mut contracts)) = all_contracts.remove_entry(contract_name) {
-            if !contracts.is_empty() {
-                contract = Some(contracts.remove(0).contract);
-            }
-            if !contracts.is_empty() {
-                all_contracts.insert(c, contracts);
-            }
+        let contracts = self.0.get_mut(path)?;
+        let contract = remove_first_version(contracts, contract_name);
+        if contracts.is_empty() {
+            self.0.remove(path);
         }
-
-        if !all_contracts.is_empty() {
-            self.0.insert(key, all_contracts);
-        }
-        contract
+        contract.map(|c| c.contract)
     }
 
     /// Given the contract file's path and the contract's name, tries to return the contract's
     /// bytecode, runtime bytecode, and ABI.
     pub fn get(&self, path: &Path, contract: &str) -> Option<CompactContractRef<'_>> {
-        self.0
-            .get(path)
-            .and_then(|contracts| {
-                contracts.get(contract).and_then(|c| c.first().map(|c| &c.contract))
-            })
-            .map(|c| c.as_compact_contract_ref())
+        Some(self.0.get(path)?.get(contract)?.first()?.contract.as_compact_contract_ref())
     }
 
     /// Returns an iterator over all contracts and their names.
@@ -225,12 +201,7 @@ where
     pub fn strip_prefix_all(&mut self, base: &Path) -> &mut Self {
         self.0 = std::mem::take(&mut self.0)
             .into_iter()
-            .map(|(contract_path, contracts)| {
-                (
-                    contract_path.strip_prefix(base).unwrap_or(&contract_path).to_path_buf(),
-                    contracts,
-                )
-            })
+            .map(|(contract_path, contracts)| (strip_prefix_owned(contract_path, base), contracts))
             .collect();
         self
     }

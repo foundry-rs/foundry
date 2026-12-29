@@ -90,6 +90,11 @@ contract DivideBeforeMultiply {
         q *= c; //~WARN: division before multiplication may lose precision
     }
 
+    function reassignedParameter(uint256 a, uint256 b, uint256 c) public pure returns (uint256) {
+        a /= b;
+        return a * c; //~WARN: division before multiplication may lose precision
+    }
+
     function compoundClearsTaint(uint256 a, uint256 b, uint256 c) public pure returns (uint256 q) {
         q = a / b;
         q += 1;

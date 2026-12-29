@@ -94,7 +94,7 @@ impl<'gcx> Checker<'_, '_, '_, 'gcx> {
     }
 
     fn set_alias(&mut self, var: VariableId, is_source: bool) {
-        if self.gcx.hir.variable(var).is_local_or_return() {
+        if self.gcx.hir.variable(var).is_local_variable() {
             if is_source {
                 self.aliases.insert(var);
             } else {
