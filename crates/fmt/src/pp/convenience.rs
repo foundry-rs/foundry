@@ -116,6 +116,24 @@ impl Printer {
         false
     }
 
+    /// Returns whether a line break inside verbatim-printed source started the current line, which
+    /// then has no indent unless the source indent is printed as well.
+    pub fn is_bol_after_verbatim_break(&self) -> bool {
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                Token::String(s) => match s.rfind('\n') {
+                    Some(pos) => return s[pos + 1..].trim().is_empty(),
+                    None if !s.trim().is_empty() => return false,
+                    None => {}
+                },
+                Token::Break(_) => return false,
+                _ => {}
+            }
+        }
+        // A printed line break defers the indent of the next line, unlike a verbatim one.
+        self.out.ends_with('\n') && self.pending_indentation == 0
+    }
+
     /// Removes a trailing space from the last word, skipping box boundaries, so that a line
     /// break printed next does not leave trailing whitespace.
     pub fn trim_trailing_space(&mut self) {

@@ -517,6 +517,46 @@ impl<'sess> State<'sess, '_> {
         self.word(cow);
     }
 
+    /// Prints a word that the printer spells itself, such as a keyword or an operator, whose
+    /// source token starts at `pos`.
+    ///
+    /// A disabled span is copied from the cursor, so the cursor must move past the token first,
+    /// or the copy prints it again. The printer's separators stand for the source between the
+    /// cursor and the token, except on a line started by a verbatim copy, which gets no indent:
+    /// its disabled source indent is copied instead. A trailing space in `w` stands for one source
+    /// space or tab after the token, if there is one, so `w` may also be a lone space after a token
+    /// that ends at `pos`. A token that a verbatim copy already printed is skipped.
+    fn print_word_at(&mut self, pos: BytePos, mut w: &'static str) {
+        let token = Span::new(pos, pos + BytePos(w.trim().len() as u32));
+        if !self.cursor.enabled && self.copied.is_some_and(|c| c.contains(token)) {
+            return;
+        }
+        if self.cursor.pos < pos
+            && self.is_bol_after_verbatim_break()
+            && self.print_span_if_disabled(self.cursor.span(pos))
+        {
+            w = w.trim_start();
+        }
+        let hi = token.hi();
+        self.cursor.advance_to(hi, true);
+        if self.cursor.pos == hi && w.ends_with(' ') && matches!(self.char_at(hi), Some(' ' | '\t'))
+        {
+            self.cursor.advance(1);
+        } else if matches!(self.char_at(hi), Some('\n' | '\r'))
+            && self.inline_config.is_disabled(Span::new(hi, hi + BytePos(1)))
+            && !self.file.src[(hi.0 - self.file.start_pos.0) as usize..]
+                .trim_start()
+                .starts_with('/')
+        {
+            // The next copy starts with this line break, so a trailing space would end the line.
+            // A comment there is printed with its own spacing instead.
+            w = w.trim_end();
+        }
+        if !w.is_empty() {
+            self.word(w);
+        }
+    }
+
     fn print_sep(&mut self, sep: Separator) {
         if self.handle_span(
             self.cursor.span(self.cursor.pos + if self.is_at_crlf() { 2 } else { 1 }),
