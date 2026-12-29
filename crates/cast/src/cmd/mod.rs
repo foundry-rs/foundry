@@ -288,12 +288,12 @@ pub(crate) async fn resolve_transaction_network_and_chain(
     Ok((chain.id().into(), Some(chain)))
 }
 
-pub(crate) fn disassemble(code: &[u8]) -> Result<String> {
+pub(crate) fn disassemble(code: &[u8]) -> String {
     let mut output = String::new();
     for (pc, inst) in InstIter::new(code).with_pc() {
-        writeln!(output, "{pc:08x}: {inst}")?;
+        let _ = writeln!(output, "{pc:08x}: {inst}");
     }
-    Ok(output)
+    output
 }
 
 /// Rejects blob options before Base's transaction builder can discard them.

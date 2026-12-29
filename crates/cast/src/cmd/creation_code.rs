@@ -68,7 +68,7 @@ impl CreationCodeArgs {
         .await?;
 
         if disassemble {
-            sh_println!("{}", super::disassemble(&bytecode)?)?;
+            sh_println!("{}", super::disassemble(&bytecode))?;
         } else {
             sh_println!("{bytecode}")?;
         }
@@ -93,7 +93,18 @@ pub(crate) async fn parse_code_output(
     }
 
     let abi = load_abi(contract, config, abi_path).await?;
-    let constructor = match constructor_with_args(&abi) {
+    split_constructor_args(bytecode, &abi, without_args, only_args)
+}
+
+/// Splits the constructor arguments described by `abi` off the creation bytecode, returning the
+/// bytecode without them or only them.
+pub(crate) fn split_constructor_args(
+    bytecode: Bytes,
+    abi: &JsonAbi,
+    without_args: bool,
+    only_args: bool,
+) -> Result<Bytes> {
+    let constructor = match constructor_with_args(abi) {
         Ok(constructor) => constructor,
         Err(e) if only_args => return Err(e),
         Err(_) => return Ok(bytecode),
