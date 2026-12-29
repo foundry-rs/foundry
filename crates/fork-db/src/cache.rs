@@ -304,8 +304,8 @@ impl<B> BlockchainDbMeta<B> {
     }
 }
 
-// ignore hosts to not invalidate the cache when different endpoints are used, as it's commonly the
-// case for http vs ws endpoints
+// Ignore hosts, which only record where the cache was fetched from. The endpoint's identity is
+// `source_id`; callers keep each endpoint's cache in its own file.
 impl<B: PartialEq> PartialEq for BlockchainDbMeta<B> {
     fn eq(&self, other: &Self) -> bool {
         self.block_env == other.block_env
