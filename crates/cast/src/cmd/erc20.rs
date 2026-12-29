@@ -2,21 +2,19 @@ use foundry_common::fmt::format_uint_exp;
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, call_overrides::CallOverrideOpts, resolve, rpc_provider, send},
+    cmd::{ReadOpts, call_overrides::CallOverrideOpts, contract_at, resolve, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
-use alloy_network::AnyNetwork;
 use alloy_primitives::U256;
 use alloy_sol_types::sol;
 use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
-    opts::RpcOpts,
     utils::parse_uint,
 };
-use foundry_common::{provider::RetryProvider, shell};
+use foundry_common::shell;
 
 pub(crate) mod permit;
 
@@ -236,7 +234,7 @@ impl Erc20Subcommand {
         match self {
             Self::Permit(args) => args.run().await,
             Self::Allowance { token, owner, spender, read: ReadOpts { block, rpc } } => {
-                let (provider, erc20) = token_at(&rpc, token).await?;
+                let (provider, erc20) = contract_at(&rpc, token, IERC20::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let spender = spender.resolve(&provider).await?;
                 let allowance =
@@ -244,26 +242,26 @@ impl Erc20Subcommand {
                 print_amount(allowance)
             }
             Self::Balance { token, owner, read: ReadOpts { block, rpc }, overrides } => {
-                let (provider, erc20) = token_at(&rpc, token).await?;
+                let (provider, erc20) = contract_at(&rpc, token, IERC20::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let call = erc20.balanceOf(owner).block(block.unwrap_or_default());
                 let balance = overrides.apply(call.call())?.await?;
                 print_scalar(balance.to_string())
             }
             Self::Name { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = token_at(&rpc, token).await?;
+                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
                 print_scalar(erc20.name().block(block.unwrap_or_default()).call().await?)
             }
             Self::Symbol { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = token_at(&rpc, token).await?;
+                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
                 print_scalar(erc20.symbol().block(block.unwrap_or_default()).call().await?)
             }
             Self::Decimals { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = token_at(&rpc, token).await?;
+                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
                 print_scalar(erc20.decimals().block(block.unwrap_or_default()).call().await?)
             }
             Self::TotalSupply { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = token_at(&rpc, token).await?;
+                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
                 print_amount(erc20.totalSupply().block(block.unwrap_or_default()).call().await?)
             }
             Self::Transfer { token, to, amount, send_tx, tx } => {
@@ -286,15 +284,6 @@ impl Erc20Subcommand {
             }
         }
     }
-}
-
-async fn token_at(
-    rpc: &RpcOpts,
-    token: NameOrAddress,
-) -> Result<(RetryProvider, IERC20::IERC20Instance<RetryProvider, AnyNetwork>)> {
-    let provider = rpc_provider(rpc)?;
-    let token = token.resolve(&provider).await?;
-    Ok((provider.clone(), IERC20::new(token, provider)))
 }
 
 /// Prints a token amount: the raw decimal string in JSON mode, exponent-annotated otherwise.

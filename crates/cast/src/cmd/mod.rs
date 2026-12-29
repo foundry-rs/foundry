@@ -70,6 +70,18 @@ pub(crate) async fn resolve<const N: usize>(
     Ok(addresses)
 }
 
+/// Resolves `contract` with the provider for `rpc` and binds it with `new`, such as
+/// `IERC20::new`, returning the provider too.
+pub(crate) async fn contract_at<C>(
+    rpc: &RpcOpts,
+    contract: NameOrAddress,
+    new: impl FnOnce(Address, RetryProvider) -> C,
+) -> Result<(RetryProvider, C)> {
+    let provider = rpc_provider(rpc)?;
+    let address = contract.resolve(&provider).await?;
+    Ok((provider.clone(), new(address, provider)))
+}
+
 /// Sends `call` to `contract` like `cast send`.
 pub(crate) async fn send(
     contract: NameOrAddress,
