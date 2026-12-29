@@ -438,7 +438,10 @@ fn disabled_line_inside_statement_prints_keywords_once() {
     let config = Arc::new(FormatterConfig::default());
     let path = Path::new("test.sol");
     assert_eq!(format(source, path, config.clone()), expected);
-    assert_eq!(format(expected, path, config), expected);
+    assert_eq!(format(expected, path, config.clone()), expected);
+    // A disabled line starts after the `\n` of a CRLF line break.
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
 }
 
 #[test]

@@ -538,13 +538,15 @@ impl<'sess> State<'sess, '_> {
             w = w.trim_start();
         }
         let hi = token.hi();
+        // Whether the token ends its line and the next line is disabled. A disabled line starts
+        // after the `\n` of a CRLF line break, so the `\r` before it is not disabled.
+        let lf = if self.char_at(hi) == Some('\r') { hi + BytePos(1) } else { hi };
+        let before_disabled_line = self.char_at(lf) == Some('\n')
+            && self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
         // An enabled token that ends its line before a disabled one leaves the cursor before it,
         // so that the line break is copied with the disabled line instead of being consumed by
         // the separator that follows.
-        if matches!(self.char_at(hi), Some('\n' | '\r'))
-            && self.inline_config.is_disabled(Span::new(hi, hi + BytePos(1)))
-            && !self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi))
-        {
+        if before_disabled_line && !self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi)) {
             self.word(w);
             return;
         }
@@ -552,8 +554,7 @@ impl<'sess> State<'sess, '_> {
         if self.cursor.pos == hi && w.ends_with(' ') && matches!(self.char_at(hi), Some(' ' | '\t'))
         {
             self.cursor.advance(1);
-        } else if matches!(self.char_at(hi), Some('\n' | '\r'))
-            && self.inline_config.is_disabled(Span::new(hi, hi + BytePos(1)))
+        } else if before_disabled_line
             && !self.file.src[(hi.0 - self.file.start_pos.0) as usize..]
                 .trim_start()
                 .starts_with('/')
