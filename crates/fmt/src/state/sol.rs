@@ -1553,7 +1553,7 @@ impl<'ast> State<'_, 'ast> {
                 self.call_with_opts_and_args = cache;
             }
             ast::ExprKind::Delete(expr) => {
-                self.word("delete ");
+                self.print_word_at(span.lo(), "delete ");
                 self.print_expr(expr);
             }
             ast::ExprKind::Ident(ident) => self.print_ident(ident),
@@ -1594,7 +1594,7 @@ impl<'ast> State<'_, 'ast> {
                 );
             }
             ast::ExprKind::New(ty) => {
-                self.word("new ");
+                self.print_word_at(span.lo(), "new ");
                 self.print_ty(ty);
             }
             ast::ExprKind::Payable(args) => {
@@ -1669,7 +1669,8 @@ impl<'ast> State<'_, 'ast> {
             lhs_size
         };
         self.print_expr(lhs);
-        self.word(" =");
+        let eq_pos = self.find_uncommented_char(lhs.span.between(rhs.span), '=');
+        self.print_word_at(eq_pos.unwrap(), " =");
         self.print_assign_rhs(rhs, lhs_size + 2, space_left, None, cache);
     }
 
@@ -1709,8 +1710,9 @@ impl<'ast> State<'_, 'ast> {
             if no_trailing_comment && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo()) {
                 self.nbsp();
             }
-            self.word(bin_op.kind.to_str());
-            self.word("= ");
+            let op = bin_op.kind.to_str();
+            self.print_word_at(bin_op.span.lo(), op);
+            self.print_word_at(bin_op.span.lo() + BytePos(op.len() as u32), "= ");
         } else {
             if no_trailing_comment
                 && self
@@ -1728,10 +1730,10 @@ impl<'ast> State<'_, 'ast> {
                 }
             }
 
-            self.word(bin_op.kind.to_str());
+            self.print_word_at(bin_op.span.lo(), bin_op.kind.to_str());
 
             if !self.config.pow_no_space || !matches!(bin_op.kind, ast::BinOpKind::Pow) {
-                self.nbsp();
+                self.print_word_at(bin_op.span.hi(), " ");
             }
         }
 
@@ -1779,7 +1781,8 @@ impl<'ast> State<'_, 'ast> {
         kind: &'ast ast::IndexKind<'ast>,
     ) {
         self.print_expr(expr);
-        self.word("[");
+        let open_pos = self.find_uncommented_char(expr.span.between(span.shrink_to_hi()), '[');
+        self.print_word_at(open_pos.unwrap(), "[");
         self.s.cbox(self.ind);
 
         let mut skip_break = false;
@@ -1878,7 +1881,7 @@ impl<'ast> State<'_, 'ast> {
 
         let print_sub_expr = |this: &mut Self, span_lo, prefix, expr: &'ast ast::Expr<'ast>| {
             match prefix {
-                Some(prefix) => {
+                Some((prefix, prefix_pos)) => {
                     // A trailing comment places its own space before it, and the space below
                     // follows the comments, so neither may be doubled here.
                     if this.peek_comment_before(span_lo).is_some_and(|c| !c.style.is_trailing()) {
@@ -1890,7 +1893,7 @@ impl<'ast> State<'_, 'ast> {
                         this.space();
                     }
                     this.s.ibox(0);
-                    this.word(prefix);
+                    this.print_word_at(prefix_pos, prefix);
                 }
                 None => {
                     this.print_comments(expr.span.lo(), CommentConfig::skip_ws());
@@ -1904,9 +1907,11 @@ impl<'ast> State<'_, 'ast> {
         print_sub_expr(self, then.span.lo(), None, cond);
         self.end();
         // then expression
-        print_sub_expr(self, then.span.lo(), Some("? "), then);
+        let question_pos = self.find_uncommented_char(cond.span.between(then.span), '?');
+        print_sub_expr(self, then.span.lo(), Some(("? ", question_pos.unwrap())), then);
         // else expression
-        print_sub_expr(self, els.span.lo(), Some(": "), els);
+        let colon_pos = self.find_uncommented_char(then.span.between(els.span), ':');
+        print_sub_expr(self, els.span.lo(), Some((": ", colon_pos.unwrap())), els);
 
         self.end();
         self.neverbreak();
@@ -2160,23 +2165,31 @@ impl<'ast> State<'_, 'ast> {
             ast::StmtKind::Block(stmts) => self.print_block(stmts, span),
             ast::StmtKind::Break => self.word("break"),
             ast::StmtKind::Continue => self.word("continue"),
-            ast::StmtKind::DoWhile(stmt, cond) => {
-                self.word("do ");
-                self.print_stmt_as_block(stmt, cond.span.lo(), false);
+            ast::StmtKind::DoWhile(body, cond) => {
+                self.print_word_at(span.lo(), "do ");
+                self.print_stmt_as_block(body, cond.span.lo(), false);
                 self.nbsp();
-                self.print_if_cond("while", cond, cond.span.hi());
+                let while_pos = self.find_uncommented_char(body.span.between(cond.span), 'w');
+                self.print_if_cond("while", while_pos.unwrap(), cond, cond.span.hi());
             }
-            ast::StmtKind::Emit(path, args) => self.print_emit_or_revert("emit", path, args),
+            ast::StmtKind::Emit(path, args) => {
+                self.print_emit_or_revert(span.lo(), "emit", path, args)
+            }
             ast::StmtKind::Expr(expr) => self.print_expr(expr),
             ast::StmtKind::For { .. } => self.print_for_stmt(stmt),
             ast::StmtKind::If(..) => self.print_if_stmt(stmt),
-            ast::StmtKind::Return(expr) => self.print_return_stmt(force_break, expr),
-            ast::StmtKind::Revert(path, args) => self.print_emit_or_revert("revert", path, args),
+            ast::StmtKind::Return(expr) => self.print_return_stmt(span.lo(), force_break, expr),
+            ast::StmtKind::Revert(path, args) => {
+                self.print_emit_or_revert(span.lo(), "revert", path, args)
+            }
             ast::StmtKind::Try(ast::StmtTry { expr, clauses }) => {
-                self.print_try_stmt(expr, clauses)
+                self.print_try_stmt(span.lo(), expr, clauses)
             }
             ast::StmtKind::UncheckedBlock(block) => {
-                self.word("unchecked ");
+                self.print_word_at(span.lo(), "unchecked ");
+                // The block prints its brace from the cursor.
+                let brace_pos = self.find_uncommented_char(span, '{');
+                self.cursor.advance_to(brace_pos.unwrap(), true);
                 self.print_block(block, stmt.span);
             }
             ast::StmtKind::While(cond, body) => {
@@ -2187,7 +2200,7 @@ impl<'ast> State<'_, 'ast> {
                 }
 
                 // Print while cond and its statement
-                self.print_if_cond("while", cond, body.span.lo());
+                self.print_if_cond("while", span.lo(), cond, body.span.lo());
                 self.nbsp();
                 self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
 
@@ -2288,7 +2301,13 @@ impl<'ast> State<'_, 'ast> {
             ListFormat::consistent(),
         );
         self.end();
-        self.word(" =");
+        let vars_hi = match vars.last() {
+            Some(SpannedOption::Some(var)) => var.span.hi(),
+            Some(SpannedOption::None(span)) => span.hi(),
+            None => span.lo(),
+        };
+        let eq_pos = self.find_uncommented_char(Span::new(vars_hi, init_expr.span.lo()), '=');
+        self.print_word_at(eq_pos.unwrap(), " =");
 
         if self.estimate_size(init_expr.span) + self.config.tab_width
             <= std::cmp::max(space_left, self.space_left())
@@ -2319,7 +2338,7 @@ impl<'ast> State<'_, 'ast> {
         self.cbox(0);
         self.s.ibox(self.ind);
         let open_paren = self.find_uncommented_char(span, '(').unwrap();
-        self.print_word("for");
+        self.print_word_at(span.lo(), "for");
         if self
             .print_comments(
                 open_paren,
@@ -2431,9 +2450,10 @@ impl<'ast> State<'_, 'ast> {
         self.cbox(0);
         self.ibox(0);
         // Print if stmt
-        self.print_if_no_else(cond, then, inline.outcome);
+        self.print_if_no_else(span.lo(), cond, then, inline.outcome);
 
         // Print else (if) stmts, if any
+        let mut prev_then = then;
         let mut current_else = els_opt.as_deref();
         while let Some(els) = current_else {
             if self.ends_with('}') {
@@ -2471,10 +2491,12 @@ impl<'ast> State<'_, 'ast> {
             }
 
             self.ibox(0);
-            self.print_word("else ");
+            let else_pos = self.find_uncommented_char(prev_then.span.between(els.span), 'e');
+            self.print_word_at(else_pos.unwrap(), "else ");
             match &els.kind {
                 ast::StmtKind::If(cond, then, next_else) => {
-                    self.print_if_no_else(cond, then, inline.outcome);
+                    self.print_if_no_else(els.span.lo(), cond, then, inline.outcome);
+                    prev_then = then;
                     current_else = next_else.as_deref();
                 }
                 _ => {
@@ -2494,7 +2516,12 @@ impl<'ast> State<'_, 'ast> {
 
     /// Prints a `return` statement, optionally including a return expression.
     /// Handles spacing, line breaking, and formatting.
-    fn print_return_stmt(&mut self, force_break: bool, expr: &'ast Option<&mut ast::Expr<'ast>>) {
+    fn print_return_stmt(
+        &mut self,
+        pos: BytePos,
+        force_break: bool,
+        expr: &'ast Option<&mut ast::Expr<'ast>>,
+    ) {
         if force_break {
             self.hardbreak_if_not_bol();
         }
@@ -2517,7 +2544,7 @@ impl<'ast> State<'_, 'ast> {
                     && self.peek_comment_between(expr.span.lo(), expr.span.hi()).is_some());
             self.s.ibox(if is_simple || allow_break { self.ind } else { 0 });
 
-            self.print_word("return");
+            self.print_word_at(pos, "return");
 
             match self.print_comments(
                 expr.span.lo(),
@@ -2532,7 +2559,7 @@ impl<'ast> State<'_, 'ast> {
             self.end();
             self.return_bin_expr = false;
         } else {
-            self.print_word("return");
+            self.print_word_at(pos, "return");
         }
     }
 
@@ -2540,6 +2567,7 @@ impl<'ast> State<'_, 'ast> {
     /// following Solidity's `try ... returns (...) { ... } catch (...) { ... }` syntax.
     fn print_try_stmt(
         &mut self,
+        pos: BytePos,
         expr: &'ast ast::Expr<'ast>,
         clauses: &'ast [ast::TryCatchClause<'ast>],
     ) {
@@ -2549,7 +2577,7 @@ impl<'ast> State<'_, 'ast> {
             let ast::TryCatchClause { args, block, span: try_span, .. } = first;
             self.cbox(0);
             self.ibox(0);
-            self.print_word("try ");
+            self.print_word_at(pos, "try ");
             self.print_comments(expr.span.lo(), CommentConfig::skip_ws());
             self.print_expr(expr);
 
@@ -2565,7 +2593,8 @@ impl<'ast> State<'_, 'ast> {
             if args.is_empty() {
                 self.end();
             } else {
-                self.print_word("returns ");
+                let returns_pos = self.find_uncommented_char(expr.span.between(args.span), 'r');
+                self.print_word_at(returns_pos.unwrap(), "returns ");
                 self.print_word("(");
                 self.zerobreak();
                 self.end();
@@ -2629,7 +2658,7 @@ impl<'ast> State<'_, 'ast> {
                     CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
                 );
 
-                self.print_word("catch ");
+                self.print_word_at(catch_span.lo(), "catch ");
                 if !args.is_empty() {
                     self.print_comments(
                         args[0].span.lo(),
@@ -2664,12 +2693,13 @@ impl<'ast> State<'_, 'ast> {
 
     fn print_if_no_else(
         &mut self,
+        if_pos: BytePos,
         cond: &'ast ast::Expr<'ast>,
         then: &'ast ast::Stmt<'ast>,
         inline: bool,
     ) {
         if !self.handle_span(cond.span.until(then.span), true) {
-            self.print_if_cond("if", cond, then.span.lo());
+            self.print_if_cond("if", if_pos, cond, then.span.lo());
             // The condition leaves the cursor past the start of the body. When only whitespace
             // follows `)`, move the cursor back after it so the separator below checks that
             // whitespace, not the first byte of a disabled line inside the body. Skip it when `)`
@@ -2712,9 +2742,15 @@ impl<'ast> State<'_, 'ast> {
         self.cursor.advance_to(then.span.hi(), true);
     }
 
-    fn print_if_cond(&mut self, kw: &'static str, cond: &'ast ast::Expr<'ast>, pos_hi: BytePos) {
-        self.print_word(kw);
-        self.print_sep_unhandled(Separator::Nbsp);
+    fn print_if_cond(
+        &mut self,
+        kw: &'static str,
+        kw_pos: BytePos,
+        cond: &'ast ast::Expr<'ast>,
+        pos_hi: BytePos,
+    ) {
+        self.print_word_at(kw_pos, kw);
+        self.print_word_at(kw_pos + BytePos(kw.len() as u32), " ");
         self.print_tuple(
             std::slice::from_ref(cond),
             cond.span.lo(),
@@ -2727,11 +2763,12 @@ impl<'ast> State<'_, 'ast> {
 
     fn print_emit_or_revert(
         &mut self,
+        pos: BytePos,
         kw: &'static str,
         path: &'ast ast::PathSlice,
         args: &'ast ast::CallArgs<'ast>,
     ) {
-        self.word(kw);
+        self.print_word_at(pos, kw);
         if self
             .print_comments(
                 path.span().lo(),
@@ -2739,7 +2776,7 @@ impl<'ast> State<'_, 'ast> {
             )
             .is_none()
         {
-            self.nbsp();
+            self.print_word_at(pos + BytePos(kw.len() as u32), " ");
         };
         self.s.cbox(0);
         self.emit_or_revert = path.segments().len() > 1;
