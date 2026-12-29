@@ -100,6 +100,8 @@ Each row's status is one of:
 | `cast send`            | Receipt (or tx hash with `--async`)                  | JSON receipt (or hex tx hash with `--async`)                   | migrated |
 | `cast tempo zone deposit/withdraw` | Source-chain transaction hash (also when waiting for L1) | Source-chain receipt | migrated |
 | `cast tempo zone earn encode-deposit/encode-redeem` | Callback bytes | Success envelope containing callback bytes | migrated |
+| `cast tempo session list` | One record per channel: `channel_id\torigin\tchain_id\ttoken\tdeposit\tpaid\tstate` | Success envelope containing an array of `{ channelId, origin, chainId, token, deposit, cumulativeAmount, state }` | migrated |
+| `cast tempo session close` | One record per closed channel: `channel_id\ttx_hash\trefunded` | Success envelope containing an array of `{ channelId, txHash, deposit, spent, refunded }`; when a channel fails to close, a failure envelope with the same array and code `tempo.session.close_failed` | migrated |
 | `cast estimate`        | Gas estimate (decimal)                               | JSON `{ "gas": "…" }`                                          | migrated |
 | `cast rpc`             | RPC result (JSON)                                    | JSON                                                           | migrated |
 | `cast storage`         | Single slot value                                    | JSON of layout                                                 | migrated |

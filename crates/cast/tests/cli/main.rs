@@ -55,6 +55,7 @@ mod run_networks;
 mod safe;
 mod selectors;
 mod tempo;
+mod tempo_session;
 
 const EIP7702_PROMPT: &str = "Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. \
     The authorization can be submitted on-chain by anyone once its nonce is valid.\n\nContinue anyway? [y/N] ";

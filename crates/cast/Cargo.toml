@@ -62,6 +62,7 @@ alloy-eips.workspace = true
 tempo-alloy.workspace = true
 tempo-contracts.workspace = true
 tempo-primitives.workspace = true
+mpp.workspace = true
 
 # Base
 base-common-network = { workspace = true, optional = true, features = ["serde", "std"] }
@@ -83,6 +84,8 @@ rand.workspace = true
 rand_08.workspace = true
 rayon.workspace = true
 reqwest.workspace = true
+# Must match mpp's rusqlite: only one crate may link SQLite.
+rusqlite = "0.43"
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 tower.workspace = true
