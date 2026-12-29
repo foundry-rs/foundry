@@ -390,7 +390,8 @@ async fn tempo_session_close_needs_the_channels_key(cmd: _) {
              {PAYER} that opened this channel on chain {CHAIN_ID} is not in the Tempo key store \
              at {}, or has expired; nothing was closed\nError: failed to close 1 of 1 session \
              channels\n",
-            store.display()
+            // Snapbox normalizes the separators in the output to `/`.
+            store.display().to_string().replace('\\', "/")
         ));
     assert!(server.credentials().is_empty());
     session(&mut cmd, tempo_home.path())
