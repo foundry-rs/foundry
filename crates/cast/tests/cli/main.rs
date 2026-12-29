@@ -96,17 +96,8 @@ async fn deploy_counter_and_set_number(
     let mut forge = Command::new(prj.ensure_foundry_bin("forge"));
     forge.current_dir(prj.root());
     forge.env("NO_COLOR", "1");
-    cmd.set_cmd(forge)
-        .args([
-            "script",
-            "--private-key",
-            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-            "--rpc-url",
-            endpoint,
-            "--broadcast",
-            "CounterScript",
-        ])
-        .assert_success();
+    cmd.set_cmd(forge);
+    deploy_counter(cmd, endpoint);
 
     // Send tx to change counter storage value.
     cmd.cast_fuse()
@@ -122,11 +113,53 @@ async fn deploy_counter_and_set_number(
         ])
         .assert_success();
 
+    latest_tx_hash(api).await
+}
+
+// Broadcasts the default `CounterScript` from the first Anvil account.
+fn deploy_counter(cmd: &mut foundry_test_utils::TestCommand, endpoint: &str) {
+    cmd.args([
+        "script",
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--rpc-url",
+        endpoint,
+        "--broadcast",
+        "CounterScript",
+    ])
+    .assert_success();
+}
+
+// Returns the hash of the first transaction in the latest block.
+async fn latest_tx_hash(
+    api: &anvil::eth::EthApi<foundry_primitives::FoundryNetwork>,
+) -> alloy_primitives::TxHash {
     api.transaction_by_block_number_and_index(BlockNumberOrTag::Latest, Index::from(0))
         .await
         .unwrap()
         .unwrap()
         .tx_hash()
+}
+
+// Asserts that `subcommand` asks before sending a signed EIP-7702 authorization and aborts when
+// the prompt is declined.
+fn assert_eip7702_auth_declined(cmd: &mut foundry_test_utils::TestCommand, subcommand: &str) {
+    cmd.args([
+        subcommand,
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "--auth",
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--chain",
+        "31337",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+    ])
+    .stdin("n\n")
+    .assert_success()
+    .stdout_eq(str![""])
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 mod abi;

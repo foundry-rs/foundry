@@ -263,7 +263,7 @@ fn find_transaction(
 /// Runs a `cast` subcommand with `--json` and parses its output, returning `None` on any failure.
 ///
 /// `--json` wraps some results in the shell's envelope, so the payload is unwrapped from `data`.
-fn json_output(cmd: &mut TestCommand, args: &[&str]) -> Option<serde_json::Value> {
+pub(super) fn json_output(cmd: &mut TestCommand, args: &[&str]) -> Option<serde_json::Value> {
     let output = cmd.cast_fuse().args(args).arg("--json").execute();
     if !output.status.success() {
         return None;
@@ -285,7 +285,7 @@ fn decimal_output(cmd: &mut TestCommand, args: &[&str]) -> Option<u64> {
 }
 
 /// Reads a hex-quantity field out of a JSON-RPC response.
-fn hex_field(value: &serde_json::Value, field: &str) -> Option<u64> {
+pub(super) fn hex_field(value: &serde_json::Value, field: &str) -> Option<u64> {
     let raw = value.get(field)?.as_str()?;
     u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16).ok()
 }
