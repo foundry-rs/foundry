@@ -1,6 +1,7 @@
 //! `cast tempo session`: list and cooperatively close the MPP session channels that paid RPC
 //! endpoints opened.
 
+use crate::cmd::print_warnings;
 use alloy_primitives::{Address, B256, utils::format_units};
 use alloy_provider::{Provider, RootProvider};
 use clap::{Parser, Subcommand};
@@ -35,9 +36,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-
-/// Decimals of TIP-20 tokens, which session channels hold.
-const TIP20_DECIMALS: u8 = 6;
 
 /// How long a close request may take, as mpp allows session management requests.
 const CLOSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -152,8 +150,8 @@ fn store_paths() -> Result<(PathBuf, PathBuf)> {
 }
 
 /// Read the channels in the store, optionally only those of one server origin. Rows that do not
-/// parse, such as those another Tempo client wrote, are skipped; the second list says why.
-fn read_channels(origin: Option<&str>) -> Result<(Vec<StoredChannel>, Vec<String>)> {
+/// parse, such as those another Tempo client wrote, are skipped; the warnings say why.
+fn read_channels(origin: Option<&str>) -> Result<(Vec<StoredChannel>, Vec<JsonMessage>)> {
     let (_, path) = store_paths()?;
     if !path.try_exists()? {
         return Ok(Default::default());
@@ -210,7 +208,10 @@ fn read_channels(origin: Option<&str>) -> Result<(Vec<StoredChannel>, Vec<String
         })();
         match channel {
             Ok(channel) => channels.push(channel),
-            Err(error) => skipped.push(format!("skipped unreadable channel {id}: {error}")),
+            Err(error) => skipped.push(JsonMessage::warning(
+                "tempo.session.unreadable_channel",
+                format!("skipped unreadable channel {id}: {error}"),
+            )),
         }
     }
     Ok((channels, skipped))
@@ -220,15 +221,9 @@ fn list(rpc_url: Option<&Url>) -> Result<()> {
     let origin = rpc_url.map(|url| url.origin().ascii_serialization());
     let (channels, skipped) = read_channels(origin.as_deref())?;
     if shell::is_json() {
-        let warnings = skipped
-            .into_iter()
-            .map(|warning| JsonMessage::warning("tempo.session.unreadable_channel", warning))
-            .collect();
-        return print_json_success_with_warnings(channels, warnings);
+        return print_json_success_with_warnings(channels, skipped);
     }
-    for warning in skipped {
-        sh_warn!("{warning}")?;
-    }
+    print_warnings(&skipped)?;
     if channels.is_empty() {
         sh_status!("No session channels")?;
     }
@@ -255,9 +250,7 @@ async fn close(
 ) -> Result<()> {
     let origin = rpc_url.origin().ascii_serialization();
     let (stored, skipped) = read_channels(Some(&origin))?;
-    for warning in skipped {
-        sh_warn!("{warning}")?;
-    }
+    print_warnings(&skipped)?;
     let targets: Vec<_> = if all {
         stored
             .into_iter()
@@ -579,7 +572,8 @@ async fn forget(
 }
 
 fn format_amount(amount: u128) -> String {
-    format_units(amount, TIP20_DECIMALS).unwrap_or_else(|_| amount.to_string())
+    format_units(amount, tempo_contracts::precompiles::DECIMALS)
+        .unwrap_or_else(|_| amount.to_string())
 }
 
 fn display<S: Serializer>(value: &impl Display, serializer: S) -> Result<S::Ok, S::Error> {
