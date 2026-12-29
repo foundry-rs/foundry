@@ -1,7 +1,7 @@
 //! Tests for otterscan endpoints.
 
 use crate::abi::Multicall;
-use alloy_network::{AnyNetwork, AnyTransactionReceipt, TransactionResponse};
+use alloy_network::{AnyNetwork, AnyTransactionReceipt, ReceiptResponse, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
@@ -656,8 +656,12 @@ async fn ots_search_transactions_start_at_state_history() {
     assert!(result.last_page);
 
     // A block without a parent state may have created the address, so the scan cannot answer.
-    let err = api.ots_get_contract_creator(Address::random()).await.unwrap_err();
+    // A live address still needs that scan; an empty address is null without it.
+    let live = Address::random();
+    api.anvil_set_code(live, bytes!("00")).await.unwrap();
+    let err = api.ots_get_contract_creator(live).await.unwrap_err();
     assert_eq!(err.to_string(), "historical state needed to replay block 1 is not available");
+    assert!(api.ots_get_contract_creator(Address::random()).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -692,4 +696,13 @@ async fn ots_get_contract_creator() {
 
     assert_eq!(creator.creator, sender);
     assert_eq!(creator.hash, receipt.transaction_hash);
+
+    // Same-tx CREATE+SELFDESTRUCT leaves no code, so the creator is null.
+    let destroyed_receipt =
+        send(&provider, TransactionRequest::default().from(sender).input(bytes!("33ff").into()))
+            .await;
+    assert!(destroyed_receipt.status());
+    let destroyed = destroyed_receipt.contract_address.unwrap();
+    assert!(api.get_code(destroyed, None).await.unwrap().is_empty());
+    assert!(api.ots_get_contract_creator(destroyed).await.unwrap().is_none());
 }
