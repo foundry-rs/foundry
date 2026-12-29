@@ -19,6 +19,12 @@ use serde_json::{Map, Value, json};
 /// The first 20 bytes of an EntryPoint v0.8 initCode that marks an EIP-7702 account.
 const EIP7702_MARKER: Address = address!("0x7702000000000000000000000000000000000000");
 
+/// The factory that marks an EIP-7702 account in the bundler RPC format.
+const EIP7702_FACTORY: &str = "0x7702";
+
+/// The error for UserOperations of EIP-7702 accounts, whose hash depends on the account's code.
+const EIP7702_UNSUPPORTED: &str = "UserOperations of EIP-7702 accounts are not supported";
+
 sol! {
     /// The struct EntryPoint v0.8 hashes with EIP-712. It needs this exact name and leaves out
     /// the signature, unlike the handleOps struct of the same name.
@@ -193,10 +199,7 @@ fn user_op_hash(
         // v0.7 hashes the fields like the EIP-712 struct hash of v0.8, without the type hash.
         return Ok(hash_with_entry_point(keccak256(op.eip712_encode_data())));
     }
-    ensure!(
-        !op.initCode.starts_with(EIP7702_MARKER.as_slice()),
-        "UserOperations of EIP-7702 accounts are not supported"
-    );
+    ensure!(!op.initCode.starts_with(EIP7702_MARKER.as_slice()), EIP7702_UNSUPPORTED);
     let domain = eip712_domain! {
         name: "ERC4337",
         version: "1",
@@ -216,6 +219,10 @@ fn parse_user_op<T: DeserializeOwned>(user_op: &str, other_fields: [&str; 2]) ->
     {
         bail!("{field} belongs to another EntryPoint version; set --entry-point-version");
     }
+    ensure!(
+        op.get("factory").and_then(Value::as_str) != Some(EIP7702_FACTORY),
+        EIP7702_UNSUPPORTED
+    );
     op.entry("signature").or_insert_with(|| "0x".into());
     serde_json::from_value(op.into()).wrap_err("invalid UserOperation")
 }
@@ -327,7 +334,19 @@ fn decode_handle_ops(calldata: &[u8]) -> Result<Value> {
     let selector = calldata.get(..4).unwrap_or_default();
     if selector == IEntryPoint::handleOpsCall::SELECTOR {
         let call = IEntryPoint::handleOpsCall::abi_decode(calldata)?;
-        let ops = call.ops.into_iter().map(unpack).collect::<Result<Vec<_>>>()?;
+        let ops = call
+            .ops
+            .into_iter()
+            .map(|op| {
+                let op = unpack(op)?;
+                let eip7702 = op.factory == Some(EIP7702_MARKER);
+                let mut op = serde_json::to_value(op)?;
+                if eip7702 {
+                    op["factory"] = EIP7702_FACTORY.into();
+                }
+                Ok(op)
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(json!({ "beneficiary": call.beneficiary, "ops": ops }))
     } else if selector == IEntryPointV06::handleOpsCall::SELECTOR {
         let call = IEntryPointV06::handleOpsCall::abi_decode(calldata)?;

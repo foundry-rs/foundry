@@ -52,6 +52,16 @@ fn erc4337_hash_matches_entry_point(cmd: _) {
 Error: initCode belongs to another EntryPoint version; set --entry-point-version
 
 "#]]);
+
+    // ERC-7769 marks an EIP-7702 account with the factory 0x7702.
+    let eip7702 = USER_OP.replace("0x2222222222222222222222222222222222222222", "0x7702");
+    cmd.cast_fuse()
+        .args(["erc4337", "hash", &eip7702, "--chain", "1", "--entry-point-version", "0.8"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: UserOperations of EIP-7702 accounts are not supported
+
+"#]]);
 }
 
 #[casttest]
@@ -145,6 +155,38 @@ fn erc4337_decode_handle_ops(cmd: _) {
 0xae8efcfbf112839959d5167aae37736a95a5408e4f89019ab5b72ececc1530f5
 
 "#]]);
+
+    // v0.8 calldata with a shortened EIP-7702 marker decodes to the ERC-7769 factory 0x7702.
+    let calldata = cmd
+        .cast_fuse()
+        .args(["calldata", "handleOps((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)[],address)"])
+        .arg("[(0x1111111111111111111111111111111111111111,0,0x7702,0x,0x0000000000000000000000000000000200000000000000000000000000000001,3,0x0000000000000000000000000000000500000000000000000000000000000004,0x,0x)]")
+        .arg("0x00000000000000000000000000000000000000be")
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    cmd.cast_fuse().args(["erc4337", "decode", calldata.trim()]).assert_success().stdout_eq(str![
+        [r#"
+{
+  "beneficiary": "0x00000000000000000000000000000000000000be",
+  "ops": [
+    {
+      "sender": "0x1111111111111111111111111111111111111111",
+      "nonce": "0x0",
+      "factory": "0x7702",
+      "callData": "0x",
+      "callGasLimit": "0x1",
+      "verificationGasLimit": "0x2",
+      "preVerificationGas": "0x3",
+      "maxFeePerGas": "0x4",
+      "maxPriorityFeePerGas": "0x5",
+      "signature": "0x"
+    }
+  ]
+}
+
+"#]
+    ]);
 
     cmd.cast_fuse().args(["erc4337", "decode", "0x12345678"]).assert_failure().stderr_eq(str![[
         r#"
