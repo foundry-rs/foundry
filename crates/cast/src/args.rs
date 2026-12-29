@@ -1,6 +1,6 @@
 use crate::{
     base::{Base, NumberWithBase},
-    cmd::{erc20::IERC20, rpc_provider},
+    cmd::{ReadOpts, erc20::IERC20, rpc_provider},
     opts::{
         AbiSubcommand, Cast as CastArgs, CastSubcommand, ConversionSubcommand, MiscSubcommand,
         QuerySubcommand, ToBaseArgs, TransactionSubcommand,
@@ -598,10 +598,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(format!("{age} UTC"))?;
         }
         CastSubcommand::Query(QuerySubcommand::Balance {
-            block,
             who,
             ether,
-            rpc,
+            read: ReadOpts { block, rpc },
             erc20,
             overrides,
         }) => {
@@ -829,7 +828,11 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Query(QuerySubcommand::Client { rpc }) => {
             print_scalar(rpc_provider(&rpc)?.get_client_version().await?)?;
         }
-        CastSubcommand::Query(QuerySubcommand::Code { block, who, disassemble, rpc }) => {
+        CastSubcommand::Query(QuerySubcommand::Code {
+            who,
+            disassemble,
+            read: ReadOpts { block, rpc },
+        }) => {
             let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
             let code = provider.get_code_at(who).block_id(block.unwrap_or_default()).await?;
             print_scalar(if disassemble {
@@ -838,7 +841,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 code.to_string()
             })?;
         }
-        CastSubcommand::Query(QuerySubcommand::Codesize { block, who, rpc }) => {
+        CastSubcommand::Query(QuerySubcommand::Codesize { who, read: ReadOpts { block, rpc } }) => {
             let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
             print_scalar(
                 provider
@@ -1001,25 +1004,37 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let id = stdin::unwrap_line(id)?;
             print_scalar(foundry_common::erc7201(&id).to_string())?;
         }
-        CastSubcommand::Query(QuerySubcommand::Implementation { block, beacon, who, rpc }) => {
+        CastSubcommand::Query(QuerySubcommand::Implementation {
+            beacon,
+            who,
+            read: ReadOpts { block, rpc },
+        }) => {
             let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
             let slot = if beacon { EIP1967_BEACON_SLOT } else { EIP1967_IMPLEMENTATION_SLOT };
             print_scalar(address_at_slot(&provider, who, slot, block).await?)?;
         }
-        CastSubcommand::Query(QuerySubcommand::Admin { block, who, rpc }) => {
+        CastSubcommand::Query(QuerySubcommand::Admin { who, read: ReadOpts { block, rpc } }) => {
             let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
             print_scalar(address_at_slot(&provider, who, EIP1967_ADMIN_SLOT, block).await?)?;
         }
-        CastSubcommand::Query(QuerySubcommand::Nonce { block, who, rpc }) => {
+        CastSubcommand::Query(QuerySubcommand::Nonce { who, read: ReadOpts { block, rpc } }) => {
             let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
             print_scalar(
                 provider.get_transaction_count(who).block_id(block.unwrap_or_default()).await?,
             )?;
         }
-        CastSubcommand::Query(QuerySubcommand::Codehash { block, who, slots, rpc }) => {
+        CastSubcommand::Query(QuerySubcommand::Codehash {
+            who,
+            slots,
+            read: ReadOpts { block, rpc },
+        }) => {
             print_scalar(account_proof(&rpc, who, slots, block).await?.code_hash.to_string())?;
         }
-        CastSubcommand::Query(QuerySubcommand::StorageRoot { block, who, slots, rpc }) => {
+        CastSubcommand::Query(QuerySubcommand::StorageRoot {
+            who,
+            slots,
+            read: ReadOpts { block, rpc },
+        }) => {
             print_scalar(account_proof(&rpc, who, slots, block).await?.storage_hash.to_string())?;
         }
         CastSubcommand::Query(QuerySubcommand::ChannelId {
@@ -1031,8 +1046,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             authorized_signer,
             expiring_nonce_hash,
             reserve,
-            block,
-            rpc,
+            read: ReadOpts { block, rpc },
         }) => {
             let provider = rpc_provider(&rpc)?;
             let payer = payer.resolve(&provider).await?;
@@ -1057,7 +1071,11 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 .await?;
             print_scalar(format!("{channel_id:#x}"))?;
         }
-        CastSubcommand::Query(QuerySubcommand::Proof { address, slots, rpc, block }) => {
+        CastSubcommand::Query(QuerySubcommand::Proof {
+            address,
+            slots,
+            read: ReadOpts { block, rpc },
+        }) => {
             print_json_object(account_proof(&rpc, address, slots, block).await?)?;
         }
         CastSubcommand::Query(QuerySubcommand::Rpc(cmd)) => cmd.run().await?,

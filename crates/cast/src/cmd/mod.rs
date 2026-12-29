@@ -50,6 +50,8 @@ pub(crate) fn rpc_provider(rpc: &RpcOpts) -> Result<RetryProvider> {
 #[derive(Args, Clone, Debug)]
 pub struct ReadOpts {
     /// The block height to query at.
+    ///
+    /// Can also be the tags earliest, finalized, safe, latest, or pending.
     #[arg(long, short = 'B')]
     pub block: Option<BlockId>,
 
