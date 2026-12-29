@@ -13,8 +13,8 @@ use crate::{
             db::{
                 AccountState, BLOCK_HASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
                 DatabaseRef, Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
-                RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
-                apply_state_overrides,
+                RevertStateSnapshotAction, SerializableState, StateDb, StateSnapshots,
+                apply_block_overrides, apply_state_overrides,
             },
             env::{
                 BlobExcessGasAndPrice, BlockEnv, CfgEnv, EvmEnv, SpecId,
@@ -1285,6 +1285,10 @@ impl<T> BlockRequest<T> {
 
 #[derive(Clone, Copy)]
 struct StateSnapshot {
+    /// The database's own snapshot ID. It can differ from the RPC ID: the database restarts its
+    /// IDs on reset and also uses them for temporary snapshots while it loads state. RPC IDs
+    /// stay unique because `StateSnapshots::clear` keeps its counter.
+    db_id: U256,
     block_number: u64,
     block_hash: B256,
     fees: FeeSnapshot,
@@ -1374,7 +1378,7 @@ pub struct Backend<N: Network> {
     /// removed from the canonical chain due to a reorg.
     new_block_listeners: Arc<Mutex<Vec<UnboundedSender<ChainNotification>>>>,
     /// Keeps track of active state snapshots at a specific block.
-    active_state_snapshots: Arc<Mutex<HashMap<U256, StateSnapshot>>>,
+    active_state_snapshots: Arc<Mutex<StateSnapshots<StateSnapshot>>>,
     /// Blocks mined by transaction-hash fork replays, by block hash.
     fork_replayed_blocks: Arc<Mutex<BTreeMap<B256, ForkReplayedBlock>>>,
     print_logs: bool,
