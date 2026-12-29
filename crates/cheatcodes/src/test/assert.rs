@@ -31,8 +31,6 @@ trait AssertNum: Copy + fmt::Display {
 
     /// Returns the absolute value.
     fn magnitude(self) -> U256;
-
-    fn is_zero(self) -> bool;
 }
 
 impl AssertNum for U256 {
@@ -46,10 +44,6 @@ impl AssertNum for U256 {
 
     fn magnitude(self) -> U256 {
         self
-    }
-
-    fn is_zero(self) -> bool {
-        Self::is_zero(&self)
     }
 }
 
@@ -71,10 +65,6 @@ impl AssertNum for I256 {
 
     fn magnitude(self) -> U256 {
         self.unsigned_abs()
-    }
-
-    fn is_zero(self) -> bool {
-        Self::is_zero(&self)
     }
 }
 
@@ -466,10 +456,6 @@ impl_assertions! {
 impl_assertions! {
     |left, right, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
     (assertApproxEqAbs_0Call, assertApproxEqAbs_1Call),
-}
-
-impl_assertions! {
-    |left, right, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
     (assertApproxEqAbs_2Call, assertApproxEqAbs_3Call),
 }
 
@@ -477,21 +463,12 @@ impl_assertions! {
     |left, right, decimals, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
     |e| e.format_with_decimals(decimals),
     (assertApproxEqAbsDecimal_0Call, assertApproxEqAbsDecimal_1Call),
-}
-
-impl_assertions! {
-    |left, right, decimals, maxDelta| assert_approx_eq_abs(*left, *right, *maxDelta),
-    |e| e.format_with_decimals(decimals),
     (assertApproxEqAbsDecimal_2Call, assertApproxEqAbsDecimal_3Call),
 }
 
 impl_assertions! {
     |left, right, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
     (assertApproxEqRel_0Call, assertApproxEqRel_1Call),
-}
-
-impl_assertions! {
-    |left, right, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
     (assertApproxEqRel_2Call, assertApproxEqRel_3Call),
 }
 
@@ -499,11 +476,6 @@ impl_assertions! {
     |left, right, decimals, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
     |e| e.format_with_decimals(decimals),
     (assertApproxEqRelDecimal_0Call, assertApproxEqRelDecimal_1Call),
-}
-
-impl_assertions! {
-    |left, right, decimals, maxPercentDelta| assert_approx_eq_rel(*left, *right, *maxPercentDelta),
-    |e| e.format_with_decimals(decimals),
     (assertApproxEqRelDecimal_2Call, assertApproxEqRelDecimal_3Call),
 }
 
@@ -559,8 +531,8 @@ fn assert_approx_eq_rel<T: AssertNum>(
     right: T,
     max_delta: U256,
 ) -> Result<(), EqRelAssertionError<T>> {
-    let real_delta = if right.is_zero() {
-        if left.is_zero() {
+    let real_delta = if right.magnitude().is_zero() {
+        if left.magnitude().is_zero() {
             return Ok(());
         }
         EqRelDelta::Undefined
