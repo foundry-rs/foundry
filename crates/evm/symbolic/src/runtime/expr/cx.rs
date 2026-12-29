@@ -1,13 +1,140 @@
 use super::{hashcons::HashCons, *};
 use alloy_primitives::map::DefaultHashBuilder;
-use inturn::unsync::Interner;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
+
+/// Producer symbols occupy IDs `1..WORKER_SYMBOL_ID_BASE`; each parallel predicate worker `idx`
+/// interns its own local symbols in a disjoint deterministic range so symbol IDs (and therefore
+/// commutative operand ordering and emitted SMT text) never depend on thread scheduling.
+const WORKER_SYMBOL_ID_BASE: u32 = 1 << 24;
+const EXHAUSTED_SYMBOL_FALLBACK_NAME: &str = "__foundry_sym_exhausted__";
+
+enum SymbolTable {
+    Local(inturn::unsync::Interner<Symbol, DefaultHashBuilder>),
+    SharedProducer {
+        interner: Arc<inturn::sync::Interner<Symbol, DefaultHashBuilder>>,
+        count: u32,
+        fallback: Symbol,
+        exhausted: bool,
+    },
+    SharedWorker {
+        producer: Arc<inturn::sync::Interner<Symbol, DefaultHashBuilder>>,
+        local: inturn::unsync::Interner<Symbol, DefaultHashBuilder>,
+        id_base: u32,
+        id_limit: u32,
+        local_count: u32,
+        fallback: Symbol,
+        exhausted: bool,
+    },
+}
+
+impl SymbolTable {
+    const fn is_exhausted(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::SharedProducer { exhausted, .. } | Self::SharedWorker { exhausted, .. } => {
+                *exhausted
+            }
+        }
+    }
+
+    fn intern(&mut self, name: &str) -> Symbol {
+        match self {
+            Self::Local(interner) => interner.intern_mut(name),
+            Self::SharedProducer { interner, count, fallback, exhausted } => {
+                if *exhausted {
+                    return *fallback;
+                }
+                if let Some(sym) = interner.get(name) {
+                    return sym;
+                }
+                if *count >= WORKER_SYMBOL_ID_BASE - 1 {
+                    *exhausted = true;
+                    return *fallback;
+                }
+                let sym = interner.intern(name);
+                *count += 1;
+                debug_assert!(sym.id().get() < WORKER_SYMBOL_ID_BASE);
+                sym
+            }
+            Self::SharedWorker {
+                producer,
+                local,
+                id_base,
+                id_limit,
+                local_count,
+                fallback,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return *fallback;
+                }
+                if let Some(sym) = producer.get(name) {
+                    return sym;
+                }
+                if let Some(local_sym) = local.get(name) {
+                    let raw = *id_base + (local_sym.id().get() - 1);
+                    return Symbol::from_raw(
+                        NonZeroU32::new(raw).expect("worker symbol id is non-zero"),
+                    );
+                }
+                let Some(raw) = id_base.checked_add(*local_count).filter(|&id| id < *id_limit)
+                else {
+                    *exhausted = true;
+                    return *fallback;
+                };
+                let local_sym = local.intern_mut(name);
+                *local_count += 1;
+                debug_assert_eq!(local_sym.id().get(), *local_count);
+                Symbol::from_raw(NonZeroU32::new(raw).expect("worker symbol id is non-zero"))
+            }
+        }
+    }
+
+    fn resolve(&self, symbol: Symbol) -> &str {
+        match self {
+            Self::Local(interner) => interner.resolve(symbol),
+            Self::SharedProducer { interner, .. } => interner.resolve(symbol),
+            Self::SharedWorker { producer, local, id_base, id_limit, .. } => {
+                let raw = symbol.id().get();
+                if raw < WORKER_SYMBOL_ID_BASE {
+                    producer.resolve(symbol)
+                } else {
+                    assert!(
+                        raw >= *id_base && raw < *id_limit,
+                        "worker symbol {raw} outside range [{id_base}, {id_limit})"
+                    );
+                    let local_id =
+                        NonZeroU32::new(raw - *id_base + 1).expect("local symbol id is non-zero");
+                    local.resolve(Symbol::from_raw(local_id))
+                }
+            }
+        }
+    }
+}
+
+/// Shareable metadata snapshot of a shared [`SymCx`] produced by a handler-exploration thread and
+/// synchronized into parallel predicate worker contexts.
+///
+/// The underlying hash-cons tables and symbol interner are shared directly via `Arc`, so workers
+/// only need additive updates to recorded preimages, storage metadata, and length keys.
+pub(crate) struct SymCxMetaSnapshot {
+    replayable_inputs: SymbolicVars,
+    used_default_length: bool,
+    concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
+    concrete_keccak_addresses: HashMap<U256, U256>,
+    derived_addresses: HashMap<U256, U256>,
+    concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
+    namespace_slots: HashSet<U256>,
+    storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
+    unloaded_storage_symbols: SymbolicVars,
+    used_length_keys: HashSet<String>,
+}
 
 pub(crate) struct SymCx {
     words: HashCons<SymExprKind, SymExprMemo>,
     bools: HashCons<SymBoolExprKind, SymBoolExprMemo>,
     bytes: HashCons<SymBytesKind>,
-    symbols: Interner<Symbol, DefaultHashBuilder>,
+    symbols: SymbolTable,
     replayable_inputs: SymbolicVars,
     /// Whether a `bytes`, `string` or array value only got the default length.
     pub(crate) used_default_length: bool,
@@ -67,6 +194,7 @@ pub(crate) struct SavedConcreteSplitRecorder {
     alias: Option<Option<(SymExpr, Vec<SymExpr>)>>,
 }
 
+#[derive(Clone)]
 struct SymCxCache {
     zero: SymExpr,
     one: SymExpr,
@@ -77,22 +205,52 @@ struct SymCxCache {
 
 impl SymCx {
     pub(crate) fn new() -> Self {
-        let mut words = HashCons::new();
+        Self::with_tables(
+            HashCons::new(),
+            HashCons::new(),
+            HashCons::new(),
+            SymbolTable::Local(
+                inturn::unsync::Interner::with_hasher(DefaultHashBuilder::default()),
+            ),
+        )
+    }
+
+    /// Creates a symbolic context backed by thread-safe sharded hash-cons tables and a shared
+    /// symbol interner so parallel predicate workers share canonical expression and symbol
+    /// identities with a handler producer.
+    pub(crate) fn new_shared() -> Self {
+        let interner = Arc::new(inturn::sync::Interner::<Symbol, _>::with_hasher(
+            DefaultHashBuilder::default(),
+        ));
+        let fallback = interner.intern(EXHAUSTED_SYMBOL_FALLBACK_NAME);
+        debug_assert!(fallback.id().get() < WORKER_SYMBOL_ID_BASE);
+        Self::with_tables(
+            HashCons::new_shared(),
+            HashCons::new_shared(),
+            HashCons::new_shared(),
+            SymbolTable::SharedProducer { interner, count: 1, fallback, exhausted: false },
+        )
+    }
+
+    fn with_tables(
+        mut words: HashCons<SymExprKind, SymExprMemo>,
+        mut bools: HashCons<SymBoolExprKind, SymBoolExprMemo>,
+        mut bytes: HashCons<SymBytesKind>,
+        symbols: SymbolTable,
+    ) -> Self {
         let zero = SymExpr { kind: words.make(SymExprKind::Const(U256::ZERO)) };
         let one = SymExpr { kind: words.make(SymExprKind::Const(U256::ONE)) };
 
-        let mut bools = HashCons::new();
         let bool_true = SymBoolExpr { kind: bools.make(SymBoolExprKind::Const(true)) };
         let bool_false = SymBoolExpr { kind: bools.make(SymBoolExprKind::Const(false)) };
 
-        let mut bytes = HashCons::new();
         let bytes_empty = SymBytes { kind: bytes.make(SymBytesKind::Concrete(Vec::new())) };
 
         Self {
             words,
             bools,
             bytes,
-            symbols: Interner::with_hasher(DefaultHashBuilder::default()),
+            symbols,
             replayable_inputs: SymbolicVars::default(),
             used_default_length: false,
             concrete_keccak_preimages: BTreeMap::new(),
@@ -114,6 +272,112 @@ impl SymCx {
             used_length_keys: HashSet::default(),
             constraint_facts: None,
         }
+    }
+
+    /// Creates a worker context sharing this producer's hash-cons tables and read-only producer
+    /// symbol table while allocating worker-local symbols from a deterministic per-worker ID range.
+    pub(crate) fn fork_shared(&self, worker_idx: usize, worker_count: usize) -> Self {
+        let SymbolTable::SharedProducer { interner: producer, fallback, exhausted, .. } =
+            &self.symbols
+        else {
+            panic!("SymCx::fork_shared requires SymCx::new_shared");
+        };
+        let available = u32::MAX - WORKER_SYMBOL_ID_BASE;
+        let stride = u32::try_from(worker_count.max(1)).ok().map_or(0, |n| available / n);
+        let id_base = (worker_idx < worker_count && stride > 0)
+            .then(|| {
+                u32::try_from(worker_idx)
+                    .ok()
+                    .and_then(|idx| idx.checked_mul(stride))
+                    .and_then(|offset| WORKER_SYMBOL_ID_BASE.checked_add(offset))
+            })
+            .flatten();
+        let (id_base, id_limit, worker_exhausted) = match id_base {
+            Some(base) => (base, base.saturating_add(stride), *exhausted),
+            None => (WORKER_SYMBOL_ID_BASE, WORKER_SYMBOL_ID_BASE, true),
+        };
+        Self {
+            words: self.words.clone_shared(),
+            bools: self.bools.clone_shared(),
+            bytes: self.bytes.clone_shared(),
+            symbols: SymbolTable::SharedWorker {
+                producer: Arc::clone(producer),
+                local: inturn::unsync::Interner::with_hasher(DefaultHashBuilder::default()),
+                id_base,
+                id_limit,
+                local_count: 0,
+                fallback: *fallback,
+                exhausted: worker_exhausted,
+            },
+            replayable_inputs: self.replayable_inputs.clone(),
+            used_default_length: self.used_default_length,
+            concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
+            concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
+            derived_addresses: self.derived_addresses.clone(),
+            concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
+            word_eq_depth: 0,
+            word_eq_budget: 0,
+            namespace_slots: self.namespace_slots.clone(),
+            storage_read_keys: self.storage_read_keys.clone(),
+            unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
+            cache: self.cache.clone(),
+            solver_normalized_words: HashMap::default(),
+            solver_zero_checks: HashMap::default(),
+            bitwise_bool_word_conditions: HashMap::default(),
+            deadline: None,
+            pending_concrete_ite_split: None,
+            pending_address_alias_split: None,
+            used_length_keys: self.used_length_keys.clone(),
+            constraint_facts: None,
+        }
+    }
+
+    /// Captures a shareable metadata snapshot of a shared symbolic context for parallel workers.
+    pub(crate) fn meta_snapshot(&self) -> SymCxMetaSnapshot {
+        debug_assert!(matches!(self.symbols, SymbolTable::SharedProducer { .. }));
+        SymCxMetaSnapshot {
+            replayable_inputs: self.replayable_inputs.clone(),
+            used_default_length: self.used_default_length,
+            concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
+            concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
+            derived_addresses: self.derived_addresses.clone(),
+            concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
+            namespace_slots: self.namespace_slots.clone(),
+            storage_read_keys: self.storage_read_keys.clone(),
+            unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
+            used_length_keys: self.used_length_keys.clone(),
+        }
+    }
+
+    /// Synchronizes a worker context with the latest producer metadata snapshot while preserving
+    /// the worker's own recorded metadata, caches, and deadline.
+    pub(crate) fn sync_meta_from(&mut self, snapshot: &SymCxMetaSnapshot) {
+        self.replayable_inputs.extend(snapshot.replayable_inputs.iter().copied());
+        self.used_default_length |= snapshot.used_default_length;
+        for (&hash, preimage) in &snapshot.concrete_keccak_preimages {
+            self.concrete_keccak_preimages.entry(hash).or_insert_with(|| Arc::clone(preimage));
+        }
+        for (&addr, &hash) in &snapshot.concrete_keccak_addresses {
+            self.concrete_keccak_addresses.entry(addr).or_insert(hash);
+        }
+        for (&addr, &hash) in &snapshot.derived_addresses {
+            self.derived_addresses.insert(addr, hash);
+        }
+        for (&hash, preimage) in &snapshot.concrete_sha256_preimages {
+            self.concrete_sha256_preimages.entry(hash).or_insert_with(|| Arc::clone(preimage));
+        }
+        self.namespace_slots.extend(snapshot.namespace_slots.iter().copied());
+        for (&sym, (addr, key)) in &snapshot.storage_read_keys {
+            self.storage_read_keys.entry(sym).or_insert_with(|| (*addr, key.clone()));
+        }
+        self.unloaded_storage_symbols.extend(snapshot.unloaded_storage_symbols.iter().copied());
+        for key in &snapshot.used_length_keys {
+            self.mark_used_length_key(key);
+        }
+    }
+
+    pub(crate) const fn used_length_keys(&self) -> &HashSet<String> {
+        &self.used_length_keys
     }
 
     pub(in crate::runtime) fn mk_expr_kind(&mut self, expr: SymExprKind) -> SymExpr {
@@ -144,7 +408,13 @@ impl SymCx {
     }
 
     pub(crate) fn intern(&mut self, name: &str) -> Symbol {
-        self.symbols.intern_mut(name)
+        self.symbols.intern(name)
+    }
+
+    /// Returns whether a partitioned shared symbol table ran out of IDs and returned the fallback
+    /// sentinel instead of interning a new symbol.
+    pub(crate) const fn symbols_exhausted(&self) -> bool {
+        self.symbols.is_exhausted()
     }
 
     pub(crate) fn symbol_name(&self, symbol: Symbol) -> &str {

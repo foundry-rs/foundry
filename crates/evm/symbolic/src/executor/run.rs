@@ -1,6 +1,11 @@
 use super::*;
 use foundry_evm::executors::should_ignore_revert;
-use std::cmp::Reverse;
+use std::{
+    any::Any,
+    cmp::Reverse,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{Condvar, PoisonError},
+};
 
 /// How many nonces of each account the search for the contracts it created in setup tries.
 const MAX_SETUP_CREATE_NONCES: u64 = 1_000;
@@ -33,6 +38,7 @@ impl SymbolicExecutor {
             unwritten_storage_counterexample: None,
             unobserved_sender: None,
             lenient_fuzz_target: None,
+            suite_used_length_keys: Vec::new(),
         }
     }
 
@@ -59,6 +65,7 @@ impl SymbolicExecutor {
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.lenient_fuzz_target = None;
+        self.suite_used_length_keys.clear();
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
         self.cx.set_deadline(self.deadline);
     }
@@ -69,7 +76,18 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         use_wall_clock_deadline: bool,
     ) -> Result<(), SymbolicError> {
+        self.begin_run_with_cx(executor, use_wall_clock_deadline, SymCx::new())
+    }
+
+    fn begin_run_with_cx(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        use_wall_clock_deadline: bool,
+        cx: SymCx,
+    ) -> Result<(), SymbolicError> {
         self.reset_run_state(use_wall_clock_deadline);
+        self.cx = cx;
+        self.cx.set_deadline(self.deadline);
         // Record the preimages of the CREATE2 deployments and Keccak hashes setup made, so a
         // later CREATE2 address compares with theirs and a storage slot setup hashed, such as a
         // mapping entry, compares with a symbolic one.
@@ -272,16 +290,26 @@ impl SymbolicExecutor {
 
     /// Returns any deferred incomplete reason.
     pub(super) fn deferred_incomplete(&self) -> Option<(SymbolicStopReason, String)> {
-        if self.deferred_incomplete.is_none()
+        let cut_loop_uncovered =
+            self.config.loop_bound.is_some() && !self.cut_loops.iter().all(CutLoop::is_covered);
+        self.deferred_incomplete_message(self.deferred_incomplete, cut_loop_uncovered)
+    }
+
+    fn deferred_incomplete_message(
+        &self,
+        deferred: Option<DeferredIncomplete>,
+        cut_loop_uncovered: bool,
+    ) -> Option<(SymbolicStopReason, String)> {
+        if deferred.is_none()
+            && cut_loop_uncovered
             && let Some(bound) = self.config.loop_bound
-            && !self.cut_loops.iter().all(CutLoop::is_covered)
         {
             return Some((
                 SymbolicStopReason::Stuck,
                 format!("symbolic loop bound exceeded ({bound})"),
             ));
         }
-        Some(match self.deferred_incomplete? {
+        Some(match deferred? {
             DeferredIncomplete::Unsupported(reason) => (
                 SymbolicStopReason::Stuck,
                 format!("unsupported symbolic execution feature: {reason}"),
@@ -309,8 +337,16 @@ impl SymbolicExecutor {
     /// Returns why a run that ended with `err` is incomplete. A path dropped at the depth limit
     /// before says more than a limit of the search that went on after it.
     pub(super) fn incomplete_reason(&self, err: &SymbolicError) -> (SymbolicStopReason, String) {
-        self.deferred_incomplete()
-            .filter(|_| self.deferred_incomplete == Some(DeferredIncomplete::DepthLimit))
+        self.incomplete_reason_for(err, self.deferred_incomplete)
+    }
+
+    fn incomplete_reason_for(
+        &self,
+        err: &SymbolicError,
+        deferred: Option<DeferredIncomplete>,
+    ) -> (SymbolicStopReason, String) {
+        self.deferred_incomplete_message(deferred, false)
+            .filter(|_| deferred == Some(DeferredIncomplete::DepthLimit))
             .unwrap_or_else(|| (err.stop_reason(), err.to_string()))
     }
 
@@ -550,6 +586,38 @@ impl SymbolicExecutor {
         }
     }
 
+    /// Explores bounded symbolic call sequences once and checks one or more invariant predicates
+    /// in parallel while returning an independent result for each predicate.
+    ///
+    /// Single-predicate suites delegate directly to [`Self::run_invariant`]. Multi-predicate
+    /// suites share one handler exploration and evaluate predicates across a bounded worker pool
+    /// where each predicate keeps its own solver budget and `symbolic.timeout` allowance.
+    pub fn run_invariant_suite<'a>(
+        &mut self,
+        input: SymbolicInvariantSuiteRunInput<'a>,
+    ) -> Vec<SymbolicInvariantRunResult> {
+        match input.invariants.as_slice() {
+            [] => Vec::new(),
+            [invariant] => vec![self.run_invariant(SymbolicInvariantRunInput {
+                executor: input.executor,
+                invariant_address: input.invariant_address,
+                sender: input.sender,
+                invariant,
+                after_invariant: input.after_invariant,
+                targets: input.targets,
+                senders: input.senders,
+                excluded_senders: input.excluded_senders,
+                depth: input.depth,
+                min_depth: input.min_depth,
+                check_interval: input.check_interval,
+                fail_on_revert: input.fail_on_revert,
+                ffi_enabled: input.ffi_enabled,
+                dynamic_targets: input.dynamic_targets,
+            })],
+            _ => self.run_invariant_suite_parallel(&input),
+        }
+    }
+
     /// Returns the keys of `symbolic.dynamic_lengths` that set no length in the last run.
     pub fn unused_length_keys(&self) -> impl Iterator<Item = &str> {
         self.config
@@ -557,6 +625,17 @@ impl SymbolicExecutor {
             .keys()
             .map(String::as_str)
             .filter(|key| !self.cx.is_used_length_key(key))
+    }
+
+    /// Returns the keys of `symbolic.dynamic_lengths` that set no length for predicate `idx` in
+    /// the last multi-predicate suite run, falling back to [`Self::unused_length_keys`] for
+    /// single-predicate runs.
+    pub fn unused_length_keys_for_suite_predicate(&self, idx: usize) -> impl Iterator<Item = &str> {
+        let used = self.suite_used_length_keys.get(idx);
+        self.config.dynamic_lengths.keys().map(String::as_str).filter(move |key| match used {
+            Some(used) => !used.contains(*key),
+            None => !self.cx.is_used_length_key(key),
+        })
     }
 
     /// Searches for invariant-breaking inputs after one symbolic handler call.
@@ -1099,107 +1178,174 @@ impl SymbolicExecutor {
         completed_paths: &mut usize,
         explored_depth: &mut usize,
     ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
-        if input.targets.is_empty() {
+        let params = InvariantExplorationParams {
+            executor: &input.executor,
+            invariant_address: input.invariant_address,
+            sender: input.sender,
+            after_invariant: input.after_invariant,
+            targets: &input.targets,
+            senders: &input.senders,
+            excluded_senders: &input.excluded_senders,
+            depth: input.depth,
+            min_depth: input.min_depth,
+            check_interval: input.check_interval,
+            fail_on_revert: input.fail_on_revert,
+            ffi_enabled: input.ffi_enabled,
+            dynamic_targets: input.dynamic_targets.as_ref(),
+        };
+        let mut sink = SinglePredicateSink {
+            executor: &input.executor,
+            invariant_address: input.invariant_address,
+            invariant: input.invariant,
+            explored_depth,
+            unchecked: false,
+            counterexample: None,
+        };
+        let summary = self.explore_invariant_sequences(&params, &mut sink, completed_paths)?;
+        if let Some(counterexample) = sink.counterexample {
+            return Ok(counterexample);
+        }
+        if let Some((kind, reason)) = self.deferred_incomplete() {
+            return Ok(SymbolicInvariantRunResult::Incomplete {
+                kind,
+                reason,
+                stats: self.stats_with_paths(*completed_paths),
+            });
+        }
+        if summary.reaches_new_target {
+            return Ok(SymbolicInvariantRunResult::Incomplete {
+                kind: SymbolicStopReason::Stuck,
+                reason: "symbolic invariant execution does not model targets discovered during \
+                         the run"
+                    .to_string(),
+                stats: self.stats_with_paths(*completed_paths),
+            });
+        }
+        if summary.sequence_unchecked || sink.unchecked {
+            return Ok(SymbolicInvariantRunResult::Incomplete {
+                kind: SymbolicStopReason::Stuck,
+                reason: "no successful symbolic paths".to_string(),
+                stats: self.stats_with_paths(*completed_paths),
+            });
+        }
+
+        Ok(SymbolicInvariantRunResult::Safe(self.stats_with_paths(*completed_paths)))
+    }
+
+    /// Explores bounded invariant handler sequences once and delegates predicate checks, handler
+    /// failures, and depth milestones to `sink`. Shared by both single-predicate `run_invariant`
+    /// and multi-predicate `run_invariant_suite`.
+    fn explore_invariant_sequences<'a>(
+        &mut self,
+        params: &InvariantExplorationParams<'_, 'a>,
+        sink: &mut impl InvariantCheckSink<'a>,
+        completed_paths: &mut usize,
+    ) -> Result<InvariantExplorationSummary, SymbolicError> {
+        if params.targets.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant has no targets"));
         }
 
         let mut senders =
-            if input.senders.is_empty() { vec![input.sender] } else { input.senders.clone() };
-        senders.retain(|sender| !input.excluded_senders.contains(sender));
+            if params.senders.is_empty() { vec![params.sender] } else { params.senders.to_vec() };
+        senders.retain(|sender| !params.excluded_senders.contains(sender));
         if senders.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant senders are excluded"));
         }
         let after_invariant_for =
-            |steps_len: usize| input.after_invariant.filter(|_| steps_len == input.depth);
+            |steps_len: usize| params.after_invariant.filter(|_| steps_len == params.depth);
         let mut initial_state = PathState::empty(
             &mut self.cx,
-            input.invariant_address,
-            input.sender,
-            input.ffi_enabled,
+            params.invariant_address,
+            params.sender,
+            params.ffi_enabled,
         );
-        initial_state.apply_executor_env(&mut self.cx, &input.executor)?;
+        initial_state.apply_executor_env(&mut self.cx, params.executor)?;
         initial_state.world.set_storage_layout(self.config.storage_layout);
-        self.folded_slots = FoldedSlots::register(&mut self.cx, &input.executor, self.deadline);
+        self.folded_slots = FoldedSlots::register(&mut self.cx, params.executor, self.deadline);
         let initial = SequencePath { state: initial_state, steps: Vec::new() };
 
         // Like Forge, check the state right after `setUp` before any sequence call.
-        let checks = self.execute_invariant_check(
-            &input.executor,
-            &initial.state,
-            input.invariant_address,
-            input.invariant,
-            after_invariant_for(0),
-            completed_paths,
-        )?;
-        // Whether a check that a pass relies on completed on no path.
-        let mut unchecked = checks.is_empty();
-        for outcome in checks {
-            if outcome.failed {
-                return self.invariant_counterexample(
-                    SymbolicInvariantCounterexampleKind::Predicate,
+        if sink.should_stop()
+            || self.cx.symbols_exhausted()
+            || matches!(
+                sink.check_state(
+                    self,
+                    &initial.state,
                     &initial.steps,
-                    &outcome.state,
-                    *completed_paths,
-                );
-            }
+                    true,
+                    after_invariant_for(0),
+                    false,
+                    completed_paths,
+                )?,
+                InvariantStepAction::Stop
+            )
+            || sink.flush_checks(self, *completed_paths)
+        {
+            return Ok(InvariantExplorationSummary::stopped());
         }
 
         // When every state is checked alike, a sequence with a reverted call that changed nothing
         // finds only what the sequence without it finds.
-        let same_checks = input.check_interval == 1 && input.after_invariant.is_none();
+        let same_checks = params.check_interval == 1 && params.after_invariant.is_none();
         let mut completed_call = false;
         let mut reaches_new_target = false;
+        let mut sequence_unchecked = false;
         let mut frontier = vec![initial];
-        for depth in 0..input.depth {
+        for depth in 0..params.depth {
+            if sink.should_stop() {
+                return Ok(InvariantExplorationSummary::stopped());
+            }
             self.check_timeout()?;
             // A run can also end here. Longer runs do not make its final checks, so the paths of
             // these checks do not continue the sequences.
-            if depth >= input.min_depth {
+            if depth >= params.min_depth {
                 let checked =
-                    symbolic_invariant_should_check(depth, input.depth, input.check_interval);
-                let (check, after_invariant) = if checked {
-                    (input.after_invariant, None)
-                } else {
-                    (Some(input.invariant), input.after_invariant)
-                };
-                if let Some(check) = check {
+                    symbolic_invariant_should_check(depth, params.depth, params.check_interval);
+                if !checked || params.after_invariant.is_some() {
                     for sequence in &frontier {
-                        let checks = self.execute_invariant_check(
-                            &input.executor,
-                            &sequence.state,
-                            input.invariant_address,
-                            check,
-                            after_invariant,
-                            completed_paths,
-                        )?;
-                        unchecked |= checks.is_empty();
-                        for outcome in checks {
-                            if outcome.failed {
-                                return self.invariant_counterexample(
-                                    SymbolicInvariantCounterexampleKind::Predicate,
+                        if sink.should_stop()
+                            || matches!(
+                                sink.check_state(
+                                    self,
+                                    &sequence.state,
                                     &sequence.steps,
-                                    &outcome.state,
-                                    *completed_paths,
-                                );
-                            }
+                                    !checked,
+                                    params.after_invariant,
+                                    false,
+                                    completed_paths,
+                                )?,
+                                InvariantStepAction::Stop
+                            )
+                        {
+                            return Ok(InvariantExplorationSummary::stopped());
                         }
+                    }
+                    if sink.flush_checks(self, *completed_paths) {
+                        return Ok(InvariantExplorationSummary::stopped());
                     }
                 }
             }
             // Sequences too short for a run have not made the checks of its end.
-            if (same_checks || depth >= input.min_depth)
-                && !unchecked
+            let handler_complete = (same_checks || depth >= params.min_depth)
+                && !sequence_unchecked
                 && !reaches_new_target
-                && self.deferred_incomplete().is_none()
-            {
-                *explored_depth = depth;
+                && self.deferred_incomplete().is_none();
+            if sink.on_depth_ready(self, depth, handler_complete, *completed_paths) {
+                return Ok(InvariantExplorationSummary::stopped());
             }
+
             let mut next_frontier = Vec::new();
             for sequence in frontier {
+                if sink.should_stop() {
+                    return Ok(InvariantExplorationSummary::stopped());
+                }
                 self.check_timeout()?;
-                let previous_len = next_frontier.len();
-                for (target_idx, target) in input.targets.iter().enumerate() {
+                let mut sequence_continued = false;
+                for (target_idx, target) in params.targets.iter().enumerate() {
                     for (sender_idx, sender) in senders.iter().copied().enumerate() {
+                        if sink.should_stop() {
+                            return Ok(InvariantExplorationSummary::stopped());
+                        }
                         self.check_timeout()?;
                         let prefix = format!("sequence_{depth}_{target_idx}_{sender_idx}");
                         let calldatas = SymbolicCalldata::variants_with_prefix(
@@ -1209,6 +1355,9 @@ impl SymbolicExecutor {
                             &prefix,
                         )?;
                         for calldata in calldatas {
+                            if self.cx.symbols_exhausted() {
+                                return Ok(InvariantExplorationSummary::stopped());
+                            }
                             let step = SequenceStepTemplate {
                                 sender,
                                 address: target.address,
@@ -1217,53 +1366,73 @@ impl SymbolicExecutor {
                                 calldata,
                             };
                             let calldata = step.calldata.call_data(&mut self.cx);
+                            if self.cx.symbols_exhausted() {
+                                return Ok(InvariantExplorationSummary::stopped());
+                            }
                             let constraints = step.calldata.constraints().to_vec();
                             let mut call = self.prepare_sequence_call(
-                                &input.executor,
+                                params.executor,
                                 sequence.state.clone(),
                                 target.address,
                                 sender,
                                 calldata,
                                 constraints,
                             )?;
+                            if self.cx.symbols_exhausted() {
+                                return Ok(InvariantExplorationSummary::stopped());
+                            }
 
                             while let Some(outcome) = self.execute_sequence_call_next(
-                                &input.executor,
+                                params.executor,
                                 &mut call,
                                 completed_paths,
                             )? {
+                                if self.cx.symbols_exhausted() {
+                                    return Ok(InvariantExplorationSummary::stopped());
+                                }
                                 let mut steps = sequence.steps.clone();
                                 steps.push(step.clone());
-                                if let Some(targets) = &input.dynamic_targets
+                                if let Some(targets) = params.dynamic_targets
                                     && !reaches_new_target
                                     && !matches!(outcome.status, CallStatus::Failure)
                                 {
                                     reaches_new_target = self.reaches_new_target(
-                                        &input.executor,
+                                        params.executor,
                                         &outcome.state,
-                                        input.invariant_address,
+                                        params.invariant_address,
                                         targets,
                                     )?;
+                                    if self.cx.symbols_exhausted() {
+                                        return Ok(InvariantExplorationSummary::stopped());
+                                    }
                                 }
 
                                 let failed = outcome.failed();
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
-                                        return self.invariant_counterexample(
+                                        if sink.on_handler_failure(
+                                            self,
                                             SymbolicInvariantCounterexampleKind::Handler,
                                             &steps,
                                             &outcome.state,
                                             *completed_paths,
-                                        );
+                                        )? {
+                                            return Ok(InvariantExplorationSummary::stopped());
+                                        }
+                                        continue;
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
-                                        if input.fail_on_revert && failed {
-                                            return self.invariant_counterexample(
+                                        if params.fail_on_revert && failed {
+                                            if sink.on_handler_failure(
+                                                self,
                                                 SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &outcome.state,
                                                 *completed_paths,
-                                            );
+                                            )? {
+                                                return Ok(InvariantExplorationSummary::stopped());
+                                            }
+                                            continue;
                                         }
                                         // A top-level call that itself reverts cannot change
                                         // persistent state, but it still consumes one invariant
@@ -1290,44 +1459,52 @@ impl SymbolicExecutor {
                                 // the check.
                                 let after_invariant = after_invariant_for(steps.len());
                                 let skip_check = failed
-                                    && input.check_interval == 1
+                                    && params.check_interval == 1
                                     && after_invariant.is_none()
                                     && !post_state.clone().settle_expectations();
+                                let carry_state = steps.len() < params.depth;
                                 if !skip_check
                                     && symbolic_invariant_should_check(
                                         steps.len(),
-                                        input.depth,
-                                        input.check_interval,
+                                        params.depth,
+                                        params.check_interval,
                                     )
                                 {
-                                    let checks = self.execute_invariant_check(
-                                        &input.executor,
+                                    match sink.check_state(
+                                        self,
                                         &post_state,
-                                        input.invariant_address,
-                                        input.invariant,
+                                        &steps,
+                                        true,
                                         after_invariant,
+                                        carry_state,
                                         completed_paths,
-                                    )?;
-                                    unchecked |= checks.is_empty();
-                                    for mut invariant_outcome in checks {
-                                        if invariant_outcome.failed {
-                                            return self.invariant_counterexample(
-                                                SymbolicInvariantCounterexampleKind::Predicate,
-                                                &steps,
-                                                &invariant_outcome.state,
-                                                *completed_paths,
-                                            );
+                                    )? {
+                                        InvariantStepAction::Stop => {
+                                            return Ok(InvariantExplorationSummary::stopped());
                                         }
-                                        let mut state = post_state.clone();
-                                        state.take_noncommitting_check_state(
-                                            &mut invariant_outcome.state,
-                                        );
-                                        next_frontier
-                                            .push(SequencePath { state, steps: steps.clone() });
+                                        InvariantStepAction::Continue {
+                                            continued,
+                                            next_states,
+                                        } => {
+                                            sequence_continued |= continued;
+                                            for state in next_states {
+                                                next_frontier.push(SequencePath {
+                                                    state,
+                                                    steps: steps.clone(),
+                                                });
+                                            }
+                                        }
                                     }
                                 } else {
-                                    next_frontier.push(SequencePath { state: post_state, steps });
+                                    sequence_continued = true;
+                                    if carry_state {
+                                        next_frontier
+                                            .push(SequencePath { state: post_state, steps });
+                                    }
                                 }
+                            }
+                            if self.cx.symbols_exhausted() {
+                                return Ok(InvariantExplorationSummary::stopped());
                             }
                         }
                     }
@@ -1335,49 +1512,390 @@ impl SymbolicExecutor {
                 // No handler call continues this sequence. The first call has to complete, as only
                 // the state after `setUp` was checked. A sequence that is too short to be a run
                 // never got `afterInvariant`, nor the final check unless the interval has one here.
-                if next_frontier.len() == previous_len {
-                    unchecked |= (depth == 0 && !completed_call)
-                        || (depth < input.min_depth
-                            && (input.after_invariant.is_some()
+                if !sequence_continued {
+                    sequence_unchecked |= (depth == 0 && !completed_call)
+                        || (depth < params.min_depth
+                            && (params.after_invariant.is_some()
                                 || !symbolic_invariant_should_check(
                                     depth,
-                                    input.depth,
-                                    input.check_interval,
+                                    params.depth,
+                                    params.check_interval,
                                 )));
                 }
             }
 
+            if sink.flush_checks(self, *completed_paths) {
+                return Ok(InvariantExplorationSummary::stopped());
+            }
             if next_frontier.is_empty() {
                 break;
             }
             frontier = next_frontier;
         }
 
-        if let Some((kind, reason)) = self.deferred_incomplete() {
-            return Ok(SymbolicInvariantRunResult::Incomplete {
-                kind,
-                reason,
-                stats: self.stats_with_paths(*completed_paths),
-            });
+        if sink.flush_checks(self, *completed_paths) {
+            return Ok(InvariantExplorationSummary::stopped());
         }
-        if reaches_new_target {
-            return Ok(SymbolicInvariantRunResult::Incomplete {
-                kind: SymbolicStopReason::Stuck,
-                reason: "symbolic invariant execution does not model targets discovered during \
-                         the run"
-                    .to_string(),
-                stats: self.stats_with_paths(*completed_paths),
-            });
+        Ok(InvariantExplorationSummary { reaches_new_target, sequence_unchecked })
+    }
+
+    /// Explores handler sequences once via [`Self::explore_invariant_sequences`] and evaluates
+    /// predicates across a bounded worker pool where each predicate receives its own solver budget
+    /// and `symbolic.timeout` allowance.
+    fn run_invariant_suite_parallel<'a>(
+        &mut self,
+        input: &SymbolicInvariantSuiteRunInput<'a>,
+    ) -> Vec<SymbolicInvariantRunResult> {
+        let count = input.invariants.len();
+        if let Err(err) = self.begin_run_with_cx(&input.executor, true, SymCx::new_shared()) {
+            return vec![
+                SymbolicInvariantRunResult::Incomplete {
+                    kind: err.stop_reason(),
+                    reason: err.to_string(),
+                    stats: SymbolicStats::default(),
+                };
+                count
+            ];
         }
-        if unchecked {
-            return Ok(SymbolicInvariantRunResult::Incomplete {
-                kind: SymbolicStopReason::Stuck,
-                reason: "no successful symbolic paths".to_string(),
-                stats: self.stats_with_paths(*completed_paths),
-            });
+        let default_unobserved_sender = input.senders.is_empty().then_some(input.sender);
+        self.unobserved_sender = default_unobserved_sender;
+
+        let max_workers = input
+            .max_workers
+            .unwrap_or_else(|| thread::available_parallelism().map(usize::from).unwrap_or(1))
+            .max(1);
+        let params = InvariantExplorationParams {
+            executor: &input.executor,
+            invariant_address: input.invariant_address,
+            sender: input.sender,
+            after_invariant: input.after_invariant,
+            targets: &input.targets,
+            senders: &input.senders,
+            excluded_senders: &input.excluded_senders,
+            depth: input.depth,
+            min_depth: input.min_depth,
+            check_interval: input.check_interval,
+            fail_on_revert: input.fail_on_revert,
+            ffi_enabled: input.ffi_enabled,
+            dynamic_targets: input.dynamic_targets.as_ref(),
+        };
+
+        let mut final_results = vec![None; count];
+        let mut per_predicate_used_keys = vec![HashSet::default(); count];
+        let mut fallback_indices = Vec::new();
+        let mut handler_budget = self.timeout();
+        let mut last_producer_ok = true;
+
+        let initial_sat_cache = self.solver.sat_cache_snapshot();
+        let predicate_slots = (0..count)
+            .map(|idx| {
+                let mut exec = Self::new(self.config.clone());
+                exec.cx = self.cx.fork_shared(idx, count);
+                exec.unobserved_sender = default_unobserved_sender;
+                exec.solver.merge_sat_cache(&initial_sat_cache);
+                let fallback_standalone = exec.cx.symbols_exhausted();
+                Mutex::new(SuitePredicateState {
+                    idx,
+                    predicate: input.invariants[idx],
+                    exec,
+                    remaining_budget: self.timeout(),
+                    predicate_paths: 0,
+                    explored_depth: 0,
+                    unchecked: false,
+                    observed_sender: false,
+                    hit_wall_timeout: false,
+                    fallback_standalone,
+                    retry_hard_arithmetic: false,
+                    outcome: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        let pool_state = Mutex::new(SuitePoolState::default());
+        let helper_panicked = AtomicBool::new(false);
+        let work_cv = Condvar::new();
+        let done_cv = Condvar::new();
+
+        let helper_count = count.min(max_workers).saturating_sub(1);
+        thread::scope(|scope| {
+            let make_executor = input.make_executor;
+            {
+                let mut state = pool_state.lock().unwrap_or_else(PoisonError::into_inner);
+                for _ in 0..helper_count {
+                    // Gracefully fall back to fewer workers if the OS refuses thread creation.
+                    if thread::Builder::new()
+                        .name("sym-inv-worker".to_string())
+                        .stack_size(SUITE_WORKER_STACK_SIZE)
+                        .spawn_scoped(scope, || {
+                            suite_worker_loop(
+                                &predicate_slots,
+                                &pool_state,
+                                &helper_panicked,
+                                &work_cv,
+                                &done_cv,
+                                make_executor,
+                            );
+                        })
+                        .is_ok()
+                    {
+                        state.live_helpers += 1;
+                    }
+                }
+            }
+            let _shutdown = PoolShutdownGuard { state: &pool_state, work_cv: &work_cv };
+            let local_executor = make_executor();
+            let mut local_sessions = HashMap::default();
+            let mut active_slot_indices = (0..count).collect::<Vec<_>>();
+
+            for mode in [DeferredPathMode::Skip, DeferredPathMode::Yield, DeferredPathMode::Drain] {
+                if helper_panicked.load(Ordering::Acquire)
+                    || input.should_stop.is_some_and(|stop| stop())
+                {
+                    break;
+                }
+                if mode != DeferredPathMode::Skip {
+                    if !self.retries_nested_deferred(last_producer_ok)
+                        || handler_budget.is_some_and(|rem| rem.is_zero())
+                    {
+                        break;
+                    }
+                    active_slot_indices.retain(|&slot_idx| {
+                        let pred = predicate_slots[slot_idx]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        !pred.fallback_standalone
+                            && pred.exec.stateless_retry_safe
+                            && !pred.hit_wall_timeout
+                            && pred.remaining_budget.is_none_or(|rem| !rem.is_zero())
+                            && pred.retry_hard_arithmetic
+                    });
+                    if active_slot_indices.is_empty() {
+                        break;
+                    }
+                    self.deferred_incomplete = None;
+                    self.cut_loops.clear();
+                    self.depth_limited_paths = 0;
+                    self.unobserved_sender = default_unobserved_sender;
+                    self.nested_deferred_mode = mode;
+                    for &slot_idx in &active_slot_indices {
+                        let mut pred = predicate_slots[slot_idx]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        pred.exec.deferred_incomplete = None;
+                        pred.exec.cut_loops.clear();
+                        pred.exec.depth_limited_paths = 0;
+                        pred.exec.unobserved_sender = default_unobserved_sender;
+                        pred.exec.nested_deferred_mode = mode;
+                        pred.predicate_paths = 0;
+                        pred.explored_depth = 0;
+                        pred.unchecked = false;
+                        pred.observed_sender = false;
+                        pred.retry_hard_arithmetic = false;
+                        pred.outcome = None;
+                    }
+                }
+
+                self.deadline = handler_budget.map(|rem| Instant::now() + rem);
+                self.cx.set_deadline(self.deadline);
+
+                let mut sink = ParallelSuiteSink {
+                    should_stop: input.should_stop,
+                    invariant_address: input.invariant_address,
+                    default_unobserved_sender,
+                    predicate_slots: &predicate_slots,
+                    active_slot_indices: &active_slot_indices,
+                    pool_state: &pool_state,
+                    helper_panicked: &helper_panicked,
+                    work_cv: &work_cv,
+                    done_cv: &done_cv,
+                    local_executor: &local_executor,
+                    local_sessions: &mut local_sessions,
+                    pending_items: Vec::new(),
+                    last_sat_gen: self.solver.sat_cache_generation(),
+                    handler_budget,
+                    handler_work_start: Instant::now(),
+                };
+
+                let mut handler_paths = 0usize;
+                let res = self.explore_invariant_sequences(&params, &mut sink, &mut handler_paths);
+                if res.is_err() && !sink.should_stop() && !self.cx.symbols_exhausted() {
+                    let _ = sink.flush_checks(self, handler_paths);
+                }
+                sink.charge_handler_time(self);
+                handler_budget = sink.handler_budget;
+                last_producer_ok = res.is_ok();
+                let stopped = sink.should_stop();
+
+                if stopped {
+                    break;
+                }
+
+                // If the partitioned shared producer symbol table ran out of IDs, keep any
+                // outcomes already produced by earlier untainted flushes and re-run remaining
+                // predicates standalone with the full single-context symbol ID space.
+                if self.cx.symbols_exhausted() {
+                    for &slot_idx in &active_slot_indices {
+                        let mut pred = predicate_slots[slot_idx]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if !pred.fallback_standalone
+                            && let Some(outcome) = pred.outcome.take()
+                        {
+                            per_predicate_used_keys[pred.idx]
+                                .extend(self.cx.used_length_keys().iter().cloned());
+                            per_predicate_used_keys[pred.idx]
+                                .extend(pred.exec.cx.used_length_keys().clone());
+                            final_results[pred.idx] = Some(outcome);
+                        } else if !fallback_indices.contains(&pred.idx) {
+                            fallback_indices.push(pred.idx);
+                        }
+                    }
+                    break;
+                }
+
+                let handler_stats = self.stats_with_paths(handler_paths);
+                let handler_observed_sender =
+                    default_unobserved_sender.is_some() && self.unobserved_sender.is_none();
+                let handler_deferred = self.deferred_incomplete;
+                let handler_cut_loop = self.config.loop_bound.is_some()
+                    && !self.cut_loops.iter().all(CutLoop::is_covered);
+                let (producer_err, reaches_new_target, sequence_unchecked) = match res {
+                    Ok(summary) => (None, summary.reaches_new_target, summary.sequence_unchecked),
+                    Err(err) => (Some(err), false, false),
+                };
+
+                for &slot_idx in &active_slot_indices {
+                    let mut pred =
+                        predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
+                    if pred.fallback_standalone {
+                        if !fallback_indices.contains(&pred.idx) {
+                            fallback_indices.push(pred.idx);
+                        }
+                        continue;
+                    }
+                    per_predicate_used_keys[pred.idx]
+                        .extend(self.cx.used_length_keys().iter().cloned());
+                    per_predicate_used_keys[pred.idx]
+                        .extend(pred.exec.cx.used_length_keys().clone());
+                    pred.retry_hard_arithmetic = false;
+                    let outcome = match pred.outcome.take() {
+                        Some(outcome) => outcome,
+                        None => {
+                            let merged_deferred = merge_deferred_incomplete(
+                                handler_deferred,
+                                pred.exec.deferred_incomplete,
+                            );
+                            let mut combined_stats = handler_stats
+                                .combine_with(pred.exec.stats_with_paths(pred.predicate_paths));
+                            let cut_loop_uncovered = handler_cut_loop
+                                || (pred.exec.config.loop_bound.is_some()
+                                    && !pred.exec.cut_loops.iter().all(CutLoop::is_covered));
+                            if let Some(err) = &producer_err {
+                                pred.hit_wall_timeout |= matches!(err, SymbolicError::Timeout(_));
+                                let (kind, mut reason) =
+                                    pred.exec.incomplete_reason_for(err, merged_deferred);
+                                if let SymbolicError::PathLimit(limit) = *err {
+                                    combined_stats.paths = combined_stats.paths.min(limit);
+                                    if pred.explored_depth > 0 {
+                                        reason = format!(
+                                            "{reason} after fully exploring invariant depth {}",
+                                            pred.explored_depth
+                                        );
+                                    }
+                                }
+                                SymbolicInvariantRunResult::Incomplete {
+                                    kind,
+                                    reason,
+                                    stats: combined_stats,
+                                }
+                            } else if let Some((kind, reason)) = pred
+                                .exec
+                                .deferred_incomplete_message(merged_deferred, cut_loop_uncovered)
+                            {
+                                pred.retry_hard_arithmetic =
+                                    merged_deferred == Some(DeferredIncomplete::HardArithmetic);
+                                SymbolicInvariantRunResult::Incomplete {
+                                    kind,
+                                    reason,
+                                    stats: combined_stats,
+                                }
+                            } else if reaches_new_target {
+                                SymbolicInvariantRunResult::Incomplete {
+                                    kind: SymbolicStopReason::Stuck,
+                                    reason: "symbolic invariant execution does not model targets \
+                                             discovered during the run"
+                                        .to_string(),
+                                    stats: combined_stats,
+                                }
+                            } else if sequence_unchecked || pred.unchecked {
+                                SymbolicInvariantRunResult::Incomplete {
+                                    kind: SymbolicStopReason::Stuck,
+                                    reason: "no successful symbolic paths".to_string(),
+                                    stats: combined_stats,
+                                }
+                            } else if handler_observed_sender || pred.observed_sender {
+                                SymbolicInvariantRunResult::Incomplete {
+                                    kind: SymbolicStopReason::Stuck,
+                                    reason:
+                                        "symbolic invariant execution requires explicit target \
+                                             senders"
+                                            .to_string(),
+                                    stats: combined_stats,
+                                }
+                            } else {
+                                SymbolicInvariantRunResult::Safe(combined_stats)
+                            }
+                        }
+                    };
+                    final_results[pred.idx] = Some(outcome);
+                }
+            }
+        });
+
+        drop(predicate_slots);
+        if let Some(payload) =
+            pool_state.into_inner().unwrap_or_else(PoisonError::into_inner).helper_panic
+        {
+            resume_unwind(payload);
         }
 
-        Ok(SymbolicInvariantRunResult::Safe(self.stats_with_paths(*completed_paths)))
+        for idx in fallback_indices {
+            if input.should_stop.is_some_and(|stop| stop()) {
+                break;
+            }
+            let mut standalone = Self::new(self.config.clone());
+            standalone.solver.set_sessions(self.solver.take_sessions());
+            let res = standalone.run_invariant(SymbolicInvariantRunInput {
+                executor: (input.make_executor)(),
+                invariant_address: input.invariant_address,
+                sender: input.sender,
+                invariant: input.invariants[idx],
+                after_invariant: input.after_invariant,
+                targets: input.targets.clone(),
+                senders: input.senders.clone(),
+                excluded_senders: input.excluded_senders.clone(),
+                depth: input.depth,
+                min_depth: input.min_depth,
+                check_interval: input.check_interval,
+                fail_on_revert: input.fail_on_revert,
+                ffi_enabled: input.ffi_enabled,
+                dynamic_targets: input.dynamic_targets,
+            });
+            self.solver.set_sessions(standalone.solver.take_sessions());
+            per_predicate_used_keys[idx] = standalone.cx.used_length_keys().clone();
+            final_results[idx] = Some(res);
+        }
+
+        self.suite_used_length_keys = per_predicate_used_keys;
+        final_results
+            .into_iter()
+            .map(|res| {
+                res.unwrap_or_else(|| SymbolicInvariantRunResult::Incomplete {
+                    kind: SymbolicStopReason::Error,
+                    reason: "symbolic invariant suite exploration produced no result".to_string(),
+                    stats: SymbolicStats::default(),
+                })
+            })
+            .collect()
     }
 
     /// Returns whether `state` reached a contract that Forge would add to the targets of an
@@ -1475,4 +1993,845 @@ const fn symbolic_invariant_should_check(
 ) -> bool {
     sequence_len == depth
         || (check_interval != 0 && sequence_len.is_multiple_of(check_interval as usize))
+}
+
+/// Symbol ID base reserved for predicate workers so fresh predicate symbols never collide with
+/// handler symbols allocated from `0` by the producer.
+const PREDICATE_SYMBOL_BASE: usize = 1 << 30;
+/// Disjoint symbol ID stride per predicate to avoid cross-worker hash-cons contention.
+const PREDICATE_SYMBOL_STRIDE: usize = 1 << 20;
+const SUITE_CHECK_BATCH_SIZE: usize = 64;
+const SUITE_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+struct InvariantExplorationParams<'b, 'a> {
+    executor: &'b ExecutorView<'a>,
+    invariant_address: Address,
+    sender: Address,
+    after_invariant: Option<&'a Function>,
+    targets: &'b [SymbolicInvariantTarget],
+    senders: &'b [Address],
+    excluded_senders: &'b [Address],
+    depth: usize,
+    min_depth: usize,
+    check_interval: u32,
+    fail_on_revert: bool,
+    ffi_enabled: bool,
+    dynamic_targets: Option<&'b DynamicTargetCtx<'a>>,
+}
+
+struct InvariantExplorationSummary {
+    reaches_new_target: bool,
+    sequence_unchecked: bool,
+}
+
+impl InvariantExplorationSummary {
+    const fn stopped() -> Self {
+        Self { reaches_new_target: false, sequence_unchecked: false }
+    }
+}
+
+enum InvariantStepAction {
+    Continue { continued: bool, next_states: Vec<PathState> },
+    Stop,
+}
+
+trait InvariantCheckSink<'a> {
+    fn should_stop(&self) -> bool {
+        false
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn check_state(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        state: &PathState,
+        steps: &[SequenceStepTemplate],
+        check_predicates: bool,
+        after_invariant: Option<&'a Function>,
+        carry_state: bool,
+        completed_paths: &mut usize,
+    ) -> Result<InvariantStepAction, SymbolicError>;
+
+    fn on_handler_failure(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        kind: SymbolicInvariantCounterexampleKind,
+        steps: &[SequenceStepTemplate],
+        state: &PathState,
+        completed_paths: usize,
+    ) -> Result<bool, SymbolicError>;
+
+    fn on_depth_ready(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        depth: usize,
+        handler_complete: bool,
+        completed_paths: usize,
+    ) -> bool;
+
+    fn flush_checks(&mut self, exec: &mut SymbolicExecutor, completed_paths: usize) -> bool;
+}
+
+struct SinglePredicateSink<'b, 'a, 'c> {
+    executor: &'b ExecutorView<'a>,
+    invariant_address: Address,
+    invariant: &'a Function,
+    explored_depth: &'c mut usize,
+    unchecked: bool,
+    counterexample: Option<SymbolicInvariantRunResult>,
+}
+
+impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
+    fn check_state(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        state: &PathState,
+        steps: &[SequenceStepTemplate],
+        check_predicates: bool,
+        after_invariant: Option<&'a Function>,
+        carry_state: bool,
+        completed_paths: &mut usize,
+    ) -> Result<InvariantStepAction, SymbolicError> {
+        let (check, after) = if check_predicates {
+            (self.invariant, after_invariant)
+        } else if let Some(after) = after_invariant {
+            (after, None)
+        } else {
+            return Ok(InvariantStepAction::Continue { continued: false, next_states: Vec::new() });
+        };
+        let checks = exec.execute_invariant_check(
+            self.executor,
+            state,
+            self.invariant_address,
+            check,
+            after,
+            completed_paths,
+        )?;
+        let continued = !checks.is_empty();
+        self.unchecked |= !continued;
+        let mut next = Vec::with_capacity(if carry_state { checks.len() } else { 0 });
+        for mut outcome in checks {
+            if outcome.failed {
+                self.counterexample = Some(exec.invariant_counterexample(
+                    SymbolicInvariantCounterexampleKind::Predicate,
+                    steps,
+                    &outcome.state,
+                    *completed_paths,
+                )?);
+                return Ok(InvariantStepAction::Stop);
+            }
+            if carry_state {
+                let mut carried = state.clone();
+                carried.take_noncommitting_check_state(&mut outcome.state);
+                next.push(carried);
+            }
+        }
+        Ok(InvariantStepAction::Continue { continued, next_states: next })
+    }
+
+    fn on_handler_failure(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        kind: SymbolicInvariantCounterexampleKind,
+        steps: &[SequenceStepTemplate],
+        state: &PathState,
+        completed_paths: usize,
+    ) -> Result<bool, SymbolicError> {
+        self.counterexample =
+            Some(exec.invariant_counterexample(kind, steps, state, completed_paths)?);
+        Ok(true)
+    }
+
+    fn on_depth_ready(
+        &mut self,
+        _exec: &mut SymbolicExecutor,
+        depth: usize,
+        handler_complete: bool,
+        _completed_paths: usize,
+    ) -> bool {
+        if handler_complete && !self.unchecked {
+            *self.explored_depth = depth;
+        }
+        false
+    }
+
+    fn flush_checks(&mut self, _exec: &mut SymbolicExecutor, _completed_paths: usize) -> bool {
+        false
+    }
+}
+
+struct HandlerCheckItem<'a> {
+    state: PathState,
+    steps: Vec<SequenceStepTemplate>,
+    check_predicates: bool,
+    after_invariant: Option<&'a Function>,
+    carry_state: bool,
+    handler_paths: usize,
+}
+
+struct SuitePredicateState<'a> {
+    idx: usize,
+    predicate: &'a Function,
+    exec: SymbolicExecutor,
+    remaining_budget: Option<Duration>,
+    predicate_paths: usize,
+    explored_depth: usize,
+    unchecked: bool,
+    observed_sender: bool,
+    hit_wall_timeout: bool,
+    fallback_standalone: bool,
+    retry_hard_arithmetic: bool,
+    outcome: Option<SymbolicInvariantRunResult>,
+}
+
+impl SuitePredicateState<'_> {
+    const fn is_active(&self) -> bool {
+        self.outcome.is_none() && !self.fallback_standalone
+    }
+}
+
+struct SuiteBatchPayload<'a> {
+    invariant_address: Address,
+    default_unobserved_sender: Option<Address>,
+    should_stop: Option<&'a (dyn Fn() -> bool + Sync)>,
+    active_slots: Vec<usize>,
+    next_slot: AtomicUsize,
+    cx_meta: SymCxMetaSnapshot,
+    sat_cache: Option<SolverCacheSnapshot>,
+    folded_slots: FoldedSlots,
+    handler_stats: SymbolicStats,
+    items: Vec<HandlerCheckItem<'a>>,
+}
+
+#[derive(Default)]
+struct SuitePoolState<'a> {
+    generation: u64,
+    batch: Option<Arc<SuiteBatchPayload<'a>>>,
+    live_helpers: usize,
+    pending_helpers: usize,
+    shutdown: bool,
+    helper_panic: Option<Box<dyn Any + Send + 'static>>,
+}
+
+struct PoolShutdownGuard<'p, 'a> {
+    state: &'p Mutex<SuitePoolState<'a>>,
+    work_cv: &'p Condvar,
+}
+
+impl Drop for PoolShutdownGuard<'_, '_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.shutdown = true;
+        state.batch = None;
+        self.work_cv.notify_all();
+    }
+}
+
+fn suite_worker_loop<'a>(
+    predicate_slots: &[Mutex<SuitePredicateState<'a>>],
+    pool_state: &Mutex<SuitePoolState<'a>>,
+    helper_panicked: &AtomicBool,
+    work_cv: &Condvar,
+    done_cv: &Condvar,
+    make_executor: &'a (dyn Fn() -> ExecutorView<'a> + Sync),
+) {
+    let mut seen_gen = 0u64;
+    let mut in_batch = false;
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let executor_view = make_executor();
+        let mut sessions = HashMap::default();
+        loop {
+            let batch = {
+                let mut state = pool_state.lock().unwrap_or_else(PoisonError::into_inner);
+                while !state.shutdown && state.generation == seen_gen {
+                    state = work_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+                if state.shutdown {
+                    break;
+                }
+                seen_gen = state.generation;
+                in_batch = true;
+                Arc::clone(state.batch.as_ref().expect("batch populated before waking workers"))
+            };
+            run_suite_batch_worker(
+                predicate_slots,
+                &batch,
+                helper_panicked,
+                &executor_view,
+                &mut sessions,
+            );
+            let mut state = pool_state.lock().unwrap_or_else(PoisonError::into_inner);
+            in_batch = false;
+            state.pending_helpers = state.pending_helpers.saturating_sub(1);
+            if state.pending_helpers == 0 {
+                done_cv.notify_one();
+            }
+        }
+    }));
+    let mut state = pool_state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.live_helpers = state.live_helpers.saturating_sub(1);
+    if let Err(payload) = res {
+        state.helper_panic.get_or_insert(payload);
+        state.shutdown = true;
+        state.batch = None;
+        helper_panicked.store(true, Ordering::Release);
+        work_cv.notify_all();
+    }
+    if in_batch || state.generation != seen_gen {
+        state.pending_helpers = state.pending_helpers.saturating_sub(1);
+        if state.pending_helpers == 0 {
+            done_cv.notify_one();
+        }
+    }
+}
+
+fn run_suite_batch_worker<'a>(
+    predicate_slots: &[Mutex<SuitePredicateState<'a>>],
+    batch: &SuiteBatchPayload<'a>,
+    helper_panicked: &AtomicBool,
+    executor_view: &ExecutorView<'a>,
+    sessions: &mut HashMap<String, Vec<runtime::SolverSession>>,
+) {
+    loop {
+        if helper_panicked.load(Ordering::Acquire) || batch.should_stop.is_some_and(|stop| stop()) {
+            break;
+        }
+        let active_idx = batch.next_slot.fetch_add(1, Ordering::Relaxed);
+        let Some(&slot_idx) = batch.active_slots.get(active_idx) else {
+            break;
+        };
+        let mut pred = predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
+        if !pred.is_active() {
+            continue;
+        }
+        pred.exec.folded_slots = batch.folded_slots.clone();
+        pred.exec.solver.set_sessions(std::mem::take(sessions));
+        evaluate_predicate_batch(
+            &mut pred,
+            executor_view,
+            batch.invariant_address,
+            batch.default_unobserved_sender,
+            batch.should_stop,
+            &batch.cx_meta,
+            batch.sat_cache.as_ref(),
+            batch.handler_stats,
+            &batch.items,
+        );
+        *sessions = pred.exec.solver.take_sessions();
+    }
+}
+
+struct ParallelSuiteSink<'p, 'a> {
+    should_stop: Option<&'a (dyn Fn() -> bool + Sync)>,
+    invariant_address: Address,
+    default_unobserved_sender: Option<Address>,
+    predicate_slots: &'p [Mutex<SuitePredicateState<'a>>],
+    active_slot_indices: &'p [usize],
+    pool_state: &'p Mutex<SuitePoolState<'a>>,
+    helper_panicked: &'p AtomicBool,
+    work_cv: &'p Condvar,
+    done_cv: &'p Condvar,
+    local_executor: &'p ExecutorView<'a>,
+    local_sessions: &'p mut HashMap<String, Vec<runtime::SolverSession>>,
+    pending_items: Vec<HandlerCheckItem<'a>>,
+    last_sat_gen: u64,
+    handler_budget: Option<Duration>,
+    handler_work_start: Instant,
+}
+
+impl<'a> ParallelSuiteSink<'_, 'a> {
+    fn charge_handler_time(&mut self, exec: &mut SymbolicExecutor) {
+        let elapsed = self.handler_work_start.elapsed();
+        self.handler_work_start = Instant::now();
+        if let Some(budget) = &mut self.handler_budget {
+            *budget = budget.saturating_sub(elapsed);
+        }
+        for &slot_idx in self.active_slot_indices {
+            let mut pred =
+                self.predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
+            if pred.is_active()
+                && let Some(budget) = &mut pred.remaining_budget
+            {
+                *budget = budget.saturating_sub(elapsed);
+            }
+        }
+        exec.deadline = self.handler_budget.map(|rem| Instant::now() + rem);
+        exec.cx.set_deadline(exec.deadline);
+    }
+
+    fn all_done(&self) -> bool {
+        self.active_slot_indices.iter().all(|&slot_idx| {
+            !self.predicate_slots[slot_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_active()
+        })
+    }
+
+    fn min_active_predicate_paths(&self) -> Option<usize> {
+        self.active_slot_indices
+            .iter()
+            .filter_map(|&slot_idx| {
+                let pred =
+                    self.predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
+                pred.is_active().then_some(pred.predicate_paths)
+            })
+            .min()
+    }
+}
+
+impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
+    fn should_stop(&self) -> bool {
+        self.helper_panicked.load(Ordering::Acquire) || self.should_stop.is_some_and(|stop| stop())
+    }
+
+    fn check_state(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        state: &PathState,
+        steps: &[SequenceStepTemplate],
+        check_predicates: bool,
+        after_invariant: Option<&'a Function>,
+        carry_state: bool,
+        completed_paths: &mut usize,
+    ) -> Result<InvariantStepAction, SymbolicError> {
+        if self.should_stop() || exec.cx.symbols_exhausted() {
+            self.pending_items.clear();
+            return Ok(InvariantStepAction::Stop);
+        }
+        self.pending_items.push(HandlerCheckItem {
+            state: state.clone(),
+            steps: steps.to_vec(),
+            check_predicates,
+            after_invariant,
+            carry_state,
+            handler_paths: *completed_paths,
+        });
+        let reached_path_limit = self.min_active_predicate_paths().is_some_and(|min_pred_paths| {
+            completed_paths.saturating_add(min_pred_paths) >= exec.config.max_paths as usize
+        });
+        if (self.pending_items.len() >= SUITE_CHECK_BATCH_SIZE || reached_path_limit)
+            && self.flush_checks(exec, *completed_paths)
+        {
+            return Ok(InvariantStepAction::Stop);
+        }
+        let next = if carry_state { vec![state.clone()] } else { Vec::new() };
+        Ok(InvariantStepAction::Continue { continued: true, next_states: next })
+    }
+
+    fn on_handler_failure(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        kind: SymbolicInvariantCounterexampleKind,
+        steps: &[SequenceStepTemplate],
+        state: &PathState,
+        completed_paths: usize,
+    ) -> Result<bool, SymbolicError> {
+        if exec.cx.symbols_exhausted() {
+            self.pending_items.clear();
+            return Ok(true);
+        }
+        if self.flush_checks(exec, completed_paths) || self.should_stop() {
+            return Ok(true);
+        }
+        let path_limit = exec.config.max_paths as usize;
+        let handler_stats = exec.stats_with_paths(completed_paths);
+        let mut ce = None;
+        for &slot_idx in self.active_slot_indices {
+            let mut pred =
+                self.predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
+            if !pred.is_active() {
+                continue;
+            }
+            if completed_paths.saturating_add(pred.predicate_paths) > path_limit {
+                let err = SymbolicError::PathLimit(path_limit);
+                let (stop_kind, mut reason) = pred.exec.incomplete_reason(&err);
+                if pred.explored_depth > 0 {
+                    reason = format!(
+                        "{reason} after fully exploring invariant depth {}",
+                        pred.explored_depth
+                    );
+                }
+                let mut stats = combine_suite_stats(
+                    handler_stats,
+                    completed_paths,
+                    &pred.exec,
+                    pred.predicate_paths,
+                );
+                stats.paths = stats.paths.min(path_limit);
+                pred.outcome =
+                    Some(SymbolicInvariantRunResult::Incomplete { kind: stop_kind, reason, stats });
+                continue;
+            }
+            let base_ce = match &ce {
+                Some(existing) => existing,
+                None => {
+                    let built =
+                        exec.invariant_counterexample(kind, steps, state, completed_paths)?;
+                    if exec.cx.symbols_exhausted() {
+                        return Ok(true);
+                    }
+                    ce.insert(built)
+                }
+            };
+            let mut pred_ce = base_ce.clone();
+            if let SymbolicInvariantRunResult::Counterexample { stats, .. } = &mut pred_ce {
+                *stats = stats.combine_with(pred.exec.stats_with_paths(pred.predicate_paths));
+            }
+            pred.outcome = Some(pred_ce);
+        }
+        Ok(true)
+    }
+
+    fn on_depth_ready(
+        &mut self,
+        exec: &mut SymbolicExecutor,
+        depth: usize,
+        handler_complete: bool,
+        completed_paths: usize,
+    ) -> bool {
+        if exec.cx.symbols_exhausted() {
+            self.pending_items.clear();
+            return true;
+        }
+        if self.flush_checks(exec, completed_paths) || self.should_stop() {
+            return true;
+        }
+        if handler_complete {
+            for &slot_idx in self.active_slot_indices {
+                let mut pred =
+                    self.predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
+                if pred.is_active() && !pred.unchecked && pred.exec.deferred_incomplete().is_none()
+                {
+                    pred.explored_depth = depth;
+                }
+            }
+        }
+        self.all_done()
+    }
+
+    fn flush_checks(&mut self, exec: &mut SymbolicExecutor, completed_paths: usize) -> bool {
+        if self.should_stop() || exec.cx.symbols_exhausted() {
+            self.pending_items.clear();
+            return true;
+        }
+        if self.pending_items.is_empty() {
+            return self.all_done();
+        }
+        self.charge_handler_time(exec);
+        let active_slots = self
+            .active_slot_indices
+            .iter()
+            .copied()
+            .filter(|&slot_idx| {
+                self.predicate_slots[slot_idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_active()
+            })
+            .collect::<Vec<_>>();
+        if active_slots.is_empty() {
+            self.pending_items.clear();
+            return true;
+        }
+
+        let items = std::mem::take(&mut self.pending_items);
+        let cx_meta = exec.cx.meta_snapshot();
+        let current_gen = exec.solver.sat_cache_generation();
+        let sat_cache = (current_gen != self.last_sat_gen).then(|| {
+            self.last_sat_gen = current_gen;
+            exec.solver.sat_cache_snapshot()
+        });
+        let handler_stats = exec.stats_with_paths(completed_paths);
+        let batch = Arc::new(SuiteBatchPayload {
+            invariant_address: self.invariant_address,
+            default_unobserved_sender: self.default_unobserved_sender,
+            should_stop: self.should_stop,
+            active_slots,
+            next_slot: AtomicUsize::new(0),
+            cx_meta,
+            sat_cache,
+            folded_slots: exec.folded_slots.clone(),
+            handler_stats,
+            items,
+        });
+
+        let dispatched_to_helpers = if batch.active_slots.len() <= 1 {
+            false
+        } else {
+            let mut state = self.pool_state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.shutdown || state.helper_panic.is_some() {
+                return true;
+            }
+            if state.live_helpers == 0 {
+                false
+            } else {
+                state.batch = Some(Arc::clone(&batch));
+                state.pending_helpers = state.live_helpers;
+                state.generation = state.generation.wrapping_add(1);
+                self.work_cv.notify_all();
+                true
+            }
+        };
+
+        run_suite_batch_worker(
+            self.predicate_slots,
+            &batch,
+            self.helper_panicked,
+            self.local_executor,
+            self.local_sessions,
+        );
+        if dispatched_to_helpers {
+            let mut state = self.pool_state.lock().unwrap_or_else(PoisonError::into_inner);
+            while state.pending_helpers > 0 {
+                state = self.done_cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+            state.batch = None;
+        }
+
+        // Do not charge predicate evaluation wall time against the producer's handler budget.
+        self.handler_work_start = Instant::now();
+        exec.deadline = self.handler_budget.map(|rem| Instant::now() + rem);
+        exec.cx.set_deadline(exec.deadline);
+        self.all_done() || self.should_stop()
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn evaluate_predicate_batch(
+    pred: &mut SuitePredicateState<'_>,
+    executor_view: &ExecutorView<'_>,
+    invariant_address: Address,
+    default_unobserved_sender: Option<Address>,
+    should_stop: Option<&(dyn Fn() -> bool + Sync)>,
+    cx_meta: &SymCxMetaSnapshot,
+    sat_cache: Option<&SolverCacheSnapshot>,
+    handler_stats: SymbolicStats,
+    items: &[HandlerCheckItem<'_>],
+) {
+    if pred.exec.cx.symbols_exhausted() {
+        pred.fallback_standalone = true;
+        return;
+    }
+
+    let worker_symbol_base =
+        PREDICATE_SYMBOL_BASE.saturating_add(pred.idx.saturating_mul(PREDICATE_SYMBOL_STRIDE));
+    pred.exec.cx.sync_meta_from(cx_meta);
+    if let Some(sat_cache) = sat_cache {
+        pred.exec.solver.merge_sat_cache(sat_cache);
+    }
+    pred.exec.solver.set_shared_queries(handler_stats.solver_queries);
+    let path_limit = pred.exec.config.max_paths as usize;
+
+    let finish_err =
+        |pred: &mut SuitePredicateState<'_>, err: &SymbolicError, handler_paths: usize| {
+            let (kind, mut reason) = pred.exec.incomplete_reason(err);
+            let mut stats =
+                combine_suite_stats(handler_stats, handler_paths, &pred.exec, pred.predicate_paths);
+            if let SymbolicError::PathLimit(limit) = *err {
+                stats.paths = stats.paths.min(limit);
+                if pred.explored_depth > 0 {
+                    reason = format!(
+                        "{reason} after fully exploring invariant depth {}",
+                        pred.explored_depth
+                    );
+                }
+            }
+            pred.hit_wall_timeout |= matches!(err, SymbolicError::Timeout(_));
+            pred.outcome = Some(SymbolicInvariantRunResult::Incomplete { kind, reason, stats });
+        };
+
+    if pred.remaining_budget.is_some_and(|rem| rem.is_zero()) {
+        let err = SymbolicError::Timeout(pred.exec.config.timeout.unwrap_or_default());
+        let handler_paths = items.first().map_or(handler_stats.paths, |item| item.handler_paths);
+        finish_err(pred, &err, handler_paths);
+        return;
+    }
+
+    let pred_start = Instant::now();
+    pred.exec.deadline = pred.remaining_budget.map(|rem| pred_start + rem);
+    pred.exec.cx.set_deadline(pred.exec.deadline);
+
+    for item in items {
+        if should_stop.is_some_and(|stop| stop()) {
+            break;
+        }
+        if let Err(err) = pred.exec.check_timeout() {
+            finish_err(pred, &err, item.handler_paths);
+            break;
+        }
+        let (check_fn, after_fn) = if item.check_predicates {
+            (pred.predicate, item.after_invariant)
+        } else if let Some(after) = item.after_invariant {
+            (after, None)
+        } else {
+            continue;
+        };
+
+        let base_paths = item.handler_paths.saturating_add(pred.predicate_paths);
+        if base_paths >= path_limit {
+            finish_err(pred, &SymbolicError::PathLimit(path_limit), item.handler_paths);
+            break;
+        }
+
+        let mut pred_state = item.state.clone();
+        pred_state.next_symbol = pred_state.next_symbol.max(worker_symbol_base);
+
+        let (res, used_paths) = execute_suite_predicate_check(
+            &mut pred.exec,
+            executor_view,
+            &pred_state,
+            invariant_address,
+            check_fn,
+            after_fn,
+            base_paths,
+        );
+        if pred.exec.cx.symbols_exhausted() {
+            pred.fallback_standalone = true;
+            break;
+        }
+        pred.predicate_paths += used_paths;
+        if default_unobserved_sender.is_some() && pred.exec.unobserved_sender.is_none() {
+            pred.observed_sender = true;
+        }
+
+        match res {
+            Ok(checks) => {
+                pred.unchecked |= checks.is_empty();
+                if let Some(failed) = checks.iter().find(|o| o.failed) {
+                    let total_paths = item.handler_paths + pred.predicate_paths;
+                    let ce_res = pred.exec.invariant_counterexample(
+                        SymbolicInvariantCounterexampleKind::Predicate,
+                        &item.steps,
+                        &failed.state,
+                        total_paths,
+                    );
+                    if pred.exec.cx.symbols_exhausted() {
+                        pred.fallback_standalone = true;
+                        break;
+                    }
+                    match ce_res {
+                        Ok(mut ce) => {
+                            if let SymbolicInvariantRunResult::Counterexample { stats, .. } =
+                                &mut ce
+                            {
+                                *stats = combine_suite_stats(
+                                    handler_stats,
+                                    item.handler_paths,
+                                    &pred.exec,
+                                    pred.predicate_paths,
+                                );
+                            }
+                            pred.outcome = Some(ce);
+                        }
+                        Err(err) => finish_err(pred, &err, item.handler_paths),
+                    }
+                    break;
+                }
+                // Non-terminal predicate checks that mutate replay/alias/svm metadata couple
+                // predicate branch constraints to later handler depths. Re-run just this
+                // predicate standalone instead of folding branch-specific metadata across paths.
+                if item.carry_state
+                    && checks.iter().any(|o| {
+                        o.state.svm_returns.len() > pred_state.svm_returns.len()
+                            || o.state.random_returns.len() > pred_state.random_returns.len()
+                            || o.state.witness_preferences.len()
+                                > pred_state.witness_preferences.len()
+                            || o.state
+                                .world
+                                .check_metadata_changed_from(&pred_state.world, executor_view)
+                    })
+                {
+                    pred.fallback_standalone = true;
+                    break;
+                }
+            }
+            Err(err) => {
+                finish_err(pred, &err, item.handler_paths);
+                break;
+            }
+        }
+    }
+
+    if let Some(budget) = &mut pred.remaining_budget {
+        *budget = budget.saturating_sub(pred_start.elapsed());
+    }
+}
+
+const fn merge_deferred_incomplete(
+    primary: Option<DeferredIncomplete>,
+    secondary: Option<DeferredIncomplete>,
+) -> Option<DeferredIncomplete> {
+    match (primary, secondary) {
+        (None, other) | (other, None) => other,
+        (Some(DeferredIncomplete::HardArithmetic), Some(other)) => Some(other),
+        (Some(first), _) => Some(first),
+    }
+}
+
+fn combine_suite_stats(
+    handler_stats: SymbolicStats,
+    handler_paths: usize,
+    exec: &SymbolicExecutor,
+    predicate_paths: usize,
+) -> SymbolicStats {
+    SymbolicStats { paths: handler_paths, ..handler_stats }
+        .combine_with(exec.stats_with_paths(predicate_paths))
+}
+
+fn execute_suite_predicate_check(
+    exec: &mut SymbolicExecutor,
+    executor_view: &ExecutorView<'_>,
+    pred_state: &PathState,
+    invariant_address: Address,
+    check_fn: &Function,
+    after_fn: Option<&Function>,
+    base_paths: usize,
+) -> (Result<Vec<InvariantCheckOutcome>, SymbolicError>, usize) {
+    let prev_deferred = exec.deferred_incomplete.take();
+    let prev_cut_loops_len = exec.cut_loops.len();
+    let prev_unobserved_sender = exec.unobserved_sender;
+    let prev_depth_limited = exec.depth_limited_paths;
+    let prev_mode = exec.nested_deferred_mode;
+    let mut budget_paths = base_paths;
+    let mut res = exec.execute_invariant_check(
+        executor_view,
+        pred_state,
+        invariant_address,
+        check_fn,
+        after_fn,
+        &mut budget_paths,
+    );
+    if !exec.cx.symbols_exhausted()
+        && exec.stateless_retry_safe
+        && exec.deferred_incomplete == Some(DeferredIncomplete::HardArithmetic)
+        && matches!(&res, Ok(checks) if !checks.iter().any(|o| o.failed))
+    {
+        for retry_mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
+            exec.deferred_incomplete = None;
+            exec.cut_loops.truncate(prev_cut_loops_len);
+            exec.unobserved_sender = prev_unobserved_sender;
+            exec.depth_limited_paths = prev_depth_limited;
+            exec.nested_deferred_mode = retry_mode;
+            budget_paths = base_paths;
+            res = exec.execute_invariant_check(
+                executor_view,
+                pred_state,
+                invariant_address,
+                check_fn,
+                after_fn,
+                &mut budget_paths,
+            );
+            if exec.cx.symbols_exhausted()
+                || !exec.stateless_retry_safe
+                || exec.deferred_incomplete != Some(DeferredIncomplete::HardArithmetic)
+                || !matches!(&res, Ok(checks) if !checks.iter().any(|o| o.failed))
+            {
+                break;
+            }
+        }
+        exec.nested_deferred_mode = prev_mode;
+    }
+    exec.deferred_incomplete = merge_deferred_incomplete(prev_deferred, exec.deferred_incomplete);
+    (res, budget_paths.saturating_sub(base_paths))
 }

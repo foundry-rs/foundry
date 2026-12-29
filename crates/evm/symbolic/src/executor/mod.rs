@@ -493,6 +493,11 @@ impl SymbolicExecutor {
         let yields = deferred_mode == DeferredPathMode::Yield;
 
         loop {
+            if self.cx.symbols_exhausted() {
+                worklist.clear();
+                deferred_worklist.clear();
+                break;
+            }
             // Let callers inspect a completed outcome before spending the remaining budget on a
             // deferred sibling. A later proof pass reconstructs and drains all nested paths.
             if sequence && !outcomes.is_empty() {
@@ -528,6 +533,11 @@ impl SymbolicExecutor {
             let code = mocked_code.as_ref().unwrap_or(code);
 
             loop {
+                if self.cx.symbols_exhausted() {
+                    worklist.clear();
+                    deferred_worklist.clear();
+                    return Ok(outcomes);
+                }
                 self.check_timeout()?;
                 if state.depth >= depth_limit {
                     self.drop_path_at_depth_limit()?;

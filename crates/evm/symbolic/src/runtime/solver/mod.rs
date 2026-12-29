@@ -7,7 +7,7 @@ use std::{
     process::{Child, ChildStdin},
     sync::{
         OnceLock,
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
 };
 use wait_timeout::ChildExt;
@@ -179,6 +179,7 @@ pub(crate) struct SmtLibSubprocessSolver {
     unknown_deadline: Option<Instant>,
     max_queries: usize,
     queries: usize,
+    shared_queries: usize,
     dump_smt: bool,
     portfolio_scheduler: PortfolioScheduler,
     heuristic_witnesses: usize,
@@ -198,6 +199,9 @@ pub(crate) struct SmtLibSubprocessSolver {
     /// then go without them instead of waiting again.
     skip_symbolic_len_axioms: bool,
     broken_hash_pairs: BrokenHashPairs,
+    /// Monotonic counter incremented whenever `sat_cache` or `broken_hash_pairs` changes so
+    /// parallel predicate workers only receive cache snapshots when new solver facts exist.
+    sat_cache_generation: u64,
     sat_queries: usize,
     model_queries: usize,
     sat_cache_hits: usize,
@@ -219,6 +223,13 @@ pub(crate) struct SmtLibSubprocessSolver {
     int_encoding_unsat: usize,
 }
 
+/// Shareable snapshot of a solver's SAT/UNSAT cache and stated broken hash pairs for parallel
+/// predicate workers.
+pub(crate) struct SolverCacheSnapshot {
+    entries: Vec<(Vec<SymBoolExpr>, bool)>,
+    broken_hash_pairs: BrokenHashPairs,
+}
+
 impl SmtLibSubprocessSolver {
     /// Constructs a subprocess solver from Foundry symbolic config.
     pub(crate) fn from_config(config: &SymbolicConfig) -> Self {
@@ -233,6 +244,7 @@ impl SmtLibSubprocessSolver {
             unknown_deadline: None,
             max_queries: config.max_solver_queries as usize,
             queries: 0,
+            shared_queries: 0,
             dump_smt: config.dump_smt,
             portfolio_scheduler: PortfolioScheduler::default(),
             heuristic_witnesses: 0,
@@ -246,6 +258,7 @@ impl SmtLibSubprocessSolver {
             hard_arith_fallback_misses: HashSet::default(),
             skip_symbolic_len_axioms: false,
             broken_hash_pairs: BrokenHashPairs::default(),
+            sat_cache_generation: 0,
             sat_queries: 0,
             model_queries: 0,
             sat_cache_hits: 0,
@@ -297,6 +310,73 @@ impl SmtLibSubprocessSolver {
         self.hard_arith_fallback_misses.clear();
         self.skip_symbolic_len_axioms = false;
         self.broken_hash_pairs.clear();
+        self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
+    }
+
+    /// Returns a monotonic generation counter for `sat_cache` and `broken_hash_pairs` changes.
+    pub(crate) const fn sat_cache_generation(&self) -> u64 {
+        self.sat_cache_generation
+    }
+
+    /// Moves live persistent solver sessions out so a capped worker pool can reuse one session per
+    /// worker thread across batched predicates.
+    pub(crate) fn take_sessions(&mut self) -> HashMap<String, Vec<SolverSession>> {
+        std::mem::take(&mut self.sessions)
+    }
+
+    /// Installs persistent solver sessions borrowed from a worker thread.
+    pub(crate) fn set_sessions(&mut self, sessions: HashMap<String, Vec<SolverSession>>) {
+        self.sessions = sessions;
+    }
+
+    /// Accounts for shared handler solver queries against this predicate solver's query budget
+    /// without double-counting them in [`Self::stats`].
+    pub(crate) const fn set_shared_queries(&mut self, shared_queries: usize) {
+        self.shared_queries = shared_queries;
+    }
+
+    /// Snapshots cached SAT/UNSAT results and stated broken hash pairs so parallel predicate
+    /// workers inherit handler solver cache hits safely. UNSAT entries are ordered shortest-first
+    /// so minimal cores index before supersets.
+    pub(crate) fn sat_cache_snapshot(&self) -> SolverCacheSnapshot {
+        let mut entries = self.sat_cache.iter().map(|(k, &v)| (k.clone(), v)).collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(key, sat)| (*sat, key.len()));
+        SolverCacheSnapshot { entries, broken_hash_pairs: self.broken_hash_pairs.clone() }
+    }
+
+    /// Merges handler SAT/UNSAT cache entries and broken hash pairs into a worker solver without
+    /// re-introducing SAT entries invalidated by stronger hash congruence axioms.
+    pub(crate) fn merge_sat_cache(&mut self, snapshot: &SolverCacheSnapshot) {
+        let mut added_broken_pairs = false;
+        for &pair in &snapshot.broken_hash_pairs {
+            added_broken_pairs |= self.broken_hash_pairs.insert(pair);
+        }
+        if added_broken_pairs {
+            self.sat_cache.retain(|_, sat| !*sat);
+            self.model_cache.clear();
+            self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
+        }
+        let can_merge_sat =
+            self.broken_hash_pairs.iter().all(|pair| snapshot.broken_hash_pairs.contains(pair));
+        for (key, sat) in &snapshot.entries {
+            if *sat && !can_merge_sat {
+                continue;
+            }
+            match self.sat_cache.get(key).copied() {
+                Some(false) => continue,
+                Some(true) if *sat => continue,
+                Some(true) => {
+                    self.model_cache.remove(key);
+                }
+                None if self.sat_cache.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES => continue,
+                None => {}
+            }
+            if !*sat && self.has_cached_unsat_subset(key) {
+                self.cache_unsat_superset(key.clone());
+            } else {
+                self.cache_sat_result(key.clone(), *sat);
+            }
+        }
     }
 
     /// Returns when the time that the last call left to queries after one the solver left
@@ -1032,7 +1112,7 @@ impl SmtLibSubprocessSolver {
     }
 
     pub(crate) const fn reserve_query(&self) -> Result<(), SymbolicError> {
-        if self.queries >= self.max_queries {
+        if self.queries.saturating_add(self.shared_queries) >= self.max_queries {
             return Err(SymbolicError::SolverQueryLimit(self.max_queries));
         }
         Ok(())
@@ -1056,12 +1136,14 @@ impl SmtLibSubprocessSolver {
             self.index_unsat_key(&key);
         }
         cache_result(&mut self.sat_cache, key, result, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
+        self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
     }
 
     /// Caches an exact `sat_cache` entry for a conjunction already known to have an unsat subset,
     /// without re-indexing the redundant superset in `unsat_by_anchor`.
     fn cache_unsat_superset(&mut self, key: Vec<SymBoolExpr>) {
         cache_result(&mut self.sat_cache, key, false, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
+        self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
     }
 
     fn index_unsat_key(&mut self, key: &[SymBoolExpr]) {
@@ -1214,6 +1296,7 @@ impl SmtLibSubprocessSolver {
         if found {
             // The new pairs may refute a set that was satisfiable without them.
             self.sat_cache.retain(|_, sat| !*sat);
+            self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
         }
         found
     }
@@ -2460,7 +2543,7 @@ fn format_solver_portfolio_summaries(summaries: &[SolverRunSummary]) -> String {
     output
 }
 
-struct SolverSession {
+pub(crate) struct SolverSession {
     child: SolverChild,
     stdin: SolverInput,
     output: SolverOutput,

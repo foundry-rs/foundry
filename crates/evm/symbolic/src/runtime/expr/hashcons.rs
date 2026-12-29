@@ -4,7 +4,7 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::{BuildHasher, Hash, Hasher},
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 /// Shared handle for a hash-consed value.
@@ -78,6 +78,7 @@ impl<T: fmt::Debug, M> fmt::Debug for HashConsed<T, M> {
 }
 
 const MIN_GC_THRESHOLD: usize = 1024;
+const SHARED_SHARDS: usize = 64;
 
 /// Hash-consing table for sharing structurally equal immutable values.
 ///
@@ -85,10 +86,19 @@ const MIN_GC_THRESHOLD: usize = 1024;
 /// the symbolic state stops using them. `make` removes dead entries encountered
 /// during lookup and periodically sweeps distinct dead values before they can
 /// grow the table without bound.
-pub(in crate::runtime) struct HashCons<T, M = ()> {
+pub(in crate::runtime) enum HashCons<T, M = ()> {
+    Local { table: HashConsTable<T, M>, hash_builder: FixedState },
+    Shared(Arc<ShardedHashCons<T, M>>),
+}
+
+pub(in crate::runtime) struct HashConsTable<T, M = ()> {
     table: HashTable<HashConsEntry<T, M>>,
-    hash_builder: FixedState,
     gc_threshold: usize,
+}
+
+pub(in crate::runtime) struct ShardedHashCons<T, M = ()> {
+    shards: Box<[Mutex<HashConsTable<T, M>>]>,
+    hash_builder: FixedState,
 }
 
 struct HashConsEntry<T, M> {
@@ -102,39 +112,25 @@ impl<T, M> HashConsEntry<T, M> {
     }
 }
 
-impl<T, M> HashCons<T, M> {
-    pub(in crate::runtime) fn new() -> Self {
-        Self {
-            table: HashTable::new(),
-            hash_builder: FixedState::default(),
-            gc_threshold: MIN_GC_THRESHOLD,
-        }
+impl<T, M> HashConsTable<T, M> {
+    const fn new() -> Self {
+        Self { table: HashTable::new(), gc_threshold: MIN_GC_THRESHOLD }
     }
 
-    fn hash<Q: Hash + ?Sized>(&self, value: &Q) -> u64 {
-        self.hash_builder.hash_one(value)
-    }
-}
-
-impl<T: Eq + Hash, M: Default> HashCons<T, M> {
-    pub(in crate::runtime) fn make(&mut self, value: T) -> HashConsed<T, M> {
-        self.make_with(value, |_| M::default())
-    }
-}
-
-impl<T: Eq + Hash, M> HashCons<T, M> {
-    /// Returns the shared handle for `value`, computing its facts with `memo` if it is new.
-    pub(in crate::runtime) fn make_with(
+    fn make_with_hash(
         &mut self,
+        hash: u64,
         value: T,
         memo: impl FnOnce(&T) -> M,
-    ) -> HashConsed<T, M> {
+    ) -> HashConsed<T, M>
+    where
+        T: Eq,
+    {
         if self.table.len() >= self.gc_threshold {
             self.table.retain(|entry| entry.value.strong_count() != 0);
             self.gc_threshold = self.table.len().saturating_mul(2).max(MIN_GC_THRESHOLD);
         }
 
-        let hash = self.hash(&value);
         loop {
             let mut found = None;
             let mut matched_dead_entry = false;
@@ -172,6 +168,69 @@ impl<T: Eq + Hash, M> HashCons<T, M> {
                     return HashConsed { inner };
                 }
             }
+        }
+    }
+}
+
+impl<T, M> ShardedHashCons<T, M> {
+    fn new() -> Self {
+        let shards = (0..SHARED_SHARDS)
+            .map(|_| Mutex::new(HashConsTable::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards, hash_builder: FixedState::default() }
+    }
+
+    fn make_with(&self, value: T, memo: impl FnOnce(&T) -> M) -> HashConsed<T, M>
+    where
+        T: Eq + Hash,
+    {
+        let hash = self.hash_builder.hash_one(&value);
+        let shard = &self.shards[(hash as usize) & (SHARED_SHARDS - 1)];
+        let mut table = shard.lock().unwrap_or_else(PoisonError::into_inner);
+        table.make_with_hash(hash, value, memo)
+    }
+}
+
+impl<T, M> HashCons<T, M> {
+    pub(in crate::runtime) fn new() -> Self {
+        Self::Local { table: HashConsTable::new(), hash_builder: FixedState::default() }
+    }
+
+    /// Creates a thread-safe sharded hash-consing table so producer and worker threads always
+    /// share canonical `Arc` identities for structurally equal nodes.
+    pub(in crate::runtime) fn new_shared() -> Self {
+        Self::Shared(Arc::new(ShardedHashCons::new()))
+    }
+
+    /// Returns a handle sharing the same underlying sharded table.
+    pub(in crate::runtime) fn clone_shared(&self) -> Self {
+        match self {
+            Self::Shared(shared) => Self::Shared(Arc::clone(shared)),
+            Self::Local { .. } => panic!("HashCons::clone_shared requires HashCons::new_shared"),
+        }
+    }
+}
+
+impl<T: Eq + Hash, M: Default> HashCons<T, M> {
+    pub(in crate::runtime) fn make(&mut self, value: T) -> HashConsed<T, M> {
+        self.make_with(value, |_| M::default())
+    }
+}
+
+impl<T: Eq + Hash, M> HashCons<T, M> {
+    /// Returns the shared handle for `value`, computing its facts with `memo` if it is new.
+    pub(in crate::runtime) fn make_with(
+        &mut self,
+        value: T,
+        memo: impl FnOnce(&T) -> M,
+    ) -> HashConsed<T, M> {
+        match self {
+            Self::Local { table, hash_builder } => {
+                let hash = hash_builder.hash_one(&value);
+                table.make_with_hash(hash, value, memo)
+            }
+            Self::Shared(shared) => shared.make_with(value, memo),
         }
     }
 }

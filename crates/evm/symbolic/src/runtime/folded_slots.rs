@@ -56,7 +56,7 @@ const OPENZEPPELIN_REENTRANCY_GUARD_SLOT: B256 =
 
 /// Candidate keys and storage layouts of the deployed contracts, kept to resolve the nested level
 /// of a folded mapping slot on demand.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FoldedSlots {
     contracts: Vec<FoldedContract>,
     /// Slots already searched for a nested preimage.
@@ -75,6 +75,7 @@ pub(crate) struct FoldedSlots {
     has_three_level_mapping: bool,
 }
 
+#[derive(Clone)]
 struct FoldedContract {
     layout: Arc<StorageLayout>,
     keys: Vec<U256>,

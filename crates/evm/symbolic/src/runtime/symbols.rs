@@ -24,6 +24,10 @@ impl SymbolicModelLookup for SymbolicModel {
 pub(crate) struct Symbol(NonZeroU32);
 
 impl Symbol {
+    pub(crate) const fn from_raw(id: NonZeroU32) -> Self {
+        Self(id)
+    }
+
     pub(crate) const fn id(&self) -> NonZeroU32 {
         self.0
     }
