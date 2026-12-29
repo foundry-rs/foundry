@@ -331,36 +331,16 @@ impl Cheatcode for loadCall {
             (slot.warm(), slot.current())
         };
 
+        // An untouched slot of a target with arbitrary storage loads a random value, and one of a
+        // target that copies storage loads the source's arbitrary value, or a new one saved to
+        // both.
         if is_cold
             && value.is_zero()
             && !ccx.state.is_arbitrary_storage_slot_explicit(target, slot.into())
+            && let Some(arbitrary) =
+                ccx.state.write_arbitrary_storage_value(ccx.evm.state_mut(), target, slot.into())?
         {
-            if ccx.state.has_arbitrary_storage(&target) {
-                // If storage slot is untouched and load from a target with arbitrary storage,
-                // then set random value for current slot.
-                let rand_value = ccx
-                    .state
-                    .cached_arbitrary_storage_value(target, slot.into())
-                    .unwrap_or_else(|| ccx.state.draw_arbitrary_storage_value(target, slot.into()));
-                ccx.state.core.arbitrary_storage.as_mut().unwrap().save(
-                    ccx.evm.state_mut(),
-                    target,
-                    slot.into(),
-                    rand_value,
-                )?;
-                value = rand_value;
-            } else if ccx.state.is_arbitrary_storage_copy(&target) {
-                // If storage slot is untouched and load from a target that copies storage from
-                // a source address with arbitrary storage, then copy existing arbitrary value.
-                // If no arbitrary value generated yet, then the random one is saved and set.
-                let rand_value = ccx.state.draw_arbitrary_storage_value(target, slot.into());
-                value = ccx.state.core.arbitrary_storage.as_mut().unwrap().copy(
-                    ccx.evm.state_mut(),
-                    target,
-                    slot.into(),
-                    rand_value,
-                )?;
-            }
+            value = arbitrary;
         }
 
         Ok(value.abi_encode())
