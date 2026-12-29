@@ -18,7 +18,7 @@ use alloy_sol_types::SolCall;
 use clap::Args;
 use eyre::Result;
 use foundry_cli::{
-    json::{print_json_success, print_scalar},
+    json::{JsonMessage, print_json_success, print_scalar},
     opts::RpcOpts,
     utils::{LoadConfig, get_provider, load_config_from_provider},
 };
@@ -136,6 +136,14 @@ pub(crate) fn print_raw_line(value: impl Display) -> Result<()> {
     let out = shell.out();
     writeln!(out, "{value}")?;
     out.flush()?;
+    Ok(())
+}
+
+/// Prints each warning's message to stderr.
+pub(crate) fn print_warnings(warnings: &[JsonMessage]) -> Result<()> {
+    for warning in warnings {
+        sh_warn!("{}", warning.message)?;
+    }
     Ok(())
 }
 
