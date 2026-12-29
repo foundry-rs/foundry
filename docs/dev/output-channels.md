@@ -96,6 +96,7 @@ Each row's status is one of:
 | Command                | Text mode stdout                                     | `--json` stdout                                                | Status |
 | ---------------------- | ---------------------------------------------------- | -------------------------------------------------------------- | ------ |
 | `cast call`            | Return value (hex / decoded)                         | JSON of return value                                           | migrated |
+| `cast multicall`       | One record per call: its decoded return values, tab-separated, or its raw return data when the signature has no return types; an empty line for a call that failed under `--allow-failure` | Success envelope containing an array with one `{ success, return_data, decoded?, error? }` per call; without `--allow-failure`, a failed call makes it a failure envelope with the same array and code `multicall.call_failed` | migrated |
 | `cast send`            | Receipt (or tx hash with `--async`)                  | JSON receipt (or hex tx hash with `--async`)                   | migrated |
 | `cast tempo zone deposit/withdraw` | Source-chain transaction hash (also when waiting for L1) | Source-chain receipt | migrated |
 | `cast tempo zone earn encode-deposit/encode-redeem` | Callback bytes | Success envelope containing callback bytes | migrated |
@@ -112,6 +113,8 @@ Each row's status is one of:
 | `cast wallet sign`     | Signature                                            | JSON                                                           | migrated |
 | `cast wallet sign-auth`| Signed authorization RLP                             | JSON                                                           | migrated |
 | `cast erc20 balance`   | Balance (decimal)                                    | JSON string                                                    | migrated |
+| `cast permit2 allowance` | `amount\texpiration\tnonce`                      | JSON `{ amount, expiration, nonce }`                           | migrated |
+| `cast price-feed`      | `price\tround_id\tupdated_at\tage\tdescription`; fails on an incomplete round or an answer older than `--max-age`; warnings for a non-positive answer, a carried-over answer, a future `updatedAt`, or a failed `description()` on stderr | JSON round with feed, description (null when unavailable), decimals, raw answer, block and its timestamp; round fields as decimal strings, `decimals`, `age`, `block` and `block_timestamp` as numbers; the same warnings in `warnings` | migrated |
 | `cast create2`         | `address\tsalt` (tab-separated); when mining, omitted when stdout is a tty, where the stderr prose already shows the values | n/a                                                            | migrated |
 | `cast access-list`     | Access list                                          | JSON                                                           | migrated |
 | `cast interface`       | Solidity interface source                            | JSON ABI array                                                 | migrated |
@@ -123,7 +126,7 @@ Each row's status is one of:
 | `cast da-estimate`     | Gas estimate                                         | JSON                                                           | migrated |
 | `cast find-block`      | Block number                                         | JSON                                                           | migrated |
 | `cast mktx`            | Signed RLP                                           | JSON                                                           | migrated |
-| `cast batch-mktx`      | Signed RLP (or unsigned RLP with `--raw-unsigned`)   | n/a                                                            | migrated |
+| `cast batch-mktx`      | Signed RLP (or unsigned RLP with `--raw-unsigned`)   | JSON                                                           | migrated |
 | `cast batch-send`      | Receipt (or tx hash with `--async`)                  | JSON receipt (or hex tx hash with `--async`)                   | migrated |
 
 When a `cast --json` command fails, it prints a failure envelope whose first

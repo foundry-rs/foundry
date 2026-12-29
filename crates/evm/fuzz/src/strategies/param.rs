@@ -72,8 +72,7 @@ fn fuzz_param_inner(
     }
     let fuzz_fixtures = fuzz_fixtures.map(|(f, _)| f);
 
-    let value = || {
-        let default_strategy = param.value_strategy();
+    let value = |default_strategy: BoxedStrategy<DynSolValue>| {
         if let Some(fixtures) = fuzz_fixtures {
             proptest::prop_oneof![
                 50 => {
@@ -85,12 +84,14 @@ fn fuzz_param_inner(
             ]
             .boxed()
         } else {
-            default_strategy.boxed()
+            default_strategy
         }
     };
 
     match *param {
-        DynSolType::Address => value(),
+        DynSolType::Address | DynSolType::Bytes | DynSolType::FixedBytes(1..=32) => {
+            value(param.value_strategy().boxed())
+        }
         DynSolType::Int(n @ 8..=256) => super::IntStrategy::new(n, fuzz_fixtures)
             .prop_map(move |x| DynSolValue::Int(x, n))
             .boxed(),
@@ -98,26 +99,7 @@ fn fuzz_param_inner(
             .prop_map(move |x| DynSolValue::Uint(x, n))
             .boxed(),
         DynSolType::Function | DynSolType::Bool => param.value_strategy().boxed(),
-        DynSolType::Bytes => value(),
-        DynSolType::FixedBytes(_size @ 1..=32) => value(),
-        DynSolType::String => {
-            let default_strategy = param.value_strategy().prop_map(move |value| {
-                DynSolValue::String(
-                    value.as_str().unwrap().trim().trim_end_matches('\0').to_string(),
-                )
-            });
-            if let Some(fixtures) = fuzz_fixtures {
-                let fixtures = fixtures.to_vec();
-                proptest::prop_oneof![
-                    50 => any::<prop::sample::Index>()
-                        .prop_map(move |index| index.get(&fixtures).clone()),
-                    50 => default_strategy,
-                ]
-                .boxed()
-            } else {
-                default_strategy.boxed()
-            }
-        }
+        DynSolType::String => value(param.value_strategy().prop_map(trim_string).boxed()),
         DynSolType::Tuple(ref params) => params
             .iter()
             .map(|param| fuzz_param_inner(param, None))
@@ -253,14 +235,7 @@ fn fuzz_param_from_state_inner(
                     }
 
                     // Fallback to random string generation
-                    DynSolType::String
-                        .value_strategy()
-                        .prop_map(|value| {
-                            DynSolValue::String(
-                                value.as_str().unwrap().trim().trim_end_matches('\0').to_string(),
-                            )
-                        })
-                        .boxed()
+                    DynSolType::String.value_strategy().prop_map(trim_string).boxed()
                 })
                 .boxed()
         }
@@ -412,16 +387,6 @@ pub(crate) fn mutate_param_value(
     test_runner: &mut TestRunner,
     state: &impl DictionaryRead,
 ) -> DynSolValue {
-    mutate_param_value_inner(param, value, test_runner, state, None)
-}
-
-fn mutate_param_value_inner(
-    param: &DynSolType,
-    value: DynSolValue,
-    test_runner: &mut TestRunner,
-    state: &impl DictionaryRead,
-    senders: Option<&SenderFilters>,
-) -> DynSolValue {
     let new_value = |param: &DynSolType, test_runner: &mut TestRunner| {
         fuzz_param_from_state(param, state)
             .new_tree(test_runner)
@@ -463,7 +428,7 @@ fn mutate_param_value_inner(
             2 => Address::mutate_interesting_word(val, 20, test_runner),
             3 => Address::mutate_interesting_dword(val, 20, test_runner),
             // Replace with a random address from targeted senders or dictionary.
-            4 => select_random_address(val, test_runner, state, senders),
+            4 => select_random_address(val, test_runner, state, None),
             5 => None,
             _ => unreachable!(),
         }
@@ -480,13 +445,7 @@ fn mutate_param_value_inner(
                     // Increase array size.
                     1 => values.push(new_value(param_type, test_runner)),
                     // Mutate random array element.
-                    2 => mutate_random_array_value(
-                        &mut values,
-                        param_type,
-                        test_runner,
-                        state,
-                        senders,
-                    ),
+                    2 => mutate_random_array_value(&mut values, param_type, test_runner, state),
                     _ => unreachable!(),
                 }
                 Some(DynSolValue::Array(values))
@@ -498,7 +457,7 @@ fn mutate_param_value_inner(
             if let DynSolType::FixedArray(param_type, _size) = param
                 && !values.is_empty()
             {
-                mutate_random_array_value(&mut values, param_type, test_runner, state, senders);
+                mutate_random_array_value(&mut values, param_type, test_runner, state);
                 Some(DynSolValue::FixedArray(values))
             } else {
                 None
@@ -519,7 +478,7 @@ fn mutate_param_value_inner(
                 && !values.is_empty()
             {
                 // Mutate random struct element.
-                mutate_random_tuple_value(&mut values, tuple_types, test_runner, state, senders);
+                mutate_random_tuple_value(&mut values, tuple_types, test_runner, state);
                 Some(DynSolValue::CustomStruct { name, prop_names, tuple: values })
             } else {
                 None
@@ -530,7 +489,7 @@ fn mutate_param_value_inner(
                 && !values.is_empty()
             {
                 // Mutate random tuple element.
-                mutate_random_tuple_value(&mut values, tuple_types, test_runner, state, senders);
+                mutate_random_tuple_value(&mut values, tuple_types, test_runner, state);
                 Some(DynSolValue::Tuple(values))
             } else {
                 None
@@ -547,12 +506,11 @@ fn mutate_random_tuple_value(
     tuple_types: &[DynSolType],
     test_runner: &mut TestRunner,
     state: &impl DictionaryRead,
-    senders: Option<&SenderFilters>,
 ) {
     let id = test_runner.rng().random_range(0..tuple_values.len());
     let param_type = &tuple_types[id];
     let old_val = replace(&mut tuple_values[id], DynSolValue::Bool(false));
-    let new_val = mutate_param_value_inner(param_type, old_val, test_runner, state, senders);
+    let new_val = mutate_param_value(param_type, old_val, test_runner, state);
     tuple_values[id] = new_val;
 }
 
@@ -562,11 +520,10 @@ fn mutate_random_array_value(
     element_type: &DynSolType,
     test_runner: &mut TestRunner,
     state: &impl DictionaryRead,
-    senders: Option<&SenderFilters>,
 ) {
     let elem = array_values.choose_mut(&mut test_runner.rng()).unwrap();
     let old_val = replace(elem, DynSolValue::Bool(false));
-    let new_val = mutate_param_value_inner(element_type, old_val, test_runner, state, senders);
+    let new_val = mutate_param_value(element_type, old_val, test_runner, state);
     *elem = new_val;
 }
 
@@ -597,6 +554,11 @@ pub fn generate_msg_value(test_runner: &mut TestRunner) -> U256 {
         .new_tree(test_runner)
         .expect("UintStrategy::new_tree is infallible")
         .current()
+}
+
+/// Trims whitespace and trailing NUL characters from a generated string.
+fn trim_string(value: DynSolValue) -> DynSolValue {
+    DynSolValue::String(value.as_str().unwrap().trim().trim_end_matches('\0').to_string())
 }
 
 #[cfg(test)]

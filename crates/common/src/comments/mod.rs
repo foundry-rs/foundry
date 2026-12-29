@@ -417,15 +417,7 @@ fn all_whitespace(s: &str, col: CharPos) -> Option<usize> {
 /// Returns `Some(k)` where `k` is the byte offset of the first non-whitespace char. Returns `k = 0`
 /// if `s` starts with a non-whitespace char. If `s` only contains whitespaces, returns `None`.
 fn first_non_whitespace(s: &str) -> Option<usize> {
-    let mut len = 0;
-    for (i, ch) in s.char_indices() {
-        if ch.is_whitespace() {
-            len = ch.len_utf8()
-        } else {
-            return if i == 0 { Some(0) } else { Some(i + 1 - len) };
-        }
-    }
-    None
+    s.char_indices().find(|(_, ch)| !ch.is_whitespace()).map(|(i, _)| i)
 }
 
 /// Returns a slice of `s` with a whitespace prefix removed based on `col`. If the first `col` chars
@@ -447,7 +439,8 @@ fn format_doc_block_comment(line: &str, tab_width: Option<usize>) -> String {
         return (" *").to_string();
     }
 
-    if let Some((_, rest_of_line)) = line.split_once('*') {
+    // Only a `*` that starts the line is a decorator. A `*` after text belongs to the text.
+    if let Some(rest_of_line) = line.trim_start().strip_prefix('*') {
         if rest_of_line.is_empty() {
             (" *").to_string()
         } else if let Some(tab_width) = tab_width {

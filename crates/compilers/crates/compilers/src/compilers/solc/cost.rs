@@ -37,6 +37,8 @@ pub(super) fn compile_costs(input: &SolcInput) -> Vec<(String, CompileCost)> {
             .collect();
     }
 
+    // Not in parallel: a thread that waits for the others could pick up another input's solc run
+    // from the same pool, which takes much longer than parsing.
     let files = input
         .sources
         .iter()
@@ -169,5 +171,50 @@ mod tests {
                 ))
                 .collect::<Vec<_>>()
         );
+    }
+
+    // The sources of the `can_compile_split_output_selection` integration tests, which compare the
+    // merged parts with the whole input and would also pass if the file stayed in one part.
+    #[test]
+    fn contracts_of_expensive_file_land_in_different_parts() {
+        let shared = "library Shared {
+            function id(uint256 x) internal pure returns (uint256) { uint256 unused; return x; }
+        }";
+        let [c0, c1] = [0, 1].map(|i| {
+            format!(
+                "import \"./Shared.sol\";
+                contract C{i} {{
+                    function f() public pure returns (uint256) {{ return Shared.id({i}); }}
+                }}"
+            )
+        });
+        let derived = (0..4)
+            .map(|i| {
+                format!(
+                    "contract D{i} is Base {{
+                        function g() public pure returns (uint256) {{ return {i}; }}
+                    }}\n"
+                )
+            })
+            .collect::<String>();
+        let derived = format!("contract Base {{ uint256 public value; }}\n{derived}");
+        let sources = [
+            ("Shared.sol", shared.to_string()),
+            ("C0.sol", c0),
+            ("C1.sol", c1),
+            ("Derived.sol", derived),
+        ]
+        .into_iter()
+        .map(|(path, content)| (PathBuf::from(path), Source::new(content)))
+        .collect();
+        let mut input = SolcInput { sources, ..Default::default() };
+        input.settings.output_selection = OutputSelection::default_output_selection();
+
+        let parts = input.split(compile_costs(&input), 4).unwrap();
+        let selecting_derived = parts
+            .iter()
+            .filter(|part| part.settings.output_selection.0.contains_key("Derived.sol"))
+            .count();
+        assert!(selecting_derived > 1, "{parts:?}");
     }
 }

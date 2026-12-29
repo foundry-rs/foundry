@@ -46,8 +46,7 @@ use foundry_common::{
 };
 use foundry_config::Config;
 use foundry_evm_core::{
-    backend::account_fetch_policy_for_source, constants::DEFAULT_CREATE2_DEPLOYER,
-    utils::get_blob_params_by_hardfork,
+    backend::account_fetch_policy_for_source, utils::get_blob_params_by_hardfork,
 };
 use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant, arbitrum};
@@ -1714,15 +1713,6 @@ impl NodeConfig {
             Arc::new(TokioRwLock::new(self.clone())),
         )
         .await?;
-
-        // Writes the default create2 deployer to the backend,
-        // if the option is not disabled and we are not forking.
-        if !self.disable_default_create2_deployer && self.fork_urls.is_empty() {
-            backend
-                .set_create2_deployer(DEFAULT_CREATE2_DEPLOYER)
-                .await
-                .wrap_err("failed to create default create2 deployer")?;
-        }
 
         if let Some(fork) = backend.get_fork() {
             let config = fork.config.read().clone();

@@ -1,7 +1,7 @@
 //! Monad staking cheatcodes.
 
 use crate::{CheatsCtxt, Result};
-use alloy_primitives::{Address, Log, U256};
+use alloy_primitives::{Address, B256, Log, U256};
 use alloy_sol_types::SolInterface;
 use evm2::precompiles::PrecompileHalt;
 use foundry_evm_core::{constants::MONAD_CHEATCODE_ADDRESS, evm::FoundryEvmNetwork};
@@ -63,7 +63,7 @@ pub(crate) fn apply_monad_cheatcode<FEN: FoundryEvmNetwork>(
                 "unknown monad cheatcode with selector {selector}; \
                  check that your MonadVm interface matches this forge version"
             );
-            return alloy_sol_types::Error::Other(std::borrow::Cow::Owned(msg));
+            return alloy_sol_types::Error::custom(msg);
         }
         e
     })?;
@@ -80,9 +80,7 @@ pub(crate) fn apply_monad_cheatcode<FEN: FoundryEvmNetwork>(
 }
 
 fn u64_left_aligned(v: u64) -> U256 {
-    let mut bytes = [0u8; 32];
-    bytes[0..8].copy_from_slice(&v.to_be_bytes());
-    U256::from_be_bytes(bytes)
+    B256::right_padding_from(&v.to_be_bytes()).into()
 }
 
 fn sstore_staking<FEN: FoundryEvmNetwork>(
@@ -153,13 +151,8 @@ fn apply_set_epoch<FEN: FoundryEvmNetwork>(
     let MonadVm::setEpochCall { epoch, inDelayPeriod } = call;
     sstore_staking(ccx, global_slots::EPOCH, u64_left_aligned(epoch))?;
 
-    let boundary_val = if inDelayPeriod {
-        let mut bytes = [0u8; 32];
-        bytes[0] = 1;
-        U256::from_be_bytes(bytes)
-    } else {
-        U256::ZERO
-    };
+    let boundary_val =
+        if inDelayPeriod { B256::right_padding_from(&[1]).into() } else { U256::ZERO };
     sstore_staking(ccx, global_slots::IN_BOUNDARY, boundary_val)?;
     Ok(Default::default())
 }

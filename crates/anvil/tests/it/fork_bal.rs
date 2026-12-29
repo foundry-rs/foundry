@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
+    time::Instant,
 };
 
 mod accounts;
@@ -279,16 +280,22 @@ async fn fork_bal_transaction_hash_uses_parent_seed_and_replays_target_prefix() 
     assert!(api.backend.mined_transaction_by_hash(transactions[1]).is_none());
 }
 
-/// Forwards each new TCP connection to `upstream` only after `delay`, like a slow TLS handshake.
+/// Forwards TCP connections to `upstream` once `delay` has passed since the first one, like after a
+/// slow TLS handshake.
+///
+/// Later connections are not delayed. The client opens a spare one when an answered connection is
+/// not back in its pool yet, and a request that is sent on it could time out.
 async fn spawn_slow_connect_proxy(upstream: &str, delay: Duration) -> String {
     let upstream = upstream.trim_start_matches("http://").to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
+        let mut ready = None;
         while let Ok((mut inbound, _)) = listener.accept().await {
             let upstream = upstream.clone();
+            let ready = *ready.get_or_insert_with(|| Instant::now() + delay);
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep_until(ready).await;
                 let Ok(mut outbound) = TcpStream::connect(upstream).await else { return };
                 let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
             });
@@ -300,7 +307,7 @@ async fn spawn_slow_connect_proxy(upstream: &str, delay: Duration) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_bal_prefill_survives_slow_connection_setup() {
     let origin = BalOrigin::new().await;
-    // Longer than the node-info probe timeout, so a probe on a new connection gives up.
+    // Longer than the node-info probe timeout, so a probe alongside the first request gives up.
     let endpoint = spawn_slow_connect_proxy(&origin.endpoint, Duration::from_millis(600)).await;
     let (api, _handle) = spawn(origin.config().with_eth_rpc_url(Some(endpoint))).await;
     assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::ONE));

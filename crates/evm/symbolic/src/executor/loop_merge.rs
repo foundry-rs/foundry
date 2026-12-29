@@ -37,6 +37,9 @@ pub(crate) struct LoopMerge {
     /// failed only in one context, such as a nearly used path budget, so its loop then forks as
     /// without merging.
     failed: HashSet<(SymBytes, usize)>,
+    /// How many regions the run explored. Exploring one can record facts in `SymCx`, such as hash
+    /// preimages, that later simplifications of the same path read.
+    explored_regions: usize,
 }
 
 impl LoopMerge {
@@ -51,6 +54,10 @@ impl LoopMerge {
 
     pub(super) const fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+
+    pub(super) const fn explored_regions(&self) -> usize {
+        self.explored_regions
     }
 }
 
@@ -122,7 +129,7 @@ impl SymbolicExecutor {
         let merged = self.run_inner(input, None, &mut merged_paths);
         self.loop_merge.enabled = false;
         self.deadline = deadline;
-        self.solver.set_deadline(deadline);
+        self.cx.set_deadline(deadline);
         let decided = matches!(
             merged,
             Ok(SymbolicRunResult::Safe { .. } | SymbolicRunResult::Counterexample { .. })
@@ -185,6 +192,7 @@ impl SymbolicExecutor {
             checked_constraints: 0,
             escapes: Vec::new(),
         };
+        self.loop_merge.explored_regions += 1;
         let Some(joined) = self.explore_region_fork(
             executor,
             code,
@@ -414,12 +422,12 @@ impl SymbolicExecutor {
         fallthrough_state.constraints.push(not_taken.clone());
         fallthrough_state.set_corpus_seed_models(not_taken_seed_models);
 
-        let taken_joined = if self.region_path_is_feasible(&taken_state, region)? {
+        let taken_joined = if self.region_path_is_feasible(&mut taken_state, region)? {
             self.explore_region(executor, code, taken_state, region)?
         } else {
             None
         };
-        let fallthrough_joined = if self.region_path_is_feasible(&fallthrough_state, region)? {
+        let fallthrough_joined = if self.region_path_is_feasible(&mut fallthrough_state, region)? {
             self.explore_region(executor, code, fallthrough_state, region)?
         } else {
             None
@@ -550,7 +558,11 @@ impl SymbolicExecutor {
 
     /// Returns whether the constraints of a region path are satisfiable, or `None` when only the
     /// solver could tell or the region used up its check budget.
-    fn region_path_is_feasible(&mut self, state: &PathState, region: &mut Region) -> Option<bool> {
+    fn region_path_is_feasible(
+        &mut self,
+        state: &mut PathState,
+        region: &mut Region,
+    ) -> Option<bool> {
         region.checked_constraints += state.constraints.len();
         if region.checked_constraints > MAX_REGION_CHECKED_CONSTRAINTS {
             return None;

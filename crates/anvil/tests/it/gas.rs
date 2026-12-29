@@ -734,6 +734,34 @@ async fn test_estimation_with_print_traces() {
     assert_eq!(results[0], results[1]);
 }
 
+// The estimate is the lowest gas limit that succeeds, which is above the gas used if the call earns
+// a refund or forwards only part of its gas to a nested call.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_estimate_gas_is_lowest_sufficient_limit() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let from = handle.dev_accounts().next().unwrap();
+    let [store, clear, nested] = [0x41, 0x42, 0x43].map(Address::repeat_byte);
+    // Sets slot 0 to 1.
+    api.anvil_set_code(store, bytes!("60015f5500")).await.unwrap();
+    // Clears slot 0.
+    api.anvil_set_code(clear, bytes!("5f5f5500")).await.unwrap();
+    api.anvil_set_storage_at(clear, U256::ZERO, B256::with_last_byte(1)).await.unwrap();
+    // Calls `store` with all its gas and reverts if that fails.
+    let code = bytes!("5f5f5f5f5f7341414141414141414141414141414141414141415af16022575f5ffd5b00");
+    api.anvil_set_code(nested, code).await.unwrap();
+
+    for (name, contract) in [("store", store), ("clear", clear), ("nested", nested)] {
+        let mut request =
+            WithOtherFields::new(TransactionRequest::default().with_from(from).with_to(contract));
+        let gas = api.estimate_gas(request.clone(), None, Default::default()).await.unwrap().to();
+
+        request.gas = Some(gas);
+        assert!(api.call(request.clone(), None, Default::default()).await.is_ok(), "{name}");
+        request.gas = Some(gas - 1);
+        assert!(api.call(request, None, Default::default()).await.is_err(), "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn zero_fee_calls_observe_zero_base_fee() {
     let (api, handle) = spawn(NodeConfig::test()).await;
@@ -932,6 +960,45 @@ async fn test_estimate_gas_create_without_nonce_amsterdam() {
     api.anvil_set_nonce(maxed, U256::from(u64::MAX)).await.unwrap();
     let call = TransactionRequest::default().with_from(maxed).with_to(from);
     provider.call(WithOtherFields::new(call)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_amsterdam_tx_gas_caps() {
+    // EIP-8037 bounds the gas limit of a transaction by a total cap of 2^32 - 1.
+    let total_cap = u64::from(u32::MAX);
+    let (_api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+            .with_gas_limit(Some(5_000_000_000)),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let from = accounts.next().unwrap();
+    let to = accounts.next().unwrap();
+    let tx = TransactionRequest::default().with_from(from).with_to(to);
+
+    // A request without a gas limit gets at most the total cap, not the block gas limit above it.
+    provider.call(WithOtherFields::new(tx.clone())).await.unwrap();
+    assert_eq!(provider.estimate_gas(WithOtherFields::new(tx.clone())).await.unwrap(), 15_000);
+    assert!(send_and_wait(&provider, tx.clone()).await.status());
+
+    // The pool rejects what execution rejects: a gas limit above the total cap, and a gas limit
+    // above the regular gas cap when the floor gas does not fit in that cap.
+    assert!(send_and_wait(&provider, tx.clone().with_gas_limit(total_cap)).await.status());
+    assert_rpc_error!(
+        provider
+            .send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(total_cap + 1)))
+            .await,
+        -32000,
+        "intrinsic gas too high -- tx.gas_limit > resolved tx gas limit cap"
+    );
+    let floor_above_cap = tx.with_input(Bytes::from(vec![0; 262_144])).with_gas_limit(18_000_000);
+    assert_rpc_error!(
+        provider.send_transaction(WithOtherFields::new(floor_above_cap)).await,
+        -32003,
+        "intrinsic gas exceeds cap: required 16792216, cap 16777216"
+    );
 }
 
 // https://github.com/foundry-rs/foundry/issues/17725
@@ -1225,12 +1292,18 @@ async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
     let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
+    // The deployment is only valid after all of these.
+    for nonce in 0..8 {
+        let transfer =
+            TransactionRequest::default().with_from(from).with_to(from).with_nonce(nonce);
+        api.send_transaction(WithOtherFields::new(transfer)).await.unwrap();
+    }
     // Deploys code that sets slot 0 to 1.
     let deploy = TransactionRequest::default()
         .with_from(from)
-        .with_nonce(0)
+        .with_nonce(8)
         .with_deploy_code(bytes!("6006600c60003960066000f3600160005500"));
-    let call = TransactionRequest::default().with_from(from).with_to(from.create(0));
+    let call = TransactionRequest::default().with_from(from).with_to(from.create(8));
 
     let deploy = api.send_transaction(WithOtherFields::new(deploy)).await.unwrap();
     let call = api.send_transaction(WithOtherFields::new(call)).await.unwrap();

@@ -6,15 +6,15 @@ use alloy_primitives::{
     map::{HashMap, HashSet},
 };
 use clap::{Parser, ValueHint};
-use evm2::{EvmFeatures, bytecode::Bytecode, interpreter::InstrStop};
+use evm2::{EvmFeatures, SpecId, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
-use foundry_common::{fs, sh_println, shell};
+use foundry_common::{DEV_CHAIN_ID, fs, sh_println, shell};
 use foundry_compilers::artifacts::StorageLayout;
 use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
-    constants::{CALLER, CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
+    constants::{CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
     core::evm::{EthEvmNetwork, EvmFactoryFor},
     executors::{Executor, ExecutorBuilder},
     opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
@@ -176,6 +176,8 @@ impl EquivalenceArgs {
             ),
             None,
         );
+        // The check leaves the chain ID open, so a configured one must not choose the precompiles.
+        evm_env.set_chain_id(DEV_CHAIN_ID);
         let backend = Backend::<EthEvmNetwork>::spawn(None, evm_env)?;
         // Leave `LogCollector` disabled: `RawCallResult.logs` reads committed `LOG0..LOG4` events
         // directly from `evm2`, without intercepting `HARDHAT_CONSOLE_ADDRESS` calls.
@@ -192,7 +194,6 @@ impl EquivalenceArgs {
             address: TEST_CONTRACT_ADDRESS,
             code_a: code_a.clone(),
             code_b: code_b.clone(),
-            sender: CALLER,
             value: self.value,
             function: function.as_ref(),
             calldata_lengths: self.calldata_lengths.clone(),
@@ -210,6 +211,9 @@ impl EquivalenceArgs {
             env,
             unknown_calls,
             reads_gas,
+            reads_block_hashes,
+            reads_blob_hashes,
+            uses_transient_storage,
             reads_origin,
             unknown_codehash,
             stats,
@@ -233,6 +237,9 @@ impl EquivalenceArgs {
                 env,
                 unknown_calls,
                 reads_gas,
+                reads_block_hashes,
+                reads_blob_hashes,
+                uses_transient_storage,
                 reads_origin,
                 unknown_codehash,
                 stats,
@@ -243,14 +250,16 @@ impl EquivalenceArgs {
                 env,
                 unknown_calls,
                 reads_gas,
+                reads_block_hashes,
+                reads_blob_hashes,
+                uses_transient_storage,
                 reads_origin,
                 unknown_codehash,
                 stats,
             ),
         };
 
-        let accounts = AccountMap { address: env.address, caller: env.caller };
-        prepare_replay(&mut executor, &env, &storage, &accounts, &calldata)?;
+        prepare_replay(&mut executor, &env, &storage, &calldata)?;
         let run_a = replay(&mut executor, &env, &code_a, &calldata)?;
         let run_b = replay(&mut executor, &env, &code_b, &calldata)?;
         let slots = run_a
@@ -316,14 +325,18 @@ impl EquivalenceArgs {
             .collect::<Vec<_>>();
         let both_succeeded = run_a.success && run_b.success;
         let logs_differ = both_succeeded && run_a.logs != run_b.logs;
+        // The replay has less gas than the memory the check allows can cost.
+        let ignored_out_of_gas = self.ignore_out_of_gas && (run_a.out_of_gas || run_b.out_of_gas);
         let replayed = !(reads_origin && env.origin != env.caller)
+            && !ignored_out_of_gas
             && (run_a.success != run_b.success
                 || run_a.output != run_b.output
                 || (both_succeeded
                     && (!slots.is_empty() || !balances.is_empty() || !accounts_differ.is_empty()))
                 || logs_differ);
         // Only a model that replays concretely is a counterexample. One that answers calls into
-        // unknown code, reads `GAS` or picks a separate origin may not, so say why.
+        // unknown code, reads `GAS`, block or blob hashes or transient storage, or picks a separate
+        // origin may not, so say why.
         if !replayed {
             let mut reasons = Vec::new();
             if unknown_calls > 0 {
@@ -331,6 +344,15 @@ impl EquivalenceArgs {
             }
             if reads_gas {
                 reasons.push("depends on GAS".to_string());
+            }
+            if reads_block_hashes {
+                reasons.push("depends on block hashes".to_string());
+            }
+            if reads_blob_hashes {
+                reasons.push("depends on blob hashes".to_string());
+            }
+            if uses_transient_storage {
+                reasons.push("depends on transient storage at entry".to_string());
             }
             if unknown_codehash {
                 reasons.push(
@@ -341,6 +363,9 @@ impl EquivalenceArgs {
             }
             if env.origin != env.caller {
                 reasons.push("needs tx.origin to differ from the sender".to_string());
+            }
+            if ignored_out_of_gas {
+                reasons.push("runs out of gas".to_string());
             }
             let reasons = if reasons.is_empty() {
                 String::new()
@@ -407,6 +432,9 @@ impl EquivalenceArgs {
                 env.number,
                 env.timestamp
             )?;
+            if executor.spec_id() >= SpecId::AMSTERDAM {
+                sh_println!("  slot number {}", env.slot_num)?;
+            }
             for (account, code) in &env.code {
                 sh_println!("  pre-state code of {account}: {} bytes", code.len())?;
             }
@@ -453,24 +481,6 @@ impl EquivalenceArgs {
     }
 }
 
-/// Maps the accounts that stand for the symbolic address and sender to the model's choices.
-struct AccountMap {
-    address: Address,
-    caller: Address,
-}
-
-impl AccountMap {
-    fn map(&self, account: Address) -> Address {
-        if account == TEST_CONTRACT_ADDRESS {
-            self.address
-        } else if account == CALLER {
-            self.caller
-        } else {
-            account
-        }
-    }
-}
-
 /// Reads hex bytecode from a flag or a file.
 fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Result<Bytes> {
     let text = match (hex_code, file) {
@@ -480,7 +490,15 @@ fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Resu
         (None, None) => bail!("{flag} or {flag}-file is required"),
     };
     let text = text.split_whitespace().collect::<String>();
-    hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))
+    let code =
+        hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))?;
+    let bytecode = Bytecode::new_raw_checked(code.clone())
+        .wrap_err_with(|| format!("{flag} is not valid runtime bytecode"))?;
+    // Execution would follow the delegation, while the check compares the codes themselves.
+    if bytecode.is_eip7702() {
+        bail!("{flag} is an EIP-7702 delegation designator; pass the code it delegates to instead");
+    }
+    Ok(code)
 }
 
 /// Puts the counterexample's pre-state and block environment into the concrete executor.
@@ -488,11 +506,10 @@ fn prepare_replay(
     executor: &mut Executor<EthEvmNetwork>,
     env: &SymbolicEquivalenceEnv,
     storage: &[SymbolicStorageAssignment],
-    accounts: &AccountMap,
     calldata: &Bytes,
 ) -> Result<()> {
     for (account, balance) in &env.balances {
-        executor.set_balance(accounts.map(*account), *balance)?;
+        executor.set_balance(*account, *balance)?;
     }
     for (account, nonce) in &env.nonces {
         executor.set_account_nonce(*account, *nonce)?;
@@ -514,11 +531,7 @@ fn prepare_replay(
         );
     }
     for assignment in storage {
-        executor.set_storage_slot(
-            accounts.map(assignment.address),
-            assignment.slot,
-            assignment.value,
-        )?;
+        executor.set_storage_slot(assignment.address, assignment.slot, assignment.value)?;
     }
     let evm_env = executor.evm_env_mut();
     evm_env.set_chain_id(env.chain_id.saturating_to());
@@ -528,9 +541,12 @@ fn prepare_replay(
     evm_env.set_feature(EvmFeatures::BALANCE_CHECK, false);
     evm_env.set_feature(EvmFeatures::BALANCE_TOP_UP, false);
     evm_env.set_feature(EvmFeatures::BASE_FEE_CHECK, false);
+    // The replayed call may use more gas than the model's block gas limit.
+    evm_env.set_feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK, false);
     let block = &mut evm_env.block;
     block.number = env.number;
     block.timestamp = env.timestamp;
+    block.slot_num = env.slot_num;
     block.beneficiary = env.coinbase;
     block.difficulty = env.prevrandao;
     block.prevrandao = env.prevrandao;
@@ -555,6 +571,7 @@ fn replay(
         calldata.clone(),
         env.value,
     );
+    evm_env.block.gas_limit = env.gas_limit;
     evm_env.block.basefee = env.basefee;
     // Enforce EIP-3607 when the transaction originates at `env.caller`, while still allowing a
     // contract `msg.sender` to be replayed directly when `msg.sender != tx.origin`.
@@ -652,9 +669,11 @@ fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
         "value": env.value,
         "timestamp": env.timestamp,
         "number": env.number,
+        "slot_num": env.slot_num,
         "prevrandao": env.prevrandao,
         "gas_limit": env.gas_limit,
         "basefee": env.basefee,
+        "blob_basefee": env.blob_basefee,
         "chain_id": env.chain_id,
         "coinbase": env.coinbase,
         "gas_price": env.gas_price,

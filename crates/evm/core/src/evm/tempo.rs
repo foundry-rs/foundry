@@ -8,7 +8,7 @@ use super::{
 use crate::{
     constants::{CALLER, SYSTEM_PRECOMPILE_STUB, TEST_CONTRACT_ADDRESS},
     edgecov,
-    tempo::{PATH_USD_ADDRESS, initialize_tempo_test_genesis_inner},
+    tempo::{PATH_USD_ADDRESS, initialize_tempo_test_genesis_inner, install_fork_zone_contracts},
 };
 use alloy_consensus::{SignableTransaction, transaction::Recovered};
 use alloy_eips::Typed2718;
@@ -19,9 +19,11 @@ use alloy_primitives::{Address, Bytes};
 use evm2::{
     Evm, EvmConfig, ExecutionConfig, OpcodeConfig, SpecId, TxResult, Version,
     bytecode::Bytecode,
-    evm::{AccountInfo, precompile::PrecompileProvider},
+    evm::{AccountInfo, CacheDB, DynDatabase, precompile::PrecompileProvider},
     registry::TxRegistry,
 };
+use foundry_common::sh_warn;
+use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::TEMPO_PRECOMPILE_ADDRESSES;
 use std::sync::Arc;
 use tempo_alloy::{TempoNetwork, primitives::TEMPO_TX_TYPE_ID};
@@ -203,8 +205,10 @@ impl FoundryEvmFactory for TempoEvmFactory {
         spec: TempoHardfork,
         version: Version,
     ) -> ExecutionConfig<TempoEvmTypes> {
-        evm2::spec_to_generic!(SpecId::from(spec), |BASE_SPEC_ID| ExecutionConfig::for_config::<
-            InstrumentedTempoConfig<BASE_SPEC_ID>,
+        evm2::spec_to_generic!(SpecId::from(spec), |BASE_SPEC_ID| edgecov::select_config::<
+            _,
+            InstrumentedTempoConfig<BASE_SPEC_ID, false>,
+            InstrumentedTempoConfig<BASE_SPEC_ID, true>,
         >()
         .with_version(version))
     }
@@ -258,14 +262,32 @@ impl FoundryEvmFactory for TempoEvmFactory {
         result.expect("tempo genesis initialization failed");
         evm.state_mut().commit_transaction();
     }
+
+    fn upgrade_fork(
+        &self,
+        db: &mut CacheDB<Box<dyn DynDatabase + '_>>,
+        spec: TempoHardfork,
+        fork_hardfork: Option<FoundryHardfork>,
+    ) {
+        // The node already installed the contracts of the fork's own hardfork, so only a later one
+        // reads them from the fork.
+        if matches!(fork_hardfork, Some(FoundryHardfork::Tempo(active)) if active >= spec) {
+            return;
+        }
+        if let Err(err) = install_fork_zone_contracts(db, spec) {
+            let _ = sh_warn!("could not install the zone contracts of {spec:?} on the fork: {err}");
+        }
+    }
 }
 
-/// Tempo's opcode table of `BASE_SPEC_ID` with the [`edgecov`] instrumentation opcodes.
-struct InstrumentedTempoConfig<const BASE_SPEC_ID: u32>;
+/// Tempo's opcode table of `BASE_SPEC_ID` with the [`edgecov`] instrumentation.
+struct InstrumentedTempoConfig<const BASE_SPEC_ID: u32, const CANCELLABLE: bool>;
 
-impl<const BASE_SPEC_ID: u32> EvmConfig<TempoEvmTypes> for InstrumentedTempoConfig<BASE_SPEC_ID> {
+impl<const BASE_SPEC_ID: u32, const CANCELLABLE: bool> EvmConfig<TempoEvmTypes>
+    for InstrumentedTempoConfig<BASE_SPEC_ID, CANCELLABLE>
+{
     const BASE_SPEC_ID: SpecId =
         SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid Tempo base spec id");
     const OPCODE_CONFIG: &'static OpcodeConfig<TempoEvmTypes> =
-        &edgecov::with_instrumentation(tempo_opcode_config::<BASE_SPEC_ID>());
+        &edgecov::with_instrumentation(tempo_opcode_config::<BASE_SPEC_ID>(), CANCELLABLE);
 }

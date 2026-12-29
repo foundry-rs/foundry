@@ -151,6 +151,19 @@ contract UnwrappedModifierLogicTest {
         _;
     }
 
+    function read() external view onlyOwner {}
+
+    // Bad because `if` is used, but the nested assembly block hides the helper's state
+    // mutability, so only a note is reported.
+    modifier nestedAssembly(address sender) { //~NOTE: modifier logic can be wrapped to reduce code size
+        if (sender != address(0)) {
+            assembly {
+                sstore(0, sender)
+            }
+        }
+        _;
+    }
+
     // Bad because `if/revert` is used.
     modifier onlyRole(bytes32 role) { //~NOTE: modifier logic can be wrapped to reduce code size
         if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRole(role);

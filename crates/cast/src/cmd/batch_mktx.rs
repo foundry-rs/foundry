@@ -19,6 +19,7 @@ use alloy_provider::Provider;
 use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
+    json::print_scalar,
     opts::{EthereumOpts, TransactionOpts},
     utils::{self, resolve_lane},
 };
@@ -95,16 +96,11 @@ impl BatchMakeTxArgs {
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &eth.wallet, chain.id()).await?
         };
 
-        // Raw unsigned and node-signed transactions keep the account's first unscoped key, since
-        // no wallet preparation runs. Otherwise, without one, preparation selects a key from the
-        // encoded calls.
-        if let Some(access_key) = &tempo_access_key {
-            if raw_unsigned || ethsign {
-                tx.tempo.key_id = Some(access_key.key_id()?);
-            } else if tx.tempo.key_id.is_none() {
-                tx.tempo.key_id = access_key.key_id().ok();
-            }
-        }
+        tempo::set_access_key_id(
+            &mut tx.tempo,
+            tempo_access_key.as_ref(),
+            raw_unsigned || ethsign,
+        )?;
 
         let account_signer = if raw_unsigned || ethsign || tempo_access_key.is_some() {
             tempo::ensure_no_account_signer(
@@ -142,9 +138,7 @@ impl BatchMakeTxArgs {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(from)).await?;
-            let raw_tx = hex::encode_prefixed(tx.build_unsigned()?.encoded_for_signing());
-            sh_println!("{raw_tx}")?;
-            return Ok(());
+            return print_scalar(hex::encode_prefixed(tx.build_unsigned()?.encoded_for_signing()));
         }
 
         if ethsign {
@@ -154,9 +148,7 @@ impl BatchMakeTxArgs {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(config.sender)).await?;
-            let signed_tx = provider.sign_transaction(tx).await?;
-            sh_println!("{signed_tx}")?;
-            return Ok(());
+            return print_scalar(provider.sign_transaction(tx).await?);
         }
 
         let signed_tx = if let Some(access_key) = &tempo_access_key {
@@ -186,8 +178,6 @@ impl BatchMakeTxArgs {
             tx.build(&EthereumWallet::new(signer)).await?.encoded_2718()
         };
 
-        sh_println!("{}", hex::encode_prefixed(signed_tx))?;
-
-        Ok(())
+        print_scalar(hex::encode_prefixed(signed_tx))
     }
 }

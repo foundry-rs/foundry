@@ -56,24 +56,6 @@ pub enum Visibility {
     Private,
 }
 
-impl fmt::Display for Visibility {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Visibility {
-    /// Returns the string representation of the visibility.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::External => "external",
-            Self::Public => "public",
-            Self::Internal => "internal",
-            Self::Private => "private",
-        }
-    }
-}
-
 /// Solidity function state mutability attribute. See the [Solidity docs] for more information.
 ///
 /// [Solidity docs]: https://docs.soliditylang.org/en/latest/contracts.html#state-mutability
@@ -88,21 +70,4 @@ pub enum Mutability {
     /// Allows modification of state.
     #[serde(rename = "")]
     None,
-}
-
-impl fmt::Display for Mutability {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Mutability {
-    /// Returns the string representation of the mutability.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pure => "pure",
-            Self::View => "view",
-            Self::None => "",
-        }
-    }
 }

@@ -13,6 +13,7 @@ use foundry_compilers_core::{
     utils::{self, strip_prefix_owned},
 };
 use path_slash::PathBufExt;
+use rayon::prelude::*;
 use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -207,13 +208,13 @@ impl<T> Deref for Artifacts<T> {
     }
 }
 
-impl<T: Serialize> Artifacts<T> {
+impl<T: Serialize + Sync> Artifacts<T> {
     /// Writes all artifacts into the given `artifacts_root` folder
     pub fn write_all(&self) -> Result<()> {
-        for artifact in self.artifact_files() {
-            artifact.write()?;
-        }
-        Ok(())
+        // Large artifacts can be next to each other, so every artifact is a task of its own.
+        let artifacts = self.artifact_files().collect::<Vec<_>>();
+        let results = artifacts.into_par_iter().with_max_len(1).map(ArtifactFile::write);
+        results.find_first(Result::is_err).unwrap_or(Ok(()))
     }
 }
 
@@ -246,11 +247,6 @@ impl<T> Artifacts<T> {
         self
     }
 
-    /// Returns all `ArtifactFile`s for the contract with the matching name
-    fn get_contract_artifact_files(&self, contract_name: &str) -> Option<&Vec<ArtifactFile<T>>> {
-        self.0.values().find_map(|all| all.get(contract_name))
-    }
-
     /// Returns the `Artifact` with matching file, contract name and version
     pub fn find_artifact(
         &self,
@@ -281,9 +277,9 @@ impl<T> Artifacts<T> {
 
     /// Returns true if this type contains an artifact with the given path for the given contract
     pub fn has_contract_artifact(&self, contract_name: &str, artifact_path: &Path) -> bool {
-        self.get_contract_artifact_files(contract_name)
-            .map(|artifacts| artifacts.iter().any(|artifact| artifact.file == artifact_path))
-            .unwrap_or_default()
+        self.0.values().find_map(|all| all.get(contract_name)).is_some_and(|artifacts| {
+            artifacts.iter().any(|artifact| artifact.file == artifact_path)
+        })
     }
 
     /// Returns true if this type contains an artifact with the given path
@@ -691,10 +687,7 @@ pub trait ArtifactOutput {
         contract_file: &Path,
         artifacts_folder: &Path,
     ) -> PathBuf {
-        let mut rel_candidate = conflict;
-        if let Ok(stripped) = rel_candidate.strip_prefix(artifacts_folder) {
-            rel_candidate = stripped.to_path_buf();
-        }
+        let rel_candidate = strip_prefix_owned(conflict, artifacts_folder);
         #[allow(clippy::redundant_clone)] // false positive
         let mut candidate = rel_candidate.clone();
         let mut current_parent = contract_file.parent();
@@ -753,15 +746,11 @@ pub trait ArtifactOutput {
         with_version: bool,
         with_profile: bool,
     ) -> PathBuf {
-        contract_file
-            .file_name()
-            .map(Path::new)
-            .map(|p| {
-                p.join(Self::output_file_name(name, version, profile, with_version, with_profile))
-            })
-            .unwrap_or_else(|| {
-                Self::output_file_name(name, version, profile, with_version, with_profile)
-            })
+        let file_name = Self::output_file_name(name, version, profile, with_version, with_profile);
+        match contract_file.file_name() {
+            Some(contract_file) => Path::new(contract_file).join(file_name),
+            None => file_name,
+        }
     }
 
     /// The inverse of `contract_file_name`
@@ -781,6 +770,13 @@ pub trait ArtifactOutput {
     ///     - The file's content couldn't be deserialized into the `Artifact` type
     fn read_cached_artifact(path: &Path) -> Result<Self::Artifact> {
         utils::read_json_file(path)
+    }
+
+    /// Deserializes the parts of an artifact that a compilation of only ABIs produces.
+    ///
+    /// The default deserializes all of it.
+    fn parse_cached_abi(json: &str) -> serde_json::Result<Self::Artifact> {
+        serde_json::from_str(json)
     }
 
     /// Read the cached artifacts that are located the paths the iterator yields
@@ -1189,6 +1185,33 @@ mod tests {
 
         assert_artifact::<CompactContractBytecode>();
         assert_artifact::<serde_json::Value>();
+    }
+
+    #[test]
+    fn write_all_returns_the_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut artifacts = Artifacts::<serde_json::Value>::default();
+        for i in 0..64 {
+            let source = PathBuf::from(format!("{i:02}.sol"));
+            let source_dir = dir.path().join(&source);
+            // A file blocks the directory of the later artifacts, so another thread fails while
+            // this one still writes the first half.
+            if i > 30 {
+                fs::write(&source_dir, "").unwrap();
+            }
+            let file = ArtifactFile {
+                artifact: Default::default(),
+                file: source_dir.join("C.json"),
+                version: Version::new(0, 8, 30),
+                build_id: String::new(),
+                profile: String::new(),
+            };
+            artifacts.as_mut().entry(source).or_default().insert("C".to_string(), vec![file]);
+        }
+        let first = artifacts.artifact_files().find_map(|file| file.write().err()).unwrap();
+        for _ in 0..8 {
+            assert_eq!(artifacts.write_all().unwrap_err().to_string(), first.to_string());
+        }
     }
 
     #[test]

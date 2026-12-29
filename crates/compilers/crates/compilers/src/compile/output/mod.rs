@@ -368,18 +368,12 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn find(&self, path: &Path, name: &str) -> Option<&T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.find(path, name) {
-            return artifact;
-        }
-        self.cached_artifacts.find(path, name)
+        self.compiled_artifacts.find(path, name).or_else(|| self.cached_artifacts.find(path, name))
     }
 
     /// Finds the first contract with the given name
     pub fn find_first(&self, name: &str) -> Option<&T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.find_first(name) {
-            return artifact;
-        }
-        self.cached_artifacts.find_first(name)
+        self.compiled_artifacts.find_first(name).or_else(|| self.cached_artifacts.find_first(name))
     }
 
     /// Finds the artifact with matching path and name
@@ -394,10 +388,9 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove(&mut self, path: &Path, name: &str) -> Option<T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.remove(path, name) {
-            return artifact;
-        }
-        self.cached_artifacts.remove(path, name)
+        self.compiled_artifacts
+            .remove(path, name)
+            .or_else(|| self.cached_artifacts.remove(path, name))
     }
 
     /// Removes the _first_ contract with the given name from the set
@@ -412,10 +405,9 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove_first(&mut self, name: &str) -> Option<T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.remove_first(name) {
-            return artifact;
-        }
-        self.cached_artifacts.remove_first(name)
+        self.compiled_artifacts
+            .remove_first(name)
+            .or_else(|| self.cached_artifacts.remove_first(name))
     }
 
     /// Removes the contract with matching path and name using the `<path>:<contractname>` pattern

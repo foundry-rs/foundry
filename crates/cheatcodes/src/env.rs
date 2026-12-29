@@ -255,8 +255,7 @@ impl Cheatcode for envOr_12Call {
 impl Cheatcode for envOr_13Call {
     fn apply_context_free(&self) -> Result {
         let Self { name, delim, defaultValue } = self;
-        let default = defaultValue.clone();
-        env_array_default(name, delim, &default, &DynSolType::Bytes)
+        env_array_default(name, delim, defaultValue, &DynSolType::Bytes)
     }
 }
 

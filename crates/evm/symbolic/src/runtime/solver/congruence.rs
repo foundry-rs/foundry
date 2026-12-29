@@ -10,8 +10,9 @@
 //!
 //! A `Keccak` node with a symbolic length and a buffer of at most [`MAX_SYMBOLIC_LEN_BYTES`] bytes
 //! gets axioms too, which also require equal lengths and only compare the bytes in range. Each of
-//! those can take a clause per buffer byte, so a query only gets the few most promising ones. Other
-//! hashes of symbolic-length preimages get none, which only leaves them unconstrained.
+//! those can take a clause per buffer byte, so a query only gets the few most promising ones, and
+//! those that an earlier model of the run broke. Other hashes of symbolic-length preimages get
+//! none, which only leaves them unconstrained.
 
 use super::{
     normalize::{ConstraintContext, normalize_bool_for_solver},
@@ -31,8 +32,16 @@ const MAX_CONGRUENCE_PAIR_CHECKS: usize = 2_048;
 /// Largest preimage buffer of a symbolic-length `Keccak` hash that gets congruence axioms.
 const MAX_SYMBOLIC_LEN_BYTES: usize = 128;
 
-/// Maximum number of symbolic-length congruence axioms emitted for a single SMT query.
+/// Maximum number of symbolic-length congruence axioms emitted for a single SMT query, besides
+/// those of [`BrokenHashPairs`].
 const MAX_SYMBOLIC_LEN_PAIRS: usize = 4;
+
+/// Maximum number of [`BrokenHashPairs`] of a run.
+const MAX_BROKEN_PAIRS: usize = 16;
+
+/// The output symbols of symbolic-length hash pairs that a model gave different hashes for equal
+/// inputs. All later queries of the run state their axioms.
+pub(super) type BrokenHashPairs = HashSet<(Symbol, Symbol)>;
 
 /// The indices of two hashes that may read the same bytes. A symbolic-length one comes first.
 type HashPair = (usize, usize);
@@ -41,7 +50,7 @@ type HashPair = (usize, usize);
 /// that reads a symbolic number of bytes from a small buffer.
 struct HashNode {
     symbol: Symbol,
-    /// `keccak256` for `Keccak` nodes, otherwise the precompile name.
+    /// `keccak256` for `Keccak` nodes, otherwise the name of the precompile or unknown function.
     algorithm: &'static str,
     bytes: Arc<[SymExpr]>,
     /// The range of `bytes` the hash reads, or the whole buffer for a symbolic length.
@@ -61,7 +70,7 @@ impl HashNode {
             {
                 (*name, *algorithm, bytes, 1, bytes.first()?)
             }
-            // Chunked precompiles (`blake2f`, `modexp`) read every stored byte.
+            // Chunked precompiles (`blake2f`, `modexp`) and unknown functions read every byte.
             SymExprKind::Hash { name, algorithm, bytes } => {
                 return Some(Self {
                     symbol: *name,
@@ -91,6 +100,22 @@ impl HashNode {
 
     fn preimage(&self) -> &[SymExpr] {
         &self.bytes[self.preimage.clone()]
+    }
+
+    /// Returns the bytes that the hash reads under `model`, or `None` when it reads past its
+    /// buffer. Nested hashes take the value of their output symbol, as in the solver.
+    fn model_input(
+        &self,
+        cx: &mut SymCx,
+        model: &SymbolicModel,
+        abstracted: &mut HashMap<SymExpr, SymExpr>,
+    ) -> Option<Vec<u8>> {
+        let mut eval = |expr| abstract_hash_leaves(cx, expr, abstracted).eval_model(model).ok();
+        let len = match &self.symbolic_len {
+            Some(len) => eval(len)?.saturating_to(),
+            None => self.preimage.len(),
+        };
+        self.preimage().get(..len)?.iter().map(|byte| Some(eval(byte)?.byte(0))).collect()
     }
 
     /// Returns the expressions that decide which bytes the hash reads.
@@ -339,13 +364,55 @@ impl CongruencePlan {
         self.with_axioms(cx, smt_constraints, &self.pairs, MAX_CONGRUENCE_PAIRS)
     }
 
-    /// Appends functional-congruence axioms for the most promising symbolic-length hash pairs.
+    /// Appends functional-congruence axioms for the `broken` and the most promising symbolic-length
+    /// hash pairs.
     pub(super) fn with_symbolic_len_axioms<'a>(
         &self,
         cx: &mut SymCx,
         smt_constraints: &'a [SymBoolExpr],
+        broken: &BrokenHashPairs,
     ) -> Cow<'a, [SymBoolExpr]> {
-        self.with_axioms(cx, smt_constraints, &self.symbolic_len_pairs, MAX_SYMBOLIC_LEN_PAIRS)
+        let (mut pairs, others) =
+            self.symbolic_len_pairs.iter().partition::<Vec<_>, _>(|&&(a, b)| {
+                let (a, b) = (self.nodes[a].symbol, self.nodes[b].symbol);
+                broken.contains(&(a, b)) || broken.contains(&(b, a))
+            });
+        let max_axioms = pairs.len() + MAX_SYMBOLIC_LEN_PAIRS;
+        pairs.extend(others);
+        self.with_axioms(cx, smt_constraints, &pairs, max_axioms)
+    }
+
+    /// Adds a few symbolic-length hash pairs to `broken` that have equal inputs and different
+    /// hashes in `model`, and returns whether there were new ones.
+    pub(super) fn add_broken_pairs(
+        &self,
+        cx: &mut SymCx,
+        model: &SymbolicModel,
+        broken: &mut BrokenHashPairs,
+    ) -> bool {
+        let mut abstracted = HashMap::<SymExpr, SymExpr>::default();
+        let mut inputs = HashMap::<usize, Option<Vec<u8>>>::default();
+        let max_pairs = MAX_BROKEN_PAIRS.min(broken.len() + MAX_SYMBOLIC_LEN_PAIRS);
+        let known = broken.len();
+        for &(a, b) in &self.symbolic_len_pairs {
+            if broken.len() >= max_pairs {
+                break;
+            }
+            let symbols = (self.nodes[a].symbol, self.nodes[b].symbol);
+            if model.value(symbols.0) == model.value(symbols.1) {
+                continue;
+            }
+            let [left, right] = [a, b].map(|idx| {
+                inputs
+                    .entry(idx)
+                    .or_insert_with(|| self.nodes[idx].model_input(cx, model, &mut abstracted))
+                    .clone()
+            });
+            if left.is_some() && left == right {
+                broken.insert(symbols);
+            }
+        }
+        broken.len() > known
     }
 
     fn with_axioms<'a>(
@@ -729,7 +796,7 @@ fn congruence_bytes_eq(
 }
 
 fn congruence_word_at(cx: &mut SymCx, bytes: &[SymExpr]) -> Option<SymExpr> {
-    SymExpr::word_of_bytes(cx, bytes)
+    SymExpr::word_of_bytes(cx, bytes, 32)
         .or_else(|| word_from_extracted_bytes(cx, bytes))
         .or_else(|| low_masked_word_from_extracted_bytes(cx, bytes))
 }

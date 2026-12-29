@@ -111,6 +111,7 @@ async fn resume_multi_chain_does_not_replay_completed_chain(prj: _, cmd: _) {
         .add_sig("MultiChainBroadcastNoLink", "deploy(string memory,string memory)")
         .args(&[&rpc1, &rpc2])
         .arg("--broadcast");
+    tester.cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     tester.cmd.assert_failure().stderr_eq(str![[r#"
 Warning: Multi chain deployment is still under development. Use with caution.
 Error: chain 31337 (sequence #2): Failed to send transaction after 4 attempts Err(HTTP error 403 with body: {"jsonrpc":"2.0","id":[..],"error":{"code":-32004,"message":"method is not allowed"}}); HTTP error 403 with body: {"jsonrpc":"2.0","id":[..],"error":{"code":-32004,"message":"method is not allowed"}}
@@ -380,6 +381,7 @@ async fn multi_resume_warns_that_rpc_url_is_not_used(prj: _, cmd: _) {
         .add_sig("MultiChainBroadcastNoLink", "deploy(string memory,string memory)")
         .args(&[&handle1.http_endpoint(), &rpc2])
         .arg("--broadcast");
+    tester.cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     tester.cmd.assert_failure();
     assert!(chain2_submissions.lock().unwrap().is_empty());
 

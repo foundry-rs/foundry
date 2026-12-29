@@ -5,20 +5,27 @@
 //! implement `figment::Provider` which allows the subcommand to override the config's defaults, see
 //! [`foundry_config::Config`].
 
+use crate::{
+    cmd::send::SendTxArgs,
+    tx::{SendTxOpts, TxParams},
+};
+use alloy_ens::NameOrAddress;
 use alloy_network::Network;
 use alloy_primitives::{Address, Bytes, map::AddressHashMap};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
+use alloy_sol_types::SolCall;
+use clap::Args;
 use eyre::Result;
 use foundry_cli::{
-    json::print_scalar,
+    json::{print_json_success, print_scalar},
     opts::RpcOpts,
     utils::{LoadConfig, get_provider, load_config_from_provider},
 };
 use foundry_common::{provider::RetryProvider, shell};
-use foundry_config::{Chain, Config, figment::Figment};
+use foundry_config::{Chain, Config, FoundryHardfork, figment::Figment};
 use foundry_evm::{core::bytecode::InstIter, opts::EvmOpts};
-use foundry_evm_networks::NetworkVariant;
+use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
@@ -39,6 +46,41 @@ pub(crate) fn rpc_provider(rpc: &RpcOpts) -> Result<RetryProvider> {
     get_provider(&rpc.load_config()?)
 }
 
+/// The block and RPC options of a read-only query.
+#[derive(Args, Clone, Debug)]
+pub struct ReadOpts {
+    /// The block height to query at.
+    #[arg(long, short = 'B')]
+    pub block: Option<BlockId>,
+
+    #[command(flatten)]
+    pub rpc: RpcOpts,
+}
+
+/// Resolves `accounts` in order with one provider built from `rpc`.
+pub(crate) async fn resolve<const N: usize>(
+    rpc: &RpcOpts,
+    accounts: [NameOrAddress; N],
+) -> Result<[Address; N]> {
+    let provider = rpc_provider(rpc)?;
+    let mut addresses = [Address::ZERO; N];
+    for (address, account) in addresses.iter_mut().zip(accounts) {
+        *address = account.resolve(&provider).await?;
+    }
+    Ok(addresses)
+}
+
+/// Sends `call` to `contract` like `cast send`.
+pub(crate) async fn send(
+    contract: NameOrAddress,
+    call: impl SolCall,
+    send_tx: SendTxOpts,
+    tx: TxParams,
+) -> Result<()> {
+    // Boxed to keep the large `cast send` future off this command's stack frame.
+    Box::pin(SendTxArgs::contract_call(contract, call.abi_encode(), send_tx, tx).run()).await
+}
+
 /// Asks whether to continue after a warning, printing `Aborted.` when the user declines.
 pub(crate) fn confirm_continue() -> Result<bool> {
     let response: String = foundry_common::prompt!("\nContinue anyway? [y/N] ")?;
@@ -57,6 +99,11 @@ pub(crate) fn print_json_or(json: Value, plain: impl Display) -> Result<()> {
         sh_println!("{plain}")?;
     }
     Ok(())
+}
+
+/// Prints `json` in a success envelope in JSON mode, `plain` otherwise.
+pub(crate) fn print_json_success_or(json: Value, plain: impl Display) -> Result<()> {
+    if shell::is_json() { print_json_success(json) } else { sh_println!("{plain}") }
 }
 
 /// Prints the primary result of a command: a JSON envelope in `--json` mode, otherwise a raw line
@@ -121,6 +168,7 @@ pub mod create2;
 pub mod creation_code;
 #[cfg(any(feature = "base", feature = "optimism"))]
 pub mod da_estimate;
+pub mod erc1155;
 pub mod erc20;
 pub mod erc4626;
 pub mod erc721;
@@ -132,6 +180,10 @@ pub mod keychain;
 pub mod logs;
 pub(crate) mod miner;
 pub mod mktx;
+pub mod multicall;
+pub(crate) mod permit;
+pub mod permit2;
+pub mod price_feed;
 pub mod receive_policy;
 pub mod rpc;
 pub mod run;
@@ -157,6 +209,18 @@ pub(crate) fn validate_tempo_network(config: &Config, requires_tempo: bool) -> R
             "Tempo transaction options conflict with configured network `{}`",
             config.networks.execution_profile_name()
         );
+    }
+    Ok(())
+}
+
+/// Validates that a `--hardfork` belongs to the network that executes it, which is only known once
+/// it was inferred from the endpoint. Local execution ignores a hardfork of another network.
+pub(crate) fn validate_hardfork_network(
+    hardfork: Option<FoundryHardfork>,
+    networks: NetworkConfigs,
+) -> Result<()> {
+    if let Some(hardfork) = hardfork {
+        networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?;
     }
     Ok(())
 }
