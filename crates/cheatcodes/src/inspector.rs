@@ -1112,7 +1112,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
-    /// Records creations propagated to a fork with persistent account state.
+    /// Records the creations of `accounts` on `fork_id`, such as those propagated to a fork with
+    /// persistent account state or restored from a snapshot.
     pub(crate) fn record_propagated_accounts(
         &mut self,
         fork_id: Option<LocalForkId>,
@@ -1757,7 +1758,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 // represented as a transaction from the broadcaster.
                 if matches!(call.kind, MessageKind::DelegateCall | MessageKind::CallCode) {
                     let msg = "`delegatecall`s and `callcode`s cannot be broadcast; use a regular `call` instead";
-                    return Some(message_result(call, InstrStop::Revert, Error::encode(msg)));
+                    return self.revert_message(call, msg.into());
                 }
 
                 // Reset deploy from code flag for upcoming calls.
@@ -1863,7 +1864,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     }
                 } else if single_call {
                     let msg = "`staticcall`s are not allowed after `broadcast`; use `startBroadcast` instead";
-                    return Some(message_result(call, InstrStop::Revert, Error::encode(msg)));
+                    return self.revert_message(call, msg.into());
                 }
             }
         }
