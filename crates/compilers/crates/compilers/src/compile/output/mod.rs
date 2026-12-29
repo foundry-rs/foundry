@@ -835,15 +835,16 @@ impl<C: Compiler> AggregatedCompilerOutput<C> {
         ignored_file_paths: &[PathBuf],
         compiler_severity_filter: &Severity,
     ) -> bool {
+        let mut warnings_checked = false;
         self.errors.iter().any(|err| {
             if err.is_error() {
                 // [Severity::Error] is always treated as an error
                 return true;
             }
-            // check if the filter is set to something higher than the error's severity
-            if compiler_severity_filter.ge(&err.severity()) {
+            if !warnings_checked && compiler_severity_filter.ge(&err.severity()) {
                 if compiler_severity_filter.is_warning() {
-                    // skip ignored error codes and file path from warnings
+                    // `has_warning` checks the entire output, and `any` stops on a match.
+                    warnings_checked = true;
                     return self.has_warning(
                         ignored_error_codes,
                         ignored_error_codes_from,
