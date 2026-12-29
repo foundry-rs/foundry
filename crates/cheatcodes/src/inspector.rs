@@ -2011,6 +2011,33 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .unwrap_or_else(|| self.core.rng().random())
     }
 
+    /// Writes a value for a slot of an arbitrary-storage address, its cached or a drawn one, or of
+    /// a copied target, and returns it, or `None` if `address` has neither kind of storage.
+    pub(crate) fn write_arbitrary_storage_value(
+        &mut self,
+        state: &mut State<'_>,
+        address: Address,
+        slot: U256,
+    ) -> Result<Option<U256>, evm2::DatabaseError> {
+        if self.has_arbitrary_storage(&address) {
+            let value = self
+                .cached_arbitrary_storage_value(address, slot)
+                .unwrap_or_else(|| self.draw_arbitrary_storage_value(address, slot));
+            self.core.arbitrary_storage.as_mut().unwrap().save(state, address, slot, value)?;
+            Ok(Some(value))
+        } else if self.is_arbitrary_storage_copy(&address) {
+            let value = self.draw_arbitrary_storage_value(address, slot);
+            self.core
+                .arbitrary_storage
+                .as_mut()
+                .unwrap()
+                .copy(state, address, slot, value)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Marks a slot as explicitly written with `vm.store`.
     pub fn mark_arbitrary_storage_slot_explicit(&mut self, address: Address, slot: U256) {
         if let Some(storage) = &mut self.core.arbitrary_storage {
@@ -3513,33 +3540,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let Ok(slot) = state.storage_slot(&target_address, key) else { return };
         let (is_cold, value) = (!slot.is_warm(), slot.current());
 
-        if (is_cold && value.is_zero())
-            || self.should_overwrite_arbitrary_storage(&target_address, key)
+        if ((is_cold && value.is_zero())
+            || self.should_overwrite_arbitrary_storage(&target_address, key))
+            && let Err(err) = self.write_arbitrary_storage_value(state, target_address, key)
         {
-            let result = if self.has_arbitrary_storage(&target_address) {
-                let arbitrary_value = self
-                    .cached_arbitrary_storage_value(target_address, key)
-                    .unwrap_or_else(|| self.draw_arbitrary_storage_value(target_address, key));
-                self.core.arbitrary_storage.as_mut().unwrap().save(
-                    state,
-                    target_address,
-                    key,
-                    arbitrary_value,
-                )
-            } else if self.is_arbitrary_storage_copy(&target_address) {
-                let arbitrary_value = self.draw_arbitrary_storage_value(target_address, key);
-                self.core
-                    .arbitrary_storage
-                    .as_mut()
-                    .unwrap()
-                    .copy(state, target_address, key, arbitrary_value)
-                    .map(drop)
-            } else {
-                Ok(())
-            };
-            if let Err(err) = result {
-                let _ = interp.fail(err);
-            }
+            let _ = interp.fail(err);
         }
     }
 
