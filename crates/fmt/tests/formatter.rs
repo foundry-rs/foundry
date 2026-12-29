@@ -1962,3 +1962,31 @@ fn layout_measures_repeated_whitespace_as_one_space() {
     assert_eq!(format(source, path, config.clone()), expected);
     assert_eq!(format(expected, path, config), expected);
 }
+
+#[test]
+fn layout_measures_missing_spaces_as_printed() {
+    // Both statements print 121 columns wide on one line. The first condition has as many extra
+    // spaces as missing ones, and the second has more missing ones.
+    let source = r#"contract C {
+    function f() external {
+        if (_allocation.vestingRate >   1000*1e18 || _allocation.unlockRate > 1000 * 1e18) revert MetaVesT_RateTooHigh();
+        if (_allocation.vestingRate >  1000*1e18 || _allocation.unlockRate > 1000*1e18) revert MetaVesT_RateTooHigh();
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (_allocation.vestingRate > 1000 * 1e18 || _allocation.unlockRate > 1000 * 1e18) {
+            revert MetaVesT_RateTooHigh();
+        }
+        if (_allocation.vestingRate > 1000 * 1e18 || _allocation.unlockRate > 1000 * 1e18) {
+            revert MetaVesT_RateTooHigh();
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}

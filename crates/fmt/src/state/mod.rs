@@ -11,7 +11,7 @@ use foundry_common::{
 use foundry_config::fmt::{DocCommentStyle, IndentStyle, IntTypes};
 use solar::parse::{
     ast::{self, Span, Visit},
-    interface::{BytePos, data_structures::Never, source_map::SourceFile},
+    interface::{BytePos, SpannedOption, data_structures::Never, source_map::SourceFile},
     token,
 };
 use std::{
@@ -120,9 +120,9 @@ pub(super) struct State<'sess, 'ast> {
     directive_doc_groups: Vec<Span>,
     /// Source range copied verbatim by the latest run of contiguous `print_span` calls.
     copied: Option<Span>,
-    /// Start of each type in an expression, with the width that the printed spelling of its
-    /// integer types adds, in source order.
-    expr_int_types: Vec<(BytePos, isize)>,
+    /// Positions in expressions where the printed width differs from the source, with the width
+    /// that printing adds, in source order. See [`ExprWidthDeltas`].
+    expr_width_deltas: Vec<(BytePos, isize)>,
 
     // FORMATTING CONTEXT:
     // Whether the source file uses CRLF (`\r\n`) line endings.
@@ -218,24 +218,100 @@ impl Separator {
     }
 }
 
-/// Collects the types in expressions whose integer types the printer respells.
-struct ExprIntTypes<'a, 'sess, 'ast> {
+/// Collects the integer types in expressions that the printer respells, and the spaces around
+/// operators and after separators that it adds.
+struct ExprWidthDeltas<'a, 'sess, 'ast> {
     state: &'a State<'sess, 'ast>,
-    types: Vec<(BytePos, isize)>,
+    deltas: Vec<(BytePos, isize)>,
 }
 
-impl<'ast> Visit<'ast> for ExprIntTypes<'_, '_, '_> {
+impl ExprWidthDeltas<'_, '_, '_> {
+    /// Records the spaces missing around the operator between two operands.
+    fn operator(&mut self, lhs: Span, rhs: Span) {
+        self.missing_spaces(lhs.between(rhs), true);
+    }
+
+    /// Records the space missing after the separator between two elements.
+    fn separator(&mut self, prev: Span, next: Span) {
+        self.missing_spaces(prev.between(next), false);
+    }
+
+    /// `token` spans an operator or separator with the whitespace around it.
+    fn missing_spaces(&mut self, token: Span, space_before: bool) {
+        let Some(snip) = self.state.snippet(token) else { return };
+        // Comments have their own spacing, and disabled code is printed as written.
+        if snip.contains("/*") || snip.contains("//") || self.state.inline_config.is_disabled(token)
+        {
+            return;
+        }
+        let delta = isize::from(space_before && !snip.starts_with(char::is_whitespace))
+            + isize::from(!snip.ends_with(char::is_whitespace));
+        if delta != 0 {
+            self.deltas.push((token.lo(), delta));
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ExprWidthDeltas<'_, '_, '_> {
     type BreakValue = Never;
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
-        if let ast::ExprKind::New(ty) | ast::ExprKind::Type(ty) | ast::ExprKind::TypeCall(ty) =
-            &expr.kind
-            && let delta = self.state.int_type_delta(ty)
-            && delta != 0
-        {
-            self.types.push((ty.span.lo(), delta));
+        match &expr.kind {
+            ast::ExprKind::New(ty) | ast::ExprKind::Type(ty) | ast::ExprKind::TypeCall(ty) => {
+                let delta = self.state.int_type_delta(ty);
+                if delta != 0 {
+                    self.deltas.push((ty.span.lo(), delta));
+                }
+            }
+            ast::ExprKind::Binary(_, op, _)
+                if self.state.config.pow_no_space && matches!(op.kind, ast::BinOpKind::Pow) => {}
+            ast::ExprKind::Binary(lhs, _, rhs) | ast::ExprKind::Assign(lhs, _, rhs) => {
+                self.operator(lhs.span, rhs.span);
+            }
+            ast::ExprKind::Ternary(cond, then, els) => {
+                self.operator(cond.span, then.span);
+                self.operator(then.span, els.span);
+            }
+            ast::ExprKind::Array(exprs) => {
+                for pair in exprs.windows(2) {
+                    self.separator(pair[0].span, pair[1].span);
+                }
+            }
+            ast::ExprKind::Tuple(exprs) => {
+                for pair in exprs.windows(2) {
+                    if let [SpannedOption::Some(prev), SpannedOption::Some(next)] = pair {
+                        self.separator(prev.span, next.span);
+                    }
+                }
+            }
+            _ => {}
         }
         self.walk_expr(expr)
+    }
+
+    fn visit_call_args(
+        &mut self,
+        args: &'ast ast::CallArgs<'ast>,
+    ) -> ControlFlow<Self::BreakValue> {
+        if let ast::CallArgsKind::Unnamed(exprs) = &args.kind {
+            for pair in exprs.windows(2) {
+                self.separator(pair[0].span, pair[1].span);
+            }
+        }
+        self.walk_call_args(args)
+    }
+
+    fn visit_named_args(
+        &mut self,
+        args: &'ast ast::NamedArgList<'ast>,
+    ) -> ControlFlow<Self::BreakValue> {
+        for arg in args.iter() {
+            self.separator(arg.name.span, arg.value.span);
+        }
+        for pair in args.windows(2) {
+            self.separator(pair[0].value.span, pair[1].name.span);
+        }
+        self.walk_named_args(args)
     }
 }
 
@@ -261,7 +337,7 @@ impl<'sess> State<'sess, '_> {
             cursor: SourcePos { pos: file.start_pos, enabled: true },
             directive_doc_groups,
             copied: None,
-            expr_int_types: Vec::new(),
+            expr_width_deltas: Vec::new(),
             has_crlf: false,
             contract: None,
             single_line_stmt: None,
@@ -661,14 +737,14 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
-    /// Records the types in expressions that the printer respells. `estimate_size` gets a span
-    /// and no parsed type, so it measures these types by their position.
-    fn record_expr_int_types<'ast>(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
-        let mut visitor = ExprIntTypes { state: self, types: Vec::new() };
+    /// Records where the printed width of expressions differs from the source. `estimate_size` gets
+    /// a span and no parsed expression, so it measures these differences by their position.
+    fn record_expr_width_deltas<'ast>(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
+        let mut visitor = ExprWidthDeltas { state: self, deltas: Vec::new() };
         let _ = visitor.visit_source_unit(source_unit);
-        let mut types = visitor.types;
-        types.sort_unstable_by_key(|&(pos, _)| pos);
-        self.expr_int_types = types;
+        let mut deltas = visitor.deltas;
+        deltas.sort_unstable_by_key(|&(pos, _)| pos);
+        self.expr_width_deltas = deltas;
     }
 
     fn estimate_type_size(&self, ty: &ast::Type<'_>) -> usize {
@@ -764,13 +840,13 @@ impl<'sess> State<'sess, '_> {
                     _ => false,
                 };
             }
-            let first = self.expr_int_types.partition_point(|&(pos, _)| pos < span.lo());
-            let int_types = self.expr_int_types[first..]
+            let first = self.expr_width_deltas.partition_point(|&(pos, _)| pos < span.lo());
+            let expr_delta = self.expr_width_deltas[first..]
                 .iter()
                 .take_while(|&&(pos, _)| pos < span.hi())
                 .map(|&(_, delta)| delta)
                 .sum();
-            return size.saturating_add_signed(int_types);
+            return size.saturating_add_signed(expr_delta);
         }
 
         span.to_range().len()
