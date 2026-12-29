@@ -4354,7 +4354,7 @@ impl EthApi<FoundryNetwork> {
             && let Some(fork) = self.get_fork()
             && fork.predates_fork_inclusive(number)
         {
-            let receipts = fork.block_receipts(number).await?.unwrap_or_default();
+            let receipts = fork.block_receipts(block, number).await?.unwrap_or_default();
             return Ok(receipts
                 .into_iter()
                 .map(|receipt| {
@@ -4461,10 +4461,11 @@ impl EthApi<FoundryNetwork> {
         index: Index,
     ) -> Result<Option<Bytes>> {
         rpc_info!("eth_getRawTransactionByBlockHashAndIndex");
-        match self.backend.transaction_by_block_hash_and_index(block_hash, index).await? {
-            Some(tx) => self.inner_raw_transaction(tx.tx_hash()).await,
-            None => Ok(None),
-        }
+        self.backend
+            .transaction_by_block_hash_and_index(block_hash, index)
+            .await?
+            .map(|tx| encode_rpc_transaction(&tx))
+            .transpose()
     }
 
     /// Returns EIP-2718 encoded raw transaction by block number and index

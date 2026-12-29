@@ -1348,6 +1348,202 @@ async fn test_fork_debug_get_raw_receipts() {
     }
 }
 
+// A retained noncanonical block must not resolve to the canonical receipts at the same height.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_block_receipts_by_noncanonical_hash() {
+    let config = NodeConfig::test().with_genesis_timestamp(Some(1_710_374_401u64));
+    let (canonical_api, canonical_handle) = spawn(config.clone()).await;
+    let (side_api, side_handle) = spawn(config).await;
+    canonical_api.anvil_set_auto_mine(false).await.unwrap();
+    side_api.anvil_set_auto_mine(false).await.unwrap();
+
+    let canonical_provider = canonical_handle.http_provider();
+    let side_provider = side_handle.http_provider();
+    let canonical_sender = canonical_handle.dev_wallets().next().unwrap().address();
+    let side_sender = side_handle.dev_wallets().next().unwrap().address();
+    let canonical_tx = canonical_provider
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default()
+                .from(canonical_sender)
+                .to(Address::repeat_byte(0x11))
+                .value(U256::ONE),
+        ))
+        .await
+        .unwrap();
+    let side_tx = side_provider
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default()
+                .from(side_sender)
+                .to(Address::repeat_byte(0x22))
+                .value(U256::from(2)),
+        ))
+        .await
+        .unwrap();
+    canonical_api.mine_one().await.unwrap();
+    side_api.mine_one().await.unwrap();
+    let canonical_receipt = canonical_tx.get_receipt().await.unwrap();
+    let side_receipt = side_tx.get_receipt().await.unwrap();
+    let side_hash = side_receipt.block_hash.unwrap();
+    assert_ne!(canonical_receipt.block_hash, Some(side_hash));
+    canonical_api.mine_one().await.unwrap();
+
+    // Model an upstream node that retained the side block after a reorg: hash requests see
+    // that block, while number requests still see the canonical block.
+    let side_block = side_provider.get_block(BlockId::hash(side_hash)).await.unwrap().unwrap();
+    let side_block_full =
+        side_provider.get_block(BlockId::hash(side_hash)).full().await.unwrap().unwrap();
+    let canonical_block = canonical_provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
+    assert_eq!(side_block.header.parent_hash, canonical_block.header.parent_hash);
+    let side_block_json = serde_json::to_value(side_block).unwrap();
+    let side_block_full_json = serde_json::to_value(side_block_full).unwrap();
+    let side_receipts =
+        side_provider.get_block_receipts(BlockId::hash(side_hash)).await.unwrap().unwrap();
+    let side_receipts_json = serde_json::to_value(&side_receipts).unwrap();
+    let side_hash_json = json!(side_hash);
+    let fork_url = spawn_rpc_proxy_mapping_method(
+        canonical_handle.http_endpoint(),
+        "eth_getBlockByHash",
+        move |params, result| {
+            if params.get(0) == Some(&side_hash_json) {
+                if params.get(1) == Some(&Value::Bool(true)) {
+                    side_block_full_json.clone()
+                } else {
+                    side_block_json.clone()
+                }
+            } else {
+                result
+            }
+        },
+    )
+    .await;
+    let side_block_id_json = json!(BlockId::hash(side_hash));
+    let fork_url =
+        spawn_rpc_proxy_mapping_method(fork_url, "eth_getBlockReceipts", move |params, result| {
+            if params.get(0) == Some(&side_block_id_json) {
+                side_receipts_json.clone()
+            } else {
+                result
+            }
+        })
+        .await;
+
+    let (_fork_api, fork_handle) =
+        spawn(fork_of(fork_url.clone()).with_fork_block_number(Some(2u64))).await;
+    let fork_provider = fork_handle.http_provider();
+    // Prime the canonical number cache before requesting the other block by hash.
+    let by_number = fork_provider.get_block_receipts(BlockId::number(1)).await.unwrap().unwrap();
+    let by_hash =
+        fork_provider.get_block_receipts(BlockId::hash(side_hash)).await.unwrap().unwrap();
+    let by_number_after_hash =
+        fork_provider.get_block_receipts(BlockId::number(1)).await.unwrap().unwrap();
+    assert_eq!(by_number_after_hash, by_number);
+    let side_tx_by_block =
+        fork_provider.get_transaction_by_block_hash_and_index(side_hash, 0).await.unwrap().unwrap();
+    assert_eq!(side_tx_by_block.tx_hash(), side_receipt.transaction_hash);
+    let side_raw_tx: Option<Bytes> = side_provider
+        .client()
+        .request("eth_getRawTransactionByBlockHashAndIndex", (side_hash, 0))
+        .await
+        .unwrap();
+    let fork_raw_tx: Option<Bytes> = fork_provider
+        .client()
+        .request("eth_getRawTransactionByBlockHashAndIndex", (side_hash, 0))
+        .await
+        .unwrap();
+    assert_eq!(fork_raw_tx, side_raw_tx);
+    assert!(
+        fork_provider
+            .get_transaction_by_hash(side_receipt.transaction_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(by_hash[0].transaction_hash(), side_receipt.transaction_hash);
+    assert_eq!(by_hash[0].block_hash(), Some(side_hash));
+    assert_eq!(by_number[0].transaction_hash(), canonical_receipt.transaction_hash);
+    assert_eq!(by_number[0].block_hash(), canonical_receipt.block_hash);
+    let fork_block = fork_provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
+    assert_eq!(fork_block.header.hash, canonical_block.header.hash);
+
+    let side_raw: Vec<Bytes> = side_provider
+        .client()
+        .request("debug_getRawReceipts", (BlockId::hash(side_hash),))
+        .await
+        .unwrap();
+    let fork_raw: Vec<Bytes> = fork_provider
+        .client()
+        .request("debug_getRawReceipts", (BlockId::hash(side_hash),))
+        .await
+        .unwrap();
+    assert_eq!(fork_raw, side_raw);
+
+    // Some upstreams only accept a block number for eth_getBlockReceipts. A hash lookup can
+    // use numbered receipts only when that number still points to the requested block.
+    let canonical_id = json!(BlockId::hash(canonical_block.header.hash));
+    let side_id = json!(BlockId::hash(side_hash));
+    let number_only_url =
+        spawn_rpc_proxy_mapping_method(fork_url, "eth_getBlockReceipts", move |params, result| {
+            if params.get(0) == Some(&canonical_id) || params.get(0) == Some(&side_id) {
+                Value::Null
+            } else {
+                result
+            }
+        })
+        .await;
+    let (_number_only_api, number_only_handle) =
+        spawn(fork_of(number_only_url).with_fork_block_number(Some(2u64))).await;
+    let number_only_provider = number_only_handle.http_provider();
+    let canonical_by_hash = number_only_provider
+        .get_block_receipts(BlockId::hash(canonical_block.header.hash))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(canonical_by_hash[0].transaction_hash(), canonical_receipt.transaction_hash);
+    assert_eq!(canonical_by_hash[0].block_hash(), canonical_receipt.block_hash);
+    let canonical_raw: Vec<Bytes> = canonical_provider
+        .client()
+        .request("debug_getRawReceipts", (BlockId::number(1),))
+        .await
+        .unwrap();
+    let number_only_raw: Vec<Bytes> = number_only_provider
+        .client()
+        .request("debug_getRawReceipts", (BlockId::hash(canonical_block.header.hash),))
+        .await
+        .unwrap();
+    assert_eq!(number_only_raw, canonical_raw);
+    assert!(
+        number_only_provider.get_block_receipts(BlockId::hash(side_hash)).await.unwrap().is_none()
+    );
+    // Model a reorg after the canonical block check: the same height now has no receipts.
+    // The empty response must not be attributed to the old, nonempty block.
+    let canonical_id = json!(BlockId::hash(canonical_block.header.hash));
+    let block_number_id = json!(BlockId::number(1));
+    let reorg_url = spawn_rpc_proxy_mapping_method(
+        canonical_handle.http_endpoint(),
+        "eth_getBlockReceipts",
+        move |params, result| {
+            if params.get(0) == Some(&canonical_id) {
+                Value::Null
+            } else if params.get(0) == Some(&block_number_id) {
+                json!([])
+            } else {
+                result
+            }
+        },
+    )
+    .await;
+    let (_reorg_api, reorg_handle) =
+        spawn(fork_of(reorg_url).with_fork_block_number(Some(2u64))).await;
+    assert!(
+        reorg_handle
+            .http_provider()
+            .get_block_receipts(BlockId::hash(canonical_block.header.hash))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 // `debug_getRawTransactions` must serve pre-fork blocks from the upstream provider.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_debug_get_raw_transactions() {

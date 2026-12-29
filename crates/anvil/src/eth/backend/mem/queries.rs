@@ -1106,12 +1106,12 @@ where
         }
 
         if let Some(fork) = self.get_fork() {
-            let Ok(number) = self.ensure_block_number(Some(number)).await else {
+            let Ok(block_number) = self.ensure_block_number(Some(number)).await else {
                 return Ok(None);
             };
 
-            if fork.predates_fork_inclusive(number) {
-                let receipts = fork.block_receipts(number).await?;
+            if fork.predates_fork_inclusive(block_number) {
+                let receipts = fork.block_receipts(number, block_number).await?;
 
                 return Ok(receipts);
             }
