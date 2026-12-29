@@ -1,6 +1,6 @@
 use crate::{
     abi::{Greeter, Multicall, SimpleStorage},
-    utils::{connect_pubsub, http_provider_with_signer},
+    utils::{connect_pubsub, http_provider_with_signer, large_contract_init_code},
 };
 use alloy_consensus::{Header, SignableTransaction, Transaction, TxEip1559, TxEnvelope, TxLegacy};
 use alloy_eips::{eip2718::Encodable2718, eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP};
@@ -2968,4 +2968,32 @@ async fn receipts_have_no_block_timestamp() {
         .unwrap();
     assert_eq!(block, vec![single.clone()]);
     assert_eq!(single.get("blockTimestamp"), None);
+}
+
+// Doubling a disabled or huge code size limit into the initcode limit must not overflow.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_deploy_large_contract_without_code_size_limit() {
+    const EIP170_CODE_SIZE_LIMIT: usize = 0x6000;
+    for config in [
+        NodeConfig::test().disable_code_size_limit(true),
+        NodeConfig::test().with_code_size_limit(Some(usize::MAX / 2 + 1)),
+    ] {
+        let (_api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+        let from = handle.dev_accounts().next().unwrap();
+        let runtime_len = EIP170_CODE_SIZE_LIMIT + 1;
+
+        let tx = TransactionRequest::default()
+            .with_from(from)
+            .with_input(large_contract_init_code(runtime_len))
+            .with_gas_limit(10_000_000);
+        // A panicked miner never mines the transaction, so bound the wait.
+        let pending = provider.send_transaction(tx.into()).await.unwrap();
+        let receipt =
+            timeout(Duration::from_secs(30), pending.get_receipt()).await.unwrap().unwrap();
+
+        assert!(receipt.status());
+        let contract = receipt.contract_address.unwrap();
+        assert_eq!(provider.get_code_at(contract).await.unwrap().len(), runtime_len);
+    }
 }

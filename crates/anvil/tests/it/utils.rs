@@ -1,5 +1,6 @@
 use alloy_consensus::{Blob, BlobTransactionSidecar, Bytes48};
 use alloy_network::{Ethereum, EthereumWallet};
+use alloy_primitives::Bytes;
 use alloy_provider::{
     Identity, RootProvider, builder,
     fillers::{ChainIdFiller, FillProvider, GasFiller, JoinFill, NonceFiller, WalletFiller},
@@ -78,4 +79,20 @@ pub fn zero_blob_sidecar(count: usize) -> BlobTransactionSidecar {
         vec![infinity; count],
         vec![infinity; count],
     )
+}
+
+/// Returns init code that deploys `runtime_len` zero bytes as runtime code.
+pub fn large_contract_init_code(runtime_len: usize) -> Bytes {
+    assert!(runtime_len <= u16::MAX as usize);
+    const HEADER_LEN: usize = 15;
+    let runtime_len = runtime_len as u16;
+
+    let mut code = Vec::with_capacity(HEADER_LEN + runtime_len as usize);
+    code.extend_from_slice(&[0x61, (runtime_len >> 8) as u8, runtime_len as u8]);
+    code.extend_from_slice(&[0x61, 0x00, HEADER_LEN as u8]);
+    code.extend_from_slice(&[0x60, 0x00, 0x39]);
+    code.extend_from_slice(&[0x61, (runtime_len >> 8) as u8, runtime_len as u8]);
+    code.extend_from_slice(&[0x60, 0x00, 0xf3]);
+    code.resize(HEADER_LEN + runtime_len as usize, 0);
+    Bytes::from(code)
 }
