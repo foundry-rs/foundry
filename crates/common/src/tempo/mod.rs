@@ -408,7 +408,9 @@ where
         || (!tx.is_tempo_aa() && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
 }
 
-async fn stored_user_fee_token<N>(
+/// Returns the fee token `fee_payer` stored in the Tempo fee manager. Fails when the endpoint does
+/// not serve the fee manager, as on a non-Tempo node.
+pub async fn stored_user_fee_token<N>(
     provider: &dyn Provider<N>,
     fee_payer: Address,
 ) -> Result<Option<Address>>

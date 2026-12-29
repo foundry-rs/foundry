@@ -27,7 +27,7 @@ use foundry_common::{
     shell,
     tempo::{
         TempoAccountSigner, explain_fee_allowance_error, is_lane_nonce_key, lane_nonce,
-        maybe_print_fee_token, resolve_and_set_fee_token,
+        maybe_print_fee_token, resolve_and_set_fee_token, stored_user_fee_token,
     },
 };
 use foundry_compilers::{
@@ -183,6 +183,18 @@ impl CreateArgs {
         // A post-quantum key signs for itself, and a configurable account sender deploys with its
         // owners' approvals.
         let config = self.load_config_no_warnings()?;
+        // Every Tempo node serves the fee manager, so a configured Tempo network fails here on any
+        // other node instead of after broadcasting a transaction whose receipt it cannot decode.
+        if network.is_tempo() && !config.eth_rpc_curl {
+            let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
+            if stored_user_fee_token(&provider, Address::ZERO).await.is_err() {
+                eyre::bail!(
+                    "configured network `tempo`, but the RPC (chain {}) is not a Tempo node; drop \
+                     `network` or point at a Tempo RPC",
+                    chain.id()
+                );
+            }
+        }
         let is_tempo = tempo_access_key.is_some()
             || network.is_tempo()
             || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;

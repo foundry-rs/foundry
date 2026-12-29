@@ -1148,3 +1148,25 @@ async fn create_signs_for_rpc_chain_despite_configured_chain_id(prj: _, cmd: _) 
     let tx = handle.http_provider().get_transaction_by_hash(hash).await.unwrap().unwrap();
     assert_eq!(tx.chain_id(), Some(31337));
 }
+
+// Only a Tempo node serves the fee manager, so a configured Tempo network on another node fails
+// before signing instead of after broadcasting.
+#[forgetest_init]
+async fn create_rejects_configured_tempo_network_on_non_tempo_rpc(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Tempo.into()
+    });
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    cmd.args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--broadcast", "--private-key"])
+        .arg(hex::encode(wallet.credential().to_bytes()))
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: configured network `tempo`, but the RPC (chain 31337) is not a Tempo node; drop `network` or point at a Tempo RPC
+
+"#]]);
+    let nonce = handle.http_provider().get_transaction_count(wallet.address()).await.unwrap();
+    assert_eq!(nonce, 0);
+}
