@@ -317,10 +317,7 @@ fn decode_event(
     log: &RawLog,
 ) -> Option<(Event, DecodedEvent)> {
     let topics = log.topics();
-    if topics.is_empty() {
-        return None;
-    }
-    let t0 = topics[0]; // event sig
+    let t0 = *topics.first()?; // event sig
     // Try to identify the event
     let event = foundry_common::block_on(
         identifier.identify_event_with_indexed_count(t0, topics.len().saturating_sub(1)),

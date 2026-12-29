@@ -1298,8 +1298,6 @@ mod tests {
         let s = include_str!("../../evm/test-data/solc-obj.json");
         let artifact: ContractObject = serde_json::from_str(s).unwrap();
         assert!(artifact.bytecode.is_some());
-
-        let artifact: ContractObject = serde_json::from_str(s).unwrap();
         assert!(artifact.deployed_bytecode.is_some());
     }
 
