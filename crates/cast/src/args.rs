@@ -371,9 +371,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 "bytes32 strings must not exceed 32 bytes in length"
             );
 
-            let mut bytes32: [u8; 32] = [0u8; 32];
-            bytes32[..str_bytes.len()].copy_from_slice(str_bytes);
-            print_scalar(hex::encode_prefixed(bytes32))?;
+            print_scalar(B256::right_padding_from(str_bytes))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ParseBytes32String { bytes }) => {
             let s = stdin::unwrap_line(bytes)?;
@@ -1599,20 +1597,14 @@ fn int_bound(s: &str, max: bool) -> Result<String> {
     let ty = DynSolType::parse(s).wrap_err("Invalid type, expected `(u)int<bit size>`")?;
     match ty {
         DynSolType::Int(n) => {
-            let max_value = (U256::MAX & U256::ONE.wrapping_shl(n - 1)) - U256::ONE;
+            let max_value = U256::MAX >> (257 - n);
             if max {
                 Ok(max_value.to_string())
             } else {
                 Ok((I256::from_raw(max_value).wrapping_neg() + I256::MINUS_ONE).to_string())
             }
         }
-        DynSolType::Uint(n) if max => {
-            let mut max_value = U256::MAX;
-            if n < 256 {
-                max_value &= U256::ONE.wrapping_shl(n).wrapping_sub(U256::ONE);
-            }
-            Ok(max_value.to_string())
-        }
+        DynSolType::Uint(n) if max => Ok((U256::MAX >> (256 - n)).to_string()),
         DynSolType::Uint(_) => Ok("0".to_string()),
         _ => Err(eyre::eyre!("Type is not int/uint: {s}")),
     }

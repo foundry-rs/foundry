@@ -434,7 +434,7 @@ impl RunArgs {
         ensure_remote_transaction_inclusion(
             tx_hash,
             tx_inclusion,
-            transaction_block.as_ref().map(block_num_hash),
+            transaction_block.as_ref().map(|block| block.header().num_hash()),
             "block fetched by hash",
         )?;
 
@@ -481,7 +481,7 @@ impl RunArgs {
         ensure_remote_transaction_inclusion(
             tx_hash,
             tx_inclusion,
-            canonical_block.as_ref().map(block_num_hash),
+            canonical_block.as_ref().map(|block| block.header().num_hash()),
             "canonical block lookup",
         )?;
         handle_traces(
@@ -1079,14 +1079,6 @@ fn nitro_execution_gas_limit(tx_hash: B256, gas_limit: u64, l1_gas_used: u64) ->
             "Nitro poster gas {l1_gas_used} exceeds gas limit {gas_limit} for transaction {tx_hash:?}"
         )
     })
-}
-
-/// Returns the number and hash of a fetched block.
-pub(super) fn block_num_hash<B: BlockResponse>(block: &B) -> BlockNumHash
-where
-    B::Header: HeaderResponse,
-{
-    BlockNumHash::new(block.header().number(), block.header().hash())
 }
 
 /// Returns the trace requirements of a locally traced call or transaction.
