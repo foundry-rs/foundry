@@ -11,7 +11,8 @@ use alloy_primitives::{B256, ChainId, map::HashMap};
 use foundry_common::sh_warn;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::{
-    BackendHandler, BlockchainDb, ForkBlock, SharedBackend, cache::BlockchainDbMeta,
+    BackendHandler, BlockchainDb, ForkBlock, SharedBackend,
+    cache::{BlockchainDbMeta, JsonBlockCacheDB},
 };
 use futures::{
     FutureExt, StreamExt,
@@ -22,6 +23,8 @@ use futures::{
 use std::{
     collections::BTreeSet,
     fmt::{self, Write},
+    fs,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -897,7 +900,8 @@ fn create_backend(
     // Determine the cache path if caching is enabled.
     // Number-addressed state can follow a replacement block, so keep it in memory only.
     let cache_path = if fork.enable_caching && !resolved.state_by_number {
-        fork.chain_cache_dir(fork_context.source_chain_id).map(|dir| dir.join(number.to_string()))
+        fork.chain_cache_dir(fork_context.source_chain_id)
+            .map(|dir| block_cache_file(&dir, number, resolved.source_id()))
     } else {
         None
     };
@@ -914,6 +918,46 @@ fn create_backend(
     } else {
         SharedBackend::new_with_anchor(provider, db, anchor)
     }
+}
+
+/// Returns the name of a block's cache file for the endpoint identified by `source_id`.
+pub(super) fn cache_file_name(source_id: B256) -> String {
+    format!("storage-{source_id:x}.json")
+}
+
+/// Returns the cache file of a block in a chain cache directory, `<block>/storage-<source>.json`,
+/// so each endpoint keeps its own state of the block, as anvil does.
+fn block_cache_file(chain_dir: &Path, number: u64, source_id: B256) -> PathBuf {
+    let dir = chain_dir.join(number.to_string());
+    if dir.is_file() {
+        migrate_legacy_cache_file(&dir);
+    }
+    dir.join(cache_file_name(source_id))
+}
+
+/// Moves the cache file an earlier version kept where a block's folder goes into that folder,
+/// named after the endpoint it records. Removes it when it records none or cannot be moved.
+fn migrate_legacy_cache_file(dir: &Path) {
+    // A unique name keeps concurrent migrations apart. Another process may have moved the file
+    // and created the folder since it was checked, so put a folder back.
+    let tmp = dir.with_extension(format!("{:x}.legacy", B256::random()));
+    if fs::rename(dir, &tmp).is_err() {
+        return;
+    }
+    if !tmp.is_file() {
+        let _ = fs::rename(&tmp, dir);
+        return;
+    }
+    let source_id = JsonBlockCacheDB::<BlockEnv>::load(&tmp)
+        .ok()
+        .and_then(|cache| cache.meta().read().source_id);
+    if let Some(source_id) = source_id
+        && fs::create_dir_all(dir).is_ok()
+        && fs::rename(&tmp, dir.join(cache_file_name(source_id))).is_ok()
+    {
+        return;
+    }
+    let _ = fs::remove_file(&tmp);
 }
 
 /// Returns the block environment recorded in the fork cache's metadata.
@@ -1220,8 +1264,9 @@ mod tests {
         };
         let resolved = opts.prepare_fork().await.unwrap().unwrap();
         let (env, _) = opts.env_at_fork::<EthEvmNetwork>(Some(&resolved)).await.unwrap();
-        let path = Config::foundry_block_cache_dir(chain_id, resolved.number()).unwrap();
-        assert!(!path.exists());
+        let dir = Config::foundry_block_cache_dir(chain_id, resolved.number()).unwrap();
+        assert!(!dir.exists());
+        let path = dir.join(cache_file_name(resolved.source_id()));
         let meta = BlockchainDbMeta::new(
             cache_block_env(&env.block, resolved.block.header.excess_blob_gas),
             handle.http_endpoint(),
@@ -1259,8 +1304,7 @@ mod tests {
             let reloaded = BlockchainDb::new(meta.clone(), Some(path.clone()));
             assert_eq!(reloaded.storage().read()[&address][&U256::ZERO], U256::from(42));
         }
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1632,7 +1676,11 @@ mod tests {
 
         let db = BlockchainDb::new(
             meta,
-            Some(Config::foundry_block_cache_dir(NamedChain::Mainnet, block_num).unwrap()),
+            Some(
+                Config::foundry_block_cache_dir(NamedChain::Mainnet, block_num)
+                    .unwrap()
+                    .join(cache_file_name(source_id)),
+            ),
         );
         assert!(db.accounts().read().contains_key(&address));
         assert!(db.storage().read().contains_key(&address));
@@ -1668,5 +1716,27 @@ mod tests {
             cache_env(&fork_block(None)).blob_excess_gas_and_price,
             BlockEnv::default().blob_excess_gas_and_price
         );
+    }
+
+    #[test]
+    fn block_cache_file_moves_legacy_file_under_its_endpoint() {
+        let chain_dir =
+            std::env::temp_dir().join(format!("foundry-block-cache-{}", B256::random()));
+        let (own, other) = (B256::with_last_byte(1), B256::with_last_byte(2));
+        let meta = BlockchainDbMeta::new(BlockEnv::default(), "http://other".to_string())
+            .with_fork_identity(B256::ZERO, other);
+        BlockchainDb::new(meta, Some(chain_dir.join("7"))).cache().flush();
+        std::fs::write(chain_dir.join("8"), b"no endpoint").unwrap();
+
+        // A legacy file keeps the state of the endpoint it was fetched from.
+        let file = block_cache_file(&chain_dir, 7, own);
+        assert_eq!(file, chain_dir.join("7").join(cache_file_name(own)));
+        assert!(!file.exists());
+        assert!(chain_dir.join("7").join(cache_file_name(other)).is_file());
+
+        // A legacy file that records no endpoint cannot match any, so it goes.
+        block_cache_file(&chain_dir, 8, own);
+        assert_eq!(std::fs::read_dir(&chain_dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(chain_dir).unwrap();
     }
 }
