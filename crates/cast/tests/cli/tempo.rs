@@ -1215,6 +1215,141 @@ async fn send_with_sponsor_url_uses_anvil_builtin_fee_payer(cmd: _) {
     assert!(sponsor_after < sponsor_before, "sponsor must pay the transaction fee");
 }
 
+// An access key capped at 5 PathUSD and scoped to `transferWithMemo` sends a 3 PathUSD memo
+// transfer that anvil's built-in fee payer sponsors through `--sponsor-url`. The root account pays
+// only the amount, which alone counts against the cap, and a second transfer above the remaining
+// limit fails without moving funds.
+#[casttest]
+async fn send_sponsored_memo_transfer_from_capped_access_key(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let (root, root_key) = dev_account(&handle, 0);
+    let sponsor = handle.dev_accounts().last().unwrap();
+    let recipient = Address::repeat_byte(0x42);
+    let access_key = PrivateKeySigner::random();
+    let token = PATH_USD_ADDRESS.to_string();
+    cmd.cast_fuse()
+        .args(["keychain", "authorize", &access_key.address().to_string(), "--enforce-limits"])
+        .args([
+            "--limit",
+            &format!("{token}:5000000"),
+            "--scope",
+            &format!("{token}:transferWithMemo"),
+        ])
+        .args(["--private-key", &root_key, "--rpc-url", &rpc])
+        .assert_success();
+
+    let tip20 = ITIP20::new(PATH_USD_ADDRESS, &provider);
+    let balances = async || {
+        (
+            tip20.balanceOf(root).call().await.unwrap(),
+            tip20.balanceOf(recipient).call().await.unwrap(),
+            tip20.balanceOf(sponsor).call().await.unwrap(),
+        )
+    };
+    let remaining = |cmd: &mut foundry_test_utils::TestCommand| {
+        cmd.cast_fuse()
+            .args(["keychain", "rl", &root.to_string(), &access_key.address().to_string(), &token])
+            .args(["--rpc-url", &rpc])
+            .assert_success()
+            .get_output()
+            .stdout_lossy()
+            .trim()
+            .to_string()
+    };
+    // Matches `cast format-bytes32-string invoice-42` in the starter README.
+    let memo = B256::right_padding_from(b"invoice-42");
+    let (key_arg, root_arg, recipient_arg, memo_arg) = (
+        hex::encode_prefixed(access_key.to_bytes()),
+        root.to_string(),
+        recipient.to_string(),
+        memo.to_string(),
+    );
+    let send = |amount: &'static str| {
+        [
+            "send",
+            &token,
+            "transferWithMemo(address,uint256,bytes32)",
+            &recipient_arg,
+            amount,
+            &memo_arg,
+            "--tempo.access-key",
+            &key_arg,
+            "--tempo.root-account",
+            &root_arg,
+            "--rpc-url",
+            &rpc,
+            "--sponsor-url",
+            &rpc,
+            "--json",
+        ]
+        .map(str::to_string)
+    };
+
+    let before = balances().await;
+    let output = cmd.cast_fuse().args(send("3000000")).assert_success().get_output().stdout_lossy();
+    let receipt: serde_json::Value = parse_json(output.trim()).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(receipt["from"], serde_json::to_value(root).unwrap(), "{receipt}");
+    assert_eq!(receipt["feePayer"], serde_json::to_value(sponsor).unwrap(), "{receipt}");
+    assert_eq!(receipt["feeToken"], serde_json::to_value(PATH_USD_ADDRESS).unwrap(), "{receipt}");
+    let receipt = provider
+        .get_transaction_receipt(receipt["transactionHash"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let event = receipt
+        .inner
+        .logs()
+        .iter()
+        .find_map(|log| ITIP20::TransferWithMemo::decode_log(&log.inner).ok())
+        .expect("transfer should emit TransferWithMemo");
+    assert_eq!(
+        (event.from, event.to, event.amount, event.memo),
+        (root, recipient, U256::from(3_000_000), memo)
+    );
+
+    let after = balances().await;
+    assert_eq!(after.0, before.0 - U256::from(3_000_000), "root pays only the amount");
+    assert_eq!(after.1, before.1 + U256::from(3_000_000));
+    assert!(after.2 < before.2, "sponsor pays the fee");
+    assert_eq!(remaining(&mut cmd), "2000000", "only the amount counts against the cap");
+
+    cmd.cast_fuse()
+        .args(send("3000000"))
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [
+    {
+      "level": "error",
+      "code": "cast.revert",
+      "message": "Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x8a9e71ea, data: \"0x8a9e71ea\": SpendingLimitExceeded",
+      "details": { "data": "0x8a9e71ea", "reason": "SpendingLimitExceeded" }
+    },
+    {
+      "level": "error",
+      "code": "cast.error.context",
+      "message": "server returned an error response: error code 3: execution reverted: custom error 0x8a9e71ea, data: \"0x8a9e71ea\""
+    }
+  ],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![[r#"
+Transaction expires at unix timestamp [..]
+
+"#]]);
+    assert_eq!(balances().await, after, "over-limit transfer must not move funds");
+    assert_eq!(remaining(&mut cmd), "2000000");
+}
+
 /// A T14 Tempo node, whose genesis stores a fee token for the first dev accounts: AlphaUSD for
 /// account 0, BetaUSD for 1, ThetaUSD for 2 and PathUSD for the others.
 fn tempo_t14() -> NodeConfig {
