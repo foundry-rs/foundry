@@ -1,3 +1,4 @@
+use super::uint::{random_bits, random_fixture};
 use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_primitives::{I256, Sign, U256};
 use proptest::{
@@ -97,12 +98,6 @@ pub struct IntStrategy {
     bits: usize,
     /// A set of fixtures to be generated
     fixtures: Vec<DynSolValue>,
-    /// The weight for edge cases (+/- 3 around 0 and max possible value)
-    edge_weight: usize,
-    /// The weight for fixtures
-    fixtures_weight: usize,
-    /// The weight for purely random values
-    random_weight: usize,
 }
 
 impl IntStrategy {
@@ -111,13 +106,7 @@ impl IntStrategy {
     /// * `bits` - Size of uint in bits
     /// * `fixtures` - A set of fixed values to be generated (according to fixtures weight)
     pub fn new(bits: usize, fixtures: Option<&[DynSolValue]>) -> Self {
-        Self {
-            bits,
-            fixtures: Vec::from(fixtures.unwrap_or_default()),
-            edge_weight: 10usize,
-            fixtures_weight: 40usize,
-            random_weight: 50usize,
-        }
+        Self { bits, fixtures: Vec::from(fixtures.unwrap_or_default()) }
     }
 
     fn generate_edge_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
@@ -138,22 +127,13 @@ impl IntStrategy {
     }
 
     fn generate_fixtures_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
-        // generate random cases if there's no fixtures
-        if self.fixtures.is_empty() {
-            return self.generate_random_tree(runner);
+        let fixture = random_fixture(&self.fixtures, runner, DynSolType::Int(self.bits), |f| {
+            f.as_int().filter(|f| f.1 == self.bits)
+        });
+        match fixture {
+            Some((start, _)) => Ok(IntValueTree::new(start, false)),
+            None => self.generate_random_tree(runner),
         }
-
-        // Generate value tree from fixture.
-        let fixture = &self.fixtures[runner.rng().random_range(0..self.fixtures.len())];
-        if let Some(int_fixture) = fixture.as_int()
-            && int_fixture.1 == self.bits
-        {
-            return Ok(IntValueTree::new(int_fixture.0, false));
-        }
-
-        // If fixture is not a valid type, raise error and generate random value.
-        error!("{:?} is not a valid {} fixture", fixture, DynSolType::Int(self.bits));
-        self.generate_random_tree(runner)
     }
 
     fn generate_random_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
@@ -166,22 +146,7 @@ impl IntStrategy {
             return Ok(IntValueTree::new(I256::ZERO, false));
         }
 
-        // init 2 128-bit randoms
-        let mut higher: u128 = rng.random_range(0..=u128::MAX);
-        let mut lower: u128 = rng.random_range(0..=u128::MAX);
-
-        // cut 2 randoms according to bits size
-        match bits - 1 {
-            x if x < 128 => {
-                lower &= (1u128 << x) - 1;
-                higher = 0;
-            }
-            x if (128..256).contains(&x) => higher &= (1u128 << (x - 128)) - 1,
-            _ => {}
-        };
-
-        // init I256 from 2 randoms
-        let magnitude = (U256::from(higher) << 128) | U256::from(lower);
+        let magnitude = random_bits(rng, bits - 1);
 
         // we have a small bias here, i.e. intN::min will never be generated
         // but it's ok since it's generated in `fn generate_edge_tree(...)`
@@ -197,12 +162,10 @@ impl Strategy for IntStrategy {
     type Value = I256;
 
     fn new_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
-        let total_weight = self.random_weight + self.fixtures_weight + self.edge_weight;
-        let bias = runner.rng().random_range(0..total_weight);
-        // randomly select one of 3 strategies
-        match bias {
-            x if x < self.edge_weight => self.generate_edge_tree(runner),
-            x if x < self.edge_weight + self.fixtures_weight => self.generate_fixtures_tree(runner),
+        // Edge cases weigh 10%, fixtures 40% and purely random values 50%.
+        match runner.rng().random_range(0..100usize) {
+            0..10 => self.generate_edge_tree(runner),
+            10..50 => self.generate_fixtures_tree(runner),
             _ => self.generate_random_tree(runner),
         }
     }

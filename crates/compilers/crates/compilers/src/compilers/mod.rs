@@ -418,16 +418,10 @@ impl CompilerContract for Contract {
         self.abi.as_ref()
     }
     fn bin_ref(&self) -> Option<&BytecodeObject> {
-        if let Some(ref evm) = self.evm { evm.bytecode.as_ref().map(|c| &c.object) } else { None }
+        self.evm.as_ref()?.bytecode.as_ref().map(|c| &c.object)
     }
     fn bin_runtime_ref(&self) -> Option<&BytecodeObject> {
-        if let Some(ref evm) = self.evm {
-            evm.deployed_bytecode
-                .as_ref()
-                .and_then(|deployed| deployed.bytecode.as_ref().map(|evm| &evm.object))
-        } else {
-            None
-        }
+        self.evm.as_ref()?.deployed_bytecode.as_ref()?.bytecode.as_ref().map(|c| &c.object)
     }
 }
 

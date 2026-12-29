@@ -37,12 +37,27 @@ pub(crate) struct LoopMerge {
     /// failed only in one context, such as a nearly used path budget, so its loop then forks as
     /// without merging.
     failed: HashSet<(SymBytes, usize)>,
+    /// How many regions the run explored. Exploring one can record facts in `SymCx`, such as hash
+    /// preimages, that later simplifications of the same path read.
+    explored_regions: usize,
 }
 
 impl LoopMerge {
     /// Forgets the loops and attempts of the previous run.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(super) const fn candidate_seen(&self) -> bool {
+        self.candidate_seen
+    }
+
+    pub(super) const fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub(super) const fn explored_regions(&self) -> usize {
+        self.explored_regions
     }
 }
 
@@ -80,6 +95,8 @@ struct JoinedRegion {
     stack: SymStack,
     depth: usize,
     leaves: usize,
+    /// Whether any joined iteration read `ORIGIN` (over-approximated across joined iterations).
+    reads_origin: bool,
 }
 
 impl SymbolicExecutor {
@@ -112,7 +129,7 @@ impl SymbolicExecutor {
         let merged = self.run_inner(input, None, &mut merged_paths);
         self.loop_merge.enabled = false;
         self.deadline = deadline;
-        self.solver.set_deadline(deadline);
+        self.cx.set_deadline(deadline);
         let decided = matches!(
             merged,
             Ok(SymbolicRunResult::Safe { .. } | SymbolicRunResult::Counterexample { .. })
@@ -151,10 +168,7 @@ impl SymbolicExecutor {
         taken: &SymBoolExpr,
         dest: usize,
     ) -> bool {
-        if self.config.loop_bound.is_some()
-            || self.equivalence.is_some()
-            || !state.satisfies_branch_target()
-        {
+        if self.config.loop_bound.is_some() || !state.satisfies_branch_target() {
             return false;
         }
         let branch_pc = state.pc - 1;
@@ -178,6 +192,7 @@ impl SymbolicExecutor {
             checked_constraints: 0,
             escapes: Vec::new(),
         };
+        self.loop_merge.explored_regions += 1;
         let Some(joined) = self.explore_region_fork(
             executor,
             code,
@@ -219,6 +234,7 @@ impl SymbolicExecutor {
         state.stack = joined.stack;
         state.pc = exit;
         state.depth = state.depth.max(joined.depth);
+        state.reads_origin |= joined.reads_origin;
         if joined.cond.as_const() != Some(true) {
             let (seed_models, _) = state.split_corpus_seed_models(&joined.cond);
             state.set_corpus_seed_models(seed_models);
@@ -406,12 +422,12 @@ impl SymbolicExecutor {
         fallthrough_state.constraints.push(not_taken.clone());
         fallthrough_state.set_corpus_seed_models(not_taken_seed_models);
 
-        let taken_joined = if self.region_path_is_feasible(&taken_state, region)? {
+        let taken_joined = if self.region_path_is_feasible(&mut taken_state, region)? {
             self.explore_region(executor, code, taken_state, region)?
         } else {
             None
         };
-        let fallthrough_joined = if self.region_path_is_feasible(&fallthrough_state, region)? {
+        let fallthrough_joined = if self.region_path_is_feasible(&mut fallthrough_state, region)? {
             self.explore_region(executor, code, fallthrough_state, region)?
         } else {
             None
@@ -451,6 +467,7 @@ impl SymbolicExecutor {
                     stack,
                     depth: taken_joined.depth.max(fallthrough_joined.depth),
                     leaves: taken_joined.leaves + fallthrough_joined.leaves,
+                    reads_origin: taken_joined.reads_origin || fallthrough_joined.reads_origin,
                 })
             }
         })
@@ -488,6 +505,7 @@ impl SymbolicExecutor {
                     stack: state.stack.clone(),
                     depth: state.depth,
                     leaves: 1,
+                    reads_origin: state.reads_origin,
                 }));
             }
             region.steps += 1;
@@ -540,7 +558,11 @@ impl SymbolicExecutor {
 
     /// Returns whether the constraints of a region path are satisfiable, or `None` when only the
     /// solver could tell or the region used up its check budget.
-    fn region_path_is_feasible(&mut self, state: &PathState, region: &mut Region) -> Option<bool> {
+    fn region_path_is_feasible(
+        &mut self,
+        state: &mut PathState,
+        region: &mut Region,
+    ) -> Option<bool> {
         region.checked_constraints += state.constraints.len();
         if region.checked_constraints > MAX_REGION_CHECKED_CONSTRAINTS {
             return None;

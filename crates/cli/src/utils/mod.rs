@@ -1,8 +1,15 @@
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{Address, U256, map::HashMap};
-use alloy_provider::{Network, Provider, RootProvider, network::AnyNetwork};
+use alloy_primitives::{Address, U256, init_keccak_cache, map::HashMap};
+use alloy_provider::{
+    Network, Provider, RootProvider, network::AnyNetwork, transport::TransportError,
+};
 use eyre::{ContextCompat, Result, WrapErr};
-use foundry_common::{provider::ProviderBuilder, shell, tempo::active_tempo_hardfork};
+use foundry_common::{
+    FoundryTransactionBuilder,
+    provider::ProviderBuilder,
+    shell,
+    tempo::{active_tempo_hardfork, estimate_sponsored_gas},
+};
 use foundry_config::{Chain, Config};
 use foundry_evm::hardforks::{FoundryHardfork, TempoHardfork};
 use itertools::Itertools;
@@ -47,6 +54,11 @@ pub const STATIC_FUZZ_SEED: [u8; 32] = [
     0x5d, 0x64, 0x0b, 0x19, 0xad, 0xf0, 0xe3, 0x57, 0xb8, 0xd4, 0xbe, 0x7d, 0x49, 0xee, 0x70, 0xe6,
 ];
 
+/// Number of entries of the process-wide keccak256 cache, which take 128 bytes each.
+///
+/// Test suites run slower with a larger cache, such as the default of 16 MiB.
+const KECCAK_CACHE_ENTRIES: usize = 1 << 14;
+
 /// Applies an optional percentage multiplier to a gas estimate for a transaction on `chain_id`.
 ///
 /// The margin never raises the gas limit above the chain's per-transaction cap, such as
@@ -87,8 +99,6 @@ fn apply_capped_gas_estimate_multiplier(
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
 /// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
-///
-/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,
@@ -105,6 +115,36 @@ pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
         return Some(resolved.into());
     }
     active_tempo_hardfork(provider).await.ok().map(Into::into)
+}
+
+/// Estimates the gas of `request` and returns it with the hardfork that caps its margin, see
+/// [`gas_cap_hardfork`], for [`apply_gas_estimate_multiplier`].
+///
+/// A transaction a Tempo fee payer signs afterwards, when `sponsored`, is estimated for the fee
+/// token `sponsor` pays with, when known, see [`estimate_sponsored_gas`]. Otherwise the estimate
+/// and the hardfork are read concurrently, and a failed estimate returns without the hardfork.
+pub async fn estimate_gas_and_cap_hardfork<N: Network, P: Provider<N>>(
+    provider: &P,
+    request: N::TransactionRequest,
+    chain_id: Option<u64>,
+    multiplier: Option<u64>,
+    sponsored: bool,
+    sponsor: Option<Address>,
+) -> Result<(u64, Option<FoundryHardfork>), TransportError>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    if sponsored {
+        // The sponsored estimate reads the hardfork, which the cap reuses.
+        let (estimated, resolved) =
+            estimate_sponsored_gas(provider, request, sponsor, None).await?;
+        Ok((estimated, gas_cap_hardfork(provider, chain_id, multiplier, resolved).await))
+    } else {
+        let estimate = async { provider.estimate_gas(request).await };
+        let cap_hardfork =
+            async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
+        tokio::try_join!(estimate, cap_hardfork)
+    }
 }
 
 fn unix_timestamp() -> u64 {
@@ -265,6 +305,8 @@ pub fn now() -> Duration {
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
 pub fn common_setup() -> Result<Vec<String>> {
+    // This only has an effect before the first hash is computed.
+    let _ = init_keccak_cache(KECCAK_CACHE_ENTRIES);
     install_crypto_provider();
     crate::handler::install();
     let warnings = load_dotenv()?;
@@ -811,7 +853,7 @@ ignore them in the `.gitignore` file."
         if !gitmodules.is_file() {
             // Removing .gitmodules does not remove gitlinks from the index. Let Git handle
             // any remaining submodules, including those without a .gitmodules mapping.
-            return Ok(false);
+            return Ok(!self.has_gitlinks(paths)?);
         }
 
         let output = Command::new("git")
@@ -839,6 +881,21 @@ ignore them in the `.gitignore` file."
             }
         }
         Ok(true)
+    }
+
+    /// Returns true if the index contains submodules in `paths`, or anywhere if `paths` is empty.
+    ///
+    /// Unlike `git submodule status`, a shell script that starts many processes, this only reads
+    /// the index.
+    fn has_gitlinks(self, paths: &[OsString]) -> Result<bool> {
+        let mut cmd = self.cmd();
+        cmd.args(["ls-files", "--stage", "-z", "--"]);
+        if paths.is_empty() {
+            // Without a path, Git only lists files below the current directory.
+            cmd.arg(":/");
+        }
+        let files = cmd.args(paths).get_stdout_lossy()?;
+        Ok(files.split_terminator('\0').any(|file| file.starts_with("160000 ")))
     }
 
     /// Returns true if the given path has submodules by checking `git submodule status`
@@ -888,6 +945,9 @@ ignore them in the `.gitignore` file."
             .arg("--literal-pathspecs")
             .stderr(self.stderr())
             .args(["submodule", "update", "--progress", "--init"])
+            // Clone new submodules in parallel since cloning waits on the network;
+            // `git config --global submodule.fetchJobs 1` keeps git's own behavior.
+            .args((!self.has_fetch_jobs_config()).then_some("--jobs=8"))
             .args(self.shallow.then_some("--depth=1"))
             .args(force.then_some("--force"))
             .args(remote.then_some("--remote"))
@@ -897,6 +957,11 @@ ignore them in the `.gitignore` file."
             .args(paths)
             .exec()
             .map(drop)
+    }
+
+    /// Returns whether the user configured `submodule.fetchJobs`, which `--jobs` would override.
+    fn has_fetch_jobs_config(self) -> bool {
+        self.cmd().args(["config", "--get", "submodule.fetchJobs"]).exec().is_ok()
     }
 
     pub fn submodule_foreach(self, recursive: bool, cmd: impl AsRef<OsStr>) -> Result<()> {
@@ -1793,21 +1858,21 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_without_gitmodules() {
+    fn skips_submodule_status_without_submodules() {
         let tmp = tempdir().unwrap();
         let git = Git::new(tmp.path());
         git.init().unwrap();
         fs::write(tmp.path().join("tracked"), "tracked file").unwrap();
         git.add(["tracked"]).unwrap();
 
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
 
         let nested = tmp.path().join("packages/contracts");
         fs::create_dir_all(&nested).unwrap();
         let git = git.root(&nested);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]
@@ -1845,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_in_worktree_without_gitmodules() {
+    fn skips_submodule_status_in_worktree_without_submodules() {
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("main");
         fs::create_dir(&root).unwrap();
@@ -1870,8 +1935,8 @@ mod tests {
 
         assert!(worktree.join(".git").is_file());
         let git = git.root(&worktree);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]

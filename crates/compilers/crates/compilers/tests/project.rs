@@ -24,9 +24,12 @@ use foundry_compilers::{
 };
 use foundry_compilers_artifacts::{
     BytecodeHash, CompactContractBytecode, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion,
-    FunctionDebugData, Libraries, MethodDoc, ModelCheckerEngine::CHC, ModelCheckerSettings,
-    Settings, Severity, SolarSettings, SolcInput, Source, SourceFile, Sources, UserDoc,
-    UserDocNotice, output_selection::OutputSelection, remappings::Remapping,
+    FunctionDebugData, Libraries, MethodDoc,
+    ModelCheckerEngine::CHC,
+    ModelCheckerSettings, Settings, Severity, SolarSettings, SolcInput, Source, SourceFile,
+    Sources, UserDoc, UserDocNotice,
+    output_selection::{CompileCost, OutputSelection},
+    remappings::Remapping,
 };
 use foundry_compilers_core::{
     error::{Result, SolcError},
@@ -644,6 +647,63 @@ fn abi_cache_preserves_cached_profiles_during_partial_compilation() {
     }
 }
 
+// Every profile compiles its own set of sources, so solc gives a shared file another id in each.
+#[test]
+fn artifacts_use_source_id_of_their_profile() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    let mut optimized = project.project().settings.clone();
+    optimized.solc.optimizer.enabled = Some(true);
+    optimized.solc.optimizer.runs = Some(10000);
+    project.project_mut().additional_settings.insert("optimized".to_string(), optimized);
+    project.add_source("Common", "pragma solidity ^0.8.0; contract Common {}").unwrap();
+    // Sorts before `Common`, and only the default profile compiles it.
+    project
+        .add_source(
+            "Another",
+            "pragma solidity ^0.8.0; import './Common.sol'; contract Another is Common {}",
+        )
+        .unwrap();
+    let optimized = project
+        .add_source(
+            "Optimized",
+            "pragma solidity ^0.8.0; import './Common.sol'; contract Optimized is Common {}",
+        )
+        .unwrap();
+    project.project_mut().restrictions.insert(
+        optimized,
+        RestrictionsWithVersion {
+            restrictions: MultiCompilerRestrictions {
+                solc: SolcRestrictions {
+                    optimizer_runs: Restriction { min: Some(10000), ..Default::default() },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            version: None,
+            compiler: None,
+        },
+    );
+
+    let output = project.compile().unwrap();
+    output.assert_success();
+    let builds = output.builds().collect::<BTreeMap<_, _>>();
+    assert_eq!(builds.len(), 2);
+    let mut common_ids = BTreeSet::new();
+    for (id, artifact) in output.artifact_ids() {
+        let source_id = artifact.id.unwrap();
+        assert_eq!(
+            builds[&id.build_id].source_id_to_path[&source_id], id.source,
+            "{} of profile {}",
+            id.name, id.profile
+        );
+        if id.source.ends_with("Common.sol") {
+            common_ids.insert(source_id);
+        }
+    }
+    assert_eq!(common_ids, BTreeSet::from([0, 1]));
+}
+
 #[test]
 fn preprocessor_state_replaces_only_compiled_profile() {
     #[derive(Debug)]
@@ -1155,10 +1215,30 @@ fn preprocessor_state_preserves_dependency_for_optimized_import() {
 
 #[test]
 fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
-    #[derive(Debug)]
-    struct ConservativeConsumer;
+    assert_recompiles_after_sparse_edits(|_| NativeDependencyState::Conservative, &[2, 3]);
+}
 
-    impl Preprocessor<MultiCompiler> for ConservativeConsumer {
+#[test]
+fn known_dependency_recompiles_after_sparse_edit() {
+    assert_recompiles_after_sparse_edits(
+        |paths| {
+            NativeDependencyState::Known(BTreeSet::from([paths.sources.join("Dependency.sol")]))
+        },
+        &[2],
+    );
+}
+
+/// Edits a native dependency of a contract that does not import it, then compiles the contract.
+fn assert_recompiles_after_sparse_edits(
+    dependency: fn(&ProjectPathsConfig<MultiCompilerLanguage>) -> NativeDependencyState,
+    edits: &[usize],
+) {
+    #[derive(Debug)]
+    struct ReportDependency(
+        fn(&ProjectPathsConfig<MultiCompilerLanguage>) -> NativeDependencyState,
+    );
+
+    impl Preprocessor<MultiCompiler> for ReportDependency {
         fn preprocess(
             &self,
             _: &MultiCompiler,
@@ -1180,17 +1260,14 @@ fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
         ) -> Result<()> {
             let MultiCompilerInput::Solc(input) = input else { return Ok(()) };
             if input.input.sources.contains_key(Path::new("test/Consumer.sol")) {
-                state.update(
-                    paths.root.join("test/Consumer.sol"),
-                    Some(NativeDependencyState::Conservative),
-                );
+                state.update(paths.root.join("test/Consumer.sol"), Some(self.0(paths)));
             }
             Ok(())
         }
     }
 
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
-    let dependency = project
+    let source = project
         .add_source("Dependency", "pragma solidity ^0.8.0; contract Dependency { uint value = 1; }")
         .unwrap();
     let consumer =
@@ -1198,14 +1275,14 @@ fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
 
     ProjectCompiler::new(project.project())
         .unwrap()
-        .with_preprocessor(ConservativeConsumer)
+        .with_preprocessor(ReportDependency(dependency))
         .compile()
         .unwrap()
         .assert_success();
 
-    for value in [2, 3] {
+    for value in edits {
         fs::write(
-            &dependency,
+            &source,
             format!("pragma solidity ^0.8.0; contract Dependency {{ uint value = {value}; }}"),
         )
         .unwrap();
@@ -1214,7 +1291,7 @@ fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
             Source::read_all([&consumer]).unwrap(),
         )
         .unwrap()
-        .with_preprocessor(ConservativeConsumer)
+        .with_preprocessor(ReportDependency(dependency))
         .compile()
         .unwrap();
         output.assert_success();
@@ -2720,6 +2797,47 @@ fn partial_compile_ignores_out_of_scope_artifacts() {
     assert!(compiled.is_unchanged());
     assert!(compiled.find(&a, "A").is_some());
     assert!(compiled.find(&b, "B").is_none());
+}
+
+// Compiling a source replaces its cache entry, so its importers have to be removed even if they are
+// not part of the compilation. Other changes have to remain visible to later compilations.
+#[test]
+fn partial_compile_does_not_hide_changes() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    let write_base = |value: usize| {
+        let source = format!("pragma solidity ^0.8.0; contract Base {{ uint x = {value}; }}");
+        project.add_source("Base", source).unwrap()
+    };
+    let base = write_base(1);
+    project
+        .add_source(
+            "Derived",
+            "pragma solidity ^0.8.0; import './Base.sol'; contract Derived is Base {}",
+        )
+        .unwrap();
+    let other = project.add_source("Other", "pragma solidity ^0.8.0; contract Other {}").unwrap();
+    let compiled = |output: ProjectCompileOutput| {
+        output.assert_success();
+        output.compiled_artifacts().values().flat_map(BTreeMap::keys).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(compiled(project.compile().unwrap()), ["Base", "Derived", "Other"]);
+
+    write_base(2);
+    assert!(compiled(project.project().compile_file(&other).unwrap()).is_empty());
+    assert_eq!(compiled(project.compile().unwrap()), ["Base", "Derived"]);
+
+    write_base(3);
+    assert_eq!(compiled(project.project().compile_file(&base).unwrap()), ["Base"]);
+    assert_eq!(compiled(project.compile().unwrap()), ["Derived"]);
+
+    // This removes the entry of the missing source, but not the entry of its importer.
+    fs::remove_file(&base).unwrap();
+    assert!(compiled(project.project().compile_file(&other).unwrap()).is_empty());
+    write_base(4);
+    assert_eq!(compiled(project.project().compile_file(&base).unwrap()), ["Base"]);
+    assert_eq!(compiled(project.compile().unwrap()), ["Derived"]);
+    assert!(compiled(project.compile().unwrap()).is_empty());
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
@@ -8584,7 +8702,7 @@ fn assert_split_output_selection(pragma: &str) {
             ),
         )
         .unwrap();
-    for i in 0..2 * OutputSelection::MIN_FILES_PER_PART {
+    for i in 0..2 {
         project
             .add_source(
                 &format!("C{i}"),
@@ -8604,6 +8722,26 @@ fn assert_split_output_selection(pragma: &str) {
             .unwrap();
     }
 
+    // This file costs more than its share, so its contracts end up in different parts.
+    let derived = (0..4)
+        .map(|i| format!("contract D{i} is Base {{ function g() public pure returns (uint256) {{ return {i}; }} }}\n"))
+        .collect::<String>();
+    project
+        .add_source(
+            "Derived",
+            format!(
+                r"
+    // SPDX-License-Identifier: MIT
+    pragma solidity {pragma};
+    contract Base {{
+        uint256 public value;
+    }}
+    {derived}
+   "
+            ),
+        )
+        .unwrap();
+
     project.project_mut().set_solc_jobs(1);
     let whole = project.compile().unwrap();
     whole.assert_success();
@@ -8614,7 +8752,7 @@ fn assert_split_output_selection(pragma: &str) {
             .collect::<BTreeMap<_, _>>()
     };
     let whole_artifacts = artifacts(&whole);
-    assert_eq!(whole_artifacts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 1);
+    assert_eq!(whole_artifacts.len(), 8);
     assert!(whole.artifacts().all(|(_, artifact)| artifact.get_bytecode_bytes().is_some()));
     let whole_errors = whole.output().errors.clone();
     assert_eq!(whole_errors.len(), 1, "{whole_errors:?}");
@@ -8640,7 +8778,7 @@ fn can_compile_split_output_selection_with_unlisted_import() {
         "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\ncontract Dependency {}\n",
     )
     .unwrap();
-    let sources = (0..2 * OutputSelection::MIN_FILES_PER_PART)
+    let sources = (0..2)
         .map(|i| {
             let source = format!(
                 "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport \"Dependency.sol\";\ncontract C{i} is Dependency {{}}\n"
@@ -8666,7 +8804,7 @@ fn can_compile_split_output_selection_with_unlisted_import() {
 
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
-    assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 1);
+    assert_eq!(whole.contracts.len(), 3);
     let parts = solc.compile_with_jobs(&input, 2).unwrap();
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);
@@ -8700,23 +8838,24 @@ fn can_compile_split_output_selection_with_unlisted_import() {
 // failed compile.
 #[test]
 fn can_compile_split_output_selection_with_import_cycle() {
-    // Padding makes these two the heaviest files, so the partition puts them in different parts.
+    // Padding makes these two the most expensive files, so the partition puts them in different
+    // parts.
     let padding = "/".repeat(4096);
     let mut sources = Sources::from([
         (
             PathBuf::from("A.sol"),
             Source::new(format!(
-                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ninterface A is B {{ function a() external; }}\n// {padding}\n"
+                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ncontract A is B {{\n// {padding}\n}}\n"
             )),
         ),
         (
             PathBuf::from("B.sol"),
             Source::new(format!(
-                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{A}} from \"./A.sol\";\ninterface B {{ function b() external view returns (A); }}\n// {padding}/\n"
+                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{A}} from \"./A.sol\";\ncontract B {{ function b() external pure returns (A a) {{}}\n// {padding}/\n}}\n"
             )),
         ),
     ]);
-    for i in 0..2 * OutputSelection::MIN_FILES_PER_PART {
+    for i in 0..2 {
         let source = format!(
             "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ncontract C{i} {{ B public b; }}\n"
         );
@@ -8738,12 +8877,14 @@ fn can_compile_split_output_selection_with_import_cycle() {
 
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
-    assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 2);
+    assert_eq!(whole.contracts.len(), 4);
     // A part can enter the cycle out of order on its own, which requesting every file of the
     // whole input for a contract that cannot exist repairs, so the whole input is not compiled
     // again.
     let mut out_of_order = 0;
-    for mut part in input.input.split(2).unwrap() {
+    let costs = [("A.sol", 2), ("B.sol", 2), ("C0.sol", 1), ("C1.sol", 1)]
+        .map(|(file, cost)| (file.to_string(), CompileCost::File(cost)));
+    for mut part in input.input.split(costs, 2).unwrap() {
         let output = compiler.compile(&part).unwrap();
         if output.errors.iter().any(|error| error.error_code == Some(2449)) {
             out_of_order += 1;

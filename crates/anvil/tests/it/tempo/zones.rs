@@ -79,9 +79,7 @@ async fn test_genesis_keeps_own_zone_factory() {
         if reset {
             api.anvil_reset(None).await.unwrap();
         }
-        for InitialZoneFactoryAccount { address, code, .. } in t15_zone_factory_state(owner) {
-            assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
-        }
+        assert_t15_zone_runtimes(&provider, owner, "").await;
         assert_eq!(
             provider.get_storage_at(ZONE_FACTORY_ADDRESS, U256::ZERO).await.unwrap(),
             initial_zone_factory_config(owner)
@@ -126,9 +124,7 @@ async fn test_fork_upgrades_zone_runtimes_and_keeps_zones() {
             .await
             .unwrap();
         }
-        for InitialZoneFactoryAccount { address, code, .. } in t15_zone_factory_state(owner) {
-            assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
-        }
+        assert_t15_zone_runtimes(&provider, owner, "").await;
         assert_eq!(factory.owner().call().await.unwrap(), owner);
         assert_eq!(factory.nextZoneId().call().await.unwrap(), 2);
         deposit(&provider, dev, portal).await;
@@ -136,20 +132,30 @@ async fn test_fork_upgrades_zone_runtimes_and_keeps_zones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fork_without_hardfork_keeps_zone_contracts() {
-    let (_api, origin) =
-        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
-    let owner = origin.dev_accounts().next().unwrap();
-    let (_api, handle) =
-        spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
-    let provider = handle.http_provider();
-    for InitialZoneFactoryAccount { address, code, .. } in t15_zone_factory_state(owner) {
-        assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
+async fn test_fork_installs_or_keeps_zone_contracts() {
+    for (case, origin_hardfork, fork_hardfork) in [
+        ("without hardfork", TempoHardfork::T15, None),
+        ("before zones", TempoHardfork::T9, Some(TempoHardfork::T15)),
+    ] {
+        let (_api, origin) =
+            spawn(NodeConfig::test_tempo().with_hardfork(Some(origin_hardfork.into()))).await;
+        let owner = match fork_hardfork {
+            None => origin.dev_accounts().next().unwrap(),
+            Some(_) => INITIAL_FACTORY_OWNER,
+        };
+        let mut config = NodeConfig::test_tempo().with_eth_rpc_url(Some(origin.http_endpoint()));
+        if let Some(hardfork) = fork_hardfork {
+            config = config.with_hardfork(Some(hardfork.into()));
+        }
+        let (_api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+        assert_t15_zone_runtimes(&provider, owner, case).await;
+        assert_eq!(
+            provider.get_storage_at(ZONE_FACTORY_ADDRESS, U256::ZERO).await.unwrap(),
+            initial_zone_factory_config(owner),
+            "{case}"
+        );
     }
-    assert_eq!(
-        provider.get_storage_at(ZONE_FACTORY_ADDRESS, U256::ZERO).await.unwrap(),
-        initial_zone_factory_config(owner)
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -165,28 +171,6 @@ async fn test_fork_keeps_later_zone_runtimes() {
     let provider = handle.http_provider();
     let [_factory, portal, ..] = t15_zone_factory_state(Address::ZERO);
     assert_eq!(provider.get_code_at(portal.address).await.unwrap(), portal.code);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_fork_before_zones_installs_them() {
-    let (_api, origin) =
-        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T9.into()))).await;
-    let (_api, handle) = spawn(
-        NodeConfig::test_tempo()
-            .with_eth_rpc_url(Some(origin.http_endpoint()))
-            .with_hardfork(Some(TempoHardfork::T15.into())),
-    )
-    .await;
-    let provider = handle.http_provider();
-    for InitialZoneFactoryAccount { address, code, .. } in
-        t15_zone_factory_state(INITIAL_FACTORY_OWNER)
-    {
-        assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
-    }
-    assert_eq!(
-        provider.get_storage_at(ZONE_FACTORY_ADDRESS, U256::ZERO).await.unwrap(),
-        initial_zone_factory_config(INITIAL_FACTORY_OWNER)
-    );
 }
 
 /// Creates zone 1, an open PathUSD zone run by `owner`, and returns its portal.
@@ -233,4 +217,11 @@ async fn deposit(provider: &RetryProvider, from: Address, portal: Address) {
     assert!(receipt.status());
     assert_eq!(token.balanceOf(portal).call().await.unwrap(), amount);
     assert_eq!(ZonePortal::new(portal, provider).depositCount().call().await.unwrap(), 1);
+}
+
+/// Asserts that every T15 zone contract of a factory owned by `owner` has its T15 runtime.
+async fn assert_t15_zone_runtimes(provider: &RetryProvider, owner: Address, case: &str) {
+    for InitialZoneFactoryAccount { address, code, .. } in t15_zone_factory_state(owner) {
+        assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{case} {address}");
+    }
 }

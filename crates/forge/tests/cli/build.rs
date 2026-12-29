@@ -2050,17 +2050,16 @@ allow_linked_libraries = true
 "#,
     )
     .unwrap();
-    cmd.env("FOUNDRY_ALLOW_LINKED_LIBRARIES", "true");
     for profile in ["default", "ci"] {
+        cmd.forge_fuse().args(["build", "--disallow-linked-libraries"]);
+        cmd.env("FOUNDRY_ALLOW_LINKED_LIBRARIES", "true");
         cmd.env("FOUNDRY_PROFILE", profile);
-        cmd.forge_fuse().args(["build", "--disallow-linked-libraries"]).assert_failure().stderr_eq(
-            str![[r#"
+        cmd.assert_failure().stderr_eq(str![[r#"
 Error: Linked libraries are not allowed (`allow_linked_libraries = false`):
   src/Consumer.sol:Consumer links src/Lib.sol:Lib
 help: make the library functions `internal` to inline them, or set `allow_linked_libraries = true`
 
-"#]],
-        );
+"#]]);
     }
 }
 

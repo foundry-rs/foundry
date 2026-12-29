@@ -137,6 +137,9 @@ impl SessionArgs {
             return command.run().await;
         }
 
+        // The final revoke cannot sign with the key, so the session must not start.
+        tempo::ensure_no_pq_key(&tx.tempo, "cast wallet session")?;
+
         let root_account =
             root_account.ok_or_else(|| eyre::eyre!("cast wallet session requires --root"))?;
         let expires =
@@ -561,7 +564,7 @@ async fn revoke(
     if tx.tempo.print_sponsor_hash {
         eyre::bail!(PRINT_SPONSOR_HASH_REVOKE_ERROR);
     }
-    tx.tempo.ensure_browser_unsponsored(send_tx.browser.browser)?;
+    tx.tempo.ensure_browser_compatible(send_tx.browser.browser)?;
 
     let (_, provider) = tempo::tempo_provider(&send_tx.eth)?;
     let rpc_chain_id = provider.get_chain_id().await?;

@@ -30,11 +30,11 @@ contract SwcUncheckedCallTarget {
 ...
 Failing tests:
 Encountered 1 failing test in test/SwcUncheckedCall.t.sol:SwcUncheckedCallTarget
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkUncheckedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUncheckedCall(address) ([METRICS])
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 "#]]);
 }

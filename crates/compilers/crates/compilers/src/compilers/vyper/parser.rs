@@ -53,25 +53,23 @@ impl ParsedSource for VyperParsedSource {
     fn parse(content: &str, file: &Path) -> Result<Self> {
         let version_req = capture_outer_and_inner(content, &RE_VYPER_VERSION, &["version"])
             .first()
-            .and_then(|(_, cap)| match parse_vyper_version_req(cap.as_str()) {
-                Ok(req) => Some(req),
-                Err(err) => {
-                    warn!(
-                        file = %file.display(),
-                        pragma = cap.as_str(),
-                        error = %err,
-                        "failed to parse Vyper `pragma version` requirement; \
-                         continuing without a version constraint",
-                    );
-                    None
-                }
+            .and_then(|(_, cap)| {
+                parse_vyper_version_req(cap.as_str())
+                    .inspect_err(|err| {
+                        warn!(
+                            file = %file.display(),
+                            pragma = cap.as_str(),
+                            error = %err,
+                            "failed to parse Vyper `pragma version` requirement; \
+                             continuing without a version constraint",
+                        )
+                    })
+                    .ok()
             });
 
         let imports = parse_imports(content);
 
-        let path = file.to_path_buf();
-
-        Ok(Self { path, version_req, imports })
+        Ok(Self { path: file.to_path_buf(), version_req, imports })
     }
 
     fn version_req(&self) -> Option<&VersionReq> {
@@ -95,11 +93,9 @@ impl ParsedSource for VyperParsedSource {
         'outer: for import in &self.imports {
             // skip built-in imports
             if import.level == 0
-                && import
-                    .path
-                    .as_ref()
-                    .map(|path| path.starts_with("vyper.") || path.starts_with("ethereum.ercs"))
-                    .unwrap_or_default()
+                && import.path.as_ref().is_some_and(|path| {
+                    path.starts_with("vyper.") || path.starts_with("ethereum.ercs")
+                })
             {
                 continue;
             }
@@ -110,13 +106,7 @@ impl ParsedSource for VyperParsedSource {
             // For relative imports, vyper always checks only directory containing contract which
             // includes given import.
             if import.level > 0 {
-                let mut candidate_dir = Some(self.path.as_path());
-
-                for _ in 0..import.level {
-                    candidate_dir = candidate_dir.and_then(|dir| dir.parent());
-                }
-
-                let candidate_dir = candidate_dir.ok_or_else(|| {
+                let candidate_dir = self.path.ancestors().nth(import.level).ok_or_else(|| {
                     SolcError::msg(format!(
                         "Could not go {} levels up for import at {}",
                         import.level,
@@ -152,7 +142,7 @@ impl ParsedSource for VyperParsedSource {
             for candidate_dir in candidate_dirs {
                 let candidate = candidate_dir.join(&import_path);
                 for extension in VYPER_EXTENSIONS {
-                    let candidate = candidate.clone().with_extension(extension);
+                    let candidate = candidate.with_extension(extension);
                     trace!("trying {}", candidate.display());
                     if candidate.exists() {
                         imports.push(candidate);
@@ -280,15 +270,7 @@ fn compatible_release(version: &str) -> String {
 
 /// Parses given source trying to find all import directives.
 fn parse_imports(content: &str) -> Vec<VyperImport> {
-    let mut imports = Vec::new();
-
-    for mut line in content.split('\n') {
-        if let Ok(parts) = parse_import(&mut line) {
-            imports.push(parts);
-        }
-    }
-
-    imports
+    content.split('\n').filter_map(|mut line| parse_import(&mut line).ok()).collect()
 }
 
 /// Parses given input, trying to find (import|from) part1.part2.part3 (import part4)?

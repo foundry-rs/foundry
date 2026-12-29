@@ -133,6 +133,13 @@ impl<T> Pool<T> {
         self.inner.read().ready_transactions(self.base_fee())
     }
 
+    /// Returns the ready transactions from `sender`, in no particular order.
+    ///
+    /// Unlike [`Self::ready_transactions`], this neither copies nor ranks the rest of the pool.
+    pub fn ready_transactions_by_sender(&self, sender: Address) -> Vec<Arc<PoolTransaction<T>>> {
+        self.inner.read().ready_transactions_by_sender(sender)
+    }
+
     /// Returns the ready transactions that can pay the next block's fees, in mining order.
     ///
     /// A transaction whose fee cap is below the next block's base fee or blob base fee waits in
@@ -263,11 +270,7 @@ impl<T> Pool<T> {
         };
         trace!(target: "txpool", "Dropped transactions: {:?}", removed.iter().map(|tx| tx.hash()).collect::<Vec<_>>());
 
-        if removed.is_empty() {
-            None
-        } else {
-            removed.into_iter().find(|t| *t.pending_transaction.hash() == tx)
-        }
+        removed.into_iter().find(|t| *t.pending_transaction.hash() == tx)
     }
 
     /// Notifies listeners if the transaction was added to the ready queue.
@@ -438,16 +441,13 @@ impl<T: Transaction + Clone> Pool<T> {
 impl<T: Transaction + Clone> Pool<T> {
     /// Removes every transaction with the given EIP-2718 type.
     pub fn clear_transaction_type(&self, tx_type: u8) -> Vec<Arc<PoolTransaction<T>>> {
-        let hashes = {
-            let pool = self.inner.read();
-            pool.pending_transactions
-                .transactions()
-                .chain(pool.ready_transactions(self.base_fee()))
-                .filter_map(|tx| {
-                    (tx.pending_transaction.transaction.ty() == tx_type).then_some(tx.hash())
-                })
-                .collect()
-        };
+        let hashes = self
+            .all_transactions()
+            .into_iter()
+            .filter_map(|tx| {
+                (tx.pending_transaction.transaction.ty() == tx_type).then_some(tx.hash())
+            })
+            .collect();
         self.remove_invalid(hashes)
     }
 }
@@ -514,13 +514,12 @@ impl<T> PoolInner<T> {
             .transactions()
             .filter(move |tx| tx.pending_transaction.sender().eq(&sender));
 
-        let ready_txs = self
-            .ready_transactions
-            // Only membership matters here, so the ranking base fee is irrelevant.
-            .get_transactions(0)
-            .filter(move |tx| tx.pending_transaction.sender().eq(&sender));
+        pending_txs.chain(self.ready_transactions_by_sender(sender))
+    }
 
-        pending_txs.chain(ready_txs)
+    /// Returns the ready transactions from `sender`, in no particular order.
+    fn ready_transactions_by_sender(&self, sender: Address) -> Vec<Arc<PoolTransaction<T>>> {
+        self.ready_transactions.select(|tx| *tx.pending_transaction.sender() == sender)
     }
 
     /// Returns true if this pool already contains the transaction
@@ -662,7 +661,7 @@ impl<T: Transaction> PoolInner<T> {
         // added while removing current transaction. in which case we move this transaction back to
         // the pending queue
         if ready.removed.iter().any(|tx| *tx.hash() == hash) {
-            self.ready_transactions.clear_transactions(&ready.promoted);
+            self.ready_transactions.remove_with_markers(ready.promoted.clone(), None);
             return Err(PoolError::CyclicTransaction);
         }
 

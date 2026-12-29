@@ -753,7 +753,7 @@ async fn unsupported_sponsor_signer_error_omits_key() {
     let err = resolve_tempo_signer(&format!("pk://{key}"), TempoSignerRole::Owner).await;
     assert_eq!(
         err.unwrap_err().to_string(),
-        "unsupported Tempo owner key scheme `pk://`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, or private-key://KEY"
+        "unsupported Tempo owner key scheme `pk://`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, ml-dsa-65://KEY, slh-dsa-128s://KEY, or private-key://KEY"
     );
 
     let err = resolve_tempo_signer("browser://", TempoSignerRole::Sponsor).await.unwrap_err();

@@ -29,8 +29,6 @@ use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelop
 use parking_lot::RwLock;
 use std::{collections::VecDeque, fmt, path::PathBuf, sync::Arc, time::Duration};
 
-// use yansi::Paint;
-
 // === various limits in number of blocks ===
 
 pub const DEFAULT_HISTORY_LIMIT: usize = 500;
@@ -192,6 +190,15 @@ impl InMemoryBlockStates {
     /// Returns the in-memory state for the given `hash` if present
     pub fn get_state(&self, hash: &B256) -> Option<&StateDb> {
         self.states.get(hash)
+    }
+
+    /// Returns the state for the given `hash` if it can be read without loading it from disk.
+    ///
+    /// Unlike [`Self::get_state`], this also finds the structurally shared states of the secondary
+    /// tier, which stay in memory.
+    pub(crate) fn get_loaded_state(&self, hash: &B256) -> Option<&StateDb> {
+        self.get_state(hash)
+            .or_else(|| self.on_disk_states.get(hash).filter(|state| state.is_persistent()))
     }
 
     /// Returns on-disk state for the given `hash` if present
@@ -359,42 +366,37 @@ impl<N: Network> BlockchainStorage<N> {
         hashes.insert(best_number, genesis_hash);
         Self {
             blocks,
-            block_access_lists: Default::default(),
             hashes,
             best_hash,
             best_number,
             genesis_hash,
             genesis_number: best_number,
-            transactions: Default::default(),
-            total_difficulty: Default::default(),
-            tempo: None,
-            #[cfg(feature = "monad")]
-            monad_block_participants: Default::default(),
-            #[cfg(feature = "monad")]
-            monad_block_replay_profiles: Default::default(),
+            ..Self::empty()
         }
     }
 
     pub fn forked(block_number: u64, block_hash: B256, total_difficulty: U256) -> Self {
         let mut hashes = HashMap::default();
         hashes.insert(block_number, block_hash);
-
         Self {
-            blocks: B256HashMap::default(),
-            block_access_lists: Default::default(),
             hashes,
             best_hash: block_hash,
             best_number: block_number,
-            genesis_hash: Default::default(),
-            genesis_number: 0,
-            transactions: Default::default(),
             total_difficulty,
-            tempo: None,
-            #[cfg(feature = "monad")]
-            monad_block_participants: Default::default(),
-            #[cfg(feature = "monad")]
-            monad_block_replay_profiles: Default::default(),
+            ..Self::empty()
         }
+    }
+
+    /// Sets the state root of the genesis block, which changes the genesis hash.
+    ///
+    /// The genesis block must be the only block.
+    pub fn set_genesis_state_root(&mut self, state_root: B256) {
+        let Some(mut block) = self.blocks.remove(&self.genesis_hash) else { return };
+        match &mut block.header {
+            FoundryHeader::Tempo(header) => header.inner.state_root = state_root,
+            FoundryHeader::Ethereum(header) => header.state_root = state_root,
+        }
+        self.best_hash = self.insert_block(block);
     }
 
     /// Unwind the chain state back to the given block in storage.
@@ -447,6 +449,22 @@ impl<N: Network> BlockchainStorage<N> {
     pub fn remove_block_transactions_by_number(&mut self, num: u64) {
         if let Some(hash) = self.hashes.get(&num).copied() {
             self.remove_block_transactions(hash);
+        }
+    }
+
+    /// Removes the transactions of the block `transaction_block_keeper` blocks below
+    /// `block_number` once more blocks than that are stored.
+    pub(crate) fn prune_block_transactions(
+        &mut self,
+        transaction_block_keeper: Option<usize>,
+        block_number: u64,
+    ) {
+        if let Some(keeper) = transaction_block_keeper
+            && self.blocks.len() > keeper
+        {
+            self.remove_block_transactions_by_number(
+                block_number.saturating_sub(keeper.try_into().unwrap_or(u64::MAX)),
+            );
         }
     }
 
@@ -508,25 +526,20 @@ impl<N: Network> BlockchainStorage<N> {
 
     /// Returns the hash for [BlockNumberOrTag]
     pub fn hash(&self, number: BlockNumberOrTag, slots_in_an_epoch: u64) -> Option<B256> {
+        let below_best = |depth: u64| {
+            if self.best_number.saturating_sub(depth) > self.genesis_number {
+                self.hashes.get(&(self.best_number - depth)).copied()
+            } else {
+                Some(self.genesis_hash)
+            }
+        };
         match number {
             BlockNumberOrTag::Latest => Some(self.best_hash),
             BlockNumberOrTag::Earliest => Some(self.genesis_hash),
             BlockNumberOrTag::Pending => None,
             BlockNumberOrTag::Number(num) => self.hashes.get(&num).copied(),
-            BlockNumberOrTag::Safe => {
-                if self.best_number.saturating_sub(slots_in_an_epoch) > self.genesis_number {
-                    self.hashes.get(&(self.best_number - slots_in_an_epoch)).copied()
-                } else {
-                    Some(self.genesis_hash)
-                }
-            }
-            BlockNumberOrTag::Finalized => {
-                if self.best_number.saturating_sub(slots_in_an_epoch * 2) > self.genesis_number {
-                    self.hashes.get(&(self.best_number - slots_in_an_epoch * 2)).copied()
-                } else {
-                    Some(self.genesis_hash)
-                }
-            }
+            BlockNumberOrTag::Safe => below_best(slots_in_an_epoch),
+            BlockNumberOrTag::Finalized => below_best(slots_in_an_epoch * 2),
         }
     }
 

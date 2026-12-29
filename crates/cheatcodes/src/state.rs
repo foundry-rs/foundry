@@ -1,7 +1,7 @@
 //! Cheatcode state shared by both execution engines.
 
 use crate::{
-    CheatcodeAnalysis, CheatsConfig, Error, ExpectedCallTracker, Wallets,
+    CheatcodeAnalysis, CheatsConfig, ExpectedCallTracker, Result, Wallets,
     evm::mock::{MockCallDataContext, MockCallReturnData},
     inspector::ArbitraryStorage,
 };
@@ -11,6 +11,7 @@ use alloy_primitives::{
 };
 use alloy_rpc_types::AccessList;
 use alloy_signer_local::PrivateKeySigner;
+use alloy_sol_types::{SolType, SolValue};
 use foundry_common::mapping_slots::MappingSlots;
 use foundry_wallets::wallet_multi::MultiWallet;
 use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
@@ -31,8 +32,8 @@ pub struct CheatcodesCore {
     pub config: Arc<CheatsConfig>,
     /// Solar compiler instance, to grant syntactic and semantic analysis capabilities
     pub analysis: Option<CheatcodeAnalysis>,
-    /// Address labels
-    pub labels: AddressHashMap<String>,
+    /// Address labels. Shared, so cloning the state per call is cheap.
+    pub labels: Arc<AddressHashMap<String>>,
     /// Test-scoped context holding data that needs to be reset every test run
     pub test_context: TestContext,
     /// Whether to commit FS changes such as file creations, writes and deletes.
@@ -48,7 +49,8 @@ pub struct CheatcodesCore {
     pub wallets: Option<Wallets>,
     /// Parsed secp256k1 private-key signers for repeated `vm.addr` / `vm.sign` calls. Symbolic
     /// execution also reads the signers cached by setUp for the public keys their addresses hash.
-    pub private_key_signers: HashMap<U256, PrivateKeySigner>,
+    /// Shared, so cloning the state per call is cheap.
+    pub private_key_signers: Arc<HashMap<U256, PrivateKeySigner>>,
     /// Mocked calls
     // **Note**: inner must a BTreeMap because of special `Ord` impl for `MockCallDataContext`
     pub mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
@@ -84,6 +86,8 @@ pub struct CheatcodesCore {
     pub intercept_next_create_call: bool,
     /// Addresses with arbitrary storage.
     pub arbitrary_storage: Option<ArbitraryStorage>,
+    /// Answers to cheatcodes while Forge replays a symbolic counterexample.
+    pub symbolic_replay: Option<SymbolicReplay>,
 }
 
 impl Default for CheatcodesCore {
@@ -97,7 +101,7 @@ impl CheatcodesCore {
     pub fn new(config: Arc<CheatsConfig>) -> Self {
         Self {
             analysis: None,
-            labels: config.labels.clone(),
+            labels: Arc::new(config.labels.clone()),
             config,
             test_context: Default::default(),
             fs_commit: true,
@@ -118,12 +122,24 @@ impl CheatcodesCore {
             access_list: Default::default(),
             intercept_next_create_call: Default::default(),
             arbitrary_storage: Default::default(),
+            symbolic_replay: Default::default(),
         }
     }
 
     /// Enables cheatcode analysis capabilities by providing a solar compiler instance.
     pub fn set_analysis(&mut self, analysis: CheatcodeAnalysis) {
         self.analysis = Some(analysis);
+    }
+
+    /// Gives this state its own copies of the maps that its clones share.
+    ///
+    /// Each EVM call clones the state, so states that run calls on different threads would
+    /// otherwise contend for the reference counts of these maps.
+    pub fn unshare(&mut self) {
+        Arc::make_mut(&mut self.labels);
+        Arc::make_mut(&mut self.private_key_signers);
+        Arc::make_mut(&mut self.create2_deployments);
+        Arc::make_mut(&mut self.setup_keccak_preimages);
     }
 
     /// Returns the configured wallets if available, else creates a new instance.
@@ -157,6 +173,13 @@ impl CheatcodesCore {
         ));
     }
 
+    /// Returns whether random values differ when a call runs again from the same state: no seed is
+    /// configured, and a cheatcode drew a value or storage with arbitrary values can.
+    pub fn draws_unseeded_values(&self) -> bool {
+        self.config.seed.is_none()
+            && (self.test_runner.is_some() || self.arbitrary_storage.is_some())
+    }
+
     /// Returns struct definitions from the analysis, if available.
     pub fn struct_defs(&self) -> Option<&foundry_common::fmt::StructDefinitions> {
         self.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok())
@@ -168,30 +191,144 @@ impl CheatcodesCore {
         self.arbitrary_storage.get_or_insert_with(ArbitraryStorage::default)
     }
 
-    /// Answers the calls to `callee` whose calldata starts with `calldata` with `returns` in
-    /// order, and reverts every later call.
-    pub fn mock_call_sequence(&mut self, callee: Address, calldata: Bytes, returns: &[Bytes]) {
-        // A mock repeats its last return, so two reverting ends show if a call reached the first.
-        let end = MockCallReturnData {
-            reverts: true,
-            data: Error::encode("mocked call sequence has no more returns"),
-        };
-        let queue = returns
-            .iter()
-            .map(|data| MockCallReturnData { reverts: false, data: data.clone() })
-            .chain([end.clone(), end])
-            .collect();
-        self.mocked_calls
-            .entry(callee)
-            .or_default()
-            .insert(MockCallDataContext { calldata, value: None }, queue);
+    /// Returns the value that a symbolic replay gives to a `vm.random*` call, or `None` outside of
+    /// a replay. A value that the call could not draw belongs to another call, so it ends the
+    /// replay like a missing one.
+    pub(crate) fn replayed_random<T>(&mut self, can_draw: impl FnOnce(&T) -> bool) -> Option<Result>
+    where
+        T: SolValue + From<<T::SolType as SolType>::RustType>,
+    {
+        let replay = self.symbolic_replay.as_mut()?;
+        let value = replay
+            .random_returns
+            .pop_front()
+            .and_then(|data| T::abi_decode_validate(&data).ok())
+            .filter(can_draw);
+        replay.diverged |= value.is_none();
+        Some(
+            value
+                .map(|value| value.abi_encode())
+                .ok_or_else(|| fmt_err!("symbolic replay has no value for this call")),
+        )
     }
 
-    /// Returns whether a call to `callee` ran past the returns of a
-    /// [`Self::mock_call_sequence`] or of any other mock of `callee` with a single return, or
-    /// `None` when the mocks were cleared.
-    pub fn mock_call_sequence_exhausted(&self, callee: Address) -> Option<bool> {
-        self.mocked_calls.get(&callee).map(|mocks| mocks.values().any(|queue| queue.len() < 2))
+    /// Returns whether earlier cheatcodes leave the next call alone. See
+    /// [`Cheatcodes::is_inert`](crate::Cheatcodes::is_inert).
+    pub(crate) fn is_inert(&self) -> bool {
+        let Self {
+            // Change how the next call executes.
+            mocked_calls,
+            mocked_functions,
+            expected_calls,
+            access_list,
+            intercept_next_create_call,
+            arbitrary_storage,
+            symbolic_replay,
+            // Only record what executed, or are read only by cheatcodes that are not repeatable.
+            analysis: _,
+            labels: _,
+            test_context: _,
+            fs_commit: _,
+            serialized_jsons: _,
+            test_runner: _,
+            wallets: _,
+            private_key_signers: _,
+            record_symbolic_setup: _,
+            create2_deployments: _,
+            setup_keccak_preimages: _,
+            mapping_slots: _,
+            recorded_logs: _,
+            recorded_logs_generation: _,
+            // Fixed for all calls of an executor.
+            config: _,
+            symbolic_helper_revert: _,
+        } = self;
+        mocked_calls.is_empty()
+            && mocked_functions.is_empty()
+            && expected_calls.is_empty()
+            && access_list.is_none()
+            && !intercept_next_create_call
+            && arbitrary_storage.is_none()
+            && symbolic_replay.is_none()
+    }
+}
+
+/// Answers to the cheatcodes whose results a symbolic test treats as arbitrary values, with which
+/// Forge replays a counterexample.
+#[derive(Clone, Debug)]
+pub struct SymbolicReplay {
+    helper_address: Address,
+    helper_selectors: Vec<[u8; 4]>,
+    storage_snapshot_selector: [u8; 4],
+    helper_returns: VecDeque<Bytes>,
+    random_returns: VecDeque<Bytes>,
+    /// The account, the returned id, and the changed slots of each storage snapshot.
+    storage_snapshots: Vec<(Address, Bytes, BTreeMap<U256, U256>)>,
+    /// Whether a call found no answer that fits, so the replay left the path of the
+    /// counterexample.
+    pub diverged: bool,
+    /// Whether the last call was a helper call, which ends like a cheatcode call.
+    pub(crate) answered_helper: bool,
+}
+
+impl SymbolicReplay {
+    /// Returns a replay that answers the helpers with `helper_selectors` at `helper_address` with
+    /// `helper_returns` and `vm.random*` calls with `random_returns`, both in call order. The
+    /// helper with `storage_snapshot_selector` takes an account and returns an id of its storage.
+    pub fn new(
+        helper_address: Address,
+        helper_selectors: impl IntoIterator<Item = [u8; 4]>,
+        storage_snapshot_selector: [u8; 4],
+        helper_returns: &[Bytes],
+        random_returns: &[Bytes],
+    ) -> Self {
+        Self {
+            helper_address,
+            helper_selectors: helper_selectors.into_iter().collect(),
+            storage_snapshot_selector,
+            helper_returns: helper_returns.iter().cloned().collect(),
+            random_returns: random_returns.iter().cloned().collect(),
+            storage_snapshots: Vec::new(),
+            diverged: false,
+            answered_helper: false,
+        }
+    }
+
+    /// Returns whether a `CALL` or `STATICCALL` to `target` with `input` calls a helper.
+    pub(crate) fn is_helper_call(&self, target: Address, input: &[u8]) -> bool {
+        target == self.helper_address
+            && input.first_chunk().is_some_and(|selector| self.helper_selectors.contains(selector))
+    }
+
+    /// Returns the answer to a helper call with `input`, or `None` where the replay left the path
+    /// of the counterexample. `changed_storage` returns the slots of an account that differ from
+    /// their values before the replay.
+    pub(crate) fn answer_helper(
+        &mut self,
+        input: &[u8],
+        changed_storage: impl FnOnce(Address) -> Option<BTreeMap<U256, U256>>,
+    ) -> Option<Bytes> {
+        self.answered_helper = true;
+        let answer = self.helper_returns.pop_front().filter(|id| {
+            let Some(args) = input.strip_prefix(&self.storage_snapshot_selector) else {
+                return true;
+            };
+            // Two ids are equal exactly when they name the same storage of the same account.
+            let Some((account, storage)) = Address::abi_decode(args)
+                .ok()
+                .and_then(|account| Some((account, changed_storage(account)?)))
+            else {
+                return false;
+            };
+            let fits =
+                self.storage_snapshots.iter().all(|(earlier, earlier_id, earlier_storage)| {
+                    (earlier_id == id) == (*earlier == account && *earlier_storage == storage)
+                });
+            self.storage_snapshots.push((account, id.clone(), storage));
+            fits
+        });
+        self.diverged |= answer.is_none();
+        answer
     }
 }
 
@@ -206,13 +343,6 @@ pub struct TestContext {
 impl Clone for TestContext {
     fn clone(&self) -> Self {
         Default::default()
-    }
-}
-
-impl TestContext {
-    /// Clears the context.
-    pub fn clear(&mut self) {
-        self.opened_read_files.clear();
     }
 }
 

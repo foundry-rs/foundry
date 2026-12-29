@@ -48,7 +48,7 @@ use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 /// Returns the gas limit and the gas used of the last transaction in the latest block, and
 /// checks that it succeeded.
-async fn last_tx_gas(provider: &RetryProvider) -> (u64, u64) {
+pub(super) async fn last_tx_gas(provider: &RetryProvider) -> (u64, u64) {
     let block = provider.get_block_number().await.unwrap();
     let receipts = provider.get_block_receipts(block.into()).await.unwrap().unwrap();
     let receipt = receipts.last().unwrap();
@@ -57,7 +57,7 @@ async fn last_tx_gas(provider: &RetryProvider) -> (u64, u64) {
     (tx.gas_limit(), receipt.gas_used())
 }
 
-fn json_data(output: &str) -> serde_json::Value {
+pub(super) fn json_data(output: &str) -> serde_json::Value {
     let envelope: serde_json::Value = parse_json(output.trim()).expect("command emits JSON");
     assert_eq!(envelope["success"], true, "unexpected JSON envelope: {envelope}");
     envelope["data"].clone()
@@ -301,7 +301,7 @@ Error: [..] is not registered yet. Pass --tempo.config to estimate its registrat
         &B256::from_slice(point.y().unwrap()),
     );
     cmd.cast_fuse()
-        .args(["wallet", "owners", "add", &account, &passkey_owner.to_string()])
+        .args(["wallet", "owners", "add", &account, &passkey_owner.to_string(), "--force"])
         .args(["--threshold", "2", "--private-key", &key, "--rpc-url", &rpc])
         .args(["--tempo.fee-token", &fee_token])
         .assert_success();
@@ -337,7 +337,7 @@ Error: [..] is not registered yet. Pass --tempo.config to estimate its registrat
         .stderr_eq(str![[r#"
 Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
-then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
+then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
 
@@ -377,7 +377,7 @@ then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owne
                 .args(["--from", &account, "--rpc-url", &rpc])
                 .assert_failure()
                 .stderr_eq(str![[r#"
-Error: signature 2 does not verify against the owner digest [..]; owners sign it with `cast wallet sign --no-hash [..]`, adding `--p256` for a raw P-256 owner
+Error: signature 2 does not verify against the owner digest [..]; owners sign it with `cast wallet sign --no-hash [..]`, adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner
 
 "#]]);
             let assertion = prj.root().join("passkey-assertion.json");
@@ -501,7 +501,7 @@ async fn tempo_t14_wallet_owners_remove_and_threshold(cmd: _) {
     assert_eq!(gas_limit, gas_used);
     let added = provider.get_block_number().await.unwrap().to_string();
 
-    let config = change(&["threshold", &account_arg, "3"]);
+    let config = change(&["threshold", &account_arg, "3", "--force"]);
     assert_eq!((config["version"].as_u64(), config["threshold"].as_u64()), (Some(2), Some(3)));
     let (gas_limit, gas_used) = last_tx_gas(&provider).await;
     assert_eq!(gas_limit, gas_used);
@@ -525,7 +525,7 @@ async fn tempo_t14_wallet_owners_remove_and_threshold(cmd: _) {
         .stderr_eq(str![[r#"
 Error: 0xC114fe44bdC44dDE8b76b033D0C49ab350a80B20 is a Tempo configurable account that needs owner weight 3, but the local owner keys 0x77952Ce83Ca3cad9F7AdcFabeDA85Bd2F1f52008 reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from 0xC114fe44bdC44dDE8b76b033D0C49ab350a80B20 --raw-unsigned --tempo.digest
-then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
+then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
 }
@@ -575,15 +575,22 @@ async fn tempo_t14_wallet_owners_set(cmd: _) {
         .args(old_quorum).args(options).assert_failure().stderr_eq(
             "Error: invalid new configuration: configurable account owners cannot contain duplicates\n"
         );
-    // The proposed owners cannot approve their own installation.
+    // The proposed owners cannot approve their own installation. Their keys can sign before T15, so
+    // there is no warning.
     cmd.cast_fuse().args(set).args(owners).args(new_quorum).args(options).assert_failure()
         .stderr_eq(str![[r#"
 Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
-then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
+then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
-    cmd.cast_fuse().args(set).args(owners).args(old_quorum).args(options).assert_success();
+    cmd.cast_fuse()
+        .args(set)
+        .args(owners)
+        .args(old_quorum)
+        .args(options)
+        .arg("--force")
+        .assert_success();
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce + 1);
     cmd.cast_fuse()
         .args(["wallet", "owners", &account_arg, "--rpc-url", &rpc])
@@ -655,6 +662,7 @@ Upgrading 0x90F79bf6EB2c4f870365E785982E1f101E93b906 to a configurable account:
   Owner:     0x4444444444444444444444444444444444444444 (weight 1)
   Owner:     0x5555555555555555555555555555555555555555 (weight 2)
 Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. Close the payment channels it signs vouchers for first: until they close, the old key can still sign vouchers for their deposits, and topping them up reverts with RootKeyRetired. Before T15 the account cannot open channels as their voucher signer: use a separate key as the channel's authorized signer.
+Warning: Tempo T15 is not active on this chain, and post-quantum owners cannot sign before it. If 0x90F79bf6EB2c4f870365E785982E1f101E93b906 needs one to reach its threshold, neither its old nor its new owners can send from it until T15 is active.
 
 Continue anyway? [y/N] Aborted.
 

@@ -40,10 +40,14 @@ extern crate foundry_test_utils;
 
 mod configurable_account;
 mod configurable_key_auth;
+mod erc1155;
 mod erc20;
 mod erc4626;
 mod erc721;
 mod keychain;
+mod permit2;
+mod post_quantum;
+mod price_feed;
 mod read_networks;
 mod remote_trace;
 mod run_bal;
@@ -51,6 +55,7 @@ mod run_networks;
 mod safe;
 mod selectors;
 mod tempo;
+mod tempo_session;
 
 const EIP7702_PROMPT: &str = "Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. \
     The authorization can be submitted on-chain by anyone once its nonce is valid.\n\nContinue anyway? [y/N] ";
@@ -141,6 +146,7 @@ mod logs;
 mod mktx;
 #[cfg(feature = "monad")]
 mod monad;
+mod multicall;
 mod receipt;
 mod rpc;
 mod run;
@@ -155,3 +161,4 @@ mod wallet_keys;
 mod wallet_keystore;
 mod wallet_signing;
 mod wallet_touch_id;
+mod wallet_verify;

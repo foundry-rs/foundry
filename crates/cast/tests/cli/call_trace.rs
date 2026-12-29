@@ -3,6 +3,8 @@
 use super::*;
 use alloy_primitives::bytes;
 use foundry_test_utils::{TestCommand, rpc::spawn_rpc_proxy_mapping_method};
+use tempo_contracts::precompiles::CURRENT_COMMITTEE_ADDRESS;
+use tempo_hardfork::TempoHardfork;
 
 // https://github.com/foundry-rs/foundry/issues/9476
 #[forgetest]
@@ -393,6 +395,54 @@ async fn cast_call_trace_selects_tempo_network(cmd: _) {
             "expected traced Tempo TIP20 call to execute successfully for {name}, got:\n{output}"
         );
     }
+}
+
+// tests that `cast call --trace --hardfork` executes with the given hardfork rather than the
+// node's.
+#[casttest]
+async fn cast_call_trace_hardfork(cmd: _) {
+    let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T8.into()));
+    let (_, handle) = anvil::spawn(config).await;
+    let committee = CURRENT_COMMITTEE_ADDRESS.to_string();
+    let rpc = handle.http_endpoint();
+    let args = ["call", &committee, "getCommitteeMembers()", "--rpc-url", &rpc, "--trace"];
+
+    cmd.cast_fuse().args(args).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] CurrentCommittee::getCommitteeMembers()
+    └─ ← [Return] 0, []
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    // The precompile was introduced in T8.
+    cmd.cast_fuse()
+        .args(args)
+        .args(["--hardfork", "tempo:T7"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Traces:
+  [..] 0xC077e00000000000000000000000000000000000::getCommitteeMembers()
+    └─ ← [OpcodeNotFound] EvmError: OpcodeNotFound
+
+
+[GAS]
+
+"#]])
+        .stderr_eq(str![[r#"
+Error: Transaction failed.
+
+"#]]);
+
+    cmd.cast_fuse().args(args).args(["--hardfork", "shanghai"]).assert_failure().stderr_eq(str![[
+        r#"
+Error: hardfork `Shanghai` conflicts with network config `tempo`
+
+"#
+    ]]);
 }
 
 // tests that `cast call --trace` executes the call with the configured gas limit or the limit given

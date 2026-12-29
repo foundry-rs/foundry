@@ -27,8 +27,9 @@ async fn fork_state_by_number_script_and_test(prj: _, cmd: _) {
             let recorded = Arc::clone(&recorded);
             async move {
                 let method = request["method"].as_str().unwrap();
-                // Exercise the path used by public RPC providers rather than Anvil discovery.
-                if matches!(method, "anvil_nodeInfo" | "anvil_metadata") {
+                // Exercise the path used by public RPC providers rather than Anvil discovery. Forge
+                // races `eth_getAccountInfo` against the requests that this test expects.
+                if matches!(method, "anvil_nodeInfo" | "anvil_metadata" | "eth_getAccountInfo") {
                     return Json(json!({"jsonrpc": "2.0", "id": request["id"],
                         "error": {"code": -32601, "message": "method not found"}}));
                 }

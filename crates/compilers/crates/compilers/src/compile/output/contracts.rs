@@ -2,6 +2,7 @@ use crate::{ArtifactId, artifact_output::remove_first_version, compilers::Compil
 use foundry_compilers_artifacts::{
     CompactContractBytecode, CompactContractRef, FileToContractsMap,
 };
+use foundry_compilers_core::utils::strip_prefix_owned;
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
@@ -200,12 +201,7 @@ where
     pub fn strip_prefix_all(&mut self, base: &Path) -> &mut Self {
         self.0 = std::mem::take(&mut self.0)
             .into_iter()
-            .map(|(contract_path, contracts)| {
-                (
-                    contract_path.strip_prefix(base).unwrap_or(&contract_path).to_path_buf(),
-                    contracts,
-                )
-            })
+            .map(|(contract_path, contracts)| (strip_prefix_owned(contract_path, base), contracts))
             .collect();
         self
     }

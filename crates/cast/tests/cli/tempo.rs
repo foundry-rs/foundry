@@ -10,7 +10,8 @@ use alloy_serde::WithOtherFields;
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
-use anvil::NodeConfig;
+use anvil::{NodeConfig, eth::pool::transactions::TransactionOrder};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use foundry_cli::utils::parse_json;
 use foundry_common::{
     provider::ProviderBuilder,
@@ -22,11 +23,15 @@ use foundry_test_utils::{
     util::OutputExt,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use tempo_contracts::precompiles::{
-    CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IConfigurableAccount,
-    ICurrentCommittee, IReceivePolicyGuard, IRolesAuth, ITIP20, ITIP20Factory, ITIP403Registry,
-    NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
-    TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
+use tempo_contracts::{
+    precompiles::{
+        CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IConfigurableAccount,
+        ICurrentCommittee, IReceivePolicyGuard, IRolesAuth, ITIP20, ITIP20Factory, ITIP403Registry,
+        IZoneFactory, NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
+        ZONE_FACTORY_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
+    },
+    zones::ZonePortal,
 };
 use tempo_hardfork::{TempoHardfork, constants::gas::TEMPO_T7_BASE_FEE_CAP};
 use tempo_primitives::{
@@ -765,6 +770,126 @@ async fn current_committee_cast_run_decoding(cmd: _) {
         .stdout_lossy();
     assert!(setter_stdout.contains("CurrentCommittee::setCommitteeMembers(1"), "{setter_stdout}");
     assert!(setter_stdout.contains("← [Revert] Unauthorized()"), "{setter_stdout}");
+}
+
+// At a later hardfork than the node's, `cast call --trace` and `cast run` execute its zone
+// contracts, also for the earlier transactions of the replayed block.
+#[casttest]
+async fn trace_hardfork_upgrades_zone_contracts(cmd: _) {
+    let config = NodeConfig::test_tempo()
+        .with_hardfork(Some(TempoHardfork::T14.into()))
+        .with_transaction_order(TransactionOrder::Fifo);
+    let (api, handle) = anvil::spawn(config).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let owner = handle.dev_accounts().next().unwrap();
+    let portal_impl = ZONE_PORTAL_IMPL_ADDRESS.to_string();
+    // Added by the T15 portal.
+    let signature = "isIdentityEnforced()(bool)";
+    let later = ["--hardfork", "tempo:T15"];
+
+    let call = ["call", &portal_impl, signature, "--rpc-url", &rpc, "--trace"];
+    cmd.cast_fuse().args(call).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5AD1000000000000000000000000000000000000::[..]
+    └─ ← [Revert] EvmError: Revert
+
+
+[GAS]
+
+"#]]);
+    cmd.cast_fuse().args(call).args(later).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5AD1000000000000000000000000000000000000::[..]
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    // Mine a block that creates a zone and calls its portal.
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let factory = IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider);
+    let create = factory
+        .createZone(IZoneFactory::CreateZoneParams {
+            initialToken: PATH_USD_ADDRESS,
+            accessMode: false,
+            gatewayMode: false,
+            allowedAccounts: vec![],
+            zoneGateways: vec![],
+            admin: owner,
+            sequencers: vec![owner],
+            threshold: 1,
+            rpcUrl: String::new(),
+        })
+        .from(owner);
+    let zone = create.call().await.unwrap().portal;
+    let create = create.send().await.unwrap();
+    let input = keccak256("isIdentityEnforced()")[..4].to_vec();
+    let mut calls = Vec::new();
+    for portal in [zone, ZONE_PORTAL_IMPL_ADDRESS] {
+        let call = TransactionRequest::default()
+            .from(owner)
+            .to(portal)
+            .with_input(input.clone())
+            .with_gas_limit(1_000_000);
+        calls.push(provider.send_transaction(call.into()).await.unwrap());
+    }
+    api.evm_mine(None).await.unwrap();
+    assert!(create.get_receipt().await.unwrap().status());
+    let mut hashes = Vec::new();
+    for call in calls {
+        let receipt = call.get_receipt().await.unwrap();
+        assert!(!receipt.status());
+        assert_eq!(receipt.block_number, Some(1));
+        hashes.push(receipt.transaction_hash.to_string());
+    }
+
+    // The block's first transaction creates the zone, so this also covers the replayed state.
+    let run = ["run", &hashes[0], "--rpc-url", &rpc];
+    cmd.cast_fuse().args(run).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5ad0000000000000000000000000000000000001::[..]
+    ├─ [..] 0x5AD1000000000000000000000000000000000000::[..] [delegatecall]
+    │   └─ ← [Revert] EvmError: Revert
+    └─ ← [Revert] EvmError: Revert
+
+
+[GAS]
+
+"#]]);
+    cmd.cast_fuse().args(run).args(later).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] 0x5ad0000000000000000000000000000000000001::[..]
+    ├─ [..] 0x5AD1000000000000000000000000000000000000::[..] [delegatecall]
+    │   └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    // Without replaying the block.
+    for source in ["--quick", "--prestate-tracer"] {
+        cmd.cast_fuse()
+            .args(["run", &hashes[1], "--rpc-url", &rpc, source])
+            .args(later)
+            .assert_success()
+            .stdout_eq(str![[r#"
+Traces:
+  [..] 0x5AD1000000000000000000000000000000000000::[..]
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000000
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+    }
 }
 
 #[casttest]
@@ -1646,6 +1771,134 @@ async fn tempo_zone_withdraw_reveals_org_only_on_request(cmd: _) {
             .assert_success()
             .stdout_eq(format!("{}\n", tx.input()));
     }
+}
+
+/// `--symmetric` deposits a TIP-1196 code from the zone RPC that the portal publishes, but only a
+/// code whose tag commits to the recipient and memo on that zone, and fails before T15. The zone
+/// RPC is a stub that issues one code for `recipient`, for another zone when asked for
+/// `other_zone`.
+#[casttest]
+async fn tempo_zone_symmetric_deposit_checks_code(cmd: _) {
+    let (_, t14) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let key = format!("0x{}", hex::encode(t14.dev_wallets().next().unwrap().to_bytes()));
+    cmd.cast_fuse()
+        .args(["tempo", "zone", "deposit", "--symmetric", "--amount", "1000"])
+        .args(["--portal", &Address::repeat_byte(0x50).to_string()])
+        .args(["--rpc-url", &t14.http_endpoint(), "--private-key", &key])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: symmetric zone deposits require the Tempo T15 hardfork
+
+"#]]);
+
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let owner = handle.dev_accounts().next().unwrap();
+    let wallet = handle.dev_wallets().nth(1).unwrap();
+    let key = format!("0x{}", hex::encode(wallet.to_bytes()));
+    api.anvil_deal_tip20(wallet.address(), PATH_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+        .await
+        .unwrap();
+
+    // Zone 1's chain ID on a generic parent chain.
+    let zone_chain_id = (handle.config().get_chain_id() << 32) | 1;
+    let recipient = Address::repeat_byte(0x11);
+    let other_zone = Address::repeat_byte(0x13);
+    let memo = B256::repeat_byte(0x22);
+    let (c0, c1, blind) =
+        (B256::repeat_byte(0xc0), B256::repeat_byte(0xc1), B256::repeat_byte(0xb1));
+    let tag = keccak256(
+        [
+            b"tempo.zone.deposit.v1".as_slice(),
+            &zone_chain_id.to_be_bytes(),
+            blind.as_slice(),
+            recipient.as_slice(),
+            memo.as_slice(),
+        ]
+        .concat(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zone_rpc = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| async move {
+            assert_eq!(request["method"], "zone_issueDepositCodes");
+            let params = &request["params"][0];
+            let mut fields = params.as_object().unwrap().keys().collect::<Vec<_>>();
+            fields.sort();
+            assert_eq!(fields, ["callerEntropy", "count", "memo", "recipient"]);
+            assert_eq!((&params["count"], &params["memo"]), (&1.into(), &serde_json::json!(memo)));
+            let other = params["recipient"] == serde_json::json!(other_zone);
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "zoneId": 1,
+                    "chainId": zone_chain_id + u64::from(other),
+                    "keyVersion": 3,
+                    "expiresAt": 4_000_000_000u64,
+                    "codes": [{ "c0": c0, "c1": c1, "tag": tag, "blind": blind }],
+                },
+            }))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let factory = IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider);
+    let receipt = factory
+        .createZone(IZoneFactory::CreateZoneParams {
+            initialToken: PATH_USD_ADDRESS,
+            accessMode: false,
+            gatewayMode: false,
+            allowedAccounts: vec![],
+            zoneGateways: vec![],
+            admin: owner,
+            sequencers: vec![owner],
+            threshold: 1,
+            rpcUrl: zone_rpc.clone(),
+        })
+        .from(owner)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+    let portal = ZonePortal::new(factory.zones(1).call().await.unwrap().portal, &provider);
+    let (portal_arg, memo_arg) = (portal.address().to_string(), memo.to_string());
+    let deposit = ["tempo", "zone", "deposit", "--symmetric", "--amount", "1000", "--approve"];
+    let common =
+        ["--portal", &portal_arg, "--memo", &memo_arg, "--rpc-url", &rpc, "--private-key", &key];
+
+    for (to, error) in [
+        (Address::repeat_byte(0x12), "that does not commit to the recipient and memo"),
+        (other_zone, "for another zone"),
+    ] {
+        cmd.cast_fuse()
+            .args(deposit)
+            .args(common)
+            .args(["--to", &to.to_string()])
+            .assert_failure()
+            .stderr_eq(format!("Error: zone RPC {zone_rpc} issued a deposit code {error}\n"));
+    }
+    assert_eq!(portal.depositCount().call().await.unwrap(), 0);
+
+    cmd.cast_fuse()
+        .args(deposit)
+        .args(common)
+        .args(["--to", &recipient.to_string()])
+        .assert_success();
+    let [(event, _)] = <[_; 1]>::try_from(
+        portal.SymmetricDepositMade_filter().from_block(0).query().await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!((event.c0, event.c1, event.tag), (c0, c1, tag));
+    assert_eq!((event.sender, event.tempoRefundRecipient), (wallet.address(), wallet.address()));
+    assert_eq!((event.token, event.netAmount + event.fee), (PATH_USD_ADDRESS, 1000));
 }
 
 // TIP-1106: from T12 the nonce of an expiring nonce transaction is an opaque discriminator.
@@ -2847,4 +3100,72 @@ Context:
 - [..]gas required exceeds allowance[..]
 
 "#]]);
+}
+
+#[casttest]
+async fn tempo_login_token_adds_the_spending_limit(cmd: _) {
+    let app = axum::Router::new().route(
+        "/device/code",
+        axum::routing::post(
+            |axum::Form(form): axum::Form<std::collections::HashMap<String, String>>| async move {
+                let request = URL_SAFE_NO_PAD.decode(&form["key_authorization"]).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                let tokens = |field: &str, key: &str| {
+                    request[field]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|entry| entry[key].as_str().unwrap().parse::<Address>().unwrap())
+                        .map(|token| token.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let description = format!(
+                    "limits {}, scopes {}",
+                    tokens("limits", "token"),
+                    tokens("scopes", "address")
+                );
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": "invalid_request",
+                        "error_description": description,
+                    })),
+                )
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tempo_id = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+
+    for token in [None, Some(ALPHA_USD_ADDRESS)] {
+        cmd.cast_fuse().args(["tempo", "login", "--chain-id", "42431", "--no-browser"]);
+        cmd.env("TEMPO_HOME", home.path());
+        cmd.env("TEMPO_ID_URL", &tempo_id);
+        if let Some(token) = token {
+            cmd.args(["--token", &token.to_string()]);
+        }
+        let stderr = cmd.assert_failure().get_output().stderr_lossy();
+        let expected = match token {
+            None => format!(
+                "limits {PATH_USD_ADDRESS}, scopes {PATH_USD_ADDRESS} {PATH_USD_ADDRESS} \
+                 {PATH_USD_ADDRESS} {TIP20_CHANNEL_RESERVE_ADDRESS} \
+                 {TIP20_CHANNEL_RESERVE_ADDRESS} {STABLECOIN_DEX_ADDRESS}"
+            ),
+            Some(token) => format!(
+                "limits {PATH_USD_ADDRESS} {token}, scopes {PATH_USD_ADDRESS} {PATH_USD_ADDRESS} \
+                 {PATH_USD_ADDRESS} {token} {token} {TIP20_CHANNEL_RESERVE_ADDRESS} \
+                 {TIP20_CHANNEL_RESERVE_ADDRESS} {STABLECOIN_DEX_ADDRESS}"
+            ),
+        };
+        assert_eq!(
+            stderr,
+            format!(
+                "Error: Tempo ID refused the device code request (400 Bad Request): \
+                 invalid_request: {expected}\n"
+            )
+        );
+    }
 }

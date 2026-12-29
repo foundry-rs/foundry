@@ -21,6 +21,7 @@ struct ArmJumpdest {
     pc: usize,
     stack: SymStack,
     steps: usize,
+    reads_origin: bool,
 }
 
 impl SymbolicExecutor {
@@ -43,6 +44,7 @@ impl SymbolicExecutor {
         let stack = state.stack.clone();
         let return_data = state.return_data.clone();
         let constraints = state.constraints.len();
+        let reads_origin = state.reads_origin;
 
         let mut fallthrough_jumpdests = Vec::new();
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
@@ -51,6 +53,7 @@ impl SymbolicExecutor {
         });
         state.stack = stack.clone();
         state.pc = dest;
+        state.reads_origin = reads_origin;
         let mut join = None;
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
             join = fallthrough_jumpdests
@@ -63,10 +66,11 @@ impl SymbolicExecutor {
         });
 
         // The arms only ran stack opcodes, which leave the constraints alone; a failed step may
-        // have cleared the return data.
+        // have cleared the return data or flipped `reads_origin`.
         let pure = state.constraints.len() == constraints;
         state.constraints.truncate(constraints);
         state.return_data = return_data;
+        state.reads_origin = reads_origin;
         state.stack = stack;
         state.pc = fallthrough;
         let Some((taken_arm, index)) = join.filter(|_| pure) else { return false };
@@ -80,6 +84,7 @@ impl SymbolicExecutor {
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
         state.stack = merged;
         state.pc = taken_arm.pc;
+        state.reads_origin = fallthrough_arm.reads_origin || taken_arm.reads_origin;
         // Either forked path would have run its arm's instructions, so the depth limit still
         // counts the longer arm.
         state.depth = state.depth.saturating_add(taken_arm.steps.max(fallthrough_arm.steps));
@@ -103,7 +108,12 @@ impl SymbolicExecutor {
                 return;
             };
             if op == opcode::JUMPDEST
-                && on_jumpdest(ArmJumpdest { pc: state.pc, stack: state.stack.clone(), steps })
+                && on_jumpdest(ArmJumpdest {
+                    pc: state.pc,
+                    stack: state.stack.clone(),
+                    steps,
+                    reads_origin: state.reads_origin,
+                })
             {
                 return;
             }
@@ -247,11 +257,13 @@ impl SymbolicExecutor {
 
     /// Forks the current opcode step on an `Ite` condition when a concrete-requiring operand
     /// (such as a `BLOBHASH` index, jump destination, storage key, or memory offset/size) reduces
-    /// to constant arms under the current path constraints.
+    /// to constant arms under the current path constraints, or on whether a CALL or CREATE sends
+    /// ether, see [`Self::transfer_log_split`].
     ///
     /// Both branches rewind `pc` and `depth` by one to re-run `op` under the added condition.
     pub(super) fn split_concrete_ite_operands(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &PathState,
         worklist: &mut VecDeque<PathState>,
         op: u8,
@@ -288,9 +300,9 @@ impl SymbolicExecutor {
             opcode::EXTCODECOPY => self
                 .stack_concrete_ite_split(state, 0, true)
                 .or_else(|| self.stack_range_ite_split(state, 3, &[1, 2])),
-            opcode::CREATE | opcode::CREATE2 if !state.is_static => {
-                self.stack_range_ite_split(state, 2, &[1])
-            }
+            opcode::CREATE | opcode::CREATE2 if !state.is_static => self
+                .stack_range_ite_split(state, 2, &[1])
+                .or_else(|| self.transfer_log_split(executor, state, state.stack.peek(0).ok()?)),
             opcode::CALL | opcode::CALLCODE => self
                 .stack_concrete_ite_split(state, 1, true)
                 .or_else(|| {
@@ -309,7 +321,8 @@ impl SymbolicExecutor {
                     is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
                 })
                 .or_else(|| self.stack_range_ite_split(state, 4, &[3]))
-                .or_else(|| self.stack_range_ite_split(state, 6, &[5])),
+                .or_else(|| self.stack_range_ite_split(state, 6, &[5]))
+                .or_else(|| self.transfer_log_split(executor, state, state.stack.peek(2).ok()?)),
             opcode::DELEGATECALL | opcode::STATICCALL => self
                 .stack_concrete_ite_split(state, 1, true)
                 .or_else(|| self.stack_range_ite_split(state, 3, &[2]))
@@ -344,6 +357,21 @@ impl SymbolicExecutor {
             offset += 32;
         }
         None
+    }
+
+    /// Splits `value` on being zero where the path observes the log of its transfer, which only a
+    /// nonzero value emits. An equivalence check needs no split, see [`Self::logs_mismatch`].
+    pub(super) fn transfer_log_split(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        value: &SymExpr,
+    ) -> Option<SymBoolExpr> {
+        if self.equivalence.is_some() || !state.observes_transfer_logs(executor) {
+            return None;
+        }
+        let no_ether = SymBoolExpr::eq_word_const(&mut self.cx, value, U256::ZERO);
+        state.constrained_bool(&mut self.cx, &no_ether).is_none().then_some(no_ether)
     }
 
     fn stack_concrete_ite_split(
@@ -393,6 +421,39 @@ impl SymbolicExecutor {
             .ok()
             .and_then(|word| state.constrained_word(&mut self.cx, word))
             .is_some_and(|value| value.is_zero())
+    }
+
+    /// Forks the current step, which began at `start` and uses `parts` of the account at `word`, on
+    /// [`PathState::late_state_condition`]. Returns whether it forked.
+    pub(super) fn fork_on_late_state(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        start: &PathState,
+        worklist: &mut VecDeque<PathState>,
+        word: &SymExpr,
+        parts: &[AccountPart],
+    ) -> bool {
+        let Some(named) = start.late_state_condition(&mut self.cx, executor, word, parts) else {
+            return false;
+        };
+        self.fork_current_step_on_condition(start, worklist, named);
+        true
+    }
+
+    /// Like [`Self::fork_on_late_state`], but records the condition for the split on which the
+    /// current cheatcode call forks. Returns whether it did.
+    pub(super) fn record_late_state_split(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        word: &SymExpr,
+        parts: &[AccountPart],
+    ) -> bool {
+        let Some(named) = state.late_state_condition(&mut self.cx, executor, word, parts) else {
+            return false;
+        };
+        self.cx.record_concrete_ite_split(named);
+        true
     }
 
     pub(super) fn fork_current_step_on_condition(

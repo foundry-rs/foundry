@@ -26,12 +26,8 @@ pub fn setup() -> Result<Vec<String>> {
 
 /// Run the subcommand.
 pub fn run_command(args: Anvil) -> Result<()> {
-    if let Some(cmd) = &args.cmd {
-        match cmd {
-            AnvilSubcommand::Completions { shell } => {
-                foundry_cli::clap::print_completions(*shell, &mut Anvil::command(), "anvil")?;
-            }
-        }
+    if let Some(AnvilSubcommand::Completions { shell }) = &args.cmd {
+        foundry_cli::clap::print_completions(*shell, &mut Anvil::command(), "anvil")?;
         return Ok(());
     }
 

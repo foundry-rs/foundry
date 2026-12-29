@@ -73,6 +73,7 @@ pub mod empty_params {
 /// A module that deserializes either a BlockNumberOrTag, or a simple number.
 pub mod lenient_block_number {
     pub use alloy_eips::eip1898::LenientBlockNumberOrTag;
+    use alloy_eips::eip1898::lenient_block_number_or_tag;
     use alloy_rpc_types::BlockNumberOrTag;
     use serde::{Deserialize, Deserializer};
 
@@ -86,6 +87,16 @@ pub mod lenient_block_number {
     {
         let num = <[LenientBlockNumberOrTag; 1]>::deserialize(deserializer)?[0].into();
         Ok(num)
+    }
+
+    /// Same as `lenient_block_number` but deserializes `null` as the default block tag.
+    pub fn lenient_block_number_or_default<'de, D>(
+        deserializer: D,
+    ) -> Result<BlockNumberOrTag, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        lenient_block_number_or_tag::opt::deserialize(deserializer).map(Option::unwrap_or_default)
     }
 }
 

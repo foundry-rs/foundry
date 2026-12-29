@@ -85,11 +85,7 @@ pub enum SparseOutputFilter<'a> {
 
 impl<'a> SparseOutputFilter<'a> {
     pub fn new(filter: Option<&'a dyn FileFilter>) -> Self {
-        if let Some(f) = filter {
-            SparseOutputFilter::Custom(f)
-        } else {
-            SparseOutputFilter::Optimized
-        }
+        filter.map_or(SparseOutputFilter::Optimized, SparseOutputFilter::Custom)
     }
 
     /// While solc needs all the files to compile the actual _dirty_ files, we can tell solc to
@@ -120,7 +116,7 @@ impl<'a> SparseOutputFilter<'a> {
                 // Collect compilation dependencies for sources needing compilation.
                 let mut required_sources = vec![file.clone()];
                 if let Some(data) = graph.get_parsed_source(file) {
-                    let imports = graph.imports(file).into_iter().filter_map(|import| {
+                    let imports = graph.imported_files(file).filter_map(|import| {
                         graph.get_parsed_source(import).map(|data| (import, data))
                     });
                     for import in data.compilation_dependencies(imports) {

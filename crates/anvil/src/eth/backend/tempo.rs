@@ -322,11 +322,11 @@ fn initialize_tempo_genesis(
     };
     mint(&genesis.accounts)?;
 
-    // Each test account authorizes its own secp256k1 key.
+    // Each test account authorizes its own secp256k1 key, which Tempo rejects from T16.
     let mut keychain = AccountKeychain::new();
     for &account in &genesis.accounts {
         let slot = keychain.keys[account][account].base_slot();
-        if genesis.allocates_storage(ACCOUNT_KEYCHAIN_ADDRESS, slot) {
+        if StorageCtx.spec().is_t16() || genesis.allocates_storage(ACCOUNT_KEYCHAIN_ADDRESS, slot) {
             continue;
         }
         // Seed tx_origin so ensure_admin_caller passes on T2+ (requires

@@ -770,3 +770,27 @@ async fn mktx_tempo_access_key_uses_alloy_wallet(cmd: _) {
         address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
     );
 }
+
+#[casttest]
+async fn batch_mktx_json_envelope(cmd: _) {
+    let (_api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    cmd.args([
+        "--json",
+        "batch-mktx",
+        "--call",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--rpc-url",
+        &handle.http_endpoint(),
+    ])
+    .assert_json_stdout(str![[r#"
+{
+  "schema_version": 1,
+  "success": true,
+  "data": "0x[..]",
+  "errors": [],
+  "warnings": []
+}
+"#]]);
+}

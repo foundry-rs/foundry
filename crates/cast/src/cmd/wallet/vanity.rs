@@ -1,18 +1,26 @@
-use alloy_primitives::{Address, hex};
+use alloy_primitives::{Address, hex, keccak256_uncached};
 use alloy_signer_local::PrivateKeySigner;
 use clap::Parser;
 use eyre::{Result, WrapErr};
 use foundry_cli::json::print_json_success;
 use foundry_common::{fs::write_sensitive_json_file, sh_println, shell};
+use k256::{
+    AffinePoint, ProjectivePoint, Scalar,
+    elliptic_curve::{BatchNormalize, sec1::ToEncodedPoint},
+};
 use rayon::iter::{self, ParallelIterator};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
+    iter::successors,
     path::{Path, PathBuf},
     time::Instant,
 };
+
+/// Number of consecutive private keys tried from each random one.
+const KEYS_PER_START: usize = 1024;
 
 /// CLI arguments for `cast wallet vanity`.
 #[derive(Clone, Debug, Parser)]
@@ -136,12 +144,29 @@ fn save_wallet_to_file(wallet: &PrivateKeySigner, path: &Path) -> Result<()> {
 
 /// Generates random wallets in parallel until `matcher` matches the wallet address, or the
 /// contract address it creates at `nonce` when one is given.
+///
+/// Adding the generator to a public key gives the one of the next private key, which is much
+/// cheaper than deriving it. So each random key is only the start of [`KEYS_PER_START`] tries.
 fn find_vanity(matcher: &Matcher, nonce: Option<u64>) -> PrivateKeySigner {
     iter::repeat(())
-        .map(|()| PrivateKeySigner::random())
-        .find_any(|wallet| {
-            let address = wallet.address();
-            matcher.is_match(&nonce.map_or(address, |nonce| address.create(nonce)))
+        .find_map_any(|()| {
+            let start = PrivateKeySigner::random();
+            let public_key = ProjectivePoint::from(*start.credential().verifying_key().as_affine());
+            let public_keys =
+                successors(Some(public_key), |key| Some(*key + AffinePoint::GENERATOR))
+                    .take(KEYS_PER_START)
+                    .collect::<Vec<_>>();
+            let index = ProjectivePoint::batch_normalize(public_keys.as_slice()).iter().position(
+                |public_key| {
+                    let public_key = public_key.to_encoded_point(false);
+                    // Keys do not repeat, so caching their hashes would only cost time.
+                    let hash = keccak256_uncached(&public_key.as_bytes()[1..]);
+                    let address = Address::from_word(hash);
+                    matcher.is_match(&nonce.map_or(address, |nonce| address.create(nonce)))
+                },
+            )?;
+            let private_key = **start.as_nonzero_scalar() + Scalar::from(index as u64);
+            PrivateKeySigner::from_field_bytes(&private_key.to_bytes()).ok()
         })
         .expect("infinite iterator")
 }
@@ -271,6 +296,16 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         save_wallet_to_file(&PrivateKeySigner::random(), &path).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn finds_keys_of_matching_addresses() {
+        let matcher = Matcher {
+            left: Some(parse_pattern("ab", true).unwrap()),
+            right: Some(parse_pattern("c", false).unwrap()),
+        };
+        assert!(matcher.is_match(&find_vanity(&matcher, None).address()));
+        assert!(matcher.is_match(&find_vanity(&matcher, Some(7)).address().create(7)));
     }
 
     #[test]

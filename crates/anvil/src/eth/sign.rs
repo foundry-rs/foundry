@@ -1,9 +1,9 @@
 use crate::eth::error::BlockchainError;
-use alloy_consensus::SignableTransaction;
+use alloy_consensus::{SignableTransaction, crypto::secp256k1::sign_message};
 use alloy_dyn_abi::TypedData;
-use alloy_network::{Network, TxSignerSync};
+use alloy_network::Network;
 use alloy_primitives::{Address, B256, Signature, map::AddressHashMap};
-use alloy_signer::Signer as AlloySigner;
+use alloy_signer::{Error as SignerError, Signer as AlloySigner};
 use alloy_signer_local::PrivateKeySigner;
 use foundry_primitives::{FoundryTxEnvelope, FoundryTypedTx};
 
@@ -107,35 +107,37 @@ impl Signer<foundry_primitives::FoundryNetwork> for DevSigner {
         sender: &Address,
         tx: FoundryTypedTx,
     ) -> Result<FoundryTxEnvelope, BlockchainError> {
-        let mut signer =
-            self.accounts.get(sender).ok_or(BlockchainError::NoSignerAvailable)?.clone();
-        // The transaction is authoritative for its chain ID. Developer wallets are created with
-        // the node's initial chain ID, which can later change through a reset or
-        // `anvil_setChainId`.
-        signer.set_chain_id(None);
+        let signer = self.accounts.get(sender).ok_or(BlockchainError::NoSignerAvailable)?;
+        // `sign_message` uses libsecp256k1, which signs faster than the wallet itself. It also
+        // ignores the wallet's chain ID: the transaction is authoritative for its chain ID, and
+        // developer wallets are created with the node's initial one, which can later change through
+        // a reset or `anvil_setChainId`.
+        let sign = |tx: &dyn SignableTransaction<Signature>| {
+            sign_message(signer.to_bytes(), tx.signature_hash()).map_err(SignerError::other)
+        };
         let envelope = match tx {
-            FoundryTypedTx::Legacy(mut t) => {
-                let sig = signer.sign_transaction_sync(&mut t)?;
+            FoundryTypedTx::Legacy(t) => {
+                let sig = sign(&t)?;
                 FoundryTxEnvelope::Legacy(t.into_signed(sig))
             }
-            FoundryTypedTx::Eip2930(mut t) => {
-                let sig = signer.sign_transaction_sync(&mut t)?;
+            FoundryTypedTx::Eip2930(t) => {
+                let sig = sign(&t)?;
                 FoundryTxEnvelope::Eip2930(t.into_signed(sig))
             }
-            FoundryTypedTx::Celo(mut t) => {
-                let sig = signer.sign_transaction_sync(&mut t)?;
+            FoundryTypedTx::Celo(t) => {
+                let sig = sign(&t)?;
                 FoundryTxEnvelope::Celo(t.into_signed(sig))
             }
-            FoundryTypedTx::Eip1559(mut t) => {
-                let sig = signer.sign_transaction_sync(&mut t)?;
+            FoundryTypedTx::Eip1559(t) => {
+                let sig = sign(&t)?;
                 FoundryTxEnvelope::Eip1559(t.into_signed(sig))
             }
-            FoundryTypedTx::Eip7702(mut t) => {
-                let sig = signer.sign_transaction_sync(&mut t)?;
+            FoundryTypedTx::Eip7702(t) => {
+                let sig = sign(&t)?;
                 FoundryTxEnvelope::Eip7702(t.into_signed(sig))
             }
-            FoundryTypedTx::Eip4844(mut t) => {
-                let sig = signer.sign_transaction_sync(&mut t)?;
+            FoundryTypedTx::Eip4844(t) => {
+                let sig = sign(&t)?;
                 FoundryTxEnvelope::Eip4844(t.into_signed(sig))
             }
             #[cfg(any(feature = "base", feature = "optimism"))]
@@ -150,8 +152,8 @@ impl Signer<foundry_primitives::FoundryNetwork> for DevSigner {
             FoundryTypedTx::Eip8130(_) => {
                 unreachable!("EIP-8130 requires a signed raw transaction envelope")
             }
-            FoundryTypedTx::Tempo(mut t) => {
-                let sig = signer.sign_transaction_sync(&mut t)?;
+            FoundryTypedTx::Tempo(t) => {
+                let sig = sign(&t)?;
                 FoundryTxEnvelope::Tempo(t.into_signed(sig.into()))
             }
         };

@@ -5,7 +5,10 @@ use foundry_cli::utils::{FoundryPathExt, LoadConfig};
 use foundry_common::{errors::convert_solar_errors, fs};
 use foundry_compilers::{compilers::solc::SolcLanguage, solc::SOLC_EXTENSIONS};
 use foundry_config::{
-    Config, filter::expand_globs, find_project_root, fmt::FormatterConfig,
+    Config,
+    filter::{expand_globs, is_ignored_path},
+    find_project_root,
+    fmt::FormatterConfig,
     impl_figment_convert_basic,
 };
 use rayon::prelude::*;
@@ -85,15 +88,11 @@ impl FmtArgs {
             .flat_map(fs::canonicalize_path)
             .collect::<Vec<_>>();
 
-        // Helper to check if a file path is under any of the given directories.
         let is_under_dir = |file_path: &Path, dirs: &[PathBuf]| -> bool {
-            let check_against_dir = |dir: &PathBuf| {
-                file_path.starts_with(dir)
-                    || cwd.join(file_path).starts_with(dir)
-                    || fs::canonicalize_path(file_path).is_ok_and(|p| p.starts_with(dir))
-            };
-
-            dirs.iter().any(check_against_dir)
+            !dirs.is_empty()
+                && (is_ignored_path(file_path, dirs, &cwd)
+                    || fs::canonicalize_path(file_path)
+                        .is_ok_and(|p| dirs.iter().any(|dir| p.starts_with(dir))))
         };
 
         // Directory walks follow symlinks, so only keep discovered files that resolve inside the
@@ -145,10 +144,7 @@ impl FmtArgs {
                         inputs.extend(
                             foundry_compilers::utils::source_files_iter(path, SOLC_EXTENSIONS)
                                 .filter(|p| {
-                                    !((!self.nearest
-                                        && (ignored.contains(p)
-                                            || ignored.contains(&cwd.join(p))
-                                            || is_under_dir(p, &ignored)))
+                                    !((!self.nearest && is_under_dir(p, &ignored))
                                         || (exclude_libs && is_under_dir(p, &libs)))
                                 })
                                 .filter(|p| is_contained(p, &dir, !default_paths)),

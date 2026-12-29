@@ -1546,6 +1546,62 @@ contract SymbolicUnknownBudget {
     assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
 }
 
+// The query is larger than a pipe holds, so writing it blocks until the solver reads it.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_write_to_unresponsive_solver(prj: _, cmd: _) {
+    let bin = prj.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let solver = bin.join("z3");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+exec sleep 30
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.timeout = Some(2);
+        config.symbolic.max_depth = 2_000_000;
+    });
+    prj.add_test(
+        "SymbolicLargeQuery.t.sol",
+        r#"
+contract SymbolicLargeQuery {
+    function checkLargeQuery(uint256 x) public pure {
+        uint256 h = 14695981039346656037;
+        unchecked {
+            for (uint256 i; i < 3000; ++i) h = (h ^ x) * 1099511628211;
+        }
+        assert(h != 1);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // The default command keeps one solver process for all queries, any other starts one for each.
+    for command in ["z3 -in -smt2", "z3 -smt2 -in"] {
+        let started = Instant::now();
+        cmd.forge_fuse().env("PATH", &path);
+        cmd.args(["test", "--symbolic", "--symbolic-solver-command", command])
+            .assert_failure()
+            .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Timeout): solver returned unknown] checkLargeQuery(uint256) ([..])
+...
+"#]]);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(15), "`{command}` ignored its timeout: {elapsed:?}");
+    }
+}
+
 // A path the solver leaves undecided makes the run incomplete for that reason, even when every
 // path it did decide reverts, or when it is the only path that skips. The solver answers
 // `unknown`, and the product of two 120-bit primes leaves the local witness search nothing to
@@ -1620,5 +1676,547 @@ contract SymbolicUnknownNotRevertAll is Test {
     assert_eq!(
         control["reason"], "incomplete symbolic execution (RevertAll): all symbolic paths reverted",
         "{control}"
+    );
+}
+
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_persistent_solver_sessions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPersistentSession.t.sol",
+        r#"
+contract SymbolicPersistentSession {
+    // Three nonlinear semiprime branches so local fallback cannot decide them and every run issues
+    // multiple SMT queries.
+    function checkMultiQuery(uint256 a, uint256 b, uint8 mode) public pure {
+        if (mode == 0) {
+            if (
+                a > 1 && b > 1
+                    && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
+            ) {
+                assert(false);
+            }
+        } else if (mode == 1) {
+            if (
+                a > 1 && b > 1
+                    && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e603
+            ) {
+                assert(false);
+            }
+        } else {
+            if (
+                a > 1 && b > 1
+                    && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e607
+            ) {
+                assert(false);
+            }
+        }
+    }
+}
+"#,
+    );
+    prj.update_config(|config| {
+        config.symbolic.integer_encoding = foundry_config::SymbolicIntegerEncoding::Off;
+    });
+    cmd.arg("build").assert_success();
+
+    let base_path = std::env::var("PATH").unwrap();
+
+    // 1. Bitwuzla >= 0.10.0 reuses one persistent process across `(reset)` with quoted echo output.
+    let bin_v10 = prj.root().join("bin-v10");
+    std::fs::create_dir(&bin_v10).unwrap();
+    let v10_pids = prj.root().join("bitwuzla-v10.pids");
+    let bitwuzla_v10 = bin_v10.join("bitwuzla");
+    std::fs::write(
+        &bitwuzla_v10,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.10.0\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+while IFS= read -r line; do
+    case "$line" in
+        "(check-sat)") printf 'unsat\n' ;;
+        "(echo \"foundry-query-complete\")") printf '"foundry-query-complete"\n' ;;
+    esac
+done
+"#,
+            v10_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bitwuzla_v10, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_v10.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver",
+            "bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
+    let pids = std::fs::read_to_string(&v10_pids).unwrap();
+    assert_eq!(
+        pids.lines().count(),
+        1,
+        "expected bitwuzla >= 0.10.0 to reuse one persistent session across {smt_queries} queries, got:\n{pids}"
+    );
+
+    // 2. Bitwuzla < 0.10.0 stays one-shot per query to avoid the upstream `(reset)` UAF.
+    let bin_v09 = prj.root().join("bin-v09");
+    std::fs::create_dir(&bin_v09).unwrap();
+    let v09_pids = prj.root().join("bitwuzla-v09.pids");
+    let bitwuzla_v09 = bin_v09.join("bitwuzla");
+    std::fs::write(
+        &bitwuzla_v09,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.9.1\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+cat >/dev/null
+printf 'unsat\n'
+"#,
+            v09_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bitwuzla_v09, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_v09.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver",
+            "bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
+    let pids = std::fs::read_to_string(&v09_pids).unwrap();
+    assert_eq!(
+        pids.lines().count() as u64,
+        smt_queries,
+        "expected bitwuzla 0.9.1 to spawn one process per query, got:\n{pids}"
+    );
+
+    // 3. Portfolio mode reuses persistent sessions for both z3 and bitwuzla >= 0.10.0.
+    let bin_port = prj.root().join("bin-port");
+    std::fs::create_dir(&bin_port).unwrap();
+    let port_z3_pids = prj.root().join("port-z3.pids");
+    let port_bz_pids = prj.root().join("port-bz.pids");
+    let mock_z3 = bin_port.join("z3");
+    std::fs::write(
+        &mock_z3,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'Z3 version 4.13.0\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+while IFS= read -r line; do
+    case "$line" in
+        "(check-sat)") printf 'unsat\n' ;;
+        "(echo \"foundry-query-complete\")") printf 'foundry-query-complete\n' ;;
+    esac
+done
+"#,
+            port_z3_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_z3, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mock_bz = bin_port.join("bitwuzla");
+    std::fs::write(
+        &mock_bz,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.11.0\n'
+    exit 0
+fi
+printf '%s\n' "$$" >> '{}'
+while IFS= read -r line; do
+    case "$line" in
+        "(check-sat)") printf 'unsat\n' ;;
+        "(echo \"foundry-query-complete\")") printf '"foundry-query-complete"\n' ;;
+    esac
+done
+"#,
+            port_bz_pids.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_bz, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_port.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver-portfolio",
+            "z3,bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
+    let z3_pids = std::fs::read_to_string(&port_z3_pids).unwrap();
+    let bz_pids = std::fs::read_to_string(&port_bz_pids).unwrap();
+    assert_eq!(
+        z3_pids.lines().count(),
+        1,
+        "expected z3 portfolio session reuse across {smt_queries} queries, got:\n{z3_pids}"
+    );
+    assert_eq!(
+        bz_pids.lines().count(),
+        1,
+        "expected bitwuzla portfolio session reuse across {smt_queries} queries, got:\n{bz_pids}"
+    );
+
+    // 4. A crashed persistent session falls back to a one-shot process cleanly.
+    let bin_crash = prj.root().join("bin-crash");
+    std::fs::create_dir(&bin_crash).unwrap();
+    let mock_crash = bin_crash.join("bitwuzla");
+    std::fs::write(
+        &mock_crash,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '0.10.0\n'
+    exit 0
+fi
+IFS= read -r first_line || exit 1
+if [ "$first_line" = "(reset)" ]; then
+    exit 1
+fi
+cat >/dev/null
+printf 'unsat\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_crash, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_crash.display()));
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--symbolic-solver",
+            "bitwuzla",
+            "--match-contract",
+            "SymbolicPersistentSession",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+}
+
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_portfolio_first_unsat_opt_in_and_crosscheck(prj: _, cmd: _) {
+    let write_script = |name: &str, body: &str| {
+        let path = prj.root().join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    prj.add_test(
+        "SymbolicPortfolioUnsat.t.sol",
+        r#"
+contract SymbolicPortfolioUnsat {
+    function checkHardProduct(uint128 a, uint128 b) public pure {
+        unchecked {
+            assert(uint256(a) * uint256(b) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601);
+        }
+    }
+
+    function checkSatProduct(uint128 a, uint128 b) public pure {
+        unchecked {
+            // 0x100000003 * 0x100000005 = 0x1000000080000000f
+            assert(a <= 1 || b <= 1 || uint256(a) * uint256(b) != 0x1000000080000000f);
+        }
+    }
+
+    function checkMultiQueryPromotion(uint128 a, uint128 b, uint8 mode) public pure {
+        unchecked {
+            if (mode == 0) {
+                assert(uint256(a) * uint256(b) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601);
+            } else if (mode == 1) {
+                assert(uint256(a) * uint256(b) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e603);
+            } else if (mode == 2) {
+                assert(uint256(a) * uint256(b) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e607);
+            } else if (mode == 3) {
+                assert(uint256(a) * uint256(b) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e609);
+            } else {
+                assert(uint256(a) * uint256(b) != 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e60b);
+            }
+        }
+    }
+}
+"#,
+    );
+
+    let fast_unsat = write_script(
+        "fast-unsat.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\ncat >/dev/null\nprintf 'unsat\\n'\n",
+    );
+    let valid_sat = write_script(
+        "valid-sat.sh",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+q=$(cat)
+if printf '%s' "$q" | grep -q '(get-model)'; then
+    vars=$(printf '%s\n' "$q" | sed -n 's/^(declare-fun \([^ ]*\) () (_ BitVec 256))$/\1/p')
+    v1=$(printf '%s\n' "$vars" | sed -n '1p')
+    v2=$(printf '%s\n' "$vars" | sed -n '2p')
+    printf 'sat\n(\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000003)\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000005)\n)\n' "$v1" "$v2"
+else
+    printf 'sat\n'
+fi
+"#,
+    );
+
+    // 1. Default (`solver_portfolio_first_unsat = false`): a fast `unsat` still launches the
+    // staged second solver so a valid `sat` counterexample overrides a wrong `unsat`.
+    prj.update_config(|config| {
+        config.symbolic.solver_portfolio =
+            vec![fast_unsat.display().to_string(), valid_sat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = false;
+        config.symbolic.timeout = Some(5);
+    });
+    let out = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicPortfolioUnsat",
+            "--match-test",
+            "checkSatProduct",
+        ])
+        .assert_failure()
+        .get_output()
+        .clone();
+    let res = json_test_result(&out.stdout, "checkSatProduct(uint128,uint128)");
+    assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
+    assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
+
+    // 2. Opt-in (`solver_portfolio_first_unsat = true`): fast `unsat` wins immediately and never
+    // launches pending staged solvers.
+    let started_marker = prj.root().join("slow-staged.started");
+    let slow_staged = write_script(
+        "slow-staged.sh",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\ntouch \"{}\"\ncat >/dev/null\nsleep 10\nprintf 'unsat\\n'\n",
+            started_marker.display()
+        ),
+    );
+    prj.update_config(|config| {
+        config.symbolic.solver_portfolio =
+            vec![fast_unsat.display().to_string(), slow_staged.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
+        config.symbolic.timeout = Some(2);
+    });
+    cmd.forge_fuse();
+    let out = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-dump-smt",
+            "--json",
+            "--match-contract",
+            "SymbolicPortfolioUnsat",
+            "--match-test",
+            "checkHardProduct",
+        ])
+        .assert_success()
+        .get_output()
+        .clone();
+    let res = json_test_result(&out.stdout, "checkHardProduct(uint128,uint128)");
+    assert_eq!(res["symbolic"]["status"], "pass", "{res}");
+    assert!(res["symbolic"]["solver"]["stats"]["smt_queries"].as_u64() > Some(0), "{res}");
+    assert!(!started_marker.exists(), "staged solver should not start after fast unsat");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unsat in") && stderr.contains("winner"), "{stderr}");
+    assert!(stderr.contains("not-started"), "{stderr}");
+
+    // 3. Opt-in: rescue `unsat` cancels an in-flight stalled leader instead of waiting for timeout.
+    let stalled_leader = write_script(
+        "stalled-leader.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\ncat >/dev/null\nexec sleep 10\n",
+    );
+    prj.update_config(|config| {
+        config.symbolic.solver_portfolio =
+            vec![stalled_leader.display().to_string(), fast_unsat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
+        config.symbolic.timeout = Some(10);
+    });
+    let start = Instant::now();
+    cmd.forge_fuse();
+    let out = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-dump-smt",
+            "--json",
+            "--match-contract",
+            "SymbolicPortfolioUnsat",
+            "--match-test",
+            "checkHardProduct",
+        ])
+        .assert_success()
+        .get_output()
+        .clone();
+    let elapsed = start.elapsed();
+    let res = json_test_result(&out.stdout, "checkHardProduct(uint128,uint128)");
+    assert_eq!(res["symbolic"]["status"], "pass", "{res}");
+    assert!(elapsed < Duration::from_secs(5), "rescue unsat took {elapsed:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cancelled in"), "{stderr}");
+    assert!(stderr.contains("unsat in") && stderr.contains("winner"), "{stderr}");
+
+    // 4. Opt-in: invalid `sat` model followed by `unsat` still fails closed.
+    let bad_model = write_script(
+        "bad-model.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nq=$(cat)\nif printf '%s' \"$q\" | grep -q '(get-model)'; then printf 'sat\\n()\\n'; else printf 'sat\\n'; fi\n",
+    );
+    let model_unsat = write_script(
+        "model-unsat.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nq=$(cat)\nif printf '%s' \"$q\" | grep -q '(get-model)'; then printf 'unsat\\n'; else printf 'sat\\n'; fi\n",
+    );
+    prj.update_config(|config| {
+        config.symbolic.solver_portfolio =
+            vec![bad_model.display().to_string(), model_unsat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
+        config.symbolic.timeout = Some(5);
+    });
+    cmd.forge_fuse();
+    let out = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicPortfolioUnsat",
+            "--match-test",
+            "checkHardProduct",
+        ])
+        .assert_failure()
+        .get_output()
+        .clone();
+    let res = json_test_result(&out.stdout, "checkHardProduct(uint128,uint128)");
+    assert_eq!(res["symbolic"]["status"], "incomplete", "{res}");
+    assert_eq!(res["symbolic"]["incomplete"]["kind"], "error", "{res}");
+    assert!(
+        res["symbolic"]["incomplete"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("solver model does not satisfy path constraints")),
+        "{res}"
+    );
+
+    // 5. Opt-in: the leader wins query 1 fast (<100ms, positive speed bonus) and stalls on query 2
+    // so the rescue solver overtakes it after 120ms (zero speed bonus, score 8000). Without
+    // `overtaken` decay the leader's faster query-1 win (>8000) deterministically keeps it in slot
+    // #1 on query 3; with `overtaken` decay its decayed score (<=7700) drops below 8000 so the
+    // rescue solver moves to slot #1 for queries 3..5 and the leader is not launched again.
+    let leader_count = prj.root().join("leader-wins-then-stalls.count");
+    let leader_wins_then_stalls = write_script(
+        "leader-wins-then-stalls.sh",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+printf 'x\n' >> "{count}"
+n=$(wc -l < "{count}" | tr -d ' ')
+cat >/dev/null
+if [ "$n" -gt 1 ]; then
+    exec sleep 10
+fi
+printf 'unsat\n'
+"#,
+            count = leader_count.display()
+        ),
+    );
+    let rescue_count = prj.root().join("rescue-unsat.count");
+    let rescue_unsat = write_script(
+        "rescue-unsat.sh",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+printf 'x\n' >> "{count}"
+n=$(wc -l < "{count}" | tr -d ' ')
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+    sleep 0.12
+fi
+printf 'unsat\n'
+"#,
+            count = rescue_count.display()
+        ),
+    );
+    prj.update_config(|config| {
+        config.symbolic.solver_portfolio =
+            vec![leader_wins_then_stalls.display().to_string(), rescue_unsat.display().to_string()];
+        config.symbolic.solver_portfolio_first_unsat = true;
+        config.symbolic.timeout = Some(10);
+    });
+    cmd.forge_fuse();
+    let out = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicPortfolioUnsat",
+            "--match-test",
+            "checkMultiQueryPromotion",
+        ])
+        .assert_success()
+        .get_output()
+        .clone();
+    let res = json_test_result(&out.stdout, "checkMultiQueryPromotion(uint128,uint128,uint8)");
+    assert_eq!(res["symbolic"]["status"], "pass", "{res}");
+    let smt_queries = res["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert_eq!(smt_queries, 5, "expected 5 SMT queries, got {res}");
+    let launches = std::fs::read_to_string(&leader_count).unwrap().lines().count();
+    assert_eq!(
+        launches, 2,
+        "expected leader to be demoted after 1 overtake despite faster query-1 win, launched {launches} times across {smt_queries} queries"
     );
 }

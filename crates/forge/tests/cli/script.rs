@@ -35,6 +35,7 @@ use foundry_test_utils::{
 use regex::Regex;
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     sync::{
@@ -94,7 +95,8 @@ fn script_non_interactive_help_covers_confirmations(cmd: _) {
     cmd.args(["script", "--help"]).assert_success().stderr_eq(str![""]).stdout_eq(str![[r#"
 ...
       --non-interactive
-          Skips script confirmation prompts, including no-code targets and oversized contracts
+          Skips script confirmation prompts, including no-code targets, oversized contracts and
+          transactions above the chain's transaction gas limit
 ...
 "#]]);
 }
@@ -1268,8 +1270,8 @@ contract InvisibleSubmission is Script {
     for dropped in [false, true] {
         let (api, handle) = spawn(NodeConfig::test()).await;
         api.anvil_set_auto_mine(false).await.unwrap();
-        // The first transaction is returned once, confirming its failed submission, and then
-        // forgotten.
+        // The first transaction is returned once, which confirms its submission if that failed, and
+        // then forgotten.
         let forgotten = Arc::new(AtomicBool::new(true));
         let lookups = Arc::new(AtomicUsize::new(0));
         let rpc =
@@ -1287,7 +1289,8 @@ contract InvisibleSubmission is Script {
                 }
             })
             .await;
-        // The first submission is answered last, so its hash is pending after ten successors.
+        // The first submission is answered last, so its hash is pending after ten successors. It is
+        // not always the first transaction, because Forge sends all of them at once.
         let (rpc, submissions, reached, release) =
             spawn_rpc_proxy_blocking_first_submission(rpc, "eth_sendRawTransaction", true).await;
 
@@ -1352,12 +1355,16 @@ Warning: Some transactions were discarded by the RPC node. Use `--resume` to ret
         // again, and a dropped one is replayed with the identical signed bytes before its
         // successors are waited on.
         if dropped {
-            let first_hash = hashes[0].as_str().unwrap().parse().unwrap();
+            let first_hash = hashes[0].as_str().unwrap().parse::<B256>().unwrap();
             api.anvil_drop_transaction(first_hash).await.unwrap();
             // The node drops the successors too, so they are added back to stay visible but
-            // unmineable.
-            for payload in original.iter().filter(|payload| **payload != original[0]) {
-                let payload = hex::decode(payload[0].as_str().unwrap()).unwrap();
+            // unmineable. One of them can be the held submission, which is sent twice.
+            let successors = original
+                .iter()
+                .map(|payload| hex::decode(payload[0].as_str().unwrap()).unwrap())
+                .filter(|payload| keccak256(payload) != first_hash)
+                .collect::<BTreeSet<_>>();
+            for payload in successors {
                 api.send_raw_transaction(payload.into()).await.unwrap();
             }
             api.anvil_set_auto_mine(true).await.unwrap();
@@ -1984,8 +1991,10 @@ contract StartFresh is Script {
     ];
 
     // Only the first operation is sent.
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args(args);
-    cmd.assert_failure();
+    // The endpoint accepts only one operation, and without `--slow` that can be the second.
+    cmd.arg("--slow").assert_failure();
     assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 1);
     let unfinished = fs::read(&recovery_path).unwrap();
 
@@ -2342,6 +2351,7 @@ contract InvisibleSubmission is Script {
 
     // The second batch fails after the first hash lost visibility, so the guidance must already
     // be on stderr.
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args([
         "--tc",
         "InvisibleSubmission",
@@ -7115,6 +7125,16 @@ Error: --sponsor-url is not supported by forge script; use --tempo.sponsor with 
 "#]]);
 }
 
+#[forgetest]
+fn script_rejects_post_quantum_key(cmd: _) {
+    cmd.args(["script", "script/Counter.s.sol", "--tempo.pq-key", "ml-dsa-65+env://KEY"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: --tempo.pq-key is not supported by forge script; use cast send, or --tempo.owner for a post-quantum owner of a configurable account
+
+"#]]);
+}
+
 #[forgetest_init]
 async fn script_batch_rejects_non_tempo_network(prj: _, cmd: _) {
     let script = prj.add_source(
@@ -8660,6 +8680,7 @@ contract TempoResume is Script {
         .await
         .unwrap();
 
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args([
         "--tc",
         "TempoResume",
@@ -8775,6 +8796,7 @@ contract TempoRejected is Script {
         "tempo",
     ];
 
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args(args).assert_failure().stderr_eq(str![[r#"
 Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
 Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
@@ -9091,6 +9113,7 @@ async fn tempo_script_resume_continues_after_signed_lane_nonce(prj: _, cmd: _) {
         "42",
     ];
 
+    cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args(args).args(["--rpc-url", &failing]);
     cmd.assert_failure();
     assert_eq!(
@@ -9815,6 +9838,134 @@ async fn tempo_script_caps_gas_margin_on_unscheduled_chain(prj: _, cmd: _) {
     assert_eq!(gas(&tx["gas"]), TEMPO_TX_GAS_LIMIT_CAP);
 }
 
+// A deployment above Tempo's transaction gas limit is reported before any transaction is sent,
+// instead of being rejected by the node after the deployments before it.
+#[forgetest_init]
+async fn tempo_script_reports_deployment_above_gas_cap(prj: _, cmd: _) {
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+
+contract Small {}
+
+contract Big {
+    uint256[] values;
+
+    constructor() {
+        for (uint256 i = 1; i <= 130; i++) {
+            values.push(i);
+        }
+    }
+}
+
+contract Deploy is Script {
+    function run() external {
+        vm.startBroadcast();
+        new Small();
+        new Big();
+        new Small();
+    }
+}
+"#,
+    );
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_gas_limit(Some(500_000_000))).await;
+    let sender = handle.dev_wallets().next().unwrap().address();
+    let rpc = handle.http_endpoint();
+    let args = [
+        "script",
+        "script/Deploy.s.sol:Deploy",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    ];
+
+    cmd.args(args).assert_success().stderr_eq(str![[r#"
+Warning: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
+
+"#]]);
+
+    cmd.forge_fuse().args(args).arg("--broadcast").assert_failure().stderr_eq(str![[r#"
+Warning: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
+Error: transaction above the chain's transaction gas limit requires confirmation; pass --non-interactive to continue without confirmation
+
+"#]]);
+    assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::ZERO);
+}
+
+// Ethereum's transaction gas limit is only known on chains with a hardfork schedule. Anvil lifts
+// it, so `--non-interactive` still lets a script rehearse there.
+#[forgetest_init]
+async fn script_reports_call_above_gas_cap_on_scheduled_chain(prj: _, cmd: _) {
+    prj.add_script(
+        "Burn.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+
+contract Burner {
+    uint256 burned;
+
+    function burn(uint256 amount) external {
+        uint256 start = gasleft();
+        burned += amount;
+        while (start - gasleft() < amount) {}
+    }
+}
+
+contract Burn is Script {
+    function run() external {
+        vm.startBroadcast();
+        Burner burner = new Burner();
+        burner.burn(17_000_000);
+    }
+}
+"#,
+    );
+    let (mainnet_api, mainnet) = spawn(NodeConfig::test().with_chain_id(Some(1u64))).await;
+    let (local_api, local) = spawn(NodeConfig::test()).await;
+    let sender = mainnet.dev_wallets().next().unwrap().address();
+    let args = |rpc: String| {
+        [
+            "script".to_string(),
+            "script/Burn.s.sol:Burn".to_string(),
+            "--rpc-url".to_string(),
+            rpc,
+            "--private-key".to_string(),
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".to_string(),
+            "--broadcast".to_string(),
+        ]
+    };
+
+    cmd.args(args(mainnet.http_endpoint())).assert_failure().stderr_eq(str![[r#"
+Warning: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
+Error: transaction above the chain's transaction gas limit requires confirmation; pass --non-interactive to continue without confirmation
+
+"#]]);
+    assert_eq!(mainnet_api.transaction_count(sender, None).await.unwrap(), U256::ZERO);
+
+    cmd.forge_fuse()
+        .args(args(mainnet.http_endpoint()))
+        .arg("--non-interactive")
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
+
+Deployed contracts (chain 1):
+  Burner  0x5FbDB2315678afecb367f032d93F642f64180aa3
+
+"#]]);
+    assert_eq!(mainnet_api.transaction_count(sender, None).await.unwrap(), U256::from(2));
+
+    cmd.forge_fuse().args(args(local.http_endpoint())).assert_success().stderr_eq(str![[r#"
+
+Deployed contracts (chain 31337):
+  Burner  0x5FbDB2315678afecb367f032d93F642f64180aa3
+
+"#]]);
+    assert_eq!(local_api.transaction_count(sender, None).await.unwrap(), U256::from(2));
+}
+
 // Regression test for https://github.com/foundry-rs/foundry/issues/15207: the broadcast simulation
 // must observe an `anvil_setBalance` done via `vm.rpc` earlier in the same script.
 #[forgetest_init]
@@ -10122,16 +10273,22 @@ contract HandoffResume is Script {
         .await
         .expect("a submitted transaction was not mined");
     }
-    // Mining does not guarantee Forge has finished checkpointing the second submission.
+    // Mining does not guarantee Forge has finished checkpointing the second submission. It can be
+    // either transaction, because Forge sends both at once.
     let (recovery, planned) = tokio::time::timeout(Duration::from_secs(30), async {
         let second_hash = serde_json::to_value(hashes[1]).unwrap();
+        let has_second_hash = |sequence: &Value| {
+            sequence["transactions"]
+                .as_array()
+                .is_some_and(|transactions| transactions.iter().any(|tx| tx["hash"] == second_hash))
+        };
         loop {
             if let Ok(recovery) =
                 foundry_common::fs::read_json_file::<Value>(&prj.root().join(snapshot))
-                && recovery["data"]["sequence"]["transactions"][1]["hash"] == second_hash
+                && has_second_hash(&recovery["data"]["sequence"])
                 && let Ok(planned) =
                     foundry_common::fs::read_json_file::<Value>(&prj.root().join(broadcast))
-                && planned["transactions"][1]["hash"] == second_hash
+                && has_second_hash(&planned)
                 && !prj.root().join(snapshot).with_extension("pending").exists()
             {
                 break (recovery, planned);
@@ -10663,6 +10820,53 @@ async fn script_broadcast_simulates_chain_hardfork_ahead_of_evm_version(prj: _, 
 ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
 ...
 "#]]);
+}
+
+// Under EIP-8037 a transaction gets at most 2^24 regular gas, the EIP-7825 cap, whatever its gas
+// limit, so a deployment that needs more fails in the simulation instead of on chain. `Burner`
+// reverts unless it gets more.
+#[forgetest_init]
+async fn script_simulation_keeps_regular_gas_cap(prj: _, cmd: _) {
+    prj.add_script(
+        "DeployBurner.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract Burner {
+    constructor() {
+        require(gasleft() > 1 << 24);
+    }
+}
+
+contract DeployBurner is Script {
+    function run() external {
+        vm.broadcast();
+        new Burner();
+    }
+}
+"#,
+    );
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+
+    cmd.args([
+        "script",
+        "DeployBurner",
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--non-interactive",
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+...
+Error: Simulated execution failed.
+
+"#]]);
+    let sender = handle.dev_accounts().next().unwrap();
+    assert_eq!(handle.http_provider().get_transaction_count(sender).await.unwrap(), 0);
 }
 
 // A broadcast lists the contracts it created, named by their `vm.label`, and records the labels in
@@ -11576,6 +11780,8 @@ contract CaOfflineScript is Script {
     let fee_token = foundry_common::tempo::ALPHA_USD_ADDRESS.to_string();
     let [local_owner, offline_owner, other_owner] = [&keys[0], &keys[1], &keys[2]]
         .map(|key| key.parse::<PrivateKeySigner>().unwrap().address());
+    let stranger_key = format!("0x{}", "64".repeat(32));
+    let stranger_owner = format!("private-key://{stranger_key}");
     let broadcast = [
         "--rpc-url",
         rpc.as_str(),
@@ -11590,9 +11796,12 @@ contract CaOfflineScript is Script {
         &config,
         "--private-key",
         &keys[0],
+        "--tempo.owner",
+        &stranger_owner,
     ];
 
-    // One local owner does not reach the threshold, so nothing is sent.
+    // One local owner does not reach the threshold, so nothing is sent, and the key that is not an
+    // owner approves nothing.
     cmd.forge_fuse().arg("script").arg(&script).args(broadcast);
     let stdout = cmd.assert_success().get_output().stdout_lossy();
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), 0);
@@ -11636,10 +11845,11 @@ contract CaOfflineScript is Script {
              2:\n{transactions}\n\nOwners of {account} that have not approved every transaction: \
              {} (weight 1), {} (weight 1)\n\nEach owner signs every digest without hashing it \
              again, with `cast wallet sign --no-hash <DIGEST>` and their wallet options \
-             (`--p256 --private-key <KEY>` for a raw P-256 owner), or with a passkey: a WebAuthn \
-             assertion whose challenge is the digest, saved as JSON with the credential's public \
-             key. Then send the transactions by running the same command with `--resume` instead \
-             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
+             (`--p256 --private-key <KEY>` for a raw P-256 owner, `--key-type <TYPE> --private-key \
+             <KEY>` for a post-quantum owner), or with a passkey: a WebAuthn assertion whose \
+             challenge is the digest, saved as JSON with the credential's public key. Then send \
+             the transactions by running the same command with `--resume` instead of \
+             `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
              owner can also resume with their own key, given with `--tempo.owner`, \
              `--private-key` or a keystore, which approves the transactions directly. Approvals \
              are kept once given, so they can be collected over several runs.\n",
@@ -11679,7 +11889,7 @@ contract CaOfflineScript is Script {
 
     // A signature by a key that is not an owner approves nothing, but the owner's approval given
     // with it is kept.
-    let stranger = sign(&mut cmd, &digests[0], &format!("0x{}", "64".repeat(32)));
+    let stranger = sign(&mut cmd, &digests[0], &stranger_key);
     resume(&mut cmd, &[&approvals[0], &stranger]);
     cmd.assert_failure().stderr_eq(format!(
         "...\nError: --tempo.owner-signature 2 is not an owner's approval of any transaction \
@@ -12705,13 +12915,16 @@ contract SimpleScript {
     function run() external {
         vm.startBroadcast();
         (bool success, ) = address(0).call("");
-        success;
+        (bool sent,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}("");
+        (bool sentWithData,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}(hex"01");
+        require(success && sent && sentWithData);
     }
 }
    "#,
     );
     let (_api, handle) = spawn(NodeConfig::test()).await;
 
+    // Both transfers succeed locally. Only the one without calldata fits in 21,000 gas.
     cmd.args([
         "script",
         "SimpleScript",
@@ -12719,13 +12932,23 @@ contract SimpleScript {
         &handle.http_endpoint(),
         "--sender",
         "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        "--skip-simulation",
+        "--hardfork",
+        "prague",
         "--json",
     ])
-    .assert_success()
+    .assert_failure()
     .stdout_eq(
         str![[r#"
 {"success":true,"...":"{...}"}
+{"success":false,"errors":[{"code":"script.error","message":"[..]transaction validation error: call [GAS_COST] exceeds the [GAS_LIMIT]","...":"{...}"}],"...":"{...}"}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    cmd.arg("--skip-simulation").assert_success().stdout_eq(
+        str![[r#"
+{"success":true,"broadcastable_transactions":[{"value":"0x0","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x01","...":"{...}"}],"...":"{...}"}
 {"status":"success","transactions":"[..]/broadcast/Foo.sol/31337/dry-run/run-latest.json","sensitive":"[..]/cache/Foo.sol/31337/dry-run/run-latest.json"}
 
 "#]]
@@ -12975,10 +13198,7 @@ async fn script_json_rpc_failure_codes_fork(prj: _, cmd: _) {
     let anvil = handle.http_endpoint();
 
     // A port that refuses connections.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let closed = "http://127.0.0.1:1";
     // An endpoint that answers `method` with a JSON-RPC error and forwards the rest to anvil.
     let failing = async |method, message| {
         rpc::spawn_rpc_proxy_method_error(anvil.clone(), method, -32000, message).await
@@ -12986,11 +13206,11 @@ async fn script_json_rpc_failure_codes_fork(prj: _, cmd: _) {
     // The fork cheatcode in `CatchesForkFailure` connects to `FORK_URL`.
     let mut script = |target: &str, args: &[&str]| {
         cmd.forge_fuse().args(["script", target, "--json"]).args(args);
-        cmd.env("FORK_URL", &closed);
+        cmd.env("FORK_URL", closed);
         cmd.assert_failure()
     };
 
-    script("Succeeds", &["--fork-url", &closed]).stdout_eq(
+    script("Succeeds", &["--fork-url", closed]).stdout_eq(
         str![[r#"
 {"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.transport","message":"{...}","details":{}}],"warnings":[]}
 

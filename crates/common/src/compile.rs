@@ -9,10 +9,7 @@ use crate::{
     term::SpinnerReporter,
 };
 use alloy_json_abi::JsonAbi;
-use comfy_table::{
-    Cell, Color, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Color, Table};
 use evm2::{
     SpecId,
     constants::{
@@ -804,12 +801,7 @@ impl SizeReport {
     }
 
     fn format_table_output(&self) -> Table {
-        let mut table = Table::new();
-        if shell::is_markdown() {
-            table.load_style(ASCII_MARKDOWN);
-        } else {
-            table.load_style(ASCII_FULL.with_rounded_corners());
-        }
+        let mut table = shell::table();
 
         table.set_header(vec![
             Cell::new("Contract"),
@@ -932,23 +924,6 @@ pub struct ContractInfo {
     pub is_dev_contract: bool,
 }
 
-/// Compiles target file path.
-///
-/// If `quiet` is set, the compilation reporter's progress/status output is suppressed.
-/// (When not suppressed, that output is emitted to stderr; see `with_compilation_reporter`.)
-///
-/// **Note:** this expects the `target_path` to be absolute
-pub fn compile_target<C: Compiler<CompilerContract = Contract>>(
-    target_path: &Path,
-    project: &Project<C>,
-    quiet: bool,
-) -> Result<ProjectCompileOutput<C>>
-where
-    DynamicTestLinkingPreprocessor: Preprocessor<C>,
-{
-    ProjectCompiler::new().quiet(quiet).files([target_path.into()]).compile(project)
-}
-
 /// Compiles the project requesting only ABI output.
 pub fn compile_abi_project<C: Compiler<CompilerContract = Contract>>(
     project: &mut Project<C>,
@@ -1012,17 +987,20 @@ pub fn compile_target_abi(
 
 /// Returns whether dynamic test linking leaves the target's bytecode native.
 ///
-/// Dynamic test linking rewrites test sources (script sources keep native bytecode references),
-/// and a contract embeds the code of the sources it imports, so the target and all of its imports
-/// must be outside the test directory. Returns `false` when the target's imports cannot be
-/// resolved.
+/// Dynamic test linking rewrites test sources, and a contract embeds the code of the sources it
+/// imports. It also keeps cached test and script artifacts when an imported source changes only
+/// its implementation, which leaves their metadata hash stale. So the target and all of its
+/// imports must be outside the test and script directories. Returns `false` when the target's
+/// imports cannot be resolved.
 pub fn dynamic_test_linking_keeps_native(project: &Project, target_path: &Path) -> bool {
     Source::read_all([target_path.to_path_buf()])
         .ok()
         .and_then(|sources| {
             Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).ok()
         })
-        .is_some_and(|graph| !graph.nodes.iter().any(|node| project.paths.is_test(node.path())))
+        .is_some_and(|graph| {
+            !graph.nodes.iter().any(|node| project.paths.is_test_or_script(node.path()))
+        })
 }
 
 /// Creates a [Project] from an Etherscan source.
@@ -1085,6 +1063,7 @@ pub fn etherscan_project(metadata: &Metadata, target_path: &Path) -> Result<Proj
         })
         .artifacts(artifacts)
         .paths(paths)
+        .solc_jobs(rayon::current_num_threads())
         .ephemeral()
         .no_artifacts()
         .build(compiler)?)

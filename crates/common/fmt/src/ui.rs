@@ -1157,8 +1157,15 @@ where
             Some(alloy_network::TransactionResponse::block_number(transaction).pretty())
         }
         "from" => Some(alloy_network::TransactionResponse::from(transaction).pretty()),
-        "gas" => Some(TxTrait::gas_limit(transaction).pretty()),
-        "gasPrice" | "gas_price" => Some(rpc_gas_price(transaction).pretty()),
+        "gas" | "gasLimit" | "gas_limit" => Some(TxTrait::gas_limit(transaction).pretty()),
+        // The node can omit the price paid while the transaction is pending. `gasPrice` is then
+        // the fee cap, as in geth, and `effectiveGasPrice` is empty, as in its table row.
+        "gasPrice" | "gas_price" => Some(
+            rpc_gas_price(transaction)
+                .unwrap_or_else(|| U256::from(TxTrait::max_fee_per_gas(transaction)))
+                .pretty(),
+        ),
+        "effectiveGasPrice" | "effective_gas_price" => Some(rpc_gas_price(transaction).pretty()),
         "hash" => Some(alloy_network::TransactionResponse::tx_hash(transaction).pretty()),
         "input" => Some(TxTrait::input(transaction).pretty()),
         "nonce" => Some(TxTrait::nonce(transaction).to_string()),
@@ -1175,12 +1182,11 @@ where
 }
 
 /// Returns the `gasPrice` of a transaction response: the price paid once the transaction is
-/// included, or its fee cap while it is pending, as in geth.
-fn rpc_gas_price<T: Serialize + TxTrait>(transaction: &T) -> U256 {
+/// included.
+fn rpc_gas_price<T: Serialize>(transaction: &T) -> Option<U256> {
     serde_json::to_value(transaction)
         .ok()
         .and_then(|tx| serde_json::from_value(tx.get("gasPrice")?.clone()).ok())
-        .unwrap_or_else(|| U256::from(TxTrait::max_fee_per_gas(transaction)))
 }
 
 pub fn get_pretty_block_attr<N>(block: &N::BlockResponse, attr: &str) -> Option<String>
@@ -1844,9 +1850,14 @@ yParity              0"
             get_pretty_tx_attr::<Ethereum>(&txs[0], "from")
         );
         assert_eq!(Some("90000".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "gas"));
+        assert_eq!(Some("90000".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "gasLimit"));
         assert_eq!(
             Some("20000000000".to_string()),
             get_pretty_tx_attr::<Ethereum>(&txs[0], "gasPrice")
+        );
+        assert_eq!(
+            Some("20000000000".to_string()),
+            get_pretty_tx_attr::<Ethereum>(&txs[0], "effectiveGasPrice")
         );
         assert_eq!(
             Some("0xc3c5f700243de37ae986082fd2af88d2a7c2752a0c0f7b9d6ac47c729d45e067".to_string()),
@@ -1878,9 +1889,11 @@ yParity              0"
         let mut tx: Transaction = serde_json::from_str(tx).unwrap();
         assert_eq!(Some("103581794".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
 
-        // A pending dynamic-fee transaction has no price paid yet, so it reports its fee cap.
+        // A pending dynamic-fee transaction has no price paid yet, so `gasPrice` reports its fee
+        // cap and `effectiveGasPrice` is empty.
         tx.effective_gas_price = None;
         assert_eq!(Some("117542223".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
+        assert_eq!(Some(String::new()), get_pretty_tx_attr::<Ethereum>(&tx, "effectiveGasPrice"));
     }
 
     #[test]

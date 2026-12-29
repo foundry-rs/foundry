@@ -2,7 +2,7 @@
 
 use alloy_chains::Chain;
 use alloy_primitives::{
-    Address, B256, Bytes, KECCAK256_EMPTY, U256,
+    Address, B256, Bytes, FixedBytes, KECCAK256_EMPTY, U256,
     map::{AddressHashMap, U256Map},
 };
 use parking_lot::RwLock;
@@ -13,12 +13,13 @@ use serde::{
 use std::io::{BufWriter, Write};
 use std::{
     collections::BTreeSet,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use url::Url;
 #[cfg(feature = "zstd")]
@@ -617,49 +618,93 @@ impl<B: Serialize + Clone> JsonBlockCacheDB<B> {
 
     /// Flushes the DB to a specific file.
     ///
+    /// The cache is written to a temporary file next to `cache_path` and then renamed over it, so
+    /// an interrupted or failed flush keeps the previous cache. If the temporary file cannot be
+    /// created for lack of permission, or cannot be renamed, the cache is overwritten in place.
+    ///
     /// When the `zstd` feature is enabled, the cache is written as zstd-compressed JSON.
     /// Otherwise, plain JSON is written.
     pub fn flush_to(&self, cache_path: &Path) {
-        let path: &Path = cache_path;
-
         trace!(target: "cache", "saving json cache");
 
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = cache_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
 
-        let file = match fs::File::create(path) {
-            Ok(file) => file,
-            Err(e) => return warn!(target: "cache", %e, "Failed to open json cache for writing"),
-        };
+        // Replace the target of a symlinked cache file rather than the link itself.
+        let path = fs::canonicalize(cache_path).unwrap_or_else(|_| cache_path.to_path_buf());
+        remove_stale_temp_files(&path);
+        // The random name keeps concurrent flushes of the same cache apart.
+        let mut tmp_path = path.clone().into_os_string();
+        tmp_path.push(format!(".{:x}.tmp", FixedBytes::<8>::random()));
 
+        let write_in_place = || fs::File::create(&path).and_then(|file| self.write_to(file));
+        let result = match fs::File::create_new(&tmp_path) {
+            // A bind-mounted or locked cache file cannot be replaced, so overwrite it in place.
+            Ok(file) => self
+                .write_to(file)
+                .and_then(|()| fs::rename(&tmp_path, &path).or_else(|_| write_in_place())),
+            // A read-only directory cannot hold the temporary file.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                write_in_place()
+            }
+            Err(e) => Err(e),
+        };
+        // A successful rename already moved the temporary file.
+        let _ = fs::remove_file(&tmp_path);
+        if let Err(e) = result {
+            return warn!(target: "cache", %e, ?path, "Failed to write json cache");
+        }
+
+        trace!(target: "cache", "saved json cache");
+    }
+
+    /// Writes the complete cache to `file`.
+    fn write_to(&self, file: fs::File) -> io::Result<()> {
         #[cfg(feature = "zstd")]
         {
             // Default zstd compression level (3) offers a good balance of speed and ratio.
-            let mut encoder = match Encoder::new(file, 3) {
-                Ok(enc) => enc,
-                Err(e) => return warn!(target: "cache", %e, "Failed to create zstd encoder"),
-            };
-            if let Err(e) = serde_json::to_writer(&mut encoder, &self.data) {
-                return warn!(target: "cache", %e, "Failed to write to zstd json cache");
-            }
-            if let Err(e) = encoder.finish() {
-                return warn!(target: "cache", %e, "Failed to finish zstd compression");
-            }
+            let mut encoder = Encoder::new(file, 3)?;
+            serde_json::to_writer(&mut encoder, &self.data)?;
+            encoder.finish()?;
         }
 
         #[cfg(not(feature = "zstd"))]
         {
             let mut writer = BufWriter::new(file);
-            if let Err(e) = serde_json::to_writer(&mut writer, &self.data) {
-                return warn!(target: "cache", %e, "Failed to write to json cache");
-            }
-            if let Err(e) = writer.flush() {
-                return warn!(target: "cache", %e, "Failed to flush to json cache");
-            }
+            serde_json::to_writer(&mut writer, &self.data)?;
+            writer.flush()?;
         }
 
-        trace!(target: "cache", "saved json cache");
+        Ok(())
+    }
+}
+
+/// Age after which a temporary cache file is a leftover of a killed process.
+///
+/// A flush takes seconds, so this never matches a file that another process still writes.
+const STALE_TEMP_FILE_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Removes old `<file>.<16 hex digits>.tmp` files that killed flushes of `path` left behind.
+fn remove_stale_temp_files(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_temp = entry.file_name().to_str().is_some_and(|file| {
+            file.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('.')?.strip_suffix(".tmp"))
+                .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        let age = || entry.metadata().ok()?.modified().ok()?.elapsed().ok();
+        if is_temp && age().is_some_and(|age| age > STALE_TEMP_FILE_AGE) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -739,6 +784,7 @@ mod tests {
 
     use crate::test_utils::BlockEnv;
     use alloy_primitives::{hex, keccak256};
+    use std::time::SystemTime;
 
     #[test]
     fn hit_counter_sums_every_thread() {
@@ -1043,6 +1089,60 @@ mod tests {
         assert!(loaded.db().accounts.read()[&Address::ZERO].extension.is_empty());
         assert_eq!(loaded.db().accounts.read()[&Address::with_last_byte(1)].extension, extension);
         assert_eq!(loaded.db().block_hashes.read().len(), 1);
+    }
+
+    #[test]
+    fn failed_flush_keeps_previous_cache() {
+        #[derive(Clone, Default)]
+        struct FailingBlockEnv;
+
+        impl Serialize for FailingBlockEnv {
+            fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("interrupted"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+
+        let db = BlockchainDb::new(BlockchainDbMeta::<BlockEnv>::default(), Some(path.clone()));
+        db.accounts().write().insert(Address::ZERO, AccountInfo::default());
+        db.cache().flush();
+
+        // Only an old file with the exact name pattern is a leftover of a killed flush.
+        let old = SystemTime::now() - STALE_TEMP_FILE_AGE * 2;
+        let stale = dir.path().join("cache.json.0123456789abcdef.tmp");
+        let fresh = dir.path().join("cache.json.fedcba9876543210.tmp");
+        let unrelated = dir.path().join("cache.json.tmp");
+        fs::File::create(&stale).unwrap().set_modified(old).unwrap();
+        fs::File::create(&fresh).unwrap();
+        fs::File::create(&unrelated).unwrap().set_modified(old).unwrap();
+
+        // This flush fails after it wrote the start of the JSON object.
+        JsonBlockCacheDB::<FailingBlockEnv>::new(Arc::default(), Some(path.clone())).flush();
+
+        let loaded = JsonBlockCacheDB::<BlockEnv>::load(&path).unwrap();
+        assert_eq!(loaded.db().accounts.read().len(), 1);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(unrelated.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "temporary file was not removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_overwrites_cache_in_read_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        fs::write(&path, "old").unwrap();
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        JsonBlockCacheDB::<BlockEnv>::new(Arc::default(), Some(path.clone())).flush();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        JsonBlockCacheDB::<BlockEnv>::load(&path).unwrap();
     }
 
     #[cfg(not(feature = "zstd"))]

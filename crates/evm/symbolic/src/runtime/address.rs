@@ -48,6 +48,12 @@ impl SymExpr {
         SymBoolExpr::and(cx, conditions)
     }
 
+    /// Returns the condition under which this word and `other` name the same address.
+    pub(crate) fn same_address_condition(&self, cx: &mut SymCx, other: &Self) -> SymBoolExpr {
+        let [left, right] = [self, other].map(|word| word.clone().address_operand(cx));
+        SymBoolExpr::eq(cx, left, right)
+    }
+
     pub(crate) fn symbolic_address_equivalent(&self, alias: &Self) -> bool {
         match (self.as_const(), alias.as_const()) {
             (Some(left), Some(right)) => word_to_address(left) == word_to_address(right),

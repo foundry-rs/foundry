@@ -14,31 +14,38 @@ use alloy_primitives::{
 use alloy_provider::Provider;
 use alloy_signer::Signer;
 use alloy_sol_types::SolCall;
+use configurable_account::ConfigurableAccountOwnerKey;
 use eyre::{Context, Result};
 use foundry_wallets::{RawWalletOpts, TempoWalletSpec, WalletOpts, WalletSigner};
+use pq::PqSigningKey;
 use std::sync::Arc;
 pub use tempo_alloy::contracts::precompiles::{OUSD_ADDRESS, PATH_USD_ADDRESS};
 use tempo_alloy::{
+    TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
         DEFAULT_FEE_TOKEN, IFeeManager, INonce, IStablecoinDEX, ITIP20, ITIPFeeAMM,
         NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     },
+    provider::TempoProviderExt,
 };
 use tempo_primitives::{
     TempoAddressExt,
     transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
 };
 
+mod account_signer;
 mod hardfork;
 mod keystore;
 mod lane;
+pub mod pq;
 mod session;
 mod session_policy;
 #[cfg(test)]
 mod test_utils;
 mod tip20;
 
+pub use account_signer::TempoAccountSigner;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{
@@ -230,15 +237,7 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
             if value.is_empty() {
                 eyre::bail!("env:// {role} requires an environment variable name");
             }
-            let private_key = std::env::var(value).map_err(|err| match err {
-                std::env::VarError::NotPresent => {
-                    eyre::eyre!("environment variable named by env:// is not set")
-                }
-                std::env::VarError::NotUnicode(_) => {
-                    eyre::eyre!("environment variable named by env:// is not valid Unicode")
-                }
-            })?;
-            foundry_wallets::utils::create_private_key_signer(&private_key)
+            foundry_wallets::utils::create_private_key_signer(&signer_env_var(value)?)
         }
         "private-key" => {
             if value.is_empty() {
@@ -294,11 +293,33 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
             } else {
                 "value without a scheme".to_string()
             };
+            let post_quantum = if sponsor { "" } else { "ml-dsa-65://KEY, slh-dsa-128s://KEY, " };
             eyre::bail!(
-                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, or private-key://KEY"
+                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, {post_quantum}or private-key://KEY"
             );
         }
     }
+}
+
+/// Resolves a `--tempo.owner` URI into an owner key: a post-quantum key, or a signer that
+/// [`resolve_tempo_signer`] resolves.
+pub async fn resolve_tempo_owner_key(spec: &str) -> Result<ConfigurableAccountOwnerKey> {
+    if let Some(key) = PqSigningKey::from_uri(spec)? {
+        return Ok(key.into());
+    }
+    resolve_tempo_signer(spec, TempoSignerRole::Owner).await.map(Into::into)
+}
+
+/// Reads the environment variable `name` that a signer URI takes its key from.
+fn signer_env_var(name: &str) -> Result<String> {
+    std::env::var(name).map_err(|err| match err {
+        std::env::VarError::NotPresent => {
+            eyre::eyre!("environment variable named by env:// is not set")
+        }
+        std::env::VarError::NotUnicode(_) => {
+            eyre::eyre!("environment variable named by env:// is not valid Unicode")
+        }
+    })
 }
 
 /// Placeholder rendered by `Debug` impls in place of secret key material.
@@ -758,12 +779,10 @@ pub async fn maybe_signer(
         Some(TempoWalletSpec::AccessKey { root_account, signer }) => {
             Some(TempoAccountsWallet::from_secp256k1(root_account, signer, None))
         }
-        Some(TempoWalletSpec::Store { from }) => {
-            match TempoAccountsWallet::try_from_default_store()? {
-                Some(store) if store.has_account(from)? => Some(store),
-                _ => None,
-            }
-        }
+        Some(TempoWalletSpec::Store { from }) => match try_tempo_accounts_wallet()? {
+            Some(store) if store.has_account(from)? => Some(store),
+            _ => None,
+        },
     };
     let tempo_wallet = match chain_id {
         Some(chain_id) => tempo_wallet.map(|wallet| wallet.with_chain_id(chain_id)),
@@ -808,4 +827,27 @@ where
 {
     eyre::ensure!(!tx.is_tempo_aa(), BROWSER_TEMPO_OPTIONS_ERROR);
     Ok(())
+}
+
+/// Remaining spending limit for `token` and, on T3+, the current period end.
+pub async fn remaining_limit<P: Provider<TempoNetwork>>(
+    provider: &P,
+    root_account: Address,
+    key_address: Address,
+    token: Address,
+    is_t3: bool,
+) -> Result<(U256, Option<u64>)> {
+    if is_t3 {
+        let limit = provider
+            .get_keychain_remaining_limit_with_period(root_account, key_address, token)
+            .await?;
+        Ok((limit.remaining, Some(limit.periodEnd)))
+    } else {
+        let remaining = provider
+            .account_keychain()
+            .getRemainingLimit(root_account, key_address, token)
+            .call()
+            .await?;
+        Ok((remaining, None))
+    }
 }
