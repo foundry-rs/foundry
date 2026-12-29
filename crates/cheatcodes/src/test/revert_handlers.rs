@@ -19,7 +19,7 @@ pub static DUMMY_CALL_OUTPUT: Bytes = Bytes::from_static(&[0u8; 8192]);
 /// Same reasoning as [DUMMY_CALL_OUTPUT], but for creates.
 pub const DUMMY_CREATE_ADDRESS: Address = Address::with_last_byte(1);
 
-/// Common parameters for expected or assumed reverts. Allows for code reuse.
+/// The reverter, reason and matching mode that `handle_revert` checks a revert against.
 struct RevertParameters<'a> {
     reverter: Option<Address>,
     reason: Option<&'a [u8]>,
@@ -161,6 +161,12 @@ pub(crate) fn handle_expect_revert(
         );
     }
 
+    let revert_params = RevertParameters {
+        reverter: expected_revert.reverter,
+        reason: expected_revert.reason.as_deref().map(|reason| &reason[..]),
+        partial_match: expected_revert.partial_match,
+    };
+
     if expected_revert.count == 0 {
         // If no specific reason or reverter is expected, we just check if it reverted
         if expected_revert.reverter.is_none() && expected_revert.reason.is_none() {
@@ -177,7 +183,7 @@ pub(crate) fn handle_expect_revert(
             // We got a revert, but we expected 0 reverts
             // We need to check if this revert matches our expected criteria
             let decoded_revert = decode_revert(retdata.to_vec());
-            let expected_reason = expected_revert.reason.as_deref().map(|reason| &reason[..]);
+            let expected_reason = revert_params.reason;
             let reason_match = expected_reason.map(|reason| decoded_revert == reason);
             let reverter_match = expected_revert
                 .reverter
@@ -232,11 +238,7 @@ pub(crate) fn handle_expect_revert(
 
         handle_revert(
             is_cheatcode,
-            &RevertParameters {
-                reverter: expected_revert.reverter,
-                reason: expected_revert.reason.as_deref().map(|reason| &reason[..]),
-                partial_match: expected_revert.partial_match,
-            },
+            &revert_params,
             status,
             &retdata,
             known_contracts,
