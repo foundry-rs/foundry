@@ -250,6 +250,79 @@ impl Backend<FoundryNetwork> {
         .await
     }
 
+    /// Traces bundles of call requests and returns a trace per call.
+    ///
+    /// Like [`Self::call_many`], each call sees the state changes of the calls before it, and with
+    /// a `transaction_index` the calls run on the state before that transaction of the block.
+    pub async fn debug_trace_call_many(
+        &self,
+        bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
+        opts: GethDebugTracingCallOptions,
+    ) -> Result<Vec<Vec<GethTrace>>, BlockchainError> {
+        if bundles.is_empty() {
+            return Err(BlockchainError::RpcError(RpcError::invalid_params(
+                "bundles are empty.".to_string(),
+            )));
+        }
+        let GethDebugTracingCallOptions { tracing_options, state_overrides, .. } = opts;
+
+        let senders = bundles
+            .iter()
+            .flat_map(|bundle| &bundle.transactions)
+            .map(|request| request.from)
+            .collect::<Vec<_>>();
+        self.prefetch_impersonated_configurable_accounts(senders).await;
+        self.with_database_at_transaction_and_context(
+            block_request,
+            transaction_index,
+            |state, mut block_env, mut monad_context, historical_execution| {
+                let mut cache_db = CacheDB::new(state);
+                let precompile_overrides =
+                    self.call_precompile_overrides(state_overrides.as_ref(), &block_env)?;
+                if let Some(state_overrides) = state_overrides {
+                    apply_state_overrides(state_overrides, &mut cache_db)?;
+                }
+
+                let mut results = Vec::with_capacity(bundles.len());
+                for bundle in bundles {
+                    let Bundle { transactions, block_override } = bundle;
+                    if let Some(block_override) = block_override {
+                        apply_block_overrides(block_override, &mut cache_db, &mut block_env);
+                    }
+
+                    let mut bundle_traces = Vec::with_capacity(transactions.len());
+                    for request in transactions {
+                        let fee_details = FeeDetails::for_call(&request)?;
+                        let (trace, state) = self.trace_call_on_db(
+                            request,
+                            fee_details,
+                            block_env.clone(),
+                            &cache_db,
+                            tracing_options.clone(),
+                            &precompile_overrides,
+                            monad_context.as_mut(),
+                            historical_execution.as_ref(),
+                            true,
+                        )?;
+                        commit_pending(&mut cache_db, &state);
+                        bundle_traces.push(trace);
+                    }
+
+                    results.push(bundle_traces);
+                    block_env.number = block_env.number.saturating_add(U256::ONE);
+                    block_env.timestamp = block_env.timestamp.saturating_add(U256::ONE);
+                    #[cfg(feature = "monad")]
+                    self::monad::advance_block_context(&mut monad_context);
+                }
+
+                Ok(results)
+            },
+        )
+        .await
+    }
+
     /// Simulates the payload by executing the calls in request.
     pub async fn simulate(
         &self,

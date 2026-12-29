@@ -441,6 +441,14 @@ pub enum EthRequest {
         #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingCallOptions,
     ),
 
+    /// `debug_traceCallMany` endpoint
+    #[serde(rename = "debug_traceCallMany")]
+    DebugTraceCallMany(
+        Vec<Bundle<WithOtherFields<TransactionRequest>>>,
+        #[serde(default)] Option<StateContext>,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingCallOptions,
+    ),
+
     /// reth's `debug_codeByHash` endpoint
     #[serde(rename = "debug_codeByHash")]
     DebugCodeByHash(B256, #[serde(default)] Option<BlockId>),
