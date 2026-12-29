@@ -751,7 +751,9 @@ fn has_absent_storage(cache: &Cache, below: Option<&Cache>) -> bool {
             .flatten()
             .any(|cache| cache.accounts.get(address).is_some_and(Option::is_some))
     };
+    // Checking the account first skips the slots of existing accounts, which a running
+    // transaction holds many of, most of them zero after their first read.
     cache.storage.iter().any(|(address, storage)| {
-        storage.slots.values().any(|value| !value.is_zero()) && !exists(address)
+        !exists(address) && storage.slots.values().any(|value| !value.is_zero())
     })
 }

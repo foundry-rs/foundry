@@ -56,11 +56,7 @@ fn handle_revert(
     if let (Some(expected_reverter), Some(&actual_reverter)) = (revert_params.reverter(), reverter)
         && expected_reverter != actual_reverter
     {
-        return Err(fmt_err!(
-            "Reverter != expected reverter: {} != {}",
-            actual_reverter,
-            expected_reverter
-        ));
+        bail!("Reverter != expected reverter: {} != {}", actual_reverter, expected_reverter);
     }
 
     let expected_reason = revert_params.reason();
@@ -115,11 +111,11 @@ fn handle_revert(
     // disambiguate. Note that `retdata` is the original revert data, unlike `actual_reason`,
     // which may have been synthesized from the status or unwrapped by `decode_revert`.
     if expected == actual {
-        return Err(fmt_err!(
+        bail!(
             "Error != expected error: {actual} (raw {}) != {expected} (raw {})",
             hex::encode_prefixed(retdata),
             hex::encode_prefixed(expected_reason)
-        ));
+        );
     }
 
     Err(fmt_err!("Error != expected error: {} != {}", actual, expected))

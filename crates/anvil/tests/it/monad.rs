@@ -1,4 +1,4 @@
-use crate::utils::zero_blob_sidecar;
+use crate::utils::{large_contract_init_code, zero_blob_sidecar};
 use alloy_consensus::{
     Receipt, ReceiptEnvelope, SignableTransaction, Transaction, TxEip1559, TxLegacy, TxType,
     Typed2718, proofs::calculate_receipt_root, transaction::TxEip7702,
@@ -2658,21 +2658,6 @@ fn reserve_probe_tx(from: Address, nonce: u64, slot: u64, value: U256) -> Transa
         .with_value(value)
         .with_gas_limit(100_000)
         .with_input(Bytes::from(U256::from(slot).to_be_bytes::<32>()))
-}
-
-fn large_contract_init_code(runtime_len: usize) -> Bytes {
-    assert!(runtime_len <= u16::MAX as usize);
-    const HEADER_LEN: usize = 15;
-    let runtime_len = runtime_len as u16;
-
-    let mut code = Vec::with_capacity(HEADER_LEN + runtime_len as usize);
-    code.extend_from_slice(&[0x61, (runtime_len >> 8) as u8, runtime_len as u8]);
-    code.extend_from_slice(&[0x61, 0x00, HEADER_LEN as u8]);
-    code.extend_from_slice(&[0x60, 0x00, 0x39]);
-    code.extend_from_slice(&[0x61, (runtime_len >> 8) as u8, runtime_len as u8]);
-    code.extend_from_slice(&[0x60, 0x00, 0xf3]);
-    code.resize(HEADER_LEN + runtime_len as usize, 0);
-    Bytes::from(code)
 }
 
 #[tokio::test(flavor = "multi_thread")]

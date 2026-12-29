@@ -4587,7 +4587,8 @@ async fn test_fork_reset_rejects_self_reference_with_existing_forge_cache() {
     let cache_dir = Config::foundry_chain_cache_dir(chain_id).unwrap();
     let cache_path = Config::foundry_block_cache_dir(chain_id, 0).unwrap();
     std::fs::create_dir_all(&cache_dir).unwrap();
-    // Forge persists the block cache as a file rather than a directory of endpoint caches.
+    // Earlier Forge versions persisted the block cache as a file rather than a directory of
+    // endpoint caches.
     std::fs::write(&cache_path, b"existing Forge cache").unwrap();
 
     let (origin_api, origin_handle) = spawn(NodeConfig::test().with_chain_id(Some(chain_id))).await;

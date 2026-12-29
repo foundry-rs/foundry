@@ -540,14 +540,14 @@ fn deploy_code<FEN: FoundryEvmNetwork>(
     if version.feature(EvmFeatures::EIP3860) {
         if init_code_len > version.max_initcode_size {
             ccx.gas.spend_all();
-            return Err(fmt_err!("initcode size limit exceeded"));
+            bail!("initcode size limit exceeded");
         }
         cost = cost.saturating_add(gas_params.initcode_cost(init_code_len));
     }
     let create_state_gas = gas_params.create_state_gas();
     if ccx.gas.spend(cost).is_err() {
         ccx.gas.spend_all();
-        return Err(fmt_err!("out of gas"));
+        bail!("out of gas");
     }
 
     // EIP-8037: charge the account creation state gas if the creation can proceed and the
@@ -568,7 +568,7 @@ fn deploy_code<FEN: FoundryEvmNetwork>(
             {
                 if ccx.gas.spend_state(create_state_gas).is_err() {
                     ccx.gas.spend_all();
-                    return Err(fmt_err!("out of gas"));
+                    bail!("out of gas");
                 }
                 charged_create_state_gas = true;
             }
@@ -731,7 +731,7 @@ fn get_artifact_source<'a>(state: &'a CheatcodesCore, path: &str) -> Result<Arti
     let parsed = match parse_artifact_path(path) {
         Ok(parsed) => parsed,
         Err(_) if exact_identifier.is_some() => ParsedArtifactPath::default(),
-        Err(error) => return Err(fmt_err!("failed to parse artifact path: {error}")),
+        Err(error) => bail!("failed to parse artifact path: {error}"),
     };
     let ParsedArtifactPath { file, contract_name, version, profile } = parsed;
     let file = file.map(resolve_source);
@@ -1009,12 +1009,12 @@ fn ffi_stdout(state: &CheatcodesCore, input: &[String]) -> Result<String> {
     let output = ffi_command(state, input)?;
     let stdout = String::from_utf8(output.stdout)?;
     if !output.status.success() {
-        return Err(fmt_err!(
+        bail!(
             "ffi command {:?} exited with code {}. stderr: {}",
             input,
             output.status.code().unwrap_or(69),
             String::from_utf8_lossy(&output.stderr)
-        ));
+        );
     }
     if !output.stderr.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1298,8 +1298,6 @@ mod tests {
         let s = include_str!("../../evm/test-data/solc-obj.json");
         let artifact: ContractObject = serde_json::from_str(s).unwrap();
         assert!(artifact.bytecode.is_some());
-
-        let artifact: ContractObject = serde_json::from_str(s).unwrap();
         assert!(artifact.deployed_bytecode.is_some());
     }
 

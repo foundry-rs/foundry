@@ -563,7 +563,7 @@ pub fn version<N: AnvilEvmNetwork>(
     version.memory_limit = cfg.memory_limit;
     if let Some(limit) = cfg.limit_contract_code_size {
         version.max_code_size = limit;
-        version.max_initcode_size = 2 * limit;
+        version.max_initcode_size = limit.saturating_mul(2);
     }
     if let Some(limit) = cfg.limit_contract_initcode_size {
         version.max_initcode_size = limit;

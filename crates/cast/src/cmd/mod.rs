@@ -18,7 +18,7 @@ use alloy_sol_types::SolCall;
 use clap::Args;
 use eyre::Result;
 use foundry_cli::{
-    json::{print_json_success, print_scalar},
+    json::{JsonMessage, print_json_success, print_scalar},
     opts::RpcOpts,
     utils::{LoadConfig, get_provider, load_config_from_provider},
 };
@@ -139,6 +139,14 @@ pub(crate) fn print_raw_line(value: impl Display) -> Result<()> {
     Ok(())
 }
 
+/// Prints each warning's message to stderr.
+pub(crate) fn print_warnings(warnings: &[JsonMessage]) -> Result<()> {
+    for warning in warnings {
+        sh_warn!("{}", warning.message)?;
+    }
+    Ok(())
+}
+
 /// Fetches the non-empty code of `addresses` at `block` with bounded concurrency, warning about
 /// addresses whose code cannot be fetched.
 pub(crate) async fn fetch_code_via_rpc<N: Network, P: Provider<N>>(
@@ -184,6 +192,7 @@ pub mod creation_code;
 pub mod da_estimate;
 pub mod erc1155;
 pub mod erc20;
+pub mod erc4337;
 pub mod erc4626;
 pub mod erc721;
 pub mod estimate;

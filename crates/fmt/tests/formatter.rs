@@ -389,6 +389,62 @@ fn disable_line_uses_comment_context() {
 }
 
 #[test]
+fn disabled_line_inside_statement_prints_keywords_once() {
+    // Each directive covers only part of a statement, so the statement is printed while its
+    // disabled line is copied verbatim. The copy must not repeat a keyword or operator that the
+    // printer already printed.
+    let source = r#"contract C {
+    function f(uint256 kind) internal returns (uint256) {
+        if (kind == 1) a();
+        else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        if (kind == 3) a();
+        else b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        emit   Transfer(alpha00000001,     alpha00000002);
+        // forgefmt: disable-next-line
+        total = gasInstructionCount        * GAS_INSTRUCTION_SIZE
+            + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue =
+            Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
+        unchecked {
+            // forgefmt: disable-next-line
+            return gasInstructionCount        * GAS_INSTRUCTION_SIZE
+                + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 kind) internal returns (uint256) {
+        if (kind == 1) {
+            a();
+        } else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        if (kind == 3) a();
+        else b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        emit   Transfer(alpha00000001,     alpha00000002);
+        // forgefmt: disable-next-line
+        total = gasInstructionCount        * GAS_INSTRUCTION_SIZE
+            + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue = Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
+        unchecked {
+            // forgefmt: disable-next-line
+            return gasInstructionCount        * GAS_INSTRUCTION_SIZE
+                + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config.clone()), expected);
+    // A disabled line starts after the `\n` of a CRLF line break.
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
+}
+
+#[test]
 fn narrow_multiline_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external {

@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::cmd::{ReadOpts, rpc_provider};
+use crate::cmd::{ReadOpts, print_warnings, rpc_provider};
 use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::BlockResponse;
@@ -182,9 +182,7 @@ impl PriceFeedArgs {
         if shell::is_json() {
             return print_json_success_with_warnings(info, warnings);
         }
-        for warning in &warnings {
-            sh_warn!("{}", warning.message)?;
-        }
+        print_warnings(&warnings)?;
         let PriceFeedRound { price, round_id, updated_at, age, description, .. } = info;
         let description = description.unwrap_or_default();
         sh_println!("{price}\t{round_id}\t{updated_at}\t{age}\t{description}")

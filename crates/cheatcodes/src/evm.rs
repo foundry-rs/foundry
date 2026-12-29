@@ -57,7 +57,7 @@ mod record_debug_step;
 use foundry_common::fmt::format_token_raw;
 use foundry_config::{ExecutionSpec, evm_spec_id_from_str};
 use record_debug_step::{convert_call_trace_ctx_to_debug_step, flatten_call_trace};
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::{Serialize, Serializer};
 
 mod fork;
 pub(crate) mod mapping;
@@ -83,11 +83,7 @@ impl Serialize for StateDump<'_> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (address, account) in self.0 {
-            map.serialize_entry(address, account)?;
-        }
-        map.end()
+        serializer.collect_map(self.0.iter().map(|(address, account)| (address, account)))
     }
 }
 
@@ -1233,8 +1229,7 @@ impl Cheatcode for getStorageSlotsCall {
         let storage_layout = contract_storage_layout(ccx, *target)?;
         let (storage, storage_type) = find_storage_variable(&storage_layout, variableName)?;
 
-        if storage_type.encoding == ENCODING_MAPPING || storage_type.encoding == ENCODING_DYN_ARRAY
-        {
+        if matches!(storage_type.encoding.as_str(), ENCODING_MAPPING | ENCODING_DYN_ARRAY) {
             bail!("cannot get storage slots for variables with mapping or dynamic array types");
         }
 
@@ -1259,9 +1254,7 @@ impl Cheatcode for getStorageSlotsCall {
             })?;
 
             // Start from 1 since base slot is already added
-            for i in 1..num_slots {
-                slots.push(slot + U256::from(i));
-            }
+            slots.extend((1..num_slots).map(|i| slot + U256::from(i)));
         }
 
         // Try to check if it's a long bytes/string (LSB is 1) by reading the current storage value
@@ -1276,9 +1269,7 @@ impl Cheatcode for getStorageSlotsCall {
                 .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
             let data_start = solidity_dynamic_data_slot(slot);
 
-            for i in 0..string_chunks(length) {
-                slots.push(data_start + U256::from(i));
-            }
+            slots.extend((0..string_chunks(length)).map(|i| data_start + U256::from(i)));
         }
 
         Ok(slots.abi_encode())
@@ -1420,10 +1411,8 @@ impl Cheatcode for executeTransactionCall {
         executor: &mut dyn CheatcodesExecutor<FEN>,
     ) -> Result {
         // Block in script contexts.
-        if let Some(ctx) = FORGE_CONTEXT.get()
-            && *ctx == ForgeContext::ScriptGroup
-        {
-            return Err(fmt_err!("executeTransaction is not allowed in forge script"));
+        if FORGE_CONTEXT.get() == Some(&ForgeContext::ScriptGroup) {
+            bail!("executeTransaction is not allowed in forge script");
         }
 
         // Decode the RLP-encoded signed transaction.
@@ -1460,7 +1449,7 @@ impl Cheatcode for executeTransactionCall {
             .map_or(U256::ZERO, |account| account.balance);
         if balance < value {
             let err = transaction_error(HandlerError::InsufficientFunds { fee: value, balance });
-            return Err(fmt_err!("transaction execution failed: {err}"));
+            bail!("transaction execution failed: {err}");
         }
         // The nested transaction validates with a chain ID `vm.chainId` set in the running one.
         if let Some(chain_id) = ccx.state.env_overrides.chain_id(ccx.active_fork_id()) {
@@ -1496,12 +1485,9 @@ impl Cheatcode for executeTransactionCall {
         // Return output bytes.
         if !res.status {
             if res.stop.is_revert() {
-                return Err(fmt_err!(
-                    "transaction reverted: {}",
-                    hex::encode_prefixed(&res.output)
-                ));
+                bail!("transaction reverted: {}", hex::encode_prefixed(&res.output));
             }
-            return Err(fmt_err!("transaction halted: {:?}", res.stop));
+            bail!("transaction halted: {:?}", res.stop);
         }
 
         Ok(res.output.abi_encode())

@@ -2097,8 +2097,15 @@ fn merge_changes<'c>(
         if !filter(&address) {
             continue;
         }
+        let created_before = state.account(&address)?.is_created();
+        // An isolated call holds created the accounts the running transaction created. One that
+        // only carries that mark back has nothing to merge, and merging it would journal it again
+        // on every later call.
+        if persistent.is_none() && created_before && is_created_mark_only(&change) {
+            continue;
+        }
         // An account the running transaction already created keeps the storage it holds.
-        let created = change.created && !state.account(&address)?.is_created();
+        let created = change.created && !created_before;
         // An account the nested transaction created starts from empty storage, as it did there.
         // Journaled writes discard it with the creation and zero its loaded slots, including the
         // ones it writes, which load first so that a revert of the enclosing call restores them.
@@ -2156,6 +2163,16 @@ fn merge_changes<'c>(
         )?;
     }
     Ok(reloads)
+}
+
+/// Returns whether `change` only marks an account created, without changing it or touching it.
+fn is_created_mark_only(change: &AccountChanges<'_>) -> bool {
+    change.created
+        && !change.selfdestructed
+        && !change.touched
+        && change.code.is_none()
+        && change.original == change.current
+        && !change.storage.is_changed()
 }
 
 /// Returns the `changes` to accounts and storage slots the running transaction in `state` has not

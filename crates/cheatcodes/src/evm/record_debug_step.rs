@@ -72,18 +72,13 @@ pub(crate) fn convert_call_trace_ctx_to_debug_step(ctx: &CallTraceCtx) -> DebugS
     let memory =
         get_memory_input_for_opcode(opcode, ctx.step.stack.as_deref(), ctx.step.memory.as_ref());
 
-    let is_out_of_gas = ctx.step.status.is_some_and(|status| status.is_out_of_gas());
-
-    let depth = ctx.node.trace.depth as u64 + 1;
-    let contract_addr = ctx.node.execution_address();
-
     DebugStep {
         stack,
         memoryInput: memory,
-        opcode: ctx.step.op.get(),
-        depth,
-        isOutOfGas: is_out_of_gas,
-        contractAddr: contract_addr,
+        opcode,
+        depth: ctx.node.trace.depth as u64 + 1,
+        isOutOfGas: ctx.step.status.is_some_and(|status| status.is_out_of_gas()),
+        contractAddr: ctx.node.execution_address(),
     }
 }
 

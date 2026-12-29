@@ -3,9 +3,8 @@ use super::{
     call_overrides::CallOverrideOpts,
     fetch_code_via_rpc, print_raw_line,
     run::{
-        block_num_hash, call_frame_trace_result, call_tracer_frame,
-        fetch_contracts_bytecode_from_trace, remote_trace_context, trace_addresses,
-        trace_requirements,
+        call_frame_trace_result, call_tracer_frame, fetch_contracts_bytecode_from_trace,
+        remote_trace_context, trace_addresses, trace_requirements,
     },
 };
 use crate::{
@@ -542,7 +541,7 @@ impl CallArgs {
             let fetched_block = provider.get_block(requested_block).await?;
             let resolved_canonical_block =
                 if matches!(requested_block, BlockId::Number(_)) && !requested_block.is_pending() {
-                    fetched_block.as_ref().map(block_num_hash)
+                    fetched_block.as_ref().map(|block| block.header().num_hash())
                 } else {
                     None
                 };
@@ -608,7 +607,7 @@ impl CallArgs {
                     provider.get_block_by_number(resolved_block.number.into()).await?;
                 ensure_remote_trace_block_is_canonical(
                     resolved_block,
-                    canonical_block.as_ref().map(block_num_hash),
+                    canonical_block.as_ref().map(|block| block.header().num_hash()),
                 )?;
             }
             return handle_traces(
@@ -637,7 +636,7 @@ impl CallArgs {
                         .get_block(block)
                         .await?
                         .ok_or_else(|| eyre::eyre!("block {block} not found"))?;
-                    let resolved = block_num_hash(&fetched);
+                    let resolved = fetched.header().num_hash();
                     config.fork_block_number = Some(resolved.number);
                     resolved_block = Some(resolved);
                 }

@@ -1251,10 +1251,11 @@ impl EvmOpts {
     ///   - storage is allowed (`no_storage_caching = false`)
     ///
     /// If all these criteria are met, then storage caching is enabled and storage info will be
-    /// written to `<Config::foundry_cache_dir()>/<str(chainid)>/<block>/storage.json`.
+    /// written to `<Config::foundry_cache_dir()>/<str(chainid)>/<block>/storage-<source>.json`,
+    /// one file per endpoint.
     ///
     /// for `mainnet` and `--fork-block-number 14435000` on mac the corresponding storage cache will
-    /// be at `~/.foundry/cache/mainnet/14435000/storage.json`.
+    /// be at `~/.foundry/cache/mainnet/14435000/storage-<source>.json`.
     /// `fork_block_number` is the actual block number to pin the fork to. This must be the
     /// real chain block number, not a remapped value. On some L2s (e.g., Arbitrum)
     /// `block_env.number` is remapped to the L1 block number, so callers must pass the

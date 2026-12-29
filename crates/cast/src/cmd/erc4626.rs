@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, contract_at, erc20::print_amount, send},
+    cmd::{ReadOpts, contract_at, erc20::print_amount, print_warnings, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_contract::SolCallBuilder;
@@ -751,12 +751,6 @@ struct VaultPosition {
     max_redeem: TokenAmount,
 }
 
-#[derive(Debug)]
-struct VaultWarning {
-    code: &'static str,
-    message: String,
-}
-
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum CheckStatus {
@@ -1267,9 +1261,9 @@ async fn check_compatibility(
     print_compatibility_report(&report)
 }
 
-fn print_info(info: VaultInfo, human: bool, warnings: Vec<VaultWarning>) -> Result<()> {
+fn print_info(info: VaultInfo, human: bool, warnings: Vec<JsonMessage>) -> Result<()> {
     if shell::is_json() {
-        return print_json_with_warnings(info, warnings);
+        return print_json_success_with_warnings(info, warnings);
     }
 
     print_warnings(&warnings)?;
@@ -1297,9 +1291,9 @@ fn print_info(info: VaultInfo, human: bool, warnings: Vec<VaultWarning>) -> Resu
     )
 }
 
-fn print_position(position: VaultPosition, human: bool, warnings: Vec<VaultWarning>) -> Result<()> {
+fn print_position(position: VaultPosition, human: bool, warnings: Vec<JsonMessage>) -> Result<()> {
     if shell::is_json() {
-        return print_json_with_warnings(position, warnings);
+        return print_json_success_with_warnings(position, warnings);
     }
 
     print_warnings(&warnings)?;
@@ -1349,23 +1343,6 @@ fn print_field(label: &str, value: impl std::fmt::Display) -> Result<()> {
     sh_println!("{label:<20} {value}")
 }
 
-fn print_json_with_warnings<T: Serialize>(value: T, warnings: Vec<VaultWarning>) -> Result<()> {
-    print_json_success_with_warnings(
-        value,
-        warnings
-            .into_iter()
-            .map(|warning| JsonMessage::warning(warning.code, warning.message))
-            .collect(),
-    )
-}
-
-fn print_warnings(warnings: &[VaultWarning]) -> Result<()> {
-    for warning in warnings {
-        sh_warn!("{}", warning.message)?;
-    }
-    Ok(())
-}
-
 fn or_unavailable(value: Option<impl std::fmt::Display>) -> String {
     value.map_or_else(|| "<unavailable>".to_string(), |value| value.to_string())
 }
@@ -1399,28 +1376,27 @@ fn warn_if_native_asset(asset: Address) -> Result<()> {
     Ok(())
 }
 
-fn zero_exit_warning(method: &str) -> VaultWarning {
-    VaultWarning {
-        code: match method {
+fn zero_exit_warning(method: &str) -> JsonMessage {
+    JsonMessage::warning(
+        match method {
             "maxWithdraw" => "erc4626_zero_max_withdraw",
             "maxRedeem" => "erc4626_zero_max_redeem",
             _ => "erc4626_zero_exit_max",
         },
-        message: format!(
+        format!(
             "Vault reported zero from {method} even though the owner has shares; liquidity, \
              gates, withdrawal queues, or a conservative implementation may prevent the base \
              ERC-4626 exit."
         ),
-    }
+    )
 }
 
-fn native_asset_warning() -> VaultWarning {
-    VaultWarning {
-        code: "erc4626_native_asset",
-        message: "Vault uses the ERC-7535 native-asset sentinel; base ERC-4626 write commands do \
-                  not attach native value, so use `cast send --value` when the vault requires it."
-            .to_string(),
-    }
+fn native_asset_warning() -> JsonMessage {
+    JsonMessage::warning(
+        "erc4626_native_asset",
+        "Vault uses the ERC-7535 native-asset sentinel; base ERC-4626 write commands do not \
+         attach native value, so use `cast send --value` when the vault requires it.",
+    )
 }
 
 /// Warns when the vault holds the native asset and resolves the write's account arguments.

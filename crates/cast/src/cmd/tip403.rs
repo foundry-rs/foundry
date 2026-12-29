@@ -1,6 +1,5 @@
 use crate::{
-    cmd::{rpc_provider, tip20::send_tip20_transaction},
-    tempo::print_payload,
+    cmd::{print_json_success_or, rpc_provider, tip20::send_tip20_transaction},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
@@ -206,29 +205,29 @@ async fn info(policy_id: u64, rpc: RpcOpts) -> Result<()> {
 
     if !registry.policyExists(policy_id).call().await? {
         let payload = json!({ "policy_id": policy_id, "exists": false, "builtin": builtin });
-        return print_payload(payload, |_| sh_println!("Policy {policy_id} does not exist"));
+        return print_json_success_or(payload, format!("Policy {policy_id} does not exist"));
     }
 
     let data = registry.policyData(policy_id).call().await?;
+    let policy_type = policy_type_label(data.policyType);
     let payload = json!({
         "policy_id": policy_id,
         "exists": true,
         "builtin": builtin,
-        "policy_type": policy_type_label(data.policyType),
+        "policy_type": policy_type,
         "admin": format!("{}", data.admin),
     });
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Policy ID: {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Policy ID: {policy_id}\n\
              Built-in:  {}\n\
-             Type:      {}\n\
+             Type:      {policy_type}\n\
              Admin:     {}",
-            payload["policy_id"],
-            payload["builtin"].as_str().unwrap_or("no"),
-            payload["policy_type"].as_str().unwrap_or_default(),
-            payload["admin"].as_str().unwrap_or_default(),
-        )
-    })
+            builtin.unwrap_or("no"),
+            data.admin,
+        ),
+    )
 }
 
 async fn check(
@@ -259,18 +258,15 @@ async fn check(
         "role": role_label,
         "authorized": authorized,
     });
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Policy ID:  {}\n\
-             Address:    {}\n\
-             Role:       {}\n\
-             Authorized: {}",
-            payload["policy_id"],
-            payload["address"].as_str().unwrap_or_default(),
-            payload["role"].as_str().unwrap_or_default(),
-            payload["authorized"].as_bool().unwrap_or_default(),
-        )
-    })
+    print_json_success_or(
+        payload,
+        format!(
+            "Policy ID:  {policy_id}\n\
+             Address:    {address}\n\
+             Role:       {role_label}\n\
+             Authorized: {authorized}"
+        ),
+    )
 }
 
 /// Warn (but don't fail) on virtual members; only T3+ chains reject them on-chain.

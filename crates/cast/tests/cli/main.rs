@@ -42,6 +42,7 @@ mod configurable_account;
 mod configurable_key_auth;
 mod erc1155;
 mod erc20;
+mod erc4337;
 mod erc4626;
 mod erc721;
 mod keychain;
