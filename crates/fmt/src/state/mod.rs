@@ -538,6 +538,16 @@ impl<'sess> State<'sess, '_> {
             w = w.trim_start();
         }
         let hi = token.hi();
+        // An enabled token that ends its line before a disabled one leaves the cursor before it,
+        // so that the line break is copied with the disabled line instead of being consumed by
+        // the separator that follows.
+        if matches!(self.char_at(hi), Some('\n' | '\r'))
+            && self.inline_config.is_disabled(Span::new(hi, hi + BytePos(1)))
+            && !self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi))
+        {
+            self.word(w);
+            return;
+        }
         self.cursor.advance_to(hi, true);
         if self.cursor.pos == hi && w.ends_with(' ') && matches!(self.char_at(hi), Some(' ' | '\t'))
         {

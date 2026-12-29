@@ -404,6 +404,8 @@ fn disabled_line_inside_statement_prints_keywords_once() {
         // forgefmt: disable-next-line
         total = gasInstructionCount        * GAS_INSTRUCTION_SIZE
             + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue =
+            Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
         unchecked {
             // forgefmt: disable-next-line
             return gasInstructionCount        * GAS_INSTRUCTION_SIZE
@@ -424,6 +426,7 @@ fn disabled_line_inside_statement_prints_keywords_once() {
         // forgefmt: disable-next-line
         total = gasInstructionCount        * GAS_INSTRUCTION_SIZE
             + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue = Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
         unchecked {
             // forgefmt: disable-next-line
             return gasInstructionCount        * GAS_INSTRUCTION_SIZE
