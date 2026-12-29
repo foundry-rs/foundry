@@ -157,7 +157,9 @@ impl CreateArgs {
 
         // Resolve the request family the way `cast send` does, so a configured `network` selects
         // Tempo even on a chain ID that does not identify it, such as a local Anvil.
-        let config = self.load_config()?;
+        // Only `--chain` overrides the RPC chain ID; a `chain_id` in foundry.toml configures tests.
+        let mut config = self.load_config()?;
+        config.chain = self.chain_id();
         let (network, chain) =
             resolve_transaction_network_and_chain(&config, self.tx.tempo.is_tempo()).await?;
         let chain = match self.chain_id().or(chain) {

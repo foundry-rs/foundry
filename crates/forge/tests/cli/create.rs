@@ -1128,3 +1128,23 @@ Error: Tempo transaction options conflict with configured network `ethereum`
     let nonce = handle.http_provider().get_transaction_count(funded.address()).await.unwrap();
     assert_eq!(nonce, 0);
 }
+
+// A `chain_id` in foundry.toml configures tests, not deployments: only `--chain` overrides the
+// chain ID that `forge create` reads from the RPC and signs for.
+#[forgetest_init]
+async fn create_signs_for_rpc_chain_despite_configured_chain_id(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| config.chain = Some(1u64.into()));
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let pk = hex::encode(handle.dev_wallets().next().unwrap().credential().to_bytes());
+    let output = cmd
+        .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--private-key", &pk, "--broadcast", "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let output: Value = serde_json::from_str(output.trim()).unwrap();
+    let hash = output["transactionHash"].as_str().unwrap().parse().unwrap();
+    let tx = handle.http_provider().get_transaction_by_hash(hash).await.unwrap().unwrap();
+    assert_eq!(tx.chain_id(), Some(31337));
+}
