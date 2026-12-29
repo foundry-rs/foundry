@@ -1,4 +1,5 @@
 use crate::cmd::{
+    ReadOpts,
     access_list::AccessListArgs,
     artifact::ArtifactArgs,
     b2e_payload::B2EPayloadArgs,
@@ -983,12 +984,6 @@ pub enum QuerySubcommand {
     /// Can read from the implementation slot or the beacon slot.
     #[command(visible_alias = "impl")]
     Implementation {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// Fetch the implementation from the beacon slot.
         ///
         /// If not specified, the implementation slot is used.
@@ -1000,24 +995,18 @@ pub enum QuerySubcommand {
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Fetch the EIP-1967 admin account
     #[command(visible_alias = "adm")]
     Admin {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address from which the admin account will be fetched.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the timestamp of a block.
@@ -1039,12 +1028,6 @@ pub enum QuerySubcommand {
     /// - cast balance vitalik.eth --erc20 0x6B175474E89094C44Da98b954EedeAC495271d0F
     #[command(verbatim_doc_comment, visible_alias = "b")]
     Balance {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The account to query.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1054,7 +1037,7 @@ pub enum QuerySubcommand {
         ether: bool,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
 
         /// erc20 address to query, with the method `balanceOf(address) return (uint256)`, alias
         /// with '--erc721'
@@ -1084,12 +1067,6 @@ pub enum QuerySubcommand {
     /// - cast code 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2 --disassemble
     #[command(verbatim_doc_comment, visible_alias = "co")]
     Code {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The contract address.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1099,24 +1076,18 @@ pub enum QuerySubcommand {
         disassemble: bool,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the runtime bytecode size of a contract.
     #[command(visible_alias = "cs")]
     Codesize {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The contract address.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the current gas price.
@@ -1173,42 +1144,24 @@ pub enum QuerySubcommand {
         #[arg(value_parser = parse_slot)]
         slots: Vec<B256>,
 
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the nonce for an account.
     #[command(visible_alias = "n")]
     Nonce {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address to get the nonce for.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the codehash for an account.
     #[command()]
     Codehash {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address to get the codehash for.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1218,18 +1171,12 @@ pub enum QuerySubcommand {
         slots: Vec<B256>,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the storage root for an account.
     #[command(visible_alias = "sr")]
     StorageRoot {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address to get the storage root for.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1239,7 +1186,7 @@ pub enum QuerySubcommand {
         slots: Vec<B256>,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Compute a Tempo TIP-20 channel reserve channel ID.
@@ -1279,14 +1226,8 @@ pub enum QuerySubcommand {
         #[arg(long, value_parser = NameOrAddress::from_str)]
         reserve: Option<NameOrAddress>,
 
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the block number closest to the provided timestamp.
