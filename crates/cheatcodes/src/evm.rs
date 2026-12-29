@@ -57,7 +57,7 @@ mod record_debug_step;
 use foundry_common::fmt::format_token_raw;
 use foundry_config::{ExecutionSpec, evm_spec_id_from_str};
 use record_debug_step::{convert_call_trace_ctx_to_debug_step, flatten_call_trace};
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::{Serialize, Serializer};
 
 mod fork;
 pub(crate) mod mapping;
@@ -83,11 +83,7 @@ impl Serialize for StateDump<'_> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (address, account) in self.0 {
-            map.serialize_entry(address, account)?;
-        }
-        map.end()
+        serializer.collect_map(self.0.iter().map(|(address, account)| (address, account)))
     }
 }
 
@@ -1233,8 +1229,7 @@ impl Cheatcode for getStorageSlotsCall {
         let storage_layout = contract_storage_layout(ccx, *target)?;
         let (storage, storage_type) = find_storage_variable(&storage_layout, variableName)?;
 
-        if storage_type.encoding == ENCODING_MAPPING || storage_type.encoding == ENCODING_DYN_ARRAY
-        {
+        if [ENCODING_MAPPING, ENCODING_DYN_ARRAY].contains(&storage_type.encoding.as_str()) {
             bail!("cannot get storage slots for variables with mapping or dynamic array types");
         }
 
@@ -1259,9 +1254,7 @@ impl Cheatcode for getStorageSlotsCall {
             })?;
 
             // Start from 1 since base slot is already added
-            for i in 1..num_slots {
-                slots.push(slot + U256::from(i));
-            }
+            slots.extend((1..num_slots).map(|i| slot + U256::from(i)));
         }
 
         // Try to check if it's a long bytes/string (LSB is 1) by reading the current storage value
@@ -1276,9 +1269,7 @@ impl Cheatcode for getStorageSlotsCall {
                 .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
             let data_start = solidity_dynamic_data_slot(slot);
 
-            for i in 0..string_chunks(length) {
-                slots.push(data_start + U256::from(i));
-            }
+            slots.extend((0..string_chunks(length)).map(|i| data_start + U256::from(i)));
         }
 
         Ok(slots.abi_encode())
