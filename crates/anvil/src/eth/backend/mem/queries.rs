@@ -418,8 +418,14 @@ impl<N: Network> Backend<N> {
         number: BlockNumber,
         index: Index,
     ) -> Result<Option<AnyRpcTransaction>, BlockchainError> {
-        if let Some(block) = self.mined_block_by_number(number) {
-            return Ok(self.mined_transaction_by_block_hash_and_index(block.header.hash, index));
+        {
+            let storage = self.blockchain.storage.read();
+            // The fork point can have a known hash without a local block.
+            if let Some(hash) = storage.hash(number, self.slots_in_an_epoch)
+                && let Some(block) = storage.blocks.get(&hash)
+            {
+                return Ok(Self::mined_transaction_at_index(&storage, block, hash, index));
+            }
         }
 
         if let Some(fork) = self.get_fork() {
@@ -457,12 +463,21 @@ impl<N: Network> Backend<N> {
     ) -> Option<AnyRpcTransaction> {
         let storage = self.blockchain.storage.read();
         let block = storage.blocks.get(&block_hash)?;
-        let tx = block.body.transactions.get(usize::from(index))?.clone();
+        Self::mined_transaction_at_index(&storage, block, block_hash, index)
+    }
+
+    fn mined_transaction_at_index(
+        storage: &BlockchainStorage<N>,
+        block: &Block,
+        block_hash: B256,
+        index: Index,
+    ) -> Option<AnyRpcTransaction> {
+        let tx = block.body.transactions.get(usize::from(index))?;
         let info = &storage.transactions.get(&tx.hash())?.info;
 
         Some(transaction_build_with_block_hash(
             Some(info.transaction_hash),
-            tx,
+            tx.clone(),
             Some((block, block_hash)),
             Some(info),
             block.header.base_fee_per_gas(),
