@@ -552,7 +552,7 @@ impl ScriptArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
-        self.tempo.ensure_browser_unsponsored(self.wallets.browser.browser)?;
+        self.tempo.ensure_browser_compatible(self.wallets.browser.browser)?;
         eyre::ensure!(
             self.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key is not supported by forge script; use cast send"

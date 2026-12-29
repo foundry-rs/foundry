@@ -264,7 +264,7 @@ impl SendTxArgs {
         }
         tempo::ensure_session_not_browser(&tx.tempo, send_tx.browser.browser)?;
         let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
-        tx.tempo.ensure_browser_unsponsored(browser_wallet)?;
+        tx.tempo.ensure_browser_compatible(browser_wallet)?;
 
         let print_sponsor_hash = tx.tempo.print_sponsor_hash;
         let sponsor_url = tx.tempo.sponsor_url.clone();

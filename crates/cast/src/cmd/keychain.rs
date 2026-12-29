@@ -35,7 +35,7 @@ use foundry_common::{
         self, AccountsStoreView, KeyType, active_tempo_hardfork,
         configurable_account::{ca_error, config_commitment},
         held_fallback_fee_tokens, is_tempo_hardfork_active, read_tempo_accounts_store,
-        tempo_accounts_store_path,
+        remaining_limit, tempo_accounts_store_path,
     },
 };
 use foundry_config::Config;
@@ -66,7 +66,7 @@ use yansi::Paint;
 
 /// Tempo keychain management commands.
 ///
-/// Manage access keys stored in `~/.tempo/wallet/store.json` and query or modify
+/// Manage access keys stored in `~/.foundry/tempo/store.json` and query or modify
 /// on-chain key state via the AccountKeychain precompile.
 #[derive(Debug, Parser)]
 pub enum KeychainSubcommand {
@@ -1231,29 +1231,6 @@ async fn run_verify_keychain(
     )
 }
 
-/// Remaining spending limit for `token` and, on T3+, the current period end.
-async fn remaining_limit<P: Provider<TempoNetwork>>(
-    provider: &P,
-    root_account: Address,
-    key_address: Address,
-    token: Address,
-    is_t3: bool,
-) -> Result<(U256, Option<u64>)> {
-    if is_t3 {
-        let limit = provider
-            .get_keychain_remaining_limit_with_period(root_account, key_address, token)
-            .await?;
-        Ok((limit.remaining, Some(limit.periodEnd)))
-    } else {
-        let remaining = provider
-            .account_keychain()
-            .getRemainingLimit(root_account, key_address, token)
-            .call()
-            .await?;
-        Ok((remaining, None))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // `cast keychain doctor`
 // ---------------------------------------------------------------------------
@@ -1763,7 +1740,7 @@ fn collect_local_candidates(
             ),
             _ => (
                 "the requested key".to_string(),
-                "run `cast tempo login` to add a key to ~/.tempo/wallet/store.json",
+                "run `cast tempo login` to add a key to the Tempo Accounts store",
             ),
         };
         return Err(DoctorStep::fail(
@@ -3173,7 +3150,7 @@ pub(crate) async fn send_keychain_tx(
             "browser wallets cannot approve as a configurable account owner"
         );
         ensure_no_account_signer(&tx_opts.tempo, "--browser")?;
-        tx_opts.tempo.ensure_browser_unsponsored(true)?;
+        tx_opts.tempo.ensure_browser_compatible(true)?;
         resolve_keychain_root_signer(send_tx, expected_from, print_sponsor_hash).await?
     } else {
         // Only the account's owners can manage its keys.
@@ -3464,9 +3441,8 @@ fn tempo_accounts_store_path_display() -> String {
     if let Some(home) =
         std::env::var_os("HOME").filter(|home| !home.is_empty()).map(std::path::PathBuf::from)
         && let Ok(relative) = path.strip_prefix(&home)
-        && relative == std::path::Path::new(".tempo/wallet/store.json")
     {
-        return "~/.tempo/wallet/store.json".to_string();
+        return format!("~/{}", relative.display());
     }
     path.display().to_string()
 }

@@ -11,6 +11,7 @@ use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use anvil::{NodeConfig, eth::pool::transactions::TransactionOrder};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use foundry_cli::utils::parse_json;
 use foundry_common::{
     provider::ProviderBuilder,
@@ -26,7 +27,7 @@ use tempo_contracts::{
     precompiles::{
         CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IConfigurableAccount,
         ICurrentCommittee, IReceivePolicyGuard, IRolesAuth, ITIP20, ITIP20Factory, ITIP403Registry,
-        IZoneFactory, NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        IZoneFactory, NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
         TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
         ZONE_FACTORY_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS,
     },
@@ -3099,4 +3100,72 @@ Context:
 - [..]gas required exceeds allowance[..]
 
 "#]]);
+}
+
+#[casttest]
+async fn tempo_login_token_adds_the_spending_limit(cmd: _) {
+    let app = axum::Router::new().route(
+        "/device/code",
+        axum::routing::post(
+            |axum::Form(form): axum::Form<std::collections::HashMap<String, String>>| async move {
+                let request = URL_SAFE_NO_PAD.decode(&form["key_authorization"]).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                let tokens = |field: &str, key: &str| {
+                    request[field]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|entry| entry[key].as_str().unwrap().parse::<Address>().unwrap())
+                        .map(|token| token.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let description = format!(
+                    "limits {}, scopes {}",
+                    tokens("limits", "token"),
+                    tokens("scopes", "address")
+                );
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": "invalid_request",
+                        "error_description": description,
+                    })),
+                )
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tempo_id = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+
+    for token in [None, Some(ALPHA_USD_ADDRESS)] {
+        cmd.cast_fuse().args(["tempo", "login", "--chain-id", "42431", "--no-browser"]);
+        cmd.env("TEMPO_HOME", home.path());
+        cmd.env("TEMPO_ID_URL", &tempo_id);
+        if let Some(token) = token {
+            cmd.args(["--token", &token.to_string()]);
+        }
+        let stderr = cmd.assert_failure().get_output().stderr_lossy();
+        let expected = match token {
+            None => format!(
+                "limits {PATH_USD_ADDRESS}, scopes {PATH_USD_ADDRESS} {PATH_USD_ADDRESS} \
+                 {PATH_USD_ADDRESS} {TIP20_CHANNEL_RESERVE_ADDRESS} \
+                 {TIP20_CHANNEL_RESERVE_ADDRESS} {STABLECOIN_DEX_ADDRESS}"
+            ),
+            Some(token) => format!(
+                "limits {PATH_USD_ADDRESS} {token}, scopes {PATH_USD_ADDRESS} {PATH_USD_ADDRESS} \
+                 {PATH_USD_ADDRESS} {token} {token} {TIP20_CHANNEL_RESERVE_ADDRESS} \
+                 {TIP20_CHANNEL_RESERVE_ADDRESS} {STABLECOIN_DEX_ADDRESS}"
+            ),
+        };
+        assert_eq!(
+            stderr,
+            format!(
+                "Error: Tempo ID refused the device code request (400 Bad Request): \
+                 invalid_request: {expected}\n"
+            )
+        );
+    }
 }
