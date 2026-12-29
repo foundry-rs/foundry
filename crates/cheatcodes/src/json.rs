@@ -916,9 +916,7 @@ fn split_json_value_key(key: &str) -> Result<Vec<String>> {
         }
     }
 
-    if parts.is_empty() {
-        return Err(fmt_err!("'valueKey' cannot be empty or just '$'"));
-    }
+    ensure!(!parts.is_empty(), "'valueKey' cannot be empty or just '$'");
     Ok(parts)
 }
 
@@ -934,9 +932,7 @@ pub(super) fn split_value_key(key: &str) -> Result<Vec<String>> {
         .map(str::to_string)
         .collect::<Vec<_>>();
 
-    if parts.is_empty() {
-        return Err(fmt_err!("'valueKey' cannot be empty or just '$'"));
-    }
+    ensure!(!parts.is_empty(), "'valueKey' cannot be empty or just '$'");
 
     Ok(parts)
 }

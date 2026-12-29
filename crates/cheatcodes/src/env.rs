@@ -16,20 +16,17 @@ pub fn current_execution_context() -> Option<ForgeContext> {
 impl Cheatcode for setEnvCall {
     fn apply_context_free(&self) -> Result {
         let Self { name: key, value } = self;
-        if key.is_empty() {
-            Err(fmt_err!("environment variable key can't be empty"))
-        } else if key.contains('=') {
-            Err(fmt_err!("environment variable key can't contain equal sign `=`"))
-        } else if key.contains('\0') {
-            Err(fmt_err!("environment variable key can't contain NUL character `\\0`"))
-        } else if value.contains('\0') {
-            Err(fmt_err!("environment variable value can't contain NUL character `\\0`"))
-        } else {
-            unsafe {
-                env::set_var(key, value);
-            }
-            Ok(Default::default())
+        ensure!(!key.is_empty(), "environment variable key can't be empty");
+        ensure!(!key.contains('='), "environment variable key can't contain equal sign `=`");
+        ensure!(!key.contains('\0'), "environment variable key can't contain NUL character `\\0`");
+        ensure!(
+            !value.contains('\0'),
+            "environment variable value can't contain NUL character `\\0`"
+        );
+        unsafe {
+            env::set_var(key, value);
         }
+        Ok(Default::default())
     }
 }
 

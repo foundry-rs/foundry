@@ -211,9 +211,7 @@ impl CheatsConfig {
     ///  - Returns an error if network access is disabled.
     pub fn rpc_endpoint(&self, url_or_alias: &str) -> Result<ResolvedRpcEndpoint> {
         // Every cheatcode that opens a connection to a URL or alias resolves it here.
-        if self.evm_opts.no_network {
-            return Err(fmt_err!("network access is disabled"));
-        }
+        ensure!(!self.evm_opts.no_network, "network access is disabled");
         if let Some(endpoint) = self.rpc_endpoints.get(url_or_alias) {
             Ok(endpoint.clone().try_resolve())
         } else if let Ok(endpoint) = self
