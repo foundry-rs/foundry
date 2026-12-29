@@ -1046,10 +1046,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
     /// Takes completed account accesses from the active user recording session.
     pub fn take_recorded_account_diffs_prefix(&mut self) -> Vec<AccountAccess> {
-        self.recorded_account_diffs_prefix
-            .take()
-            .map(|prefix| prefix.as_ref().to_vec())
-            .unwrap_or_default()
+        self.recorded_account_diffs_prefix.take().map(|prefix| prefix.to_vec()).unwrap_or_default()
     }
 
     /// Returns the current creation bound to each address on the given fork.
@@ -1740,8 +1737,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             && call
                 .input
                 .to_bytes(interp.memory())
-                .get(..4)
-                .is_some_and(|selector| selectors.iter().any(|helper| helper == selector))
+                .first_chunk()
+                .is_some_and(|selector| selectors.contains(selector))
             && interp
                 .host()
                 .state_mut()
@@ -1989,33 +1986,25 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     pub fn arbitrary_storage_target_overwrite_modes(
         &self,
     ) -> impl Iterator<Item = (Address, bool)> + '_ {
-        self.core
-            .arbitrary_storage
-            .as_ref()
-            .into_iter()
-            .flat_map(ArbitraryStorage::target_overwrite_modes)
+        self.core.arbitrary_storage.iter().flat_map(ArbitraryStorage::target_overwrite_modes)
     }
 
     /// Returns copied arbitrary-storage targets and their source address.
     pub fn arbitrary_storage_copied_target_sources(
         &self,
     ) -> impl Iterator<Item = (Address, Address)> + '_ {
-        self.core
-            .arbitrary_storage
-            .as_ref()
-            .into_iter()
-            .flat_map(ArbitraryStorage::copied_target_sources)
+        self.core.arbitrary_storage.iter().flat_map(ArbitraryStorage::copied_target_sources)
     }
 
     /// Returns the slots of arbitrary-storage addresses and copies explicitly written with
     /// `vm.store`.
     pub fn arbitrary_storage_explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
-        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::explicit_slots)
+        self.core.arbitrary_storage.iter().flat_map(ArbitraryStorage::explicit_slots)
     }
 
     /// Returns the slots of arbitrary-storage addresses that hold a generated value.
     pub fn arbitrary_storage_cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
-        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::cached_slots)
+        self.core.arbitrary_storage.iter().flat_map(ArbitraryStorage::cached_slots)
     }
 
     /// Sets the value that arbitrary storage draws for a slot instead of a random one, so a replay
@@ -2811,15 +2800,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             // Record current reverter address and call scheme before processing the expect revert
             // if call reverted.
             let call_failed = !outcome.is_success();
-            if call_failed {
-                // Record current reverter address if expect revert is set with expected reverter
-                // address and no actual reverter was set yet or if we're expecting more than one
-                // revert.
-                if expected_revert.reverter.is_some()
-                    && (expected_revert.reverted_by.is_none() || expected_revert.count > 1)
-                {
-                    expected_revert.reverted_by = Some(target);
-                }
+            // Record current reverter address if expect revert is set with expected reverter
+            // address and no actual reverter was set yet or if we're expecting more than one
+            // revert.
+            if call_failed
+                && expected_revert.reverter.is_some()
+                && (expected_revert.reverted_by.is_none() || expected_revert.count > 1)
+            {
+                expected_revert.reverted_by = Some(target);
             }
 
             if caller_depth <= expected_revert.depth {
@@ -2953,18 +2941,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return;
         }
 
-        // try to diagnose reverts in multi-fork mode where a call is made to an address that does
-        // not exist
-        if let Some(test_contract) = self.root_call_target {
-            // if a call to a different contract than the original test contract returned with
-            // `Stop` we check if the contract actually exists on the active fork
-            if backend.backend().is_forked_mode()
-                && outcome.stop == InstrStop::Stop
-                && target != test_contract
-            {
-                self.fork_revert_diagnostic =
-                    backend.backend().diagnose_revert(target, interp.host());
-            }
+        // Try to diagnose reverts in multi-fork mode where a call is made to an address that does
+        // not exist: if a call to a different contract than the original test contract returned
+        // with `Stop`, check if the contract actually exists on the active fork.
+        if let Some(test_contract) = self.root_call_target
+            && backend.backend().is_forked_mode()
+            && outcome.stop == InstrStop::Stop
+            && target != test_contract
+        {
+            self.fork_revert_diagnostic = backend.backend().diagnose_revert(target, interp.host());
         }
 
         // The root call is terminating.
@@ -3014,10 +2999,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
 
         // Check if we should intercept this create
-        if self.core.intercept_next_create_call {
-            // Reset the flag
-            self.core.intercept_next_create_call = false;
-
+        if std::mem::take(&mut self.core.intercept_next_create_call) {
             self.unrun_create_depth = Some(curr_depth);
             // Return a revert with the initcode as error data
             return Some(message_result(

@@ -297,9 +297,7 @@ impl SymbolicReplay {
     /// Returns whether a `CALL` or `STATICCALL` to `target` with `input` calls a helper.
     pub(crate) fn is_helper_call(&self, target: Address, input: &[u8]) -> bool {
         target == self.helper_address
-            && input
-                .get(..4)
-                .is_some_and(|input| self.helper_selectors.iter().any(|selector| selector == input))
+            && input.first_chunk().is_some_and(|selector| self.helper_selectors.contains(selector))
     }
 
     /// Returns the answer to a helper call with `input`, or `None` where the replay left the path
