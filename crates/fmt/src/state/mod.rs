@@ -681,10 +681,12 @@ impl<'sess> State<'sess, '_> {
     /// Account for brace spacing and repeated whitespace, ignoring literal and comment text.
     ///
     /// The printer puts at most one space between tokens, so a run of spaces or tabs in the
-    /// source, such as alignment padding, is measured as one column.
+    /// source, such as alignment padding, is measured as one column. Disabled code is copied as
+    /// written, so its runs keep their width. `pos` is the position of `line` in the source.
     fn spacing_delta(
         &self,
         line: &str,
+        pos: BytePos,
         in_block_comment: &mut bool,
         quote: &mut Option<u8>,
     ) -> isize {
@@ -727,8 +729,13 @@ impl<'sess> State<'sess, '_> {
                         .iter()
                         .position(|b| !matches!(b, b' ' | b'\t'))
                         .map_or(bytes.len(), |n| i + n);
+                    let run = Span::new(pos + BytePos(i as u32), pos + BytePos(end as u32));
                     // The caller already trims the spaces next to a block comment.
-                    if !bytes[..i].ends_with(b"*/") && !bytes[end..].starts_with(b"/*") {
+                    if end - i > 1
+                        && !bytes[..i].ends_with(b"*/")
+                        && !bytes[end..].starts_with(b"/*")
+                        && !self.inline_config.is_disabled(run)
+                    {
                         delta -= (end - i - 1) as isize;
                     }
                     i = end;
@@ -871,7 +878,10 @@ impl<'sess> State<'sess, '_> {
                         break;
                     }
                 }
-                let spacing_delta = self.spacing_delta(line, &mut in_block_comment, &mut quote);
+                let offset = line.as_ptr() as usize - snip.as_ptr() as usize;
+                let pos = span.lo() + BytePos(offset as u32);
+                let spacing_delta =
+                    self.spacing_delta(line, pos, &mut in_block_comment, &mut quote);
                 size = size.saturating_add_signed(spacing_delta);
 
                 // Next line requires a line break if this one:
