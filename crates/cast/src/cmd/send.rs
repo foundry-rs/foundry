@@ -120,17 +120,28 @@ impl SendTxArgs {
         send_tx: SendTxOpts,
         tx: TxParams,
     ) -> Self {
+        Self::calldata(to, hex::encode_prefixed(data), send_tx, tx.into_transaction_opts(), false)
+    }
+
+    /// Creates a `cast send` invocation for hex-encoded calldata.
+    const fn calldata(
+        to: NameOrAddress,
+        data: String,
+        send_tx: SendTxOpts,
+        tx: TransactionOpts,
+        force: bool,
+    ) -> Self {
         Self {
             to: Some(to),
             sig: None,
             args: Vec::new(),
-            data: Some(hex::encode_prefixed(data)),
+            data: Some(data),
             send_tx,
             command: None,
             unlocked: false,
-            force: false,
+            force,
             gas_estimate_multiplier: None,
-            tx: tx.into_transaction_opts(),
+            tx,
             path: None,
         }
     }
@@ -184,20 +195,9 @@ impl SendTxArgs {
         force: bool,
         account: TempoAccountSigner,
     ) -> Result<()> {
-        let args = Self {
-            to: Some(NameOrAddress::Address(to)),
-            sig: None,
-            args: Vec::new(),
-            data: Some(data),
-            send_tx,
-            command: None,
-            unlocked: false,
-            force,
-            gas_estimate_multiplier: None,
-            tx,
-            path: None,
-        };
-        args.run_generic_inner::<TempoNetwork>(None, None, None, Some(account), None).await
+        Self::calldata(NameOrAddress::Address(to), data, send_tx, tx, force)
+            .run_generic_inner::<TempoNetwork>(None, None, None, Some(account), None)
+            .await
     }
 
     /// Runs a contract call with an already resolved browser signer.
