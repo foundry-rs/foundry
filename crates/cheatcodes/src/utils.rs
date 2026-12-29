@@ -7,7 +7,7 @@ use crate::{
 use alloy_dyn_abi::{DynSolType, DynSolValue, Resolver, TypedData, eip712_parser::EncodeType};
 use alloy_ens::namehash;
 use alloy_primitives::{Address, B64, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap};
-use alloy_rlp::{Encodable, decode_exact};
+use alloy_rlp::decode_exact;
 use alloy_sol_types::SolValue;
 use foundry_common::{TYPE_BINDING_PREFIX, fs};
 use foundry_config::fs_permissions::FsAccessKind;
@@ -500,21 +500,14 @@ fn get_struct_hash(primary: &str, type_def: &String, abi_encoded_data: &Bytes) -
         .map_err(|e| fmt_err!("Failed to compute typeHash for EIP712 type '{primary}': {e}"))?;
 
     // Compute the struct hash of the concatenated type hash and encoded data.
-    let mut bytes_to_hash = Vec::with_capacity(32 + encoded_data.len());
-    bytes_to_hash.extend_from_slice(type_hash.as_slice());
-    bytes_to_hash.extend_from_slice(&encoded_data);
-
-    Ok(keccak256(&bytes_to_hash).to_vec())
+    Ok(keccak256([type_hash.as_slice(), &encoded_data].concat()).to_vec())
 }
 
 impl Cheatcode for toRlpCall {
     fn apply_context_free(&self) -> Result {
         let Self { data } = self;
 
-        let mut buf = Vec::new();
-        data.encode(&mut buf);
-
-        Ok(Bytes::from(buf).abi_encode())
+        Ok(Bytes::from(alloy_rlp::encode(data)).abi_encode())
     }
 }
 

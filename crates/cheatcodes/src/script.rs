@@ -368,8 +368,7 @@ fn broadcast<FEN: FoundryEvmNetwork>(
         } else {
             let signers = wallets.multi_wallet.signers()?;
             if signers.len() == 1 {
-                let address = signers.keys().next().unwrap();
-                new_origin = Some(*address);
+                new_origin = signers.keys().next().copied();
             }
         }
     }

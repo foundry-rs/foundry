@@ -2034,13 +2034,11 @@ fn store_solidity_string(
 
     let slot_start = solidity_dynamic_data_slot(base_slot);
     for (index, chunk) in bytes.chunks(32).enumerate() {
-        let mut chunk_bytes = [0u8; 32];
-        chunk_bytes[..chunk.len()].copy_from_slice(chunk);
         warm_storage_slot(state, &target, slot_start + U256::from(index))
             .map_err(|e| {
                 fmt_err!("failed to store TIP-20 logo URI data: {e}").with_rpc_failure_of(&e)
             })?
-            .set(U256::from_be_bytes(chunk_bytes));
+            .set(B256::right_padding_from(chunk).into());
     }
 
     Ok(Default::default())
@@ -2084,11 +2082,10 @@ fn cleanup_long_string_tail(
 }
 
 fn encode_short_string(bytes: &[u8]) -> U256 {
-    let mut storage_bytes = [0u8; 32];
-    storage_bytes[..bytes.len()].copy_from_slice(bytes);
+    let mut storage_bytes = B256::right_padding_from(bytes);
     storage_bytes[31] =
         u8::try_from(bytes.len() * 2).expect("short Solidity string length tag fits in u8");
-    U256::from_be_bytes(storage_bytes)
+    storage_bytes.into()
 }
 
 fn solidity_dynamic_data_slot(base_slot: U256) -> U256 {

@@ -295,9 +295,7 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     }
 
     let mut path = canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
-    for component in missing.iter().rev() {
-        path.push(component);
-    }
+    path.extend(missing.iter().rev());
     path
 }
 
