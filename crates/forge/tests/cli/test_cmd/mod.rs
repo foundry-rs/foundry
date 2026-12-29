@@ -10001,6 +10001,10 @@ async fn tempo_fork_without_tempo_mode_warns(prj: _, cmd: _) {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let tempo = tempo_handle.http_endpoint();
     let eth = handle.http_endpoint();
+    let celo_config = NodeConfig::test().with_chain_id(Some(42_220u64));
+    let (_celo_api, celo_handle) =
+        spawn(celo_config.with_networks(NetworkConfigs::with_celo())).await;
+    let celo = celo_handle.http_endpoint();
 
     prj.add_test(
         "TempoFork.t.sol",
@@ -10024,6 +10028,11 @@ contract EthForkTest {{
 
     function test_ethFork() public {{
         vm.createSelectFork("{eth}");
+    }}
+
+    // Celo runs on the Ethereum family, which has no `--network` selector of its own.
+    function test_celoFork() public {{
+        vm.createSelectFork("{celo}");
     }}
 }}
 "#

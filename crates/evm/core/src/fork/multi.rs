@@ -853,7 +853,7 @@ async fn create_fork(
             );
         }
     } else if !execution_networks.has_network_selection()
-        && fork_family != selected
+        && source.execution_family_name() != execution_networks.execution_family_name()
         && {
             let available = execution_networks.precompiles(None);
             let available = available.values().collect::<BTreeSet<_>>();
@@ -866,6 +866,9 @@ async fn create_fork(
     {
         // Without a network selection the EVM keeps its default family, which can read the fork's
         // state but lacks some of its network's precompiles.
+        // Families are what `--network` selects, so the advice names a valid selector.
+        let (fork_family, selected) =
+            (source.execution_family_name(), execution_networks.execution_family_name());
         let _ = sh_warn!(
             "fork of chain {chain} belongs to `{fork_family}`, but the selected network is `{selected}`, so some `{fork_family}` precompiles are unavailable. Set `network = \"{fork_family}\"` in foundry.toml or pass `--network {fork_family}`"
         );
