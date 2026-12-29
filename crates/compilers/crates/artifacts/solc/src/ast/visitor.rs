@@ -52,6 +52,7 @@ pub trait Visitor {
     fn visit_modifier_invocation(&mut self, _invocation: &ModifierInvocation) {}
     fn visit_inline_assembly(&mut self, _assembly: &InlineAssembly) {}
     fn visit_external_assembly_reference(&mut self, _ref: &ExternalInlineAssemblyReference) {}
+    fn visit_storage_layout_specifier(&mut self, _specifier: &StorageLayoutSpecifier) {}
 
     fn visit_yul_block(&mut self, _node: &YulBlock) {}
     fn visit_yul_statement(&mut self, _node: &YulStatement) {}
@@ -120,6 +121,10 @@ impl_walk!(SourceUnitPart, |part, visitor| {
 
 impl_walk!(ContractDefinition, visit_contract_definition, |contract, visitor| {
     contract.base_contracts.iter().for_each(|base_contract| base_contract.walk(visitor));
+
+    if let Some(storage_layout) = &contract.storage_layout {
+        storage_layout.walk(visitor);
+    }
 
     for part in &contract.nodes {
         match part {
@@ -428,6 +433,10 @@ impl_walk!(InheritanceSpecifier, visit_inheritance_specifier, |specifier, visito
 impl_walk!(ModifierInvocation, visit_modifier_invocation, |invocation, visitor| {
     invocation.arguments.iter().for_each(|arg| arg.walk(visitor));
     invocation.modifier_name.walk(visitor);
+});
+
+impl_walk!(StorageLayoutSpecifier, visit_storage_layout_specifier, |specifier, visitor| {
+    specifier.base_slot_expression.walk(visitor);
 });
 
 impl_walk!(InlineAssembly, visit_inline_assembly, |assembly, visitor| {
