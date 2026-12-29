@@ -1229,7 +1229,7 @@ impl Cheatcode for getStorageSlotsCall {
         let storage_layout = contract_storage_layout(ccx, *target)?;
         let (storage, storage_type) = find_storage_variable(&storage_layout, variableName)?;
 
-        if [ENCODING_MAPPING, ENCODING_DYN_ARRAY].contains(&storage_type.encoding.as_str()) {
+        if matches!(storage_type.encoding.as_str(), ENCODING_MAPPING | ENCODING_DYN_ARRAY) {
             bail!("cannot get storage slots for variables with mapping or dynamic array types");
         }
 
