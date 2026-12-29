@@ -852,7 +852,8 @@ async fn create_fork(
                 "fork of chain {chain} belongs to `{fork_family}`, but the selected network is `{selected}`, so the fork runs with `{selected}` rules"
             );
         }
-    } else if fork_family != selected
+    } else if !execution_networks.has_network_selection()
+        && fork_family != selected
         && {
             let available = execution_networks.precompiles(None);
             let available = available.values().collect::<BTreeSet<_>>();
@@ -863,7 +864,8 @@ async fn create_fork(
         }
         && WARNED.lock().unwrap().insert((chain, fork_family, selected))
     {
-        // The selected EVM can read the fork's state, but lacks some of its network's precompiles.
+        // Without a network selection the EVM keeps its default family, which can read the fork's
+        // state but lacks some of its network's precompiles.
         let _ = sh_warn!(
             "fork of chain {chain} belongs to `{fork_family}`, but the selected network is `{selected}`, so some `{fork_family}` precompiles are unavailable. Set `network = \"{fork_family}\"` in foundry.toml or pass `--network {fork_family}`"
         );
