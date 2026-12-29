@@ -69,7 +69,7 @@ mod json_string {
     use super::*;
     use serde::{
         Deserializer, Serializer,
-        de::{DeserializeOwned, Error as _},
+        de::{DeserializeOwned, IntoDeserializer},
     };
 
     pub(crate) fn serialize<T, S>(
@@ -99,7 +99,7 @@ mod json_string {
         if json.is_empty() {
             Ok(Option::None)
         } else {
-            serde_json::from_str(&format!("\"{json}\"")).map(Option::Some).map_err(D::Error::custom)
+            T::deserialize(json.as_ref().into_deserializer()).map(Option::Some)
         }
     }
 }
@@ -760,6 +760,19 @@ mod tests {
         assert_eq!(de.contract_address, tx.contract_address);
         assert_eq!(de.function_name, tx.function_name);
         assert_eq!(serde_json::to_string(&de).unwrap(), json);
+    }
+
+    #[test]
+    fn normal_transaction_function_name_with_escapes_round_trips() {
+        let mut tx = normal_transaction();
+        for function_name in [r#"f(string s = "a")"#, r"f(string s = a\b)"] {
+            tx.function_name = Some(function_name.to_string());
+
+            let json = serde_json::to_string(&tx).unwrap();
+            let de: NormalTransaction = serde_json::from_str(&json).unwrap();
+
+            assert_eq!(de.function_name, tx.function_name);
+        }
     }
 
     #[test]
