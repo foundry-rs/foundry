@@ -166,7 +166,7 @@ pub struct CallArgs {
     /// The block height to query at.
     ///
     /// Can also be the tags earliest, finalized, safe, latest, or pending.
-    #[arg(long, short)]
+    #[arg(long, short = 'B', short_alias = 'b')]
     block: Option<BlockId>,
 
     #[command(subcommand)]

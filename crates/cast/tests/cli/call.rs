@@ -1008,16 +1008,20 @@ async fn cast_call_checks_code_at_call_block(cmd: _) {
     api.mine_one().await.unwrap();
     api.anvil_set_code(target.parse().unwrap(), bytes!("0x00")).await.unwrap();
 
-    cmd.args(["call", target, "--block", "0", "--rpc-url", &endpoint])
-        .assert_success()
-        .stdout_eq(str![[r#"
+    // `-b` stays accepted as an alias of `-B`, the short used by the other cast query commands.
+    for flag in ["--block", "-B", "-b"] {
+        cmd.cast_fuse()
+            .args(["call", target, flag, "0", "--rpc-url", &endpoint])
+            .assert_success()
+            .stdout_eq(str![[r#"
 0x
 
 "#]])
-        .stderr_eq(str![[r#"
+            .stderr_eq(str![[r#"
 Warning: Contract code is empty
 
 "#]]);
+    }
 
     cmd.cast_fuse()
         .args(["call", target, "--rpc-url", &endpoint])
