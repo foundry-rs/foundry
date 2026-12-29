@@ -2020,6 +2020,98 @@ fn layout_measures_repeated_whitespace_as_one_space() {
 }
 
 #[test]
+fn layout_measures_moved_and_removed_spaces_as_printed() {
+    // The spaces before a separator, inside delimiters and around a member access are not printed.
+    // The space missing after `=` or `,` is not part of the expression that follows.
+    let source = r#"contract C {
+    function f() external {
+        (a ,b) = g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp ,y);
+        (a,b) = g( ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp,y );
+        ( a, b ) = g (ppppppppppppppppppppppppppppppppppppppppppppppppppp [ 0 ] . member, y);
+        (a, b) =g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) = g(pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp,h(y));
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppp[0].member, y);
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) =
+            g(pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, h(y));
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn layout_measures_omitted_tuple_elements_as_printed() {
+    // No space is printed before an omitted element or the closing parenthesis.
+    let source = r#"contract C {
+    function f() external {
+        (
+            ,
+            offerFulfillments,
+            considerationFulfillments,
+            fulfillments,
+            remainingOfferComponents,
+        ) =
+            orderDetails.getFulfillments(
+                context.advancedOrdersSpace.strategy,
+                context.executionState.caller,
+                context.executionState.recipient,
+                context.fuzzParams.seed
+            );
+        (
+            vars.totalCollateralInBaseCurrency,
+            vars.totalDebtInBaseCurrency,
+            ,
+            ,
+            vars.healthFactor,
+
+        ) = GenericLogic.calculateUserAccountData(
+            reservesData, reservesList, eModeCategories, params.userEModeCategory, params.borrower
+        );
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        (, offerFulfillments, considerationFulfillments, fulfillments, remainingOfferComponents,) =
+            orderDetails.getFulfillments(
+                context.advancedOrdersSpace.strategy,
+                context.executionState.caller,
+                context.executionState.recipient,
+                context.fuzzParams.seed
+            );
+        (vars.totalCollateralInBaseCurrency, vars.totalDebtInBaseCurrency,,, vars.healthFactor,) =
+            GenericLogic.calculateUserAccountData(
+                reservesData,
+                reservesList,
+                eModeCategories,
+                params.userEModeCategory,
+                params.borrower
+            );
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 100, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
 fn layout_measures_missing_spaces_as_printed() {
     // Both statements print 121 columns wide on one line. The first condition has as many extra
     // spaces as missing ones, and the second has more missing ones.
