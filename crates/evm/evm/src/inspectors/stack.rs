@@ -1751,6 +1751,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             for address in &created {
                 if let Ok(mut account) = evm.state_mut().account(address)
                     && account.exists()
+                    && !account.is_created()
                 {
                     account.mark_created();
                 }
