@@ -114,6 +114,8 @@ Each row's status is one of:
 | `cast wallet sign-auth`| Signed authorization RLP                             | JSON                                                           | migrated |
 | `cast erc20 balance`   | Balance (decimal)                                    | JSON string                                                    | migrated |
 | `cast permit2 allowance` | `amount\texpiration\tnonce`                      | JSON `{ amount, expiration, nonce }`                           | migrated |
+| `cast erc4337 hash`    | UserOperation hash                                   | JSON string                                                    | migrated |
+| `cast erc4337 decode`  | Pretty JSON `{ beneficiary, ops }`, with ops in the bundler RPC format | Success envelope containing the same object  | migrated |
 | `cast price-feed`      | `price\tround_id\tupdated_at\tage\tdescription`; fails on an incomplete round or an answer older than `--max-age`; warnings for a non-positive answer, a carried-over answer, a future `updatedAt`, or a failed `description()` on stderr | JSON round with feed, description (null when unavailable), decimals, raw answer, block and its timestamp; round fields as decimal strings, `decimals`, `age`, `block` and `block_timestamp` as numbers; the same warnings in `warnings` | migrated |
 | `cast create2`         | `address\tsalt` (tab-separated); when mining, omitted when stdout is a tty, where the stderr prose already shows the values | n/a                                                            | migrated |
 | `cast access-list`     | Access list                                          | JSON                                                           | migrated |

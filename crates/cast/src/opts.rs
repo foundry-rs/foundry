@@ -14,6 +14,7 @@ use crate::cmd::{
     erc20::Erc20Subcommand,
     erc721::Erc721Subcommand,
     erc1155::Erc1155Subcommand,
+    erc4337::Erc4337Subcommand,
     erc4626::Erc4626Subcommand,
     estimate::EstimateArgs,
     events::EventsArgs,
@@ -1515,6 +1516,13 @@ pub enum MiscSubcommand {
     Erc1155 {
         #[command(subcommand)]
         command: Erc1155Subcommand,
+    },
+
+    /// ERC-4337 UserOperation hashing and decoding.
+    #[command(name = "erc4337")]
+    Erc4337 {
+        #[command(subcommand)]
+        command: Erc4337Subcommand,
     },
 
     /// Permit2 allowance operations.
