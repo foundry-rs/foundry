@@ -2865,6 +2865,15 @@ impl<N: Network> Backend<N> {
             db.prefetch(&accounts, &slots);
         }
         let opts = self.evm_options_at(evm_env, hardfork);
+        if self.is_fork() {
+            prefetch_transactions(
+                db,
+                pool_transactions.iter().map(|pool_tx| {
+                    let pending = &pool_tx.pending_transaction;
+                    (*pending.sender(), &*pending.transaction)
+                }),
+            );
+        }
         #[cfg(feature = "monad")]
         let mut monad_context =
             self.is_monad().then(|| self.monad_context_for_child_of(parent_hash)).transpose()?;
@@ -4020,6 +4029,23 @@ fn rpc_account_info(account: &AccountInfo, code: Bytes) -> RpcAccountInfo {
 fn trie_account(account: &AccountInfo, storage_root: B256) -> TrieAccount {
     TrieAccount::new(account.nonce, account.balance, storage_root, account.code_hash)
         .with_extension(AccountExtension::copy_from_slice(&account.extension))
+}
+
+/// Starts upstream reads for the state that `transactions`, sent by the paired senders, are likely
+/// to access, see [`DatabaseRef::prefetch_call`].
+fn prefetch_transactions<'a>(
+    db: &dyn DatabaseRef,
+    transactions: impl IntoIterator<Item = (Address, &'a FoundryTxEnvelope)>,
+) {
+    for (sender, tx) in transactions {
+        db.prefetch_call(&TransactionRequest {
+            from: Some(sender),
+            to: Some(tx.kind()),
+            value: Some(tx.value()),
+            input: tx.input().clone().into(),
+            ..Default::default()
+        });
+    }
 }
 
 #[cfg(test)]

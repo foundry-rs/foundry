@@ -297,6 +297,8 @@ pub struct NodeConfig {
     pub no_fork_node_info: bool,
     /// Disables opportunistic BAL post-state prefill of the remote fork cache.
     pub no_bal: bool,
+    /// Prefetches the state of calls and transactions with an upstream `eth_createAccessList`.
+    pub fork_prefetch: bool,
     /// Address fork state reads by block number instead of by block hash.
     pub fork_state_by_number: bool,
     /// Chain ID discovered from the active fork source.
@@ -672,6 +674,7 @@ impl Default for NodeConfig {
             fork_chain_id: None,
             no_fork_node_info: false,
             no_bal: false,
+            fork_prefetch: false,
             fork_state_by_number: false,
             fork_source_chain_id: None,
             fork_execution_chain_id: None,
@@ -1248,6 +1251,14 @@ impl NodeConfig {
     #[must_use]
     pub const fn with_no_bal(mut self, no_bal: bool) -> Self {
         self.no_bal = no_bal;
+        self
+    }
+
+    /// Sets whether calls and transactions prefetch their fork state with an upstream
+    /// `eth_createAccessList`.
+    #[must_use]
+    pub const fn with_fork_prefetch(mut self, fork_prefetch: bool) -> Self {
+        self.fork_prefetch = fork_prefetch;
         self
     }
 
@@ -2547,7 +2558,8 @@ latest block number: {latest_block}"
             backend,
             block_chain_db,
             self.prune_history.is_state_history_supported(),
-        );
+        )
+        .with_call_prefetch(self.fork_prefetch);
 
         // need to insert the forked block's hash
         db.insert_block_hash(U256::from(config.block_number), config.block_hash);

@@ -12,6 +12,7 @@ use crate::eth::backend::{
 };
 use alloy_network::{AnyNetwork, Network};
 use alloy_primitives::{Address, B256, U256, keccak256, map::AddressMap};
+use alloy_rpc_types::TransactionRequest;
 use evm2::evm::BlockStateAccumulator;
 use foundry_common::provider::RetryProvider;
 use foundry_evm_core::evm::ForkCode;
@@ -24,12 +25,14 @@ use std::sync::OnceLock;
 pub struct RemoteDb<N: Network> {
     backend: SharedBackend<N>,
     code: ForkCode,
+    /// Whether calls prefetch their reads with an upstream `eth_createAccessList`.
+    prefetch_calls: bool,
 }
 
 impl<N: Network> RemoteDb<N> {
     /// Reads through `backend`, building bytecode into `code`.
     pub const fn new(backend: SharedBackend<N>, code: ForkCode) -> Self {
-        Self { backend, code }
+        Self { backend, code, prefetch_calls: false }
     }
 }
 
@@ -44,6 +47,23 @@ impl<N: Network> DatabaseRef for RemoteDb<N> {
         for &(address, slot) in slots {
             let backend = backend.clone();
             runtime.spawn_blocking(move || backend.prefetch_storage(address, slot));
+        }
+    }
+
+    fn prefetch_call(&self, request: &TransactionRequest) {
+        if !self.prefetch_calls {
+            return;
+        }
+        // Fees are left out, so a sender that cannot pay for them still lists its reads.
+        let call = TransactionRequest {
+            from: request.from,
+            to: request.to,
+            value: request.value,
+            input: request.input.clone(),
+            ..Default::default()
+        };
+        if self.backend.wants_access_list(&call, B256::ZERO, false) {
+            self.backend.prefetch_access_list(call, None, B256::ZERO);
         }
     }
 
@@ -132,6 +152,14 @@ impl<N: Network> ForkedDatabase<N> {
         }
     }
 
+    /// Sets whether calls and mined transactions prefetch the state they are likely to read, see
+    /// [`DatabaseRef::prefetch_call`].
+    #[must_use]
+    pub const fn with_call_prefetch(mut self, enabled: bool) -> Self {
+        self.cache_db.db.prefetch_calls = enabled;
+        self
+    }
+
     pub const fn database(&self) -> &CacheDB<RemoteDb<N>> {
         &self.cache_db
     }
@@ -178,6 +206,10 @@ impl<N: Network> ForkedDatabase<N> {
 impl<N: Network> DatabaseRef for ForkedDatabase<N> {
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         self.cache_db.prefetch(accounts, slots);
+    }
+
+    fn prefetch_call(&self, request: &TransactionRequest) {
+        self.cache_db.prefetch_call(request);
     }
 
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {

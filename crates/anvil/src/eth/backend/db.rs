@@ -12,7 +12,7 @@ use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256,
     map::{AddressMap, B256Map, U256Map},
 };
-use alloy_rpc_types::{BlockOverrides, state::AccountOverride};
+use alloy_rpc_types::{BlockOverrides, TransactionRequest, state::AccountOverride};
 use anvil_core::eth::{
     block::Block,
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
@@ -303,6 +303,9 @@ fn deserialize_snapshot_code<'de, D: Deserializer<'de>>(
 pub trait DatabaseRef: Debug {
     /// Starts independent upstream reads for state a block is about to access.
     fn prefetch(&self, _accounts: &[Address], _slots: &[(Address, U256)]) {}
+
+    /// Starts independent upstream reads for the state a call is likely to access.
+    fn prefetch_call(&self, _request: &TransactionRequest) {}
 
     /// Returns the account at `address`, with its bytecode when available.
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>>;
@@ -685,6 +688,16 @@ impl<ExtDB: DatabaseRef> DatabaseRef for CacheDB<ExtDB> {
             })
             .collect::<Vec<_>>();
         self.db.prefetch(&accounts, &slots);
+    }
+
+    fn prefetch_call(&self, request: &TransactionRequest) {
+        // An upstream simulation runs the remote state of the target, so a target changed or
+        // created locally would predict the wrong reads.
+        if let Some(target) = request.to.and_then(|to| to.into_to())
+            && !self.cache.accounts.contains_key(&target)
+        {
+            self.db.prefetch_call(request);
+        }
     }
 
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
@@ -1248,6 +1261,10 @@ impl StateDb {
 impl DatabaseRef for StateDb {
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         self.0.prefetch(accounts, slots);
+    }
+
+    fn prefetch_call(&self, request: &TransactionRequest) {
+        self.0.prefetch_call(request);
     }
 
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
