@@ -528,14 +528,15 @@ struct RedactedHttpError {
 /// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
 /// server error, a timeout or rate limit, also one that rejects a WebSocket handshake, a
 /// connection that failed or closed before the response was read, or a WebSocket or IPC
-/// connection that failed or stopped.
+/// connection that failed, stopped, or timed out.
 ///
 /// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
 /// client rejects, such as a disallowed redirect, are not transient.
 pub fn is_transient_transport_error(error: &TransportError) -> bool {
     let Some(kind) = error.as_transport_err() else { return false };
-    // A WebSocket or IPC service that stopped reconnects on the next request.
-    if kind.is_backend_gone() {
+    // A WebSocket or IPC service that stopped reconnects on the next request, and a WebSocket or
+    // IPC request that timed out may get a response next time.
+    if kind.is_backend_gone() || kind.is_timeout() {
         return true;
     }
     if let Some(http) = kind.as_http_error() {
@@ -1152,5 +1153,7 @@ mod tests {
         server.abort();
         let error = response.unwrap_err();
         assert!(matches!(error, TransportError::Transport(TransportErrorKind::Timeout(_))));
+        // Like an HTTP timeout, so an anvil fork defers the transaction instead of skipping it.
+        assert!(is_transient_transport_error(&error));
     }
 }
