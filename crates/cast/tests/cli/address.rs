@@ -55,6 +55,26 @@ fn create2_tty_omits_stdout_record() {
     );
 }
 
+// tests that `cast create2` rejects a prefix and suffix that no address can match instead of
+// mining forever
+#[casttest]
+fn create2_rejects_unsatisfiable_patterns(cmd: _) {
+    cmd.args([
+        "create2",
+        "--starts-with",
+        "000000000000000000000",
+        "--ends-with",
+        "ffffffffffffffffffff",
+        "--init-code-hash",
+        "0x0000000000000000000000000000000000000000000000000000000000000000",
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: no address can match the vanity patterns ["^000000000000000000000", "ffffffffffffffffffff$"]
+
+"#]]);
+}
+
 // tests that `cast create2 --salt` writes `address\tsalt` to stdout
 #[casttest]
 fn create2_fixed_salt_output_channels(cmd: _) {
