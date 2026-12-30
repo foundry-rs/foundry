@@ -2,7 +2,10 @@
 
 use crate::{
     BroadcastableTransaction, Cheatcode, Cheatcodes, CheatcodesCore, CheatcodesExecutor,
-    CheatsCtxt, Error, Result, Vm::*, env::FORGE_CONTEXT, inspector::RecordDebugStepInfo,
+    CheatsCtxt, Error, Result,
+    Vm::*,
+    env::FORGE_CONTEXT,
+    inspector::{CreatedAccountsFrameKind, RecordDebugStepInfo},
 };
 use alloy_consensus::{Transaction as _, Typed2718, transaction::SignerRecoverable};
 use alloy_genesis::{Genesis, GenesisAccount};
@@ -32,6 +35,7 @@ use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
 use foundry_evm_core::{
     backend::{GLOBAL_FAIL_SLOT, RevertStateSnapshotAction, transaction_error},
     constants::{CALLER, CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS, TEST_CONTRACT_ADDRESS},
+    decode::RevertDecoder,
     eip2935::{
         HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE, forward_fill_start,
         history_storage_slot, history_storage_value, history_window_start,
@@ -1390,88 +1394,138 @@ impl Cheatcode for executeTransactionCall {
         ccx: &mut CheatsCtxt<'_, '_, FEN>,
         executor: &mut dyn CheatcodesExecutor<FEN>,
     ) -> Result {
-        // Block in script contexts.
-        if FORGE_CONTEXT.get() == Some(&ForgeContext::ScriptGroup) {
-            bail!("executeTransaction is not allowed in forge script");
-        }
-
-        // Decode the RLP-encoded signed transaction.
-        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.rawTx)
-            .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
-
-        ensure!(
-            tx.ty() != 0x79,
-            "EIP-8130 transactions are not supported by vm.executeTransaction"
-        );
-
-        let sender =
-            tx.recover_signer().map_err(|err| fmt_err!("failed to recover signer: {err}"))?;
-        let created_address = tx.kind().is_create().then(|| sender.create(tx.nonce()));
-        let access_list = tx.access_list().cloned();
-        let value = tx.value();
-        let tx = TypesFor::<FEN>::evm_tx(tx, sender, TxPayload::Signed)?;
-
-        // Execute in the running environment with realistic validation: no base fee or fee
-        // payment, nonce checks, the spec's transaction gas limit cap, and an initcode limit
-        // derived from the configured code size limit rather than the unlimited one used for
-        // test contracts.
-        let mut env = ccx.evm_env();
-        env.block.basefee = U256::ZERO;
-        env.set_feature(EvmFeatures::FEE_CHARGE, false);
-        env.set_feature(EvmFeatures::NONCE_CHECK, true);
-        // The transaction pays no fees, so the sender only needs to afford the value.
-        env.set_feature(EvmFeatures::BALANCE_CHECK, false);
-        env.set_feature(EvmFeatures::BALANCE_TOP_UP, false);
-        let balance = ccx
-            .evm
-            .state_mut()
-            .account_info_untracked(&sender)?
-            .map_or(U256::ZERO, |account| account.balance);
-        if balance < value {
-            let err = transaction_error(HandlerError::InsufficientFunds { fee: value, balance });
-            bail!("transaction execution failed: {err}");
-        }
-        // The nested transaction validates with a chain ID `vm.chainId` set in the running one.
-        if let Some(chain_id) = ccx.state.env_overrides.chain_id(ccx.active_fork_id()) {
-            env.set_chain_id(chain_id);
-        }
-        let default_version = EvmFactoryFor::<FEN>::default().version(env.spec, env.chain_id());
-        env.version.tx_gas_limit_cap = default_version.tx_gas_limit_cap;
-        env.version.tx_total_gas_cap = default_version.tx_total_gas_cap;
-        env.version.max_initcode_size = match ccx.state.core.config.evm_opts.env.code_size_limit {
-            Some(code_size_limit) => code_size_limit.saturating_mul(2),
-            None => default_version.max_initcode_size,
-        };
-
-        if let Some(address) = created_address {
-            let fork_id = ccx.active_fork_id();
-            ccx.state.record_created_account(fork_id, address);
-        }
-
-        let previous = enter_tx_warm_addresses(ccx.state, &env, access_list.as_ref());
-        let res = executor.nested_transaction(
-            ccx.state,
-            ccx.backend,
-            ccx.evm,
-            ccx.depth as u16,
-            &tx,
-            Some(env),
-        );
-        ccx.state.tx_warm_addresses = previous;
-        let res = res.map_err(|e| {
-            fmt_err!("transaction execution failed: {e}").with_rpc_failure_of(e.as_ref())
-        })?;
-
-        // Return output bytes.
-        if !res.status {
-            if res.stop.is_revert() {
-                bail!("transaction reverted: {}", hex::encode_prefixed(&res.output));
+        match execute_raw_transaction("executeTransaction", &self.rawTx, ccx, executor)? {
+            Ok(output) => Ok(output.abi_encode()),
+            Err(output) => {
+                let mut msg = format!("transaction reverted: {}", hex::encode_prefixed(&output));
+                if let Some(decoded) = decode_custom_error(ccx, &output) {
+                    msg.push_str(&format!(" ({decoded})"));
+                }
+                Err(Error::display(msg))
             }
-            bail!("transaction halted: {:?}", res.stop);
         }
-
-        Ok(res.output.abi_encode())
     }
+}
+
+impl Cheatcode for tryExecuteTransactionCall {
+    fn apply_full<FEN: FoundryEvmNetwork>(
+        &self,
+        ccx: &mut CheatsCtxt<'_, '_, FEN>,
+        executor: &mut dyn CheatcodesExecutor<FEN>,
+    ) -> Result {
+        Ok(match execute_raw_transaction("tryExecuteTransaction", &self.rawTx, ccx, executor)? {
+            Ok(output) => (true, output).abi_encode_params(),
+            Err(output) => (false, output).abi_encode_params(),
+        })
+    }
+}
+
+/// Executes an RLP-encoded signed transaction in the running environment.
+///
+/// Returns the transaction's output on success and its revert data on revert. Malformed
+/// transactions, validation failures, and halts are cheatcode errors.
+fn execute_raw_transaction<FEN: FoundryEvmNetwork>(
+    cheatcode: &str,
+    raw_tx: &[u8],
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
+    executor: &mut dyn CheatcodesExecutor<FEN>,
+) -> Result<std::result::Result<Bytes, Bytes>> {
+    // Block in script contexts.
+    if FORGE_CONTEXT.get() == Some(&ForgeContext::ScriptGroup) {
+        bail!("{cheatcode} is not allowed in forge script");
+    }
+
+    // Decode the RLP-encoded signed transaction.
+    let tx = decode_exact::<TxEnvelopeFor<FEN>>(raw_tx)
+        .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
+
+    ensure!(tx.ty() != 0x79, "EIP-8130 transactions are not supported by vm.{cheatcode}");
+
+    let sender = tx.recover_signer().map_err(|err| fmt_err!("failed to recover signer: {err}"))?;
+    let created_address = tx.kind().is_create().then(|| sender.create(tx.nonce()));
+    let access_list = tx.access_list().cloned();
+    let value = tx.value();
+    let tx = TypesFor::<FEN>::evm_tx(tx, sender, TxPayload::Signed)?;
+
+    // Execute in the running environment with realistic validation: no base fee or fee
+    // payment, nonce checks, the spec's transaction gas limit cap, and an initcode limit
+    // derived from the configured code size limit rather than the unlimited one used for
+    // test contracts.
+    let mut env = ccx.evm_env();
+    env.block.basefee = U256::ZERO;
+    env.set_feature(EvmFeatures::FEE_CHARGE, false);
+    env.set_feature(EvmFeatures::NONCE_CHECK, true);
+    // The transaction pays no fees, so the sender only needs to afford the value.
+    env.set_feature(EvmFeatures::BALANCE_CHECK, false);
+    env.set_feature(EvmFeatures::BALANCE_TOP_UP, false);
+    let balance = ccx
+        .evm
+        .state_mut()
+        .account_info_untracked(&sender)?
+        .map_or(U256::ZERO, |account| account.balance);
+    if balance < value {
+        let err = transaction_error(HandlerError::InsufficientFunds { fee: value, balance });
+        bail!("transaction execution failed: {err}");
+    }
+    // The nested transaction validates with a chain ID `vm.chainId` set in the running one.
+    if let Some(chain_id) = ccx.state.env_overrides.chain_id(ccx.active_fork_id()) {
+        env.set_chain_id(chain_id);
+    }
+    let default_version = EvmFactoryFor::<FEN>::default().version(env.spec, env.chain_id());
+    env.version.tx_gas_limit_cap = default_version.tx_gas_limit_cap;
+    env.version.tx_total_gas_cap = default_version.tx_total_gas_cap;
+    env.version.max_initcode_size = match ccx.state.core.config.evm_opts.env.code_size_limit {
+        Some(code_size_limit) => code_size_limit.saturating_mul(2),
+        None => default_version.max_initcode_size,
+    };
+
+    if let Some(address) = created_address {
+        let fork_id = ccx.active_fork_id();
+        ccx.state.record_created_account(fork_id, address);
+    }
+
+    let previous = enter_tx_warm_addresses(ccx.state, &env, access_list.as_ref());
+    // The nested transaction's root frame skips the cheatcode hooks, which roll back a failed
+    // frame's logs, native value flag, and created accounts, so its frame is tracked here.
+    let depth = ccx.depth;
+    ccx.state.start_created_accounts_frame(false, CreatedAccountsFrameKind::Transaction, depth);
+    let res = executor.nested_transaction(
+        ccx.state,
+        ccx.backend,
+        ccx.evm,
+        ccx.depth as u16,
+        &tx,
+        Some(env),
+    );
+    ccx.state.tx_warm_addresses = previous;
+    let success = res.as_ref().is_ok_and(|res| res.status);
+    ccx.state.finish_created_accounts_frame(success, CreatedAccountsFrameKind::Transaction, depth);
+    let res = res.map_err(|e| {
+        fmt_err!("transaction execution failed: {e}").with_rpc_failure_of(e.as_ref())
+    })?;
+
+    if res.status {
+        Ok(Ok(res.output))
+    } else if res.stop.is_revert() {
+        Ok(Err(res.output))
+    } else {
+        bail!("transaction halted: {:?}", res.stop);
+    }
+}
+
+/// Decodes revert data as a custom error declared in the project's artifacts.
+///
+/// Returns `None` for errors that decode without the project's ABIs, such as `Error(string)`,
+/// so their messages keep only the raw data.
+fn decode_custom_error<FEN: FoundryEvmNetwork>(
+    ccx: &CheatsCtxt<'_, '_, FEN>,
+    output: &[u8],
+) -> Option<String> {
+    if <&RevertDecoder>::default().maybe_decode_known(output).is_some() {
+        return None;
+    }
+    let artifacts = ccx.state.core.config.artifact_lookup.as_ref()?;
+    RevertDecoder::new().with_abis(artifacts.values().map(|c| &c.abi)).maybe_decode_known(output)
 }
 
 impl Cheatcode for startDebugTraceRecordingCall {

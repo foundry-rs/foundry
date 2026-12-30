@@ -512,9 +512,11 @@ impl ArbitraryStorage {
 pub type BroadcastableTransactions<N> = VecDeque<BroadcastableTransaction<N>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreatedAccountsFrameKind {
+pub(crate) enum CreatedAccountsFrameKind {
     Call,
     Create,
+    /// A transaction executed by a cheatcode, whose root frame skips the cheatcode hooks.
+    Transaction,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1170,7 +1172,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.created_accounts_snapshots.clear();
     }
 
-    fn start_created_accounts_frame(
+    pub(crate) fn start_created_accounts_frame(
         &mut self,
         reset: bool,
         kind: CreatedAccountsFrameKind,
@@ -1197,7 +1199,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         });
     }
 
-    fn finish_created_accounts_frame(
+    pub(crate) fn finish_created_accounts_frame(
         &mut self,
         success: bool,
         kind: CreatedAccountsFrameKind,
