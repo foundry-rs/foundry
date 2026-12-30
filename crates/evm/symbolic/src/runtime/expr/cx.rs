@@ -120,7 +120,7 @@ impl SymbolTable {
 pub(crate) struct SymCxMetaSnapshot {
     replayable_inputs: SymbolicVars,
     used_default_length: bool,
-    concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
+    concrete_keccak_preimages: BTreeMap<U256, KeccakPreimage>,
     concrete_keccak_addresses: HashMap<U256, U256>,
     derived_addresses: HashMap<U256, U256>,
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
@@ -139,7 +139,7 @@ pub(crate) struct SymCx {
     /// Whether a `bytes`, `string` or array value only got the default length.
     pub(crate) used_default_length: bool,
     /// Ordered so that the closest hash below a constant is a range lookup.
-    concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
+    concrete_keccak_preimages: BTreeMap<U256, KeccakPreimage>,
     /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
     concrete_keccak_addresses: HashMap<U256, U256>,
     /// Concrete hashes of the addresses the engine derived, such as those of CREATEs, by those
@@ -187,6 +187,17 @@ pub(crate) struct SymCx {
     used_length_keys: HashSet<String>,
     /// The constraints whose facts a path query built last, with those facts.
     pub(in crate::runtime) constraint_facts: Option<(Box<[SymBoolExpr]>, Arc<ConstraintFacts>)>,
+}
+
+/// The input of a recorded concrete Keccak hash.
+///
+/// A run records the inputs of every mapping entry and literal the compiler may have folded, and
+/// compares with few of them.
+#[derive(Clone)]
+enum KeccakPreimage {
+    /// One word per byte.
+    Words(Arc<[SymExpr]>),
+    Bytes(Arc<[u8]>),
 }
 
 pub(crate) struct SavedConcreteSplitRecorder {
@@ -355,7 +366,7 @@ impl SymCx {
         self.replayable_inputs.extend(snapshot.replayable_inputs.iter().copied());
         self.used_default_length |= snapshot.used_default_length;
         for (&hash, preimage) in &snapshot.concrete_keccak_preimages {
-            self.concrete_keccak_preimages.entry(hash).or_insert_with(|| Arc::clone(preimage));
+            self.concrete_keccak_preimages.entry(hash).or_insert_with(|| preimage.clone());
         }
         for (&addr, &hash) in &snapshot.concrete_keccak_addresses {
             self.concrete_keccak_addresses.entry(addr).or_insert(hash);
@@ -444,7 +455,24 @@ impl SymCx {
         hash: U256,
         bytes: Arc<[SymExpr]>,
     ) {
-        self.concrete_keccak_preimages.entry(hash).or_insert(bytes);
+        self.concrete_keccak_preimages.entry(hash).or_insert(KeccakPreimage::Words(bytes));
+        self.record_concrete_keccak_address(hash);
+    }
+
+    /// Like [`Self::record_concrete_keccak_preimage`] for an input without symbolic bytes, whose
+    /// words are only built once a comparison reads them.
+    pub(in crate::runtime) fn record_concrete_keccak_preimage_bytes(
+        &mut self,
+        hash: U256,
+        bytes: &[u8],
+    ) {
+        self.concrete_keccak_preimages
+            .entry(hash)
+            .or_insert_with(|| KeccakPreimage::Bytes(bytes.into()));
+        self.record_concrete_keccak_address(hash);
+    }
+
+    fn record_concrete_keccak_address(&mut self, hash: U256) {
         let address = hash & ((U256::ONE << 160) - U256::ONE);
         self.concrete_keccak_addresses.entry(address).or_insert(hash);
     }
@@ -452,15 +480,28 @@ impl SymCx {
     /// Records the preimage of a concrete address the engine derived, `hash` cut to its low 160
     /// bits.
     pub(crate) fn record_derived_address_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
-        self.concrete_keccak_preimages.entry(hash).or_insert(bytes);
+        self.concrete_keccak_preimages.entry(hash).or_insert(KeccakPreimage::Words(bytes));
         self.derived_addresses.insert(hash & ((U256::ONE << 160) - U256::ONE), hash);
     }
 
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(
-        &self,
+        &mut self,
         hash: U256,
     ) -> Option<Arc<[SymExpr]>> {
-        self.concrete_keccak_preimages.get(&hash).cloned()
+        let bytes = match self.concrete_keccak_preimages.get(&hash)? {
+            KeccakPreimage::Words(words) => return Some(Arc::clone(words)),
+            KeccakPreimage::Bytes(bytes) => Arc::clone(bytes),
+        };
+        let words = bytes
+            .iter()
+            .map(|&byte| SymExpr::constant(self, U256::from(byte)))
+            .collect::<Arc<[_]>>();
+        self.concrete_keccak_preimages.insert(hash, KeccakPreimage::Words(Arc::clone(&words)));
+        Some(words)
+    }
+
+    pub(in crate::runtime::expr) fn has_concrete_keccak_preimage(&self, hash: U256) -> bool {
+        self.concrete_keccak_preimages.contains_key(&hash)
     }
 
     pub(crate) fn record_concrete_sha256_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
