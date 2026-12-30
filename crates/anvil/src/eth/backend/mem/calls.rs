@@ -429,6 +429,8 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
+        // Started before any read, so the reads of the call can join it.
+        state.prefetch_call(request.as_ref());
         let (request, deposit) = match request {
             FoundryTransactionRequest::Tempo(tempo_request) => {
                 self.ensure_tempo_active()?;
