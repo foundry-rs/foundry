@@ -347,8 +347,10 @@ impl<T: Transaction + Clone> Pool<T> {
         // remove invalid transactions from the pool
         self.remove_invalid(invalid.into_iter().map(|tx| tx.hash()).collect());
 
-        // Execution can consume nonces without a sender transaction, e.g. through EIP-7702.
-        self.prune_account_nonces(&account_nonces);
+        // Execution can consume nonces without a sender transaction, e.g. through EIP-7702. The
+        // included transactions are pruned with the mined markers below.
+        let mined = included.iter().map(|tx| tx.hash()).collect();
+        self.prune_account_nonces_except(&account_nonces, &mined);
 
         // Prune mined and stale markers; both are satisfied by the resulting state.
         let res = self.prune_markers(
@@ -402,10 +404,18 @@ impl<T: Transaction + Clone> Pool<T> {
     ///
     /// Nonces can move without a pool transaction, e.g. through EIP-7702 or `anvil_setNonce`.
     pub fn prune_account_nonces(&self, nonces: &AddressMap<u64>) {
+        self.prune_account_nonces_except(nonces, &HashSet::default());
+    }
+
+    /// Like [`Self::prune_account_nonces`], but leaves the transactions in `mined` to the caller.
+    ///
+    /// Each mined transaction comes after the ready transactions it requires in its block, so
+    /// pruning its markers only takes mined transactions and the stale ones this already removed.
+    fn prune_account_nonces_except(&self, nonces: &AddressMap<u64>, mined: &HashSet<TxHash>) {
         if nonces.is_empty() {
             return;
         }
-        let res = self.inner.write().prune_account_nonces(nonces);
+        let res = self.inner.write().prune_account_nonces(nonces, mined);
         for tx in &res.promoted {
             self.notify_ready(tx);
         }
@@ -798,8 +808,13 @@ impl<T: Transaction> PoolInner<T> {
     /// Drops transactions below the account nonce and promotes the queued transaction at it.
     ///
     /// A stale ready transaction is pruned like a mined one, so its dependents don't wait for it.
-    /// Custom nonce lanes and deposits don't follow the account nonce.
-    fn prune_account_nonces(&mut self, nonces: &AddressMap<u64>) -> PruneResult<T>
+    /// Custom nonce lanes and deposits don't follow the account nonce, and transactions in `mined`
+    /// are left in place.
+    fn prune_account_nonces(
+        &mut self,
+        nonces: &AddressMap<u64>,
+        mined: &HashSet<TxHash>,
+    ) -> PruneResult<T>
     where
         T: Clone,
     {
@@ -815,6 +830,7 @@ impl<T: Transaction> PoolInner<T> {
             let nonce = transaction.nonce();
             nonces.get(&sender).is_some_and(|&state_nonce| nonce < state_nonce)
                 && tx.provides == [to_marker(nonce, sender)]
+                && !mined.contains(&tx.hash())
         });
         for tx in stale_ready {
             // Unlink it first, so pruning doesn't also take its unmined predecessors, such as a
