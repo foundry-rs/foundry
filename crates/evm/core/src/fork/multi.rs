@@ -8,7 +8,7 @@ use crate::{evm::EthEvmNetwork, opts::ForkContext};
 use alloy_eips::{BlockNumHash, eip7928::BlockAccessList};
 use alloy_network::AnyNetwork;
 use alloy_primitives::{B256, ChainId, map::HashMap};
-use foundry_common::sh_warn;
+use foundry_common::{provider::ProviderBuilder, sh_warn};
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::{
     BackendHandler, BlockchainDb, ForkBlock, SharedBackend,
@@ -934,11 +934,15 @@ fn create_backend(
         resolved.number(),
         resolved.hash(),
     );
-    if resolved.state_by_number {
-        SharedBackend::new_with_anchor_by_number(provider, db, anchor)
+    let (backend, handler) = if resolved.state_by_number {
+        SharedBackend::new_with_anchor_by_number(provider, db, anchor)?
     } else {
-        SharedBackend::new_with_anchor(provider, db, anchor)
+        SharedBackend::new_with_anchor(provider, db, anchor)?
+    };
+    if ProviderBuilder::<AnyNetwork>::new(&fork.url).is_http() {
+        backend.enable_account_batching()?;
     }
+    Ok((backend, handler))
 }
 
 /// Returns the name of a block's cache file for the endpoint identified by `source_id`.

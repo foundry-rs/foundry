@@ -10,7 +10,9 @@ use crate::{
 };
 use alloy_chains::Chain;
 use alloy_consensus::BlockHeader;
-use alloy_json_rpc::{ErrorPayload, Id, RequestPacket, ResponsePacket, ResponsePayload};
+use alloy_json_rpc::{
+    ErrorPayload, Id, RequestPacket, ResponsePacket, ResponsePayload, RpcRecv, SerializedRequest,
+};
 use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY as KECCAK_EMPTY, Selector, U64, U256, keccak256,
     map::{AddressHashMap, HashMap, HashSet, U256Map, hash_map::Entry},
@@ -18,6 +20,10 @@ use alloy_primitives::{
 use alloy_provider::{
     DynProvider, Network, Provider,
     network::{AnyNetwork, BlockResponse, primitives::HeaderResponse},
+    transport::{
+        TransportError,
+        layers::{RateLimitRetryPolicy, RetryPolicy},
+    },
 };
 use alloy_rpc_types::{AccessListResult, BlockId, TransactionRequest, state::StateOverride};
 use eyre::WrapErr;
@@ -210,6 +216,41 @@ type TransactionSender<N = AnyNetwork> =
 type AddressData = AddressHashMap<AccountInfo>;
 type StorageData = AddressHashMap<StorageInfo>;
 type BlockHashData = U256Map<B256>;
+
+/// Sends `requests` in one batch request and returns the payload of each, in order.
+async fn send_batch<T>(
+    mut transport: T,
+    requests: Vec<SerializedRequest>,
+) -> eyre::Result<Vec<eyre::Result<ResponsePayload>>>
+where
+    T: Service<RequestPacket, Response = ResponsePacket>,
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    let ids = requests.iter().map(|request| request.id().clone()).collect::<Vec<_>>();
+    std::future::poll_fn(|cx| transport.poll_ready(cx)).await?;
+    let ResponsePacket::Batch(responses) = transport.call(RequestPacket::Batch(requests)).await?
+    else {
+        eyre::bail!("expected a batch response");
+    };
+    let mut responses = responses
+        .into_iter()
+        .map(|response| (response.id, response.payload))
+        .collect::<HashMap<Id, _>>();
+    Ok(ids
+        .into_iter()
+        .map(|id| responses.remove(&id).ok_or_else(|| eyre::eyre!("missing response")))
+        .collect())
+}
+
+/// Decodes the result of a batch member, see [`send_batch`].
+fn decode_payload<T: serde::de::DeserializeOwned>(
+    payload: eyre::Result<ResponsePayload>,
+) -> eyre::Result<T> {
+    match payload? {
+        ResponsePayload::Success(raw) => Ok(serde_json::from_str(raw.get())?),
+        ResponsePayload::Failure(err) => Err(TransportError::ErrorResp(err).into()),
+    }
+}
 
 /// Which endpoints the backend uses to fetch account info under [`AccountFetchPolicy::Auto`].
 ///
@@ -408,6 +449,8 @@ enum BackendRequest<N: Network = AnyNetwork> {
     SetPinnedBlock(BlockId),
     /// Replaces the provider that fetches data
     SetProvider(DynProvider<N>),
+    /// Sends the separate account requests to the current provider as one batch request
+    EnableAccountBatching,
     /// Removes an account, or one of its storage slots, from the cache and drops prefetched values
     /// and in-flight prefetches
     Evict(Address, Option<U256>),
@@ -466,6 +509,10 @@ pub struct BackendHandler<N: Network = AnyNetwork, B = serde_json::Value> {
     block_hash_via_evm: Option<bool>,
     /// The mode for fetching account data from the current provider.
     account_fetch_mode: Arc<SharedAccountFetchMode>,
+    /// Whether the separate account requests to the current provider go out as one batch request.
+    /// Off for a new provider until [`SharedBackend::enable_account_batching`], and off again once
+    /// the provider failed a batch.
+    account_batching: Arc<AtomicBool>,
     /// Account-loading policy fixed when this backend is created.
     account_fetch_policy: AccountFetchPolicy,
     /// Prefetched accounts that no read has requested yet. They stay out of `db`, so the cache
@@ -525,6 +572,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             provider_generation: 0,
             block_hash_via_evm,
             account_fetch_mode: Arc::new(SharedAccountFetchMode::new(AccountFetchMode::Unchecked)),
+            account_batching: Default::default(),
             prefetched_accounts: Default::default(),
             prefetched_storage: Default::default(),
             access_list_gate,
@@ -625,6 +673,10 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 self.access_list_gate.supported.store(true, Ordering::Relaxed);
                 self.access_list_gate.overrides_supported.store(true, Ordering::Relaxed);
                 self.provider = provider;
+                self.account_batching = Default::default();
+            }
+            BackendRequest::EnableAccountBatching => {
+                self.account_batching.store(true, Ordering::Relaxed);
             }
             BackendRequest::Evict(address, slot) => {
                 // In the same step, so a response already received for the old generation cannot
@@ -838,36 +890,14 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 client.make_request("eth_getStorageAt", (address, idx, block_id)).serialize()
             })
             .collect::<Result<Vec<_>, _>>();
-        let mut transport = client.transport().clone();
+        let transport = client.transport().clone();
         let fut = Box::pin(async move {
             let result = async {
-                let requests = requests?;
-                let ids = requests.iter().map(|request| request.id().clone()).collect::<Vec<_>>();
-                // A transport layer such as a concurrency limit hands out permits in `poll_ready`.
-                let response = tokio::time::timeout(PREFETCH_BATCH_TIMEOUT, async {
-                    std::future::poll_fn(|cx| transport.poll_ready(cx)).await?;
-                    transport.call(RequestPacket::Batch(requests)).await
-                })
-                .await
-                .map_err(|_| eyre::eyre!("timed out after {PREFETCH_BATCH_TIMEOUT:?}"))??;
-                let ResponsePacket::Batch(responses) = response else {
-                    eyre::bail!("expected a batch response");
-                };
-                let mut responses = responses
-                    .into_iter()
-                    .map(|response| (response.id, response.payload))
-                    .collect::<HashMap<Id, _>>();
-                eyre::Ok(
-                    ids.into_iter()
-                        .map(|id| match responses.remove(&id) {
-                            Some(ResponsePayload::Success(raw)) => {
-                                serde_json::from_str::<U256>(raw.get()).map_err(Into::into)
-                            }
-                            Some(ResponsePayload::Failure(err)) => Err(eyre::eyre!("{err}")),
-                            None => Err(eyre::eyre!("missing response")),
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                let payloads =
+                    tokio::time::timeout(PREFETCH_BATCH_TIMEOUT, send_batch(transport, requests?))
+                        .await
+                        .map_err(|_| eyre::eyre!("timed out after {PREFETCH_BATCH_TIMEOUT:?}"))??;
+                eyre::Ok(payloads.into_iter().map(decode_payload::<U256>).collect::<Vec<_>>())
             }
             .await;
             // A failed transport counts as a failure of every member.
@@ -994,6 +1024,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
         let provider = self.provider.clone();
         let block_id = self.block_id.unwrap_or_default();
         let mode = Arc::clone(&self.account_fetch_mode);
+        let batching = Arc::clone(&self.account_batching);
         let policy = self.account_fetch_policy;
         let generation = self.state_generation;
         let fut = async move {
@@ -1009,7 +1040,8 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                     let acc_info_fut = Self::fetch_account_info(&provider, address, block_id);
 
                     // tri request for account info
-                    let triple_fut = Self::fetch_account_separately(&provider, address, block_id);
+                    let triple_fut =
+                        Self::fetch_account_separately(&provider, address, block_id, &batching);
                     pin_mut!(acc_info_fut, triple_fut);
 
                     select! {
@@ -1059,14 +1091,16 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                     if res.is_err() {
                         mode.store(AccountFetchMode::SeparateRequests);
 
-                        res = Self::fetch_account_separately(&provider, address, block_id).await;
+                        res =
+                            Self::fetch_account_separately(&provider, address, block_id, &batching)
+                                .await;
                     }
 
                     Ok(res?)
                 }
 
                 AccountFetchMode::SeparateRequests => {
-                    Self::fetch_account_separately(&provider, address, block_id).await
+                    Self::fetch_account_separately(&provider, address, block_id, &batching).await
                 }
             }
         };
@@ -1098,8 +1132,55 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
         provider: &DynProvider<N>,
         address: Address,
         block_id: BlockId,
+        batching: &AtomicBool,
     ) -> eyre::Result<RemoteAccount> {
         let params = (address, StateBlockId(block_id));
+        // An endpoint that rejects the batch, or every member of it, gets the requests on their
+        // own from then on.
+        if batching.load(Ordering::Relaxed) {
+            let batch = async {
+                let client = provider.client();
+                let requests = ["eth_getBalance", "eth_getTransactionCount", "eth_getCode"]
+                    .map(|method| client.make_request(method, params).serialize())
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                let payloads = send_batch(client.transport().clone(), requests).await?;
+                eyre::ensure!(
+                    payloads
+                        .iter()
+                        .any(|payload| matches!(payload, Ok(ResponsePayload::Success(_)))),
+                    "every request in the account batch failed"
+                );
+                Ok(payloads)
+            };
+            match batch.await {
+                Ok(payloads) => {
+                    let [balance, nonce, code] = <[_; 3]>::try_from(payloads)
+                        .map_err(|_| eyre::eyre!("expected 3 responses in the account batch"))?;
+                    let (balance, nonce, code) = futures::future::try_join3(
+                        Self::batch_member(provider, "eth_getBalance", params, balance),
+                        Self::batch_member(provider, "eth_getTransactionCount", params, nonce),
+                        Self::batch_member(provider, "eth_getCode", params, code),
+                    )
+                    .await?;
+                    return Ok(RemoteAccount { balance, nonce, code, extension: Bytes::new() });
+                }
+                // A rate limit does not reject batches, and the retry layer already retried the
+                // batch as often as configured.
+                Err(err)
+                    if err.chain().any(|err| {
+                        err.downcast_ref::<TransportError>()
+                            .is_some_and(|err| RateLimitRetryPolicy::default().should_retry(err))
+                    }) =>
+                {
+                    return Err(err);
+                }
+                Err(err) => {
+                    trace!(target: "backendhandler", %address, %err, "account batch request failed");
+                    batching.store(false, Ordering::Relaxed);
+                }
+            }
+        }
         let (balance, nonce, code) = futures::future::try_join3(
             provider.raw_request("eth_getBalance".into(), params),
             provider.raw_request("eth_getTransactionCount".into(), params),
@@ -1107,6 +1188,23 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
         )
         .await?;
         Ok(RemoteAccount { balance, nonce, code, extension: Bytes::new() })
+    }
+
+    /// Decodes a member of the account batch, or sends `method` on its own if the member failed,
+    /// as an endpoint that answers it only outside a batch needs.
+    async fn batch_member<T: RpcRecv>(
+        provider: &DynProvider<N>,
+        method: &'static str,
+        params: (Address, StateBlockId),
+        payload: eyre::Result<ResponsePayload>,
+    ) -> eyre::Result<T> {
+        match decode_payload(payload) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                trace!(target: "backendhandler", method, %err, "account batch member failed");
+                Ok(provider.raw_request(method.into(), params).await?)
+            }
+        }
     }
 
     /// process a request for an account
@@ -1894,6 +1992,17 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
     }
 
+    /// Sends the balance, nonce and code requests of an account to the current provider as one
+    /// batch request, until the provider rejects one or is replaced.
+    ///
+    /// Only enable this for an HTTP provider. WebSocket and IPC transports send the members of a
+    /// batch on their own and answer only once every member has answered, so an account read
+    /// would wait for a request that never answers instead of failing on another's error.
+    pub fn enable_account_batching(&self) -> eyre::Result<()> {
+        let req = BackendRequest::EnableAccountBatching;
+        self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
+    }
+
     /// Returns the full block for the given block identifier
     pub fn get_full_block(&self, block: impl Into<BlockId>) -> DatabaseResult<N::BlockResponse> {
         self.blocking_mode.run(|| {
@@ -2186,7 +2295,7 @@ mod tests {
 
     use crate::{cache::BlockchainDbMeta, test_utils::BlockEnv};
     use alloy_primitives::hex;
-    use alloy_provider::ProviderBuilder;
+    use alloy_provider::{ProviderBuilder, transport::layers::RetryBackoffLayer};
     use alloy_rpc_client::ClientBuilder;
     use parking_lot::Mutex;
     use serde_json::{Value, json};
@@ -2205,6 +2314,8 @@ mod tests {
     struct MockRpc {
         server: Arc<Server>,
         calls: Arc<Mutex<Vec<Value>>>,
+        /// Answers every batch request with one error, like an endpoint without batch support.
+        reject_batches: Arc<AtomicBool>,
     }
 
     impl MockRpc {
@@ -2229,8 +2340,10 @@ mod tests {
         fn serve(handler: Box<Handler>, concurrent: bool) -> Self {
             let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
             let calls = Arc::<Mutex<Vec<Value>>>::default();
+            let reject_batches = Arc::<AtomicBool>::default();
             let handler = Arc::<Handler>::from(handler);
             let (server2, calls2) = (Arc::clone(&server), Arc::clone(&calls));
+            let reject_batches2 = Arc::clone(&reject_batches);
             std::thread::spawn(move || {
                 for mut request in server2.incoming_requests() {
                     let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
@@ -2239,6 +2352,7 @@ mod tests {
                         .lock()
                         .extend(batch.iter().map(|rpc| json!([rpc["method"], rpc["params"]])));
                     let handler = Arc::clone(&handler);
+                    let reject_batch = body.is_array() && reject_batches2.load(Ordering::Relaxed);
                     let respond = move || {
                         let answer = |rpc: &Value| {
                             let mut response = json!({"jsonrpc": "2.0", "id": rpc["id"]});
@@ -2251,6 +2365,11 @@ mod tests {
                             response
                         };
                         let response = match body {
+                            Value::Array(_) if reject_batch => json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": {"code": -32600, "message": "batch requests are not supported"},
+                            }),
                             Value::Array(_) => Value::Array(batch.iter().map(answer).collect()),
                             _ => answer(&body),
                         };
@@ -2276,7 +2395,7 @@ mod tests {
                     }
                 }
             });
-            Self { server, calls }
+            Self { server, calls, reject_batches }
         }
 
         /// A server for backends that must not make any RPC calls.
@@ -2532,6 +2651,159 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn separate_account_requests_share_one_batch() {
+        for (batches, reject_batches) in [(true, false), (false, true), (false, false)] {
+            let rpc = MockRpc::serve(
+                Box::new(move |method, _, in_batch| match method {
+                    _ if in_batch != batches => {
+                        Err(json!({"code": 31, "message": "batch is not allowed"}))
+                    }
+                    "eth_getBalance" => Ok(json!("0xffff")),
+                    "eth_getTransactionCount" => Ok(json!("0x7")),
+                    "eth_getCode" => Ok(json!("0x6000")),
+                    _ => Err(unsupported(method)),
+                }),
+                false,
+            );
+            rpc.reject_batches.store(reject_batches, Ordering::Relaxed);
+            let backend = rpc.backend(rpc.meta(), None).await;
+            backend.enable_account_batching().unwrap();
+
+            for address in [Address::with_last_byte(1), Address::with_last_byte(2)] {
+                let account = backend.account(address).unwrap().unwrap();
+                assert_eq!((account.balance, account.nonce), (U256::from(65535), 7));
+                assert_eq!(account.code, Some(Bytes::from_static(&[0x60, 0x00])));
+            }
+            // After a failed batch, the second account sends no batch.
+            let balances = rpc.calls().iter().filter(|call| call[0] == "eth_getBalance").count();
+            assert_eq!(balances, if batches { 2 } else { 3 });
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batch_member_error_is_a_json_rpc_error() {
+        let rpc = MockRpc::serve(
+            Box::new(|method, _, _| match method {
+                "eth_getBalance" => Err(json!({"code": -32000, "message": "missing trie node"})),
+                "eth_getTransactionCount" => Ok(json!("0x7")),
+                "eth_getCode" => Ok(json!("0x")),
+                _ => Err(unsupported(method)),
+            }),
+            false,
+        );
+        let backend = rpc.backend(rpc.meta(), None).await;
+        backend.enable_account_batching().unwrap();
+
+        let DatabaseError::GetAccount(_, err) = backend.account(Address::ZERO).unwrap_err() else {
+            panic!("expected an account error");
+        };
+        let resp = err.downcast_ref::<TransportError>().and_then(|err| err.as_error_resp());
+        assert_eq!(resp.map(|resp| resp.code), Some(-32000));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_batch_member_is_sent_on_its_own() {
+        let rpc = MockRpc::serve(
+            Box::new(|method, _, in_batch| match method {
+                "eth_getCode" if in_batch => Err(json!({"code": 31, "message": "not in a batch"})),
+                "eth_getBalance" => Ok(json!("0xffff")),
+                "eth_getTransactionCount" => Ok(json!("0x7")),
+                "eth_getCode" => Ok(json!("0x6000")),
+                _ => Err(unsupported(method)),
+            }),
+            false,
+        );
+        let backend = rpc.backend(rpc.meta(), None).await;
+        backend.enable_account_batching().unwrap();
+
+        let account = backend.account(Address::ZERO).unwrap().unwrap();
+        assert_eq!((account.balance, account.nonce), (U256::from(65535), 7));
+        assert_eq!(account.code, Some(Bytes::from_static(&[0x60, 0x00])));
+        let codes = rpc.calls().iter().filter(|call| call[0] == "eth_getCode").count();
+        assert_eq!(codes, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_requests_are_batched_only_once_enabled() {
+        let batched = Arc::<AtomicUsize>::default();
+        let batched2 = Arc::clone(&batched);
+        let rpc = MockRpc::serve(
+            Box::new(move |method, _, in_batch| {
+                batched2.fetch_add(usize::from(in_batch), Ordering::Relaxed);
+                match method {
+                    "eth_getBalance" => Ok(json!("0xffff")),
+                    "eth_getTransactionCount" => Ok(json!("0x7")),
+                    "eth_getCode" => Ok(json!("0x6000")),
+                    _ => Err(unsupported(method)),
+                }
+            }),
+            false,
+        );
+        let backend = rpc.backend(rpc.meta(), None).await;
+
+        let mut batched_by_read = Vec::new();
+        for address in 1..=3 {
+            match address {
+                2 => backend.enable_account_batching().unwrap(),
+                3 => backend.set_provider(rpc.provider()).unwrap(),
+                _ => {}
+            }
+            let account = backend.account(Address::with_last_byte(address)).unwrap().unwrap();
+            assert_eq!((account.balance, account.nonce), (U256::from(65535), 7));
+            batched_by_read.push(batched.swap(0, Ordering::Relaxed));
+        }
+        // A new provider sends the requests on their own until batching is enabled for it.
+        assert_eq!(batched_by_read, [0, 3, 0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rate_limited_batch_is_not_sent_again() {
+        let rate_limited = AtomicBool::new(true);
+        let rpc = MockRpc::serve(
+            Box::new(move |method, _, in_batch| match method {
+                _ if !in_batch && method != "eth_getAccountInfo" => {
+                    Err(json!({"code": 31, "message": "not outside a batch"}))
+                }
+                "eth_getCode" if rate_limited.swap(false, Ordering::Relaxed) => {
+                    Err(json!({"code": 429, "message": "Too Many Requests"}))
+                }
+                "eth_getBalance" => Ok(json!("0xffff")),
+                "eth_getTransactionCount" => Ok(json!("0x7")),
+                "eth_getCode" => Ok(json!("0x6000")),
+                _ => Err(unsupported(method)),
+            }),
+            false,
+        );
+        // Without retries, the retry layer gives up on the rate-limited batch at once.
+        let client = ClientBuilder::default()
+            .layer(RetryBackoffLayer::new(0, 0, u64::MAX))
+            .http(rpc.endpoint().parse().unwrap());
+        let provider = ProviderBuilder::new().network::<AnyNetwork>().connect_client(client);
+        let backend =
+            Backend::spawn_backend(provider, BlockchainDb::new(rpc.meta(), None), None).await;
+        backend.enable_account_batching().unwrap();
+
+        let DatabaseError::GetAccount(_, err) = backend.account(Address::ZERO).unwrap_err() else {
+            panic!("expected an account error");
+        };
+        let code = err.chain().find_map(|err| {
+            err.downcast_ref::<TransportError>()?.as_error_resp().map(|resp| resp.code)
+        });
+        assert_eq!(code, Some(429));
+        let counts = json!({
+            "eth_getAccountInfo": 1,
+            "eth_getBalance": 1,
+            "eth_getTransactionCount": 1,
+            "eth_getCode": 1,
+        });
+        assert_eq!(rpc.counts(), counts);
+
+        // The next account is still read with a batch.
+        let account = backend.account(Address::with_last_byte(1)).unwrap().unwrap();
+        assert_eq!((account.balance, account.nonce), (U256::from(65535), 7));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn repinned_reads_neither_join_nor_cache_superseded_requests() {
         for storage in [true, false] {
             let (received_tx, received) = channel();
@@ -2606,18 +2878,20 @@ mod tests {
         let (backend, handler) = SharedBackend::new(rpc.provider(), db, None);
         let mode = Arc::clone(&handler.account_fetch_mode);
         tokio::spawn(handler);
+        backend.enable_account_batching().unwrap();
 
         let account = backend.account(Address::with_last_byte(1)).unwrap().unwrap();
         assert_eq!(account.balance, U256::from(42));
         assert_eq!(account.nonce, 7);
         assert_eq!(mode.load(), AccountFetchMode::SupportsAccountInfo);
+        // The failed `eth_getCode` member of the batch is sent again on its own.
         assert_eq!(
             rpc.counts(),
             json!({
                 "eth_getAccountInfo": 1,
                 "eth_getBalance": 1,
                 "eth_getTransactionCount": 1,
-                "eth_getCode": 1,
+                "eth_getCode": 2,
             })
         );
     }

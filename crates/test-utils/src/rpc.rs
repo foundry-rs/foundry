@@ -832,8 +832,11 @@ pub async fn spawn_rpc_proxy_unreachable_account(
     (proxy, enabled)
 }
 
-/// Whether `request` reads the account state of `account`.
+/// Whether `request`, or a member of the batch `request`, reads the account state of `account`.
 fn reads_account(request: &Value, account: Address) -> bool {
+    if let Some(batch) = request.as_array() {
+        return batch.iter().any(|request| reads_account(request, account));
+    }
     matches!(
         request.get("method").and_then(Value::as_str),
         Some("eth_getAccountInfo" | "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode")

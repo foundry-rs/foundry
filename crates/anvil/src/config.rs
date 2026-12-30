@@ -2508,6 +2508,12 @@ latest block number: {latest_block}"
         } else {
             SharedBackend::new_with_anchor(backend_provider, block_chain_db.clone(), anchor)?
         };
+        if std::iter::once(&eth_rpc_url)
+            .chain(&self.fork_urls)
+            .all(|url| ProviderBuilder::<AnyNetwork>::new(url).is_http())
+        {
+            backend.enable_account_batching()?;
+        }
         // The handler gets its own thread and runtime: `SharedBackend` reads block the calling
         // thread via `block_in_place`, so under enough concurrent reads they can occupy every
         // thread of the node's runtime and leave none to poll the handler they wait on.
