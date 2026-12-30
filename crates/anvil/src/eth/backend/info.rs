@@ -22,11 +22,6 @@ impl<N: Network> StorageInfo<N> {
         Self { backend }
     }
 
-    /// Returns the current block
-    pub fn current_block(&self) -> Option<Block> {
-        self.backend.get_block(self.backend.best_number())
-    }
-
     /// Returns the block with the given hash
     pub fn block(&self, hash: B256) -> Option<Block> {
         self.backend.get_block_by_hash(hash)
@@ -43,11 +38,6 @@ impl<N: Network> StorageInfo<N>
 where
     N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
 {
-    /// Returns the receipts of the current block
-    pub fn current_receipts(&self) -> Option<Vec<N::ReceiptEnvelope>> {
-        self.backend.mined_receipts(self.backend.best_hash())
-    }
-
     /// Returns the receipts of the block with the given hash
     pub fn receipts(&self, hash: B256) -> Option<Vec<N::ReceiptEnvelope>> {
         self.backend.mined_receipts(hash)

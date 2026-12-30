@@ -271,10 +271,6 @@ impl FeeManager {
         self.state.read().rules.base_fee.extra_data()
     }
 
-    pub fn elasticity(&self) -> f64 {
-        1f64 / self.state.read().rules.base_fee.params().elasticity_multiplier as f64
-    }
-
     /// Returns true for post London
     pub fn is_eip1559(&self) -> bool {
         self.state.read().rules.spec_id.enables(SpecId::LONDON)

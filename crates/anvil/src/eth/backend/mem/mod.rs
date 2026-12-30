@@ -2271,10 +2271,6 @@ impl<N: Network> Backend<N> {
         self.fees.set_gas_price(price)
     }
 
-    pub fn elasticity(&self) -> f64 {
-        self.fees.elasticity()
-    }
-
     /// Returns the total difficulty of the chain until this block
     ///
     /// Note: this will always be `0` in memory mode

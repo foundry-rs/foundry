@@ -533,7 +533,7 @@ Chain ID
         }
 
         if let Some(generator) = &self.account_generator {
-            let phrase = generator.get_phrase().to_string();
+            let phrase = generator.phrase.clone();
             let derivation_path = generator.get_derivation_path().to_string();
 
             wallet_description.insert("derivation_path".to_string(), derivation_path);
@@ -1475,7 +1475,7 @@ impl NodeConfig {
             let mnemonic = self
                 .account_generator
                 .as_ref()
-                .map_or(DEFAULT_MNEMONIC, |generator| generator.get_phrase());
+                .map_or(DEFAULT_MNEMONIC, |generator| generator.phrase.as_str());
             TempoConsensus::default_seed(mnemonic)
         })
     }
@@ -2800,10 +2800,6 @@ impl AccountGenerator {
     pub fn phrase(mut self, phrase: impl Into<String>) -> Self {
         self.phrase = phrase.into();
         self
-    }
-
-    fn get_phrase(&self) -> &str {
-        &self.phrase
     }
 
     #[must_use]
