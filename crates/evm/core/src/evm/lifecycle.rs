@@ -1163,6 +1163,13 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         executor
     }
 
+    /// Returns whether an isolated call of the running transaction in `evm` with `env` reads that
+    /// transaction's state in place, see [`Self::isolated_evm`].
+    pub fn isolates_in_place(&self, evm: &mut Evm<'_, F::Types>, env: &EvmEnv<F::Types>) -> bool {
+        env.version.feature(EvmFeatures::EIP161) == evm.version().feature(EvmFeatures::EIP161)
+            && RunningView::serves(evm.state_mut())
+    }
+
     /// Builds the EVM an isolated call of the running transaction executes on as `tx` with `env`,
     /// continuing the running transaction's network extension state.
     ///
@@ -1180,12 +1187,10 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         evm.ext().clone().for_next_transaction(tx);
         let mut ext = evm.ext().clone();
         ext.set_preserve_transaction_state(true);
-        let eip161 = evm.version().feature(EvmFeatures::EIP161);
-        if env.version.feature(EvmFeatures::EIP161) != eip161
-            || !RunningView::serves(evm.state_mut())
-        {
+        if !self.isolates_in_place(evm, &env) {
             return self.nested_evm(evm, tx, Some(env), Some(ext));
         }
+        let eip161 = evm.version().feature(EvmFeatures::EIP161);
         let factory = self.factory.configure_for(&self.active().db, &env);
         let mut executor = factory.new_evm_with_ext(EmptyDB::default(), env, ext);
         executor.overlay_db_mut().db = Box::new(RunningView::new(evm.state_mut(), eip161));
@@ -2328,6 +2333,13 @@ fn apply_account(
 /// Returns the accounts `state` loaded with their loaded slots.
 pub fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
     state.loaded_accounts().map(|(address, slots)| (*address, slots.copied().collect())).collect()
+}
+
+/// Returns the [loaded slots](loaded_slots) of the running transaction that `state`, the state of
+/// an [isolated call](ExecutionLifecycle::isolated_evm), reads in place, or `None` if it reads
+/// none.
+pub fn running_loaded_slots(state: &State<'_>) -> Option<Vec<(Address, Vec<U256>)>> {
+    RunningView::of(state.initial()).map(RunningView::loaded_slots)
 }
 
 /// Returns a copy of `code`, with the same hash, that shares no allocation with it.

@@ -563,6 +563,11 @@ impl<'a, 'db> RunningView<'a, 'db> {
         self.eip161
     }
 
+    /// Returns the accounts and slots that the running transaction loaded.
+    pub(super) fn loaded_slots(&self) -> Vec<(Address, Vec<U256>)> {
+        super::loaded_slots(self.state)
+    }
+
     /// Returns the slots of `address` that the running transaction loaded or holds in its overlay.
     pub(super) fn storage_slots(&self, address: &Address) -> impl Iterator<Item = U256> {
         self.state
