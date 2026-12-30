@@ -12,7 +12,9 @@ use foundry_evm::{
         eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         evm::bsc_p256,
     },
-    inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
+    inspectors::cheatcodes::{
+        Error, ExpectedCallType, RecordAccess, StorageHook, expect_revert_mismatch,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -943,19 +945,23 @@ impl PathState {
 
         self.pranks = SymbolicPranks::from_executor(cx, executor)?;
         if let Some(accesses) = executor.accesses
-            && (executor.recording_accesses || !accesses.reads.is_empty())
+            && (executor.recording_accesses || !accesses.is_empty())
         {
-            let slots = |cx: &mut SymCx, slots: &HashMap<Address, Vec<U256>>| {
-                slots
+            let targets = accesses.targets();
+            let slots = |cx: &mut SymCx, slots: fn(&RecordAccess, Address) -> Vec<U256>| {
+                targets
                     .iter()
+                    .map(|&address| (address, slots(accesses, address)))
+                    .filter(|(_, slots)| !slots.is_empty())
                     .map(|(address, slots)| {
-                        (*address, slots.iter().map(|slot| SymExpr::constant(cx, *slot)).collect())
+                        let slots = slots.into_iter().map(|slot| SymExpr::constant(cx, slot));
+                        (address, slots.collect())
                     })
                     .collect()
             };
             self.access_record = Some(AccessRecord {
-                reads: slots(cx, &accesses.reads),
-                writes: slots(cx, &accesses.writes),
+                reads: slots(cx, RecordAccess::reads),
+                writes: slots(cx, RecordAccess::writes),
                 stopped: !executor.recording_accesses,
             });
         }

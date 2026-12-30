@@ -119,6 +119,47 @@ contract RecordTest is Test {
     }
 }
 
+// Recording started in `setUp` goes on in each test, which adds to what `setUp` recorded without
+// changing what the other tests see.
+contract RecordInSetUp is Test {
+    NestedRecordAccess target;
+
+    function setUp() public {
+        target = new NestedRecordAccess();
+        vm.record();
+        target.record();
+    }
+
+    function testRecordOnce() public {
+        assertRecorded(1);
+        target.record();
+        assertRecorded(2);
+    }
+
+    function testRecordTwice() public {
+        assertRecorded(1);
+        target.record();
+        target.record();
+        assertRecorded(3);
+        vm.record();
+        assertRecorded(0);
+    }
+
+    function testFuzzRecord(uint256) public {
+        testRecordOnce();
+    }
+
+    function assertRecorded(uint256 calls) internal {
+        (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(target));
+        assertEq(reads.length, 2 * calls);
+        assertEq(writes.length, calls);
+        for (uint256 i = 0; i < calls; i++) {
+            assertEq(reads[2 * i], bytes32(uint256(2)));
+            assertEq(writes[i], bytes32(uint256(2)));
+        }
+    }
+}
+
 contract RecordInConstructor is Test {
     constructor() {
         vm.record();
