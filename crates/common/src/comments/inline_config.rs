@@ -28,6 +28,10 @@ impl DisabledRange<BytePos> {
         self.range.is_some_and(|(lo, hi)| span.lo() >= lo && span.hi() <= hi)
     }
 
+    fn overlaps(&self, span: Span) -> bool {
+        self.range.is_some_and(|(lo, hi)| lo < span.hi() && span.lo() < hi)
+    }
+
     /// Marks the range as having suppressed a diagnostic and reports whether it includes `span`.
     fn mark_if_includes(&self, span: Span) -> bool {
         if self.includes(span) {
@@ -309,6 +313,13 @@ impl InlineConfig<()> {
             return ranges.iter().any(|range| range.includes(span));
         }
         false
+    }
+
+    /// Checks if any part of a span is disabled.
+    pub fn is_partially_disabled(&self, span: Span) -> bool {
+        self.disabled_ranges
+            .get(&())
+            .is_some_and(|ranges| ranges.iter().any(|range| range.overlaps(span)))
     }
 
     /// Checks if a span is disabled by a `disable-start`/`disable-end` block, as opposed to a

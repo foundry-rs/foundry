@@ -288,6 +288,10 @@ impl Printer {
     fn scan_string(&mut self, string: Cow<'static, str>) {
         if self.scan_stack.is_empty() {
             self.print_string(&string);
+            // A copy that ends with a line break still needs a break to indent the next line.
+            if !string.ends_with('\n') {
+                self.last_printed = Some(Token::String(string));
+            }
         } else {
             let len = string.len() as isize;
             self.buf.push(BufEntry { token: Token::String(string), size: len });

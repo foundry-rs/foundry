@@ -473,7 +473,8 @@ fn disabled_line_after_split_keyword_keeps_code() {
     function f(uint256 kind) internal {
         if (kind == 1) {
             a();
-        } else if (kind == 2)   b(); // forgefmt: disable-line
+        } else
+            if (kind == 2)   b(); // forgefmt: disable-line
         unchecked // forgefmt: disable-line
         {   total = kind   * 2; } // forgefmt: disable-line
         unchecked // comment
@@ -499,9 +500,8 @@ fn disabled_line_after_split_keyword_keeps_code() {
 
 #[test]
 fn disabled_line_after_condition_or_header_keeps_code() {
-    // A condition, a header item, or a declared tuple leaves the cursor next to its closing
-    // parenthesis. A copy that starts there must not drop the start of the disabled line, join it
-    // to the word before it, or change the code around it.
+    // A directive disables a part of a statement head or of a function header. The head is copied
+    // as a whole then, so the copy must not drop or repeat the code and comments around that part.
     let source = r#"interface I {
     function get(address self) external view
         returns (  uint256); // forgefmt: disable-line
@@ -602,39 +602,29 @@ contract C {
         returns (  uint256); // forgefmt: disable-line
     function find(address self) // forgefmt: disable-line
         returns (  uint256); // forgefmt: disable-line
-    function count(address self)
-        external
-        returns
+    function count(address self) external returns
         // forgefmt: disable-next-line
         (  uint256);
-    function set(address self) external returns (  uint256); // forgefmt: disable-line
-    function list(address self)
-        external
-        returns // comment
+    function set(address self) external returns
+        (  uint256); // forgefmt: disable-line
+    function list(address self) external returns // comment
         ( // forgefmt: disable-line
-            uint256 a,
-            uint256 b
-        );
+        uint256 a, uint256 b);
 }
 
 contract C {
     function g(uint256 kind)
         only(  kind) {} // forgefmt: disable-line
 
-    function g(bool self)
-        public
+    function g(bool self) public
         returns (  uint256) // forgefmt: disable-line
-        /* comment */
-    {
+        /* comment */ {
         a();
     }
 
-    function g(bytes32 self)
-        public
+    function g(bytes32 self) public
         returns (  uint256) // forgefmt: disable-line
-        /* one */
-        /* two */
-    {
+        /* one */ /* two */ {
         a();
     }
 
@@ -650,20 +640,20 @@ contract C {
         a();
     }
 
-    function f(uint256 kind)
-        public
-        pure
+    function f(uint256 kind) public pure
         only(  kind) // forgefmt: disable-line
         returns (uint256)
     { // forgefmt: disable-line
-        if (kind == 1)   a(); // forgefmt: disable-line
+        if
+            (kind == 1)   a(); // forgefmt: disable-line
         if // comment
         (kind == 2)   a(); // forgefmt: disable-line
         if (kind == 3)
         { // forgefmt: disable-line
             a();
         }
-        while (  kind > 4) { // forgefmt: disable-line
+        while
+            (  kind > 4) { // forgefmt: disable-line
             a();
         }
         if // comment
@@ -672,17 +662,13 @@ contract C {
             {   a(); } // forgefmt: disable-line
         do {
             a();
-        } while (  kind > 5); // forgefmt: disable-line
+        } while
+            (  kind > 5); // forgefmt: disable-line
         for (uint256 i; i < 1; i++)
             {   a(); // forgefmt: disable-line
         }
-        for (
-            uint256 i = 0;
-
-            // comment
-            i < 10;
-            ++i
-        )
+        for (uint256 i = 0; // comment
+            i < 10; ++i)
             { // forgefmt: disable-line
             a();
         }
@@ -691,13 +677,15 @@ contract C {
         }
         if (kind == 4) {
             a();
-        } else { // forgefmt: disable-line
+        } else
+            { // forgefmt: disable-line
             a();
         }
         (uint256 x, uint256 y) =
             two(  kind); // forgefmt: disable-line
         // forgefmt: disable-next-line
-        (uint256 v,   uint256 w) = two(kind);
+        (uint256 v,   uint256 w) =
+            two(kind);
         unchecked
             /* comment */ {   x = y   * 2; // forgefmt: disable-line
         }
@@ -708,22 +696,13 @@ contract C {
     let path = Path::new("test.sol");
     assert_eq!(format(source, path, config.clone()), expected);
     assert_eq!(format(expected, path, config.clone()), expected);
-    // A `disable-next-line` comment is copied with the `\r` before its line break. All other line
-    // breaks are printed or start a copy, which leaves out the `\r`.
-    let directive = "// forgefmt: disable-next-line";
-    assert_eq!(
-        format(&source.replace('\n', "\r\n"), path, config.clone()),
-        expected.replace(&format!("{directive}\n"), &format!("{directive}\r\n"))
-    );
-    // Whitespace before the line break is not part of the disabled line.
-    let source = source.replace("pure\n", "pure \n").replace("else\n", "else \n");
-    assert_eq!(format(&source, path, config), expected);
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
 }
 
 #[test]
 fn disabled_block_before_body_is_idempotent() {
-    // The comment after a head is printed inside its parentheses, and a disabled block that starts
-    // or ends there meets the disabled line of the brace.
+    // A disabled block starts or ends between a head and the disabled line of its brace.
     let source = r#"contract C {
     // forgefmt: disable-start
     function g()   returns   (uint256 r)
@@ -755,19 +734,18 @@ fn disabled_block_before_body_is_idempotent() {
     // forgefmt: disable-end
     {   r = 1;   } // forgefmt: disable-line
 
-
     function f(bool a) public {
-        while (a // forgefmt: disable-start
-) { // forgefmt: disable-line
+        while (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
             x(  1);
             // forgefmt: disable-end
         }
-        if (a // forgefmt: disable-start
-) { // forgefmt: disable-line
+        if (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
             x(  1);
             // forgefmt: disable-end
         }
-        for (uint256 i; i < 1; i++)  // forgefmt: disable-start
+        for (uint256 i; i < 1; i++) // forgefmt: disable-start
         { // forgefmt: disable-line
             x(  1);
             // forgefmt: disable-end
@@ -800,23 +778,22 @@ fn disabled_end_of_split_head_keeps_spacing() {
     function f(uint256 a) public {
         for (uint256 i; i < 1;
             i++)   {   x(  1); } // forgefmt: disable-line
-        while (a == 1)   {   x(  1); } // forgefmt: disable-line
-        if (a == 1)   {   x(  1); } // forgefmt: disable-line
+        while (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
+        if (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
     }
 }
 "#;
     assert_eq!(format(source, path, config.clone()), expected);
-    // The `\r` before a disabled line is not part of it, so the head is joined.
-    assert_eq!(
-        format(&source.replace('\n', "\r\n"), path, config),
-        expected.replace("i < 1;\n            i++", "i < 1; i++")
-    );
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
 }
 
 #[test]
 fn disabled_brace_after_comment_keeps_spacing() {
-    // The indent before a disabled brace belongs to its line, which the printer joins to the head,
-    // and a comment copied from a disabled line keeps the spaces around it.
+    // A comment before a disabled brace stays there, instead of moving into the parentheses of the
+    // condition or before `else`.
     let source = r#"contract C {
     function f(uint256 k) public {
         while (k > 0) // z
@@ -843,19 +820,20 @@ fn disabled_brace_after_comment_keeps_spacing() {
 "#;
     let expected = r#"contract C {
     function f(uint256 k) public {
-        while (k > 0 // z
-) { // forgefmt: disable-line
+        while (k > 0) // z
+        { // forgefmt: disable-line
             x(1);
         }
         if (k > 0) {
             x(1);
-        } // z
-else { // forgefmt: disable-line
+        } else // z
+        { // forgefmt: disable-line
             x(1);
         }
         if (k > 1) {
             x(1);
-        } /* z */ else {   x(  1); // forgefmt: disable-line
+        } /* z */ else
+        {   x(  1); // forgefmt: disable-line
             x(2);
         }
         if (k > 2) {
@@ -872,8 +850,7 @@ else { // forgefmt: disable-line
 
 #[test]
 fn comment_between_disabled_head_and_body_is_idempotent() {
-    // A comment on its own line prints its line break itself, and the space before a disabled
-    // brace must not decide whether the condition fits.
+    // Whether the condition fits must not depend on the comment that is copied with it.
     let source = r#"contract C {
     function f() public {
         // forgefmt: disable-next-line
@@ -910,12 +887,11 @@ fn comment_between_disabled_head_and_body_is_idempotent() {
         }
         // forgefmt: disable-next-line
         while (foo(aaaaaaa, bbbbbbbbb))
-        /* c */
-        {
+        /* c */ {
             x(1);
         }
-        while (foo(aaaaaaa, bbbbbbbbb) /* c */
-) { // forgefmt: disable-line
+        while (foo(aaaaaaa, bbbbbbbbb)) /* c */
+        { // forgefmt: disable-line
             x(1);
         }
     }
@@ -925,6 +901,86 @@ fn comment_between_disabled_head_and_body_is_idempotent() {
     let path = Path::new("test.sol");
     assert_eq!(format(source, path, config.clone()), expected);
     assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn disabled_line_in_statement_keeps_all_code() {
+    // Disable each line of each statement in turn. Apart from braces and whitespace, the output
+    // must have the same code, and each comment once.
+    let statements = [
+        "if (a == // z\n1) // y\n{ x(  1);\nx(  2); }",
+        "if (a ==\n1) // y\nx(  1);\nelse // z\nx(  2);",
+        "if (b) { x(  1); } else // z\nif (a ==\n1) {}\nelse\n{ x(  2);\n}",
+        "while (foo(aaaaaaa,\nbbbbbbbbb)) // z\n{ x(  1);\nx(  2); }",
+        "while (b) a\n= 1;",
+        "for (uint256 i; i < 1;\ni++) // z\n{ x(  1);\nx(  2); }",
+        "for (;;)\nif (a ==\n1) {}",
+        "do {\nx(  1);\n}\nwhile (a == // z\n1);",
+        "unchecked // z\n{ x(  1);\nx(  2); }",
+        "(uint256 p,\nuint256   q) =\ntwo(  1);",
+        "try c.d() {\nx(  1);\n} catch {\nif (b) {\nx(  1);\n}\n}",
+    ];
+    let path = Path::new("test.sol");
+    let code_and_comments = |s: &str| {
+        let (mut code, mut comments) = (String::new(), Vec::new());
+        for line in s.lines() {
+            let (before, comment) = line.split_once("//").unwrap_or((line, ""));
+            code.extend(before.chars().filter(|c| !c.is_whitespace() && !matches!(c, '{' | '}')));
+            comments.extend((!comment.is_empty()).then(|| comment.trim().to_string()));
+        }
+        comments.sort();
+        (code, comments)
+    };
+    for statement in statements {
+        for disabled in 0..statement.lines().count() {
+            for (line_length, wrap_comments, newline) in
+                [(120, false, "\n"), (40, false, "\r\n"), (40, true, "\n"), (120, true, "\r\n")]
+            {
+                let mut source =
+                    String::from("contract C {\nfunction f(uint256 a, bool b) public {\n");
+                for (i, line) in statement.lines().enumerate() {
+                    let is_disabled = i == disabled;
+                    if is_disabled && line.contains("//") {
+                        source.push_str("// forgefmt: disable-next-line\n");
+                    }
+                    source.push_str(line);
+                    if is_disabled && !line.contains("//") {
+                        source.push_str(" // forgefmt: disable-line");
+                    }
+                    source.push('\n');
+                }
+                source.push_str("y(  3);\n}\n}\n");
+                let source = source.replace('\n', newline);
+                let config =
+                    Arc::new(FormatterConfig { line_length, wrap_comments, ..Default::default() });
+                let formatted = format(&source, path, config.clone());
+                assert_eq!(
+                    code_and_comments(&formatted),
+                    code_and_comments(&source),
+                    "{source}\n{formatted}"
+                );
+                assert_eq!(format(&formatted, path, config), formatted, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn disabled_brace_and_statement_keep_closing_brace() {
+    // The copies are wider than a line, so they are printed directly. The closing brace must not
+    // end up in the comment.
+    let source = r#"contract C {
+    function f(bool b) public {
+        if (b) {} /* c */
+        else
+        { // forgefmt: disable-line
+            x(  3); // forgefmt: disable-line
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 32, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), source);
 }
 
 #[test]

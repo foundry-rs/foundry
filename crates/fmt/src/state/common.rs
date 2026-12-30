@@ -739,6 +739,10 @@ impl<'ast> State<'_, 'ast> {
                 && (!is_last
                     || self.peek_comment_before(pos_hi).is_some_and(|cmnt| cmnt.style.is_mixed()))
             {
+                if !self.cursor.enabled && !self.is_bol_or_only_ind() {
+                    // The end of the statement is copied, so the next copy starts at this break.
+                    self.print_sep_unhandled(Separator::Hardbreak);
+                }
                 self.hardbreak_if_not_bol();
                 continue;
             }
@@ -780,7 +784,7 @@ impl<'ast> State<'_, 'ast> {
         }
         self.end();
         if block_format.with_braces() {
-            self.print_word("}");
+            self.print_closing_brace(pos_hi);
         }
 
         // restore block depth

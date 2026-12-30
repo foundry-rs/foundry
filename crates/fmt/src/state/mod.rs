@@ -120,6 +120,9 @@ pub(super) struct State<'sess, 'ast> {
     directive_doc_groups: Vec<Span>,
     /// Source range copied verbatim by the latest run of contiguous `print_span` calls.
     copied: Option<Span>,
+    /// Start of the next `else` that is copied. Comments after it are copied with it, so they must
+    /// not be printed as trailing comments of the statement before it.
+    copied_else: Option<BytePos>,
     /// Start of each type in an expression, with the width that the printed spelling of its
     /// integer types adds, in source order.
     expr_int_types: Vec<(BytePos, isize)>,
@@ -261,6 +264,7 @@ impl<'sess> State<'sess, '_> {
             cursor: SourcePos { pos: file.start_pos, enabled: true },
             directive_doc_groups,
             copied: None,
+            copied_else: None,
             expr_int_types: Vec::new(),
             has_crlf: false,
             contract: None,
@@ -376,14 +380,10 @@ impl<'sess> State<'sess, '_> {
     /// Returns whether only whitespace precedes the span on its first line, and only whitespace
     /// or a line comment follows it on its last line.
     fn has_no_code_on_its_lines(&self, span: Span) -> bool {
-        self.is_first_on_line(span.lo()) && !self.has_code_after_on_its_line(span)
-    }
-
-    /// Returns whether only whitespace precedes `pos` on its line.
-    fn is_first_on_line(&self, pos: BytePos) -> bool {
-        let Some(offset) = pos.0.checked_sub(self.file.start_pos.0) else { return false };
-        let before = &self.file.src[..offset as usize];
+        let Some(lo) = span.lo().0.checked_sub(self.file.start_pos.0) else { return false };
+        let before = &self.file.src[..lo as usize];
         before[before.rfind('\n').map_or(0, |i| i + 1)..].trim().is_empty()
+            && !self.has_code_after_on_its_line(span)
     }
 
     /// Returns whether the comment is a non-empty block doc comment that `docs_style = "line"`
@@ -464,6 +464,16 @@ impl<'sess> State<'sess, '_> {
         self.cursor.advance_to(span.hi(), false);
     }
 
+    /// Prints the closing brace that ends at `hi`, unless it was copied together with a disabled
+    /// statement or comment on its line.
+    fn print_closing_brace(&mut self, hi: BytePos) {
+        let brace = Span::new(hi - BytePos(1), hi);
+        if !self.copied.is_some_and(|copied| copied.contains(brace)) {
+            self.word("}");
+            self.cursor.advance_to(hi, true);
+        }
+    }
+
     /// Returns `true` if the span is disabled and has been printed as-is.
     #[must_use]
     fn handle_span(&mut self, span: Span, skip_prev_cmnts: bool) -> bool {
@@ -484,6 +494,10 @@ impl<'sess> State<'sess, '_> {
             return true;
         }
         let mut cursor_span = self.cursor.span(span.hi());
+        // A disabled line starts after the `\r` of the CRLF line break before it.
+        if self.is_at_crlf() && !self.inline_config.is_disabled(cursor_span) {
+            cursor_span = cursor_span.with_lo(self.cursor.pos + BytePos(1));
+        }
         if self.inline_config.is_disabled(cursor_span) {
             // A hardbreak indents the line that the copy starts. Skip the source indent before the
             // span, or each run adds it to the printed one. A line break is not part of the indent:
@@ -502,6 +516,20 @@ impl<'sess> State<'sess, '_> {
             return true;
         }
         false
+    }
+
+    /// Prints the span as-is, although only a part of it may be disabled.
+    fn copy_span(&mut self, mut span: Span) {
+        if self.copied.is_some_and(|copied| copied.contains(span.with_hi(span.lo() + BytePos(1)))) {
+            span = span.with_lo(self.cursor.pos);
+        } else if self.cursor.pos < span.lo() && self.is_bol_after_verbatim_break() {
+            // A line started by a copy gets no indent, so copy the disabled one.
+            let _ = self.print_span_if_disabled(self.cursor.span(span.lo()));
+        }
+        // The length of the copied source must not wrap what is printed before it.
+        self.neverbreak();
+        self.print_span_cold(span);
+        self.cursor.pos = span.hi();
     }
 
     #[cold]
@@ -572,48 +600,6 @@ impl<'sess> State<'sess, '_> {
         }
         if !w.is_empty() {
             self.word(w);
-        }
-    }
-
-    /// Moves the cursor to the end of the line if only whitespace follows a printed token that ends
-    /// at `hi`, and the next line is disabled. The copy of that line then includes the line break.
-    ///
-    /// The whitespace, which includes the `\r` of a CRLF line break, is not disabled itself. A list
-    /// leaves the cursor one byte past its closing parenthesis, so this can move it back.
-    fn move_cursor_before_disabled_line(&mut self, hi: BytePos) {
-        let rest = &self.file.src[(hi.0 - self.file.start_pos.0) as usize..];
-        let line_break = rest.trim_start_matches([' ', '\t', '\r']);
-        let lf = hi + BytePos((rest.len() - line_break.len()) as u32);
-        if self.cursor.pos <= hi + BytePos(1)
-            && line_break.starts_with('\n')
-            && self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)))
-        {
-            self.cursor.pos = lf;
-        }
-    }
-
-    /// Prints the keyword `w` at `pos` and any comments between it and `next_pos`, where a verbatim
-    /// copy starts.
-    fn print_word_before_copy(&mut self, pos: BytePos, w: &'static str, next_pos: BytePos) {
-        let hi = pos + BytePos(w.len() as u32);
-        self.print_word_at(pos, w);
-        if self.peek_comment_before(next_pos).is_none() {
-            self.print_word_at(hi, " ");
-            return;
-        }
-        // Comments on a disabled line are copied with the source before them, which is the line
-        // break or the rest of the keyword's line.
-        self.cursor.advance_to(hi, !self.inline_config.is_disabled(Span::new(pos, hi)));
-        self.move_cursor_before_disabled_line(hi);
-        if !self.print_span_if_disabled(self.cursor.span(next_pos)) {
-            let last = self.print_comments(next_pos, CommentConfig::default().trailing_no_break());
-            if last.is_some_and(|style| style.is_trailing()) {
-                self.move_cursor_before_disabled_line(self.cursor.pos);
-                self.print_sep(Separator::Hardbreak);
-            }
-            if !self.cursor.enabled {
-                let _ = self.print_span_if_disabled(self.cursor.span(next_pos));
-            }
         }
     }
 
@@ -869,18 +855,14 @@ impl<'sess> State<'sess, '_> {
 
 /// Comment-related methods.
 impl<'sess> State<'sess, '_> {
-    /// Returns `true` if the source from the cursor to the end of a comment at `span` is disabled,
-    /// so that the copy of the comment includes the source before it.
-    fn continues_disabled_region(&self, span: Span) -> bool {
-        !self.cursor.enabled && self.inline_config.is_disabled(self.cursor.span(span.hi()))
-    }
-
     /// Returns `None` if the span is disabled and has been printed as-is.
     #[must_use]
     fn handle_comment(&mut self, cmnt: Comment, skip_break: bool) -> Option<Comment> {
         // A disabled comment that does not continue the previous disabled region (e.g. a
         // `disable-next-line` right after a `disable-line`) must be laid out like the enabled case.
-        if !self.continues_disabled_region(cmnt.span) {
+        let continues_disabled_region = !self.cursor.enabled
+            && self.inline_config.is_disabled(self.cursor.span(cmnt.span.hi()));
+        if !continues_disabled_region {
             if self.inline_config.is_disabled(cmnt.span) {
                 // The comment is copied verbatim below, which appends it to whatever was printed
                 // last. An isolated comment had a line of its own in the source, so give it that
@@ -1541,6 +1523,7 @@ impl<'sess> State<'sess, '_> {
     where
         'sess: 'b,
     {
+        let next_pos = next_pos.into_iter().chain(self.copied_else).min();
         self.comments.peek_trailing_in_file(self.file, span_pos, next_pos).map(|(cmnt, _)| cmnt)
     }
 
@@ -1551,6 +1534,7 @@ impl<'sess> State<'sess, '_> {
         config: Option<CommentConfig>,
     ) -> bool {
         let mut printed = 0;
+        let next_pos = next_pos.into_iter().chain(self.copied_else).min();
         if let Some((_, n)) = self.comments.peek_trailing_in_file(self.file, span_pos, next_pos) {
             let config =
                 config.unwrap_or(CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());
