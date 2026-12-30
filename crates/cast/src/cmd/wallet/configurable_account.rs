@@ -116,7 +116,7 @@ pub(crate) async fn new_wallet_is_configurable(
                 Some(FoundryHardfork::Tempo(hardfork)) => {
                     (format!("the configured hardfork {hardfork}"), Some(hardfork))
                 }
-                _ => scheduled_hardfork(Chain::from_id(TEMPO_MAINNET)),
+                _ => scheduled_hardfork(Chain::tempo_mainnet()),
             }),
             None => None,
         },
@@ -144,9 +144,6 @@ pub(crate) async fn new_wallet_is_configurable(
     }
     Ok(false)
 }
-
-/// Tempo mainnet's chain ID.
-const TEMPO_MAINNET: u64 = 4217;
 
 /// Asks the configured RPC for its Tempo hardfork. Returns `None` for a non-Tempo chain.
 async fn rpc_tempo_hardfork(config: &Config) -> Result<Option<(String, Option<TempoHardfork>)>> {
