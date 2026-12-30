@@ -2068,11 +2068,28 @@ contract FailingSnapshotTest is DSTest {
    "#,
     );
 
-    let assert = cmd.args(["snapshot", "--snap", "failed.snap"]).assert_failure();
+    let args = ["snapshot", "--snap", "failed.snap"];
+    let assert = cmd.args(args).assert_failure();
     let output = assert.get_output();
     assert!(output.stderr_lossy().contains(
         "Error: gas snapshot file \"failed.snap\" was not written because the test run failed"
     ));
+
+    let expected = r#"{"src/FailingSnapshot.t.sol:FailingSnapshotTest": {
+        "test_results": {"testSnapshotFailure()": {"status": "Failure", "...": "{...}"}},
+        "...": "{...}"
+    }}"#;
+    cmd.arg("--json").assert_json_stdout_with_status(false, expected).code(1);
+    cmd.forge_fuse().args(args).arg("--junit").assert_code(1).stdout_eq(str![[r#"
+<?xml version="1.0" encoding="UTF-8"?>
+...
+        <testcase name="testSnapshotFailure()" [..]>
+            <failure/>
+...
+</testsuites>
+
+
+"#]]);
     assert!(!prj.root().join("failed.snap").exists());
 }
 
