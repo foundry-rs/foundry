@@ -107,9 +107,13 @@ impl RevertDecoder {
         }
     }
 
-    /// Adds a custom error to use for decoding.
+    /// Adds a custom error to use for decoding, unless it is already known.
     pub fn push_error(&mut self, error: Error) {
-        self.errors.entry(error.selector()).or_default().push(error);
+        let errors = self.errors.entry(error.selector()).or_default();
+        // The same ABIs are added again for each trace that a decoder identifies.
+        if !errors.contains(&error) {
+            errors.push(error);
+        }
     }
 
     /// Tries to decode an error message from the given revert bytes.
@@ -250,6 +254,18 @@ mod tests {
             trimmed_hex(&hex::decode("492077697368207275737420737570706F72746564206869676865722D6B696E646564207479706573").unwrap()),
             "49207769736820727573742073757070…6865722d6b696e646564207479706573 (41 bytes)"
         );
+    }
+
+    #[test]
+    fn known_errors_are_not_added_again() {
+        let mut decoder = RevertDecoder::new();
+        // These errors share a selector.
+        let errors = ["burn(uint256)", "collate_propagate_storage(bytes16)", "burn(uint256)"];
+        for error in errors {
+            decoder.push_error(error.parse().unwrap());
+        }
+        let known = decoder.errors.values().flatten().map(|e| e.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(known, ["burn", "collate_propagate_storage"]);
     }
 
     // https://github.com/foundry-rs/foundry/issues/10162
