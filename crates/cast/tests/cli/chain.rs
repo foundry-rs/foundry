@@ -349,6 +349,23 @@ async fn chain_unknown(cmd: _) {
 }
 
 #[casttest]
+async fn chain_tempo_moderato_genesis(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let mut genesis = serde_json::to_value(
+        handle.http_provider().get_block_by_number(0.into()).await.unwrap().unwrap(),
+    )
+    .unwrap();
+    genesis["hash"] = json!("0xba49153e6f3996a340f3fe3d69e7c0826b717ae672cb115cf0527cada0b78e9e");
+    let (rpc, _) = foundry_test_utils::rpc::spawn_rpc_proxy_canned_method(
+        handle.http_endpoint(),
+        "eth_getBlockByNumber",
+        genesis,
+    )
+    .await;
+    cmd.args(["chain", "--rpc-url", &rpc]).assert_success().stdout_eq("tempo-moderato\n");
+}
+
+#[casttest]
 async fn age(cmd: _) {
     let (_, handle) =
         anvil::spawn(NodeConfig::test().with_genesis_timestamp(Some(1_645_099_200u64))).await;
