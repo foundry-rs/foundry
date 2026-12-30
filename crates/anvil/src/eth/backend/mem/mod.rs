@@ -3694,6 +3694,17 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
     let proof =
         builder.take_proof_nodes().into_nodes_sorted().into_iter().map(|(_, v)| v).collect();
 
+    account_proof(db, address, keys, proof, |account| prove_storage(&account.storage, keys))
+}
+
+/// Builds the proof response of `address` and its storage `keys` from the account's trie proof.
+fn account_proof(
+    db: &AddressMap<DbAccount>,
+    address: Address,
+    keys: &[B256],
+    proof: Vec<Bytes>,
+    prove_storage: impl FnOnce(&DbAccount) -> (B256, Vec<Vec<Bytes>>),
+) -> AccountProof {
     // An account that is not in the state trie has zero code and storage hashes, and its storage
     // entries have empty proofs.
     let Some(account) =
@@ -3710,7 +3721,7 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
         };
     };
 
-    let (storage_hash, storage_proofs) = prove_storage(&account.storage, keys);
+    let (storage_hash, storage_proofs) = prove_storage(account);
 
     AccountProof {
         address,
