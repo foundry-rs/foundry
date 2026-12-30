@@ -6126,6 +6126,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tempo-alloy 1.18.0",
+ "tempo-contracts 1.18.0",
  "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tokio",

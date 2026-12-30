@@ -5,7 +5,7 @@ use crate::{
     build::LinkedBuildData,
     owner_approvals::{self, OfflineOwners},
     progress::ScriptProgress,
-    receipts::is_mined_receipt_for,
+    receipts::{format_fees_paid, is_mined_receipt_for},
     recovery::{AttemptKind, DelegatedStatus},
     sequence::{
         DelegatedResolution, ScriptSequenceKind, completed_transaction_prefix, operation_ordinal,
@@ -16,7 +16,7 @@ use crate::{
     },
     verify::BroadcastedState,
 };
-use alloy_chains::{Chain, NamedChain};
+use alloy_chains::Chain;
 use alloy_consensus::{SignableTransaction, Signed, transaction::SignerRecoverable};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{
@@ -1670,31 +1670,30 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     }
                 }
 
-                let (total_gas, avg_gas_price, total_paid) = fee_totals(
+                let (total_gas, avg_gas_price) = fee_totals(
                     sequence.receipts.iter().map(|r| (r.gas_used(), r.effective_gas_price())),
                 );
-                let paid = format_units(total_paid, 18).unwrap_or_else(|_| "N/A".to_string());
-                let avg_gas_price = avg_gas_price
-                    .and_then(|avg| format_units(avg, 9).ok())
-                    .unwrap_or_else(|| "N/A".to_string());
+                let (paid, tempo) = format_fees_paid(sequence.chain.into(), &sequence.receipts);
+                // Tempo fees round per transaction, so a gas price multiplier would mislead.
+                let gas = if tempo {
+                    format!("{total_gas} gas")
+                } else {
+                    let avg_gas_price = avg_gas_price
+                        .and_then(|avg| format_units(avg, 9).ok())
+                        .unwrap_or_else(|| "N/A".to_string());
+                    format!(
+                        "{total_gas} gas * avg {} gwei",
+                        avg_gas_price.trim_end_matches('0').trim_end_matches('.')
+                    )
+                };
 
-                let token_symbol = NamedChain::try_from(sequence.chain)
-                    .unwrap_or_default()
-                    .native_currency_symbol()
-                    .unwrap_or("ETH");
                 // Reverted transactions have no stored receipt, so their fees are not included.
                 let excluded = match sequence.reverted.len() {
                     0 => String::new(),
                     1 => ", excluding 1 reverted transaction".to_string(),
                     n => format!(", excluding {n} reverted transactions"),
                 };
-                seq_progress.lock().set_status(&format!(
-                    "Total Paid: {} {} ({} gas * avg {} gwei{excluded})\n",
-                    paid.trim_end_matches('0'),
-                    token_symbol,
-                    total_gas,
-                    avg_gas_price.trim_end_matches('0').trim_end_matches('.')
-                ));
+                seq_progress.lock().set_status(&format!("Total Paid: {paid} ({gas}{excluded})\n"));
                 seq_progress.lock().finish();
                 Ok::<_, eyre::Report>(false)
             };
@@ -2355,23 +2354,11 @@ impl BundledState<TempoEvmNetwork> {
         sequences.save(true, false)?;
 
         let total_gas = receipt.gas_used();
-        let gas_price = receipt.effective_gas_price();
-        let total_paid = u128::from(total_gas).saturating_mul(gas_price);
-        let paid = format_units(total_paid, 18).unwrap_or_else(|_| "N/A".to_string());
-        let gas_price_gwei = format_units(gas_price, 9).unwrap_or_else(|_| "N/A".to_string());
-
-        let token_symbol = NamedChain::try_from(chain)
-            .unwrap_or_default()
-            .native_currency_symbol()
-            .unwrap_or("ETH");
+        let (paid, _) = format_fees_paid(chain.into(), [&receipt]);
         let resumed =
             resumed.then(|| format!("\n(resumed from previous run, {remaining_len} tx(s))"));
         sh_println!(
-            "\nTotal Paid: {} {} ({} gas * {} gwei){}",
-            paid.trim_end_matches('0'),
-            token_symbol,
-            total_gas,
-            gas_price_gwei.trim_end_matches('0').trim_end_matches('.'),
+            "\nTotal Paid: {paid} ({total_gas} gas){}",
             resumed.as_deref().unwrap_or_default(),
         )?;
 
@@ -2553,19 +2540,14 @@ where
     Ok(())
 }
 
-/// Returns the total gas used, the average gas price and the total fee paid in wei for the given
+/// Returns the total gas used and the average gas price for the given
 /// `(gas_used, effective_gas_price)` receipt pairs.
-fn fee_totals(receipts: impl IntoIterator<Item = (u64, u128)>) -> (u64, Option<u128>, u128) {
-    let (count, total_gas, total_gas_price, total_paid) =
-        receipts.into_iter().fold((0u128, 0u64, 0u128, 0u128), |acc, (gas_used, gas_price)| {
-            (
-                acc.0 + 1,
-                acc.1 + gas_used,
-                acc.2.saturating_add(gas_price),
-                acc.3.saturating_add(u128::from(gas_used).saturating_mul(gas_price)),
-            )
+fn fee_totals(receipts: impl IntoIterator<Item = (u64, u128)>) -> (u64, Option<u128>) {
+    let (count, total_gas, total_gas_price) =
+        receipts.into_iter().fold((0u128, 0u64, 0u128), |acc, (gas_used, gas_price)| {
+            (acc.0 + 1, acc.1 + gas_used, acc.2.saturating_add(gas_price))
         });
-    (total_gas, total_gas_price.checked_div(count), total_paid)
+    (total_gas, total_gas_price.checked_div(count))
 }
 
 /// Describes the failed script run that `--resume` performed to collect missing signers.
@@ -3187,10 +3169,7 @@ mod tests {
         let gwei = 1_000_000_000;
         let receipts = [(30_000_000, 1_000 * gwei), (30_000_000, 2_000 * gwei)];
 
-        assert_eq!(
-            fee_totals(receipts),
-            (60_000_000, Some(1_500 * gwei), 90_000_000_000_000_000_000)
-        );
+        assert_eq!(fee_totals(receipts), (60_000_000, Some(1_500 * gwei)));
     }
 
     #[tokio::test]

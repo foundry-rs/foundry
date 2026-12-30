@@ -1,17 +1,23 @@
 use alloy_chains::{Chain, NamedChain};
 use alloy_network::{Network, ReceiptResponse};
-use alloy_primitives::{TxHash, U256, utils::format_units};
+use alloy_primitives::{Address, TxHash, U256, utils::format_units};
 use alloy_provider::{
     PendingTransactionBuilder, PendingTransactionError, Provider, RootProvider, WatchTxError,
 };
 use eyre::{Result, eyre};
 use forge_script_sequence::ScriptSequence;
-use foundry_common::{retry, retry::RetryError, shell};
+use foundry_common::{
+    FoundryReceiptResponse, retry, retry::RetryError, shell, tempo::known_fee_token_symbol,
+};
 use indicatif::MultiProgress;
+
 use std::{
+    collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+use tempo_contracts::precompiles::tip20::DECIMALS as TIP20_DECIMALS;
+use tempo_primitives::transaction::calc_gas_balance_spending;
 
 /// Marker error type for pending receipts
 #[derive(Debug, thiserror::Error)]
@@ -140,12 +146,61 @@ pub(crate) fn is_mined_receipt_for<R: ReceiptResponse>(receipt: &R, hash: TxHash
         && receipt.transaction_index().is_some()
 }
 
+/// Formats the fees the receipts paid and returns whether they are Tempo fees.
+///
+/// Tempo receipts are charged in their fee token, rounded up to TIP-20 units per transaction, with
+/// one total per token; a Tempo receipt without a fee token was free. Other receipts pay
+/// `gas_used * effective_gas_price` in the chain's native currency.
+pub fn format_fees_paid<'a, R: ReceiptResponse + FoundryReceiptResponse + 'a>(
+    chain: Chain,
+    receipts: impl IntoIterator<Item = &'a R>,
+) -> (String, bool) {
+    let mut native = U256::ZERO;
+    let mut tokens = BTreeMap::<Address, U256>::new();
+    let mut tempo = false;
+    for receipt in receipts {
+        let (gas_used, gas_price) = (receipt.gas_used(), receipt.effective_gas_price());
+        match receipt.tempo_fee_token() {
+            Some(fee_token) => {
+                tempo = true;
+                if let Some(token) = fee_token {
+                    *tokens.entry(token).or_default() +=
+                        calc_gas_balance_spending(gas_used, gas_price);
+                }
+            }
+            None => native += U256::from(gas_used).saturating_mul(U256::from(gas_price)),
+        }
+    }
+
+    if !tempo {
+        let paid = format_units(native, 18).unwrap_or_else(|_| "N/A".to_string());
+        let symbol = NamedChain::try_from(chain)
+            .unwrap_or_default()
+            .native_currency_symbol()
+            .unwrap_or("ETH");
+        return (format!("{} {symbol}", paid.trim_end_matches('0')), false);
+    }
+    let totals = tokens
+        .into_iter()
+        .map(|(token, paid)| {
+            let paid = format_units(paid, TIP20_DECIMALS).unwrap_or_else(|_| "N/A".to_string());
+            let symbol =
+                known_fee_token_symbol(token).map_or_else(|| token.to_string(), str::to_string);
+            format!("{} {symbol}", paid.trim_end_matches('0').trim_end_matches('.'))
+        })
+        .collect::<Vec<_>>();
+    (if totals.is_empty() { "0".to_string() } else { totals.join(" + ") }, true)
+}
+
 /// Prints parts of the receipt to stdout
 pub fn format_receipt<N: Network>(
     chain: Chain,
     receipt: &N::ReceiptResponse,
     sequence: Option<&ScriptSequence<N>>,
-) -> String {
+) -> String
+where
+    N::ReceiptResponse: FoundryReceiptResponse,
+{
     let gas_used = receipt.gas_used();
     let gas_price = receipt.effective_gas_price();
     let block_number = receipt.block_number().unwrap_or_default();
@@ -212,20 +267,17 @@ pub fn format_receipt<N: Network>(
             gas = if gas_price == 0 {
                 format!("Gas Used: {gas_used}")
             } else {
-                let paid = format_units((gas_used as u128).saturating_mul(gas_price), 18)
-                    .unwrap_or_else(|_| "N/A".into());
-                let gas_price =
-                    format_units(U256::from(gas_price), 9).unwrap_or_else(|_| "N/A".into());
-                let token_symbol = NamedChain::try_from(chain)
-                    .unwrap_or_default()
-                    .native_currency_symbol()
-                    .unwrap_or("ETH");
-                format!(
-                    "Paid: {} {} ({gas_used} gas * {} gwei)",
-                    paid.trim_end_matches('0'),
-                    token_symbol,
-                    gas_price.trim_end_matches('0').trim_end_matches('.')
-                )
+                let (paid, tempo) = format_fees_paid(chain, [receipt]);
+                if tempo {
+                    format!("Paid: {paid} ({gas_used} gas)")
+                } else {
+                    let gas_price =
+                        format_units(U256::from(gas_price), 9).unwrap_or_else(|_| "N/A".into());
+                    format!(
+                        "Paid: {paid} ({gas_used} gas * {} gwei)",
+                        gas_price.trim_end_matches('0').trim_end_matches('.')
+                    )
+                }
             },
         )
     }
@@ -239,6 +291,7 @@ mod tests {
     use alloy_provider::{ProviderBuilder, mock::Asserter};
     use alloy_rpc_types::{TransactionReceipt, TransactionRequest};
     use std::collections::VecDeque;
+    use tempo_alloy::rpc::TempoTransactionReceipt;
 
     fn mock_receipt(tx_hash: B256, success: bool) -> TransactionReceipt {
         serde_json::from_value(serde_json::json!({
@@ -573,5 +626,71 @@ mod tests {
 
         assert_eq!(returned_hash, tx_hash);
         assert!(matches!(status.unwrap(), TxStatus::Success(_)));
+    }
+
+    #[test]
+    fn format_fees_paid_matches_tempo_charges() {
+        let payer = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+        let alpha = "0x20c0000000000000000000000000000000000001";
+        let path = "0x20c0000000000000000000000000000000000000";
+        let json = |gas_used: u64, gas_price: u128, fee: serde_json::Value| {
+            let mut receipt =
+                serde_json::to_value(mock_receipt(B256::repeat_byte(0x42), true)).unwrap();
+            receipt["gasUsed"] = format!("{gas_used:#x}").into();
+            receipt["effectiveGasPrice"] = format!("{gas_price:#x}").into();
+            receipt.as_object_mut().unwrap().extend(fee.as_object().unwrap().clone());
+            receipt
+        };
+        let tempo = |gas_used, gas_price, token: Option<&str>| {
+            let fee = match token {
+                Some(token) => serde_json::json!({"feePayer": payer, "feeToken": token}),
+                None => serde_json::json!({"feePayer": payer}),
+            };
+            serde_json::from_value::<TempoTransactionReceipt>(json(gas_used, gas_price, fee))
+                .unwrap()
+        };
+        let paid = |receipts: &[TempoTransactionReceipt]| {
+            format_fees_paid(Chain::from_id(31337), receipts)
+        };
+
+        // Gas used and prices from three anvil --tempo transfers whose payer's AlphaUSD balance
+        // fell by 3671 units; one total over all three rounds to 3669.
+        let charged = [
+            tempo(271_000, 12_000_000_001, Some(alpha)),
+            tempo(21_040, 10_540_650_001, Some(alpha)),
+            tempo(21_200, 9_225_840_942, Some(alpha)),
+        ];
+        assert_eq!(paid(&charged), ("0.003671 AlphaUSD".to_string(), true));
+
+        // Each fee token gets its own total, and a token without a known symbol shows its address.
+        let unknown = "0x20c00000000000000000000000000000000000ff";
+        assert_eq!(
+            paid(&[
+                tempo(21_000, 20_000_000_000, Some(path)),
+                charged[0].clone(),
+                tempo(21_000, 20_000_000_000, Some(unknown)),
+            ]),
+            (format!("0.00042 PathUSD + 0.003253 AlphaUSD + 0.00042 {unknown}"), true)
+        );
+
+        // A Tempo receipt without a fee token was free and adds nothing.
+        let free = tempo(21_000, 20_000_000_000, None);
+        assert_eq!(
+            paid(&[charged[0].clone(), free.clone()]),
+            ("0.003253 AlphaUSD".to_string(), true)
+        );
+        assert_eq!(paid(&[free]), ("0".to_string(), true));
+
+        // Other receipts pay the native currency, in wei.
+        let native = serde_json::from_value::<TransactionReceipt>(json(
+            21_000,
+            20_000_000_001,
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        assert_eq!(
+            format_fees_paid(Chain::from_id(31337), [&native]),
+            ("0.000420000000021 ETH".to_string(), false)
+        );
     }
 }
