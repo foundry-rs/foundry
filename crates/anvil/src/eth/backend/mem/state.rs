@@ -56,13 +56,13 @@ pub(crate) fn record_dirty_diff(
     accounts: &AddressMap<DbAccount>,
     previous: &AddressMap<DbAccount>,
 ) {
-    // Removed accounts can return before the caches are used again, without their old storage.
-    for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
-        dirty.entry(*address).or_default().reset_storage = true;
-    }
+    // Counting matches lets the reverse walks below skip when nothing was removed.
+    let mut found_accounts = 0;
     for (address, account) in accounts {
+        let previous_account = previous.get(address);
+        found_accounts += previous_account.is_some() as usize;
         // New and recreated accounts have no storage left to update.
-        let Some(previous) = previous.get(address).filter(|previous| {
+        let Some(previous) = previous_account.filter(|previous| {
             previous.account_state != AccountState::NotExisting
                 || account.account_state == AccountState::NotExisting
         }) else {
@@ -72,15 +72,26 @@ pub(crate) fn record_dirty_diff(
         if previous.account_state != account.account_state || previous.info != account.info {
             dirty.entry(*address).or_default();
         }
+        let mut found_slots = 0;
         for (slot, value) in &account.storage {
-            if previous.storage.get(slot) != Some(value) {
+            let previous_value = previous.storage.get(slot);
+            found_slots += previous_value.is_some() as usize;
+            if previous_value != Some(value) {
                 dirty.entry(*address).or_default().storage.insert(*slot);
             }
         }
-        for slot in previous.storage.keys() {
-            if !account.storage.contains_key(slot) {
-                dirty.entry(*address).or_default().storage.insert(*slot);
+        if found_slots < previous.storage.len() {
+            for slot in previous.storage.keys() {
+                if !account.storage.contains_key(slot) {
+                    dirty.entry(*address).or_default().storage.insert(*slot);
+                }
             }
+        }
+    }
+    // Removed accounts can return before the caches are used again, without their old storage.
+    if found_accounts < previous.len() {
+        for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
+            dirty.entry(*address).or_default().reset_storage = true;
         }
     }
 }
