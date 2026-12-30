@@ -543,6 +543,7 @@ impl FallbackSearch<'_> {
                 self.constraints,
                 self.constraint_costs,
                 self.searched_vars,
+                var,
                 model,
                 check_visits,
             ) else {
@@ -656,8 +657,7 @@ fn complete_fallback_support_model(
                 if !evaluator.eval_bool(model, constraint).unwrap_or(false) {
                     return false;
                 }
-            } else if complete_support_bool(constraint, model, false, true) {
-                evaluator.clear();
+            } else if complete_support_bool(constraint, model, &mut evaluator, false, true) {
                 changed = true;
             }
         }
@@ -710,8 +710,7 @@ fn complete_support_constraints_once<'a>(
             if !evaluator.eval_bool(model, constraint).unwrap_or(false) {
                 return None;
             }
-        } else if complete_support_bool(constraint, model, false, false) {
-            evaluator.clear();
+        } else if complete_support_bool(constraint, model, evaluator, false, false) {
             changed = true;
         }
     }
@@ -767,21 +766,27 @@ fn complete_model_with_zeroes(
     true
 }
 
-fn complete_support_bool(
-    constraint: &SymBoolExpr,
+/// Assigns the variables that `constraint` pins once its other operands are known, returning
+/// whether it held for one of its comparisons.
+///
+/// `evaluator` keeps its values across these assignments: it only evaluates operands whose
+/// variables are all assigned, and an assignment never replaces a value.
+fn complete_support_bool<'a>(
+    constraint: &'a SymBoolExpr,
     model: &mut SymbolicModel,
+    evaluator: &mut ModelEvaluator<'a>,
     inverted: bool,
     defaults_only: bool,
 ) -> bool {
     match constraint.kind() {
         SymBoolExprKind::Const(_) => false,
         SymBoolExprKind::Not(value) => {
-            complete_support_bool(value, model, !inverted, defaults_only)
+            complete_support_bool(value, model, evaluator, !inverted, defaults_only)
         }
         SymBoolExprKind::And(values) if !inverted => {
             let mut changed = false;
             for value in values.iter() {
-                changed |= complete_support_bool(value, model, false, defaults_only);
+                changed |= complete_support_bool(value, model, evaluator, false, defaults_only);
             }
             changed
         }
@@ -790,9 +795,9 @@ fn complete_support_bool(
                 return false;
             };
             if defaults_only {
-                complete_checked_add_guard(op, left, right, model)
+                complete_checked_add_guard(op, left, right, model, evaluator)
             } else {
-                complete_support_comparison(op, left, right, model)
+                complete_support_comparison(op, left, right, model, evaluator)
             }
         }
         SymBoolExprKind::And(_) => false,
@@ -813,21 +818,22 @@ const fn support_cmp_op(op: SymCmpOp, inverted: bool) -> Option<SymCmpOp> {
     }
 }
 
-fn complete_support_comparison(
+fn complete_support_comparison<'a>(
     op: SymCmpOp,
-    left: &SymExpr,
-    right: &SymExpr,
+    left: &'a SymExpr,
+    right: &'a SymExpr,
     model: &mut SymbolicModel,
+    evaluator: &mut ModelEvaluator<'a>,
 ) -> bool {
-    if complete_checked_sub_guard(op, left, right, model) {
+    if complete_checked_sub_guard(op, left, right, model, evaluator) {
         return true;
     }
-    if let Ok(Some(value)) = left.eval_model_if_complete(model)
+    if let Ok(Some(value)) = evaluator.eval_word_if_complete(model, left)
         && let Some(target) = support_target_for_known_left(op, value)
     {
         return right.assign_model_value(model, target);
     }
-    if let Ok(Some(value)) = right.eval_model_if_complete(model)
+    if let Ok(Some(value)) = evaluator.eval_word_if_complete(model, right)
         && let Some(target) = support_target_for_known_right(op, value)
     {
         return left.assign_model_value(model, target);
@@ -835,23 +841,25 @@ fn complete_support_comparison(
     false
 }
 
-fn complete_checked_sub_guard(
+fn complete_checked_sub_guard<'a>(
     op: SymCmpOp,
-    left: &SymExpr,
-    right: &SymExpr,
+    left: &'a SymExpr,
+    right: &'a SymExpr,
     model: &mut SymbolicModel,
+    evaluator: &mut ModelEvaluator<'a>,
 ) -> bool {
     match op {
-        SymCmpOp::Uge => assign_checked_sub_minuend(left, right, model),
-        SymCmpOp::Ule => assign_checked_sub_minuend(right, left, model),
+        SymCmpOp::Uge => assign_checked_sub_minuend(left, right, model, evaluator),
+        SymCmpOp::Ule => assign_checked_sub_minuend(right, left, model, evaluator),
         _ => false,
     }
 }
 
-fn assign_checked_sub_minuend(
+fn assign_checked_sub_minuend<'a>(
     minuend: &SymExpr,
-    sub_expr: &SymExpr,
+    sub_expr: &'a SymExpr,
     model: &mut SymbolicModel,
+    evaluator: &mut ModelEvaluator<'a>,
 ) -> bool {
     let SymExprKind::BinOp(SymBinOp::Sub, sub_minuend, amount) = sub_expr.kind() else {
         return false;
@@ -859,31 +867,37 @@ fn assign_checked_sub_minuend(
     if sub_minuend != minuend {
         return false;
     }
-    let Ok(Some(amount)) = amount.eval_model_if_complete(model) else {
+    let Ok(Some(amount)) = evaluator.eval_word_if_complete(model, amount) else {
         return false;
     };
     minuend.assign_model_value(model, amount)
 }
 
-fn complete_checked_add_guard(
+fn complete_checked_add_guard<'a>(
     op: SymCmpOp,
-    left: &SymExpr,
-    right: &SymExpr,
+    left: &'a SymExpr,
+    right: &'a SymExpr,
     model: &mut SymbolicModel,
+    evaluator: &mut ModelEvaluator<'a>,
 ) -> bool {
     match op {
-        SymCmpOp::Uge => assign_checked_add_base(left, right, model),
-        SymCmpOp::Ule => assign_checked_add_base(right, left, model),
+        SymCmpOp::Uge => assign_checked_add_base(left, right, model, evaluator),
+        SymCmpOp::Ule => assign_checked_add_base(right, left, model, evaluator),
         _ => false,
     }
 }
 
-fn assign_checked_add_base(sum: &SymExpr, base: &SymExpr, model: &mut SymbolicModel) -> bool {
+fn assign_checked_add_base<'a>(
+    sum: &'a SymExpr,
+    base: &SymExpr,
+    model: &mut SymbolicModel,
+    evaluator: &mut ModelEvaluator<'a>,
+) -> bool {
     let SymExprKind::BinOp(SymBinOp::Add, left, right) = sum.kind() else {
         return false;
     };
     [(left, right), (right, left)].into_iter().any(|(operand, other)| {
-        operand == base && matches!(other.eval_model_if_complete(model), Ok(Some(_)))
+        operand == base && matches!(evaluator.eval_word_if_complete(model, other), Ok(Some(_)))
     }) && base.assign_model_value(model, U256::ZERO)
 }
 
@@ -907,12 +921,16 @@ const fn support_target_for_known_right(op: SymCmpOp, value: U256) -> Option<U25
 
 /// Returns the variables of the first fully searched and assigned constraint that `model` fails.
 ///
-/// Charges `constraint_visits` for every constraint it evaluates and returns `Err(())` once the
-/// check visit budget cannot cover the next one.
+/// `assigned` is the variable the search assigned last. A constraint that does not read it held
+/// when the previous variable was assigned, so it is charged but not evaluated again.
+///
+/// Charges its visits for every constraint in turn and returns `Err(())` once the check visit
+/// budget cannot cover the next one.
 fn fallback_partial_model_failed_constraint_vars<'a>(
     constraints: &[SymBoolExpr],
     constraint_costs: &'a [ConstraintCost],
     searched_vars: &SymbolicVars,
+    assigned: Symbol,
     model: &SymbolicModel,
     remaining_check_visits: &mut usize,
 ) -> Result<Option<&'a SymbolicVars>, ()> {
@@ -925,7 +943,8 @@ fn fallback_partial_model_failed_constraint_vars<'a>(
             if !charge_support_visits(remaining_check_visits, cost.visits) {
                 return Err(());
             }
-            if !evaluator.eval_bool(model, constraint).unwrap_or(false) {
+            let already_held = !cost.eval_vars.is_empty() && !cost.eval_vars.contains(&assigned);
+            if !already_held && !evaluator.eval_bool(model, constraint).unwrap_or(false) {
                 return Ok(Some(&cost.eval_vars));
             }
         }
@@ -944,10 +963,17 @@ fn collect_bool_hard_arith_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
 
 pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
     let mut vars = SymbolicVars::default();
+    for constraint in constraints {
+        constraint.collect_vars(&mut vars);
+        if vars.len() > 1 {
+            return None;
+        }
+    }
+    let var = *vars.first()?;
+
     let mut constants = HashSet::<U256>::default();
     let mut nodes = 0usize;
     for constraint in constraints {
-        constraint.collect_vars(&mut vars);
         let _ = constraint.visit_exprs::<()>(&mut |expr| {
             nodes += 1;
             if let SymExprKind::Const(value) = expr.kind() {
@@ -959,7 +985,6 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
     let mut constants = constants.into_iter().collect::<Vec<_>>();
     constants.sort_unstable();
 
-    let var = if vars.len() == 1 { *vars.iter().next()? } else { return None };
     let hints = MaskHints::for_var(&var, constraints);
     if !(hints.one & hints.zero).is_zero() {
         return None;
