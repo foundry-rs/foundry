@@ -626,12 +626,7 @@ fn executed_programs<'a>(
                 }
                 continue;
             }
-            let (source_map, pc_ic_map) = if init {
-                (artifact.source_map.as_ref(), artifact.pc_ic_map.as_ref())
-            } else {
-                (artifact.source_map_runtime.as_ref(), artifact.pc_ic_map_runtime.as_ref())
-            };
-            let Some(source_map) = source_map else { continue };
+            let Some(source_map) = artifact.source_map(init) else { continue };
             let storage_layout = match identity {
                 ContractIdentity::Local(id) => known_contracts
                     .get(*id)
@@ -650,7 +645,7 @@ fn executed_programs<'a>(
                 artifact,
                 solc: matches!(source.language, MultiCompilerLanguage::Solc(_)),
                 source_map,
-                pc_ic_map,
+                pc_ic_map: artifact.pc_ic_map(init),
                 build_sources,
                 storage_layout,
             }));
@@ -666,9 +661,7 @@ fn select_artifact<'a>(
     candidates: impl Iterator<Item = (&'a ArtifactData, &'a SourceData)>,
     init: bool,
 ) -> Option<(&'a ArtifactData, &'a SourceData)> {
-    let mut candidates = candidates.filter(|(artifact, _)| {
-        if init { artifact.source_map.is_some() } else { artifact.source_map_runtime.is_some() }
-    });
+    let mut candidates = candidates.filter(|(artifact, _)| artifact.source_map(init).is_some());
     let ContractIdentity::Local(id) = identity else { return candidates.next() };
     // Known contracts keep the compiler's source path or strip the project root from it.
     let path = id.source.as_path();

@@ -179,6 +179,17 @@ impl ArtifactData {
     pub const fn functions(&self, init_code: bool) -> &CodeFunctions {
         if init_code { &self.functions } else { &self.functions_runtime }
     }
+
+    /// The source map of the creation code if `init_code`, otherwise of the runtime code.
+    pub const fn source_map(&self, init_code: bool) -> Option<&SourceMap> {
+        if init_code { self.source_map.as_ref() } else { self.source_map_runtime.as_ref() }
+    }
+
+    /// The map from program counter to instruction counter of the creation code if `init_code`,
+    /// otherwise of the runtime code.
+    pub const fn pc_ic_map(&self, init_code: bool) -> Option<&PcIcMap> {
+        if init_code { self.pc_ic_map.as_ref() } else { self.pc_ic_map_runtime.as_ref() }
+    }
 }
 
 /// Tells a function of the sources apart from the others by its file and offset.
@@ -570,21 +581,12 @@ impl ContractSources {
         pc: u32,
         init_code: bool,
     ) -> Option<(SourceElement, &'a SourceData)> {
-        let source_map = if init_code {
-            artifact.source_map.as_ref()
-        } else {
-            artifact.source_map_runtime.as_ref()
-        }?;
+        let source_map = artifact.source_map(init_code)?;
 
         // Solc indexes source maps by instruction counter, but Vyper indexes by program
         // counter.
         let source_element = if matches!(source.language, MultiCompilerLanguage::Solc(_)) {
-            let pc_ic_map = if init_code {
-                artifact.pc_ic_map.as_ref()
-            } else {
-                artifact.pc_ic_map_runtime.as_ref()
-            }?;
-            let ic = pc_ic_map.get(pc)?;
+            let ic = artifact.pc_ic_map(init_code)?.get(pc)?;
 
             source_map.get(ic as usize)
         } else {
