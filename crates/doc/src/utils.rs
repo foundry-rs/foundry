@@ -7,7 +7,10 @@
 use alloy_primitives::Address;
 use path_slash::PathExt;
 use serde::Deserialize;
-use solar::ast::ContractKind;
+use solar::{
+    ast::{ContractKind, FunctionKind},
+    interface::Ident,
+};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
@@ -24,19 +27,20 @@ use std::{
 ///
 /// Path components are joined with `/` so the URL is well-formed on Windows.
 pub fn git_source_url(repo: &str, commit: &str, root: &Path, item_path: &Path) -> Option<String> {
-    let repo = repo.trim_end_matches('/');
-    let commit = if commit.is_empty() { "HEAD" } else { commit };
-    let rel = item_path.strip_prefix(root).ok()?;
-    Some(format!("{repo}/blob/{commit}/{}", rel.to_slash_lossy()))
+    git_url(repo, "blob", commit, root, item_path)
 }
 
 /// Return a `{repo}/raw/{commit}/...` URL suitable for embedding binary assets
 /// (images, fonts, etc.) directly rather than the GitHub blob viewer page.
 pub fn git_raw_url(repo: &str, commit: &str, root: &Path, item_path: &Path) -> Option<String> {
+    git_url(repo, "raw", commit, root, item_path)
+}
+
+fn git_url(repo: &str, view: &str, commit: &str, root: &Path, item_path: &Path) -> Option<String> {
     let repo = repo.trim_end_matches('/');
     let commit = if commit.is_empty() { "HEAD" } else { commit };
     let rel = item_path.strip_prefix(root).ok()?;
-    Some(format!("{repo}/raw/{commit}/{}", rel.to_slash_lossy()))
+    Some(format!("{repo}/{view}/{commit}/{}", rel.to_slash_lossy()))
 }
 
 // ── deployments ──────────────────────────────────────────────────────────────
@@ -75,25 +79,18 @@ pub fn read_deployments(
 
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else { continue };
-        if !file_type.is_dir() {
-            continue;
+        if entry.file_type().is_ok_and(|file_type| file_type.is_dir())
+            && let Ok(network) = entry.file_name().into_string()
+            && let Ok(content) = fs::read_to_string(entry.path().join(&filename))
+            && let Ok(mut deployment) = serde_json::from_str::<Deployment>(&content)
+        {
+            deployment.network = Some(network);
+            out.push(deployment);
         }
-        let Ok(network) = entry.file_name().into_string() else { continue };
-        let path = entry.path().join(&filename);
-        let Ok(content) = fs::read_to_string(&path) else { continue };
-        let Ok(mut deployment) = serde_json::from_str::<Deployment>(&content) else { continue };
-        deployment.network = Some(network);
-        out.push(deployment);
     }
     // Sort for deterministic output across platforms (fs::read_dir order is unspecified).
-    out.sort_by(|a, b| {
-        a.network
-            .as_deref()
-            .unwrap_or("")
-            .cmp(b.network.as_deref().unwrap_or(""))
-            .then_with(|| a.address.cmp(&b.address))
-    });
+    // Every entry has a network, so this orders by network, then address.
+    out.sort_by(|a, b| (&a.network, a.address).cmp(&(&b.network, b.address)));
     out
 }
 
@@ -126,4 +123,21 @@ pub(crate) const fn contract_kind_str(kind: ContractKind) -> &'static str {
 /// Construct an item page beside its source in the documentation tree.
 pub(crate) fn page_path(source: &Path, prefix: &str, name: &str) -> PathBuf {
     source.parent().unwrap_or(Path::new("")).join(format!("{prefix}.{name}.mdx"))
+}
+
+/// Produce the root-relative vocs link for a generated page.
+///
+/// Forward slashes are always used so the URL stays correct on Windows.
+pub(crate) fn page_link(page: &Path) -> String {
+    format!("/{}", page.with_extension("").to_slash_lossy())
+}
+
+/// The heading name of a function: the keyword of a special function, else its identifier.
+pub(crate) fn function_name(kind: FunctionKind, name: Option<Ident>) -> Option<String> {
+    match kind {
+        FunctionKind::Constructor => Some("constructor".to_string()),
+        FunctionKind::Fallback => Some("fallback".to_string()),
+        FunctionKind::Receive => Some("receive".to_string()),
+        FunctionKind::Function | FunctionKind::Modifier => name.map(|n| n.as_str().to_string()),
+    }
 }

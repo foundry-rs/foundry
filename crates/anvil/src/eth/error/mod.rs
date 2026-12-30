@@ -5,15 +5,18 @@ use alloy_primitives::{B256, Bytes, SignatureError, TxHash, U256};
 use alloy_rpc_types::BlockNumberOrTag;
 use alloy_signer::Error as SignerError;
 use alloy_transport::TransportError;
-use anvil_core::eth::wallet::WalletError;
 use anvil_rpc::{
     error::{ErrorCode, RpcError},
     response::ResponseResult,
 };
 use evm2::{interpreter::InstrStop, registry::HandlerError};
+use foundry_common::provider::runtime_transport::{
+    http_error_status, is_transient_transport_error,
+};
 use foundry_evm_core::decode::RevertDecoder;
 use foundry_fork_db::DatabaseError;
 use serde::Serialize;
+use serde_json::value::RawValue;
 use tempo_evm::{FeePaymentError, TempoInvalidTransaction};
 use tokio::time::Duration;
 
@@ -165,6 +168,38 @@ pub enum BlockchainError {
     FilterNotFound,
 }
 
+impl BlockchainError {
+    /// Whether a fork request failed in transport, so the same request may succeed later.
+    pub(crate) fn is_fork_transport_error(&self) -> bool {
+        self.fork_request_error().is_some_and(is_transient_transport_error)
+    }
+
+    /// Replaces a fork request that failed with an HTTP error by its status, since the response
+    /// body may echo the fork URL, including an API key.
+    pub(crate) fn redact_fork_request(self) -> Self {
+        match self.fork_request_error().and_then(http_error_status) {
+            Some(status) => Self::Message(format!("fork request failed with HTTP {status}")),
+            None => self,
+        }
+    }
+
+    /// The error of a failed fork request.
+    pub(crate) fn fork_request_error(&self) -> Option<&TransportError> {
+        let Self::DatabaseError(
+            DatabaseError::GetAccount(_, err)
+            | DatabaseError::GetStorage(_, _, err)
+            | DatabaseError::GetBlockHash(_, err)
+            | DatabaseError::GetFullBlock(_, err)
+            | DatabaseError::GetTransaction(_, err)
+            | DatabaseError::AnyRequest(err),
+        ) = self
+        else {
+            return None;
+        };
+        err.downcast_ref()
+    }
+}
+
 impl From<eyre::Report> for BlockchainError {
     fn from(err: eyre::Report) -> Self {
         Self::Message(err.to_string())
@@ -256,12 +291,6 @@ impl From<HandlerError> for BlockchainError {
             }
             err => Self::InvalidTransaction(err.into()),
         }
-    }
-}
-
-impl From<WalletError> for BlockchainError {
-    fn from(value: WalletError) -> Self {
-        Self::Message(value.to_string())
     }
 }
 
@@ -451,10 +480,18 @@ pub(crate) trait ToRpcResponseResult {
     fn to_rpc_result(self) -> ResponseResult;
 }
 
-/// Converts a serializable value into a `ResponseResult`
-pub fn to_rpc_result<T: Serialize>(val: T) -> ResponseResult {
-    match serde_json::value::to_raw_value(&val) {
-        Ok(success) => ResponseResult::Success(success),
+/// Converts the response of an RPC method into a `ResponseResult`.
+///
+/// Unlike [`serde_json::value::to_raw_value`], this does not parse the JSON again to validate it,
+/// which takes a large part of the time for responses such as full blocks.
+pub(crate) fn to_rpc_result<T: Serialize>(val: T) -> ResponseResult {
+    match serde_json::to_string(&val) {
+        // SAFETY: `serde_json` wrote `json` without surrounding whitespace. It is a single
+        // well-formed value because the `Serialize` implementations of the response types, most of
+        // which come from alloy, evm2-inspectors and tempo, write a value for every key and leave
+        // the private tokens of `serde_json` to its own `RawValue` and `Number`. Debug builds
+        // assert this.
+        Ok(json) => ResponseResult::Success(unsafe { RawValue::from_string_unchecked(json) }),
         Err(err) => {
             error!(%err, "Failed serialize rpc response");
             ResponseResult::error(RpcError::internal_error())
@@ -491,7 +528,6 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
             }
         }
         BlockchainError::NoSignerAvailable => RpcError::invalid_params("No Signer available"),
-        BlockchainError::ChainIdNotAvailable => RpcError::invalid_params("Chain Id not available"),
         BlockchainError::TransactionConfirmationTimeout { hash, .. } => RpcError {
             code: ErrorCode::ServerError(4),
             message: "Transaction confirmation timeout".into(),
@@ -513,16 +549,8 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
                     data: serde_json::to_value(data).ok(),
                 }
             }
-            InvalidTransactionError::GasTooLow => {
-                // <https://eips.ethereum.org/EIPS/eip-1898>
-                RpcError {
-                    code: ErrorCode::ServerError(-32000),
-                    message: err.to_string().into(),
-                    data: None,
-                }
-            }
-            InvalidTransactionError::GasTooHigh(_) => {
-                // <https://eips.ethereum.org/EIPS/eip-1898>
+            // <https://eips.ethereum.org/EIPS/eip-1898>
+            InvalidTransactionError::GasTooLow | InvalidTransactionError::GasTooHigh(_) => {
                 RpcError {
                     code: ErrorCode::ServerError(-32000),
                     message: err.to_string().into(),
@@ -531,33 +559,17 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
             }
             _ => RpcError::transaction_rejected(err.to_string()),
         },
-        BlockchainError::FeeHistory(err) => RpcError::invalid_params(err.to_string()),
         BlockchainError::EmptyRawTransactionData => {
             RpcError::invalid_params("Empty transaction data")
         }
         BlockchainError::FailedToDecodeSignedTransaction => {
             RpcError::invalid_params("Failed to decode transaction")
         }
-        BlockchainError::FailedToDecodeTransaction => {
-            RpcError::invalid_params("Failed to decode transaction")
-        }
-        BlockchainError::FailedToDecodeReceipt => {
-            RpcError::invalid_params("Failed to decode receipt")
-        }
-        BlockchainError::UnsupportedTransactionEncoding(_) => {
-            RpcError::internal_error_with(err.to_string())
-        }
         BlockchainError::FailedToDecodeStateDump => {
             RpcError::invalid_params("Failed to decode state dump")
         }
-        BlockchainError::SignerError(err) => RpcError::invalid_params(err.to_string()),
-        BlockchainError::SignatureError(err) => RpcError::invalid_params(err.to_string()),
         BlockchainError::RpcUnimplemented => RpcError::internal_error_with("Not implemented"),
         BlockchainError::RpcError(err) => err,
-        BlockchainError::InvalidFeeInput => RpcError::invalid_params(
-            "Invalid input: `max_priority_fee_per_gas` greater than `max_fee_per_gas`",
-        ),
-        err @ BlockchainError::ConflictingFeeFields => RpcError::invalid_params(err.to_string()),
         BlockchainError::AlloyForkProvider(err) => {
             error!(target: "backend", %err, "fork provider error");
             match err {
@@ -569,9 +581,9 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
                 err => RpcError::internal_error_with(format!("Fork Error: {err:?}")),
             }
         }
+        // VM halts are execution failures, not JSON-RPC server faults. REVERT has a dedicated
+        // code/data path above; other halts, such as invalid opcode, do not.
         err @ BlockchainError::EvmError(_) => RpcError {
-            // VM halts are execution failures, not JSON-RPC server faults. REVERT has a
-            // dedicated code/data path above; other halts, such as invalid opcode, do not.
             code: ErrorCode::TransactionRejected,
             message: err.to_string().into(),
             data: None,
@@ -582,76 +594,58 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
             message: err.to_string().into(),
             data: None,
         },
-        err @ BlockchainError::EvmOverrideError(_) => RpcError::invalid_params(err.to_string()),
-        err @ BlockchainError::InvalidUrl(_) => RpcError::invalid_params(err.to_string()),
-        err @ BlockchainError::UnsupportedForkNetwork { .. } => {
-            RpcError::invalid_params(err.to_string())
-        }
         BlockchainError::Internal(err) => RpcError::internal_error_with(err),
-        err @ BlockchainError::BlockOutOfRange(_, _) => RpcError::invalid_params(err.to_string()),
-        err @ BlockchainError::BlockNotFound => RpcError {
-            // <https://eips.ethereum.org/EIPS/eip-1898>
+        // <https://eips.ethereum.org/EIPS/eip-1898>
+        err @ (BlockchainError::BlockNotFound | BlockchainError::TransactionNotFound) => RpcError {
             code: ErrorCode::ServerError(-32001),
             message: err.to_string().into(),
             data: None,
         },
-        err @ BlockchainError::TransactionNotFound => RpcError {
-            code: ErrorCode::ServerError(-32001),
-            message: err.to_string().into(),
-            data: None,
-        },
-        err @ BlockchainError::DataUnavailable => RpcError::internal_error_with(err.to_string()),
         err @ (BlockchainError::HistoricalStateUnavailable(_)
         | BlockchainError::StateUnavailable(_)
-        | BlockchainError::ReplayMismatch(_)) => RpcError {
+        | BlockchainError::ReplayMismatch(_)
+        | BlockchainError::FilterNotFound
+        | BlockchainError::UnknownBlock) => RpcError {
             code: ErrorCode::ServerError(-32000),
             message: err.to_string().into(),
             data: None,
         },
-        err @ BlockchainError::TrieError(_) => RpcError::internal_error_with(err.to_string()),
-        BlockchainError::UintConversion(err) => RpcError::invalid_params(err),
-        err @ BlockchainError::StateOverrideError(_) => RpcError::invalid_params(err.to_string()),
-        err @ BlockchainError::TimestampError(_) => RpcError::invalid_params(err.to_string()),
-        BlockchainError::DatabaseError(err) => RpcError::internal_error_with(err.to_string()),
-        err @ BlockchainError::EIP1559TransactionUnsupportedAtHardfork => {
-            RpcError::invalid_params(err.to_string())
-        }
-        err @ BlockchainError::EIP2930TransactionUnsupportedAtHardfork => {
-            RpcError::invalid_params(err.to_string())
-        }
-        err @ BlockchainError::EIP4844TransactionUnsupportedAtHardfork => {
-            RpcError::invalid_params(err.to_string())
-        }
-        err @ BlockchainError::EIP7702TransactionUnsupportedAtHardfork => {
-            RpcError::invalid_params(err.to_string())
-        }
-        err @ BlockchainError::DepositTransactionUnsupported => {
-            RpcError::invalid_params(err.to_string())
-        }
+        err @ (BlockchainError::UnsupportedTransactionEncoding(_)
+        | BlockchainError::DataUnavailable
+        | BlockchainError::TrieError(_)
+        | BlockchainError::DatabaseError(_)
+        | BlockchainError::Message(_)) => RpcError::internal_error_with(err.to_string()),
         #[cfg(feature = "base")]
         err @ BlockchainError::BaseTransactionUnsupported => {
             RpcError::invalid_params(err.to_string())
         }
-        err @ BlockchainError::TempoTransactionUnsupported => {
+        err @ (BlockchainError::ChainIdNotAvailable
+        | BlockchainError::InvalidFeeInput
+        | BlockchainError::ConflictingFeeFields
+        | BlockchainError::FailedToDecodeTransaction
+        | BlockchainError::FailedToDecodeReceipt
+        | BlockchainError::SignatureError(_)
+        | BlockchainError::RecoveryError(_)
+        | BlockchainError::SignerError(_)
+        | BlockchainError::FeeHistory(_)
+        | BlockchainError::EvmOverrideError(_)
+        | BlockchainError::InvalidUrl(_)
+        | BlockchainError::UnsupportedForkNetwork { .. }
+        | BlockchainError::BlockOutOfRange(_, _)
+        | BlockchainError::UintConversion(_)
+        | BlockchainError::StateOverrideError(_)
+        | BlockchainError::TimestampError(_)
+        | BlockchainError::EIP1559TransactionUnsupportedAtHardfork
+        | BlockchainError::EIP2930TransactionUnsupportedAtHardfork
+        | BlockchainError::EIP4844TransactionUnsupportedAtHardfork
+        | BlockchainError::EIP7702TransactionUnsupportedAtHardfork
+        | BlockchainError::DepositTransactionUnsupported
+        | BlockchainError::TempoTransactionUnsupported
+        | BlockchainError::UnknownTransactionType
+        | BlockchainError::ExcessBlobGasNotSet
+        | BlockchainError::InvalidTransactionRequest(_)) => {
             RpcError::invalid_params(err.to_string())
         }
-        err @ BlockchainError::ExcessBlobGasNotSet => RpcError::invalid_params(err.to_string()),
-        err @ BlockchainError::Message(_) => RpcError::internal_error_with(err.to_string()),
-        err @ BlockchainError::UnknownTransactionType => RpcError::invalid_params(err.to_string()),
-        err @ BlockchainError::InvalidTransactionRequest(_) => {
-            RpcError::invalid_params(err.to_string())
-        }
-        err @ BlockchainError::RecoveryError(_) => RpcError::invalid_params(err.to_string()),
-        BlockchainError::FilterNotFound => RpcError {
-            code: ErrorCode::ServerError(-32000),
-            message: "filter not found".into(),
-            data: None,
-        },
-        err @ BlockchainError::UnknownBlock => RpcError {
-            code: ErrorCode::ServerError(-32000),
-            message: err.to_string().into(),
-            data: None,
-        },
     }
     .into()
 }

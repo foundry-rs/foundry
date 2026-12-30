@@ -209,7 +209,7 @@ impl WalletOpts {
                 .await?
         } else if self.aws {
             let key_id = get_env("AWS_KMS_KEY_ID")?;
-            WalletSigner::from_aws(key_id).await?
+            WalletSigner::from_aws(key_id.trim().to_string()).await?
         } else if self.gcp {
             let project_id = get_env("GCP_PROJECT_ID")?;
             let location = get_env("GCP_LOCATION")?;
@@ -229,7 +229,7 @@ impl WalletOpts {
             WalletSigner::from_turnkey(api_private_key, organization_id, address)?
         } else if self.azure {
             let key_id = get_env("AZURE_KEY_VAULT_KEY_ID")?;
-            WalletSigner::from_azure(key_id).await?
+            WalletSigner::from_azure(key_id.trim().to_string()).await?
         } else if let Some(raw_wallet) = self.raw.signer()? {
             raw_wallet
         } else if let Some(path) = utils::maybe_get_keystore_path(

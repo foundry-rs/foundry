@@ -196,27 +196,24 @@ impl SourceFunction {
                     .collect::<Vec<_>>()
             })
         };
-        let params_and_returns = (params(&self.params), params(&self.returns));
-        let (params, returns) = params_and_returns;
+        let (params, returns) = (params(&self.params), params(&self.returns));
         // A parameter type without a canonical name leaves the name without types, and so do Yul
         // functions, which have none.
-        let types = params.as_deref().filter(|_| !self.is_yul).and_then(|params| {
+        let typed_params = self.params.as_deref().filter(|_| !self.is_yul);
+        let types = typed_params.and_then(|params| {
             params
                 .iter()
-                .map(|param| param.ty.as_ref().map(DynSolType::sol_type_name))
+                .map(|param| param.ty.decodable.as_ref().map(DynSolType::sol_type_name))
                 .collect::<Option<Vec<_>>>()
         });
         let signature = types.map(|types| format!("{}({})", self.name, types.join(",")));
-        let abi_types = self
-            .params
-            .as_ref()
-            .filter(|_| !self.is_yul)
-            .map(|params| params.iter().map(|param| param.ty.abi.clone()).collect());
-        let library_signature = match self.params.as_ref().filter(|_| !self.is_yul) {
+        let abi_types =
+            typed_params.map(|params| params.iter().map(|param| param.ty.abi.clone()).collect());
+        let library_signature = match typed_params {
             None => LibrarySignature::Unknown,
             Some(params) => params
                 .iter()
-                .map(|param| param.ty.library_name.clone())
+                .map(|param| param.ty.library_name.as_deref())
                 .collect::<Option<Vec<_>>>()
                 .map_or(LibrarySignature::Internal, |names| {
                     LibrarySignature::Exact(format!("{}({})", self.name, names.join(",")))

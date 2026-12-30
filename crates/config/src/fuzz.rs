@@ -330,10 +330,14 @@ impl FuzzCorpusConfig {
     /// Frontier capture still records EVM comparison sites because those artifacts target
     /// Solidity bytecode branches, not the active coverage guidance source.
     pub fn collect_evm_cmp_log(&self) -> bool {
-        self.capture_branch_frontiers()
-            || (!self.sancov_edges
-                && self.corpus_dir.is_some()
-                && self.mutation_weights.effective().mutation_weight_cmp > 0)
+        self.capture_branch_frontiers() || self.mutates_evm_comparisons()
+    }
+
+    /// Whether corpus mutations use EVM comparison operands.
+    pub fn mutates_evm_comparisons(&self) -> bool {
+        !self.sancov_edges
+            && self.corpus_dir.is_some()
+            && self.mutation_weights.effective().mutation_weight_cmp > 0
     }
 
     /// Whether fuzz branch frontier artifacts should be captured.
@@ -431,7 +435,13 @@ pub struct FuzzCorpusMutationWeights {
     /// If every `mutation_weight_*` key is 0, all of them fall back to their defaults.
     pub mutation_weight_abi: u32,
     /// Relative weight of the coverage-guided mutation that replaces call arguments with operands
-    /// of comparisons seen during execution.
+    /// of comparisons seen during execution, or with argument values solved to flip them.
+    ///
+    /// Values are solved for calls that add coverage, by running the call again once for each
+    /// `uint`, `int` or `address` word of its static arguments, up to 16 words, with that word
+    /// changed by one. A comparison operand that moves by exactly one with the word is then solved
+    /// for it. These extra calls run only with a corpus directory and EVM edge coverage, and in
+    /// invariant tests only on the first worker and not with `call_override`.
     ///
     /// Mutation strategies are picked in proportion to their weights, and `0` disables a strategy.
     /// If every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM

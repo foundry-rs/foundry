@@ -597,8 +597,12 @@ mod tests {
             fork_url: Some(foundry_test_utils::rpc::next_http_rpc_endpoint()),
             ..Default::default()
         };
-        let fork =
-            CreateFork { enable_caching: false, url: evm_opts.fork_url.clone().unwrap(), evm_opts };
+        let fork = CreateFork {
+            enable_caching: false,
+            cache_dir: None,
+            url: evm_opts.fork_url.clone().unwrap(),
+            evm_opts,
+        };
         let mut evm = backend.create_evm();
         backend.create_select_fork(fork, &mut evm, ExecutionPhase::Boundary).unwrap();
         backend.park(evm);

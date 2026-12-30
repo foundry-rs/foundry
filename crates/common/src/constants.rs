@@ -1,6 +1,8 @@
 //! Commonly used constants.
 
-use alloy_primitives::{Address, B256, address, b256};
+use alloy_chains::NamedChain;
+use alloy_network::{AnyRpcTransaction, TransactionResponse};
+use alloy_primitives::{Address, B256, U256, address, b256};
 use std::time::Duration;
 
 /// The dev chain-id, inherited from hardhat
@@ -75,6 +77,30 @@ pub fn is_known_system_sender(sender: Address) -> bool {
         Address::ZERO,
     ]
     .contains(&sender)
+}
+
+/// Returns whether `tx` is a known L2 system transaction: one from a
+/// [known system sender](is_known_system_sender), or a HyperEVM system transaction.
+///
+/// HyperCore credits HyperEVM accounts through transactions that the node creates instead of
+/// signing: legacy envelopes for the HyperEVM chain id with `gasPrice = 0` and a placeholder
+/// signature with `r = 1` and `s` set to the sender. Their sender varies:
+/// [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, the token's `0x20…` system address for other tokens,
+/// and other accounts for some USDC transfers, so the sender alone does not identify them. Anvil
+/// signs impersonated transactions with `r = s = 1`, so `s = 1` never matches, even when the
+/// sender is `0x…01`.
+pub fn is_known_system_transaction(tx: &AnyRpcTransaction) -> bool {
+    let from = tx.from();
+    is_known_system_sender(from)
+        || tx.as_legacy().is_some_and(|signed| {
+            matches!(
+                signed.tx().chain_id.map(NamedChain::try_from),
+                Some(Ok(NamedChain::Hyperliquid | NamedChain::HyperliquidTestnet))
+            ) && signed.tx().gas_price == 0
+                && signed.signature().r() == U256::ONE
+                && signed.signature().s() != U256::ONE
+                && signed.signature().s() == U256::from_be_bytes(from.into_word().0)
+        })
 }
 
 /// EIP-1967 proxy implementation slot:

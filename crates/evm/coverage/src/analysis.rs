@@ -1,13 +1,16 @@
-use super::{CoverageItem, CoverageItemKind, RevertGuard, SourceLocation};
+use super::{CoverageItem, CoverageItemKind, ExecutionAnchorKind, RevertGuard, SourceLocation};
 use alloy_primitives::map::{HashMap, HashSet};
 use foundry_common::TestFunctionExt;
 use foundry_compilers::ProjectCompileOutput;
 use rayon::prelude::*;
 use solar::{
     ast::{self, ExprKind, ItemKind, StmtKind, yul},
-    data_structures::{Never, map::FxHashMap},
+    data_structures::{
+        Never,
+        map::{FxHashMap, FxHashSet},
+    },
     interface::{RelativeBytePos, Span, Symbol, sym},
-    sema::{Gcx, hir},
+    sema::{Gcx, builtins::Builtin, hir},
 };
 use std::{
     ops::{ControlFlow, Range},
@@ -48,6 +51,24 @@ struct SourceVisitor<'gcx> {
     /// The byte range of every call by name and the functions it can call, as `(range,
     /// callees)`.
     callees: Vec<(Range<u32>, Vec<SourceLocation>)>,
+    /// How many calls by name resolve to each function, as `(source ID, start, end)` of the
+    /// function, with the function's name. A function that outside callers can reach counts twice
+    /// per call, so it never counts as called once.
+    callee_calls: HashMap<(usize, u32, u32), (u32, Arc<str>)>,
+    /// How many member accesses that type checking did not resolve, such as `super.f` in a call,
+    /// name each function. They count against every function with that name.
+    member_calls: HashMap<Arc<str>, u32>,
+    /// How many references to each function are not the callee of a call, such as a function
+    /// pointer's value, by [`callee_key`]. The pointer can run the function from elsewhere.
+    value_refs: HashMap<(usize, u32, u32), u32>,
+    /// The spans of the callees of calls, which are not values. `callee_calls` counts those that
+    /// are bare names.
+    callee_spans: FxHashSet<Span>,
+    /// What each function can run through references, by the [`callee_key`] of the function
+    /// that holds them, or `None` for function values and references outside of any function.
+    call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
+    /// The function that the HIR walk is in, when it has a body.
+    hir_function: Option<FunctionKey>,
     /// Direct revert guards, resolved against HIR after collecting their source items.
     revert_guards: Vec<PendingRevertGuard>,
     current_function: Option<SourceLocation>,
@@ -130,20 +151,13 @@ pub(crate) struct TernaryArms {
     pub(crate) false_arm: SourceLocation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EmptySpecialFunctionKind {
-    Constructor,
-    Receive,
-    Fallback,
-}
-
 struct ResolvedEmptySpecialFunction {
     contract_source_id: u32,
     contract_name: Arc<str>,
     function_source_id: u32,
     function_contract_name: Arc<str>,
     function_bytes: Range<u32>,
-    kind: EmptySpecialFunctionKind,
+    kind: ExecutionAnchorKind,
 }
 
 fn resolve_empty_special_functions(
@@ -158,11 +172,11 @@ fn resolve_empty_special_functions(
             gcx.hir
                 .contract(base_id)
                 .ctor
-                .map(|function_id| (function_id, EmptySpecialFunctionKind::Constructor))
+                .map(|function_id| (function_id, ExecutionAnchorKind::Constructor))
         });
         let runtime_functions = [
-            (contract.receive, EmptySpecialFunctionKind::Receive),
-            (contract.fallback, EmptySpecialFunctionKind::Fallback),
+            (contract.receive, ExecutionAnchorKind::Receive),
+            (contract.fallback, ExecutionAnchorKind::Fallback),
         ]
         .into_iter()
         .filter_map(|(function_id, kind)| function_id.map(|function_id| (function_id, kind)));
@@ -188,6 +202,22 @@ fn resolve_empty_special_functions(
     resolved
 }
 
+/// A function's source ID and byte range.
+pub(crate) type FunctionKey = (usize, u32, u32);
+
+/// What a function can run by referencing it.
+#[derive(Clone, Debug)]
+enum Reference {
+    /// A function that type checking resolved.
+    Function(FunctionKey),
+    /// Every function with the name, as an override or an unresolved member can run.
+    Name(Arc<str>),
+}
+
+const fn callee_key(loc: &SourceLocation) -> FunctionKey {
+    (loc.source_id, loc.bytes.start, loc.bytes.end)
+}
+
 impl<'gcx> SourceVisitor<'gcx> {
     fn new(
         source_id: u32,
@@ -207,6 +237,12 @@ impl<'gcx> SourceVisitor<'gcx> {
             stmts_after_if: Default::default(),
             hir_source_ids,
             callees: Default::default(),
+            callee_calls: Default::default(),
+            member_calls: Default::default(),
+            value_refs: Default::default(),
+            callee_spans: Default::default(),
+            call_edges: Default::default(),
+            hir_function: None,
             revert_guards: Default::default(),
             current_function: None,
             items: Default::default(),
@@ -282,6 +318,32 @@ impl<'gcx> SourceVisitor<'gcx> {
     fn resolve_function_calls(&mut self, hir_source_id: hir::SourceId) {
         self.function_call_scopes = self.function_calls.iter().cloned().collect();
         let _ = hir::Visit::visit_nested_source(self, hir_source_id);
+        // A function that a `using` directive binds to an operator runs from every use of the
+        // operator, which is not a call that the walk sees.
+        let hir = &self.gcx.hir;
+        let operator_functions = hir
+            .source(hir_source_id)
+            .usings
+            .iter()
+            .chain(
+                hir.contract_ids()
+                    .map(|id| hir.contract(id))
+                    .filter(|contract| contract.source == hir_source_id)
+                    .flat_map(|contract| contract.usings),
+            )
+            .flat_map(|using| using.entries)
+            .filter(|entry| entry.operator.is_some())
+            .filter_map(|entry| match entry.kind {
+                hir::UsingEntryKind::Functions(ids) => Some(ids),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|&id| self.function_key(hir.function(id)))
+            .collect::<Vec<_>>();
+        for key in operator_functions {
+            *self.value_refs.entry(key).or_default() += 1;
+            self.call_edges.entry(None).or_default().push(Reference::Function(key));
+        }
         self.callees.sort_unstable_by_key(|(range, _)| range.start);
         let callees = std::mem::take(&mut self.callees);
         let callees_in = |arm: &SourceLocation| {
@@ -418,22 +480,103 @@ impl<'gcx> SourceVisitor<'gcx> {
         Some(self.location(function.span, source_id, contract.unwrap_or_default().into()))
     }
 
+    /// Returns the [`callee_key`] of a function with a body.
+    fn function_key(&self, function: &hir::Function<'_>) -> Option<(usize, u32, u32)> {
+        function.body?;
+        Some(callee_key(&self.function_location(function)?))
+    }
+
+    /// Returns a key for a function with a body that references can reach. Functions of sources
+    /// that the report leaves out have no coverage items, so they take their key from the source
+    /// they are in.
+    fn reach_key(&self, function: &hir::Function<'_>) -> Option<FunctionKey> {
+        function.body?;
+        if let Some(key) = self.function_key(function) {
+            return Some(key);
+        }
+        let bytes = self.gcx.sess.source_map().span_to_source(function.span).ok()?.data;
+        Some((usize::MAX - function.source.index(), bytes.start as u32, bytes.end as u32))
+    }
+
+    /// Returns the name and [`Self::reach_key`] of every function with a body in the source.
+    fn reachable_functions(&self, source: hir::SourceId) -> Vec<(Arc<str>, FunctionKey)> {
+        let hir = &self.gcx.hir;
+        hir.function_ids()
+            .map(|id| hir.function(id))
+            .filter(|function| function.source == source)
+            .filter_map(|function| {
+                Some((Arc::from(function.name?.as_str()), self.reach_key(function)?))
+            })
+            .collect()
+    }
+
     /// Records the functions that a call by name can run, from the functions its callee names
-    /// resolve to. An overloaded name resolves to every overload.
-    fn push_callees(&mut self, call: &hir::Expr<'_>, callee: &hir::Expr<'_>) {
+    /// resolve to. An overloaded name resolves to every overload. A call of a contract that is
+    /// dropped from the report, as a test's, only counts as a call to those functions.
+    fn push_callees(&mut self, call: &hir::Expr<'_>, callee: &hir::Expr<'_>, record: bool) {
         let hir::ExprKind::Ident(res) = &callee.peel_parens().kind else { return };
-        let callees = res
+        let functions = res
             .iter()
             .filter_map(|res| match res {
                 hir::Res::Item(hir::ItemId::Function(id)) => Some(self.gcx.hir.function(*id)),
                 _ => None,
             })
-            .filter(|function| function.body.is_some())
-            .filter_map(|function| self.function_location(function))
             .collect::<Vec<_>>();
-        if !callees.is_empty() {
+        // A call that only names a function without a body runs an override of it, which the
+        // call counts for by name.
+        if let Some(function) = functions.first()
+            && functions.iter().all(|function| function.body.is_none())
+            && let Some(name) = &function.name
+        {
+            *self.member_calls.entry(Arc::from(name.as_str())).or_default() += 1;
+        }
+        for function in &functions {
+            self.push_reference(self.hir_function, function);
+        }
+        let callees = functions
+            .into_iter()
+            .filter(|function| function.body.is_some())
+            .filter_map(|function| {
+                let location = self.function_location(function)?;
+                // A function that can be called from outside also runs from there, and one with
+                // modifiers runs its body less often than it is called.
+                let calls = if matches!(
+                    function.visibility,
+                    ast::Visibility::Internal | ast::Visibility::Private
+                ) && function.modifiers.is_empty()
+                {
+                    1
+                } else {
+                    2
+                };
+                let name = function.name.as_ref().map_or("", |name| name.as_str());
+                Some((location, calls, name))
+            })
+            .collect::<Vec<_>>();
+        for (callee, calls, name) in &callees {
+            self.callee_calls.entry(callee_key(callee)).or_insert((0, Arc::from(*name))).0 += calls;
+        }
+        let callees = callees.into_iter().map(|(callee, ..)| callee).collect::<Vec<_>>();
+        if record && !callees.is_empty() {
             let bytes = self.gcx.sess.source_map().span_to_source(call.span).unwrap().data;
             self.callees.push((bytes.start as u32..bytes.end as u32, callees));
+        }
+    }
+
+    /// Records that `caller` references `function`, as a call, a value or a modifier. The value of
+    /// an internal function can be stored and run by any function, so it has no caller. A virtual
+    /// function, and one without a body, can run as an override, so its name stands for every
+    /// function with that name.
+    fn push_reference(&mut self, caller: Option<FunctionKey>, function: &hir::Function<'_>) {
+        let key = self.reach_key(function);
+        let edges = self.call_edges.entry(caller).or_default();
+        if let Some(key) = key {
+            edges.push(Reference::Function(key));
+        }
+        if (function.virtual_ || function.body.is_none())
+            && let Some(name) = &function.name
+        {
+            edges.push(Reference::Name(Arc::from(name.as_str())));
         }
     }
 
@@ -441,6 +584,17 @@ impl<'gcx> SourceVisitor<'gcx> {
         let id = self.branch_id;
         self.branch_id = id + 1;
         id
+    }
+
+    fn push_jump_branch(&mut self, kind: BranchKind, span: Span) {
+        let branch_id = self.next_branch_id();
+        self.branch_kinds.push((branch_id, kind));
+        for path_id in 0..2 {
+            self.push_item_kind(
+                CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
+                span,
+            );
+        }
     }
 }
 
@@ -621,6 +775,7 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
         match &expr.kind {
             ExprKind::Assign(..)
             | ExprKind::Unary(..)
+            | ExprKind::Delete(..)
             | ExprKind::Binary(..)
             | ExprKind::Ternary(..) => {
                 self.push_stmt(expr.span);
@@ -641,29 +796,11 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                     },
                 ));
 
-                if let ExprKind::Ident(ident) = &callee.kind {
-                    // Might be a require call, add branch coverage.
-                    // Asserts should not be considered branches: <https://github.com/foundry-rs/foundry/issues/9460>.
-                    if ident.as_str() == "require" {
-                        let branch_id = self.next_branch_id();
-                        self.branch_kinds.push((branch_id, BranchKind::Require));
-                        self.push_item_kind(
-                            CoverageItemKind::Branch {
-                                branch_id,
-                                path_id: 0,
-                                is_first_opcode: false,
-                            },
-                            expr.span,
-                        );
-                        self.push_item_kind(
-                            CoverageItemKind::Branch {
-                                branch_id,
-                                path_id: 1,
-                                is_first_opcode: false,
-                            },
-                            expr.span,
-                        );
-                    }
+                // Asserts are not branches: <https://github.com/foundry-rs/foundry/issues/9460>.
+                if let ExprKind::Ident(ident) = &callee.kind
+                    && ident.as_str() == "require"
+                {
+                    self.push_jump_branch(BranchKind::Require, expr.span);
                 }
             }
             _ => {}
@@ -686,16 +823,11 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                 return ControlFlow::Continue(());
             }
             StmtKind::If(_, body) => {
-                let branch_id = self.next_branch_id();
-                let body = self.source_location_for(body.span);
-                self.branch_kinds.push((branch_id, BranchKind::YulIf(body)));
                 // Track both outcomes, including the implicit path that skips the body.
-                for path_id in 0..2 {
-                    self.push_item_kind(
-                        CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
-                        stmt.span,
-                    );
-                }
+                self.push_jump_branch(
+                    BranchKind::YulIf(self.source_location_for(body.span)),
+                    stmt.span,
+                );
             }
             StmtKind::For(yul::StmtFor { body, .. }) => {
                 self.push_stmt(body.span);
@@ -740,20 +872,13 @@ impl<'ast> ast::Visit<'ast> for TernaryVisitor<'_, '_> {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
         if let ExprKind::Ternary(_, true_arm, false_arm) = &expr.kind {
-            let branch_id = self.0.next_branch_id();
             let arms = TernaryArms {
                 true_arm: self.0.source_location_for(true_arm.span),
                 false_arm: self.0.source_location_for(false_arm.span),
             };
-            self.0.branch_kinds.push((branch_id, BranchKind::Ternary(arms)));
             // Ternary path 0 is the false arm and path 1 the true arm. Which side of the jump each
             // is on depends on the compiler.
-            for path_id in 0..2 {
-                self.0.push_item_kind(
-                    CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
-                    expr.span,
-                );
-            }
+            self.0.push_jump_branch(BranchKind::Ternary(arms), expr.span);
         }
         self.walk_expr(expr)
     }
@@ -766,7 +891,64 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
         &self.gcx.hir
     }
 
+    fn visit_function(&mut self, func: &'gcx hir::Function<'gcx>) -> ControlFlow<Self::BreakValue> {
+        let key = self.reach_key(func);
+        let previous = std::mem::replace(&mut self.hir_function, key);
+        for modifier in func.modifiers {
+            if let hir::ItemId::Function(id) = modifier.id {
+                self.push_reference(key, self.gcx.hir.function(id));
+            }
+        }
+        let result = self.walk_function(func);
+        self.hir_function = previous;
+        result
+    }
+
     fn visit_expr(&mut self, expr: &'gcx hir::Expr<'gcx>) -> ControlFlow<Self::BreakValue> {
+        match &expr.kind {
+            hir::ExprKind::Member(base, member) => {
+                // `super` dispatches along the linearization of the most derived contract, which
+                // can run another function than the one type checking resolves in this contract.
+                let is_super = matches!(
+                    base.peel_parens().kind,
+                    hir::ExprKind::Ident([hir::Res::Builtin(Builtin::Super)])
+                );
+                match self.gcx.resolved_expr(expr) {
+                    // Type checking selected the function that the access names.
+                    Some(hir::Res::Item(hir::ItemId::Function(id))) if !is_super => {
+                        let function = self.gcx.hir.function(id);
+                        if let Some(key) = self.function_key(function) {
+                            *self.value_refs.entry(key).or_default() += 1;
+                        }
+                        let is_value = !self.callee_spans.contains(&expr.span)
+                            && matches!(
+                                function.visibility,
+                                ast::Visibility::Internal | ast::Visibility::Private
+                            );
+                        let caller = if is_value { None } else { self.hir_function };
+                        self.push_reference(caller, function);
+                    }
+                    Some(_) if !is_super => {}
+                    _ => {
+                        *self.member_calls.entry(Arc::from(member.as_str())).or_default() += 1;
+                        let name = Reference::Name(Arc::from(member.as_str()));
+                        self.call_edges.entry(self.hir_function).or_default().push(name);
+                    }
+                }
+            }
+            hir::ExprKind::Ident(res) if !self.callee_spans.contains(&expr.span) => {
+                for res in *res {
+                    if let hir::Res::Item(hir::ItemId::Function(id)) = res {
+                        let function = self.gcx.hir.function(*id);
+                        if let Some(key) = self.function_key(function) {
+                            *self.value_refs.entry(key).or_default() += 1;
+                        }
+                        self.push_reference(None, function);
+                    }
+                }
+            }
+            _ => {}
+        }
         if let Some((callee, args, _)) = expr.as_call()
             && args.is_empty()
             && let Some(hir::Res::Item(hir::ItemId::Error(error))) = self.gcx.resolved_expr(callee)
@@ -797,22 +979,26 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
         }
         if let hir::ExprKind::Call(lhs, ..) = &expr.kind
             && is_regular_call(lhs)
-            && let Some(scope) = self.function_call_scopes.get(&expr.span).cloned()
         {
-            // Attribute the call with the scope captured where it was collected, not the
-            // visitor's final scope (which leaks across free functions and contracts).
-            let prev = std::mem::replace(&mut self.contract_name, scope.contract);
-            let id = self.items.len();
-            self.push_stmt(expr.span);
-            if let Some(caller) = scope.caller
-                && let Some(&callee) = self.unique_calls.get(&expr.span)
-                && let Some(callee) = self.function_location(self.gcx.hir.function(callee))
-            {
-                self.anchor_hints.entry(id).or_default().unique_callee =
-                    Some(UniqueCallee { caller, callee });
+            let scope = self.function_call_scopes.get(&expr.span).cloned();
+            let record = scope.is_some();
+            if let Some(scope) = scope {
+                // Attribute the call with the scope captured where it was collected, not the
+                // visitor's final scope (which leaks across free functions and contracts).
+                let prev = std::mem::replace(&mut self.contract_name, scope.contract);
+                let id = self.items.len();
+                self.push_stmt(expr.span);
+                if let Some(caller) = scope.caller
+                    && let Some(&callee) = self.unique_calls.get(&expr.span)
+                    && let Some(callee) = self.function_location(self.gcx.hir.function(callee))
+                {
+                    self.anchor_hints.entry(id).or_default().unique_callee =
+                        Some(UniqueCallee { caller, callee });
+                }
+                self.contract_name = prev;
             }
-            self.contract_name = prev;
-            self.push_callees(expr, lhs);
+            self.callee_spans.insert(lhs.peel_parens().span);
+            self.push_callees(expr, lhs, record);
         }
         self.walk_expr(expr)
     }
@@ -1141,10 +1327,21 @@ pub struct SourceAnalysis {
     anchor_hints: HashMap<u32, AnchorHints>,
     /// Kinds of the branches that need special anchoring, by source and branch ID.
     branch_kinds: HashMap<(u32, u32), BranchKind>,
+    /// How many calls by name resolve to each function, by [`callee_key`], with its name.
+    callee_calls: HashMap<(usize, u32, u32), (u32, Arc<str>)>,
+    /// How many member accesses that type checking did not resolve name each function.
+    member_calls: HashMap<Arc<str>, u32>,
+    /// How many references to each function are not the callee of a call, by [`callee_key`].
+    value_refs: HashMap<(usize, u32, u32), u32>,
+    /// What each function can run through references, by [`callee_key`], or `None` for what
+    /// function values, references outside of any function and operator bindings run.
+    call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
+    /// The functions with a body, by name, also those without items, such as a test contract's.
+    functions: HashMap<Arc<str>, Vec<FunctionKey>>,
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
-    empty_special_functions: HashMap<u32, EmptySpecialFunctionKind>,
+    empty_special_functions: HashMap<u32, ExecutionAnchorKind>,
     /// Empty receive and fallback item IDs resolved for each contract, including inheritance.
     contract_empty_special_functions: HashMap<u32, HashMap<Arc<str>, Vec<u32>>>,
 }
@@ -1166,7 +1363,13 @@ impl SourceAnalysis {
     #[instrument(name = "SourceAnalysis::new", skip_all)]
     pub fn new(data: &SourceFiles, output: &ProjectCompileOutput) -> eyre::Result<Self> {
         let mut resolved_empty_special_functions = Vec::new();
+        let mut excluded_counts = Vec::new();
         let mut sourced_items = output.parser().solc().compiler().enter(|compiler| {
+            // Type checking resolves member accesses and overrides, which the walk counts by
+            // function. Without it they count by name, which is coarser.
+            if !compiler.gcx().has_typeck_results() {
+                let _ = compiler.analysis();
+            }
             let hir_source_ids = Arc::new(
                 data.sources
                     .iter()
@@ -1179,6 +1382,34 @@ impl SourceAnalysis {
             resolved_empty_special_functions =
                 resolve_empty_special_functions(compiler.gcx(), &hir_source_ids);
             let unique_calls = Arc::new(unique_internal_calls(compiler.gcx()));
+            // Sources that the report leaves out, such as libraries and tests, still call the
+            // functions of the reported ones.
+            let excluded = compiler
+                .gcx()
+                .hir
+                .source_ids()
+                .filter(|id| !hir_source_ids.contains_key(id))
+                .collect::<Vec<_>>();
+            excluded_counts = excluded
+                .par_iter()
+                .map(|&hir_source_id| {
+                    let mut visitor = SourceVisitor::new(
+                        u32::MAX,
+                        compiler.gcx(),
+                        hir_source_ids.clone(),
+                        unique_calls.clone(),
+                    );
+                    visitor.resolve_function_calls(hir_source_id);
+                    let functions = visitor.reachable_functions(hir_source_id);
+                    (
+                        visitor.callee_calls,
+                        visitor.member_calls,
+                        visitor.value_refs,
+                        visitor.call_edges,
+                        functions,
+                    )
+                })
+                .collect::<Vec<_>>();
             data.sources
                 .par_iter()
                 .map(|(&source_id, path)| {
@@ -1223,31 +1454,74 @@ impl SourceAnalysis {
                         }
                     }
 
-                    if !visitor.function_calls.is_empty() || !visitor.revert_guards.is_empty() {
-                        visitor.resolve_function_calls(hir_source_id);
-                    }
+                    // Every source is walked, also one without calls: a reference to a function
+                    // that is not a call, as a function pointer's value, runs the function too.
+                    visitor.resolve_function_calls(hir_source_id);
 
+                    // Functions of test contracts have no items but still run what they call.
+                    let functions = visitor.reachable_functions(hir_source_id);
                     if !visitor.items.is_empty() {
                         visitor.disambiguate_functions();
                         visitor.sort();
                         visitor.push_lines();
                         visitor.sort();
                     }
-                    (source_id, visitor.items, visitor.anchor_hints, visitor.branch_kinds)
+                    (
+                        source_id,
+                        visitor.items,
+                        visitor.anchor_hints,
+                        visitor.branch_kinds,
+                        visitor.callee_calls,
+                        visitor.member_calls,
+                        visitor.value_refs,
+                        visitor.call_edges,
+                        functions,
+                    )
                 })
                 .collect::<Vec<_>>()
         });
 
         // Create mapping and merge items.
         sourced_items
-            .sort_by_key(|(id, items, _, _)| (*id, items.first().map(|i| i.loc.bytes.start)));
-        let Some(&(max_idx, _, _, _)) = sourced_items.last() else { return Ok(Self::default()) };
+            .sort_by_key(|(id, items, ..)| (*id, items.first().map(|i| i.loc.bytes.start)));
+        let Some(&(max_idx, ..)) = sourced_items.last() else { return Ok(Self::default()) };
         let len = max_idx + 1;
         let mut all_items = Vec::new();
         let mut anchor_hints = HashMap::default();
         let mut map = vec![(u32::MAX, 0); len as usize];
         let mut branch_kinds = HashMap::default();
-        for (idx, items, hints, branches) in sourced_items {
+        let mut callee_calls = HashMap::<_, (u32, Arc<str>)>::default();
+        let mut member_calls = HashMap::<_, u32>::default();
+        let mut value_refs = HashMap::<_, u32>::default();
+        let mut call_edges = HashMap::<_, Vec<_>>::default();
+        let mut functions = HashMap::<Arc<str>, Vec<FunctionKey>>::default();
+        let mut merge_counts =
+            |calls: HashMap<_, (u32, Arc<str>)>,
+             members: HashMap<_, u32>,
+             refs: HashMap<_, u32>,
+             edges: HashMap<_, Vec<_>>,
+             named: Vec<(Arc<str>, FunctionKey)>| {
+                for (function, count) in refs {
+                    *value_refs.entry(function).or_default() += count;
+                }
+                for (callee, (count, name)) in calls {
+                    callee_calls.entry(callee).or_insert((0, name)).0 += count;
+                }
+                for (name, count) in members {
+                    *member_calls.entry(name).or_default() += count;
+                }
+                for (caller, references) in edges {
+                    call_edges.entry(caller).or_default().extend(references);
+                }
+                for (name, key) in named {
+                    functions.entry(name).or_default().push(key);
+                }
+            };
+        for (calls, members, refs, edges, named) in excluded_counts {
+            merge_counts(calls, members, refs, edges, named);
+        }
+        for (idx, items, hints, branches, calls, members, refs, edges, named) in sourced_items {
+            merge_counts(calls, members, refs, edges, named);
             let base = all_items.len() as u32;
             anchor_hints.extend(hints.into_iter().map(|(id, hint)| (base + id as u32, hint)));
             branch_kinds.extend(branches.into_iter().map(|(branch, kind)| ((idx, branch), kind)));
@@ -1264,24 +1538,20 @@ impl SourceAnalysis {
         let mut contract_empty_special_functions =
             HashMap::<u32, HashMap<Arc<str>, Vec<u32>>>::default();
         for resolved in resolved_empty_special_functions {
-            let item_ids = all_items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    item.loc.source_id == resolved.function_source_id as usize
-                        && item.loc.contract_name == resolved.function_contract_name
-                        && item.loc.bytes == resolved.function_bytes
-                })
-                .map(|(item_id, _)| item_id as u32)
-                .collect::<Vec<_>>();
-            empty_special_functions
-                .extend(item_ids.iter().map(|&item_id| (item_id, resolved.kind)));
-            contract_empty_special_functions
+            let item_ids = contract_empty_special_functions
                 .entry(resolved.contract_source_id)
                 .or_default()
                 .entry(resolved.contract_name)
-                .or_default()
-                .extend(item_ids);
+                .or_default();
+            for (id, item) in all_items.iter().enumerate() {
+                if item.loc.source_id == resolved.function_source_id as usize
+                    && item.loc.contract_name == resolved.function_contract_name
+                    && item.loc.bytes == resolved.function_bytes
+                {
+                    empty_special_functions.insert(id as u32, resolved.kind);
+                    item_ids.push(id as u32);
+                }
+            }
         }
 
         Ok(Self {
@@ -1289,6 +1559,11 @@ impl SourceAnalysis {
             anchor_hints,
             map,
             branch_kinds,
+            callee_calls,
+            member_calls,
+            value_refs,
+            call_edges,
+            functions,
             empty_special_functions,
             contract_empty_special_functions,
         })
@@ -1296,6 +1571,82 @@ impl SourceAnalysis {
 
     pub(crate) fn anchor_hints(&self, item_id: u32) -> Option<&AnchorHints> {
         self.anchor_hints.get(&item_id)
+    }
+
+    /// Returns how many calls by name in the analyzed sources resolve to the function at `loc`.
+    pub(crate) fn callee_calls(&self, loc: &SourceLocation) -> u32 {
+        let key = callee_key(loc);
+        self.callee_calls.get(&key).map_or(0, |(count, name)| {
+            count
+                + self.member_calls.get(name).copied().unwrap_or_default()
+                + self.value_refs.get(&key).copied().unwrap_or_default()
+        })
+    }
+
+    /// Returns whether a function named `name` can run the function `target`, through calls,
+    /// references to its value, and the modifiers that functions apply. An overloaded or virtual
+    /// name stands for every function with that name, and functions of sources that the report
+    /// leaves out take part with their references.
+    pub(crate) fn function_reaches(&self, name: &str, target: FunctionKey) -> bool {
+        self.reaches_function(self.functions.get(name).cloned().unwrap_or_default(), target)
+    }
+
+    /// Returns whether the function with the body that holds the source range can run the
+    /// function that holds `loc`, as [`Self::function_reaches`], or `None` when no function holds
+    /// the range.
+    pub(crate) fn span_reaches(
+        &self,
+        source: usize,
+        bytes: &Range<u32>,
+        loc: &SourceLocation,
+    ) -> Option<bool> {
+        let owner = self.function_holding(source, bytes)?;
+        Some(
+            self.function_holding(loc.source_id, &loc.bytes)
+                .is_some_and(|target| self.reaches_function(vec![owner], target)),
+        )
+    }
+
+    /// Returns the key of the innermost named function with a body that holds the source range.
+    pub(crate) fn function_holding(
+        &self,
+        source: usize,
+        bytes: &Range<u32>,
+    ) -> Option<FunctionKey> {
+        self.functions
+            .values()
+            .flatten()
+            .filter(|key| key.0 == source && key.1 <= bytes.start && key.2 >= bytes.end)
+            .min_by_key(|key| key.2 - key.1)
+            .copied()
+    }
+
+    /// Returns whether any of the `starts` can run the `target`, by the references of functions.
+    fn reaches_function(&self, mut pending: Vec<FunctionKey>, target: FunctionKey) -> bool {
+        let expand = |references: &[Reference], pending: &mut Vec<FunctionKey>| {
+            for reference in references {
+                match reference {
+                    Reference::Function(function) => pending.push(*function),
+                    Reference::Name(name) => {
+                        pending.extend(self.functions.get(name).into_iter().flatten().copied());
+                    }
+                }
+            }
+        };
+        expand(self.call_edges.get(&None).map_or(&[], Vec::as_slice), &mut pending);
+        let mut seen = FxHashSet::default();
+        while let Some(function) = pending.pop() {
+            if function == target {
+                return true;
+            }
+            if seen.insert(function) {
+                expand(
+                    self.call_edges.get(&Some(function)).map_or(&[], Vec::as_slice),
+                    &mut pending,
+                );
+            }
+        }
+        false
     }
 
     pub(crate) fn branch_kind(&self, source_id: u32, branch_id: u32) -> Option<&BranchKind> {
@@ -1336,10 +1687,7 @@ impl SourceAnalysis {
         self.all_items.get(item_id as usize)
     }
 
-    pub(crate) fn empty_special_function_kind(
-        &self,
-        item_id: u32,
-    ) -> Option<EmptySpecialFunctionKind> {
+    pub(crate) fn empty_special_function_kind(&self, item_id: u32) -> Option<ExecutionAnchorKind> {
         self.empty_special_functions.get(&item_id).copied()
     }
 
@@ -1365,6 +1713,13 @@ impl SourceAnalysis {
             branch_kinds: branch_kinds.into_iter().map(|(id, kind)| ((0, id), kind)).collect(),
             ..Default::default()
         }
+    }
+
+    /// Sets how many calls by name resolve to the function at `loc`.
+    #[cfg(test)]
+    pub(crate) fn with_callee_calls(mut self, loc: &SourceLocation, calls: u32) -> Self {
+        self.callee_calls.insert(callee_key(loc), (calls, Arc::from("")));
+        self
     }
 }
 
@@ -1523,13 +1878,15 @@ mod tests {
         ];
         let source_map = sourcemap::parse("10:10:0;;;;50:10:0;-1:-1:-1;;;;;;;;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
-        let anchors = crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors =
+            crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         assert_eq!(anchors.anchors.len(), 1);
         assert_eq!(anchors.anchors[0].instruction, 7);
         assert_eq!(anchors.jumps.get(&0), Some(&4));
 
         analysis.anchor_hints.clear();
-        let anchors = crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors =
+            crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         assert!(
             anchors.anchors.is_empty(),
             "an ambiguous arm without recovery evidence stays unanchored"
@@ -1561,7 +1918,8 @@ mod tests {
         ];
         let source_map = sourcemap::parse("100:1:0;110:3:0;;;-1:-1:-1;10:20:0;12:1:0").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
-        let anchors = crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors =
+            crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         assert_eq!(
             anchors.anchors.iter().map(|a| (a.item_id, a.instruction)).collect::<Vec<_>>(),
             [(0, 0), (1, 6)],
@@ -1668,6 +2026,141 @@ mod tests {
                 assert!(calls.is_empty(), "{extra}");
             }
         }
+    }
+
+    /// Returns which of the named functions can run the function `target`, as
+    /// [`SourceAnalysis::function_reaches`] decides.
+    fn reaching(main: &str, target: &str, functions: &[&str]) -> Vec<(String, bool)> {
+        let session = solar::interface::Session::builder()
+            .with_buffer_emitter(solar::interface::ColorChoice::Never)
+            .build();
+        let mut compiler = solar::sema::Compiler::new(session);
+        let mut result = Vec::new();
+        compiler.enter_mut(|compiler| {
+            let mut parsing = compiler.parse();
+            parsing.add_file(
+                compiler
+                    .sess()
+                    .source_map()
+                    .new_source_file(PathBuf::from("Main.sol"), main.to_owned())
+                    .unwrap(),
+            );
+            parsing.parse();
+            assert_eq!(compiler.lower_asts().unwrap(), ControlFlow::Continue(()));
+            let gcx = compiler.gcx();
+            let main_id = gcx.get_hir_source(PathBuf::from("Main.sol")).unwrap().0;
+            let source_ids = Arc::new([(main_id, 0)].into_iter().collect());
+            let calls = Arc::new(unique_internal_calls(gcx));
+            let mut visitor = SourceVisitor::new(0, gcx, source_ids, calls);
+            let (_, source) = gcx.get_ast_source(PathBuf::from("Main.sol")).unwrap();
+            for item in source.ast.as_ref().unwrap().items.iter() {
+                match &item.kind {
+                    ItemKind::Contract(contract) => visitor.visit_contract(contract),
+                    ItemKind::Function(_) => {
+                        visitor.contract_name = Arc::default();
+                        let _ = ast::Visit::visit_item(&mut visitor, item);
+                    }
+                    _ => {}
+                }
+            }
+            visitor.resolve_function_calls(main_id);
+            let mut named = HashMap::<_, Vec<_>>::default();
+            for (name, key) in visitor.reachable_functions(main_id) {
+                named.entry(name).or_default().push(key);
+            }
+            let analysis = SourceAnalysis {
+                map: vec![(0, visitor.items.len() as u32)],
+                all_items: visitor.items,
+                call_edges: visitor.call_edges,
+                functions: named,
+                ..Default::default()
+            };
+            let loc = &analysis
+                .all_items
+                .iter()
+                .find(|item| matches!(&item.kind, CoverageItemKind::Function { name } if &**name == target))
+                .unwrap()
+                .loc;
+            let target = analysis.function_holding(loc.source_id, &loc.bytes).unwrap();
+            result.extend(
+                functions
+                    .iter()
+                    .map(|name| (name.to_string(), analysis.function_reaches(name, target))),
+            );
+        });
+        result
+    }
+
+    #[test]
+    fn function_reach_follows_references() {
+        let main = "
+            struct S { uint256 n; }
+            function shared(S storage s) { s.n += 1; }
+            library L { function wrap(S storage s) internal { shared(s); } }
+            contract C {
+                using L for S;
+                S s;
+                uint256 public t;
+                function() internal p;
+                function target() internal { t += 1; }
+                function pointed() internal { t += 3; }
+                modifier m() { target(); _; }
+                function none() external { t += 2; }
+                function viaCall() external { target(); }
+                function setPointer() external { p = pointed; }
+                function viaPointer() external { p(); }
+                function viaModifier() external m {}
+                function viaLibrary() external { L.wrap(s); }
+                function viaBound() external { s.wrap(); }
+            }
+            abstract contract Base {
+                function hook() internal virtual;
+                function run() external { hook(); }
+            }
+            contract Impl is Base {
+                uint256 public u;
+                function hook() internal override { u += 1; }
+            }
+        ";
+        let functions =
+            ["none", "viaCall", "viaPointer", "viaModifier", "viaLibrary", "viaBound", "run"];
+        for (target, expected) in [
+            ("target", vec!["viaCall", "viaModifier"]),
+            // Any function can run a stored value.
+            ("pointed", functions.to_vec()),
+            ("shared", vec!["viaLibrary", "viaBound"]),
+            ("hook", vec!["run"]),
+        ] {
+            for (name, reached) in reaching(main, target, &functions) {
+                assert_eq!(reached, expected.contains(&name.as_str()), "{name} reaches {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn left_out_functions_reach_through_their_references() {
+        let hook = SourceLocation {
+            source_id: 0,
+            contract_name: "Impl".into(),
+            bytes: 0..10,
+            lines: 1..2,
+        };
+        // Functions of a left-out base: `run` calls the abstract `_hook`, `other` does not.
+        let run = (usize::MAX, 0, 5);
+        let other = (usize::MAX, 10, 15);
+        let analysis = SourceAnalysis {
+            call_edges: [(Some(run), vec![Reference::Name("_hook".into())])].into_iter().collect(),
+            functions: [
+                ("_hook".into(), vec![callee_key(&hook)]),
+                ("run".into(), vec![run]),
+                ("other".into(), vec![other]),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        assert!(analysis.function_reaches("run", callee_key(&hook)));
+        assert!(!analysis.function_reaches("other", callee_key(&hook)));
     }
 
     #[test]

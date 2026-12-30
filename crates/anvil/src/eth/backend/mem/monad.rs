@@ -416,7 +416,7 @@ impl<N: Network> Backend<N> {
         &self,
         common_block: &Block,
         suggested_tip: u128,
-    ) -> Option<(u128, u128)> {
+    ) -> Option<(u64, u128, u128)> {
         let profile = self.prepare_monad_rollback_profile(common_block).await?;
         let gas_price = if profile.fees.is_eip1559() {
             let base_fee = profile.fees.base_fee() as u128;
@@ -428,7 +428,11 @@ impl<N: Network> Backend<N> {
         } else {
             profile.fees.raw_gas_price()
         };
-        Some((gas_price, profile.fees.get_next_block_blob_base_fee_per_gas()))
+        Some((
+            profile.fees.base_fee(),
+            gas_price,
+            profile.fees.get_next_block_blob_base_fee_per_gas(),
+        ))
     }
 
     /// Rewinds state and publishes the Monad profile selected for the retained block.
@@ -575,13 +579,6 @@ impl<N: Network> Backend<N> {
         Ok((block.header().number(), block.header().parent_hash(), participants_of(&participants)))
     }
 
-    fn monad_block_participants(
-        &self,
-        hash: B256,
-    ) -> Result<(u64, B256, MonadBlockParticipants), BlockchainError> {
-        self.monad_block_participants_from_storage(&self.blockchain.storage.read(), hash)
-    }
-
     /// Rebuilds participant metadata for locally stored blocks with transaction bodies.
     pub(super) fn rebuild_monad_block_participant_cache(
         &self,
@@ -675,13 +672,13 @@ impl<N: Network> Backend<N> {
         current: &[Participant],
         current_tx_index: usize,
     ) -> Result<MonadChainContext, BlockchainError> {
-        let (_, grandparent_hash, parent) = self.monad_block_participants(parent_hash)?;
-        let grandparent = if grandparent_hash.is_zero() {
-            MonadBlockParticipants::default()
-        } else {
-            self.monad_block_participants(grandparent_hash)?.2
-        };
-        Ok(context_from_participants(grandparent, parent, current, current_tx_index))
+        let context = self.monad_context_for_child_of(parent_hash)?;
+        Ok(context_from_participants(
+            context.grandparent_senders_and_authorities,
+            context.parent_senders_and_authorities,
+            current,
+            current_tx_index,
+        ))
     }
 
     /// Returns the replay context of the mined `block`, whose transactions have the stored records

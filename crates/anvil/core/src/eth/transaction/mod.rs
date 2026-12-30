@@ -6,7 +6,7 @@ use alloy_consensus::{
 };
 
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::{Address, B256, Bytes, TxHash};
+use alloy_primitives::{Address, B256, Bytes, TxHash, U256};
 use alloy_rlp::{Decodable, Encodable};
 use bytes::BufMut;
 use evm2::interpreter::InstrStop;
@@ -177,17 +177,6 @@ impl<T: SignerRecoverable + TxHashRef + Encodable> PendingTransaction<T> {
         let hash = transaction.hash();
         Self { transaction, sender, hash }
     }
-
-    /// Converts a [`MaybeImpersonatedTransaction`] into a [`PendingTransaction`].
-    pub fn from_maybe_impersonated(
-        transaction: MaybeImpersonatedTransaction<T>,
-    ) -> Result<Self, RecoveryError> {
-        if let Some(impersonated) = transaction.impersonated_sender {
-            Ok(Self::with_impersonated(transaction.transaction, impersonated))
-        } else {
-            Self::new(transaction.transaction)
-        }
-    }
 }
 
 impl<T: Transaction> PendingTransaction<T> {
@@ -205,8 +194,8 @@ pub struct TransactionInfo {
     pub to: Option<Address>,
     pub contract_address: Option<Address>,
     /// Call traces that dumps of older versions saved. Trace requests replay transactions
-    /// without them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// without them. Always serialized, because older versions require the field.
+    #[serde(default)]
     pub traces: Vec<CallTraceNode>,
     pub exit: InstrStop,
     pub out: Option<Bytes>,
@@ -223,6 +212,10 @@ pub struct TransactionInfo {
     /// with malformed input, and a node that loads a dump can turn them off.
     #[serde(default)]
     pub console_log: Option<bool>,
+    /// The L1 data fee an OP-stack transaction paid. `None` on networks without one and in dumps
+    /// of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_fee: Option<U256>,
 }
 
 #[cfg(test)]

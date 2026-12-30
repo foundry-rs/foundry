@@ -110,4 +110,76 @@ contract ParseTest is Test {
             )
         );
     }
+
+    // A digit-only string is decimal, so a failure must not be reported as a missing hex prefix.
+    function testParseErrorDecimalTooLarge() public {
+        string memory twoPow256 = "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        string memory twoPow255 = "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+        string memory uintTooLarge = string.concat(
+            "failed parsing \"",
+            twoPow256,
+            "\" as type `uint256`: parser error:\n",
+            twoPow256,
+            "\n                                                                              ^\nthe value is too large to fit the target type"
+        );
+
+        assertParseError(abi.encodeCall(vm.parseUint, (twoPow256)), string.concat("vm.parseUint: ", uintTooLarge));
+        assertParseError(
+            abi.encodeCall(vm.parseInt, (twoPow255)),
+            string.concat(
+                "vm.parseInt: failed parsing \"",
+                twoPow255,
+                "\" as type `int256`: parser error:\n",
+                twoPow255,
+                "\n^\nnumber too large to fit in target type"
+            )
+        );
+        // Both a JSON string and a JSON number reach the same parser.
+        assertParseError(
+            abi.encodeWithSignature("parseJsonUint(string,string)", string.concat('{"a":"', twoPow256, '"}'), ".a"),
+            string.concat("vm.parseJsonUint: ", uintTooLarge)
+        );
+        assertParseError(
+            abi.encodeWithSignature("parseJsonUint(string,string)", string.concat('{"a":', twoPow256, "}"), ".a"),
+            string.concat("vm.parseJsonUint: ", uintTooLarge)
+        );
+        assertParseError(
+            abi.encodeCall(vm.parseUint, ("")),
+            "vm.parseUint: failed parsing \"\" as type `uint256`: parser error:\n\n^\nexpected at least one digit"
+        );
+    }
+
+    // The parser already takes hex without "0x", so these fail for their own reason, and adding the
+    // prefix would not help.
+    function testParseErrorBytesNoPrefixHint() public {
+        assertParseErrorReason(abi.encodeCall(vm.parseBytes32, ("12")), "invalid string length");
+        assertParseErrorReason(abi.encodeCall(vm.parseBytes, ("123")), "odd number of digits");
+        assertParseErrorReason(abi.encodeCall(vm.parseBytes32, ("")), "parser error");
+        assertParseErrorReason(
+            abi.encodeWithSignature("parseJsonBytes32(string,string)", '{"a":"12"}', ".a"), "invalid string length"
+        );
+        // An empty `bytes` value is the one case the prefix fixes.
+        assertParseError(
+            abi.encodeCall(vm.parseBytes, ("")),
+            "vm.parseBytes: failed parsing \"\" as type `bytes`: missing hex prefix (\"0x\") for hex string"
+        );
+    }
+
+    function assertParseError(bytes memory call, string memory expected) internal {
+        (bool success, bytes memory data) = address(vm).call(call);
+        assertTrue(!success);
+        assertEq(data, abi.encodeWithSignature("CheatcodeError(string)", expected));
+    }
+
+    function assertParseErrorReason(bytes memory call, string memory reason) internal {
+        (bool success, bytes memory data) = address(vm).call(call);
+        assertTrue(!success);
+        bytes memory encoded = new bytes(data.length - 4);
+        for (uint256 i = 0; i < encoded.length; i++) {
+            encoded[i] = data[i + 4];
+        }
+        string memory message = abi.decode(encoded, (string));
+        assertTrue(vm.contains(message, reason), message);
+        assertTrue(!vm.contains(message, "missing hex prefix"), message);
+    }
 }

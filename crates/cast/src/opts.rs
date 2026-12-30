@@ -1,4 +1,5 @@
 use crate::cmd::{
+    ReadOpts,
     access_list::AccessListArgs,
     artifact::ArtifactArgs,
     b2e_payload::B2EPayloadArgs,
@@ -12,6 +13,9 @@ use crate::cmd::{
     create2::Create2Args,
     creation_code::CreationCodeArgs,
     erc20::Erc20Subcommand,
+    erc721::Erc721Subcommand,
+    erc1155::Erc1155Subcommand,
+    erc4337::Erc4337Subcommand,
     erc4626::Erc4626Subcommand,
     estimate::EstimateArgs,
     events::EventsArgs,
@@ -20,6 +24,9 @@ use crate::cmd::{
     keychain::{KeyAuthorizationSubcommand, KeychainSubcommand},
     logs::LogsArgs,
     mktx::MakeTxArgs,
+    multicall::MulticallArgs,
+    permit2::Permit2Subcommand,
+    price_feed::PriceFeedArgs,
     receive_policy::ReceivePolicySubcommand,
     rpc::RpcArgs,
     run::RunArgs,
@@ -302,9 +309,9 @@ pub enum ConversionSubcommand {
     /// Format a number from smallest unit to decimal with arbitrary decimals
     ///
     /// Examples:
-    /// - 1000000 6       (for USDC, result: 1.0)
-    /// - 2500000000000 12 (for 12 decimals, result: 2.5)
-    /// - 1230 3          (for 3 decimals, result: 1.23)
+    /// - 1000000 6       (for USDC, result: 1)
+    /// - 2500000000000 12 (for 12 decimals, result: 2.500000000000)
+    /// - 1230 3          (for 3 decimals, result: 1.230)
     #[command(verbatim_doc_comment, visible_aliases = &["--format-units", "fun"])]
     FormatUnits {
         /// The value to format.
@@ -430,6 +437,17 @@ pub enum TransactionSubcommand {
     /// - cast call $TOKEN "transfer(address,uint256)" vitalik.eth 100 --trace
     #[command(verbatim_doc_comment, visible_alias = "c")]
     Call(CallArgs),
+
+    /// Perform many calls in one request through Multicall3, all at the same block
+    ///
+    /// Prints one line per call, in order. Each call runs with Multicall3 as msg.sender, and
+    /// Multicall3's own getEthBalance(address) reads native balances.
+    ///
+    /// Examples:
+    /// - cast multicall --call "$TOKEN::totalSupply()(uint256)" --call "$TOKEN::decimals()(uint8)"
+    /// - cast multicall --call "$MULTICALL3::getEthBalance(address)(uint256):$ALICE" -B 19000000
+    #[command(verbatim_doc_comment)]
+    Multicall(MulticallArgs),
 
     /// Build and sign a transaction
     ///
@@ -967,12 +985,6 @@ pub enum QuerySubcommand {
     /// Can read from the implementation slot or the beacon slot.
     #[command(visible_alias = "impl")]
     Implementation {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// Fetch the implementation from the beacon slot.
         ///
         /// If not specified, the implementation slot is used.
@@ -984,24 +996,18 @@ pub enum QuerySubcommand {
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Fetch the EIP-1967 admin account
     #[command(visible_alias = "adm")]
     Admin {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address from which the admin account will be fetched.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the timestamp of a block.
@@ -1023,12 +1029,6 @@ pub enum QuerySubcommand {
     /// - cast balance vitalik.eth --erc20 0x6B175474E89094C44Da98b954EedeAC495271d0F
     #[command(verbatim_doc_comment, visible_alias = "b")]
     Balance {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The account to query.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1038,7 +1038,7 @@ pub enum QuerySubcommand {
         ether: bool,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
 
         /// erc20 address to query, with the method `balanceOf(address) return (uint256)`, alias
         /// with '--erc721'
@@ -1068,12 +1068,6 @@ pub enum QuerySubcommand {
     /// - cast code 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2 --disassemble
     #[command(verbatim_doc_comment, visible_alias = "co")]
     Code {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The contract address.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1083,24 +1077,18 @@ pub enum QuerySubcommand {
         disassemble: bool,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the runtime bytecode size of a contract.
     #[command(visible_alias = "cs")]
     Codesize {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The contract address.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the current gas price.
@@ -1157,42 +1145,24 @@ pub enum QuerySubcommand {
         #[arg(value_parser = parse_slot)]
         slots: Vec<B256>,
 
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the nonce for an account.
     #[command(visible_alias = "n")]
     Nonce {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address to get the nonce for.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the codehash for an account.
     #[command()]
     Codehash {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address to get the codehash for.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1202,18 +1172,12 @@ pub enum QuerySubcommand {
         slots: Vec<B256>,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the storage root for an account.
     #[command(visible_alias = "sr")]
     StorageRoot {
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         /// The address to get the storage root for.
         #[arg(value_parser = NameOrAddress::from_str)]
         who: NameOrAddress,
@@ -1223,7 +1187,7 @@ pub enum QuerySubcommand {
         slots: Vec<B256>,
 
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Compute a Tempo TIP-20 channel reserve channel ID.
@@ -1241,7 +1205,10 @@ pub enum QuerySubcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// User-supplied channel salt.
+        /// Channel salt, as passed to `open`. From T15, opening a channel requires the salt to be
+        /// the voucher signer's configuration commitment when it has one (the authorized signer,
+        /// or else the payer). For an existing channel, pass the salt it was opened with, even if
+        /// the signer's configuration changed since (TIP-1166).
         salt: B256,
 
         /// Optional relayer allowed to submit settlements for the payee.
@@ -1260,14 +1227,8 @@ pub enum QuerySubcommand {
         #[arg(long, value_parser = NameOrAddress::from_str)]
         reserve: Option<NameOrAddress>,
 
-        /// The block height to query at.
-        ///
-        /// Can also be the tags earliest, finalized, safe, latest, or pending.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Get the block number closest to the provided timestamp.
@@ -1483,6 +1444,52 @@ pub enum MiscSubcommand {
         #[command(subcommand)]
         command: Erc4626Subcommand,
     },
+
+    /// ERC-721 non-fungible token operations.
+    #[command(name = "erc721")]
+    Erc721 {
+        #[command(subcommand)]
+        command: Erc721Subcommand,
+    },
+
+    /// ERC-1155 multi-token operations.
+    #[command(name = "erc1155")]
+    Erc1155 {
+        #[command(subcommand)]
+        command: Erc1155Subcommand,
+    },
+
+    /// ERC-4337 UserOperation hashing and decoding.
+    #[command(name = "erc4337")]
+    Erc4337 {
+        #[command(subcommand)]
+        command: Erc4337Subcommand,
+    },
+
+    /// Permit2 allowance operations.
+    #[command(name = "permit2")]
+    Permit2 {
+        #[command(subcommand)]
+        command: Permit2Subcommand,
+    },
+
+    /// Read a Chainlink AggregatorV3 price feed.
+    ///
+    /// Prints the price scaled by the feed's decimals, the round ID, updatedAt as a Unix
+    /// timestamp, the age of the answer in seconds at the queried block, and the feed
+    /// description, separated by tabs.
+    ///
+    /// Fails when the round is incomplete (updatedAt is 0) or the answer is older than
+    /// --max-age. Warns on stderr when the answer is not positive, was carried over from an
+    /// earlier round (answeredInRound < roundId, which current Chainlink feeds never report),
+    /// or is dated after the queried block.
+    ///
+    /// Example:
+    /// ```text
+    /// cast price-feed 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419 --max-age 3600 --rpc-url $RPC_URL
+    /// ```
+    #[command(verbatim_doc_comment)]
+    PriceFeed(PriceFeedArgs),
 
     /// TIP-20 token operations (Tempo).
     #[command(visible_alias = "tip20")]

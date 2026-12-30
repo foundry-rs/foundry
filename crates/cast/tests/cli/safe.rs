@@ -19,12 +19,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use foundry_cli::json::JsonEnvelope;
+use foundry_evm::core::tempo::ALPHA_USD_ADDRESS;
 use foundry_test_utils::util::OutputExt;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tempo_hardfork::TempoHardfork;
 use test_safe_contract::TestSafe;
 use tokio::task::JoinHandle;
 
@@ -965,6 +967,122 @@ async fn safe_create_honors_transaction_options(cmd: _) {
     assert_eq!(access_list.len(), 1);
     assert_eq!(access_list[0].address, Address::repeat_byte(0x44));
     assert_eq!(access_list[0].storage_keys, [B256::repeat_byte(0x55)]);
+}
+
+/// The outer transaction of a keystore linked to a Tempo configurable account comes from that
+/// account, as with `cast send`, while `--eoa` and `--from` with the owner key keep the key.
+#[casttest]
+async fn tempo_t14_safe_sends_from_configurable_account(prj: _, cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let keystore = prj.root().join("linked");
+
+    let stdout = cmd
+        .cast_fuse()
+        .args(["wallet", "new", prj.root().to_str().unwrap(), "linked"])
+        .args(["--unsafe-password", "secret", "--rpc-url", &rpc])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let (account, owner) = stdout.trim().split_once('\t').unwrap();
+    let (account, owner) = (account.parse::<Address>().unwrap(), owner.parse::<Address>().unwrap());
+    for address in [account, owner] {
+        api.anvil_deal_tip20(address, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+            .await
+            .unwrap();
+    }
+    install_safe_l2_v1_4_1(&api, SAFE_L2_V1_4_1).await;
+    api.anvil_set_code(
+        SAFE_PROXY_FACTORY_V1_4_1,
+        fixture_runtime(
+            include_bytes!("../fixtures/safe/v1.4.1/SafeProxyFactory.runtime.bin"),
+            SAFE_PROXY_FACTORY_V1_4_1_RUNTIME_LEN,
+            SAFE_PROXY_FACTORY_V1_4_1_RUNTIME_HASH,
+        ),
+    )
+    .await
+    .unwrap();
+
+    let (account_arg, owner_arg) = (account.to_string(), owner.to_string());
+    let (safe_owner, zero, fee_token) =
+        (ANVIL_OWNER.to_string(), Address::ZERO.to_string(), ALPHA_USD_ADDRESS.to_string());
+    let create_args = ["safe", "create", &safe_owner, "--fallback-handler", &zero];
+    let send_args = [
+        "--rpc-url",
+        &rpc,
+        "--keystore",
+        keystore.to_str().unwrap(),
+        "--password",
+        "secret",
+        "--tempo.fee-token",
+        &fee_token,
+    ];
+    let mut safe = String::new();
+    for (salt_nonce, (args, sender)) in [
+        (&[][..], account),
+        (&["--tempo.configurable-account", &account_arg], account),
+        (&["--from", &account_arg], account),
+        (&["--eoa"], owner),
+        (&["--from", &owner_arg], owner),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stdout = cmd
+            .cast_fuse()
+            .args(create_args)
+            .args(["--salt-nonce", &salt_nonce.to_string()])
+            .args(send_args)
+            .args(args)
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        safe = stdout.trim().to_string();
+        let receipts =
+            provider.get_block_receipts(BlockNumberOrTag::Latest.into()).await.unwrap().unwrap();
+        assert_eq!(receipts.last().unwrap().from(), sender, "{args:?}");
+    }
+
+    // An account that the keystore's key does not own is an error, not a send from the key.
+    cmd.cast_fuse()
+        .args(create_args)
+        .args(send_args)
+        .args(["--tempo.configurable-account", "0x1111111111111111111111111111111111111111"])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(str![[r#"
+Deploying Safe on chain ID 31337 with singleton 0x29fcB43b46531BcA003ddC8FCB67FFE91900C762
+Error: failed to submit Safe deployment
+
+Context:
+- 0x1111111111111111111111111111111111111111 is not a configurable account: it has no registered configuration, and no local owner key derives it. Pass its configuration with --tempo.config if it has not sent its first transaction yet
+
+"#]]);
+
+    let safe_signer = ANVIL_KEY.parse::<PrivateKeySigner>().unwrap();
+    for (nonce, (args, sender)) in [(&[][..], account), (&["--eoa"], owner)].into_iter().enumerate()
+    {
+        let mut transaction = safe_transaction(safe.parse().unwrap(), 0);
+        transaction["nonce"] = json!(nonce.to_string());
+        let hash = set_safe_transaction_hash(&mut transaction, Some(31337));
+        let signature = safe_signer.sign_hash(&hash).await.unwrap().as_bytes();
+        transaction["confirmations"] = json!([{
+            "owner": ANVIL_OWNER,
+            "signature": hex::encode_prefixed(signature),
+        }]);
+        let service = spawn_safe_service(transaction).await;
+        cmd.cast_fuse()
+            .args(["safe", "execute", &safe, &hash.to_string()])
+            .args(["--service-url", service.endpoint()])
+            .args(send_args)
+            .args(args)
+            .assert_success();
+        let receipts =
+            provider.get_block_receipts(BlockNumberOrTag::Latest.into()).await.unwrap().unwrap();
+        assert_eq!(receipts.last().unwrap().from(), sender, "execute {args:?}");
+    }
 }
 
 #[casttest]

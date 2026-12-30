@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use alloy_primitives::{Address, B256, Bytes, U256};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -69,8 +69,7 @@ mod json_string {
     use super::*;
     use serde::{
         Deserializer, Serializer,
-        de::{DeserializeOwned, Error as _},
-        ser::Error as _,
+        de::{DeserializeOwned, IntoDeserializer},
     };
 
     pub(crate) fn serialize<T, S>(
@@ -81,11 +80,12 @@ mod json_string {
         T: Serialize,
         S: Serializer,
     {
-        let json = match value {
-            Option::None => Cow::from(""),
-            Option::Some(value) => serde_json::to_string(value).map_err(S::Error::custom)?.into(),
-        };
-        serializer.serialize_str(&json)
+        // The value is serialized as-is instead of as a JSON string, which would keep its quotes
+        // inside the string and make `deserialize` fail.
+        match value {
+            Option::None => serializer.serialize_str(""),
+            Option::Some(value) => value.serialize(serializer),
+        }
     }
 
     pub(crate) fn deserialize<'de, T, D>(
@@ -99,7 +99,7 @@ mod json_string {
         if json.is_empty() {
             Ok(Option::None)
         } else {
-            serde_json::from_str(&format!("\"{json}\"")).map(Option::Some).map_err(D::Error::custom)
+            T::deserialize(json.as_ref().into_deserializer()).map(Option::Some)
         }
     }
 }
@@ -532,10 +532,7 @@ impl Client {
     ) -> Result<Vec<NormalTransaction>> {
         let mut tx_params: HashMap<&str, String> = params.unwrap_or_default().into();
         tx_params.insert("address", format!("{address:?}"));
-        let query = self.create_query("account", "txlist", tx_params);
-        let response: Response<Vec<NormalTransaction>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("txlist", tx_params).await
     }
 
     /// Returns the list of internal transactions performed by an address or within a transaction,
@@ -567,10 +564,7 @@ impl Client {
             }
             _ => {}
         }
-        let query = self.create_query("account", "txlistinternal", tx_params);
-        let response: Response<Vec<InternalTransaction>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("txlistinternal", tx_params).await
     }
 
     /// Returns the list of ERC-20 tokens transferred by an address, with optional filtering by
@@ -593,10 +587,7 @@ impl Client {
         params: Option<TxListParams>,
     ) -> Result<Vec<ERC20TokenTransferEvent>> {
         let params = event_query_option.into_params(params.unwrap_or_default());
-        let query = self.create_query("account", "tokentx", params);
-        let response: Response<Vec<ERC20TokenTransferEvent>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("tokentx", params).await
     }
 
     /// Returns the list of ERC-721 ( NFT ) tokens transferred by an address, with optional
@@ -619,10 +610,7 @@ impl Client {
         params: Option<TxListParams>,
     ) -> Result<Vec<ERC721TokenTransferEvent>> {
         let params = event_query_option.into_params(params.unwrap_or_default());
-        let query = self.create_query("account", "tokennfttx", params);
-        let response: Response<Vec<ERC721TokenTransferEvent>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("tokennfttx", params).await
     }
 
     /// Returns the list of ERC-1155 ( NFT ) tokens transferred by an address, with optional
@@ -646,10 +634,7 @@ impl Client {
         params: Option<TxListParams>,
     ) -> Result<Vec<ERC1155TokenTransferEvent>> {
         let params = event_query_option.into_params(params.unwrap_or_default());
-        let query = self.create_query("account", "token1155tx", params);
-        let response: Response<Vec<ERC1155TokenTransferEvent>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("token1155tx", params).await
     }
 
     /// Returns the list of blocks mined by an address.
@@ -675,16 +660,23 @@ impl Client {
             params.insert("page", page.to_string());
             params.insert("offset", offset.to_string());
         }
-        let query = self.create_query("account", "getminedblocks", params);
-        let response: Response<Vec<MinedBlock>> = self.get_json(&query).await?;
+        self.account_list("getminedblocks", params).await
+    }
 
-        Ok(response.result)
+    async fn account_list<T: DeserializeOwned>(
+        &self,
+        action: &'static str,
+        params: HashMap<&str, String>,
+    ) -> Result<Vec<T>> {
+        let query = self.create_query("account", action, params);
+        Ok(self.get_json(&query).await?.result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::U64;
 
     // <https://github.com/gakonst/ethers-rs/issues/2612>
     #[test]
@@ -718,5 +710,92 @@ mod tests {
   ]
 }"#;
         let _resp: Response<Vec<NormalTransaction>> = serde_json::from_str(err).unwrap();
+    }
+
+    fn normal_transaction() -> NormalTransaction {
+        NormalTransaction {
+            is_error: "0".to_string(),
+            block_number: BlockNumber::Number(U64::from(18185184u64)),
+            time_stamp: "1695310607".to_string(),
+            hash: GenesisOption::Some(
+                "0x95983231acd079498b7628c6b6dd4866f559a23120fbce590c5dd7f10c7628af"
+                    .parse()
+                    .unwrap(),
+            ),
+            nonce: Some(U256::from(1325609u64)),
+            block_hash: Some(
+                "0x61e106aa2446ba06fe0217eb5bd9dae98a72b56dad2c2197f60a0798ce9f0dc6"
+                    .parse()
+                    .unwrap(),
+            ),
+            transaction_index: Some(45),
+            from: GenesisOption::Some(
+                "0xae2fc483527b8ef99eb5d9b44875f005ba1fae13".parse().unwrap(),
+            ),
+            to: Some("0x6b75d8af000000e20b7a7ddf000ba900b4009a80".parse().unwrap()),
+            value: U256::from(23283064365u64),
+            gas: U256::from(107142u64),
+            gas_price: Some(U256::from(15945612744u64)),
+            tx_receipt_status: "1".to_string(),
+            input: "0xe061".parse().unwrap(),
+            contract_address: Some("0x6b75d8af000000e20b7a7ddf000ba900b4009a80".parse().unwrap()),
+            gas_used: U256::from(44879u64),
+            cumulative_gas_used: U256::from(3013734u64),
+            confirmations: 28565,
+            method_id: Some("0xe061".parse().unwrap()),
+            function_name: Some("transfer(address to, uint256 amount)".to_string()),
+        }
+    }
+
+    // <https://github.com/foundry-rs/foundry/issues/19698>
+    #[test]
+    fn normal_transaction_round_trips() {
+        let tx = normal_transaction();
+        let json = serde_json::to_string(&tx).unwrap();
+        let de: NormalTransaction = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(de.nonce, tx.nonce);
+        assert_eq!(de.block_hash, tx.block_hash);
+        assert_eq!(de.to, tx.to);
+        assert_eq!(de.contract_address, tx.contract_address);
+        assert_eq!(de.function_name, tx.function_name);
+        assert_eq!(serde_json::to_string(&de).unwrap(), json);
+    }
+
+    #[test]
+    fn normal_transaction_function_name_with_escapes_round_trips() {
+        let mut tx = normal_transaction();
+        for function_name in [r#"f(string s = "a")"#, r"f(string s = a\b)"] {
+            tx.function_name = Some(function_name.to_string());
+
+            let json = serde_json::to_string(&tx).unwrap();
+            let de: NormalTransaction = serde_json::from_str(&json).unwrap();
+
+            assert_eq!(de.function_name, tx.function_name);
+        }
+    }
+
+    #[test]
+    fn normal_transaction_without_optionals_round_trips() {
+        let mut tx = normal_transaction();
+        tx.nonce = None;
+        tx.block_hash = None;
+        tx.to = None;
+        tx.contract_address = None;
+        tx.function_name = None;
+
+        let json = serde_json::to_string(&tx).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for field in ["nonce", "blockHash", "to", "contractAddress", "functionName"] {
+            assert_eq!(value[field], "", "{field} is not encoded as an empty string");
+        }
+
+        let de: NormalTransaction = serde_json::from_str(&json).unwrap();
+
+        assert!(de.nonce.is_none());
+        assert!(de.block_hash.is_none());
+        assert!(de.to.is_none());
+        assert!(de.contract_address.is_none());
+        assert!(de.function_name.is_none());
     }
 }

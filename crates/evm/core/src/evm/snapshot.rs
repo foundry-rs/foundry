@@ -1,25 +1,56 @@
 //! User-visible state snapshots.
 
-use super::{EvmEnv, ForkRegistry, PersistentWrite, SendableExt, StoredExt};
+use super::{
+    AcceptedView, BackingDb, EvmEnv, ForkInfo, Parked, PersistentWrite, RunningView, SendableExt,
+    StoredExt,
+};
+use alloy_primitives::U256;
 use evm2::{
     EvmFeatures, EvmTypesHost,
-    evm::{EmptyDB, State, StateCheckpoint, StateSnapshot},
+    evm::{Cache, State, StateCheckpoint, StateSnapshot},
 };
-use std::{fmt, mem};
+use std::{fmt, mem, sync::Arc};
 
 /// Persistent writes with the depth and journal length they were recorded at.
 type Ledger = Vec<(usize, usize, PersistentWrite)>;
 
+/// A copy of a running state, without its backing database.
+///
+/// The accepted state that the running state only reads is shared with it instead of copied.
+#[derive(Clone, Debug)]
+pub struct CapturedState {
+    state: StateSnapshot,
+    /// The accepted state below `state`, or `None` if `state` holds it.
+    accepted: Option<Arc<Cache>>,
+}
+
+impl CapturedState {
+    /// Copies `state`, which must not read another running transaction's state in place.
+    pub(super) fn new(state: &State<'_>) -> Self {
+        debug_assert!(RunningView::of(state.initial()).is_none());
+        Self { state: state.snapshot(), accepted: AcceptedView::cache_of(state.initial()).cloned() }
+    }
+
+    /// Restores the state over `backing`.
+    pub(super) fn into_state<'a>(self, backing: Box<dyn BackingDb>) -> State<'a> {
+        match self.accepted {
+            Some(accepted) => self.state.into_state(AcceptedView::new(accepted, backing)),
+            None => self.state.into_state(backing),
+        }
+    }
+}
+
 /// Everything a snapshot revert restores.
 ///
-/// evm2's [`StateSnapshot`] covers the running context's accepted and in-flight state but not its
-/// backing database; the fork registry supplies that, along with every inactive fork's accepted
-/// state.
+/// A [`CapturedState`] covers the running context's accepted and in-flight state but not its
+/// backing database. Only the active context and its fork identity are restored.
 pub struct LifecycleSnapshot<T: EvmTypesHost> {
     /// The running context's state.
-    pub(super) state: StateSnapshot,
-    /// Forks, persistent accounts and the active selection.
-    pub(super) forks: ForkRegistry<T>,
+    pub(super) state: CapturedState,
+    /// The context backing the running state.
+    pub(super) context: Parked<T>,
+    /// The active fork's identity, or `None` for the local context.
+    pub(super) fork: Option<(U256, ForkInfo)>,
     /// Environment of the running context.
     pub(super) env: EvmEnv<T>,
     /// Network extension state of the running context.
@@ -32,7 +63,8 @@ impl<T: EvmTypesHost<EvmExt: SendableExt>> Clone for LifecycleSnapshot<T> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
-            forks: self.forks.clone(),
+            context: self.context.clone(),
+            fork: self.fork.clone(),
             env: self.env,
             ext: self.ext.clone(),
             transaction: self.transaction,
@@ -42,7 +74,7 @@ impl<T: EvmTypesHost<EvmExt: SendableExt>> Clone for LifecycleSnapshot<T> {
 
 impl<T: EvmTypesHost> fmt::Debug for LifecycleSnapshot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LifecycleSnapshot").field("forks", &self.forks).finish_non_exhaustive()
+        f.debug_struct("LifecycleSnapshot").field("fork", &self.fork).finish_non_exhaustive()
     }
 }
 
@@ -85,7 +117,7 @@ pub struct SnapshotRestores {
 /// A running state a restoration replaced.
 #[derive(Clone, Debug)]
 struct ReplacedState {
-    state: StateSnapshot,
+    state: CapturedState,
     /// The persistent writes recorded when the state was replaced.
     ledger: Ledger,
     /// The persistent writes recorded since, or `None` once a context switch dropped them.
@@ -125,7 +157,7 @@ impl SnapshotRestores {
     /// frame started. The restoration keeps the first `len` writes of `ledger`.
     pub fn capture(
         &mut self,
-        replaced: StateSnapshot,
+        replaced: CapturedState,
         ledger: &[(usize, usize, PersistentWrite)],
         len: usize,
     ) {
@@ -165,13 +197,15 @@ impl SnapshotRestores {
     }
 
     /// Closes the interpreter frame at `depth`, if one is open. If it failed, reinstates the state
-    /// replaced by the first restoration made inside it, rolled back to the frame's checkpoint,
-    /// and replaces `ledger` with the persistent writes to replay over it.
+    /// replaced by the first restoration made inside it over the active context's `backing`
+    /// database, rolled back to the frame's checkpoint, and replaces `ledger` with the persistent
+    /// writes to replay over it.
     ///
     /// Returns the checkpoint of the closed frame.
     pub fn frame_end(
         &mut self,
         state: &mut State<'_>,
+        backing: impl FnOnce() -> Box<dyn BackingDb>,
         ledger: &mut Ledger,
         depth: u16,
         failed: bool,
@@ -183,9 +217,9 @@ impl SnapshotRestores {
         if failed && self.replaced.len() > frame.replaced_len {
             self.replaced.truncate(frame.replaced_len + 1);
             let replaced = self.replaced.pop().expect("a restoration was retained");
-            let db = mem::replace(&mut state.overlay_db_mut().db, Box::new(EmptyDB::default()));
-            *state = replaced.state.into_state(EmptyDB::default());
-            state.overlay_db_mut().db = db;
+            let backing = backing();
+            backing.set_eip161(features.contains(EvmFeatures::EIP161));
+            *state = replaced.state.into_state(backing);
             state.rollback(frame.checkpoint.clone(), features);
             // The writes recorded since the restoration were made on the state it installed, so
             // the frame's rollback did not reach them, and the ones that set a balance or nonce

@@ -30,43 +30,7 @@ const MINE_REGISTER_MESSAGES: mine::RegisterMessages = mine::RegisterMessages {
 pub enum Tip20Subcommand {
     /// Create a new TIP-20 token via the TIP20Factory.
     #[command(visible_alias = "c")]
-    Create {
-        /// The token name (e.g. "US Dollar Coin").
-        name: String,
-
-        /// The token symbol (e.g. "USDC").
-        symbol: String,
-
-        /// The ISO 4217 currency code (e.g. "USD", "EUR", "GBP").
-        /// This field is IMMUTABLE after creation and affects fee payment
-        /// eligibility, DEX routing, and quote token pairing.
-        currency: String,
-
-        /// The TIP-20 quote token address used for exchange pricing.
-        #[arg(value_parser = NameOrAddress::from_str)]
-        quote_token: NameOrAddress,
-
-        /// The admin address to receive DEFAULT_ADMIN_ROLE on the new token.
-        #[arg(value_parser = NameOrAddress::from_str)]
-        admin: NameOrAddress,
-
-        /// A unique salt for deterministic address derivation (hex-encoded bytes32).
-        salt: B256,
-
-        /// Optional T5 logo URI for the token.
-        #[arg(long, value_name = "URI")]
-        logo_uri: Option<String>,
-
-        /// Skip the ISO 4217 currency code validation warning.
-        #[arg(long)]
-        force: bool,
-
-        #[command(flatten)]
-        send_tx: SendTxOpts,
-
-        #[command(flatten)]
-        tx: TxParams,
-    },
+    Create(create::CreateArgs),
 
     /// Validate a TIP-20 logo URI offline against Tempo T5 constraints.
     LogoCheck {
@@ -197,32 +161,7 @@ pub enum Tip20Subcommand {
 impl Tip20Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Create {
-                name,
-                symbol,
-                currency,
-                quote_token,
-                admin,
-                salt,
-                logo_uri,
-                force,
-                send_tx,
-                tx,
-            } => {
-                create::run(
-                    name,
-                    symbol,
-                    currency,
-                    quote_token,
-                    admin,
-                    salt,
-                    logo_uri,
-                    force,
-                    send_tx,
-                    tx,
-                )
-                .await
-            }
+            Self::Create(args) => args.run().await,
             Self::LogoCheck { logo_uri } => logo::check(&logo_uri),
             Self::LogoSet { token, logo_uri, send_tx, tx } => {
                 logo::set(token, logo_uri, send_tx, tx).await

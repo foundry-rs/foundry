@@ -1,10 +1,10 @@
 use crate::{
     linter::{Lint, ProjectLintEmitter, ProjectLintPass, ProjectSource},
-    sol::{Severity, SolLint, low::InconsistentTypeNames},
+    sol::{Severity, SolLint, analysis::project_source_indices, low::InconsistentTypeNames},
 };
 use solar::{
     ast::ElementaryType,
-    interface::{SourceMap, source_map::FileName},
+    interface::SourceMap,
     sema::hir::{self, TypeKind},
 };
 use std::collections::HashMap;
@@ -23,14 +23,7 @@ impl<'ast> ProjectLintPass<'ast> for InconsistentTypeNames {
         }
         let gcx = ctx.gcx();
         let source_map = gcx.sess.source_map();
-        let input_sources: HashMap<_, _> = gcx
-            .hir
-            .sources_enumerated()
-            .filter_map(|(sid, src)| {
-                let FileName::Real(path) = &src.file.name else { return None };
-                Some((sid, sources.iter().position(|s| &s.path == path)?))
-            })
-            .collect();
+        let input_sources = project_source_indices(gcx, sources);
 
         // The spellings each contract uses across all of its variables.
         let mut contracts = HashMap::<hir::ContractId, Vec<&str>>::new();

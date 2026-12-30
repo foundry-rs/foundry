@@ -6,10 +6,9 @@
 use crate::{
     cmd::{
         auth::{confirm_and_build, confirm_and_build_with_tempo_wallet},
-        batch_send::with_batch_calls,
+        batch_send::batch_tx_builder,
     },
-    tempo,
-    tx::{self, CastTxBuilder},
+    tempo, tx,
 };
 use alloy_consensus::SignableTransaction;
 use alloy_eips::eip2718::Encodable2718;
@@ -19,6 +18,7 @@ use alloy_provider::Provider;
 use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
+    json::print_scalar,
     opts::{EthereumOpts, TransactionOpts},
     utils::{self, resolve_lane},
 };
@@ -95,25 +95,20 @@ impl BatchMakeTxArgs {
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &eth.wallet, chain.id()).await?
         };
 
-        // Raw unsigned and node-signed transactions keep the account's first unscoped key, since
-        // no wallet preparation runs. Otherwise, without one, preparation selects a key from the
-        // encoded calls.
-        if let Some(access_key) = &tempo_access_key {
-            if raw_unsigned || ethsign {
-                tx.tempo.key_id = Some(access_key.key_id()?);
-            } else if tx.tempo.key_id.is_none() {
-                tx.tempo.key_id = access_key.key_id().ok();
-            }
-        }
+        tempo::set_access_key_id(
+            &mut tx.tempo,
+            tempo_access_key.as_ref(),
+            raw_unsigned || ethsign,
+        )?;
 
-        let configurable_account = if raw_unsigned || ethsign || tempo_access_key.is_some() {
-            tempo::ensure_no_configurable_account(
+        let account_signer = if raw_unsigned || ethsign || tempo_access_key.is_some() {
+            tempo::ensure_no_account_signer(
                 &tx.tempo,
                 "--raw-unsigned, --ethsign or a Tempo access key",
             )?;
             None
         } else {
-            tempo::resolve_configurable_account::<TempoNetwork>(
+            tempo::resolve_account_signer::<TempoNetwork>(
                 &tx.tempo,
                 &config,
                 &eth.wallet,
@@ -122,11 +117,8 @@ impl BatchMakeTxArgs {
             .await?
         };
 
-        let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;
-        let mut tx_builder = with_batch_calls(&calls, builder, &provider).await?;
-        if let Some(account) = &configurable_account {
-            account.prepare_request::<TempoNetwork>(tx_builder.tx_mut());
-        }
+        let tx_builder =
+            batch_tx_builder(&calls, &provider, tx, &config, account_signer.as_ref()).await?;
         tempo::print_expires(expires_at)?;
 
         if raw_unsigned {
@@ -142,9 +134,7 @@ impl BatchMakeTxArgs {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(from)).await?;
-            let raw_tx = hex::encode_prefixed(tx.build_unsigned()?.encoded_for_signing());
-            sh_println!("{raw_tx}")?;
-            return Ok(());
+            return print_scalar(hex::encode_prefixed(tx.build_unsigned()?.encoded_for_signing()));
         }
 
         if ethsign {
@@ -154,9 +144,7 @@ impl BatchMakeTxArgs {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(config.sender)).await?;
-            let signed_tx = provider.sign_transaction(tx).await?;
-            sh_println!("{signed_tx}")?;
-            return Ok(());
+            return print_scalar(provider.sign_transaction(tx).await?);
         }
 
         let signed_tx = if let Some(access_key) = &tempo_access_key {
@@ -168,14 +156,14 @@ impl BatchMakeTxArgs {
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(prepared.account()))
                 .await?;
             tx.sign_with_tempo_wallet(&prepared).await?
-        } else if let Some(account) = &configurable_account {
+        } else if let Some(account) = &account_signer {
             let from = account.sender();
             let Some(mut tx) = confirm_and_build(tx_builder, from, force, lane, false).await?
             else {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(from)).await?;
-            tx.sign_with_configurable_account(account).await?
+            tx.sign_with_tempo_account(account).await?
         } else {
             let (signer, from) = tx::resolve_send_signer(signer, &eth).await?;
             let Some(mut tx) = confirm_and_build(tx_builder, &signer, force, lane, false).await?
@@ -186,8 +174,6 @@ impl BatchMakeTxArgs {
             tx.build(&EthereumWallet::new(signer)).await?.encoded_2718()
         };
 
-        sh_println!("{}", hex::encode_prefixed(signed_tx))?;
-
-        Ok(())
+        print_scalar(hex::encode_prefixed(signed_tx))
     }
 }

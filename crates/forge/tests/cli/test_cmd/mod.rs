@@ -1,7 +1,7 @@
 //! Contains various tests for `forge test`.
 
 use crate::utils::assert_debug_dump_identifies_contract;
-use alloy_primitives::{Address, B256, Bytes, U256, address};
+use alloy_primitives::{Address, B256, Bytes, U256, address, bytes};
 use alloy_provider::Provider;
 use anvil::{EthereumHardfork, NodeConfig, spawn};
 use foundry_common::LIBRARY_DEPLOYER;
@@ -30,6 +30,7 @@ mod core;
 mod discovery;
 mod exact_fork;
 mod fork_bal;
+mod fork_cache;
 mod fork_prefetch;
 mod fork_state_by_number;
 mod fuzz;
@@ -38,6 +39,7 @@ mod internal_calls;
 mod invariant;
 mod logs;
 mod mutation;
+mod no_z3;
 mod repros;
 mod showmap;
 mod spec;
@@ -802,7 +804,7 @@ Logs:
   @ 0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50 (eip1967.proxy.beacon, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000bEaC0
   @ 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103 (eip1967.proxy.admin, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000A11cE
   
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
+  0xdac9037487c61494313C4e5133237D130bAd814d
   - nonce diff: 0 → 1
   
 
@@ -820,7 +822,7 @@ Logs:
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
+  0xdac9037487c61494313C4e5133237D130bAd814d
   contract: test/StateDiffProxy.t.sol:MintLib
   - nonce diff: 0 → 1
   
@@ -830,7 +832,7 @@ Logs:
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
+  0xdac9037487c61494313C4e5133237D130bAd814d
   - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
@@ -851,7 +853,7 @@ Logs:
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
+  0xdac9037487c61494313C4e5133237D130bAd814d
   - nonce diff: 0 → 1
   
 
@@ -860,7 +862,7 @@ Logs:
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
+  0xdac9037487c61494313C4e5133237D130bAd814d
   - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
@@ -908,7 +910,7 @@ Logs:
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
-  0xfB717444DA32274846B7af71Ff58f4D3Bb9f38dd
+  0xEcf409D3202F9C14Ad68524d737c4aa63bA94bB2
   contract: test/StateDiffProxy.t.sol:MintLib
   - nonce diff: 0 → 1
   
@@ -2052,6 +2054,7 @@ contract ProfilesTest {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: GlobMatcher::from_str("src/Prod.sol").unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -9214,6 +9217,76 @@ contract TransactCreationForkTest {
     cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
 }
 
+// Under EIP-8037 a gas limit above the EIP-7825 cap is divided into regular gas and the state gas
+// reservoir, so `vm.transact` and the transactions a fork at a transaction replays keep the cap.
+#[forgetest]
+async fn fork_replay_keeps_state_gas_reservoir(prj: _, cmd: _) {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+            .with_no_mining(true),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // Stores 1 at slot 0 unless the regular gas left is over 2^24, the EIP-7825 cap.
+    let probe = Address::with_last_byte(0xaa);
+    api.anvil_set_code(probe, bytes!("0x63010000005a11600f5760015f55005b5f5ffd")).await.unwrap();
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+    let send = async |tx: serde_json::Value| -> B256 {
+        provider.raw_request("eth_sendTransaction".into(), (tx,)).await.unwrap()
+    };
+    let stored = send(serde_json::json!({ "from": from, "to": probe, "gas": "0x18cba80" })).await;
+    let next = send(serde_json::json!({ "from": from, "to": from })).await;
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+    let receipt = provider.get_transaction_receipt(stored).await.unwrap().unwrap();
+    let block = receipt.block_number.unwrap();
+    assert_eq!(provider.get_storage_at(probe, U256::ZERO).await.unwrap(), U256::ONE);
+
+    prj.add_test(
+        "ReplayReservoir.t.sol",
+        &r#"
+interface Vm {
+    function createSelectFork(string calldata url, uint256 blockNumber) external returns (uint256);
+    function createSelectFork(string calldata url, bytes32 txHash) external returns (uint256);
+    function transact(bytes32 txHash) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract ReplayReservoirTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    address constant PROBE = <probe>;
+
+    function testTransact() public {
+        vm.createSelectFork("<url>", <parent>);
+        vm.transact(<stored>);
+        require(vm.load(PROBE, 0) == bytes32(uint256(1)), "reverted");
+    }
+
+    function testForkAtLaterTransaction() public {
+        vm.createSelectFork("<url>", bytes32(<next>));
+        require(vm.load(PROBE, 0) == bytes32(uint256(1)), "reverted");
+    }
+}
+"#
+        .replace("<url>", &handle.http_endpoint())
+        .replace("<probe>", &probe.to_checksum(None))
+        .replace("<parent>", &(block - 1).to_string())
+        .replace("<stored>", &stored.to_string())
+        .replace("<next>", &next.to_string()),
+    );
+
+    prj.update_config(|config| config.hardfork = Some(EthereumHardfork::Amsterdam.into()));
+    let output = str![[r#"
+...
+[PASS] testForkAtLaterTransaction() ([GAS])
+[PASS] testTransact() ([GAS])
+...
+"#]];
+    cmd.args(["test"]).assert_success().stdout_eq(output.clone());
+    cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
+}
+
 // An account created on one fork does not make the account at its address on another fork a
 // created one, whose storage a later call or a roll of that fork would discard, even once it is
 // persistent or carried back to the first fork.
@@ -9606,6 +9679,199 @@ contract PreviousCreationForkTest {
     cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
 }
 
+// What the test loaded stays loaded across an isolated call that switches or rolls forks.
+#[forgetest]
+async fn fork_copy_storage_isolated_call(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let forked = Address::with_last_byte(0xF0);
+    api.anvil_set_code(forked, Bytes::from_static(&[0x00])).await.unwrap();
+    api.anvil_set_storage_at(forked, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+
+    prj.add_test(
+        "IsolatedCopy.t.sol",
+        &r#"
+interface Vm {
+    function createFork(string calldata url) external returns (uint256);
+    function selectFork(uint256 forkId) external;
+    function rollFork(uint256 blockNumber) external;
+    function makePersistent(address account) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 snapshotId) external returns (bool);
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+contract Value {
+    uint256 value = 5;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract IsolatedCopyTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    Value constant FORKED = Value(<forked>);
+    uint256 first;
+    uint256 second;
+    uint256 afterSetUp;
+    Value source;
+    Value target;
+
+    function setUp() public {
+        first = vm.createFork("<url>");
+        second = vm.createFork("<url>");
+        vm.selectFork(first);
+        source = new Value();
+        target = new Value();
+        vm.makePersistent(address(target));
+        loadForked();
+        afterSetUp = this.snapshot();
+    }
+
+    function snapshot() external returns (uint256) {
+        return vm.snapshotState();
+    }
+
+    function loadForked() internal view {
+        require(vm.load(address(FORKED), 0) == bytes32(uint256(7)), "not loaded");
+    }
+
+    function copy() public {
+        vm.copyStorage(address(source), address(target));
+    }
+
+    function switchForks() public {
+        vm.selectFork(second);
+        vm.selectFork(first);
+    }
+
+    function switchForksAndCopy() external {
+        switchForks();
+        copy();
+    }
+
+    function copyOnOtherFork() external {
+        vm.selectFork(second);
+        copy();
+    }
+
+    function rollAndCopy() external {
+        vm.rollFork(1);
+        copy();
+    }
+
+    function restoreAndCopy() external {
+        uint256 snapshot = vm.snapshotState();
+        source.set(9);
+        vm.revertToState(snapshot);
+        copy();
+    }
+
+    modifier copies() {
+        source.set(7);
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(7)), "not copied");
+    }
+
+    function testCopyAfterSwitch() public copies {
+        this.switchForks();
+        copy();
+    }
+
+    function testSwitchAndCopy() public copies {
+        this.switchForksAndCopy();
+    }
+
+    function testCopyPersistentOnOtherFork() public copies {
+        vm.makePersistent(address(source));
+        this.copyOnOtherFork();
+    }
+
+    function testRollAndCopyPersistent() public copies {
+        vm.makePersistent(address(source));
+        this.rollAndCopy();
+    }
+
+    modifier copiesNothing() {
+        source = FORKED;
+        _;
+        require(vm.load(address(target), 0) == bytes32(uint256(5)), "copied");
+    }
+
+    // The slot was only loaded before the roll.
+    function testRollAndCopyForked() public copiesNothing {
+        loadForked();
+        this.rollAndCopy();
+    }
+
+    // The slot was only loaded in `setUp`.
+    function testRestoreSetUpAndCopy() public copiesNothing {
+        vm.revertToState(afterSetUp);
+        source = FORKED;
+        copy();
+    }
+
+    function testRestoreAndCopy() public copies {
+        this.restoreAndCopy();
+    }
+
+    function balanceCost(address account) internal view returns (uint256 cost) {
+        assembly {
+            cost := gas()
+            let value := balance(account) // solc removes a popped read
+            cost := sub(cost, gas())
+        }
+    }
+
+    function rollTwice() external {
+        vm.rollFork(1);
+        uint256 cost = balanceCost(address(0xBEEF));
+        vm.rollFork(2);
+        require(balanceCost(address(0xCAFE)) == cost, "warmed by the second roll");
+    }
+
+    // An isolated call pays for what only the test accessed, also after several rolls.
+    function testRollTwice() public {
+        balanceCost(address(0xBEEF));
+        balanceCost(address(0xCAFE));
+        this.rollTwice();
+    }
+
+    function accessAndRevert() external view {
+        balanceCost(address(0xBEEF));
+        revert();
+    }
+
+    function testRollKeepsColdAccount() public {
+        try this.accessAndRevert() {} catch {}
+        vm.rollFork(1);
+        require(balanceCost(address(0xBEEF)) == balanceCost(address(0xCAFE)), "warmed by the roll");
+    }
+}
+"#
+        .replace("<forked>", &forked.to_checksum(None))
+        .replace("<url>", &handle.http_endpoint()),
+    );
+
+    let output = str![[r#"
+...
+[PASS] testCopyAfterSwitch() ([GAS])
+[PASS] testCopyPersistentOnOtherFork() ([GAS])
+[PASS] testRestoreAndCopy() ([GAS])
+[PASS] testRestoreSetUpAndCopy() ([GAS])
+[PASS] testRollAndCopyForked() ([GAS])
+[PASS] testRollAndCopyPersistent() ([GAS])
+[PASS] testRollKeepsColdAccount() ([GAS])
+[PASS] testRollTwice() ([GAS])
+[PASS] testSwitchAndCopy() ([GAS])
+...
+"#]];
+    cmd.args(["test"]).assert_success().stdout_eq(output.clone());
+    cmd.forge_fuse().args(["test", "--no-isolate"]).assert_success().stdout_eq(output);
+}
+
 // Raw trace data in JSON output applies the same cheatcode redaction as decoded traces.
 #[forgetest]
 fn test_json_redacts_raw_cheatcode_secrets(prj: _, cmd: _) {
@@ -9726,4 +9992,57 @@ fn verbosity_cheatcode_ignores_gas_report_bump(prj: _, cmd: _) {
     cmd.forge_fuse()
         .args(["test", "--gas-report", "-vv", "--mt", "testGasReportVerbose"])
         .assert_success();
+}
+
+// Forking a Tempo chain inside a non-Tempo run warns once; a non-Tempo fork does not.
+#[forgetest]
+async fn tempo_fork_without_tempo_mode_warns(prj: _, cmd: _) {
+    let (_tempo_api, tempo_handle) = spawn(NodeConfig::test_tempo()).await;
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let tempo = tempo_handle.http_endpoint();
+    let eth = handle.http_endpoint();
+    let celo_config = NodeConfig::test().with_chain_id(Some(42_220u64));
+    let (_celo_api, celo_handle) =
+        spawn(celo_config.with_networks(NetworkConfigs::with_celo())).await;
+    let celo = celo_handle.http_endpoint();
+
+    prj.add_test(
+        "TempoFork.t.sol",
+        &format!(
+            r#"
+interface Vm {{
+    function createSelectFork(string calldata url) external returns (uint256 forkId);
+}}
+
+contract TempoForkTest {{
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function test_tempoFork() public {{
+        vm.createSelectFork("{tempo}");
+        vm.createSelectFork("{tempo}");
+    }}
+}}
+
+contract EthForkTest {{
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function test_ethFork() public {{
+        vm.createSelectFork("{eth}");
+    }}
+
+    // Celo runs on the Ethereum family, which has no `--network` selector of its own.
+    function test_celoFork() public {{
+        vm.createSelectFork("{celo}");
+    }}
+}}
+"#
+        ),
+    );
+
+    cmd.args(["test", "--mc", "EthForkTest"]).assert_success().stderr_eq(str![[""]]);
+
+    cmd.forge_fuse().args(["test", "--mc", "TempoForkTest"]).assert_success().stderr_eq(str![[r#"
+Warning: fork of chain [..] belongs to `tempo`, but the selected network is `ethereum`, so some `tempo` precompiles are unavailable. Set `network = "tempo"` in foundry.toml or pass `--network tempo`
+
+"#]]);
 }

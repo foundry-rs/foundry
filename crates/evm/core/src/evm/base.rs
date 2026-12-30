@@ -8,7 +8,7 @@ use super::{
 use crate::{constants::SYSTEM_PRECOMPILE_STUB, edgecov};
 use alloy_consensus::transaction::Recovered;
 use alloy_network::AnyRpcTransaction;
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, Bytes, U256};
 use base_common_network::Base;
 use base_evm2::{
     BaseEvmExt, BaseEvmFactory, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxResultExt,
@@ -49,6 +49,10 @@ impl FoundryTxResultExt for BaseTxResultExt {
 
     fn eip8130_committed_phases(&self) -> Option<u64> {
         self.eip8130_committed_phases
+    }
+
+    fn l1_fee(&self) -> Option<U256> {
+        Some(self.l1_fee)
     }
 }
 

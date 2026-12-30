@@ -229,6 +229,10 @@ pub struct EdgeCovInspector {
     deployments: Arc<RwLock<Deployments>>,
     /// The latest runtime code hash and its key.
     last_runtime: (B256, RuntimeKey),
+    /// The runtime keys this inspector read from `deployments` that `deployments` keeps, which
+    /// never change, so that switching back to a code does not lock the map shared with the other
+    /// workers. The executor runs each call on a clone of its inspector, so this lasts one call.
+    runtime_keys: B256HashMap<RuntimeKey>,
     /// Comparison operand log for CmpLog-style guided fuzzing.
     cmp_log: Option<Vec<CmpOperands>>,
     cmp_site_counts: HashMap<CmpSiteKey, u8>,
@@ -290,6 +294,7 @@ impl EdgeCovInspector {
             constructor_hits: HashMap::default(),
             deployments: Arc::default(),
             last_runtime: Default::default(),
+            runtime_keys: B256HashMap::default(),
             cmp_log: None,
             cmp_site_counts: HashMap::default(),
             last_sub: None,
@@ -500,6 +505,19 @@ impl EdgeCovInspector {
         }
     }
 
+    /// Returns the key of runtime code `code` with hash `code_hash`, see [`runtime_key`], from
+    /// [`Self::runtime_keys`] when it holds it.
+    fn cached_runtime_key(&mut self, code_hash: B256, code: &[u8]) -> RuntimeKey {
+        if let Some(&key) = self.runtime_keys.get(&code_hash) {
+            return key;
+        }
+        let (key, kept) = runtime_key(&self.deployments, code_hash, code);
+        if kept {
+            self.runtime_keys.insert(code_hash, key);
+        }
+        key
+    }
+
     fn do_step<T: EvmTypesHost>(&mut self, interp: &Interpreter<'_, '_, T>) {
         // The hash of the running code, cached by the bytecode: the deployed code of a call or
         // the initcode of a create.
@@ -515,7 +533,7 @@ impl EdgeCovInspector {
         let current_pc = interp.pc();
         let runtime = (!is_create).then(|| {
             if self.last_runtime.0 != code_hash {
-                self.last_runtime = (code_hash, runtime_key(&self.deployments, code_hash, code));
+                self.last_runtime = (code_hash, self.cached_runtime_key(code_hash, code));
             }
             self.last_runtime.1
         });
@@ -680,8 +698,19 @@ impl<T: EvmTypesHost> Inspector<T> for EdgeCovInspector {
                 message.code.original_byte_slice().get(offset..offset + size.min(deployed.len()))
             && let Some(immutables) = immutables(copied, deployed)
         {
-            let mut deployments = self.deployments.write().unwrap_or_else(PoisonError::into_inner);
-            deployments.insert(copied, immutables, deployed.len());
+            // Most deployments repeat one already recorded, which only needs the read lock.
+            let entry = (keccak256(copied), copied.len(), immutables);
+            let len = deployed.len();
+            let recorded = self
+                .deployments
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_recorded(len, &entry);
+            if !recorded {
+                let mut deployments =
+                    self.deployments.write().unwrap_or_else(PoisonError::into_inner);
+                deployments.insert(entry, len);
+            }
             self.last_runtime = Default::default();
         }
     }
@@ -748,14 +777,20 @@ struct Deployments {
 }
 
 impl Deployments {
-    /// Records a deployment of `len` bytes that wrote `immutables` into `copied`.
-    fn insert(&mut self, copied: &[u8], immutables: Vec<usize>, len: usize) {
-        let entry = (keccak256(copied), copied.len(), immutables);
+    /// Records a deployment of `len` bytes that wrote the immutables starting at the given
+    /// offsets into the code with the given hash and length.
+    fn insert(&mut self, entry: (B256, usize, Vec<usize>), len: usize) {
         let entries = self.copied.entry(len).or_default();
         if self.copied_count < MAX_COPIED_CODES && !entries.contains(&entry) {
             entries.push(entry);
             self.copied_count += 1;
         }
+    }
+
+    /// Returns whether [`Self::insert`] would record nothing new.
+    fn is_recorded(&self, len: usize, entry: &(B256, usize, Vec<usize>)) -> bool {
+        self.copied_count >= MAX_COPIED_CODES
+            || self.copied.get(&len).is_some_and(|entries| entries.contains(entry))
     }
 
     /// Returns the key of runtime code: the longest copied code it differs from only in
@@ -779,22 +814,32 @@ impl Deployments {
 
 /// Returns the key of runtime code `code` with hash `code_hash`, see [`Deployments::key`]. The
 /// first key of a code is kept, so that code running before a deployment of its template keeps
-/// its edges, unless [`MAX_RUNTIME_KEYS`] codes are kept already.
-fn runtime_key(deployments: &RwLock<Deployments>, code_hash: B256, code: &[u8]) -> RuntimeKey {
-    if let Some(&key) =
-        deployments.read().unwrap_or_else(PoisonError::into_inner).keys.get(&code_hash)
+/// its edges, unless [`MAX_RUNTIME_KEYS`] codes are kept already. Also returns whether the key is
+/// kept, and so never changes.
+fn runtime_key(
+    deployments: &RwLock<Deployments>,
+    code_hash: B256,
+    code: &[u8],
+) -> (RuntimeKey, bool) {
     {
-        return key;
+        let deployments = deployments.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&key) = deployments.keys.get(&code_hash) {
+            return (key, true);
+        }
+        if deployments.keys.len() >= MAX_RUNTIME_KEYS {
+            return (deployments.key(code_hash, code), false);
+        }
     }
     let mut deployments = deployments.write().unwrap_or_else(PoisonError::into_inner);
     if let Some(&key) = deployments.keys.get(&code_hash) {
-        return key;
+        return (key, true);
     }
     let key = deployments.key(code_hash, code);
-    if deployments.keys.len() < MAX_RUNTIME_KEYS {
+    let kept = deployments.keys.len() < MAX_RUNTIME_KEYS;
+    if kept {
         deployments.keys.insert(code_hash, key);
     }
-    key
+    (key, kept)
 }
 
 /// Returns the start of each `PUSH32` operand that is zero in `copied` and that `deployed`
@@ -1429,5 +1474,69 @@ mod tests {
             hits(&factory(&APPENDING, &into_tail), U256::from_be_bytes(tail)),
             [edge(38, 43), edge(48, 40)]
         );
+    }
+
+    #[test]
+    fn runtime_keys_past_the_cap_are_not_kept() {
+        // `PUSH32` of an immutable at 1..33, then `STOP`.
+        let template = [&[0x7f][..], &[0; 32], &[0x00]].concat();
+        let deployed = [&[0x7f][..], &[2; 32], &[0x00]].concat();
+        let hash = keccak256(&deployed);
+        let templated = (keccak256(&template), template.len());
+        let deploy = |inspector: &EdgeCovInspector| {
+            inspector.deployments.write().unwrap().insert((templated.0, templated.1, vec![1]), 34);
+        };
+
+        let mut full =
+            EdgeCovInspector::with_config(EdgeCovConfig::new(EdgeCovKind::CollisionFree, true));
+        {
+            let mut deployments = full.deployments.write().unwrap();
+            for i in 0..MAX_RUNTIME_KEYS as u64 {
+                deployments.keys.insert(B256::from(U256::from(i)), (B256::ZERO, 0));
+            }
+        }
+        // Without a deployment of its template, the code takes its own hash, which is not kept, so
+        // a later deployment of the template changes its key, as it did before the cache.
+        assert_eq!(full.cached_runtime_key(hash, &deployed), (hash, 0));
+        deploy(&full);
+        assert_eq!(full.cached_runtime_key(hash, &deployed), templated);
+        assert_eq!(full.deployments.read().unwrap().keys.len(), MAX_RUNTIME_KEYS);
+
+        // Below the cap, the first key is kept, and so cached.
+        let mut below =
+            EdgeCovInspector::with_config(EdgeCovConfig::new(EdgeCovKind::CollisionFree, true));
+        assert_eq!(below.cached_runtime_key(hash, &deployed), (hash, 0));
+        deploy(&below);
+        assert_eq!(below.cached_runtime_key(hash, &deployed), (hash, 0));
+        assert_eq!(below.runtime_keys[&hash], (hash, 0));
+    }
+
+    #[test]
+    fn is_recorded_matches_an_insert_that_records_nothing() {
+        let entry = |byte, immutables: &[usize]| (B256::repeat_byte(byte), 34, immutables.to_vec());
+        let mut deployments = Deployments::default();
+        let check = |deployments: &mut Deployments, len, entry: (B256, usize, Vec<usize>)| {
+            let recorded = deployments.is_recorded(len, &entry);
+            let count = deployments.copied_count;
+            deployments.insert(entry, len);
+            assert_eq!(recorded, deployments.copied_count == count);
+        };
+        for (len, entry) in [
+            (40, entry(1, &[1])),
+            (40, entry(1, &[1])),
+            // The same code at another deployed length, or with other immutables, is new.
+            (41, entry(1, &[1])),
+            (40, entry(1, &[1, 40])),
+            (40, entry(2, &[1])),
+            (40, entry(2, &[1])),
+        ] {
+            check(&mut deployments, len, entry);
+        }
+        assert_eq!(deployments.copied_count, 4);
+
+        // Past the cap, nothing new is recorded.
+        deployments.copied_count = MAX_COPIED_CODES;
+        check(&mut deployments, 40, entry(3, &[1]));
+        check(&mut deployments, 40, entry(1, &[1]));
     }
 }

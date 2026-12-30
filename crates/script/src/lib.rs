@@ -219,7 +219,7 @@ pub struct ScriptArgs {
     /// Send via `eth_sendTransaction` using the `--sender` argument as sender.
     #[arg(
         long,
-        conflicts_with_all = &["private_key", "private_keys", "ledger", "trezor", "aws", "gcp", "turnkey", "browser"],
+        conflicts_with_all = &["private_key", "private_keys", "ledger", "trezor", "aws", "gcp", "turnkey", "azure", "browser"],
     )]
     pub unlocked: bool,
 
@@ -318,7 +318,8 @@ pub struct ScriptArgs {
     )]
     pub confirmations: u64,
 
-    /// Skips script confirmation prompts, including no-code targets and oversized contracts.
+    /// Skips script confirmation prompts, including no-code targets, oversized contracts and
+    /// transactions above the chain's transaction gas limit.
     #[arg(long)]
     pub non_interactive: bool,
 
@@ -551,9 +552,15 @@ impl ScriptArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
+        self.tempo.ensure_browser_compatible(self.wallets.browser.browser)?;
         eyre::ensure!(
             self.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key is not supported by forge script; use cast send"
+        );
+        eyre::ensure!(
+            self.tempo.pq_key.is_none(),
+            "--tempo.pq-key is not supported by forge script; use cast send, or --tempo.owner for \
+             a post-quantum owner of a configurable account"
         );
 
         if let Some(dir) = &self.dump {
@@ -921,6 +928,10 @@ impl ScriptArgs {
                     )
                 })?;
             eyre::ensure!(self.args_json.is_none(), "--args-json cannot be used with raw calldata");
+            eyre::ensure!(
+                self.args.is_empty(),
+                "Arguments cannot be used with raw calldata. Use a function signature to encode arguments, or provide the complete calldata without arguments."
+            );
             return Ok((func.clone(), decoded.into()));
         }
 
@@ -1061,18 +1072,26 @@ impl ScriptArgs {
             }
         }
 
-        // Only prompt if we're broadcasting and we've not disabled interactivity.
-        if prompt_user && !self.non_interactive {
-            if !dialoguer::console::Term::stderr().is_term() {
-                eyre::bail!(
-                    "contract above the code size limit requires confirmation; pass --non-interactive to continue without confirmation"
-                );
-            }
-            if !Confirm::new().with_prompt("Do you wish to continue?").interact()? {
-                eyre::bail!("User canceled the script.");
-            }
+        if prompt_user {
+            self.confirm_broadcast("contract above the code size limit requires confirmation")?;
         }
 
+        Ok(())
+    }
+
+    /// Asks the user whether to broadcast despite `problem`, unless `--non-interactive` is set.
+    ///
+    /// Fails if the user declines, or without a terminal to ask on.
+    fn confirm_broadcast(&self, problem: &str) -> Result<()> {
+        if self.non_interactive {
+            return Ok(());
+        }
+        if !dialoguer::console::Term::stderr().is_term() {
+            eyre::bail!("{problem}; pass --non-interactive to continue without confirmation");
+        }
+        if !Confirm::new().with_prompt("Do you wish to continue?").interact()? {
+            eyre::bail!("User canceled the script.");
+        }
         Ok(())
     }
 
@@ -1118,6 +1137,11 @@ impl Provider for ScriptArgs {
 
         if let Some(etherscan_api_key) =
             self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty())
+            && Config::option_outranks_env(
+                "etherscan_api_key",
+                etherscan_api_key,
+                "ETHERSCAN_API_KEY",
+            )
         {
             dict.insert(
                 "etherscan_api_key".to_string(),
@@ -1125,7 +1149,9 @@ impl Provider for ScriptArgs {
             );
         }
 
-        if let Some(timeout) = self.timeout {
+        if let Some(timeout) = self.timeout
+            && Config::option_outranks_env("transaction_timeout", &timeout, "ETH_TIMEOUT")
+        {
             dict.insert("transaction_timeout".to_string(), timeout.into());
         }
 
@@ -1532,7 +1558,7 @@ async fn prepare_script_source(
     Ok(())
 }
 
-const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
+fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
     TraceRequirements::none()
         .with_calls(true)
         .with_debug_recording(debug)
@@ -1542,6 +1568,7 @@ const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequire
         } else {
             InternalTraceMode::None
         })
+        .with_state_diff_all_steps(shell::is_json())
 }
 
 /// Returns the error of a script call that failed, coded as an RPC failure when a cheatcode's
@@ -2143,6 +2170,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],
@@ -2186,6 +2214,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],

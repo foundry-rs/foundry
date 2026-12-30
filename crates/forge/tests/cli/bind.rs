@@ -5,7 +5,7 @@ use foundry_compilers::{
     utils::read_json_file,
 };
 use foundry_config::SolcReq;
-use foundry_test_utils::{TestProject, cargo_profile_dir, snapbox::IntoData};
+use foundry_test_utils::{TestProject, cargo_profile_dir, snapbox::IntoData, util::SOLC_VERSION};
 use serde_json::json;
 use std::{fs, path::Path, process::Command};
 
@@ -282,6 +282,25 @@ fn enum_variants_are_typed() {
         fs::read_to_string(bindings_path.join("src/enum_user.rs")).unwrap(),
         binding.as_str().raw()
     );
+}
+
+#[forgetest]
+fn bind_skip_path_does_not_filter_contract_names(prj: _, cmd: _) {
+    prj.add_source("A.sol", "contract NFTDescriptor {} contract Token {} contract TokenTest {}");
+    prj.add_script("Deploy.s.sol", "contract Deploy {}");
+    let bindings = prj.artifacts().join("bindings/src");
+
+    cmd.args(["bind", "--skip", "script/**"]).assert_success();
+    assert!(bindings.join("nft_descriptor.rs").is_file());
+    assert!(bindings.join("token.rs").is_file());
+    assert!(!bindings.join("deploy.rs").exists());
+    assert!(!bindings.join("token_test.rs").exists());
+
+    cmd.forge_fuse()
+        .args(["bind", "--skip-build", "--overwrite", "--skip", "*.s.sol", "^Token$"])
+        .assert_success();
+    assert!(bindings.join("nft_descriptor.rs").is_file());
+    assert!(!bindings.join("token.rs").exists());
 }
 
 #[forgetest]
@@ -735,6 +754,45 @@ contract Foo$Bar {
     assert!(binding.contains("pub mod Foo_Bar"), "{binding}");
     assert!(!binding.contains('$'), "{binding}");
     assert_bindings_compile(&bindings_path);
+}
+
+#[forgetest]
+fn bind_checks_cargo_toml(prj: _, cmd: _) {
+    add_large_array_source(&prj);
+    cmd.arg("bind").assert_success();
+
+    let path = prj.artifacts().join("bindings/Cargo.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    let args = ["bind", "--skip-build"];
+    for invalid in [
+        manifest.replace("serde =", "# serde ="),
+        manifest.replace("serde_with =", "# serde_with ="),
+        manifest.replace("alloy =", "# alloy ="),
+        manifest.replace("\"derive\"", "\"std\""),
+        manifest.replace("alloy = {", "alloy = { path = 'other',"),
+        manifest.replace("alloy = {", "alloy = { default_features = false,"),
+        manifest.replace("alloy = {", "alloy = { registry-index = 'https://example.invalid',"),
+        manifest.replace("0.1.0", "0.2.0") + "\nother = { version = \"0.1.0\" }",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        cmd.forge_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+Bindings found. Checking for consistency.
+Checking bindings for 1 contracts
+Error: The contents of Cargo.toml do not match the expected output of the latest `sol!` version.
+                This indicates that the existing bindings are outdated and need to be generated again.
+
+"#]]);
+    }
+    cmd.forge_fuse().args(args).arg("--skip-cargo-toml").assert_success();
+
+    let reordered = manifest.replace(r#""sol-types", "contract""#, r#""contract", "sol-types""#)
+        + "\n[package.metadata.custom]\nkey = true\n";
+    fs::write(&path, &reordered).unwrap();
+    cmd.forge_fuse().args(args).assert_success();
+    assert_eq!(fs::read_to_string(&path).unwrap(), reordered);
+
+    cmd.forge_fuse().args(args).args(["--overwrite", "--skip-extra-derives"]).assert_success();
+    cmd.forge_fuse().args(args).arg("--skip-extra-derives").assert_success();
 }
 
 // `--single-file` bindings used to pass the consistency check regardless of their contents.
@@ -1621,4 +1679,52 @@ Bindings have been generated to [..]
     assert_eq!(fs::read(prj.cache()).unwrap(), cache);
     let binding = fs::read_to_string(prj.artifacts().join("bindings/src/foo.rs")).unwrap();
     assert_binding_bytecode(&binding, &artifact);
+}
+
+// `forge bind --skip-build` resolves each file to its cached build: the Solar build of `--use
+// solar`, and the solc release of a file restricted to solc releases, which isn't a candidate for a
+// file with the same pragma built by the configured compiler.
+#[forgetest]
+fn bind_skip_build_keeps_restricted_releases_apart(prj: _, cmd: _) {
+    prj.add_source("A.sol", "pragma solidity ^0.8.0; contract A {}");
+    let solar = prj.ensure_foundry_bin("solar");
+    cmd.args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build"]).assert_success();
+
+    prj.add_source("A.sol", &format!("pragma solidity ={SOLC_VERSION}; contract A {{}}"));
+    prj.add_source("B.sol", &format!("pragma solidity ={SOLC_VERSION}; contract B {{}}"));
+    prj.update_config(|config| {
+        config.solc = Some(SolcReq::Version(SOLC_VERSION.parse().unwrap()));
+        config.compilation_restrictions =
+            serde_json::from_value(json!([{ "paths": "src/B.sol", "compiler": "solc" }])).unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
+
+    // A file built by `--use solar` keeps its build when a restriction uses the same Solar.
+    prj.add_source("A.sol", "pragma solidity ^0.8.0; contract A {}");
+    prj.add_source("B.sol", "pragma solidity ^0.8.0; contract B {}");
+    prj.update_config(|config| {
+        config.solc = None;
+        config.compilation_restrictions =
+            serde_json::from_value(json!([{ "paths": "src/B.sol", "compiler": solar }])).unwrap();
+    });
+    cmd.forge_fuse().args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
+    // Another compiler for the project's files doesn't accept their Solar builds.
+    cmd.forge_fuse()
+        .args(["bind", "--skip-build", "--overwrite", "--use", SOLC_VERSION])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: No cached artifact for [..]/src/A.sol:A with compiler [..] and profile `default`; run `forge build` first
+
+"#]]);
+
+    // A library that only a file restricted to Solar imports doesn't make Solar a candidate for
+    // the other files.
+    prj.add_lib("L.sol", "pragma solidity ^0.8.0; contract L {}");
+    prj.add_source("Other.sol", "pragma solidity ^0.8.0; contract Other {}");
+    prj.add_source("B.sol", "pragma solidity ^0.8.0; import \"../lib/L.sol\"; contract B is L {}");
+    cmd.forge_fuse().arg("build").assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
 }

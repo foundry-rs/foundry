@@ -9,14 +9,12 @@ self-hosted-runner:
     - depot-ubuntu-latest-4
     - depot-ubuntu-latest-16
     - depot-macos-latest
+    - depot-windows-latest-4
     - depot-windows-latest-16
 
 config-variables: null
 
 paths:
-  .github/workflows/docs.yml:
-    ignore:
-      - '^unexpected key "queue" for "concurrency" section\.'
   .github/workflows/finalize-release.yml:
     ignore:
       - '^unexpected key "queue" for "concurrency" section\.'

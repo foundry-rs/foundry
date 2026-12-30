@@ -19,9 +19,6 @@ macro_rules! fmt_err {
     ($msg:literal $(,)?) => {
         $crate::Error::fmt(::std::format_args!($msg))
     };
-    ($err:expr $(,)?) => {
-        <$crate::Error as ::std::convert::From<_>>::from($err)
-    };
     ($fmt:expr, $($arg:tt)*) => {
         $crate::Error::fmt(::std::format_args!($fmt, $($arg)*))
     };
@@ -31,30 +28,15 @@ macro_rules! bail {
     ($msg:literal $(,)?) => {
         return ::std::result::Result::Err(fmt_err!($msg))
     };
-    ($err:expr $(,)?) => {
-        return ::std::result::Result::Err(fmt_err!($err))
-    };
     ($fmt:expr, $($arg:tt)*) => {
         return ::std::result::Result::Err(fmt_err!($fmt, $($arg)*))
     };
 }
 
 macro_rules! ensure {
-    ($cond:expr $(,)?) => {
-        if !$cond {
-            return ::std::result::Result::Err($crate::Error::custom(
-                ::std::concat!("Condition failed: `", ::std::stringify!($cond), "`")
-            ));
-        }
-    };
     ($cond:expr, $msg:literal $(,)?) => {
         if !$cond {
             return ::std::result::Result::Err(fmt_err!($msg));
-        }
-    };
-    ($cond:expr, $err:expr $(,)?) => {
-        if !$cond {
-            return ::std::result::Result::Err(fmt_err!($err));
         }
     };
     ($cond:expr, $fmt:expr, $($arg:tt)*) => {
@@ -156,11 +138,6 @@ impl Error {
     /// Returns the raw data of this error.
     pub const fn data(&self) -> &[u8] {
         unsafe { &*self.data }
-    }
-
-    /// Returns `true` if this error is a human-readable string.
-    pub const fn is_str(&self) -> bool {
-        self.is_str
     }
 
     /// Returns how the RPC request behind this error failed, if one did.

@@ -724,3 +724,23 @@ contract ReproAccessNameCalleeResultIgnored {
         price = newPrice;
     }
 }
+
+contract TransientArithmetic {
+    address public owner = msg.sender;
+    uint256 private transient limit;
+    uint256 public fee;
+
+    function setLimit(uint256 newLimit) external {
+        require(msg.sender == owner);
+        limit = newLimit;
+    }
+
+    function setFee(uint256 newFee) external {
+        require(msg.sender == owner);
+        fee = newFee; //~WARN: `fee` is changed without an event but is used in arithmetic
+    }
+
+    function quote(uint256 amount) external view returns (uint256) {
+        return amount * fee + limit;
+    }
+}

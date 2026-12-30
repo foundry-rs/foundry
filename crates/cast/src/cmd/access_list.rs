@@ -11,7 +11,7 @@ use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
     opts::{RpcOpts, TransactionOpts},
-    utils::LoadConfig,
+    utils::{LoadConfig, get_chain},
 };
 use foundry_common::{FoundryTransactionBuilder, provider::ProviderBuilder, shell};
 use foundry_config::Config;
@@ -75,13 +75,15 @@ impl AccessListArgs {
         let config = self.rpc.load_config()?;
         // `--curl` stops at the first request, before the sender is resolved.
         if config.eth_rpc_curl {
-            tempo::ensure_no_configurable_account(
+            tempo::ensure_no_account_signer(
                 &self.tx.tempo,
                 "--browser, --curl or a Tempo access key",
             )?;
         }
         let requires_tempo = self.tx.tempo.is_tempo() || self.tx.tempo.session_id()?.is_some();
-        let network = super::resolve_transaction_network(&config, requires_tempo).await?;
+        let (network, _) =
+            tempo::resolve_sender_network(&config, requires_tempo, &self.tx.tempo, &self.wallet)
+                .await?;
         if network.is_tempo() {
             return self.run_with_network::<TempoNetwork>(config).await;
         }
@@ -100,10 +102,7 @@ impl AccessListArgs {
         let Self { to, sig, args, data, tx, force, rpc: _, wallet, browser, block } = self;
 
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
-        let chain_id = match config.chain {
-            Some(chain) => chain.id(),
-            None => provider.get_chain_id().await?,
-        };
+        let chain_id = get_chain(config.chain, &provider).await?.id();
         let (sender, is_browser, _) =
             read_only_sender::<N>(&browser, wallet.clone(), &tx, chain_id).await?;
         let sender = tempo::read_only_configurable_account_sender::<N>(

@@ -26,7 +26,9 @@ pub(crate) use expr::*;
 pub(crate) use folded_slots::*;
 pub(crate) use memory::*;
 pub(crate) use precompiles::*;
-pub(crate) use solver::{BranchFeasibility, SmtLibSubprocessSolver};
+pub(crate) use solver::{
+    BranchFeasibility, SmtLibSubprocessSolver, SolverCacheSnapshot, SolverSession,
+};
 pub(crate) use state::*;
 pub(crate) use symbols::*;
 
@@ -77,6 +79,9 @@ pub struct SymbolicRunInput<'a> {
     pub corpus_seeds: Vec<SymbolicConcreteInput>,
     /// Optional comparison site whose opposite branch should be solved.
     pub branch_target: Option<SymbolicBranchTarget>,
+    /// The `fuzz.fail_on_revert` setting of a fuzz test run symbolically, under which a revert
+    /// fails the test as in a fuzz campaign. `None` prunes reverting paths, as `check*` tests do.
+    pub fuzz_fail_on_revert: Option<bool>,
 }
 
 /// Error returned by the internal symbolic executor.
@@ -134,12 +139,15 @@ pub enum SymbolicError {
     /// ABI encoding failed while constructing a concrete counterexample call.
     #[error(transparent)]
     Abi(#[from] alloy_dyn_abi::Error),
-    /// The paths of a call frame exceeded the path-width budget.
-    #[error("unsupported symbolic execution feature: symbolic path limit exceeded")]
-    CallPathLimit,
-    /// The completed paths of a run reached the path-width budget.
+    /// A path reached the configured maximum number of opcodes.
+    #[error("symbolic depth limit exceeded ({0})")]
+    DepthLimit(u32),
+    /// The paths of a run or of one of its call frames exceeded the path-width budget.
     #[error("symbolic path limit exceeded ({0})")]
     PathLimit(usize),
+    /// The solver model failed path constraints that rely on the symbolic Keccak heuristic.
+    #[error("solver model does not satisfy path constraints involving symbolic Keccak heuristic")]
+    InvalidKeccakModel,
 }
 
 impl SymbolicError {
@@ -149,8 +157,9 @@ impl SymbolicError {
             | Self::CalldataVariantLimit(_)
             | Self::UnsupportedOpcode(_)
             | Self::SolverQueryLimit(_)
-            | Self::CallPathLimit
-            | Self::PathLimit(_) => SymbolicStopReason::Stuck,
+            | Self::DepthLimit(_)
+            | Self::PathLimit(_)
+            | Self::InvalidKeccakModel => SymbolicStopReason::Stuck,
             Self::SolverUnknown | Self::Timeout(_) => SymbolicStopReason::Timeout,
             Self::Solver(_)
             | Self::MissingAccount(_)
@@ -167,7 +176,7 @@ impl SymbolicError {
 
     /// Whether the error reports an exhausted path-width budget.
     pub(super) const fn is_path_limit(&self) -> bool {
-        matches!(self, Self::CallPathLimit | Self::PathLimit(_))
+        matches!(self, Self::PathLimit(_))
     }
 }
 
@@ -181,6 +190,8 @@ impl fmt::Display for SymbolicRunResult {
             Self::Incomplete { kind, reason, .. } => {
                 write!(f, "incomplete symbolic execution ({kind:?}): {reason}")
             }
+            Self::Skipped { reason: Some(reason), .. } => write!(f, "skipped: {reason}"),
+            Self::Skipped { reason: None, .. } => f.write_str("skipped"),
         }
     }
 }

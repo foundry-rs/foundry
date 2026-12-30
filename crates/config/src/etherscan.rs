@@ -64,7 +64,8 @@ impl Provider for FoundryEtherscanEnvProvider {
             let value = value.parse::<Value>().expect("infallible");
             let key =
                 if value.as_dict().is_some() { "etherscan.api_key" } else { "etherscan_api_key" };
-            figment = figment.zipmerge(Serialized::global(key, value));
+            figment = figment
+                .zipmerge(Serialized::default(key, value).profile(Config::selected_profile()));
         }
         figment.data()
     }

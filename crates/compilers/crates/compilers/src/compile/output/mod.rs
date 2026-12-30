@@ -368,18 +368,12 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn find(&self, path: &Path, name: &str) -> Option<&T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.find(path, name) {
-            return artifact;
-        }
-        self.cached_artifacts.find(path, name)
+        self.compiled_artifacts.find(path, name).or_else(|| self.cached_artifacts.find(path, name))
     }
 
     /// Finds the first contract with the given name
     pub fn find_first(&self, name: &str) -> Option<&T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.find_first(name) {
-            return artifact;
-        }
-        self.cached_artifacts.find_first(name)
+        self.compiled_artifacts.find_first(name).or_else(|| self.cached_artifacts.find_first(name))
     }
 
     /// Finds the artifact with matching path and name
@@ -394,10 +388,9 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove(&mut self, path: &Path, name: &str) -> Option<T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.remove(path, name) {
-            return artifact;
-        }
-        self.cached_artifacts.remove(path, name)
+        self.compiled_artifacts
+            .remove(path, name)
+            .or_else(|| self.cached_artifacts.remove(path, name))
     }
 
     /// Removes the _first_ contract with the given name from the set
@@ -412,10 +405,9 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// # Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn remove_first(&mut self, name: &str) -> Option<T::Artifact> {
-        if let artifact @ Some(_) = self.compiled_artifacts.remove_first(name) {
-            return artifact;
-        }
-        self.cached_artifacts.remove_first(name)
+        self.compiled_artifacts
+            .remove_first(name)
+            .or_else(|| self.cached_artifacts.remove_first(name))
     }
 
     /// Removes the contract with matching path and name using the `<path>:<contractname>` pattern
@@ -843,15 +835,16 @@ impl<C: Compiler> AggregatedCompilerOutput<C> {
         ignored_file_paths: &[PathBuf],
         compiler_severity_filter: &Severity,
     ) -> bool {
+        let mut warnings_checked = false;
         self.errors.iter().any(|err| {
             if err.is_error() {
                 // [Severity::Error] is always treated as an error
                 return true;
             }
-            // check if the filter is set to something higher than the error's severity
-            if compiler_severity_filter.ge(&err.severity()) {
+            if !warnings_checked && compiler_severity_filter.ge(&err.severity()) {
                 if compiler_severity_filter.is_warning() {
-                    // skip ignored error codes and file path from warnings
+                    // `has_warning` checks the entire output, and `any` stops on a match.
+                    warnings_checked = true;
                     return self.has_warning(
                         ignored_error_codes,
                         ignored_error_codes_from,

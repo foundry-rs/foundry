@@ -7,13 +7,13 @@ use crate::executors::{
     },
     should_ignore_revert, worker_seed,
 };
-use alloy_dyn_abi::JsonAbiExt;
 use alloy_json_abi::Function;
 use alloy_primitives::{
     Address, Bytes, Log, U256,
     map::{AddressHashMap, HashMap},
 };
 use eyre::Result;
+use foundry_cheatcodes::ThreadSigners;
 use foundry_common::{sh_eprintln, sh_warn};
 use foundry_config::FuzzConfig;
 use foundry_evm_core::{
@@ -40,13 +40,15 @@ use std::{
 };
 
 mod frontier;
+mod input_to_state;
 mod types;
-pub use frontier::FuzzBranchFrontier;
 use frontier::FuzzBranchFrontierArtifact;
+pub use frontier::{FuzzBranchFrontier, comparison_result};
 pub(super) use frontier::{
-    FuzzFrontierRecorder, StatefulFuzzBranchFrontierArtifact, comparison_result, merge_frontiers,
+    FuzzFrontierRecorder, StatefulFuzzBranchFrontierArtifact, merge_frontiers,
     write_frontier_artifact,
 };
+pub(super) use input_to_state::input_to_state_patches;
 pub use types::{CaseOutcome, CounterExampleOutcome, FuzzOutcome};
 
 /// Corpus syncs across workers every `SYNC_INTERVAL` runs.
@@ -66,6 +68,8 @@ struct WorkerState<FEN: FoundryEvmNetwork> {
     gas_by_case: Vec<(u64, u64)>,
     /// Counterexample if this worker found one
     counterexample: Option<(BasicTxDetails, RawCallResult<FEN>)>,
+    /// Labels from the last successful case, even when tracing is disabled.
+    labels: Arc<AddressHashMap<String>>,
     /// Traces collected by this worker
     ///
     /// Stores up to `max_traces_to_collect` which is `config.gas_report_samples / num_workers`
@@ -100,6 +104,7 @@ impl<FEN: FoundryEvmNetwork> WorkerState<FEN> {
             id: worker_id,
             gas_by_case: Vec::new(),
             counterexample: None,
+            labels: Default::default(),
             traces: Vec::new(),
             debug_bytecodes: HashMap::default(),
             breakpoints: None,
@@ -249,13 +254,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         corpus_replay_dir: Option<PathBuf>,
     ) -> Self {
         let run_limit = if config.run.is_some() { 1 } else { config.runs };
-        let max_workers = if run_limit == 0 {
-            0
-        } else if config.run.is_some() {
-            1
-        } else {
-            Ord::max(1, run_limit / MIN_RUNS_PER_WORKER)
-        };
+        let max_workers =
+            if run_limit == 0 { 0 } else { Ord::max(1, run_limit / MIN_RUNS_PER_WORKER) };
         let num_workers = Ord::min(rayon::current_num_threads(), max_workers as usize);
         Self {
             executor_f: executor,
@@ -289,9 +289,15 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         // the debug recorder and the shown case runs again with it.
         let recorder = self.executor_f.inspector_mut().debug_recorder.take();
         // Minimization replays the counterexample and needs to know whether it failed where the
-        // campaign did.
+        // campaign did. On a fork, the replay can read other remote state or fail to load it.
         if minimize.is_some() {
-            self.executor_f.inspector_mut().collect_failure_provenance(true);
+            let forked = self.executor_f.backend().is_forked_mode();
+            let inspector = self.executor_f.inspector_mut();
+            if forked {
+                inspector.collect_failure_provenance(true);
+            } else {
+                inspector.collect_campaign_failure_provenance();
+            }
         }
 
         let worker_ids = self.worker_ids();
@@ -391,12 +397,13 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         mut tx: BasicTxDetails,
         run: Option<&FuzzRunMetadata>,
     ) -> Result<(BasicTxDetails, RawCallResult<FEN>, bool)> {
-        if let Some(cheats) = self.executor_f.inspector_mut().cheatcodes.as_mut()
-            && let Some(run) = run
-            && let Some(seed) = run.seed.or(self.config.seed)
-        {
-            let worker = run.worker.unwrap_or(0) as usize;
-            cheats.core.set_seed(Self::fuzz_run_seed(seed, worker, run.run.unwrap_or(1)));
+        if let Some(run) = run {
+            Self::set_run_seed(
+                &mut self.executor_f,
+                run.seed.or(self.config.seed),
+                run.worker.unwrap_or(0) as usize,
+                run.run.unwrap_or(1),
+            );
         }
         tx.sender = self.sender;
         tx.call_details.target = address;
@@ -496,13 +503,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         };
 
         let fuzz = counterexample.fuzz;
-        let args = minimized
-            .call_details
-            .calldata
-            .get(4..)
-            .map_or_else(Vec::new, |data| func.abi_decode_input(data).unwrap_or_default());
-        result.reason =
-            rd.maybe_decode(&call.result, call.exit_reason).filter(|reason| !reason.is_empty());
+        result.reason = call.revert_reason(rd).filter(|reason| !reason.is_empty());
         result.labels.clone_from(&call.labels);
         result.traces.clone_from(&call.traces);
         result.debug_bytecodes.clone_from(&call.debug_bytecodes);
@@ -512,7 +513,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             result.logs.clone_from(&call.logs);
         }
         result.counterexample = Some(CounterExample::Single(
-            BaseCounterExample::from_fuzz_tx(&minimized, args, call.traces)
+            BaseCounterExample::from_fuzz_tx(&minimized, func, call.traces)
                 .with_fuzz_metadata(fuzz),
         ));
         *shown_case = Some((minimized, run));
@@ -536,16 +537,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             });
         };
 
-        let seed = failure.fuzz.seed.or(self.config.seed);
-        if let Some(cheats) = self.executor_f.inspector_mut().cheatcodes.as_mut()
-            && let Some(seed) = seed
-        {
-            let run = failure.fuzz.run.unwrap_or(1);
-            let worker = failure.fuzz.worker.unwrap_or(0) as usize;
-            cheats.core.set_seed(Self::fuzz_run_seed(seed, worker, run));
-        }
-
-        let mut tx = BasicTxDetails {
+        let fuzz = failure.fuzz;
+        let tx = BasicTxDetails {
             warp: None,
             roll: None,
             sender: self.sender,
@@ -557,13 +550,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 gas_starvation: None,
             },
         };
-        self.resolve_stateless_tx_with_executor(&self.executor_f, &mut tx)?;
-        let mut call = self.executor_f.call_raw(
-            tx.sender,
-            tx.call_details.target,
-            tx.call_details.calldata.clone(),
-            tx.call_details.value.unwrap_or_default(),
-        )?;
+        let (tx, call, success) = self.replay_case(address, tx, Some(&fuzz))?;
         if call.result.as_ref() == MAGIC_ASSUME {
             return Ok(FuzzTestResult {
                 skipped: true,
@@ -579,17 +566,9 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             call.cheatcodes.as_ref().map_or_else(Default::default, |cheats| {
                 (cheats.breakpoints.clone(), cheats.deprecated.clone())
             });
-        let success = should_ignore_revert(
-            self.config.fail_on_revert,
-            address,
-            call.reverter,
-            self.executor_f.inspector().extra_cheatcode_addresses(),
-        ) || self.executor_f.is_raw_call_mut_success(address, &mut call);
-
         let mut result = FuzzTestResult {
             success,
             labels: call.labels.clone(),
-            traces: call.traces.clone(),
             debug_bytecodes: call.debug_bytecodes.clone(),
             breakpoints: Some(breakpoints),
             deprecated_cheatcodes,
@@ -601,41 +580,32 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             result.first_case = FuzzCase { gas: call.gas_used, stipend: call.stipend };
             result.gas_by_case.push((call.gas_used, call.stipend));
             result.line_coverage = call.line_coverage;
-            result.logs = call.logs;
-            result
-                .gas_report_traces
-                .extend(call.traces.into_iter().map(SparsedTraceArena::into_gas_report_arena));
+            result.traces = call.traces;
         } else {
-            let reason = call
-                .skip_reason()
-                .map(|reason| reason.to_string())
-                .or_else(|| rd.maybe_decode(&call.result, call.exit_reason));
-            result.reason = reason;
-            let args = tx
-                .call_details
-                .calldata
-                .get(4..)
-                .map_or_else(Vec::new, |data| func.abi_decode_input(data).unwrap_or_default());
+            result.reason = call.revert_reason(rd);
+            result.traces.clone_from(&call.traces);
             result.counterexample = Some(CounterExample::Single(
-                BaseCounterExample::from_fuzz_tx(&tx, args, call.traces).with_fuzz_metadata(
+                BaseCounterExample::from_fuzz_tx(&tx, func, call.traces).with_fuzz_metadata(
                     FuzzRunMetadata::new(
-                        seed,
-                        failure.fuzz.run,
-                        Some(failure.fuzz.worker.unwrap_or(0)),
+                        fuzz.seed.or(self.config.seed),
+                        fuzz.run,
+                        Some(fuzz.worker.unwrap_or(0)),
                     ),
                 ),
             ));
-            result.logs = call.logs;
         }
+        result.logs = call.logs;
 
         Ok(result)
     }
 
     /// Granular and single-step function that runs only one fuzz and returns either a `CaseOutcome`
     /// or a `CounterExampleOutcome`
+    #[expect(clippy::too_many_arguments)]
     fn single_fuzz(
         &self,
         executor: &mut Executor<FEN>,
+        func: &Function,
         address: Address,
         mut tx: BasicTxDetails,
         coverage_metrics: &mut WorkerCorpus,
@@ -686,13 +656,13 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         // Handle `vm.assume` before recording coverage or persisting the input.
         if kind == CampaignCallKind::AssumptionRejected {
             // Account for the attempted corpus mutation without retaining or crediting the input.
-            coverage_metrics.process_inputs(&[], &[], false, None);
+            coverage_metrics.process_inputs(&[], &[], &[], false, None);
             return Err(TestCaseError::reject(FuzzError::AssumeReject));
         }
 
         if call.skip_reason().is_some() {
             // Account for the attempted corpus mutation without retaining or crediting the input.
-            coverage_metrics.process_inputs(&[], &[], false, None);
+            coverage_metrics.process_inputs(&[], &[], &[], false, None);
         } else {
             let new_coverage = coverage_metrics.merge_edge_coverage(&mut call);
             // `new_coverage` is only meaningful when edge coverage is collected; otherwise
@@ -706,18 +676,19 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 &cmp_values,
                 frontier_new_coverage,
             );
+            let patches = if new_coverage && self.config.corpus.mutates_evm_comparisons() {
+                input_to_state_patches(state.0, &tx, func, &cmp_values, false)
+            } else {
+                Vec::new()
+            };
             coverage_metrics.process_inputs(
                 std::slice::from_ref(&tx),
                 &[cmp_values],
+                &[patches],
                 new_coverage,
                 None,
             );
         }
-
-        let (breakpoints, deprecated_cheatcodes) =
-            call.cheatcodes.as_ref().map_or_else(Default::default, |cheats| {
-                (cheats.breakpoints.clone(), cheats.deprecated.clone())
-            });
 
         // Consider call success if test should not fail on reverts and reverter is not the test
         // address or one of the network's cheatcode contracts.
@@ -729,8 +700,13 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         ) || state.0.is_raw_call_mut_success(address, &mut call);
 
         if success {
+            let (breakpoints, deprecated_cheatcodes) =
+                call.cheatcodes.as_ref().map_or_else(Default::default, |cheats| {
+                    (cheats.breakpoints.clone(), cheats.deprecated.clone())
+                });
             Ok(FuzzOutcome::Case(CaseOutcome {
                 case: FuzzCase { gas: call.gas_used, stipend: call.stipend },
+                labels: call.labels,
                 traces: call.traces,
                 debug_bytecodes: call.debug_bytecodes,
                 coverage: call.line_coverage,
@@ -739,11 +715,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 deprecated_cheatcodes,
             }))
         } else {
-            Ok(FuzzOutcome::CounterExample(CounterExampleOutcome {
-                exit_reason: call.exit_reason,
-                counterexample: (tx, call),
-                breakpoints,
-            }))
+            Ok(FuzzOutcome::CounterExample(CounterExampleOutcome { counterexample: (tx, call) }))
         }
     }
 
@@ -829,13 +801,9 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                     result.reason = (!reason.is_empty()).then_some(reason);
                     if let Some((tx, call)) = counterexample {
                         campaign_failure = call.raw_failure();
-                        let args =
-                            tx.call_details.calldata.get(4..).map_or_else(Vec::new, |data| {
-                                func.abi_decode_input(data).unwrap_or_default()
-                            });
                         let fuzz = failed_worker.failure_run.unwrap_or_default();
                         result.counterexample = Some(CounterExample::Single(
-                            BaseCounterExample::from_fuzz_tx(&tx, args, call.traces)
+                            BaseCounterExample::from_fuzz_tx(&tx, func, call.traces)
                                 .with_fuzz_metadata(FuzzRunMetadata::new(
                                     fuzz.seed.or(self.config.seed),
                                     fuzz.run,
@@ -855,14 +823,15 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 result.reason = reason.0;
             }
         } else {
-            let last_run_worker = &workers[last_run_worker_idx];
+            let last_run_worker = &mut workers[last_run_worker_idx];
             result.success = true;
-            let planned_runs = if self.config.run.is_some() { 1 } else { self.config.runs };
-            if shared_state.interrupted(planned_runs) {
+            if shared_state.interrupted(self.planned_runs()) {
                 result.skipped = true;
                 result.reason = Some("interrupted".to_string());
             }
-            result.traces = last_run_worker.traces.last().cloned();
+            result.labels = std::mem::take(&mut last_run_worker.labels);
+            // The gas report already includes the displayed trace.
+            result.traces = last_run_worker.traces.pop();
             result.debug_bytecodes.clone_from(&last_run_worker.debug_bytecodes);
             result.breakpoints = last_run_worker.breakpoints.clone();
             shown_case = last_run_worker.last_case.clone();
@@ -927,6 +896,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         progress: Option<&ProgressBar>,
         final_sync: Option<&CorpusSyncCoordinator>,
     ) -> Result<WorkerState<FEN>> {
+        // Most runs use the same private keys.
+        let _signers = ThreadSigners::remember();
         // Prepare
         let fuzz_seed = shared_state.state.fork();
         let generator = TxGenerator::stateless(
@@ -963,6 +934,12 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             replay_target,
         )?;
         let mut executor = self.executor_f.clone();
+        // Workers run on separate threads, so each gets its own copy of the shared cheatcode state.
+        if rayon::current_num_threads() > 1
+            && let Some(cheatcodes) = &mut executor.inspector_mut().cheatcodes
+        {
+            cheatcodes.core.unshare();
+        }
         let frontier_limit = if self.config.corpus.capture_branch_frontiers() {
             self.config.corpus.frontier_limit
         } else {
@@ -1028,13 +1005,12 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 && failure.calldata.get(..4).is_some_and(|selector| func.selector() == selector)
             {
                 let seed = failure.fuzz.seed.or(self.config.seed);
-                if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut()
-                    && let Some(seed) = seed
-                {
-                    let run = failure.fuzz.run.unwrap_or(1);
-                    let worker = failure.fuzz.worker.unwrap_or(worker_id as u32) as usize;
-                    cheats.core.set_seed(Self::fuzz_run_seed(seed, worker, run));
-                }
+                Self::set_run_seed(
+                    &mut executor,
+                    seed,
+                    failure.fuzz.worker.unwrap_or(worker_id as u32) as usize,
+                    failure.fuzz.run.unwrap_or(1),
+                );
 
                 (
                     BasicTxDetails {
@@ -1074,11 +1050,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                     generated_inputs += 1;
                     generated_inputs
                 });
-                if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut()
-                    && let Some(seed) = self.config.seed
-                {
-                    cheats.core.set_seed(Self::fuzz_run_seed(seed, worker_id, fuzz_run));
-                }
+                Self::set_run_seed(&mut executor, self.config.seed, worker_id, fuzz_run);
 
                 let input = match corpus.new_sequence(&mut runner) {
                     Ok(plan) => plan.into_first(),
@@ -1106,9 +1078,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             let mut inc_runs = || {
                 let total_runs = shared_state.increment_runs();
                 debug_assert!(
-                    shared_state.timer.is_enabled()
-                        || total_runs
-                            <= if self.config.run.is_some() { 1 } else { self.config.runs },
+                    shared_state.timer.is_enabled() || total_runs <= self.planned_runs(),
                     "worker runs were not distributed correctly"
                 );
                 worker.runs += 1;
@@ -1120,6 +1090,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             let case_input = input.clone();
             match self.single_fuzz(
                 &mut executor,
+                func,
                 address,
                 input,
                 &mut corpus,
@@ -1156,6 +1127,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                         }
 
                         worker.gas_by_case.push((case.case.gas, case.case.stipend));
+                        worker.labels = case.labels;
 
                         if let Some(call_traces) = case.traces {
                             if worker.traces.len() == max_traces_to_collect as usize {
@@ -1180,9 +1152,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                         worker.deprecated_cheatcodes = case.deprecated_cheatcodes;
                     }
                     FuzzOutcome::CounterExample(CounterExampleOutcome {
-                        exit_reason: status,
                         counterexample: mut outcome,
-                        ..
                     }) => {
                         // Keep the lines the failing input ran, as a failing unit test does.
                         HitMaps::merge_opt(&mut worker.coverage, outcome.1.line_coverage.take());
@@ -1191,7 +1161,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                         }
                         worker.failure_run = fuzz_run;
 
-                        let reason = rd.maybe_decode(&outcome.1.result, status);
+                        let reason = outcome.1.revert_reason(rd);
                         if self.config.show_logs {
                             worker.logs.extend(outcome.1.logs.clone());
                         } else {
@@ -1257,7 +1227,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
     /// Determines the number of runs per worker.
     const fn runs_per_worker(&self, worker_id: usize) -> u32 {
         let worker_id = worker_id as u32;
-        let total_runs = if self.config.run.is_some() { 1 } else { self.config.runs };
+        let total_runs = self.planned_runs();
         let n = self.num_workers as u32;
         let runs = total_runs / n;
         let remainder = total_runs % n;
@@ -1275,8 +1245,19 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         }
     }
 
-    /// Derives the deterministic RNG seed for cheatcode randomness in a worker-local run.
-    fn fuzz_run_seed(seed: U256, worker_id: usize, run: u32) -> U256 {
-        worker_seed(seed, worker_id as u32).wrapping_add(U256::from(run.saturating_sub(1)))
+    /// Seeds the cheatcode randomness of `executor` for a worker-local run, deterministically
+    /// from `seed`, if set.
+    fn set_run_seed(executor: &mut Executor<FEN>, seed: Option<U256>, worker_id: usize, run: u32) {
+        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut()
+            && let Some(seed) = seed
+        {
+            let seed = worker_seed(seed, worker_id as u32);
+            cheats.core.set_seed(seed.wrapping_add(U256::from(run.saturating_sub(1))));
+        }
+    }
+
+    /// Number of runs that the campaign plans.
+    const fn planned_runs(&self) -> u32 {
+        if self.config.run.is_some() { 1 } else { self.config.runs }
     }
 }

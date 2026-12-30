@@ -117,6 +117,13 @@ where
     assert_eq!(backend.storage(STORE_ADDRESS, U256::ZERO).unwrap(), U256::from(7));
     assert!(!backend.has_cheatcode_access(&caller));
 
+    // A block hash that a cheatcode sets outlives an execution that is not committed.
+    let mut evm = cow.create_evm();
+    let hash = B256::with_last_byte(1);
+    cow.set_blockhash(U256::from(5), hash, &mut evm);
+    cow.park_detached(evm);
+    assert_eq!(cow.create_evm().overlay_db_mut().get_block_hash(&U256::from(5)).unwrap(), hash);
+
     // Allocs are journaled writes of the running transaction.
     let mut evm = backend.create_evm();
     let alloc = Address::with_last_byte(0xA1);
@@ -276,6 +283,7 @@ async fn fork_execution_scopes_release_their_registry() {
     let request = CreateFork {
         url: handle.http_endpoint(),
         enable_caching: false,
+        cache_dir: None,
         evm_opts: EvmOpts { fork_url: Some(handle.http_endpoint()), ..Default::default() },
     };
     let env = EvmOpts::default().local_evm_env::<EthEvmNetwork>();
@@ -297,6 +305,7 @@ async fn fork_execution_scopes_release_their_registry() {
         .create_fork(CreateFork {
             url: other.http_endpoint(),
             enable_caching: false,
+            cache_dir: None,
             evm_opts: EvmOpts { fork_url: Some(other.http_endpoint()), ..Default::default() },
         })
         .unwrap();
@@ -343,4 +352,47 @@ fn persistent_account_takes_inactive_fork_code() {
     let code = account.load_code().unwrap();
     assert_eq!(code.original_bytes(), Bytes::from_static(STORE));
     assert_eq!(account.code_hash(), code.hash_slow());
+}
+
+/// Unsharing copies each code with its hash and kind, and keeps code shared within the state
+/// shared.
+#[test]
+fn unshare_code_copies_code_with_its_identity() {
+    let factory = EvmFactoryFor::<EthEvmNetwork>::default();
+    let spec = evm2::SpecId::CANCUN;
+    let env = EvmEnv::new(spec, factory.version(spec, CHAIN_ID), Default::default());
+    let mut backend = Backend::<EthEvmNetwork>::with_db(InMemoryDB::default(), env);
+    let store = Bytecode::new_legacy(Bytes::from_static(STORE));
+    // A seeded hash that is not the keccak of the code, as the cheatcode stubs have.
+    let stub = Bytecode::new_legacy(Bytes::from_static(&[0]));
+    stub.seed_hash(B256::with_last_byte(1));
+    let delegation = Bytecode::new_eip7702(Address::with_last_byte(3));
+    let accepted = backend.lifecycle.accepted_mut();
+    for (i, code) in [&store, &store, &stub, &delegation].into_iter().enumerate() {
+        let info = AccountInfo::default().with_code(code.clone());
+        accepted.contracts.insert(info.code_hash, code.clone());
+        accepted.accounts.insert(Address::with_last_byte(i as u8), Some(info));
+    }
+    let original = backend.clone();
+
+    backend.unshare_code();
+
+    let cache =
+        |backend: &Backend<EthEvmNetwork>| backend.lifecycle.active().cache.clone().unwrap();
+    let (before, after) = (cache(&original), cache(&backend));
+    let ptr = |code: &Bytecode| code.bytes_slice().as_ptr();
+    for (hash, code) in &before.contracts {
+        let copy = &after.contracts[hash];
+        assert_eq!(copy, code);
+        assert_eq!(copy.kind(), code.kind());
+        assert_eq!(copy.hash_slow(), code.hash_slow());
+        assert_eq!(copy.bytes(), code.bytes());
+        assert_eq!(code.is_empty(), ptr(copy) == ptr(code));
+    }
+    let code = |i: u8| after.accounts[&Address::with_last_byte(i)].as_ref().unwrap().code.clone();
+    // Code shared within the backend stays shared in its copy.
+    assert_eq!(ptr(&code(0).unwrap()), ptr(&code(1).unwrap()));
+    assert_eq!(ptr(&code(0).unwrap()), ptr(&after.contracts[&store.hash_slow()]));
+    assert_ne!(ptr(&code(0).unwrap()), ptr(&store));
+    assert_eq!(code(2).unwrap().hash_slow(), B256::with_last_byte(1));
 }

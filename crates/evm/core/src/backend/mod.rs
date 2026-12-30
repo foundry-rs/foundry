@@ -25,12 +25,12 @@
 use crate::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER},
     evm::{
-        BackingDb, BlockContext, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
-        ExecutionLifecycle, ExecutionPhase, ForkDb, ForkInfo, ForkPosition, FoundryDatabase,
-        FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork, FoundryExecutionHooks,
-        FoundryTxConversion, PersistentWrite, PreparedTx, SpecFor, StoredExt,
-        TransactionRequestFor, TxFor, TxResultFor, TypesFor, block_txs, evm_env, full_transactions,
-        merge_untracked_nested_changes,
+        BackingDb, BlockContext, CapturedState, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor,
+        ExecutedNested, ExecutionLifecycle, ExecutionPhase, ForkDb, ForkInfo, ForkPosition,
+        FoundryDatabase, FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork,
+        FoundryExecutionHooks, FoundryTxConversion, LocalDb, PersistentWrite, PreparedTx, SpecFor,
+        StoredExt, TransactionRequestFor, TxFor, TxResultFor, TypesFor, block_txs, evm_env,
+        full_transactions, merge_untracked_nested_changes, set_block_hash,
     },
     fork::{BlockEnv, CreateFork, Fork as RemoteFork, ForkId, ForkResult, MultiFork},
     opts::{EvmOpts, ExecutionSpecContext},
@@ -54,19 +54,18 @@ use evm2::{
     EvmFeatures, Inspector,
     bytecode::Bytecode,
     evm::{
-        AccountInfo, Cache, DbResult, DynDatabase, EmptyDB, InMemoryDB, PendingState, State,
-        StateSnapshot,
+        AccountInfo, Cache, DbResult, DynDatabase, InMemoryDB, PendingState, State,
         bal::{Bal, BlockAccessIndex},
     },
 };
 use eyre::WrapErr;
-use foundry_common::{SYSTEM_TRANSACTION_TYPE, is_known_system_sender};
-use foundry_evm_networks::NetworkConfigs;
+use foundry_common::{SYSTEM_TRANSACTION_TYPE, is_known_system_transaction};
+use foundry_evm_networks::{NetworkConfigs, hyperevm};
 pub use foundry_fork_db::{
     AccountFetchPolicy, BlockchainDb, ForkBlock, ForkBlockEnv, SharedBackend,
     cache::BlockchainDbMeta,
 };
-use std::{collections::BTreeMap, mem, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, mem, ops::RangeInclusive, sync::Arc, time::Instant};
 
 mod diagnostic;
 pub use diagnostic::RevertDiagnostic;
@@ -202,7 +201,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         );
 
         let track = fork.evm_opts.networks.is_monad();
-        let mut backend = Self::with_fork_manager(forks, EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(forks, LocalDb::default(), env);
         let id = backend.insert_prepared_fork(fork.url, resolved, env, track)?;
         let mut evm = backend.lifecycle.create_evm();
         backend.lifecycle.select_fork(&mut evm, Some(id), ExecutionPhase::Boundary)?;
@@ -220,7 +219,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         env: EvmEnvFor<FEN>,
     ) -> eyre::Result<Self> {
         trace!(target: "backend", forking_mode=?fork.is_some(), "creating executor backend");
-        let mut backend = Self::with_fork_manager(forks, EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(forks, LocalDb::default(), env);
         if let Some(fork) = fork {
             let track = fork.evm_opts.networks.is_monad();
             let id = backend.insert_fork(fork, Some(env), track)?;
@@ -276,7 +275,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Network state can depend on the hardfork, such as Tempo's genesis, so a test contract pinned
     /// to another hardfork needs its own seed.
     pub fn clone_empty_with_env(&self, env: EvmEnvFor<FEN>) -> Self {
-        let mut backend = Self::with_fork_manager(self.forks.clone(), EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(self.forks.clone(), LocalDb::default(), env);
         backend.set_networks(self.networks);
         backend
     }
@@ -370,11 +369,19 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         &mut self.lifecycle.active_mut().env
     }
 
-    /// Sets the spec of the active context, keeping Foundry's execution policy.
+    /// Sets the spec of the active context, keeping Foundry's execution policy. An active fork gets
+    /// the state its network gives the spec, such as the zone contracts of a later Tempo hardfork.
     pub fn set_spec_id(&mut self, spec: impl Into<SpecFor<FEN>>) -> &mut Self {
-        let env = self.evm_env();
-        *self.evm_env_mut() = self.lifecycle.factory().env_with_spec(env, spec.into());
+        let env = self.lifecycle.factory().env_with_spec(self.evm_env(), spec.into());
+        self.lifecycle.set_context_env(self.lifecycle.forks().active(), env);
         self
+    }
+
+    /// Reapplies the state the active fork's network gives its spec, such as after replacing
+    /// accounts with the ones the remote holds.
+    pub fn upgrade_fork(&mut self) {
+        let active = self.lifecycle.forks().active();
+        self.lifecycle.upgrade_fork(active);
     }
 
     // ---- Executions ----
@@ -391,6 +398,12 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     pub fn park(&mut self, evm: FoundryEvmFor<'_, FEN>) {
         self.lifecycle.park(evm);
         self.bal = None;
+    }
+
+    /// Gives the active context its own copy of each contract's code, see
+    /// [`ExecutionLifecycle::unshare_code`].
+    pub fn unshare_code(&mut self) {
+        self.lifecycle.unshare_code();
     }
 
     /// Removes `address` from the running transaction's base warmth, see
@@ -411,6 +424,12 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         warmth: Vec<(Option<U256>, AddressMap<HashSet<U256>>)>,
     ) {
         self.lifecycle.restore_persistent_warmth(warmth);
+    }
+
+    /// Adds what the transaction around an isolated call loaded before the call, see
+    /// [`ExecutionLifecycle::record_loaded`].
+    pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
+        self.lifecycle.record_loaded(loaded);
     }
 
     /// Executes `tx` over the active context with `inspector` and accepts its state.
@@ -470,6 +489,34 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Returns a block hash of the active context.
     pub fn block_hash(&self, number: U256) -> DbResult<B256> {
         self.lifecycle.accepted_db().get_block_hash(&number)
+    }
+
+    /// Returns whether the active context's accepted state has the values that every account and
+    /// storage slot in `loaded`, a transaction's detached state, had when the transaction started.
+    ///
+    /// Ignores changed nonces that make no difference to a transaction that creates no contracts,
+    /// since every isolated call increments the nonce of its caller.
+    ///
+    /// Returns `false` if a value cannot be read.
+    pub fn has_original_values(&self, loaded: &PendingState) -> bool {
+        // Not the nonces of an empty account or one that can run out of them.
+        const ORDINARY_NONCES: RangeInclusive<u64> = 1..=u64::MAX / 2;
+
+        let mut db = self.lifecycle.accepted_db();
+        loaded.account_changes().all(|account| {
+            let Ok(mut info) = db.get_account(&account.address) else { return false };
+            if let (Some(info), Some(original)) = (&mut info, account.original)
+                && ORDINARY_NONCES.contains(&info.nonce)
+                && ORDINARY_NONCES.contains(&original.nonce)
+            {
+                info.nonce = original.nonce;
+            }
+            info.as_ref() == account.original
+                && account.storage.slots.iter().all(|(slot, loaded)| {
+                    db.get_storage(&account.address, slot)
+                        .is_ok_and(|value| value == loaded.value.original)
+                })
+        })
     }
 
     /// Inserts account info into the active context's accepted state.
@@ -649,6 +696,26 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         Some(self.active_fork_info()?.url.clone())
     }
 
+    /// Reads a HyperEVM read precompile from the endpoint of the active fork, which answers from
+    /// its latest HyperCore state whatever block the fork is at.
+    ///
+    /// Returns `None` without an active fork, and `Ok(None)` if the precompile rejects `input`.
+    /// Outputs are kept for as long as the fork runs, see [`SharedBackend::remote_call`].
+    pub fn hyperevm_read_precompile(
+        &self,
+        address: Address,
+        input: Bytes,
+    ) -> Option<eyre::Result<Option<Bytes>>> {
+        let id = self.active_fork_id()?;
+        Some(self.shared_backend(id).and_then(
+            |backend| match backend.remote_call(address, input)? {
+                Ok(output) => Ok(Some(output)),
+                Err(err) if hyperevm::is_rejected_read(err.code, &err.message) => Ok(None),
+                Err(err) => Err(eyre::eyre!("{err}")),
+            },
+        ))
+    }
+
     /// Returns the configuration the active fork was created with.
     pub fn active_fork_options(&self) -> Option<CreateFork> {
         self.forks.get_fork_options(self.active_fork_info()?.id.clone()).ok()?
@@ -764,11 +831,10 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             return Ok(());
         }
         let running = evm_env(evm);
-        let factory = self.lifecycle.factory().clone();
-        let context = self.lifecycle.forks_mut().context_mut(Some(id)).expect("fork exists");
-        let mut env = factory.env_with_spec(context.env, running.spec);
+        let context = self.lifecycle.forks().context(Some(id)).expect("fork exists");
+        let mut env = self.lifecycle.factory().env_with_spec(context.env, running.spec);
         env.set_feature(EvmFeatures::FEE_CHARGE, running.version.feature(EvmFeatures::FEE_CHARGE));
-        context.env = env;
+        self.lifecycle.set_context_env(Some(id), env);
         self.lifecycle.select_fork(evm, Some(id), phase)
     }
 
@@ -793,7 +859,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         } else {
             None
         };
-        let db = ForkDb::new(backend, remote.context().source_chain_id);
+        let db = ForkDb::new(backend, remote.context().source_chain_id, remote.hardfork());
         self.roll_lifecycle_fork(evm, id, db, env, None, phase)?;
         let block = Some(remote.number());
         self.set_fork_info(
@@ -920,7 +986,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             source_chain_id,
             self.networks,
         );
-        apply_chain_specific_tx_replay_env_changes_for_chain(&mut env, source_chain_id);
+        self.replay_env(&mut env, source_chain_id);
         env.initial_call_depth = depth - TypesFor::<FEN>::tx_call_depth_offset(&tx);
 
         // Networks with block-position state only replay the transaction that immediately follows
@@ -1141,7 +1207,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
 
     /// Sets the hash of block `number` in the running context.
     pub fn set_blockhash(&self, number: U256, hash: B256, evm: &mut FoundryEvmFor<'_, FEN>) {
-        evm.state_mut().overlay_db_mut().insert_block_hash(&number, &hash);
+        set_block_hash(evm.state_mut(), number, hash);
     }
 
     /// Refetches `field` of `address` from the active fork's remote, after an out-of-band RPC
@@ -1248,7 +1314,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
 
     // ---- Snapshots ----
 
-    /// Captures the running context and every fork, and returns the snapshot ID.
+    /// Captures the running context and returns the snapshot ID.
     pub fn snapshot_state(&mut self, evm: &mut FoundryEvmFor<'_, FEN>) -> U256 {
         let id = self.lifecycle.snapshot(evm);
         trace!(target: "backend", "Created new snapshot {}", id);
@@ -1266,7 +1332,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         evm: &mut FoundryEvmFor<'_, FEN>,
         action: RevertStateSnapshotAction,
         phase: ExecutionPhase,
-    ) -> Option<StateSnapshot> {
+    ) -> Option<CapturedState> {
         trace!(?id, "revert snapshot");
         if !self.lifecycle.has_snapshot(id) {
             warn!(target: "backend", "No snapshot to revert for {}", id);
@@ -1327,7 +1393,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         let ForkResult { id, backend, fork: remote } = resolved;
         let cursor =
             if track { Some(self.block_end_cursor(&backend, &remote, &env)?) } else { None };
-        let db = ForkDb::new(backend, remote.context().source_chain_id);
+        let db = ForkDb::new(backend, remote.context().source_chain_id, remote.hardfork());
         let info = ForkInfo {
             id,
             url,
@@ -1420,6 +1486,20 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         self.lifecycle.factory().env_with_spec(env, spec)
     }
 
+    /// Adapts `env` to replay mined transactions of the chain `source_chain_id` as the chain ran
+    /// them.
+    ///
+    /// Under EIP-8037 the EIP-7825 cap divides a transaction's gas into regular gas and the state
+    /// gas reservoir instead of limiting it, so the replay keeps the network's cap even where
+    /// Foundry lifts it.
+    fn replay_env(&self, env: &mut EvmEnvFor<FEN>, source_chain_id: ChainId) {
+        if env.version.feature(EvmFeatures::EIP8037) {
+            env.version.tx_gas_limit_cap =
+                self.lifecycle.factory().version(env.spec, source_chain_id).tx_gas_limit_cap;
+        }
+        apply_chain_specific_tx_replay_env_changes_for_chain(env, source_chain_id);
+    }
+
     fn fork_source_chain_id(&self, id: LocalForkId) -> eyre::Result<ChainId> {
         self.lifecycle
             .forks()
@@ -1510,7 +1590,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             .roll_fork_exact_with_bal(info.id.clone(), target.fork_block, target.mined)?;
         let source_chain_id = remote.context().source_chain_id;
         let env = self.fork_env(&options.evm_opts, &remote, &target.block, spec);
-        let db = ForkDb::new(backend, source_chain_id);
+        let db = ForkDb::new(backend, source_chain_id, remote.hardfork());
         let mut cursor = None;
         let replayed = target.mined && target.index.is_some_and(|index| index > 0);
         let cache = if target.mined {
@@ -1554,13 +1634,13 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         source_chain_id: ChainId,
     ) -> eyre::Result<Cache> {
         let transactions = full_transactions(block)?;
-        apply_chain_specific_tx_replay_env_changes_for_chain(&mut env, source_chain_id);
+        self.replay_env(&mut env, source_chain_id);
 
         let now = Instant::now();
         let mut evm = self.lifecycle.factory().create_evm(db.clone_backing(), env);
         for (position, rpc_tx) in transactions[..index].iter().enumerate() {
             let is_system =
-                is_known_system_sender(rpc_tx.from()) || rpc_tx.ty() == SYSTEM_TRANSACTION_TYPE;
+                is_known_system_transaction(rpc_tx) || rpc_tx.ty() == SYSTEM_TRANSACTION_TYPE;
             let tx = match TypesFor::<FEN>::tx_from_any_rpc(rpc_tx) {
                 Ok(tx) => tx,
                 // Deposits of networks without deposit support, and system envelopes without a

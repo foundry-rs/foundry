@@ -2,7 +2,7 @@
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip4844::{BLOB_TX_MIN_BLOB_GASPRICE, fake_exponential};
-use alloy_primitives::{U256, map::AddressMap};
+use alloy_primitives::{Address, U256, map::AddressMap};
 use evm2::{Evm, EvmFeatures, EvmTypes, EvmTypesHost, Version, env::BlockEnv, evm::AccountInfo};
 use std::fmt::Debug;
 
@@ -90,6 +90,21 @@ pub const FOUNDRY_POLICY_FEATURES: EvmFeatures = {
     features
 };
 
+/// Largest transaction gas limit under a spec without the EIP-7825 cap while Foundry enforces caps.
+///
+/// `u64::MAX` is both the default of such specs and how Foundry lifts the cap. The separate value
+/// tells an enforced cap from a lifted one when the spec changes to one that has the cap.
+pub const UNCAPPED_TX_GAS_LIMIT: u64 = u64::MAX - 1;
+
+/// Returns the EIP-7825 cap to enforce for `default`, a network's default version for a spec.
+pub const fn enforced_tx_gas_limit_cap(default: &Version) -> u64 {
+    if default.tx_gas_limit_cap == u64::MAX {
+        UNCAPPED_TX_GAS_LIMIT
+    } else {
+        default.tx_gas_limit_cap
+    }
+}
+
 /// Returns `next` with Foundry's execution policy carried over from `current`.
 ///
 /// `current_default` is the network's default version for the current spec. A policy feature or
@@ -111,19 +126,16 @@ pub fn carry_execution_policy(
             }
         )*};
     }
-    carry_overridden!(
-        tx_gas_limit_cap,
-        tx_total_gas_cap,
-        memory_limit,
-        max_code_size,
-        max_initcode_size
-    );
     // Every spec defaults the EIP-8037 total cap to `2^32 - 1`, so a disabled one always differs.
-    // Foundry disables the EIP-7825 cap with `u64::MAX`, which is also the default of specs
-    // before the cap, so a disabled cap survives moving to a spec that has one.
-    if current.tx_gas_limit_cap == u64::MAX {
-        next.tx_gas_limit_cap = u64::MAX;
-    }
+    carry_overridden!(tx_total_gas_cap, memory_limit, max_code_size, max_initcode_size);
+    // Foundry lifts the EIP-7825 cap with `u64::MAX`, which is never an enforced cap, so a lifted
+    // cap survives the spec change while an enforced one follows the new spec.
+    next.tx_gas_limit_cap =
+        if current.tx_gas_limit_cap == enforced_tx_gas_limit_cap(current_default) {
+            enforced_tx_gas_limit_cap(&next)
+        } else {
+            current.tx_gas_limit_cap
+        };
     next
 }
 
@@ -158,6 +170,21 @@ pub trait FoundryExecutionHooks: EvmTypes {
     fn tx_call_depth_offset(_tx: &Self::Tx) -> u16 {
         0
     }
+
+    /// Passes the storage accesses native precompiles made since the previous call to `on_access`,
+    /// in order. Such precompiles, like Tempo's TIP-20 tokens, skip `SLOAD` and `SSTORE`.
+    fn track_precompile_storage_accesses(
+        _evm: &Evm<'_, Self>,
+        _on_access: impl FnMut(PrecompileStorageAccess),
+    ) {
+    }
+}
+
+/// A read or write of storage `slot` of account `address` by a native precompile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrecompileStorageAccess {
+    Read { address: Address, slot: U256 },
+    Write { address: Address, slot: U256 },
 }
 
 /// Per-EVM network state, such as OP L1 block info or Monad's reserve-balance context.
@@ -302,6 +329,13 @@ pub trait FoundryTxResultExt: Clone + Debug + Default + 'static {
     ///
     /// Other transactions, including EIP-8130 simulations, return `None`.
     fn eip8130_committed_phases(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the L1 data fee the transaction paid, which is zero for deposits.
+    ///
+    /// Networks without an L1 data fee return `None`.
+    fn l1_fee(&self) -> Option<U256> {
         None
     }
 }

@@ -1,6 +1,5 @@
-use super::assert_symbolic;
-use crate::skip_unless_z3;
-use foundry_test_utils::{forgetest_init, str};
+use super::{assert_symbolic, json_test_result, symbolic_test, symbolic_test_json};
+use foundry_test_utils::forgetest_init;
 
 // ---------------------------------------------------------------------------
 // MakerDAO MiniVat — linear smoke version.
@@ -13,7 +12,8 @@ use foundry_test_utils::{forgetest_init, str};
 // the canonical Fundamental Equation of DAI variant lives below.
 #[forgetest_init]
 fn minivat_linear_smoke_parity(prj: _, cmd: _) {
-    skip_unless_z3!("minivat_linear_smoke_parity");
+    // A concrete fuzz fallback must not satisfy this symbolic parity test.
+    prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
         "MiniVatLinear.t.sol",
@@ -46,6 +46,7 @@ contract MiniVatLinear is Test {
     function setUp() public {
         vat = new MiniVat();
         targetContract(address(vat));
+        targetSender(address(this));
     }
 
     /// forge-config: default.symbolic.invariant_depth = 2
@@ -57,14 +58,14 @@ contract MiniVatLinear is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "invariant_debtEqualsUrn"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/MiniVatLinear.t.sol:MiniVatLinear
-[PASS] invariant_debtEqualsUrn() ([METRICS])
-...
-"#]]);
+    let output = cmd
+        .args(symbolic_test_json("invariant_debtEqualsUrn"))
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_debtEqualsUrn()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
 }
 
 // ---------------------------------------------------------------------------
@@ -83,8 +84,6 @@ Ran 1 test for test/MiniVatLinear.t.sol:MiniVatLinear
 #[forgetest_init]
 #[ignore = "engine gap: nonlinear bv-mul (Art * rate, symbolic*symbolic) returns solver unknown"]
 fn minivat_fundamental_equation_parity(prj: _, cmd: _) {
-    skip_unless_z3!("minivat_fundamental_equation_parity");
-
     prj.add_test(
         "MiniVatFundamental.t.sol",
         r#"
@@ -132,5 +131,5 @@ contract MiniVatFundamental is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "invariant_dai"])).failure();
+    assert_symbolic(cmd.args(symbolic_test("invariant_dai"))).failure();
 }

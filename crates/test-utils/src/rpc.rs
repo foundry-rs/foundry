@@ -213,6 +213,17 @@ pub fn next_etherscan_api_key() -> String {
     key
 }
 
+/// Returns the Blockscout API key from `BLOCKSCOUT_API_KEY`.
+///
+/// Public Blockscout explorer hosts such as `eth.blockscout.com` answer scripted requests with a
+/// bot protection challenge, so tests use the keyed API at `https://api.blockscout.com`.
+pub fn blockscout_api_key() -> String {
+    env::var("BLOCKSCOUT_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+        .expect("BLOCKSCOUT_API_KEY must be set to a key from https://dev.blockscout.com")
+}
+
 fn next_url(is_ws: bool, chain: NamedChain) -> String {
     let url = next_url_inner(is_ws, chain);
     test_debug!("next_url(is_ws={is_ws}, chain={chain:?}) = {}", debug_url(&url));
@@ -367,6 +378,22 @@ pub async fn spawn_rpc_proxy_rejecting_method_when_enabled(
         -32004,
         "method is not allowed",
     )
+    .await;
+    (proxy, enabled)
+}
+
+/// Spawns an RPC proxy that answers `method` with a plain HTTP 502, as an unreachable gateway
+/// does, while the returned switch is enabled.
+pub async fn spawn_rpc_proxy_failing_method_when_enabled(
+    endpoint: String,
+    method: &'static str,
+) -> (String, Arc<AtomicBool>) {
+    let enabled = Arc::new(AtomicBool::new(false));
+    let fails = enabled.clone();
+    let proxy = spawn_rpc_proxy_failing_requests(endpoint, true, move |request| {
+        fails.load(Ordering::SeqCst)
+            && request.get("method").and_then(Value::as_str) == Some(method)
+    })
     .await;
     (proxy, enabled)
 }
@@ -783,33 +810,66 @@ pub async fn spawn_rpc_proxy_blocking_first_submission(
 /// Spawns an RPC proxy that answers every account read of `account` with a JSON-RPC error and
 /// forwards all other requests.
 pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address) -> String {
+    spawn_rpc_proxy_failing_requests(endpoint, false, move |request| {
+        reads_account(request, account)
+    })
+    .await
+}
+
+/// Spawns an RPC proxy that answers every account read of `account` with a plain HTTP 502, as an
+/// unreachable gateway does, while the returned switch is enabled, and forwards all other
+/// requests.
+pub async fn spawn_rpc_proxy_unreachable_account(
+    endpoint: String,
+    account: Address,
+) -> (String, Arc<AtomicBool>) {
+    let enabled = Arc::new(AtomicBool::new(false));
+    let fails = enabled.clone();
+    let proxy = spawn_rpc_proxy_failing_requests(endpoint, true, move |request| {
+        fails.load(Ordering::SeqCst) && reads_account(request, account)
+    })
+    .await;
+    (proxy, enabled)
+}
+
+/// Whether `request` reads the account state of `account`.
+fn reads_account(request: &Value, account: Address) -> bool {
+    matches!(
+        request.get("method").and_then(Value::as_str),
+        Some("eth_getAccountInfo" | "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode")
+    ) && request
+        .pointer("/params/0")
+        .and_then(Value::as_str)
+        .and_then(|address| address.parse::<Address>().ok())
+        == Some(account)
+}
+
+/// Spawns an RPC proxy that fails the requests matched by `fails`, with a plain HTTP 502 if
+/// `bad_gateway` is set and a JSON-RPC error otherwise, and forwards all other requests.
+async fn spawn_rpc_proxy_failing_requests(
+    endpoint: String,
+    bad_gateway: bool,
+    fails: impl Fn(&Value) -> bool + Clone + Send + Sync + 'static,
+) -> String {
     let client = reqwest::Client::new();
     let router = Router::new().route(
         "/",
         post(move |Json(request): Json<Value>| {
             let client = client.clone();
             let endpoint = endpoint.clone();
+            let fails = fails.clone();
             async move {
-                let reads_account = matches!(
-                    request.get("method").and_then(Value::as_str),
-                    Some(
-                        "eth_getAccountInfo"
-                            | "eth_getBalance"
-                            | "eth_getTransactionCount"
-                            | "eth_getCode"
-                    )
-                ) && request
-                    .pointer("/params/0")
-                    .and_then(Value::as_str)
-                    .and_then(|address| address.parse::<Address>().ok())
-                    == Some(account);
-                if reads_account {
+                if fails(&request) {
+                    if bad_gateway {
+                        return (StatusCode::BAD_GATEWAY, "bad gateway").into_response();
+                    }
                     let id = request.get("id").cloned().unwrap_or(Value::Null);
                     return Json(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": { "code": -32000, "message": "account unavailable" },
-                    }));
+                    }))
+                    .into_response();
                 }
                 let response = client
                     .post(endpoint)
@@ -820,7 +880,7 @@ pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address)
                     .json::<Value>()
                     .await
                     .unwrap();
-                Json(response)
+                Json(response).into_response()
             }
         }),
     );

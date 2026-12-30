@@ -103,6 +103,37 @@ impl Printer {
         last_line.trim().is_empty()
     }
 
+    /// Returns whether a hardbreak that is still buffered started the current line. Unlike a line
+    /// break inside verbatim-printed source, a hardbreak indents the line.
+    pub fn is_bol_after_hardbreak(&self) -> bool {
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                token if token.is_hardbreak() => return true,
+                Token::String(s) if s.contains('\n') || !s.trim().is_empty() => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Returns whether a line break inside verbatim-printed source started the current line, which
+    /// then has no indent unless the source indent is printed as well.
+    pub fn is_bol_after_verbatim_break(&self) -> bool {
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                Token::String(s) => match s.rfind('\n') {
+                    Some(pos) => return s[pos + 1..].trim().is_empty(),
+                    None if !s.trim().is_empty() => return false,
+                    None => {}
+                },
+                Token::Break(_) => return false,
+                _ => {}
+            }
+        }
+        // A printed line break defers the indent of the next line, unlike a verbatim one.
+        self.out.ends_with('\n') && self.pending_indentation == 0
+    }
+
     /// Removes a trailing space from the last word, skipping box boundaries, so that a line
     /// break printed next does not leave trailing whitespace.
     pub fn trim_trailing_space(&mut self) {
@@ -123,7 +154,6 @@ impl Printer {
     fn token_has_non_whitespace_content(token: &Token) -> bool {
         match token {
             Token::String(s) => !s.trim().is_empty(),
-            Token::Break(BreakToken { pre_break: Some(s), .. }) => !s.trim().is_empty(),
             _ => false,
         }
     }

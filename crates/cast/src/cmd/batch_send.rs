@@ -8,12 +8,11 @@ use crate::{
     cmd::{
         auth::{confirm_and_build, confirm_and_build_with_tempo_wallet},
         send::{
-            SendOptions, cast_send, cast_send_with_configurable_account,
-            cast_send_with_tempo_wallet,
+            SendOptions, cast_send, cast_send_with_account_signer, cast_send_with_tempo_wallet,
         },
     },
     tempo,
-    tx::{self, CastTxBuilder, InitState, InputState, SendTxOpts, apply_poll_interval},
+    tx::{self, CastTxBuilder, InputState, SendTxOpts, apply_poll_interval},
 };
 use alloy_network::EthereumWallet;
 use alloy_provider::{Provider, ProviderBuilder as AlloyProviderBuilder};
@@ -23,6 +22,8 @@ use foundry_cli::{
     opts::TransactionOpts,
     utils::{self, resolve_lane},
 };
+use foundry_common::tempo::TempoAccountSigner;
+use foundry_config::Config;
 use tempo_alloy::TempoNetwork;
 
 /// CLI arguments for `cast batch-send`.
@@ -83,11 +84,11 @@ impl BatchSendArgs {
         let (mut signer, tempo_access_key) =
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &send_tx.eth.wallet, chain.id())
                 .await?;
-        let configurable_account = if unlocked || tempo_access_key.is_some() {
-            tempo::ensure_no_configurable_account(&tx.tempo, "--unlocked or a Tempo access key")?;
+        let account_signer = if unlocked || tempo_access_key.is_some() {
+            tempo::ensure_no_account_signer(&tx.tempo, "--unlocked or a Tempo access key")?;
             None
         } else {
-            tempo::resolve_configurable_account::<TempoNetwork>(
+            tempo::resolve_account_signer::<TempoNetwork>(
                 &tx.tempo,
                 &config,
                 &send_tx.eth.wallet,
@@ -96,21 +97,10 @@ impl BatchSendArgs {
             .await?
         };
 
-        // An access-key send keeps the account's first unscoped key, which an unlocked send
-        // requires. Without one, wallet preparation selects a key from the encoded calls.
-        if let Some(access_key) = &tempo_access_key {
-            if unlocked {
-                tx.tempo.key_id = Some(access_key.key_id()?);
-            } else if tx.tempo.key_id.is_none() {
-                tx.tempo.key_id = access_key.key_id().ok();
-            }
-        }
+        tempo::set_access_key_id(&mut tx.tempo, tempo_access_key.as_ref(), unlocked)?;
 
-        let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;
-        let mut builder = with_batch_calls(&calls, builder, &provider).await?;
-        if let Some(account) = &configurable_account {
-            account.prepare_request::<TempoNetwork>(builder.tx_mut());
-        }
+        let builder =
+            batch_tx_builder(&calls, &provider, tx, &config, account_signer.as_ref()).await?;
         tempo::print_expires(expires_at)?;
 
         let send_opts = SendOptions::new(&send_tx, &config).resolving_fee_token(true, &config);
@@ -128,13 +118,13 @@ impl BatchSendArgs {
                 return Ok(());
             };
             cast_send_with_tempo_wallet(&provider, tx_request, &prepared, &send_opts).await?;
-        } else if let Some(account) = &configurable_account {
+        } else if let Some(account) = &account_signer {
             let Some(tx_request) =
                 confirm_and_build(builder, account.sender(), force, lane, false).await?
             else {
                 return Ok(());
             };
-            cast_send_with_configurable_account(&provider, tx_request, account, &send_opts).await?;
+            cast_send_with_account_signer(&provider, tx_request, account, &send_opts).await?;
         } else {
             let (signer, _) = tx::resolve_send_signer(signer, &send_tx.eth).await?;
             let Some(tx_request) = confirm_and_build(builder, &signer, force, lane, false).await?
@@ -151,19 +141,22 @@ impl BatchSendArgs {
     }
 }
 
-/// Parses the `--call` specs, resolves them against the builder's chain and sets them as the
-/// batch calls of the transaction.
-pub(super) async fn with_batch_calls<P: Provider<TempoNetwork>>(
+/// Creates the batch transaction builder: parses the `--call` specs, resolves them against the
+/// chain, sets them as the batch calls and prepares the request for `account_signer`.
+pub(super) async fn batch_tx_builder<P: Provider<TempoNetwork> + Clone>(
     calls: &[String],
-    mut builder: CastTxBuilder<TempoNetwork, P, InitState>,
-    provider: &impl Provider<TempoNetwork>,
+    provider: P,
+    tx: TransactionOpts,
+    config: &Config,
+    account_signer: Option<&TempoAccountSigner>,
 ) -> Result<CastTxBuilder<TempoNetwork, P, InputState>> {
+    let mut builder = CastTxBuilder::new(provider.clone(), tx, config).await?;
     let specs = calls.iter().map(|s| CallSpec::parse(s)).collect::<Result<Vec<_>>>()?;
     let (etherscan_api_key, etherscan_api_url) = builder.etherscan_api();
     let mut tempo_calls = Vec::with_capacity(specs.len());
     for (i, spec) in specs.iter().enumerate() {
         tempo_calls.push(
-            spec.resolve(i, builder.chain(), provider, etherscan_api_key, etherscan_api_url)
+            spec.resolve(i, builder.chain(), &provider, etherscan_api_key, etherscan_api_url)
                 .await?,
         );
     }
@@ -172,9 +165,13 @@ pub(super) async fn with_batch_calls<P: Provider<TempoNetwork>>(
 
     // The builder requires a `to`; `build_aa` uses the calls instead, so point it at the first
     // call's target.
-    builder
+    let mut builder = builder
         .with_to(specs.first().map(|spec| spec.to.into()))
         .await?
         .with_code_sig_and_args(None, None, vec![])
-        .await
+        .await?;
+    if let Some(account) = account_signer {
+        account.prepare_request::<TempoNetwork>(builder.tx_mut());
+    }
+    Ok(builder)
 }

@@ -1,6 +1,6 @@
 //! CLI tests for `cast keychain` subcommands.
 
-use crate::PRECOMPUTED_VADDR_SALT_FOR_ADDR1;
+use crate::{EIP7702_PROMPT, PRECOMPUTED_VADDR_SALT_FOR_ADDR1};
 use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
 use alloy_eips::{Decodable2718, Encodable2718};
 use alloy_primitives::{Address, B256, U256, hex};
@@ -56,8 +56,8 @@ pub(crate) fn signed_eip7702_authorization() -> String {
 }
 
 fn write_accounts_store(tempo_home: &Path, chain_id: u64) {
-    let wallet = tempo_home.join("wallet");
-    fs::create_dir_all(&wallet).expect("create Tempo wallet dir");
+    let wallet = tempo_home.join("foundry");
+    fs::create_dir_all(&wallet).expect("create Foundry Tempo store dir");
     let store = serde_json::json!({
         "tempo-cli.store": {
             "state": {
@@ -261,7 +261,7 @@ fn create_session_with_scope(
 }
 
 fn assert_accounts_store_key_retired(tempo_home: &Path, context: &str) {
-    let store_file = tempo_home.join("wallet/store.json");
+    let store_file = tempo_home.join("foundry/store.json");
     let contents = fs::read_to_string(&store_file).expect("store.json exists");
     let store: serde_json::Value = serde_json::from_str(&contents).expect("valid store.json");
     let keys =
@@ -270,11 +270,11 @@ fn assert_accounts_store_key_retired(tempo_home: &Path, context: &str) {
         keys.iter().all(|key| key.get("privateKey").is_none()),
         "{context} managed key must not retain private key material:\n{contents}"
     );
-    assert!(!tempo_home.join("wallet/sessions.toml").exists());
+    assert!(!tempo_home.join("foundry/sessions.toml").exists());
 }
 
 fn assert_accounts_store_key_signable(tempo_home: &Path, context: &str) {
-    let store_file = tempo_home.join("wallet/store.json");
+    let store_file = tempo_home.join("foundry/store.json");
     let contents = fs::read_to_string(&store_file).expect("store.json exists");
     let store: serde_json::Value = serde_json::from_str(&contents).expect("valid store.json");
     let keys =
@@ -283,7 +283,7 @@ fn assert_accounts_store_key_signable(tempo_home: &Path, context: &str) {
         keys.iter().any(|key| key.get("privateKey").is_some()),
         "{context} managed key should retain private key material:\n{contents}"
     );
-    assert!(!tempo_home.join("wallet/sessions.toml").exists());
+    assert!(!tempo_home.join("foundry/sessions.toml").exists());
 }
 
 fn assert_async_tx_hash(stdout: &str, command: &str) {
@@ -535,177 +535,75 @@ async fn keychain_rejects_remote_sponsor_instead_of_ignoring_it(cmd: _) {
     assert!(stderr.contains("--sponsor-url is not supported by cast keychain"), "{stderr}");
 }
 
-// TODO: remove this check once browser supports T5/T6 KeyAuthorization fields
 #[casttest]
-fn key_authorization_sign_rejects_browser_witness_before_browser_run(cmd: _) {
-    let stderr = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--witness",
-            "0x5353535353535353535353535353535353535353535353535353535353535353",
-            "--browser",
-            "--browser-disable-open",
-        ])
-        .assert_failure()
-        .get_output()
-        .stderr_lossy();
+fn key_authorization_signed_admin_round_trip(cmd: _) {
+    let sign = [
+        "key-authorization",
+        "sign",
+        accounts::ADDR2,
+        "--chain-id",
+        "31337",
+        "--admin",
+        "--private-key",
+        accounts::PK1,
+    ];
+    let signed = cmd.args(sign).assert_success().get_output().stdout_lossy();
+    let signed = signed.trim();
+    assert!(signed.starts_with("0x"));
 
-    assert!(
-        stderr.contains(
-            "browser key authorization signing does not support T5/T6 fields yet: witness, admin, account"
-        ),
-        "unexpected stderr:\n{stderr}"
+    // The signer binds the authorization to its own account, not the authorized key.
+    let root = accounts::ADDR1.to_lowercase();
+    cmd.cast_fuse().args(sign).arg("--json").assert_json_stdout(
+        json!({
+            "signed_key_authorization": signed,
+            "signature_hash": "0xf9240b1b25e75cf9a56824e55dc3c7c8a13913786d4c28d4b1bee408ba79f9a4",
+            "rlp_length": 121,
+            "signer": root,
+            "authorized_key_type": "secp256k1",
+            "signature_type": "secp256k1",
+            "witness": null,
+            "is_admin": true,
+            "account": root,
+        })
+        .to_string(),
     );
-    assert!(
-        !stderr.contains("Waiting for browser wallet connection"),
-        "browser flow should not start before rejecting --browser --witness:\n{stderr}"
+
+    let inspect = ["key-authorization", "inspect", signed];
+    cmd.cast_fuse().args(inspect).arg("--json").assert_json_stdout(
+        json!({
+            "signed": true,
+            "signer": root,
+            "chain_id": 31337,
+            "key_address": accounts::ADDR2.to_lowercase(),
+            "key_type": "secp256k1",
+            "is_admin": true,
+            "account": root,
+            "expiry": null,
+            "witness": null,
+            "enforce_limits": false,
+            "scoped_calls": false,
+        })
+        .to_string(),
     );
-}
 
-// Offline: signing an admin key authorization round-trips `is_admin`/`account` into the JSON.
-#[casttest]
-fn key_authorization_sign_admin_emits_admin_json(cmd: _) {
-    // `sign --admin` derives the bound account from the signer (it has no auth-level --account),
-    // so signing with PK1 binds the authorization to ADDR1.
-    let output = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--private-key",
-            accounts::PK1,
-            "--json",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    let parsed: serde_json::Value = parse_json(output.trim())
-        .expect("cast key-authorization sign --admin --json should emit valid JSON");
-    assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
-    // The bound account equals the signer (ADDR1), not the authorized key (ADDR2).
-    assert_eq!(
-        parsed["account"].as_str().map(str::to_lowercase),
-        Some(accounts::ADDR1.to_lowercase()),
-        "got: {output}"
-    );
-    assert!(
-        parsed["signed_key_authorization"].as_str().is_some_and(|s| s.starts_with("0x")),
-        "got: {output}"
-    );
-}
-
-// Offline: `--admin` without `--account` is rejected before any signing happens.
-#[casttest]
-fn key_authorization_encode_admin_requires_account(cmd: _) {
-    let stderr = cmd
-        .args(["key-authorization", "encode", accounts::ADDR2, "--chain-id", "31337", "--admin"])
-        .assert_failure()
-        .get_output()
-        .stderr_lossy();
-
-    assert!(stderr.contains("--admin requires --account"), "unexpected stderr:\n{stderr}");
-}
-
-// Offline: an admin key authorization cannot carry an expiry.
-#[casttest]
-fn key_authorization_encode_admin_rejects_expiry(cmd: _) {
-    let stderr = cmd
-        .args([
-            "key-authorization",
-            "encode",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--account",
+    cmd.cast_fuse().args(inspect).args(["--account", accounts::ADDR2]).assert_failure().stderr_eq(
+        format!(
+            "Error: key authorization is bound to account {} but {} was expected\n",
             accounts::ADDR1,
-            "--expiry",
-            "1782647677",
-        ])
-        .assert_failure()
-        .get_output()
-        .stderr_lossy();
-
-    assert!(stderr.contains("--expiry"), "unexpected stderr:\n{stderr}");
-}
-
-// Offline: `key-authorization inspect` decodes a signed admin authorization and exposes T6 fields.
-#[casttest]
-fn key_authorization_inspect_signed_admin_json(cmd: _) {
-    let signed = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--private-key",
-            accounts::PK1, // root account ADDR1; the bound account is derived from the signer
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let signed = signed.trim().to_string();
-
-    let output = cmd
-        .cast_fuse()
-        .args(["key-authorization", "inspect", &signed, "--json"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    let parsed: serde_json::Value = parse_json(output.trim())
-        .expect("cast key-authorization inspect --json should emit valid JSON");
-    assert_eq!(parsed["signed"], serde_json::Value::Bool(true), "got: {output}");
-    assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
-    assert_eq!(
-        parsed["account"].as_str().map(str::to_lowercase),
-        Some(accounts::ADDR1.to_lowercase()),
-        "got: {output}"
-    );
-    assert_eq!(
-        parsed["signer"].as_str().map(str::to_lowercase),
-        Some(accounts::ADDR1.to_lowercase()),
-        "got: {output}"
+            accounts::ADDR2
+        ),
     );
 }
 
-// Offline: inspecting with a mismatched `--account` rejects a replayed admin authorization.
 #[casttest]
-fn key_authorization_inspect_account_mismatch_rejected(cmd: _) {
-    let signed = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--private-key",
-            accounts::PK1, // bound to ADDR1
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let signed = signed.trim().to_string();
-
-    let stderr = cmd
-        .cast_fuse()
-        .args(["key-authorization", "inspect", &signed, "--account", accounts::ADDR2])
+fn key_authorization_encode_admin_constraints(cmd: _) {
+    let encode = ["key-authorization", "encode", accounts::ADDR2, "--chain-id", "31337", "--admin"];
+    cmd.args(encode).assert_failure().stderr_eq("Error: --admin requires --account\n");
+    cmd.cast_fuse()
+        .args(encode)
+        .args(["--account", accounts::ADDR1, "--expiry", "1782647677"])
         .assert_failure()
-        .get_output()
-        .stderr_lossy();
-
-    assert!(stderr.contains("is bound to account"), "unexpected stderr:\n{stderr}");
+        .stderr_eq("Error: --admin cannot be combined with --expiry\n");
 }
 
 // On-chain (T6): authorize an admin key, then confirm it via `keychain is-admin --json`.
@@ -771,6 +669,136 @@ async fn keychain_authorize_admin_rejected_on_t14(cmd: _) {
         .stderr_eq(str![[r#"
 Error: --admin is not supported on Tempo T14 or later: TIP-1137 retires admin keys; authorize a regular access key without --admin instead
 
+"#]]);
+}
+
+// On-chain (T16): TIP-1209 disables self-grants, so authorizing the sender fails before sending.
+#[casttest]
+async fn keychain_authorize_self_grant_rejected_on_t16(cmd: _) {
+    let (_, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T16.into()))).await;
+    let rpc = handle.http_endpoint();
+
+    cmd.cast_fuse()
+        .args(["keychain", "authorize", accounts::ADDR1, "--private-key", accounts::PK1])
+        .args(["--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: cannot authorize 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 as its own access key: Tempo T16 disables self-grants (TIP-1209); sign as the account directly or authorize a distinct key
+
+"#]]);
+}
+
+// On-chain (T16): a self-grant made before T16 stays readable and revocable, but cannot sign.
+#[casttest]
+async fn keychain_reports_self_grant_unusable_on_t16(cmd: _) {
+    // Anvil's pre-T16 genesis grants each dev account its own address as an access key.
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = handle.http_endpoint();
+    let check = ["keychain", "check", accounts::ADDR1, accounts::ADDR1, "--rpc-url"];
+    cmd.cast_fuse().args(check).args([&rpc, "--json"]).assert_json_stdout(str![[r#"
+{
+  "success": true,
+  "data": {
+    "provisioned": true,
+    "is_revoked": false,
+    "unusable_self_grant": false,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
+"#]]);
+
+    let state = api.serialized_state(false).await.unwrap();
+    let (_, handle) = anvil::spawn(
+        NodeConfig::test_tempo()
+            .with_hardfork(Some(TempoHardfork::T16.into()))
+            .with_init_state(Some(state)),
+    )
+    .await;
+    let rpc = handle.http_endpoint();
+    let tempo_home = tempfile::tempdir().unwrap();
+
+    cmd.cast_fuse().args(check).arg(&rpc).assert_success().stdout_eq(str![[r#"
+Wallet:         0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Key:            0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Status:         ✗ unusable: Tempo T16 disables self-grants (TIP-1209); it can still be revoked
+Signature Type: secp256k1
+Key ID:         0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Expiry:         never
+Spending Limits: none
+
+"#]]);
+    cmd.cast_fuse().args(check).args([&rpc, "--json"]).assert_json_stdout(str![[r#"
+{
+  "success": true,
+  "data": {
+    "provisioned": true,
+    "is_revoked": false,
+    "unusable_self_grant": true,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
+"#]]);
+    let inspect = ["keychain", "inspect", accounts::ADDR1, "--root-account", accounts::ADDR1];
+    cmd.cast_fuse().args(inspect).args(["--rpc-url", &rpc]).assert_success().stdout_eq(str![[r#"
+Root account: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Key id:       0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Type:         Secp256k1
+Role:         root
+Status:       unusable: Tempo T16 disables self-grants (TIP-1209); it can still be revoked
+Expiry:       never
+Limits:       none
+Allowed calls: any
+
+"#]]);
+    cmd.cast_fuse().args(inspect).args(["--rpc-url", &rpc, "--json"]).assert_json_stdout(str![[
+        r#"
+{
+  "success": true,
+  "data": {
+    "provisioned": true,
+    "is_revoked": false,
+    "unusable_self_grant": true,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
+"#
+    ]]);
+    cmd.cast_fuse().env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["keychain", "doctor", accounts::ADDR1, "--root-account", accounts::ADDR1])
+        .args(["--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+✓ Accounts store         could not read [..]/foundry/store.json; using explicit root/key
+✓ RPC reachable          chain id 31337
+✓ Chain ID match         using explicit root 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 and key 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 on RPC chain 31337
+! Local signing          not verified; using explicit root/key absent from the Accounts store
+  hint: pass --tempo.access-key in the send command or run `cast tempo login`
+✗ Key registration       the key is the root account itself; Tempo T16 disables self-grants (TIP-1209)
+  hint: sign as the root account directly or authorize a distinct access key; revoke any remaining self-grant with `cast keychain revoke`
+
+✗ access-key signing path has issues (see above)
+
+"#]]);
+
+    cmd.cast_fuse()
+        .args(["keychain", "revoke", accounts::ADDR1, "--private-key", accounts::PK1])
+        .args(["--rpc-url", &rpc])
+        .assert_success();
+    cmd.cast_fuse().args(check).args([&rpc, "--json"]).assert_json_stdout(str![[r#"
+{
+  "success": true,
+  "data": {
+    "is_revoked": true,
+    "unusable_self_grant": false,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
 "#]]);
 }
 
@@ -940,6 +968,7 @@ async fn keychain_authorize_preserves_empty_scopes(cmd: _) {
                             "expiry_human": "never",
                             "enforce_limits": false,
                             "is_revoked": false,
+                            "unusable_self_grant": false,
                             "limits": [],
                             "allowed_calls": { "mode": mode, "scopes": [] }
                         },
@@ -1447,7 +1476,7 @@ fn tempo_import_access_key_writes_accounts_store(prj: _, cmd: _) {
     ])
     .assert_success();
 
-    let store = TempoAccountsStore::open(tempo_home.join("wallet/store.json"))
+    let store = TempoAccountsStore::open(tempo_home.join("foundry/store.json"))
         .expect("open Accounts store");
     assert_eq!(store.active_account().unwrap().to_string(), accounts::ADDR1);
     let keys = store.access_keys().expect("read imported access key");
@@ -1509,7 +1538,7 @@ async fn keychain_doctor_json_keeps_report_schema_version(cmd: _) {
 #[casttest]
 fn keychain_show_json_no_match_returns_empty_array(prj: _, cmd: _) {
     let tempo_home = prj.root().join("tempo-home");
-    fs::create_dir_all(tempo_home.join("wallet")).expect("create Tempo wallet dir");
+    fs::create_dir_all(tempo_home.join("foundry")).expect("create Foundry Tempo store dir");
     let store = serde_json::json!({
         "tempo-cli.store": {
             "state": {
@@ -1521,7 +1550,7 @@ fn keychain_show_json_no_match_returns_empty_array(prj: _, cmd: _) {
         },
     });
     fs::write(
-        tempo_home.join("wallet/store.json"),
+        tempo_home.join("foundry/store.json"),
         serde_json::to_vec(&store).expect("serialize store"),
     )
     .expect("write store.json");
@@ -1541,6 +1570,32 @@ fn keychain_show_json_no_match_returns_empty_array(prj: _, cmd: _) {
         parsed["data"].as_array().expect("keychain show --json data should be an array").len(),
         0
     );
+}
+
+// Keys in the Tempo Wallet 0.x store carry over to Foundry's store, which leaves the old file.
+#[casttest]
+fn keychain_imports_legacy_tempo_wallet_store(prj: _, cmd: _) {
+    let tempo_home = prj.root().join("tempo-home");
+    write_accounts_store(&tempo_home, 4217);
+    fs::rename(tempo_home.join("foundry"), tempo_home.join("wallet")).unwrap();
+    let legacy = fs::read(tempo_home.join("wallet/store.json")).unwrap();
+
+    cmd.env("TEMPO_HOME", &tempo_home);
+    let output = cmd
+        .args(["keychain", "show", accounts::ADDR1, "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+
+    let parsed: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+    let keys = parsed["data"].as_array().expect("keychain show --json data should be an array");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        keys[0]["key_address"].as_str().unwrap().to_lowercase(),
+        accounts::ADDR2.to_lowercase()
+    );
+    assert_eq!(fs::read(tempo_home.join("foundry/store.json")).unwrap(), legacy);
+    assert_eq!(fs::read(tempo_home.join("wallet/store.json")).unwrap(), legacy);
 }
 
 #[casttest]
@@ -1564,12 +1619,7 @@ fn keychain_eip7702_auth_disclosure(cmd: _) {
         .stdin("n\n")
         .assert_success()
         .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+        .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 
     let stderr =
         cmd.cast_fuse().args(args).arg("--force").assert_failure().get_output().stderr_lossy();
@@ -1642,15 +1692,10 @@ async fn wallet_session_revoke_revokes_provisioned_key_on_chain(cmd: _) {
         "--rpc-url",
         &rpc,
     ])
-        .stdin("n\n")
-        .assert_success()
-        .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stdin("n\n")
+    .assert_success()
+    .stdout_eq(str![""])
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
     assert_accounts_store_key_signable(tempo_home.path(), "aborted revoke");
 
     cmd.cast_fuse();
@@ -1806,7 +1851,7 @@ async fn wallet_session_revoke_local_cleans_key_without_rpc(cmd: _) {
 async fn wallet_session_store_preserves_existing_access_keys(prj: _, cmd: _) {
     let tempo_home = prj.root().join("tempo-home");
     write_accounts_store(&tempo_home, 31337);
-    let before = fs::read_to_string(tempo_home.join("wallet/store.json")).unwrap();
+    let before = fs::read_to_string(tempo_home.join("foundry/store.json")).unwrap();
     let before: serde_json::Value = serde_json::from_str(&before).unwrap();
     let existing = before["tempo-cli.store"]["state"]["accessKeys"][0].clone();
 
@@ -1815,7 +1860,7 @@ async fn wallet_session_store_preserves_existing_access_keys(prj: _, cmd: _) {
     cmd.env("TEMPO_HOME", &tempo_home);
     cmd.args(["--json", "wallet", "session", "revoke", &session_id, "--local"]).assert_success();
 
-    let after = fs::read_to_string(tempo_home.join("wallet/store.json")).unwrap();
+    let after = fs::read_to_string(tempo_home.join("foundry/store.json")).unwrap();
     let after: serde_json::Value = serde_json::from_str(&after).unwrap();
     let keys = after["tempo-cli.store"]["state"]["accessKeys"].as_array().unwrap();
     assert_eq!(keys.len(), 2);
@@ -1839,7 +1884,7 @@ async fn wallet_session_store_preserves_existing_access_keys(prj: _, cmd: _) {
         .unwrap();
     assert!(retired.get("privateKey").is_none());
     assert!(retired.get("keyAuthorization").is_some());
-    assert!(!tempo_home.join("wallet/sessions.toml").exists());
+    assert!(!tempo_home.join("foundry/sessions.toml").exists());
 }
 
 #[casttest]
@@ -1880,8 +1925,8 @@ async fn wallet_session_run_for_without_key_use_fails_closed_and_cleans_key_mate
         r#"#!/bin/sh
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
-store_file="${TEMPO_HOME}/wallet/store.json"
-test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
+store_file="${TEMPO_HOME}/foundry/store.json"
+test ! -e "${TEMPO_HOME}/foundry/sessions.toml"
 grep -q '"privateKey":' "${store_file}"
 grep -q '"keyAuthorization":' "${store_file}"
 printf '%s\n' "${TEMPO_SESSION_ID}" > "$1"
@@ -2144,7 +2189,7 @@ async fn batch_commands_validate_tempo_sender(cmd: _) {
 
     let tempo_home = tempfile::tempdir().unwrap();
     write_accounts_store(tempo_home.path(), 31337);
-    let store_path = tempo_home.path().join("wallet/store.json");
+    let store_path = tempo_home.path().join("foundry/store.json");
     let mut store =
         serde_json::from_slice::<serde_json::Value>(&fs::read(&store_path).unwrap()).unwrap();
     store["tempo-cli.store"]["state"]["accounts"]
@@ -3089,8 +3134,8 @@ async fn wallet_session_run_for_cleans_key_material_when_child_fails(cmd: _) {
         r#"#!/bin/sh
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
-store_file="${TEMPO_HOME}/wallet/store.json"
-test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
+store_file="${TEMPO_HOME}/foundry/store.json"
+test ! -e "${TEMPO_HOME}/foundry/sessions.toml"
 grep -q '"privateKey":' "${store_file}"
 exit 7
 "#,

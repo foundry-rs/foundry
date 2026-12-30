@@ -18,7 +18,6 @@ use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, map::B256HashMap};
 use alloy_rpc_types::{TransactionRequest, state::StateOverride};
 use evm2::{bytecode::Bytecode, evm::Cache};
-use foundry_config::Config;
 use foundry_fork_db::{
     ForkBlockEnv, SharedBackend,
     backend::BlockingMode,
@@ -62,12 +61,14 @@ enum Key {
 pub(crate) fn spawn<N: Network, B: ForkBlockEnv>(
     fork: &Fork,
     backend: &SharedBackend<N, B>,
+    chain_cache_dir: Option<PathBuf>,
 ) -> Option<Prefetch> {
     if !backend.data().accounts.read().is_empty() {
         return None;
     }
     let runtime = tokio::runtime::Handle::try_current().ok()?;
-    let (chain, number) = (fork.context().source_chain_id, fork.number());
+    let number = fork.number();
+    let file_name = super::multi::cache_file_name(fork.source_id());
     let stop = Arc::new(AtomicBool::new(false));
     let (done_tx, done) = mpsc::channel::<()>();
     let backend = backend.with_blocking_mode(BlockingMode::Block);
@@ -75,7 +76,7 @@ pub(crate) fn spawn<N: Network, B: ForkBlockEnv>(
     runtime.clone().spawn_blocking(move || {
         let stop = coordinator_stop;
         if let Some(path) =
-            Config::foundry_chain_cache_dir(chain).and_then(|dir| previous_cache_file(&dir, number))
+            chain_cache_dir.and_then(|dir| previous_cache_file(&dir, number, &file_name))
             && let Ok(previous) = JsonBlockCacheDB::<B>::load(&path)
             && !stop.load(Ordering::Relaxed)
         {
@@ -128,14 +129,16 @@ impl Prefetch {
     }
 }
 
-/// Returns the cache file of the newest block below `number` in a chain cache directory.
-fn previous_cache_file(dir: &Path, number: u64) -> Option<PathBuf> {
+/// Returns the cache file named `file_name` of the newest block below `number` in a chain cache
+/// directory.
+fn previous_cache_file(dir: &Path, number: u64, file_name: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let block = entry.file_name().to_str()?.parse::<u64>().ok()?;
-            (block < number && entry.file_type().ok()?.is_file()).then_some((block, entry.path()))
+            let path = entry.path().join(file_name);
+            (block < number && path.is_file()).then_some((block, path))
         })
         .max_by_key(|(block, _)| *block)
         .map(|(_, path)| path)
@@ -271,14 +274,16 @@ mod tests {
     #[test]
     fn picks_newest_cache_file_below_block() {
         let dir = std::env::temp_dir().join(format!("foundry-prefetch-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("120")).unwrap();
-        for block in ["90", "100", "110", "130", "notes"] {
-            std::fs::write(dir.join(block), b"{}").unwrap();
+        for block in ["90", "100", "110", "120", "130", "notes"] {
+            std::fs::create_dir_all(dir.join(block)).unwrap();
+            let name = if block == "120" { "storage-other.json" } else { "storage-own.json" };
+            std::fs::write(dir.join(block).join(name), b"{}").unwrap();
         }
 
-        // `120` is a directory, as anvil writes it, and `130` is not below the block.
-        assert_eq!(previous_cache_file(&dir, 125), Some(dir.join("110")));
-        assert_eq!(previous_cache_file(&dir, 90), None);
+        // `120` only holds another endpoint's file, and `130` is not below the block.
+        let previous = |number| previous_cache_file(&dir, number, "storage-own.json");
+        assert_eq!(previous(125), Some(dir.join("110").join("storage-own.json")));
+        assert_eq!(previous(90), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

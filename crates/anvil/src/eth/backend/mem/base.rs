@@ -1,6 +1,6 @@
 //! Base block preparation and protocol state for the in-memory backend.
 
-use super::Backend;
+use super::{Backend, StagedForkDbUser};
 use crate::eth::{
     backend::{
         db::{DatabaseRef, Db, EmptyDb},
@@ -17,7 +17,7 @@ use alloy_eips::{Decodable2718, Encodable2718};
 use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, b256, hex};
 use anvil_core::eth::transaction::PendingTransaction;
-use base_common_consensus::Predeploys;
+use base_common_consensus::{Predeploys, SystemAddresses};
 use base_common_genesis::RollupConfig;
 use base_consensus_upgrades::Jovian;
 use base_evm2::{BaseSpecId, BaseUpgrade, L1BlockInfo};
@@ -28,6 +28,7 @@ use foundry_evm_core::backend::DatabaseError;
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::FoundryTxEnvelope;
 use std::sync::Arc;
+use tokio::task::JoinSet;
 
 /// The `BaseTime` predeploy's implementation code address.
 const BASE_TIME_IMPLEMENTATION_ADDRESS: Address =
@@ -103,8 +104,9 @@ impl<N: Network> Backend<N> {
             &self.inspector_tx_config(),
             &|_, _| Ok(()),
         )
-        .and_then(|executed| validate_system_transactions(&transactions, &executed.pool))
+        .and_then(|mut executed| validate_system_transactions(&transactions, &mut executed.pool))
         .map_err(|err| {
+            let err = err.redact_fork_request();
             db_err(format!(
                 "Denim system deposits fail on this fork; its L1Block likely predates Jovian (fork \
                  at or after the Jovian upgrade, or use an earlier --hardfork): {err}"
@@ -197,6 +199,44 @@ pub(super) fn system_transactions(
             Arc::new(PoolTransaction::new(pending))
         })
         .collect())
+}
+
+/// Starts reading the Base system state that the Denim fork checks then read one key at a time.
+///
+/// Each independent key gets its own task, so the fork fetches them in two round trips instead of
+/// one per key. Read errors are ignored, because the checks read the same keys and report them.
+pub(super) fn prefetch_fork_system_state(user: &StagedForkDbUser<Box<dyn Db>>) -> JoinSet<()> {
+    let mut reads = JoinSet::new();
+    // The L1Block fields `system_transactions` reads, and BaseTime's millisecond phase.
+    let slots = [0, 1, 2, 3, 4, 7, 8]
+        .map(|slot| (Predeploys::L1_BLOCK_INFO, U256::from(slot)))
+        .into_iter()
+        .chain([(Predeploys::BASE_TIME, BASE_TIME_MILLIS_PART_SLOT)]);
+    for (address, slot) in slots {
+        let user = user.clone();
+        reads.spawn(async move {
+            let _ = user.db().read().await.storage_ref(address, slot);
+        });
+    }
+    for address in
+        [Predeploys::L1_BLOCK_INFO, Predeploys::BASE_TIME, SystemAddresses::DEPOSITOR_ACCOUNT]
+    {
+        let user = user.clone();
+        reads.spawn(async move {
+            let _ = user.db().read().await.basic_ref(address);
+        });
+    }
+    // The deposits run the proxies' implementations, which are known once their slots are read.
+    for proxy in [Predeploys::L1_BLOCK_INFO, Predeploys::BASE_TIME] {
+        let user = user.clone();
+        reads.spawn(async move {
+            let db = user.db().read().await;
+            if let Ok(implementation) = db.storage_ref(proxy, EIP1967_IMPLEMENTATION_SLOT.into()) {
+                let _ = db.basic_ref(Address::from_word(implementation.into()));
+            }
+        });
+    }
+    reads
 }
 
 /// Installs the canonical L1Block runtime when a local chain has no deployment.
@@ -297,14 +337,22 @@ pub(super) fn ensure_base_tx_system_accounts(db: &mut dyn Db) -> Result<(), Data
 }
 
 /// Rejects a candidate whose mandatory prefix was skipped or reverted during execution.
+///
+/// A deposit that a fork transport error deferred fails with that error, so mining retries it.
 pub(super) fn validate_system_transactions(
     expected: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
-    executed: &ExecutedPoolTransactions<FoundryTxEnvelope>,
+    executed: &mut ExecutedPoolTransactions<FoundryTxEnvelope>,
 ) -> Result<(), BlockchainError> {
     for (index, transaction) in expected.iter().enumerate() {
         if executed.included.get(index).is_none_or(|included| included.hash() != transaction.hash())
             || executed.tx_info.get(index).is_none_or(|info| !info.exit.is_success())
         {
+            if executed.not_yet_valid.iter().any(|tx| tx.hash() == transaction.hash())
+                && let Some(err) = executed.fork_error.take()
+            {
+                // Deposits come first, so the first fork error is a deposit's.
+                return Err(err);
+            }
             return Err(BlockchainError::Internal(format!(
                 "required Base system deposit at transaction index {index} failed"
             )));

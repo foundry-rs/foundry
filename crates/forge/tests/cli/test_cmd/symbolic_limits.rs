@@ -1,23 +1,15 @@
-use super::symbolic_helpers::assert_symbolic_witness;
+use super::symbolic_helpers::{assert_symbolic_witness, symbolic_test};
 use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, str};
-use std::{env, process::Command};
+use std::env;
 
 fn symbolic_limits_enabled() -> bool {
     env::var_os("SYMBOLIC_LIMITS").is_some()
 }
 
-fn z3_available() -> bool {
-    Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
-}
-
 fn should_skip(test: &str) -> bool {
     if !symbolic_limits_enabled() {
         let _ = sh_eprintln!("skipping {test} because SYMBOLIC_LIMITS is not set");
-        return true;
-    }
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping {test} because z3 is not available");
         return true;
     }
     false
@@ -86,12 +78,7 @@ contract SymbolicLimitsCalldataBudget {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCalldataBudget",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkCalldataBudget")))
     .failure()
     .stdout_eq(str![[r#"
 ...

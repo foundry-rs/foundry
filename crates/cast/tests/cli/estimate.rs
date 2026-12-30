@@ -98,12 +98,7 @@ fn estimate_eip7702_auth_disclosure_declined(prj: _, cmd: _) {
     .stdin("n\n")
     .assert_success()
     .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 #[casttest]
@@ -157,10 +152,7 @@ async fn estimate_eip7702_auth_disclosure_accepted_and_forced(cmd: _) {
         .arg("--json")
         .stdin("y\n")
         .assert_success()
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] "#]])
+        .stderr_eq(EIP7702_PROMPT)
         .get_output()
         .stdout_lossy();
     let output: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -320,12 +312,7 @@ fn estimate_access_key_eip7702_auth_disclosure_declined(prj: _, cmd: _) {
     .stdin("n\n")
     .assert_success()
     .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 // `--curl` prints the estimate request of a sponsored transaction, not a sponsor lookup.
@@ -348,6 +335,83 @@ fn estimate_sponsored_curl_prints_estimate(prj: _, cmd: _) {
     .stderr_eq(str![""])
     .stdout_eq(str![[r#"
 curl -X POST -H 'Content-Type: application/json' --data-raw '{"method":"eth_estimateGas","params":[{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","to":"0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc","input":"0x","data":"0x","chainId":"0x1079","feeToken":null,"nonceKey":"0x0","calls":[],"keyType":null,"keyData":null},"latest"],"id":0,"jsonrpc":"2.0"}' 'http://127.0.0.1:1/'
+
+"#]]);
+}
+
+// On an OP-stack chain the cost includes the L1 data and operator fees of the gas price oracle.
+#[cfg(feature = "optimism")]
+#[casttest]
+async fn estimate_cost_includes_op_stack_fees(cmd: _) {
+    let oracle = address!("0x420000000000000000000000000000000000000F");
+    // `getL1Fee(bytes)` returns 1e12 wei per byte of its argument, and `getOperatorFee(uint256)`
+    // returns 1e9 wei per unit of gas.
+    let oracle_code = bytes!(
+        "0x5f3560e01c" // Load the selector.
+        "8063275aedd214601b57" // Jump to `getOperatorFee` at 0x1b.
+        "6349948e0e14602b57" // Jump to `getL1Fee` at 0x2b.
+        "5f5ffd" // Revert on any other selector.
+        "5b600435633b9aca00025f5260205ff3" // Return `_gasUsed * 1e9`.
+        "5b60243564e8d4a51000025f5260205ff3" // Return `_data.length * 1e12`.
+    );
+    // Reverts on `getOperatorFee(uint256)`, like an oracle deployed before Isthmus.
+    let pre_isthmus_oracle_code = bytes!(
+        "0x5f3560e01c"
+        "8063275aedd214601b57"
+        "6349948e0e14601f57" // Jump to `getL1Fee` at 0x1f.
+        "5f5ffd"
+        "5b5f5ffd" // Revert on `getOperatorFee`.
+        "5b60243564e8d4a51000025f5260205ff3"
+    );
+    let args = [
+        "estimate",
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "--from",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "--cost",
+        "--rpc-url",
+    ];
+
+    let (api, handle) = anvil::spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(10u64))
+            .with_networks(foundry_evm_networks::NetworkConfigs::with_optimism()),
+    )
+    .await;
+    // Without an oracle the cost is the execution fee alone, with a warning.
+    cmd.args(args).arg(handle.http_endpoint()).assert_success().stdout_eq(str![[r#"
+0.000042
+
+"#]]).stderr_eq(str![[r#"
+Warning: no GasPriceOracle at 0x420000000000000000000000000000000000000F, so the cost includes only the execution fee
+
+"#]]);
+    api.anvil_set_code(oracle, oracle_code.clone()).await.unwrap();
+    cmd.cast_fuse()
+        .args(args)
+        .arg(handle.http_endpoint())
+        .assert_success()
+        .stdout_eq(str![[r#"
+0.0001
+
+"#]])
+        .stderr_eq(str![""]);
+    api.anvil_set_code(oracle, pre_isthmus_oracle_code).await.unwrap();
+    cmd.cast_fuse()
+        .args(args)
+        .arg(handle.http_endpoint())
+        .assert_success()
+        .stdout_eq(str![[r#"
+0.000079
+
+"#]])
+        .stderr_eq(str![""]);
+
+    // Other networks leave the oracle out.
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    api.anvil_set_code(oracle, oracle_code).await.unwrap();
+    cmd.cast_fuse().args(args).arg(handle.http_endpoint()).assert_success().stdout_eq(str![[r#"
+0.000042
 
 "#]]);
 }

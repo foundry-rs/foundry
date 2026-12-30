@@ -20,6 +20,12 @@ use op_alloy_rpc_types::OpTransactionReceipt;
 pub trait FoundryReceiptResponse {
     /// Sets address of the created contract, or `None` if the transaction was not a deployment.
     fn set_contract_address(&mut self, contract_address: Address);
+
+    /// Returns the TIP-20 token a Tempo receipt paid fees in, or `Some(None)` when the Tempo
+    /// transaction was free. Returns `None` for networks that charge fees in native currency.
+    fn tempo_fee_token(&self) -> Option<Option<Address>> {
+        None
+    }
 }
 
 impl FoundryReceiptResponse for TransactionReceipt {
@@ -45,6 +51,10 @@ impl FoundryReceiptResponse for OpTransactionReceipt {
 impl FoundryReceiptResponse for TempoTransactionReceipt {
     fn set_contract_address(&mut self, contract_address: Address) {
         self.contract_address = Some(contract_address);
+    }
+
+    fn tempo_fee_token(&self) -> Option<Option<Address>> {
+        Some(self.fee_token)
     }
 }
 

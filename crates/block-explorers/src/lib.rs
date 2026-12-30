@@ -638,35 +638,18 @@ mod tests {
     }
 
     #[test]
-    fn stringifies_block_url() {
+    fn stringifies_mainnet_urls() {
         let etherscan = Client::new(Chain::mainnet(), "").unwrap();
-        let block: u64 = 1;
-        let block_url: String = etherscan.block_url(block);
-        assert_eq!(block_url, format!("https://etherscan.io/block/{block}"));
-    }
-
-    #[test]
-    fn stringifies_address_url() {
-        let etherscan = Client::new(Chain::mainnet(), "").unwrap();
-        let addr: Address = Address::ZERO;
-        let address_url: String = etherscan.address_url(addr);
-        assert_eq!(address_url, format!("https://etherscan.io/address/{addr:?}"));
-    }
-
-    #[test]
-    fn stringifies_transaction_url() {
-        let etherscan = Client::new(Chain::mainnet(), "").unwrap();
+        let addr = Address::ZERO;
         let tx_hash = B256::ZERO;
+        let block_url: String = etherscan.block_url(1_u64);
+        let address_url: String = etherscan.address_url(addr);
         let tx_url: String = etherscan.transaction_url(tx_hash);
+        let token_url: String = etherscan.token_url(addr);
+        assert_eq!(block_url, "https://etherscan.io/block/1");
+        assert_eq!(address_url, format!("https://etherscan.io/address/{addr:?}"));
         assert_eq!(tx_url, format!("https://etherscan.io/tx/{tx_hash:?}"));
-    }
-
-    #[test]
-    fn stringifies_token_url() {
-        let etherscan = Client::new(Chain::mainnet(), "").unwrap();
-        let token_hash = Address::ZERO;
-        let token_url: String = etherscan.token_url(token_hash);
-        assert_eq!(token_url, format!("https://etherscan.io/token/{token_hash:?}"));
+        assert_eq!(token_url, format!("https://etherscan.io/token/{addr:?}"));
     }
 
     #[test]

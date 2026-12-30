@@ -13,6 +13,7 @@ use foundry_compilers::{
     compilers::solc::SolcCompiler,
     multi::MultiCompilerSettings,
     solc::{Solc, SolcLanguage},
+    svm_untagged,
 };
 use foundry_config::{Chain, Config, EtherscanConfigError};
 use semver::Version;
@@ -56,10 +57,25 @@ impl VerificationContext {
         let mut project = config.project()?;
         project.no_artifacts = true;
 
+        // A solc release that built a restricted file carries an internal tag.
+        let compiler_version = svm_untagged(&compiler_version).unwrap_or(compiler_version);
         let solc = Solc::find_or_install(&compiler_version)?;
         project.compiler.solc = Some(SolcCompiler::Specific(solc));
 
         Ok(Self { config, project, target_name, target_path, compiler_version, compiler_settings })
+    }
+
+    /// Returns the compiler version to send to the verifier, which for a target restricted to Solar
+    /// is the version Solar reports for every source it builds.
+    pub fn request_compiler_version(&self) -> Version {
+        self.project
+            .compiler
+            .restricted_solc
+            .iter()
+            .find(|solc| {
+                solc.solar_version().is_some() && solc.version.build == self.compiler_version.build
+            })
+            .map_or_else(|| self.compiler_version.clone(), |solar| solar.version.clone())
     }
 
     pub fn get_solc_standard_json_input(&self) -> Result<StandardJsonCompilerInput> {

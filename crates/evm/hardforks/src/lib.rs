@@ -77,7 +77,7 @@ impl FromStr for FoundryHardfork {
         let Some((ns, fork_raw)) = raw.split_once(':') else {
             return EthereumHardfork::from_str(raw)
                 .map(Self::Ethereum)
-                .map_err(|_| format!("unknown ethereum hardfork '{raw}'"));
+                .map_err(|_| unknown_ethereum_hardfork(raw));
         };
 
         let ns = ns.trim().to_ascii_lowercase();
@@ -86,7 +86,7 @@ impl FromStr for FoundryHardfork {
         match ns.as_str() {
             "eth" | "ethereum" => EthereumHardfork::from_str(&fork)
                 .map(Self::Ethereum)
-                .map_err(|_| format!("unknown ethereum hardfork '{fork_raw}'")),
+                .map_err(|_| unknown_ethereum_hardfork(fork_raw)),
 
             #[cfg(feature = "optimism")]
             "op" | "optimism" => OpHardfork::from_str(&fork)
@@ -117,6 +117,26 @@ impl FromStr for FoundryHardfork {
 
             _ => Err(format!("unknown hardfork namespace '{ns}'")),
         }
+    }
+}
+
+/// Formats an unknown Ethereum hardfork error, suggesting the namespaced form when `name` is a
+/// hardfork of another network.
+fn unknown_ethereum_hardfork(name: &str) -> String {
+    let name = name.trim();
+    let fork = name.to_ascii_lowercase().replace(['-', ' '], "_");
+    let namespaces = [
+        ("tempo", TempoHardfork::from_str(&fork).is_ok()),
+        #[cfg(feature = "optimism")]
+        ("optimism", OpHardfork::from_str(&fork).is_ok()),
+        #[cfg(feature = "base")]
+        ("base", BaseUpgrade::from_str(&fork).is_ok()),
+        #[cfg(feature = "monad")]
+        ("monad", MonadHardfork::from_str(&fork).is_ok()),
+    ];
+    match namespaces.iter().find(|(_, matches)| *matches) {
+        Some((ns, _)) => format!("unknown ethereum hardfork '{name}'; did you mean '{ns}:{name}'?"),
+        None => format!("unknown ethereum hardfork '{name}'"),
     }
 }
 
@@ -187,7 +207,7 @@ impl FoundryHardfork {
             return Some(Self::Base(fork));
         }
         #[cfg(feature = "optimism")]
-        if let Some(fork) = OpHardfork::from_chain_and_timestamp(chain, timestamp) {
+        if let Some(fork) = op_hardfork_at(chain, timestamp) {
             return Some(Self::Optimism(fork));
         }
         if let Some(fork) = TempoHardfork::from_chain_and_timestamp(chain_id, timestamp) {
@@ -594,8 +614,7 @@ impl ExecutionSpec for OpSpecId {
     }
 
     fn historical_hardfork(chain_id: u64, timestamp: u64) -> Option<FoundryHardfork> {
-        OpHardfork::from_chain_and_timestamp(Chain::from_id(chain_id), timestamp)
-            .map(FoundryHardfork::Optimism)
+        op_hardfork_at(Chain::from_id(chain_id), timestamp).map(FoundryHardfork::Optimism)
     }
 }
 
@@ -775,6 +794,64 @@ pub fn ethereum_hardfork_at(chain: Chain, timestamp: u64) -> Option<EthereumHard
     Some(if timestamp >= osaka_timestamp { fork.max(EthereumHardfork::Osaka) } else { fork })
 }
 
+/// Returns the OP Stack hardfork active on `chain` at `timestamp`, or `None` for unknown chains.
+///
+/// Extends the schedules of `alloy-op-hardforks` with Superchain members, which activate hardforks
+/// together with OP Mainnet, or with OP Sepolia for their testnets, since Isthmus. Before Isthmus,
+/// members that activated hardforks on their own schedule use it.
+#[cfg(feature = "optimism")]
+pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
+    OpHardfork::from_chain_and_timestamp(chain, timestamp).or_else(|| {
+        let named = chain.named()?;
+        let superchain = match named {
+            NamedChain::Unichain
+            | NamedChain::Ink
+            | NamedChain::Soneium
+            | NamedChain::Mode
+            | NamedChain::Zora => Chain::optimism_mainnet(),
+            NamedChain::UnichainSepolia
+            | NamedChain::InkSepolia
+            | NamedChain::SoneiumMinatoTestnet
+            | NamedChain::ModeSepolia
+            | NamedChain::ZoraSepolia => Chain::optimism_sepolia(),
+            _ => return None,
+        };
+        let fork = OpHardfork::from_chain_and_timestamp(superchain, timestamp)?;
+        if fork >= OpHardfork::Isthmus {
+            return Some(fork);
+        }
+        let own = superchain_pre_isthmus_schedule(named);
+        Some(own.iter().rev().find(|(_, at)| *at <= timestamp).map_or(fork, |(own, _)| *own))
+    })
+}
+
+/// Pre-Isthmus activation timestamps of Superchain members whose schedule differed from OP
+/// Mainnet's or OP Sepolia's, from the superchain registry; empty for members that matched it.
+#[cfg(feature = "optimism")]
+const fn superchain_pre_isthmus_schedule(chain: NamedChain) -> &'static [(OpHardfork, u64)] {
+    match chain {
+        NamedChain::Ink => &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_742_396_400)],
+        NamedChain::Soneium => &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_738_573_200)],
+        NamedChain::UnichainSepolia => {
+            &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_734_559_200)]
+        }
+        NamedChain::SoneiumMinatoTestnet => &[
+            (OpHardfork::Ecotone, 0),
+            (OpHardfork::Granite, 1_730_106_000),
+            (OpHardfork::Holocene, 1_734_685_200),
+        ],
+        NamedChain::ModeSepolia => &[
+            (OpHardfork::Regolith, 0),
+            (OpHardfork::Canyon, 1_703_203_200),
+            (OpHardfork::Ecotone, 1_708_534_800),
+            (OpHardfork::Fjord, 1_716_998_400),
+            (OpHardfork::Granite, 1_723_478_400),
+            (OpHardfork::Holocene, 1_732_633_200),
+        ],
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,11 +985,30 @@ mod tests {
     fn test_tempo_hardfork_from_chain_and_timestamp() {
         assert_eq!(
             FoundryHardfork::from_chain_and_timestamp(4217, u64::MAX),
-            Some(FoundryHardfork::Tempo(TempoHardfork::T14))
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
         );
         assert_eq!(
             FoundryHardfork::from_chain_and_timestamp(42431, u64::MAX),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(MAINNET_CHAIN_ID, MAINNET_T15_TIMESTAMP - 1),
             Some(FoundryHardfork::Tempo(TempoHardfork::T14))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(MAINNET_CHAIN_ID, MAINNET_T15_TIMESTAMP),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(
+                MODERATO_CHAIN_ID,
+                MODERATO_T15_TIMESTAMP - 1
+            ),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T14))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(MODERATO_CHAIN_ID, MODERATO_T15_TIMESTAMP),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
         );
         assert_eq!(
             FoundryHardfork::from_chain_and_timestamp(MAINNET_CHAIN_ID, MAINNET_T14_TIMESTAMP - 1),
@@ -1334,6 +1430,55 @@ mod tests {
                 Some(FoundryHardfork::Optimism(_))
             ));
         }
+
+        #[test]
+        fn superchain_members_follow_superchain_schedule() {
+            let unichain = Chain::from_named(NamedChain::Unichain);
+            let unichain_sepolia = Chain::from_named(NamedChain::UnichainSepolia);
+            for (chain, isthmus, karst) in [
+                (
+                    unichain,
+                    alloy_op_hardforks::OP_MAINNET_ISTHMUS_TIMESTAMP,
+                    alloy_op_hardforks::OP_MAINNET_KARST_TIMESTAMP,
+                ),
+                (
+                    unichain_sepolia,
+                    alloy_op_hardforks::OP_SEPOLIA_ISTHMUS_TIMESTAMP,
+                    alloy_op_hardforks::OP_SEPOLIA_KARST_TIMESTAMP,
+                ),
+            ] {
+                assert_eq!(
+                    op_hardfork_at(chain, isthmus - 1),
+                    Some(OpHardfork::Holocene),
+                    "{chain}"
+                );
+                assert_eq!(op_hardfork_at(chain, isthmus), Some(OpHardfork::Isthmus), "{chain}");
+                assert_eq!(op_hardfork_at(chain, karst - 1), Some(OpHardfork::Jovian), "{chain}");
+                assert_eq!(op_hardfork_at(chain, karst), Some(OpHardfork::Karst), "{chain}");
+                assert_eq!(
+                    FoundryHardfork::from_chain_and_timestamp(chain.id(), karst),
+                    Some(FoundryHardfork::Optimism(OpHardfork::Karst)),
+                    "{chain}"
+                );
+            }
+
+            // Before Isthmus, members follow their own schedule where it differed.
+            let minato = Chain::from_named(NamedChain::SoneiumMinatoTestnet);
+            assert_eq!(op_hardfork_at(minato, 1_725_000_000), Some(OpHardfork::Ecotone));
+            assert_eq!(op_hardfork_at(minato, 1_730_106_000), Some(OpHardfork::Granite));
+            let ink = Chain::from_named(NamedChain::Ink);
+            assert_eq!(op_hardfork_at(ink, 1_740_000_000), Some(OpHardfork::Granite));
+            assert_eq!(op_hardfork_at(ink, 1_742_396_400), Some(OpHardfork::Holocene));
+            assert_eq!(op_hardfork_at(unichain, 1_740_000_000), Some(OpHardfork::Holocene));
+            let mode_sepolia = Chain::from_named(NamedChain::ModeSepolia);
+            assert_eq!(op_hardfork_at(mode_sepolia, 1_703_203_199), Some(OpHardfork::Regolith));
+
+            // Other chains, including OP Stack chains on their own schedule, keep resolving to
+            // nothing.
+            assert_eq!(op_hardfork_at(Chain::from_named(NamedChain::OpBNBMainnet), u64::MAX), None);
+            assert_eq!(op_hardfork_at(Chain::mainnet(), u64::MAX), None);
+            assert_eq!(op_hardfork_at(Chain::from_id(31337), u64::MAX), None);
+        }
     }
 
     #[test]
@@ -1350,5 +1495,25 @@ mod tests {
                 Some(FoundryHardfork::Ethereum(EthereumHardfork::Osaka))
             );
         }
+    }
+
+    #[test]
+    fn unprefixed_hardfork_suggests_namespace() {
+        assert_eq!(
+            FoundryHardfork::from_str("T13").unwrap_err(),
+            "unknown ethereum hardfork 'T13'; did you mean 'tempo:T13'?"
+        );
+        assert_eq!(
+            FoundryHardfork::from_str("NotAFork").unwrap_err(),
+            "unknown ethereum hardfork 'NotAFork'"
+        );
+        assert_eq!(
+            FoundryHardfork::from_str("ethereum:T13").unwrap_err(),
+            "unknown ethereum hardfork 'T13'; did you mean 'tempo:T13'?"
+        );
+        assert_eq!(
+            FoundryHardfork::from_str("prague").unwrap(),
+            FoundryHardfork::Ethereum(EthereumHardfork::Prague)
+        );
     }
 }

@@ -1145,7 +1145,7 @@ mod tests {
                 .paths(paths)
                 .ephemeral()
                 .no_artifacts()
-                .build(MultiCompiler { solc: Some(SolcCompiler::Specific(solc)), vyper: None })
+                .build(MultiCompiler::new(Some(SolcCompiler::Specific(solc)), None).unwrap())
                 .unwrap();
 
             let mut output = project.compile().unwrap();

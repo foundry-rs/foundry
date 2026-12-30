@@ -97,15 +97,17 @@ Make sure it's connected and unlocked, with no other conflicting desktop wallet 
     })
 }
 
+pub(crate) fn default_keystore_dir() -> Result<PathBuf> {
+    dirs::home_dir()
+        .map(|p| p.join(".foundry").join("keystores"))
+        .ok_or_else(|| eyre::eyre!("Could not find the default keystore directory."))
+}
+
 pub fn maybe_get_keystore_path(
     maybe_path: Option<&str>,
     maybe_name: Option<&str>,
 ) -> Result<Option<PathBuf>> {
-    // TODO: temporary replacement for `Config::foundry_keystores_dir` to not depend on
-    // `foundry-config` crate
-    let default_keystore_dir = dirs::home_dir()
-        .map(|p| p.join(".foundry").join("keystores"))
-        .ok_or_else(|| eyre::eyre!("Could not find the default keystore directory."))?;
+    let default_keystore_dir = default_keystore_dir()?;
     Ok(maybe_path
         .map(PathBuf::from)
         .or_else(|| maybe_name.map(|name| default_keystore_dir.join(name))))
@@ -191,6 +193,12 @@ pub fn create_keystore_signer(
     }
 }
 
+/// Splits a comma-separated list of key identifiers and trims whitespace around each entry.
+#[cfg(any(feature = "aws-kms", feature = "azure-key-vault", test))]
+pub(crate) fn parse_key_ids(list: &str) -> Vec<String> {
+    list.split(',').map(|id| id.trim().to_owned()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +275,13 @@ mod tests {
 
         let unlocked = PrivateKeySigner::decrypt_keystore(&path, KEYSTORE_PASSWORD).unwrap();
         assert_eq!(unlocked.address(), KEYSTORE_ADDRESS);
+    }
+
+    #[test]
+    fn key_ids_are_trimmed_without_dropping_entries() {
+        assert_eq!(parse_key_ids("a"), ["a"]);
+        assert_eq!(parse_key_ids(" a , b\n"), ["a", "b"]);
+        assert_eq!(parse_key_ids("a,,b,"), ["a", "", "b", ""]);
+        assert_eq!(parse_key_ids(" , "), ["", ""]);
     }
 }

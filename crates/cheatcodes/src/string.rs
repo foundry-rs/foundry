@@ -187,12 +187,18 @@ fn parse_value_fallback(s: &str, ty: &DynSolType) -> Option<Result<DynSolValue, 
             };
             return Some(Ok(DynSolValue::Bool(b)));
         }
-        DynSolType::Int(_)
-        | DynSolType::Uint(_)
-        | DynSolType::FixedBytes(_)
-        | DynSolType::Bytes
-            if !s.starts_with("0x") && hex::check_raw(s) =>
+        // Only a hex letter makes a number look like hex: digit-only input that failed is a
+        // decimal number, and the parser's own error (e.g. too large) says why.
+        DynSolType::Int(_) | DynSolType::Uint(_)
+            if !s.starts_with("0x")
+                && hex::check_raw(s)
+                && s.bytes().any(|b| b.is_ascii_alphabetic()) =>
         {
+            return Some(Err("missing hex prefix (\"0x\") for hex string"));
+        }
+        // The parser takes hex without "0x" except for an empty string, so adding the prefix only
+        // helps an empty `bytes` value; any other failure keeps the parser's own error.
+        DynSolType::Bytes if s.is_empty() => {
             return Some(Err("missing hex prefix (\"0x\") for hex string"));
         }
         _ => {}

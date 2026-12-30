@@ -109,24 +109,6 @@ Error: Validation failed. Address 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf did
 "#]]);
 }
 
-// tests that `cast wallet sign --json` outputs JSON on stdout regardless of verbosity
-#[casttest]
-fn wallet_sign_message_json(cmd: _) {
-    cmd.args([
-        "wallet",
-        "sign",
-        "--json",
-        "--private-key",
-        "0x0000000000000000000000000000000000000000000000000000000000000001",
-        "test",
-    ])
-.assert_success()
-.stdout_eq(str![[r#"
-{"schema_version":1,"success":true,"data":"0xfe28833983d6faa0715c7e8c3873c725ddab6fa5bf84d40e780676e463e6bea20fc6aea97dc273a98eb26b0914e224c8dd5c615ceaab69ddddcf9b0ae3de0e371c","errors":[],"warnings":[]}
-
-"#]]);
-}
-
 // tests that `cast wallet sign message` outputs the expected signature, given a 0x-prefixed data
 #[casttest]
 fn wallet_sign_message_hex_data(cmd: _) {

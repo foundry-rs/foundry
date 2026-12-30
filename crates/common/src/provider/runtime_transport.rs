@@ -4,7 +4,9 @@
 
 use crate::{
     DEFAULT_USER_AGENT, REQUEST_TIMEOUT,
+    errors::dedup_chain,
     provider::{
+        json_rpc_error_code,
         mpp::transport::{LazyMppHttpTransport, lazy_mpp_ws_connect},
         redact_url,
     },
@@ -18,14 +20,17 @@ use alloy_transport::{
 };
 use alloy_transport_ipc::IpcConnect;
 use alloy_transport_ws::WsConnect;
+use eyre::Chain;
+use mpp::client::HttpError as MppHttpError;
 use regex::{Captures, Regex};
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{
     error::Error as StdError,
-    fmt,
+    fmt, io,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock},
+    task::{Context, Poll, Waker},
 };
 use thiserror::Error;
 use tokio::{
@@ -34,12 +39,6 @@ use tokio::{
 };
 use tower::Service;
 use url::Url;
-
-/// Known MPP-enabled RPC host suffixes.
-///
-/// Endpoints matching these patterns always use the MPP WebSocket transport,
-/// regardless of whether local MPP keys have been discovered.
-const KNOWN_MPP_HOSTS: &[&str] = &[".mpp.tempo.xyz", ".mpp.moderato.tempo.xyz"];
 
 static HTTP_URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"']+"#).expect("valid URL regex"));
@@ -51,7 +50,7 @@ pub enum InnerTransport {
     /// HTTP transport with lazy MPP 402 handling.
     ///
     /// Unless MPP is disabled, for known Tempo endpoints the MPP layer additionally
-    /// runs the `wallet.tempo.xyz` device-code flow on a 402 when no local access key
+    /// runs Tempo ID's device login on a 402 when no local access key
     /// is configured (see [`crate::tempo::ensure_access_key`]).
     Http(LazyMppHttpTransport),
     /// WebSocket transport
@@ -128,11 +127,24 @@ enum Connection {
 }
 
 impl Connection {
-    /// Returns the transport if it was connected from `runtime`.
+    /// Returns the transport if it was connected from `runtime` and can still send requests.
+    ///
+    /// A WebSocket or IPC service stops for good once it runs out of reconnect attempts, so a
+    /// request after that reconnects.
     fn transport_for(&self, runtime: Id) -> Option<InnerTransport> {
         match self {
             Self::Connected { runtime: connected, transport } if *connected == runtime => {
-                Some(transport.clone())
+                match transport {
+                    InnerTransport::Ws(pubsub) | InnerTransport::Ipc(pubsub)
+                        if matches!(
+                            pubsub.clone().poll_ready(&mut Context::from_waker(Waker::noop())),
+                            Poll::Ready(Err(_))
+                        ) =>
+                    {
+                        None
+                    }
+                    _ => Some(transport.clone()),
+                }
             }
             Self::Connected { .. } | Self::Disconnected => None,
         }
@@ -360,7 +372,7 @@ impl RuntimeTransport {
             .transpose()
             .map_err(|e| RuntimeTransportError::InvalidJwt(e.to_string()))?;
 
-        let service = if is_known_mpp_endpoint(&self.url) {
+        let service = if mpp_rpc_alias(&self.url).is_some() {
             let mut ws = lazy_mpp_ws_connect(&self.url, !self.no_mpp);
             if let Some(auth) = auth {
                 ws = ws.with_auth(auth);
@@ -426,7 +438,7 @@ impl RuntimeTransport {
                 InnerTransport::Http(mut http) => http
                     .call(req)
                     .await
-                    .map_err(|error| redact_http_transport_error(error, &this.url)),
+                    .map_err(|error| format_http_transport_error(error, &this.url)),
                 InnerTransport::Ws(mut ws) => ws.call(req).await,
                 InnerTransport::Ipc(mut ipc) => ipc.call(req).await,
             }
@@ -439,25 +451,52 @@ impl RuntimeTransport {
     }
 }
 
-/// Returns `true` if `url` points to a known MPP-enabled RPC service.
-fn is_known_mpp_endpoint(url: &Url) -> bool {
-    url.host_str().is_some_and(|host| KNOWN_MPP_HOSTS.iter().any(|suffix| host.ends_with(suffix)))
+/// Returns the network alias for a known Tempo payment endpoint.
+fn mpp_rpc_alias(url: &Url) -> Option<&'static str> {
+    let host = url.host_str()?;
+    if host.ends_with(".mpp.tempo.xyz") {
+        Some("tempo")
+    } else if host.ends_with(".mpp.moderato.tempo.xyz") {
+        Some("moderato")
+    } else {
+        None
+    }
 }
 
-fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> TransportError {
+fn append_public_rpc_hint(message: &mut String, endpoint: &Url) {
+    if let Some(url) = mpp_rpc_alias(endpoint).and_then(foundry_config::builtin_rpc_url) {
+        message.push_str("\n\nFor public RPC access, use --rpc-url ");
+        message.push_str(url);
+    }
+}
+
+fn format_http_transport_error(mut error: TransportError, endpoint: &Url) -> TransportError {
+    if let alloy_json_rpc::RpcError::Transport(TransportErrorKind::HttpError(http)) = &mut error
+        && matches!(http.status, 401 | 402)
+    {
+        append_public_rpc_hint(&mut http.body, endpoint);
+    }
     let alloy_json_rpc::RpcError::Transport(TransportErrorKind::Custom(source)) = &error else {
         return error;
     };
     let safe_endpoint = redact_url(endpoint.as_str());
 
-    let mut message = String::new();
-    let mut error: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
-    while let Some(source) = error {
-        if !message.is_empty() {
-            message.push_str(": ");
-        }
-        message.push_str(&source.to_string());
-        error = source.source();
+    let source: &(dyn StdError + 'static) = source.as_ref();
+    // An error that shows its source in its own message, as mpp's payment errors do, would
+    // otherwise repeat it.
+    let mut message = dedup_chain(source).join(": ");
+    let transient = Chain::new(source).any(|source| {
+        source.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+        })
+    });
+    if Chain::new(source).any(|cause| {
+        matches!(
+            cause.downcast_ref::<MppHttpError>(),
+            Some(MppHttpError::Payment(_) | MppHttpError::NoSupportedChallenge(_))
+        )
+    }) {
+        append_public_rpc_hint(&mut message, endpoint);
     }
     let message = HTTP_URL_RE.replace_all(&message, |captures: &Captures<'_>| {
         let candidate = &captures[0];
@@ -470,7 +509,82 @@ fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> Transpo
             candidate.to_owned()
         }
     });
-    TransportErrorKind::custom_str(&message)
+    TransportErrorKind::custom(RedactedHttpError { message: message.into_owned(), transient })
+}
+
+/// An HTTP transport error without its source, which could reveal the endpoint.
+#[derive(Debug, Error)]
+#[error("{message}")]
+struct RedactedHttpError {
+    message: String,
+    /// Whether the connection failed, closed before the response was read, or timed out, so the
+    /// request may succeed later.
+    transient: bool,
+}
+
+/// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
+/// server error, a timeout or rate limit, also one that rejects a WebSocket handshake, a
+/// connection that failed or closed before the response was read, or a WebSocket or IPC
+/// connection that failed or stopped.
+///
+/// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
+/// client rejects, such as a disallowed redirect, are not transient.
+pub fn is_transient_transport_error(error: &TransportError) -> bool {
+    let Some(kind) = error.as_transport_err() else { return false };
+    // A WebSocket or IPC service that stopped reconnects on the next request.
+    if kind.is_backend_gone() {
+        return true;
+    }
+    if let Some(http) = kind.as_http_error() {
+        return is_transient_http_status(http.status) && json_rpc_error_code(error).is_none();
+    }
+    let TransportErrorKind::Custom(source) = kind else { return false };
+    if let Some(error) = source.downcast_ref::<RedactedHttpError>() {
+        return error.transient;
+    }
+    // A WebSocket or IPC connection that failed to connect.
+    if let Some(error) = source.downcast_ref::<RuntimeTransportError>() {
+        let RuntimeTransportError::TransportError(error, _) = error else { return false };
+        return is_transient_transport_error(error);
+    }
+    // A WebSocket or IPC socket error, also the last one a stopped service hands to the requests
+    // it could not send, or the last error a retry layer gave up on. Invalid data, such as a
+    // rejected TLS certificate, does not go away on its own.
+    let mut cause: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return error.kind() != io::ErrorKind::InvalidData;
+        }
+        // A WebSocket handshake the server answered with an HTTP error.
+        if let Some(tungstenite::Error::Http(response)) = error.downcast_ref() {
+            return is_transient_http_status(response.status().as_u16());
+        }
+        if let Some(error) = error.downcast_ref::<TransportError>() {
+            return is_transient_transport_error(error);
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// Returns whether a request that failed with this HTTP status may succeed later: a server
+/// error, a timeout, or a rate limit.
+const fn is_transient_http_status(status: u16) -> bool {
+    status >= 500 || matches!(status, 408 | 429)
+}
+
+/// Returns the status of a request that failed with an HTTP error, also after a retry layer gave
+/// up on it.
+///
+/// Report it instead of the error when the response body may echo secrets, such as an API key in
+/// the endpoint path.
+pub fn http_error_status(error: &TransportError) -> Option<u16> {
+    let kind = error.as_transport_err()?;
+    if let Some(http) = kind.as_http_error() {
+        return Some(http.status);
+    }
+    let TransportErrorKind::Custom(source) = kind else { return None };
+    source.source()?.downcast_ref::<TransportError>().and_then(http_error_status)
 }
 
 impl tower::Service<RequestPacket> for RuntimeTransport {
@@ -544,18 +658,75 @@ fn url_to_file_path(url: &Url) -> Result<PathBuf, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::mpp::transport::LazyAccountsProvider;
     use alloy_json_rpc::{Id as RpcId, Request};
+    use alloy_transport::SharedTransportError;
     use axum::{Json, Router, routing::post};
+    use mpp::{
+        client::PaymentProvider,
+        protocol::core::{Base64UrlJson, IntentName, MethodName, PaymentChallenge},
+    };
     use reqwest::header::HeaderMap;
     use serde_json::{Value, json};
-    use std::{io, time::Duration};
-    use tokio::{runtime::Builder, sync::Notify, time::timeout};
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        runtime::Builder,
+        sync::Notify,
+        time::timeout,
+    };
+
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use tokio::{net::UnixListener, sync::mpsc};
+
+    /// Wraps the last error like a retry layer that ran out of retries.
+    #[derive(Debug, Error)]
+    #[error("max retries exceeded")]
+    struct RetriesExhausted(#[source] TransportError);
 
     #[derive(Debug, Error)]
     #[error("request to https://example.com/private-api-key failed")]
     struct ProviderError {
         #[source]
         source: io::Error,
+    }
+
+    #[test]
+    fn public_rpc_hint_only_for_tempo_payment_failures() {
+        for (host, status, expected) in [
+            (
+                "rpc.mpp.moderato.tempo.xyz",
+                401,
+                "denied\n\nFor public RPC access, use --rpc-url https://rpc.moderato.tempo.xyz",
+            ),
+            (
+                "rpc.mpp.tempo.xyz",
+                402,
+                "denied\n\nFor public RPC access, use --rpc-url https://rpc.tempo.xyz",
+            ),
+            ("rpc.mpp.tempo.xyz", 429, "denied"),
+            ("rpc.mpp.tempo.xyz.example.org", 402, "denied"),
+        ] {
+            let endpoint = Url::parse(&format!("https://{host}")).unwrap();
+            let error = TransportErrorKind::http_error(status, "denied".to_owned());
+            let error = format_http_transport_error(error, &endpoint);
+            let http = error.as_transport_err().unwrap().as_http_error().unwrap();
+            assert_eq!(http.status, status);
+            assert_eq!(http.body, expected);
+        }
+
+        let endpoint = Url::parse("https://rpc.mpp.tempo.xyz").unwrap();
+        let error = TransportErrorKind::custom(MppHttpError::NoSupportedChallenge("unpaid".into()));
+        let error = format_http_transport_error(error, &endpoint);
+        let TransportErrorKind::Custom(source) = error.as_transport_err().unwrap() else {
+            panic!("expected a custom error");
+        };
+        assert_eq!(
+            source.to_string(),
+            "unpaid\n\nFor public RPC access, use --rpc-url https://rpc.tempo.xyz"
+        );
     }
 
     #[test]
@@ -568,13 +739,59 @@ mod tests {
             ),
         });
 
-        let report = redact_http_transport_error(error, &endpoint).to_string();
+        let report = format_http_transport_error(error, &endpoint).to_string();
 
         assert!(report.contains("https://example.com/"));
         assert!(report.contains("cast tempo login --no-browser"));
         assert!(!report.contains("password"));
         assert!(!report.contains("private-api-key"));
         assert!(!report.contains("secret"));
+    }
+
+    /// Wraps a payment error as mpp's HTTP transport does.
+    #[derive(Debug, Error)]
+    #[error("MPP HTTP request to https://rpc.mpp.tempo.xyz/ failed")]
+    struct MppHttpRequestError(#[source] mpp::client::HttpError);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unpaid_402_shows_login_guidance_once() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { std::env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let challenge = PaymentChallenge::new(
+            "test",
+            "rpc.mpp.tempo.xyz",
+            MethodName::new("tempo"),
+            IntentName::new("charge"),
+            Base64UrlJson::from_value(&json!({
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x0000000000000000000000000000000000000001",
+                "methodDetails": {"chainId": 42431}
+            }))
+            .unwrap(),
+        );
+        // An empty store has no key that can pay, which mpp reports as a payment error.
+        let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
+        let payment = provider.pay(&challenge).await.unwrap_err();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { std::env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+
+        // mpp shows the payment error in its own message and as its source.
+        let error = TransportErrorKind::custom(MppHttpRequestError(
+            mpp::client::HttpError::Payment(payment),
+        ));
+        let endpoint = Url::parse("https://rpc.mpp.tempo.xyz").unwrap();
+        assert_eq!(
+            format_http_transport_error(error, &endpoint).to_string(),
+            "MPP HTTP request to https://rpc.mpp.tempo.xyz/ failed: payment failed: Invalid \
+             configuration: RPC endpoint returned HTTP 402 Payment Required, but Foundry's Tempo \
+             Accounts store has no access key that can pay it\n\nAuthorize an access key \
+             with:\n  cast tempo login --chain-id 42431\n\nIn a headless environment, use:\n  \
+             cast tempo login --chain-id 42431 --no-browser\n\n\
+             For public RPC access, use --rpc-url https://rpc.tempo.xyz"
+        );
     }
 
     #[test]
@@ -586,7 +803,7 @@ mod tests {
             "Authorize an access key with:\n  cast tempo login"
         ));
 
-        let error = redact_http_transport_error(error, &endpoint);
+        let error = format_http_transport_error(error, &endpoint);
         let report = error.to_string();
 
         assert!(report.contains("https://example.com/"));
@@ -605,7 +822,7 @@ mod tests {
             "request to https://USER:normalized@example.com:443/different%2Fpath?key=other failed",
         );
 
-        let report = redact_http_transport_error(error, &endpoint).to_string();
+        let report = format_http_transport_error(error, &endpoint).to_string();
 
         assert!(report.contains("https://example.com/"));
         assert!(!report.contains("normalized"));
@@ -749,5 +966,163 @@ mod tests {
 
             assert_eq!(error, expected, "for {header:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn classifies_transient_transport_errors() {
+        let request = || -> RequestPacket {
+            Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap().into()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let refused = RuntimeTransportBuilder::new(closed).build().request(request()).await;
+        assert!(is_transient_transport_error(&refused.unwrap_err()));
+
+        // A server that closes the connection before it responds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                drop(listener.accept().await.unwrap());
+            }
+        });
+        let dropped = RuntimeTransportBuilder::new(url).build().request(request()).await;
+        server.abort();
+        assert!(is_transient_transport_error(&dropped.unwrap_err()));
+
+        // A server that closes the connection while it sends the response body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{").await;
+            }
+        });
+        let truncated = RuntimeTransportBuilder::new(url).build().request(request()).await;
+        server.abort();
+        assert!(is_transient_transport_error(&truncated.unwrap_err()));
+
+        // A cross-origin redirect is refused while custom headers are set.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let router = Router::new().route(
+            "/",
+            post(|| async { axum::response::Redirect::temporary("http://localhost:1/") }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let transport =
+            RuntimeTransportBuilder::new(url).with_headers(vec!["x-test: 1".to_string()]).build();
+        let redirected = transport.request(request()).await;
+        server.abort();
+        assert!(!is_transient_transport_error(&redirected.unwrap_err()));
+
+        // A WebSocket connection that fails, and the errors of a WebSocket or IPC service that
+        // stopped: the last socket error it hands to pending requests, and later sends.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let refused = RuntimeTransportBuilder::new(closed).build().request(request()).await;
+        assert!(is_transient_transport_error(&refused.unwrap_err()));
+
+        // A WebSocket handshake the server rejects, transient for the same statuses as HTTP.
+        for (status, transient) in [(503, true), (429, true), (401, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await;
+                let response = format!("HTTP/1.1 {status} Rejected\r\ncontent-length: 0\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes()).await;
+                // Hold the socket until the client hangs up, so unread bytes do not reset it.
+                let _ = stream.read(&mut request).await;
+            });
+            let rejected = RuntimeTransportBuilder::new(url).build().request(request()).await;
+            server.abort();
+            assert_eq!(is_transient_transport_error(&rejected.unwrap_err()), transient, "{status}");
+        }
+
+        let socket_error =
+            TransportErrorKind::custom(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert!(is_transient_transport_error(&SharedTransportError::new(socket_error).to_error()));
+        assert!(is_transient_transport_error(&TransportErrorKind::backend_gone()));
+        let certificate_error =
+            io::Error::new(io::ErrorKind::InvalidData, "invalid peer certificate");
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom(certificate_error)));
+        assert!(!is_transient_transport_error(&TransportErrorKind::non_retryable_str("bad auth")));
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom_str(
+            "subscription not found"
+        )));
+
+        let error_response =
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"missing trie node"}}"#;
+        for (status, body, transient) in [
+            (502, "bad gateway", true),
+            (408, "", true),
+            (429, "", true),
+            (403, "", false),
+            (500, error_response, false),
+        ] {
+            let error = TransportErrorKind::http_error(status, body.to_string());
+            assert_eq!(is_transient_transport_error(&error), transient, "{status}");
+            let exhausted = TransportErrorKind::custom(RetriesExhausted(error));
+            assert_eq!(is_transient_transport_error(&exhausted), transient, "{status}");
+            assert_eq!(http_error_status(&exhausted), Some(status));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnects_after_pubsub_service_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.ipc");
+        let listener = UnixListener::bind(&path).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0; 4096];
+                    while let Ok(n @ 1..) = stream.read(&mut chunk).await {
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut requests =
+                            serde_json::Deserializer::from_slice(&buf).into_iter::<Value>();
+                        let mut responses = Vec::new();
+                        for request in requests.by_ref().map_while(Result::ok) {
+                            let response =
+                                json!({"jsonrpc": "2.0", "id": request["id"], "result": "0x1"});
+                            responses.extend(serde_json::to_vec(&response).unwrap());
+                        }
+                        buf.drain(..requests.byte_offset());
+                        stream.write_all(&responses).await.unwrap();
+                    }
+                });
+            }
+        });
+        let transport = RuntimeTransportBuilder::new(Url::from_file_path(&path).unwrap()).build();
+        // A frontend whose pubsub service has stopped, as after it runs out of reconnect attempts.
+        let (stopped, _) = mpsc::unbounded_channel();
+        *transport.connection.write().await = Connection::Connected {
+            runtime: Handle::current().id(),
+            transport: InnerTransport::Ipc(PubSubFrontend::new(stopped)),
+        };
+
+        let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
+        for _ in 0..2 {
+            let response = transport.request(request.clone().into()).await;
+            let ResponsePacket::Single(response) = response.unwrap() else { unreachable!() };
+            assert_eq!(response.payload.as_success().unwrap().get(), r#""0x1""#);
+        }
+        server.abort();
+        // The live connection is reused, since reconnecting each request costs a handshake.
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
     }
 }

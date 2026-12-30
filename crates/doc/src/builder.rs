@@ -77,7 +77,7 @@ impl DocBuilder {
     }
 
     /// Resolve the absolute output directory.
-    fn out_dir(&self) -> PathBuf {
+    pub fn out_dir(&self) -> PathBuf {
         if self.config.out.is_absolute() {
             self.config.out.clone()
         } else {
@@ -96,19 +96,14 @@ impl DocBuilder {
             Default::default()
         });
 
-        let mut sources: Vec<(PathBuf, bool)> = source_files_iter(&self.sources, SOLC_EXTENSIONS)
-            .filter(|p| !is_ignored_path(p, &ignored, &self.root))
-            .map(|p| (p, false))
-            .collect();
-
-        if self.include_libraries {
-            for lib_dir in &self.libraries {
-                let lib_sources = source_files_iter(lib_dir, SOLC_EXTENSIONS)
-                    .filter(|p| !is_ignored_path(p, &ignored, &self.root))
-                    .map(|p| (p, true));
-                sources.extend(lib_sources);
-            }
-        }
+        let libraries = if self.include_libraries { self.libraries.as_slice() } else { &[] };
+        let mut sources = std::iter::once((&self.sources, false))
+            .chain(libraries.iter().map(|dir| (dir, true)))
+            .flat_map(|(dir, from_library)| {
+                source_files_iter(dir, SOLC_EXTENSIONS).map(move |p| (p, from_library))
+            })
+            .filter(|(p, _)| !is_ignored_path(p, &ignored, &self.root))
+            .collect::<Vec<_>>();
 
         sources.sort_by(|(a, _), (b, _)| a.cmp(b));
         let sources_count = sources.len();
@@ -141,18 +136,16 @@ impl DocBuilder {
                 .map(|(path, from_library)| -> RenderResult {
                     let abs_path = root.join(path);
 
+                    let warn_missing = |what| {
+                        if !from_library {
+                            warn!("{what} for {}", abs_path.display());
+                        }
+                        Ok(Vec::new())
+                    };
                     let Some((_, ast_source)) = gcx.get_ast_source(&abs_path) else {
-                        if !from_library {
-                            warn!("AST source not found for {}", abs_path.display());
-                        }
-                        return Ok(Vec::new());
+                        return warn_missing("AST source not found");
                     };
-                    let Some(ast) = &ast_source.ast else {
-                        if !from_library {
-                            warn!("AST missing for {}", abs_path.display());
-                        }
-                        return Ok(Vec::new());
-                    };
+                    let Some(ast) = &ast_source.ast else { return warn_missing("AST missing") };
 
                     // For sources outside the project root (e.g. library deps that live under a
                     // different prefix), synthesise a safe relative path so that
@@ -186,19 +179,16 @@ impl DocBuilder {
                             &deployments,
                         )
                     }));
-                    match result {
-                        Ok(pages) => Ok(pages),
-                        Err(_) => {
-                            // Ignore failures from library files; surface user errors.
-                            if *from_library {
-                                debug!("rendering failed for library file {}", abs_path.display());
-                                Ok(Vec::new())
-                            } else {
-                                error!("rendering panicked for {}", abs_path.display());
-                                Err(abs_path)
-                            }
+                    result.or_else(|_| {
+                        // Ignore failures from library files; surface user errors.
+                        if *from_library {
+                            debug!("rendering failed for library file {}", abs_path.display());
+                            Ok(Vec::new())
+                        } else {
+                            error!("rendering panicked for {}", abs_path.display());
+                            Err(abs_path)
                         }
-                    }
+                    })
                 })
                 .collect();
 
@@ -236,8 +226,8 @@ type RenderResult = std::result::Result<Vec<(PathBuf, String)>, PathBuf>;
 /// Write successful pages, but do not change ownership or prune if a user source failed.
 fn write_pages(results: Vec<RenderResult>, pages_dir: &Path) -> Result<Vec<PathBuf>> {
     // Split rendered pages from panicked user sources.
-    let mut failed: Vec<PathBuf> = Vec::new();
-    let mut all_rel: Vec<PathBuf> = Vec::new();
+    let mut failed = Vec::new();
+    let mut all_rel = Vec::new();
     for result in results {
         let page_list = match result {
             Ok(pages) => pages,
@@ -296,14 +286,11 @@ fn update_manifest(pages_dir: &Path, all_rel: &[PathBuf]) -> Result<()> {
             let _ = fs::remove_file(&stale_abs);
         }
     }
-    // Write new manifest.
-    {
-        let mut manifest_lines: Vec<String> =
-            all_rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        manifest_lines.sort();
-        fs::create_dir_all(pages_dir)?;
-        fs::write(&manifest_path, manifest_lines.join("\n") + "\n")?;
-    }
+    // Write new manifest. Lines sort as strings, which can differ from path order.
+    let mut manifest_lines = all_rel.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>();
+    manifest_lines.sort();
+    fs::create_dir_all(pages_dir)?;
+    fs::write(&manifest_path, manifest_lines.join("\n") + "\n")?;
     Ok(())
 }
 

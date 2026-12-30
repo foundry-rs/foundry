@@ -1,8 +1,5 @@
 use crate::cmd::test::TestOutcome;
-use comfy_table::{
-    Cell, Color, Row, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Color, Row, Table};
 use foundry_common::shell;
 use foundry_evm::executors::invariant::InvariantMetrics;
 use itertools::Itertools;
@@ -43,8 +40,8 @@ impl TestSummaryReport<'_> {
                 let (suite_path, suite_name) = contract.split_once(':').unwrap();
                 let mut result = json!({
                     "suite": suite_name,
-                    "passed": suite.successes().count(),
-                    "failed": suite.failures().count(),
+                    "passed": suite.passed(),
+                    "failed": suite.failed(),
                     "skipped": suite.skipped(),
                 });
                 if self.is_detailed {
@@ -58,7 +55,7 @@ impl TestSummaryReport<'_> {
     }
 
     fn format_table_output(&self) -> Table {
-        let mut table = new_table();
+        let mut table = shell::table();
         let mut row = Row::from(vec![
             Cell::new("Test Suite"),
             Cell::new("Passed").fg(Color::Green),
@@ -79,8 +76,8 @@ impl TestSummaryReport<'_> {
             };
             let mut row = Row::from(vec![
                 Cell::new(suite_name),
-                count_cell(suite.successes().count(), Color::Green),
-                count_cell(suite.failures().count(), Color::Red),
+                count_cell(suite.passed(), Color::Green),
+                count_cell(suite.failed(), Color::Red),
                 count_cell(suite.skipped(), Color::Yellow),
             ]);
             if self.is_detailed {
@@ -91,17 +88,6 @@ impl TestSummaryReport<'_> {
         }
         table
     }
-}
-
-/// Creates a table styled for the current shell output format.
-fn new_table() -> Table {
-    let mut table = Table::new();
-    if shell::is_markdown() {
-        table.load_style(ASCII_MARKDOWN);
-    } else {
-        table.load_style(ASCII_FULL.with_rounded_corners());
-    }
-    table
 }
 
 /// Helper function to create the invariant metrics table.
@@ -120,7 +106,7 @@ fn new_table() -> Table {
 pub(crate) fn format_invariant_metrics_table(
     test_metrics: &HashMap<String, InvariantMetrics>,
 ) -> Table {
-    let mut table = new_table();
+    let mut table = shell::table();
     table.set_header(vec![
         Cell::new("Contract"),
         Cell::new("Selector"),

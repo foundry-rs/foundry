@@ -64,6 +64,16 @@ Error: unexpected length
 }
 
 #[casttest]
+fn rlp_bare_hex_with_exponent(cmd: _) {
+    cmd.args(["to-rlp", "1e10"]).assert_success().stdout_eq("0x821e10\n");
+    cmd.cast_fuse().args(["to-rlp", "1E10"]).assert_success().stdout_eq("0x821e10\n");
+    cmd.cast_fuse().args(["to-rlp", "10"]).assert_success().stdout_eq("0x0a\n");
+    cmd.cast_fuse().args(["to-rlp", r#"[10,"1e10"]"#]).assert_success().stdout_eq("0xc40a821e10\n");
+    cmd.cast_fuse().args(["to-rlp", "[1e10]"]).assert_failure();
+    cmd.cast_fuse().args(["to-rlp", "1e2"]).assert_failure();
+}
+
+#[casttest]
 fn to_bytes_memory(cmd: _) {
     cmd.args(["to-bytes-memory", "0x1234"]).assert_success().stdout_eq(str![[r#"
 0x00000000000000000000000000000000000000000000000000000000000000021234000000000000000000000000000000000000000000000000000000000000
@@ -398,6 +408,17 @@ fn to_utf8(cmd: _) {
         .args(["to-utf8", "0x547572626f44617070546f6f6c73"])
         .assert_success()
         .stdout_eq("TurboDappTools\n");
+    cmd.cast_fuse().args(["to-utf8"]).stdin("0x68656c6c6f\n").assert_success().stdout_eq("hello\n");
+    cmd.cast_fuse()
+        .args(["to-utf8"])
+        .stdin(" \t0x2068656c6c6f20\r\n")
+        .assert_success()
+        .stdout_eq(" hello \n");
+    cmd.cast_fuse()
+        .args(["to-utf8"])
+        .stdin("0xzz\n")
+        .assert_failure()
+        .stderr_eq("Error: invalid character 'z' at position 0\n");
 }
 
 #[casttest]
@@ -423,9 +444,26 @@ fn from_fixed_point(cmd: _) {
 
 #[casttest]
 fn to_hexdata(cmd: _) {
-    cmd.cast_fuse().args(["to-hexdata", "0xAB:cd:1"]).assert_success().stdout_eq("0xabcd1\n");
+    cmd.cast_fuse().args(["to-hexdata", "0xAB:cd:01"]).assert_success().stdout_eq("0xabcd01\n");
     cmd.cast_fuse().args(["to-hexdata", "0x01:zz"]).assert_failure().stderr_eq(str![[r#"
 Error: invalid hex data: 01zz
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x0x12"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 0x12
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x12:0x0x34"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 120x34
+
+"#]]);
+    // A joined result with an odd number of digits is not valid hex data.
+    cmd.cast_fuse().args(["to-hexdata", "0x1:0x23"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 123
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x1"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 1
 
 "#]]);
 }
@@ -438,6 +476,15 @@ Error: invalid hex data: 01zz
 "#]]);
     cmd.cast_fuse().args(["concat-hex", "0x00", "0x01"]).assert_success().stdout_eq("0x0001\n");
     cmd.cast_fuse().args(["concat-hex", "1", "2"]).assert_success().stdout_eq("0x12\n");
+    // A joined result with an odd number of digits is not valid hex data.
+    cmd.cast_fuse().args(["concat-hex", "0x123", "0x45"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 12345
+
+"#]]);
+    cmd.cast_fuse().args(["concat-hex", "0x1"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 1
+
+"#]]);
 }
 
 #[casttest]
@@ -630,6 +677,16 @@ fn to_bytes32(cmd: _) {
         .args(["to-bytes32", "1234"])
         .assert_success()
         .stdout_eq("0x1234000000000000000000000000000000000000000000000000000000000000\n");
+}
+
+#[casttest]
+fn to_bytes32_rejects_odd_length_hex(cmd: _) {
+    for value in ["0x123", "123"] {
+        cmd.cast_fuse()
+            .args(["to-bytes32", value])
+            .assert_failure()
+            .stderr_eq("Error: odd number of digits\n");
+    }
 }
 
 #[casttest]

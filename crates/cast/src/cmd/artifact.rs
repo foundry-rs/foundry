@@ -1,4 +1,4 @@
-use super::creation_code::{fetch_creation_code, load_abi, parse_code_output};
+use super::creation_code::{fetch_creation_code, load_abi, split_constructor_args};
 use alloy_primitives::Address;
 use clap::Parser;
 use eyre::Result;
@@ -47,10 +47,8 @@ impl ArtifactArgs {
         let Self { contract, output, abi_path, .. } = self;
 
         let bytecode = fetch_creation_code(&mut config, contract).await?;
-        let abi_path = abi_path.as_deref();
-        let abi = load_abi(contract, &config, abi_path).await?;
-        let bytecode =
-            parse_code_output(bytecode, contract, &config, abi_path, true, false).await?;
+        let abi = load_abi(contract, &config, abi_path.as_deref()).await?;
+        let bytecode = split_constructor_args(bytecode, &abi, true, false)?;
 
         let artifact = json!({ "abi": abi, "bytecode": { "object": bytecode } });
         let artifact = serde_json::to_string_pretty(&artifact)?;

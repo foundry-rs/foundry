@@ -1,9 +1,10 @@
 use super::{
     contracts::{ISafe, ISafeLegacy},
     rpc_provider,
-    service::{SafeServiceOpts, SafeTransaction},
+    service::SafeServiceOpts,
     transaction::SafeSendOpts,
 };
+use crate::tx::poll_interval_parser;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types::Log;
 use alloy_sol_types::{SolCall, SolEvent};
@@ -30,7 +31,7 @@ pub struct ExecuteArgs {
     timeout: Option<u64>,
 
     /// Polling interval for the execution receipt, in seconds.
-    #[arg(long, env = "ETH_POLL_INTERVAL")]
+    #[arg(long, env = "ETH_POLL_INTERVAL", value_parser = poll_interval_parser())]
     poll_interval: Option<u64>,
 
     #[command(flatten)]
@@ -55,8 +56,8 @@ impl ExecuteArgs {
                 .unwrap_or_default()
         );
 
-        transaction.verify_hash(safe, &provider, chain_id).await?;
-        let transaction_nonce = SafeTransaction::number(&transaction.nonce, "nonce")?;
+        let safe_tx = transaction.verify_hash(safe, &provider, chain_id).await?;
+        let transaction_nonce = safe_tx.nonce;
         let current_nonce = ISafe::new(safe, &provider)
             .nonce()
             .call()
@@ -71,15 +72,15 @@ impl ExecuteArgs {
 
         sh_status!("Executing Safe transaction {safe_tx_hash}")?;
         let calldata = ISafe::execTransactionCall {
-            to: transaction.to,
-            value: SafeTransaction::number(&transaction.value, "value")?,
-            data: transaction.data.clone(),
-            operation: transaction.operation,
-            safeTxGas: SafeTransaction::number(&transaction.safe_tx_gas, "safeTxGas")?,
-            baseGas: SafeTransaction::number(&transaction.base_gas, "baseGas")?,
-            gasPrice: SafeTransaction::number(&transaction.gas_price, "gasPrice")?,
-            gasToken: transaction.gas_token,
-            refundReceiver: transaction.refund_receiver,
+            to: safe_tx.to,
+            value: safe_tx.value,
+            data: safe_tx.data,
+            operation: safe_tx.operation,
+            safeTxGas: safe_tx.safeTxGas,
+            baseGas: safe_tx.baseGas,
+            gasPrice: safe_tx.gasPrice,
+            gasToken: safe_tx.gasToken,
+            refundReceiver: safe_tx.refundReceiver,
             signatures,
         }
         .abi_encode()

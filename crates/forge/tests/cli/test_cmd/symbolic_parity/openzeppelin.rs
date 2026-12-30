@@ -1,16 +1,14 @@
-use super::{assert_symbolic, assert_symbolic_witness};
-use crate::skip_unless_z3;
+use super::{assert_symbolic_witness, json_test_result, symbolic_test, symbolic_test_json};
 use foundry_test_utils::{forgetest_init, str};
 
-// ---------------------------------------------------------------------------
-// ERC4626 inflation / first-depositor donation attack.
-// ---------------------------------------------------------------------------
-// Classic DeFi bug: vault without virtual offset lets attacker donate raw
-// assets after depositing 1 wei, so the next depositor's shares round to 0.
+// The token properties below share one `--symbolic` run.
 #[forgetest_init]
-fn erc4626_inflation_attack(prj: _, cmd: _) {
-    skip_unless_z3!("erc4626_inflation_attack");
-
+fn erc_token_check_properties(prj: _, cmd: _) {
+    // -----------------------------------------------------------------------
+    // ERC4626 inflation / first-depositor donation attack.
+    // -----------------------------------------------------------------------
+    // Classic DeFi bug: vault without virtual offset lets attacker donate raw
+    // assets after depositing 1 wei, so the next depositor's shares round to 0.
     prj.add_test(
         "Erc4626Inflation.t.sol",
         r#"
@@ -53,38 +51,14 @@ contract Erc4626Inflation is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDepositReturnsShares",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/Erc4626Inflation.t.sol:Erc4626Inflation
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDepositReturnsShares(uint64,uint128,uint64) ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --rerun` to retry only the 1 failed test
-
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// ERC20 approve overwrite race — classic non-atomic approve footgun.
-// ---------------------------------------------------------------------------
-// The canonical front-run sequence is encoded literally in the test body:
-// owner `approve(N1)` → spender `transferFrom(N1)` → owner `approve(N2)` →
-// spender `transferFrom(N2)`. The engine does NOT discover the interleaving
-// itself; it solves for symbolic `N1`, `N2` over this fixed call sequence and
-// witnesses the property violation `balanceOf(spender) > max(N1, N2)`.
-#[forgetest_init]
-fn erc20_approve_race(prj: _, cmd: _) {
-    skip_unless_z3!("erc20_approve_race");
-
+    // -----------------------------------------------------------------------
+    // ERC20 approve overwrite race — classic non-atomic approve footgun.
+    // -----------------------------------------------------------------------
+    // The canonical front-run sequence is encoded literally in the test body:
+    // owner `approve(N1)` → spender `transferFrom(N1)` → owner `approve(N2)` →
+    // spender `transferFrom(N2)`. The engine does NOT discover the interleaving
+    // itself; it solves for symbolic `N1`, `N2` over this fixed call sequence and
+    // witnesses the property violation `balanceOf(spender) > max(N1, N2)`.
     prj.add_test(
         "Erc20ApproveRace.t.sol",
         r#"
@@ -142,89 +116,11 @@ contract Erc20ApproveRace is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkApproveRace"]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/Erc20ApproveRace.t.sol:Erc20ApproveRace
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkApproveRace(uint64,uint64) ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --rerun` to retry only the 1 failed test
-
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// ERC721 ownership uniqueness — bounded stateful proof.
-// ---------------------------------------------------------------------------
-// Two-token minimal NFT: ownership is unique per id and never falls to the
-// zero address after mint. Symbolic invariant should PROVE within depth 2.
-#[forgetest_init]
-fn erc721_unique_ownership_passes(prj: _, cmd: _) {
-    skip_unless_z3!("erc721_unique_ownership_passes");
-
-    prj.add_test(
-        "Erc721Ownership.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract MiniNft {
-    mapping(uint256 => address) public ownerOf;
-    address constant A = address(0xA);
-    address constant B = address(0xB);
-
-    constructor() {
-        ownerOf[1] = A;
-        ownerOf[2] = B;
-    }
-
-    function transferFrom(uint256 id, address to) external {
-        require(id == 1 || id == 2);
-        require(to != address(0));
-        require(msg.sender == ownerOf[id]);
-        ownerOf[id] = to;
-    }
-}
-
-contract Erc721Ownership is Test {
-    MiniNft nft;
-
-    function setUp() public {
-        nft = new MiniNft();
-        targetContract(address(nft));
-    }
-
-    /// forge-config: default.symbolic.invariant_depth = 2
-    function invariant_ownerNonZero() public view {
-        assertTrue(nft.ownerOf(1) != address(0));
-        assertTrue(nft.ownerOf(2) != address(0));
-    }
-}
-"#,
-    );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "invariant_ownerNonZero"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/Erc721Ownership.t.sol:Erc721Ownership
-[PASS] invariant_ownerNonZero() ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// ERC4626 deposit → withdraw round-trip — single user, no fee.
-// ---------------------------------------------------------------------------
-// Property: a user who deposits and then withdraws should get back exactly
-// what they put in. Engine should PROVE this for an honest 1:1 vault.
-#[forgetest_init]
-fn erc4626_roundtrip_passes(prj: _, cmd: _) {
-    skip_unless_z3!("erc4626_roundtrip_passes");
-
+    // -----------------------------------------------------------------------
+    // ERC4626 deposit → withdraw round-trip — single user, no fee.
+    // -----------------------------------------------------------------------
+    // Property: a user who deposits and then withdraws should get back exactly
+    // what they put in. Engine should PROVE this for an honest 1:1 vault.
     prj.add_test(
         "Erc4626Roundtrip.t.sol",
         r#"
@@ -259,12 +155,87 @@ contract Erc4626Roundtrip {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkSingleUserRoundtrip"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test(
+        "^(checkDepositReturnsShares|checkApproveRace|checkSingleUserRoundtrip)\\(",
+    )))
+    .failure()
+    .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/Erc4626Roundtrip.t.sol:Erc4626Roundtrip
 [PASS] checkSingleUserRoundtrip(uint64) ([METRICS])
 ...
+Failing tests:
+Encountered 1 failing test in test/Erc20ApproveRace.t.sol:Erc20ApproveRace
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkApproveRace(uint64,uint64) ([METRICS])
+
+Encountered 1 failing test in test/Erc4626Inflation.t.sol:Erc4626Inflation
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDepositReturnsShares(uint64,uint128,uint64) ([METRICS])
+
+Encountered a total of 2 failing tests, 1 tests succeeded
+
+Tip: Run `forge test --symbolic --rerun` to retry only the 2 failed tests
+
 "#]]);
+}
+
+// ---------------------------------------------------------------------------
+// ERC721 ownership uniqueness — bounded stateful proof.
+// ---------------------------------------------------------------------------
+// Two-token minimal NFT: ownership is unique per id and never falls to the
+// zero address after mint. Symbolic invariant should PROVE within depth 2.
+#[forgetest_init]
+fn erc721_unique_ownership_passes(prj: _, cmd: _) {
+    // A concrete fuzz fallback must not satisfy this symbolic parity test.
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "Erc721Ownership.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MiniNft {
+    mapping(uint256 => address) public ownerOf;
+    address constant A = address(0xA11CE);
+    address constant B = address(0xB0B);
+
+    constructor() {
+        ownerOf[1] = A;
+        ownerOf[2] = B;
+    }
+
+    function transferFrom(uint256 id, address to) external {
+        require(id == 1 || id == 2);
+        require(to != address(0));
+        require(msg.sender == ownerOf[id]);
+        ownerOf[id] = to;
+    }
+}
+
+contract Erc721Ownership is Test {
+    MiniNft nft;
+
+    function setUp() public {
+        nft = new MiniNft();
+        targetContract(address(nft));
+        targetSender(address(0xA11CE));
+        targetSender(address(0xB0B));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_ownerNonZero() public view {
+        assertTrue(nft.ownerOf(1) != address(0));
+        assertTrue(nft.ownerOf(2) != address(0));
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(symbolic_test_json("invariant_ownerNonZero"))
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_ownerNonZero()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
 }

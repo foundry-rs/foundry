@@ -18,8 +18,8 @@ use foundry_cli::{
     opts::{EtherscanOpts, RpcOpts},
     utils::{self, LoadConfig},
 };
-use foundry_common::{ContractsByArtifact, compile::ProjectCompiler};
-use foundry_compilers::{artifacts::EvmVersion, info::ContractInfo};
+use foundry_common::{ContractsByArtifact, compile::ProjectCompiler, has_metadata_hash};
+use foundry_compilers::{SVM_BUILD, artifacts::EvmVersion, info::ContractInfo, svm_untagged};
 use foundry_config::{
     Chain, Config, NamedChain,
     figment::{
@@ -30,7 +30,7 @@ use foundry_config::{
 };
 use itertools::Itertools;
 use reqwest::{Client, StatusCode, Url};
-use semver::BuildMetadata;
+use semver::{BuildMetadata, Version};
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
 
@@ -414,6 +414,13 @@ pub struct VerifyArgs {
     #[arg(long, help_heading = "Compiler options")]
     pub no_auto_detect: bool,
 
+    /// Disable dynamic test linking when finding the contract by its deployed code.
+    ///
+    /// Use this when the project is built with `--no-dynamic-test-linking`, so the lookup reuses
+    /// that build cache.
+    #[arg(long, help_heading = "Compiler options")]
+    pub no_dynamic_test_linking: bool,
+
     /// Specify the solc version, path, or executable name on `PATH` to build with.
     ///
     /// Valid values are in the format `x.y.z`, `solc:x.y.z`, `path/to/solc`, or `solc`.
@@ -533,12 +540,18 @@ impl FigmentProvider for VerifyArgs {
             dict.insert("auto_detect_solc".to_string(), Value::serialize(false)?);
         }
 
+        if self.no_dynamic_test_linking {
+            dict.insert("dynamic_test_linking".to_string(), Value::serialize(false)?);
+        }
+
         if let Some(ref solc) = self.use_solc {
             let solc = solc.trim_start_matches("solc:");
             dict.insert("solc".to_string(), Value::serialize(solc)?);
         }
 
-        if let Some(api_key) = &self.verifier.verifier_api_key {
+        if let Some(api_key) = &self.verifier.verifier_api_key
+            && Config::option_outranks_env("etherscan_api_key", api_key, "VERIFIER_API_KEY")
+        {
             dict.insert("etherscan_api_key".into(), api_key.as_str().into());
         }
 
@@ -821,18 +834,48 @@ impl VerifyArgs {
             };
 
             let cache = project.read_cache_file().ok();
+            // A restriction can build the target with another compiler than the configured one,
+            // identified by the end of the build metadata of its versions.
+            let compiler =
+                project.restrictions.get(&contract_path).and_then(|r| r.compiler.clone());
 
             let mut version = if let Some(ref version) = self.compiler_version {
                 version.trim_start_matches('v').parse()?
-            } else if let Some(ref solc) = config.solc {
+            } else if let Some(ref solc) = config.solc
+                && compiler.is_none()
+            {
                 solc.try_version()?
             } else if let Some(entry) =
                 cache.as_ref().and_then(|cache| cache.files.get(&contract_path).cloned())
             {
+                // An unrestricted target may have been built with any compiler, such as Solar
+                // through `--use`, so only the builds of restricted importers are left out.
+                let restriction_builds = project
+                    .restrictions
+                    .values()
+                    .filter_map(|r| r.compiler.as_ref())
+                    .collect::<HashSet<_>>();
                 let unique_versions = entry
                     .artifacts
                     .get(&contract.name)
-                    .map(|artifacts| artifacts.keys().collect::<HashSet<_>>())
+                    .map(|artifacts| {
+                        let matching = artifacts
+                            .keys()
+                            .filter(|v| match &compiler {
+                                Some(build) => v.build.as_str().ends_with(build.as_str()),
+                                None => !restriction_builds
+                                    .iter()
+                                    .any(|build| v.build.as_str().ends_with(build.as_str())),
+                            })
+                            .collect::<HashSet<_>>();
+                        // A build with `--use` of a restriction's compiler is the only build of
+                        // an unrestricted target.
+                        if matching.is_empty() && compiler.is_none() {
+                            artifacts.keys().collect()
+                        } else {
+                            matching
+                        }
+                    })
                     .unwrap_or_default();
 
                 if unique_versions.is_empty() {
@@ -874,7 +917,18 @@ impl VerifyArgs {
                     .artifacts
                     .get(&contract.name)
                     .and_then(|artifacts| {
-                        let mut cached_artifacts = artifacts.get(&version);
+                        // A target restricted to solc releases is cached under the tagged release,
+                        // apart from the builds of importers that aren't restricted.
+                        let release = Version { build: BuildMetadata::EMPTY, ..version.clone() };
+                        let mut cached_artifacts = artifacts
+                            .iter()
+                            .find_map(|(cached, artifacts)| {
+                                compiler.as_ref().filter(|build| build.as_str() == SVM_BUILD)?;
+                                let cached = svm_untagged(cached)?;
+                                (Version { build: BuildMetadata::EMPTY, ..cached } == release)
+                                    .then_some(artifacts)
+                            })
+                            .or_else(|| artifacts.get(&version));
                         // If we try to verify with specific build version and no cached artifacts
                         // found, then check if we have artifacts cached for same version but
                         // without any build metadata.
@@ -935,14 +989,41 @@ impl VerifyArgs {
             let provider = utils::get_provider(&config)?;
             let code = provider.get_code_at(self.address).await?;
 
-            let output = ProjectCompiler::new().quiet(true).compile(&project)?;
-            let contracts = ContractsByArtifact::new(
-                output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
-            );
-
-            let Some((artifact_id, _)) =
-                contracts.find_by_deployed_code_exact_unambiguous(&code)?
-            else {
+            // Match the build's dynamic test linking so the build cache stays valid. It rewrites
+            // test contracts, so a contract that embeds one is only found by a native compile,
+            // which runs only when the first lookup has no unique exact match. Without a metadata
+            // hash, an exact match does not identify the source, so only the native lookup can
+            // report ambiguity.
+            let mut found = None;
+            let first_pass = config.dynamic_test_linking && has_metadata_hash(&code);
+            for dynamic_test_linking in [first_pass, false] {
+                let output = ProjectCompiler::new()
+                    .quiet(true)
+                    .bail(!dynamic_test_linking)
+                    .dynamic_test_linking(dynamic_test_linking)
+                    .compile(&project)?;
+                // Rewritten sources can fail where native ones compile.
+                if dynamic_test_linking && output.has_compiler_errors() {
+                    continue;
+                }
+                let contracts = ContractsByArtifact::new(
+                    output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
+                );
+                if !dynamic_test_linking {
+                    found = contracts
+                        .find_by_deployed_code_exact_unambiguous(&code)?
+                        .map(|(id, _)| id.clone());
+                    break;
+                }
+                // Trust only an exact match here: a match without metadata could be a copy of a
+                // test contract that dynamic linking rewrote.
+                found =
+                    contracts.find_by_deployed_code_exact_unique(&code).map(|(id, _)| id.clone());
+                if found.is_some() {
+                    break;
+                }
+            }
+            let Some(artifact_id) = found else {
                 eyre::bail!(format!(
                     "Bytecode at {} does not match any local contracts",
                     self.address
@@ -1024,12 +1105,7 @@ impl FigmentProvider for VerifyCheckArgs {
     }
 
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
-        let mut dict = self.etherscan.dict();
-        if let Some(api_key) = &self.etherscan.key {
-            dict.insert("etherscan_api_key".into(), api_key.as_str().into());
-        }
-
-        Ok(Map::from([(Config::selected_profile(), dict)]))
+        Ok(Map::from([(Config::selected_profile(), self.etherscan.dict())]))
     }
 }
 

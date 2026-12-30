@@ -14,8 +14,9 @@ use foundry_test_utils::{
     foundry_compilers::PathStyle,
     rpc::next_etherscan_api_key,
     snapbox::IntoData,
-    util::{OTHER_SOLC_VERSION, OutputExt, read_string},
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION, read_string},
 };
+use path_slash::PathBufExt;
 use std::{
     fs,
     path::Path,
@@ -44,7 +45,8 @@ Options:
           Print help (see a summary with '-h')
 
   -j, --threads <THREADS>
-          Number of threads to use. Specifying 0 defaults to the number of logical cores
+          Number of threads to use; also caps parallel solc processes. Specifying 0 defaults to the
+          number of logical cores
           
           [alias: --jobs]
 
@@ -1037,8 +1039,8 @@ Installing tempo-std in [..] (url: https://github.com/tempoxyz/tempo-std, tag: N
     );
     assert!(
         foundry_toml.contains("[rpc_endpoints]")
-            && foundry_toml.contains("tempo = \"https://rpc.mpp.tempo.xyz\"")
-            && foundry_toml.contains("moderato = \"https://rpc.mpp.moderato.tempo.xyz\""),
+            && foundry_toml.contains("tempo = \"https://rpc.tempo.xyz\"")
+            && foundry_toml.contains("moderato = \"https://rpc.moderato.tempo.xyz\""),
         "foundry.toml should contain tempo rpc_endpoints, got:\n{foundry_toml}"
     );
 
@@ -1058,6 +1060,20 @@ Installing tempo-std in [..] (url: https://github.com/tempoxyz/tempo-std, tag: N
     assert!(prj.root().join(".github").join("workflows").join("test.yml").exists());
 
     assert!(prj.root().join("README.md").exists());
+
+    // The template builds without lint warnings, which are printed to stderr.
+    cmd.forge_fuse()
+        .arg("build")
+        .arg("--root")
+        .arg(prj.root())
+        .assert_success()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+"#]])
+        .stderr_eq(str![""]);
 }
 
 // checks that `forge init --network tempo` correctly setup network key in config
@@ -1638,6 +1654,32 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 }
 
 #[forgetest]
+fn snapshot_fuzz_seed_overrides(prj: _, cmd: _) {
+    prj.add_test(
+        "Fuzz.t.sol",
+        r#"
+contract FuzzTest {
+    function testFuzz(uint256 rounds) public pure {
+        for (uint256 i; i < rounds % 1000; i++) {}
+    }
+}
+"#,
+    );
+    let mut snapshot = |seed_env: &str, args: &[&str]| {
+        cmd.forge_fuse().env("FOUNDRY_FUZZ_SEED", seed_env);
+        cmd.arg("snapshot").args(args).assert_success();
+        fs::read_to_string(prj.root().join(".gas-snapshot")).unwrap()
+    };
+    let default = snapshot("", &[]);
+    let seeds = ["1", "2"].map(|seed| snapshot("", &["--fuzz-seed", seed]));
+    assert_ne!(default, seeds[0]);
+    assert_ne!(seeds[0], seeds[1]);
+
+    assert_eq!(snapshot("1", &[]), seeds[0]);
+    assert_eq!(snapshot("1", &["--fuzz-seed", "2"]), seeds[1]);
+}
+
+#[forgetest]
 fn snapshot_list_preserves_baseline(prj: _, cmd: _) {
     prj.add_test("Listed.t.sol", "contract Listed { function testGas() public pure {} }");
     let path = prj.root().join(".gas-snapshot");
@@ -1670,6 +1712,29 @@ fn snapshot_debug_preserves_baseline(prj: _, cmd: _) {
     assert_eq!(fs::read(path).unwrap(), baseline);
     for flag in ["--check", "--diff"] {
         cmd.forge_fuse().args(["snapshot", "--debug", flag]).assert_code(2);
+    }
+}
+
+#[forgetest]
+fn snapshot_no_matching_tests(prj: _, cmd: _) {
+    prj.add_test("Bench.t.sol", "contract Bench { function testGas() public pure {} }");
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"Bench:testGas() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    let args = ["snapshot", "--match-test", "missing"];
+    cmd.args(args).assert_success();
+    assert_eq!(fs::read(path).unwrap(), baseline);
+
+    cmd.forge_fuse().args(args).args(["--snap", "new.snap"]).assert_success();
+    assert!(!prj.root().join("new.snap").exists());
+
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(args).arg(flag).assert_code(1).stderr_eq(str![[r#"
+...
+Error: cannot compare gas snapshots: no tests were executed
+
+"#]]);
     }
 }
 
@@ -1803,6 +1868,115 @@ contract InvariantSnapshotTest {
     );
     assert!(snapshot.contains("InvariantSnapshotTest:invariant_count_is_non_negative()"));
     assert!(snapshot.contains("InvariantSnapshotTest:invariant_count_is_not_max()"));
+}
+
+#[forgetest]
+fn snapshot_reads_optimization_invariants(prj: _, cmd: _) {
+    prj.add_test(
+        "Optimize.t.sol",
+        r#"
+contract Handler {
+    function step() external {}
+}
+
+contract OptimizeTest {
+    function setUp() public { new Handler(); }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 2
+    function invariant_score() public pure returns (int256) { return -2; }
+
+    function test_unit() public pure {}
+}
+"#,
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"OptimizeTest:invariant_score() (best: -2, runs: 1, calls: 2)
+OptimizeTest:test_unit() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check", "--match-test", "test_unit"]).assert_success();
+
+    // The best value is not gas, so check and diff skip the row instead of comparing zeros.
+    let path = prj.root().join(".gas-snapshot");
+    fs::write(&path, read_string(&path).replace("best: -2", "best: 5")).unwrap();
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--diff"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
+━ OptimizeTest::test_unit() ([GAS] → [..] | 0 0.000%)
+
+"#]])
+        .stderr_eq(str![[r#"
+...
+Total tests: 1, ↑ 0, ↓ 0, ━ 1
+Overall gas change: 0 (0.000%)
+
+"#]]);
+}
+
+// Failed corpus replays depend on the local corpus, so they must not reach the snapshot file.
+#[forgetest_init]
+fn snapshot_omits_failed_corpus_replays(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 2;
+        config.invariant.depth = 5;
+        config.invariant.workers =
+            foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+        config.invariant.corpus.corpus_gzip = false;
+    });
+    let add_test = |selector: &str| {
+        prj.add_test(
+            "CorpusSnapshot.t.sol",
+            &format!(
+                r#"
+import {{Test}} from "forge-std/Test.sol";
+
+contract Target {{
+    function touch() external {{}}
+    function other() external {{}}
+}}
+
+contract CorpusSnapshotTest is Test {{
+    Target target;
+
+    function setUp() public {{
+        target = new Target();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = Target.{selector}.selector;
+        targetSelector(FuzzSelector({{addr: address(target), selectors: selectors}}));
+    }}
+
+    function invariant_ok() public pure {{}}
+}}
+"#
+            ),
+        );
+    };
+
+    add_test("touch");
+    cmd.args(["test", "--mc", "CorpusSnapshotTest"]).assert_success();
+
+    // Changing the selector makes the persisted corpus entries fail to replay.
+    add_test("other");
+    cmd.forge_fuse().args(["snapshot", "--mc", "CorpusSnapshotTest"]).assert_success().stdout_eq(
+        str![[r#"
+...
+[PASS] invariant_ok() (runs: 2, calls: 10, reverts: 0, failed corpus replays: [..])
+...
+"#]],
+    );
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str!["CorpusSnapshotTest:invariant_ok() (runs: 2, calls: 10, reverts: 0)"]
+    );
+    cmd.forge_fuse().args(["snapshot", "--mc", "CorpusSnapshotTest", "--check"]).assert_success();
 }
 
 // tests that `forge snapshot --diff` keeps per-test diff rows on stdout but moves summary to stderr
@@ -2061,6 +2235,194 @@ fn deny_warnings_allows_solar_experimental_codegen(prj: _, cmd: _) {
     cmd.args(["build"]).assert_success();
 }
 
+// A restriction's `compiler` builds its paths with solc in a Solar project, since Solar implements
+// only 0.8, and with Solar in a solc project. Inspection and verification of a file built by solc
+// target that solc release.
+#[forgetest]
+fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
+    Solc::find_or_install(&"0.7.6".parse().unwrap()).unwrap();
+    prj.add_source("New.sol", "pragma solidity ^0.8.0; contract New { uint256 public x = 1; }");
+    prj.add_source("Old.sol", "pragma solidity =0.7.6; contract Old { uint256 public x = 1; }");
+    let solar = prj.ensure_foundry_bin("solar");
+    prj.update_config(|config| {
+        config.solc = Some(SolcReq::Local(solar.clone()));
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Old.sol", "compiler": "solc", "version": "=0.7.6" }
+        ]))
+        .unwrap();
+    });
+    let compiler = |name: &str| {
+        let artifact = prj.artifacts().join(format!("{name}.sol/{name}.json"));
+        let artifact: serde_json::Value = serde_json::from_str(&read_string(artifact)).unwrap();
+        artifact["metadata"]["compiler"]["version"].as_str().unwrap().to_string()
+    };
+
+    let solc = Solc::find_svm_installed_version(&"0.7.6".parse().unwrap()).unwrap().unwrap();
+
+    cmd.arg("build").assert_success();
+    assert_eq!(compiler("Old"), "0.7.6+commit.7338295f");
+    assert!(compiler("New").contains("solar"), "{}", compiler("New"));
+    cmd.forge_fuse()
+        .args(["compiler", "resolve", "--path", "--skip", "New"])
+        .assert_success()
+        .stdout_eq(format!("{}\n", solc.solc.to_slash_lossy()));
+    let verify = [
+        "verify-contract",
+        "0x0000000000000000000000000000000000000001",
+        "src/Old.sol:Old",
+        "--show-standard-json-input",
+    ];
+    let verify_pinned = [&verify[..], &["--compiler-version", "0.7.6"]].concat();
+    for args in [&["inspect", "Old", "standardJson"][..], &verify, &verify_pinned] {
+        let output = cmd.forge_fuse().args(args).assert_success();
+        let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(input["settings"]["evmVersion"], "istanbul", "{args:?}");
+        assert_eq!(input["settings"].get("experimental"), None, "{args:?}");
+    }
+
+    // Solar's experimental code generation notice doesn't fail a solc project that denies
+    // warnings either.
+    prj.update_config(|config| {
+        config.solc = None;
+        config.deny = DenyLevel::Warnings;
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/New.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    assert_eq!(compiler("Old"), "0.7.6+commit.7338295f");
+    assert!(compiler("New").contains("solar"), "{}", compiler("New"));
+    cmd.forge_fuse()
+        .args(["compiler", "resolve", "--path", "--skip", "Old"])
+        .assert_success()
+        .stdout_eq(format!("{}\n", solar.to_slash_lossy()));
+
+    // Of two restrictions choosing different compilers, the first one applies.
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/New.sol", "compiler": "solc" },
+            { "paths": "src/New.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    assert!(!compiler("New").contains("solar"), "{}", compiler("New"));
+
+    // A file pinned below Solar's version builds with the settings of the pinned version.
+    prj.add_source("Pinned.sol", "pragma solidity =0.8.19; contract Pinned {}");
+    prj.update_config(|config| {
+        config.deny = DenyLevel::Never;
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Pinned.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    let output = cmd.forge_fuse().args(["inspect", "Pinned", "standardJson"]).assert_success();
+    let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(input["settings"]["evmVersion"], "paris");
+}
+
+// Verifying a target restricted to solc releases picks its own build, not the build of an importer
+// that isn't restricted and uses another profile. The configured compiler reports the same
+// version, so the restriction builds the target apart from it.
+#[forgetest]
+fn verify_picks_restricted_target_build(prj: _, cmd: _) {
+    prj.add_source("Target.sol", "pragma solidity =0.8.19; contract Target {}");
+    prj.add_source(
+        "User.sol",
+        "pragma solidity =0.8.19; import \"./Target.sol\"; contract User {}",
+    );
+    prj.update_config(|config| {
+        config.solc = Some(SolcReq::Version("0.8.19".parse().unwrap()));
+        config.additional_compiler_profiles = serde_json::from_value(serde_json::json!([
+            { "name": "runs", "optimizer_runs": 999 }
+        ]))
+        .unwrap();
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Target.sol", "compiler": "solc" },
+            { "paths": "src/User.sol", "optimizer_runs": 999 }
+        ]))
+        .unwrap();
+    });
+    cmd.arg("build").assert_success();
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "verify-contract",
+            "0x0000000000000000000000000000000000000001",
+            "src/Target.sol:Target",
+            "--show-standard-json-input",
+            "--compiler-version",
+            "0.8.19",
+        ])
+        .assert_success();
+    let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(input["settings"]["optimizer"]["runs"], 200);
+}
+
+// Without a configured compiler, solc releases already build the project, so a restriction to them
+// builds its file together with the others: shared imports get one artifact and one version.
+#[forgetest]
+fn restriction_to_solc_shares_auto_detected_build(prj: _, cmd: _) {
+    prj.add_source("Lib.sol", &format!("pragma solidity ={SOLC_VERSION}; contract Lib {{}}"));
+    for name in ["A", "B"] {
+        prj.add_source(
+            &format!("{name}.sol"),
+            &format!("pragma solidity ={SOLC_VERSION}; import \"./Lib.sol\"; contract {name} {{}}"),
+        );
+    }
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(
+            serde_json::json!([{ "paths": "src/B.sol", "compiler": "solc" }]),
+        )
+        .unwrap();
+    });
+
+    cmd.arg("build").assert_success();
+    assert!(prj.artifacts().join("Lib.sol/Lib.json").exists());
+    cmd.forge_fuse()
+        .args(["compiler", "resolve"])
+        .assert_success()
+        .stdout_eq(format!("Solidity:\n- {SOLC_VERSION}\n\n"));
+}
+
+// Named verification of an unrestricted target selects its own cached build: the Solar build of
+// `--use solar`, even when a restriction names that Solar, and otherwise not the build of an
+// importer restricted to Solar.
+#[forgetest]
+fn verify_selects_cached_use_solar_build(prj: _, cmd: _) {
+    prj.add_source("Counter.sol", "pragma solidity ^0.8.0; contract Counter {}");
+    let solar = prj.ensure_foundry_bin("solar");
+    let verify = [
+        "verify-contract",
+        "0x0000000000000000000000000000000000000001",
+        "src/Counter.sol:Counter",
+        "--show-standard-json-input",
+    ];
+
+    cmd.args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
+
+    prj.add_test("Counter.t.sol", "pragma solidity ^0.8.0; contract CounterTest {}");
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "test/**", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().args(["build", "--force", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
+
+    prj.add_test(
+        "Counter.t.sol",
+        "pragma solidity ^0.8.0; import \"../src/Counter.sol\"; contract CounterTest {}",
+    );
+    cmd.forge_fuse().args(["build", "--force"]).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
+}
+
 // A `solar:<version>` pin builds with the release installed in `~/.foundry/solar`, and
 // `forge config` reports the pin.
 #[cfg(unix)]
@@ -2136,6 +2498,37 @@ fn solar_receives_threads(prj: _, cmd: _) {
     cmd.args(["build", "-j", "3"]).assert_success();
     let args = fs::read_to_string(args).unwrap();
     assert!(args.split_whitespace().any(|arg| arg == "--threads=3"), "{args}");
+}
+
+// Solc parallel compilation parts follow `-j` / `--threads`.
+#[forgetest]
+fn solc_split_respects_threads(prj: _, cmd: _) {
+    for i in 0..3 {
+        prj.add_source(&format!("C{i}.sol"), &format!("contract C{i} {{}}"));
+    }
+
+    let split_parts = |stderr: &str| -> Vec<String> {
+        stderr
+            .lines()
+            .filter(|line| line.contains("compiling output selection in parts"))
+            .map(|line| {
+                line.split_whitespace()
+                    .find(|word| word.starts_with("parts="))
+                    .unwrap_or(line)
+                    .to_string()
+            })
+            .collect()
+    };
+
+    cmd.env("RUST_LOG", "foundry_compilers::compilers::solc=trace");
+    let single = cmd.args(["build", "--force", "-j", "1"]).assert_success();
+    let stderr = String::from_utf8_lossy(&single.get_output().stderr);
+    assert_eq!(split_parts(&stderr), Vec::<String>::new(), "{stderr}");
+
+    cmd.forge_fuse().env("RUST_LOG", "foundry_compilers::compilers::solc=trace");
+    let split = cmd.args(["build", "--force", "-j", "2"]).assert_success();
+    let stderr = String::from_utf8_lossy(&split.get_output().stderr);
+    assert_eq!(split_parts(&stderr), ["parts=2"], "{stderr}");
 }
 
 /// Writes a fake `solar` that reports the solc-compatible `version` and emits only the experimental
@@ -3645,7 +4038,7 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
   {
     "contract": "test/DelegateProxyTest.sol:ArgsCounterFactory",
     "deployment": {
-      "gas": 567253,
+      "gas": 567241,
       "size": 2326
     },
     "functions": {
@@ -5374,8 +5767,11 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 #[forgetest]
 async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
-    // speed up test by running with depth of 15
-    prj.update_config(|config| config.invariant.depth = 15);
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 3;
+        config.invariant.check_interval = 2;
+    });
 
     prj.insert_ds_test();
     prj.add_source(
@@ -5384,7 +5780,8 @@ async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
 import "./test.sol";
 
 contract Foo {
-    function foo() public {}
+    uint256 public count;
+    function foo() public { count++; }
 }
 
 contract Bar {
@@ -5399,7 +5796,11 @@ contract FooBarTest is DSTest {
     }
 
     function invariant_dummy() public {
-        assertTrue(true);
+        assertTrue(targetContract.count() <= 3);
+    }
+
+    function invariant_max() public view returns (int256) {
+        return int256(targetContract.count());
     }
 
     function testFuzz_bar(uint256 _val) public {
@@ -5409,7 +5810,28 @@ contract FooBarTest is DSTest {
     "#,
     );
 
-    cmd.args(["test", "--gas-report"]).assert_success();
+    // Each mode reports all three handler calls and only the final invariant read.
+    let expected = str![[r#"
+[
+  {
+    "contract": "src/Contracts.sol:Foo",
+    "functions": {
+      "foo()": { "calls": 3, "...": "{...}" },
+      "count()": { "calls": 1, "...": "{...}" }
+    },
+    "...": "{...}"
+  },
+  { "contract": "src/Contracts.sol:Bar", "...": "{...}" }
+]
+"#]];
+    for (invariant, samples) in [("invariant_dummy", 1), ("invariant_max", 1), ("invariant_max", 0)]
+    {
+        prj.update_config(|config| config.invariant.gas_report_samples = samples);
+        cmd.forge_fuse()
+            .args(["test", "--gas-report", "--json", "--match-test"])
+            .arg(format!("testFuzz_bar|{invariant}"))
+            .assert_json_stdout(expected.clone());
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/5847>
@@ -5504,6 +5926,17 @@ Flattened file written at [..]flat.sol
 "#]]);
 
     assert!(out.exists(), "flattened file should have been written");
+}
+
+#[forgetest]
+fn flatten_missing_file_names_path(cmd: _) {
+    cmd.args(["flatten", "src/Missing.sol"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
 }
 
 // `forge init` writes its status prose to stderr and keeps stdout empty so agents

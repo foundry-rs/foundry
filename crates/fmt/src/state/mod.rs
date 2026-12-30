@@ -10,11 +10,15 @@ use foundry_common::{
 };
 use foundry_config::fmt::{DocCommentStyle, IndentStyle, IntTypes};
 use solar::parse::{
-    ast::{self, Span},
-    interface::{BytePos, source_map::SourceFile},
+    ast::{self, Span, Visit},
+    interface::{BytePos, data_structures::Never, source_map::SourceFile},
     token,
 };
-use std::{borrow::Cow, ops::Deref, sync::Arc};
+use std::{
+    borrow::Cow,
+    ops::{ControlFlow, Deref},
+    sync::Arc,
+};
 
 mod common;
 mod sol;
@@ -116,6 +120,9 @@ pub(super) struct State<'sess, 'ast> {
     directive_doc_groups: Vec<Span>,
     /// Source range copied verbatim by the latest run of contiguous `print_span` calls.
     copied: Option<Span>,
+    /// Start of each type in an expression, with the width that the printed spelling of its
+    /// integer types adds, in source order.
+    expr_int_types: Vec<(BytePos, isize)>,
 
     // FORMATTING CONTEXT:
     // Whether the source file uses CRLF (`\r\n`) line endings.
@@ -211,6 +218,27 @@ impl Separator {
     }
 }
 
+/// Collects the types in expressions whose integer types the printer respells.
+struct ExprIntTypes<'a, 'sess, 'ast> {
+    state: &'a State<'sess, 'ast>,
+    types: Vec<(BytePos, isize)>,
+}
+
+impl<'ast> Visit<'ast> for ExprIntTypes<'_, '_, '_> {
+    type BreakValue = Never;
+
+    fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
+        if let ast::ExprKind::New(ty) | ast::ExprKind::Type(ty) | ast::ExprKind::TypeCall(ty) =
+            &expr.kind
+            && let delta = self.state.int_type_delta(ty)
+            && delta != 0
+        {
+            self.types.push((ty.span.lo(), delta));
+        }
+        self.walk_expr(expr)
+    }
+}
+
 /// Generic methods
 impl<'sess> State<'sess, '_> {
     pub(super) fn new(
@@ -233,6 +261,7 @@ impl<'sess> State<'sess, '_> {
             cursor: SourcePos { pos: file.start_pos, enabled: true },
             directive_doc_groups,
             copied: None,
+            expr_int_types: Vec::new(),
             has_crlf: false,
             contract: None,
             single_line_stmt: None,
@@ -450,8 +479,17 @@ impl<'sess> State<'sess, '_> {
         if self.inline_config.is_disabled(span) && self.copied.is_some_and(|c| c.contains(span)) {
             return true;
         }
-        let cursor_span = self.cursor.span(span.hi());
+        let mut cursor_span = self.cursor.span(span.hi());
         if self.inline_config.is_disabled(cursor_span) {
+            // A hardbreak indents the line that the copy starts. Skip the source indent before the
+            // span, or each run adds it to the printed one. A line break is not part of the indent:
+            // it is a blank line of the source and stays.
+            if self.is_bol_after_hardbreak()
+                && let Some(snip) = self.snippet(cursor_span)
+            {
+                let ws_len = snip.len() - snip.trim_start_matches([' ', '\t']).len();
+                cursor_span = cursor_span.with_lo(cursor_span.lo() + BytePos(ws_len as u32));
+            }
             self.print_span_cold(cursor_span);
             return true;
         }
@@ -477,6 +515,60 @@ impl<'sess> State<'sess, '_> {
         let cow = w.into();
         self.cursor.advance(cow.len() as u32);
         self.word(cow);
+    }
+
+    /// Prints a word that the printer spells itself, such as a keyword or an operator, whose
+    /// source token starts at `pos`.
+    ///
+    /// A disabled span is copied from the cursor, so the cursor must move past the token first,
+    /// or the copy prints it again. The printer's separators stand for the source between the
+    /// cursor and the token, except on a line started by a verbatim copy, which gets no indent:
+    /// its disabled source indent is copied instead. A trailing space in `w` stands for one source
+    /// space or tab after the token, if there is one, so `w` may also be a lone space after a token
+    /// that ends at `pos`, or empty before a token that the caller prints. A token that a verbatim
+    /// copy already printed is skipped.
+    fn print_word_at(&mut self, pos: BytePos, mut w: &'static str) {
+        let token = Span::new(pos, pos + BytePos(w.trim().len() as u32));
+        if !self.cursor.enabled && self.copied.is_some_and(|c| c.contains(token)) {
+            return;
+        }
+        if self.cursor.pos < pos
+            && self.is_bol_after_verbatim_break()
+            && self.print_span_if_disabled(self.cursor.span(pos))
+        {
+            w = w.trim_start();
+        }
+        let hi = token.hi();
+        // Whether the token ends its line and the next line is disabled. A disabled line starts
+        // after the `\n` of a CRLF line break, so the `\r` before it is not disabled.
+        let lf = if self.char_at(hi) == Some('\r') { hi + BytePos(1) } else { hi };
+        let before_disabled_line = self.char_at(lf) == Some('\n')
+            && self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
+        // An enabled token that ends its line before a disabled one leaves the cursor before it,
+        // so that the line break is copied with the disabled line instead of being consumed by
+        // the separator that follows.
+        if before_disabled_line && !self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi)) {
+            self.word(w);
+            return;
+        }
+        self.cursor.advance_to(hi, true);
+        if self.cursor.pos == hi && w.ends_with(' ') && matches!(self.char_at(hi), Some(' ' | '\t'))
+        {
+            self.cursor.advance(1);
+        } else if before_disabled_line
+            && !self.file.src[(hi.0 - self.file.start_pos.0) as usize..]
+                .trim_start()
+                .starts_with('/')
+        {
+            // The next copy starts with this line break, so a trailing space would end the line.
+            // A comment there is printed with its own spacing instead.
+            w = w.trim_end();
+            // Skip the `\r` of a CRLF line break, as a copy cannot start before the disabled line.
+            self.cursor.advance_to(lf, true);
+        }
+        if !w.is_empty() {
+            self.word(w);
+        }
     }
 
     fn print_sep(&mut self, sep: Separator) {
@@ -609,8 +701,23 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
+    /// Records the types in expressions that the printer respells. `estimate_size` gets a span
+    /// and no parsed type, so it measures these types by their position.
+    fn record_expr_int_types<'ast>(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
+        let mut visitor = ExprIntTypes { state: self, types: Vec::new() };
+        let _ = visitor.visit_source_unit(source_unit);
+        let mut types = visitor.types;
+        types.sort_unstable_by_key(|&(pos, _)| pos);
+        self.expr_int_types = types;
+    }
+
     fn estimate_type_size(&self, ty: &ast::Type<'_>) -> usize {
         self.estimate_size(ty.span).saturating_add_signed(self.int_type_delta(ty))
+    }
+
+    /// Estimates a parameter or return variable with its integer types spelled as printed.
+    fn estimate_var_size(&self, var: &ast::VariableDefinition<'_>) -> usize {
+        self.estimate_size(var.span).saturating_add_signed(self.int_type_delta(&var.ty))
     }
 
     fn estimate_size(&self, span: Span) -> usize {
@@ -697,7 +804,13 @@ impl<'sess> State<'sess, '_> {
                     _ => false,
                 };
             }
-            return size;
+            let first = self.expr_int_types.partition_point(|&(pos, _)| pos < span.lo());
+            let int_types = self.expr_int_types[first..]
+                .iter()
+                .take_while(|&&(pos, _)| pos < span.hi())
+                .map(|&(_, delta)| delta)
+                .sum();
+            return size.saturating_add_signed(int_types);
         }
 
         span.to_range().len()
@@ -1620,7 +1733,11 @@ fn style_doc_comment(style: DocCommentStyle, mut cmnt: Comment) -> Comment {
                     continue;
                 }
 
-                // Convert ' * {content}' to '/// {content}'
+                // Convert ' * {content}' to '/// {content}'. solc ends a line comment at any
+                // Unicode line terminator, not only at `\r` and `\n`, so print the ones inside the
+                // content as spaces.
+                let line =
+                    line.replace(['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
                 let trimmed = line.trim_start();
                 if let Some(content) = trimmed.strip_prefix('*') {
                     new_lines.push(format!("///{content}"));
@@ -1633,7 +1750,11 @@ fn style_doc_comment(style: DocCommentStyle, mut cmnt: Comment) -> Comment {
             cmnt.kind = ast::CommentKind::Line;
             cmnt
         }
-        DocCommentStyle::Block if cmnt.kind == ast::CommentKind::Line => {
+        // A line that contains `*/` would end the block early, so its group keeps the line style.
+        DocCommentStyle::Block
+            if cmnt.kind == ast::CommentKind::Line
+                && !cmnt.lines.iter().any(|line| line.contains("*/")) =>
+        {
             let mut new_lines = vec!["/**".to_string()];
 
             for line in &cmnt.lines {

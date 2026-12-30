@@ -1,22 +1,33 @@
 use crate::{
-    cmd::{rpc_provider, tip20::send_tip20_transaction, tip403::policy_type_label},
+    cmd::{
+        print_json_success_or, rpc_provider, rpc_provider_and_addresses,
+        tip20::send_tip20_transaction, tip403::policy_type_label,
+    },
     tempo::{ensure_tempo_precompile_active, print_payload, tempo_provider},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
 use alloy_primitives::{Address, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
+use alloy_transport::TransportError;
 use clap::{Parser, Subcommand};
 use eyre::{Result, WrapErr, ensure};
 use foundry_cli::opts::RpcOpts;
-use foundry_common::provider::RetryProvider;
+use foundry_common::{
+    provider::{RetryProvider, is_rpc_method_not_found},
+    tempo::is_tempo_hardfork_active,
+};
 use foundry_evm_networks::TEMPO_PRECOMPILE_ADDRESSES;
 use serde_json::{Value, json};
 use std::str::FromStr;
 use tempo_alloy::{TempoNetwork, chainspec::hardfork::TempoHardfork};
-use tempo_contracts::precompiles::{
-    ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, IReceivePolicyGuard, ITIP403Registry,
-    RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+use tempo_contracts::{
+    precompiles::{
+        ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, IReceivePolicyGuard, ITIP403Registry,
+        IZoneFactory, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS, ZONE_FACTORY_ADDRESS,
+        ZONE_PORTAL_PREFIX,
+    },
+    zones::{ZoneDepositAddress, ZonePortal},
 };
 use tempo_primitives::TempoAddressExt;
 
@@ -26,31 +37,7 @@ pub enum ReceivePolicySubcommand {
     /// Set the caller's TIP-403 receive policy.
     ///
     /// Create the sender and token-filter policies referenced here with `cast tip403 create`.
-    Set {
-        /// Sender policy ID to evaluate for inbound transfer originators.
-        sender_policy_id: u64,
-
-        /// Token filter policy ID to evaluate for inbound TIP-20 tokens.
-        token_filter_id: u64,
-
-        /// Address authorized to recover held receipts. Defaults to originator recovery.
-        #[arg(long, value_name = "ADDRESS", default_value_t = Address::ZERO)]
-        recovery_authority: Address,
-
-        /// Print the calldata and receive-policy warning without sending a transaction.
-        #[arg(long, visible_alias = "dry-run")]
-        preview: bool,
-
-        /// Suppress the originator-recovery/system-sender warning.
-        #[arg(long)]
-        force: bool,
-
-        #[command(flatten)]
-        send_tx: SendTxOpts,
-
-        #[command(flatten)]
-        tx: TxParams,
-    },
+    Set(SetArgs),
 
     /// Get an account's configured receive policy.
     Get {
@@ -63,6 +50,10 @@ pub enum ReceivePolicySubcommand {
     },
 
     /// Validate whether an inbound TIP-20 transfer or mint would be credited or held.
+    ///
+    /// From T15, a transfer to a TIP-1094 zone deposit address is checked against its zone's
+    /// portal. A mint to a zone deposit address reverts with `InvalidRecipient` instead, which
+    /// this command does not report.
     Validate {
         /// TIP-20 token address.
         #[arg(value_parser = NameOrAddress::from_str)]
@@ -136,26 +127,7 @@ pub enum ReceivePolicyReceiptSubcommand {
 impl ReceivePolicySubcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Set {
-                sender_policy_id,
-                token_filter_id,
-                recovery_authority,
-                preview,
-                force,
-                send_tx,
-                tx,
-            } => {
-                set(
-                    sender_policy_id,
-                    token_filter_id,
-                    recovery_authority,
-                    preview,
-                    force,
-                    send_tx,
-                    tx,
-                )
-                .await?
-            }
+            Self::Set(args) => args.run().await?,
             Self::Get { account, rpc } => get(account, rpc).await?,
             Self::Validate { token, sender, receiver, rpc } => {
                 validate(token, sender, receiver, rpc).await?
@@ -176,73 +148,103 @@ impl ReceivePolicySubcommand {
     }
 }
 
-async fn set(
+/// CLI arguments for `cast receive-policy set`.
+#[derive(Clone, Debug, Parser)]
+pub struct SetArgs {
+    /// Sender policy ID to evaluate for inbound transfer originators.
     sender_policy_id: u64,
+
+    /// Token filter policy ID to evaluate for inbound TIP-20 tokens.
     token_filter_id: u64,
+
+    /// Address authorized to recover held receipts. Defaults to originator recovery.
+    #[arg(long, value_name = "ADDRESS", default_value_t = Address::ZERO)]
     recovery_authority: Address,
+
+    /// Print the calldata and receive-policy warning without sending a transaction.
+    #[arg(long, visible_alias = "dry-run")]
     preview: bool,
+
+    /// Suppress the originator-recovery/system-sender warning.
+    #[arg(long)]
     force: bool,
+
+    #[command(flatten)]
     send_tx: SendTxOpts,
+
+    #[command(flatten)]
     tx: TxParams,
-) -> Result<()> {
-    // Reject authorities that can never satisfy `ReceivePolicyGuard.claim()` before doing
-    // anything else; `--force` only suppresses the softer originator-recovery warning below.
-    if let Some(message) = invalid_recovery_authority_message(recovery_authority) {
-        eyre::bail!("{message}");
+}
+
+impl SetArgs {
+    async fn run(self) -> Result<()> {
+        let Self {
+            sender_policy_id,
+            token_filter_id,
+            recovery_authority,
+            preview,
+            force,
+            send_tx,
+            tx,
+        } = self;
+        // Reject authorities that can never satisfy `ReceivePolicyGuard.claim()` before doing
+        // anything else; `--force` only suppresses the softer originator-recovery warning below.
+        if let Some(message) = invalid_recovery_authority_message(recovery_authority) {
+            eyre::bail!("{message}");
+        }
+
+        let warning = if force {
+            None
+        } else {
+            recovery_warning(sender_policy_id, recovery_authority, &send_tx.eth.rpc).await?
+        };
+
+        let calldata = ITIP403Registry::setReceivePolicyCall {
+            senderPolicyId: sender_policy_id,
+            tokenFilterId: token_filter_id,
+            recoveryAuthority: recovery_authority,
+        }
+        .abi_encode();
+
+        if preview {
+            let payload = json!({
+                "action": "set_receive_policy",
+                "registry": format!("{TIP403_REGISTRY_ADDRESS}"),
+                "sender_policy_id": sender_policy_id,
+                "token_filter_id": token_filter_id,
+                "recovery_authority": format!("{recovery_authority}"),
+                "recovery_mode": recovery_mode(recovery_authority),
+                "calldata": Bytes::from(calldata),
+                "warning": warning,
+            });
+            return print_payload(payload, |payload| {
+                sh_println!(
+                    "Registry:           {TIP403_REGISTRY_ADDRESS}\n\
+                     Sender policy ID:   {sender_policy_id}\n\
+                     Token filter ID:    {token_filter_id}\n\
+                     Recovery authority: {recovery_authority}\n\
+                     Recovery mode:      {}\n\
+                     Calldata:           {}",
+                    recovery_mode(recovery_authority),
+                    payload["calldata"].as_str().unwrap_or_default(),
+                )?;
+                if let Some(warning) = payload["warning"].as_str() {
+                    sh_warn!("{warning}")?;
+                }
+                Ok(())
+            });
+        }
+
+        if let Some(warning) = warning.as_deref() {
+            sh_warn!("{warning}")?;
+        }
+
+        send_tip20_transaction(TIP403_REGISTRY_ADDRESS, calldata, send_tx, tx).await
     }
-
-    let warning = if force {
-        None
-    } else {
-        recovery_warning(sender_policy_id, recovery_authority, &send_tx.eth.rpc).await?
-    };
-
-    let calldata = ITIP403Registry::setReceivePolicyCall {
-        senderPolicyId: sender_policy_id,
-        tokenFilterId: token_filter_id,
-        recoveryAuthority: recovery_authority,
-    }
-    .abi_encode();
-
-    if preview {
-        let payload = json!({
-            "action": "set_receive_policy",
-            "registry": format!("{TIP403_REGISTRY_ADDRESS}"),
-            "sender_policy_id": sender_policy_id,
-            "token_filter_id": token_filter_id,
-            "recovery_authority": format!("{recovery_authority}"),
-            "recovery_mode": recovery_mode(recovery_authority),
-            "calldata": Bytes::from(calldata),
-            "warning": warning,
-        });
-        return print_payload(payload, |payload| {
-            sh_println!(
-                "Registry:           {TIP403_REGISTRY_ADDRESS}\n\
-                 Sender policy ID:   {sender_policy_id}\n\
-                 Token filter ID:    {token_filter_id}\n\
-                 Recovery authority: {recovery_authority}\n\
-                 Recovery mode:      {}\n\
-                 Calldata:           {}",
-                recovery_mode(recovery_authority),
-                payload["calldata"].as_str().unwrap_or_default(),
-            )?;
-            if let Some(warning) = payload["warning"].as_str() {
-                sh_warn!("{warning}")?;
-            }
-            Ok(())
-        });
-    }
-
-    if let Some(warning) = warning.as_deref() {
-        sh_warn!("{warning}")?;
-    }
-
-    send_tip20_transaction(TIP403_REGISTRY_ADDRESS, calldata, send_tx, tx).await
 }
 
 async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
-    let provider = rpc_provider(&rpc)?;
-    let account = account.resolve(&provider).await?;
+    let (provider, [account]) = rpc_provider_and_addresses(&rpc, [account]).await?;
     let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, provider);
     let policy = registry.receivePolicy(account).call().await?;
 
@@ -256,9 +258,10 @@ async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
         "recovery_authority": format!("{}", policy.recoveryAuthority),
         "recovery_mode": recovery_mode(policy.recoveryAuthority),
     });
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Account:            {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Account:            {account}\n\
              Has receive policy: {}\n\
              Sender policy ID:   {}\n\
              Sender policy type: {}\n\
@@ -266,16 +269,15 @@ async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
              Token filter type:  {}\n\
              Recovery authority: {}\n\
              Recovery mode:      {}",
-            payload["account"].as_str().unwrap_or_default(),
-            payload["has_receive_policy"].as_bool().unwrap_or_default(),
-            payload["sender_policy_id"],
-            payload["sender_policy_type"].as_str().unwrap_or_default(),
-            payload["token_filter_id"],
-            payload["token_filter_type"].as_str().unwrap_or_default(),
-            payload["recovery_authority"].as_str().unwrap_or_default(),
-            payload["recovery_mode"].as_str().unwrap_or_default(),
-        )
-    })
+            policy.hasReceivePolicy,
+            policy.senderPolicyId,
+            policy_type_label(policy.senderPolicyType),
+            policy.tokenFilterId,
+            policy_type_label(policy.tokenFilterType),
+            policy.recoveryAuthority,
+            recovery_mode(policy.recoveryAuthority),
+        ),
+    )
 }
 
 async fn validate(
@@ -284,14 +286,41 @@ async fn validate(
     receiver: NameOrAddress,
     rpc: RpcOpts,
 ) -> Result<()> {
-    let provider = rpc_provider(&rpc)?;
-    let token = token.resolve(&provider).await?;
-    let sender = sender.resolve(&provider).await?;
-    let receiver = receiver.resolve(&provider).await?;
-    let effective_receiver = IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &provider)
-        .resolveRecipient(receiver)
-        .call()
-        .await?;
+    let (provider, [token, sender, receiver]) =
+        rpc_provider_and_addresses(&rpc, [token, sender, receiver]).await?;
+    // From T15, TIP-20 transfers route a TIP-1094 zone deposit address to its zone's portal, so
+    // the receive policy applies to the portal. Before T15 the address is an ordinary receiver,
+    // which is also how it is validated when the RPC does not report its hardfork.
+    let deposit = match ZoneDepositAddress::decode(&receiver) {
+        Some(deposit) => match is_tempo_hardfork_active(&provider, TempoHardfork::T15).await {
+            Ok(active) => active.then_some(deposit),
+            Err(err)
+                if err.downcast_ref::<TransportError>().is_some_and(is_rpc_method_not_found) =>
+            {
+                sh_warn!(
+                    "the RPC does not report its Tempo hardfork; validating {receiver} as an \
+                     ordinary receiver, which is only correct before T15"
+                )?;
+                None
+            }
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    let effective_receiver = if let Some(deposit) = deposit {
+        let next_zone_id =
+            IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider).nextZoneId().call().await?;
+        let portal = zone_deposit_portal(deposit, next_zone_id)?;
+        let minimum_version =
+            ZonePortal::new(portal, &provider).minimumAddressVersion().call().await?;
+        ensure_deposit_version_accepted(deposit, minimum_version)?;
+        portal
+    } else {
+        IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &provider)
+            .resolveRecipient(receiver)
+            .call()
+            .await?
+    };
     let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, provider);
     let result = registry.validateReceivePolicy(token, sender, effective_receiver).call().await?;
     let delivery_state = if result.authorized { "credited" } else { "held" };
@@ -305,24 +334,20 @@ async fn validate(
         result.blockedReason,
         delivery_state,
     );
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Token:          {}\n\
-             Sender:         {}\n\
-             Receiver:       {}\n\
-             Effective recv: {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Token:          {token}\n\
+             Sender:         {sender}\n\
+             Receiver:       {receiver}\n\
+             Effective recv: {effective_receiver}\n\
              Authorized:     {}\n\
              Blocked reason: {}\n\
-             Delivery state: {}",
-            payload["token"].as_str().unwrap_or_default(),
-            payload["sender"].as_str().unwrap_or_default(),
-            payload["receiver"].as_str().unwrap_or_default(),
-            payload["effective_receiver"].as_str().unwrap_or_default(),
-            payload["authorized"].as_bool().unwrap_or_default(),
-            payload["blocked_reason"].as_str().unwrap_or_default(),
-            payload["delivery_state"].as_str().unwrap_or_default(),
-        )
-    })
+             Delivery state: {delivery_state}",
+            result.authorized,
+            blocked_reason(result.blockedReason as u8),
+        ),
+    )
 }
 
 fn validate_payload(
@@ -344,6 +369,40 @@ fn validate_payload(
         "blocked_reason": blocked_reason(blocked_reason_value as u8),
         "delivery_state": delivery_state,
     })
+}
+
+/// Returns the portal a T15+ TIP-20 transfer to a zone deposit address is credited to, failing as
+/// TIP-20 routing does for version `0x00` and for zones that `ZoneFactory`, whose next zone ID is
+/// `next_zone_id`, has not registered.
+fn zone_deposit_portal(deposit: ZoneDepositAddress, next_zone_id: u32) -> Result<Address> {
+    ensure!(
+        deposit.version != 0,
+        "transfers to {} revert with UnsupportedAddressVersion({})",
+        deposit.encode(),
+        deposit.version
+    );
+    ensure!(
+        deposit.zone_id != 0 && deposit.zone_id < next_zone_id,
+        "transfers to {} revert with ZoneUnregistered({})",
+        deposit.encode(),
+        deposit.zone_id
+    );
+    let mut portal = [0u8; 20];
+    portal[..12].copy_from_slice(ZONE_PORTAL_PREFIX.as_slice());
+    portal[12..].copy_from_slice(&u64::from(deposit.zone_id).to_be_bytes());
+    Ok(Address::from(portal))
+}
+
+/// Fails as the portal's `depositVirtual` does, rolling back the transfer, when the deposit
+/// address's key version is below the portal's `minimum_version`.
+fn ensure_deposit_version_accepted(deposit: ZoneDepositAddress, minimum_version: u8) -> Result<()> {
+    ensure!(
+        deposit.version >= minimum_version,
+        "transfers to {} revert with AddressVersionRetired({})",
+        deposit.encode(),
+        deposit.version
+    );
+    Ok(())
 }
 
 fn decode_receipt(receipt: Bytes) -> Result<()> {
@@ -685,6 +744,55 @@ mod tests {
         assert_eq!(payload["authorized"], false);
         assert_eq!(payload["blocked_reason"], "receive_policy");
         assert_eq!(payload["delivery_state"], "held");
+
+        // TIP-1094's example zone 7 deposit address routes to zone 7's TIP-1091 portal.
+        let deposit_receiver = address!("0x00000007fcfcfcfcfcfcfcfcfc015a951fcc7419");
+        let zone_7_portal = address!("0x5AD0000000000000000000000000000000000007");
+        let deposit = ZoneDepositAddress::decode(&deposit_receiver).unwrap();
+        let portal = zone_deposit_portal(deposit, 8).unwrap();
+        assert_eq!(portal, zone_7_portal);
+
+        let payload = validate_payload(
+            Address::with_last_byte(0x10),
+            Address::with_last_byte(0x30),
+            deposit_receiver,
+            portal,
+            true,
+            ITIP403Registry::BlockedReason::NONE,
+            "credited",
+        );
+        assert_eq!(payload["receiver"], format!("{deposit_receiver}"));
+        assert_eq!(payload["effective_receiver"], format!("{zone_7_portal}"));
+        assert_eq!(payload["receiver_was_resolved"], true);
+
+        // Version 0 is unsupported, and zone 7 is unregistered until `nextZoneId` passes it.
+        let version_zero = ZoneDepositAddress { version: 0, ..deposit };
+        assert_eq!(
+            zone_deposit_portal(version_zero, 8).unwrap_err().to_string(),
+            format!(
+                "transfers to {} revert with UnsupportedAddressVersion(0)",
+                address!("0x00000007fcfcfcfcfcfcfcfcfc005a951fcc7419")
+            )
+        );
+        assert_eq!(
+            zone_deposit_portal(deposit, 7).unwrap_err().to_string(),
+            format!("transfers to {deposit_receiver} revert with ZoneUnregistered(7)")
+        );
+        let zone_zero = ZoneDepositAddress { zone_id: 0, ..deposit };
+        assert_eq!(
+            zone_deposit_portal(zone_zero, u32::MAX).unwrap_err().to_string(),
+            format!(
+                "transfers to {} revert with ZoneUnregistered(0)",
+                address!("0x00000000fcfcfcfcfcfcfcfcfc015a951fcc7419")
+            )
+        );
+
+        // The portal accepts versions at or above its minimum, so retiring version 1 rejects it.
+        ensure_deposit_version_accepted(deposit, 1).unwrap();
+        assert_eq!(
+            ensure_deposit_version_accepted(deposit, 2).unwrap_err().to_string(),
+            format!("transfers to {deposit_receiver} revert with AddressVersionRetired(1)")
+        );
     }
 
     #[test]

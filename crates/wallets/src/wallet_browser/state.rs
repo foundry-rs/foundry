@@ -16,11 +16,6 @@ use crate::wallet_browser::{
     },
 };
 
-#[cfg(feature = "tempo")]
-use crate::wallet_browser::types::{
-    BrowserKeyAuthorizationRequest, BrowserKeyAuthorizationResponse,
-};
-
 #[derive(Debug, Clone)]
 pub(crate) struct BrowserWalletState<N: Network> {
     /// Current information about the wallet connection.
@@ -32,10 +27,6 @@ pub(crate) struct BrowserWalletState<N: Network> {
     signings: Arc<Mutex<RequestQueue<BrowserSignRequest, BrowserSignResponse>>>,
     /// Request/response queue for chain switches.
     chain_switches: Arc<Mutex<RequestQueue<BrowserChainSwitchRequest, BrowserChainSwitchResponse>>>,
-    /// Request/response queue for Tempo `KeyAuthorization` signings.
-    #[cfg(feature = "tempo")]
-    key_authorizations:
-        Arc<Mutex<RequestQueue<BrowserKeyAuthorizationRequest, BrowserKeyAuthorizationResponse>>>,
     /// Unique session token for the wallet browser instance.
     /// The CSP on the served page prevents this token from being loaded by other origins.
     session_token: String,
@@ -57,8 +48,6 @@ impl<N: Network> BrowserWalletState<N> {
             transactions: Arc::new(Mutex::new(RequestQueue::new())),
             signings: Arc::new(Mutex::new(RequestQueue::new())),
             chain_switches: Arc::new(Mutex::new(RequestQueue::new())),
-            #[cfg(feature = "tempo")]
-            key_authorizations: Arc::new(Mutex::new(RequestQueue::new())),
             session_token,
             development,
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -147,20 +136,6 @@ impl<N: Network> BrowserWalletState<N> {
                     BrowserChainSwitchResponse {
                         id,
                         chain_id: None,
-                        error: Some("Wallet disconnected".to_string()),
-                    },
-                );
-            }
-        }
-        #[cfg(feature = "tempo")]
-        {
-            let mut key_authorizations = self.key_authorizations.lock().await;
-            for id in key_authorizations.drain_request_ids() {
-                key_authorizations.add_response(
-                    id,
-                    BrowserKeyAuthorizationResponse {
-                        id,
-                        signed_hex: None,
                         error: Some("Wallet disconnected".to_string()),
                     },
                 );
@@ -277,51 +252,5 @@ impl<N: Network> BrowserWalletState<N> {
     /// Get chain-switch response, removing it from the queue.
     pub async fn get_chain_switch_response(&self, id: &Uuid) -> Option<BrowserChainSwitchResponse> {
         self.chain_switches.lock().await.get_response(id)
-    }
-
-    // -- Tempo `KeyAuthorization` signings -----------------------------------
-
-    /// Add a Tempo `KeyAuthorization` signing request.
-    #[cfg(feature = "tempo")]
-    pub async fn add_key_authorization_request(&self, request: BrowserKeyAuthorizationRequest) {
-        self.key_authorizations.lock().await.add_request(request);
-    }
-
-    /// Check if a Tempo `KeyAuthorization` signing request exists.
-    #[cfg(feature = "tempo")]
-    pub async fn has_key_authorization_request(&self, id: &Uuid) -> bool {
-        self.key_authorizations.lock().await.has_request(id)
-    }
-
-    /// Read the next Tempo `KeyAuthorization` signing request.
-    #[cfg(feature = "tempo")]
-    pub async fn read_next_key_authorization_request(
-        &self,
-    ) -> Option<BrowserKeyAuthorizationRequest> {
-        self.key_authorizations.lock().await.read_request().cloned()
-    }
-
-    /// Remove a Tempo `KeyAuthorization` signing request.
-    #[cfg(feature = "tempo")]
-    pub async fn remove_key_authorization_request(&self, id: &Uuid) {
-        self.key_authorizations.lock().await.remove_request(id);
-    }
-
-    /// Add a Tempo `KeyAuthorization` signing response.
-    #[cfg(feature = "tempo")]
-    pub async fn add_key_authorization_response(&self, response: BrowserKeyAuthorizationResponse) {
-        let id = response.id;
-        let mut key_authorizations = self.key_authorizations.lock().await;
-        key_authorizations.add_response(id, response);
-        key_authorizations.remove_request(&id);
-    }
-
-    /// Get a Tempo `KeyAuthorization` signing response, removing it from the queue.
-    #[cfg(feature = "tempo")]
-    pub async fn get_key_authorization_response(
-        &self,
-        id: &Uuid,
-    ) -> Option<BrowserKeyAuthorizationResponse> {
-        self.key_authorizations.lock().await.get_response(id)
     }
 }

@@ -10,6 +10,7 @@ use alloy_consensus::{BlockHeader, Transaction, TxReceipt};
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_network::Network;
 use alloy_primitives::{B256, Bytes};
+use alloy_rpc_types::TransactionRequest;
 use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -35,9 +36,6 @@ pub const INITIAL_BASE_FEE: u64 = 1_000_000_000;
 
 /// Initial default gas price for the first block
 pub const INITIAL_GAS_PRICE: u128 = 1_875_000_000;
-
-/// Bounds the amount the base fee can change between blocks.
-pub const BASE_FEE_CHANGE_DENOMINATOR: u128 = 8;
 
 /// Minimum suggested priority fee
 pub const MIN_SUGGESTED_PRIORITY_FEE: u128 = 1e9 as u128;
@@ -111,14 +109,7 @@ impl BaseFeeRules {
                 let inherited = optimism::OptimismBaseFeeRules::decode(header.extra_data());
                 ParentHeaderFees {
                     base_fee: inherited.map_or_else(
-                        || {
-                            calc_next_block_base_fee(
-                                header.gas_used(),
-                                header.gas_limit(),
-                                header.base_fee_per_gas().unwrap_or_default(),
-                                fallback,
-                            )
-                        },
+                        || Self::Standard(fallback).parent_header_fees(header).base_fee,
                         |rules| rules.next_block_base_fee(header),
                     ),
                     extra_data: inherited
@@ -291,16 +282,6 @@ impl FeeManager {
 
     pub fn is_eip4844(&self) -> bool {
         self.state.read().rules.spec_id.enables(SpecId::CANCUN)
-    }
-
-    /// Calculates the current blob gas price
-    pub fn blob_gas_price(&self) -> u128 {
-        let state = self.state.read();
-        if state.rules.spec_id.enables(SpecId::CANCUN) {
-            state.blob_excess_gas_and_price.blob_gasprice
-        } else {
-            0
-        }
     }
 
     pub fn base_fee(&self) -> u64 {
@@ -511,20 +492,12 @@ where
 
     /// Inserts a new cache entry for the given block
     pub(crate) fn insert_cache_entry_for_block(&self, hash: B256, header: &impl BlockHeader) {
-        let (result, block_number) = self.create_cache_entry(hash, header);
-        self.insert_cache_entry(result, block_number);
-    }
-
-    /// Create a new history entry for the block
-    fn create_cache_entry(
-        &self,
-        hash: B256,
-        header: &impl BlockHeader,
-    ) -> (FeeHistoryCacheItem, Option<u64>) {
-        create_fee_history_cache_item(hash, header, &self.storage_info, self.fees.blob_params())
-    }
-
-    fn insert_cache_entry(&self, item: FeeHistoryCacheItem, block_number: Option<u64>) {
+        let (item, block_number) = create_fee_history_cache_item(
+            hash,
+            header,
+            &self.storage_info,
+            self.fees.blob_params(),
+        );
         insert_fee_history_cache_item(&self.cache, item, block_number, self.fee_history_limit);
     }
 }
@@ -570,8 +543,11 @@ fn reward_percentiles(
 
     for &percentile in percentiles {
         let target_gas = (percentile * block_gas_used / 100f64) as u64;
-        while target_gas > cumulative_gas {
-            let Some((tx_gas_used, effective_reward)) = transactions.next() else { return rewards };
+        // Like geth, percentiles past the transactions' gas take the last reward, since the
+        // header gas can exceed the receipts' total, e.g. under EIP-8037.
+        while target_gas > cumulative_gas
+            && let Some((tx_gas_used, effective_reward)) = transactions.next()
+        {
             cumulative_gas += tx_gas_used;
             current_reward = effective_reward;
         }
@@ -723,16 +699,28 @@ impl FeeDetails {
         }
     }
 
-    /// If neither `gas_price` nor `max_fee_per_gas` is `Some`, this will set both to `0`
+    /// If neither `gas_price` nor `max_fee_per_gas` is `Some` and there is no non-zero tip, this
+    /// will set both to `0`.
     pub const fn or_zero_fees(self) -> Self {
         let Self { gas_price, max_fee_per_gas, max_priority_fee_per_gas, max_fee_per_blob_gas } =
             self;
 
-        let no_fees = gas_price.is_none() && max_fee_per_gas.is_none();
+        let no_fees = gas_price.is_none()
+            && max_fee_per_gas.is_none()
+            && matches!(max_priority_fee_per_gas, None | Some(0));
         let gas_price = if no_fees { Some(0) } else { gas_price };
         let max_fee_per_gas = if no_fees { Some(0) } else { max_fee_per_gas };
 
         Self { gas_price, max_fee_per_gas, max_priority_fee_per_gas, max_fee_per_blob_gas }
+    }
+
+    /// Returns the gas price a call pays in a block with the given base fee.
+    ///
+    /// A tip without a fee cap pays the base fee plus the tip, as in reth and Hardhat.
+    pub fn call_gas_price(&self, base_fee: u64) -> u128 {
+        self.gas_price.or(self.max_fee_per_gas).unwrap_or_else(|| {
+            u128::from(base_fee).saturating_add(self.max_priority_fee_per_gas.unwrap_or_default())
+        })
     }
 
     /// Turns this type into a tuple
@@ -765,11 +753,10 @@ impl FeeDetails {
             (_, max_fee, max_priority, max_fee_per_blob_gas) => {
                 // eip-1559
                 // Ensure `max_priority_fee_per_gas` is less or equal to `max_fee_per_gas`.
-                if let Some(max_priority) = max_priority {
-                    let max_fee = max_fee.unwrap_or_default();
-                    if max_priority > max_fee {
-                        return Err(BlockchainError::InvalidFeeInput);
-                    }
+                if let (Some(max_priority), Some(max_fee)) = (max_priority, max_fee)
+                    && max_priority > max_fee
+                {
+                    return Err(BlockchainError::InvalidFeeInput);
                 }
                 Ok(Self {
                     gas_price: max_fee,
@@ -780,6 +767,17 @@ impl FeeDetails {
                 })
             }
         }
+    }
+
+    /// Returns the fees of a call request, which pays nothing when it sets no fee or tip.
+    pub fn for_call(request: &TransactionRequest) -> Result<Self, BlockchainError> {
+        Ok(Self::new(
+            request.gas_price,
+            request.max_fee_per_gas,
+            request.max_priority_fee_per_gas,
+            request.max_fee_per_blob_gas,
+        )?
+        .or_zero_fees())
     }
 }
 
@@ -818,7 +816,7 @@ mod tests {
                         return Some(effective_reward);
                     }
                 }
-                None
+                transactions.last().map(|(_, effective_reward)| *effective_reward)
             })
             .collect()
     }
@@ -894,7 +892,10 @@ mod tests {
 
         let mut transactions = [(5, 1), (0, 2), (5, 3)];
         assert_reward_percentiles_match(&mut transactions, 1_000, &sampled);
-        assert_eq!(reward_percentiles(&transactions, 1_000f64, &sampled), [1, 1, 3]);
+        // Percentiles past the transactions' gas take the last reward.
+        let rewards = reward_percentiles(&transactions, 1_000f64, &sampled);
+        assert_eq!(&rewards[..2], &[1, 1]);
+        assert_eq!(&rewards[2..], &[3; 199]);
 
         let mut transactions = [(0, 10), (1, 20)];
         assert_reward_percentiles_match(&mut transactions, 1, &sampled);
@@ -958,5 +959,19 @@ mod tests {
     fn fee_details_price_legacy_blob_calls_by_gas_price() {
         let fees = FeeDetails::new(Some(2), None, None, Some(1)).unwrap();
         assert_eq!(fees.split(), (Some(2), Some(2), Some(2), Some(1)));
+    }
+
+    #[test]
+    fn fee_details_price_tip_only_calls_at_base_fee_plus_tip() {
+        let fees = FeeDetails::new(None, None, Some(5), None).unwrap().or_zero_fees();
+        assert_eq!(fees.call_gas_price(7), 12);
+        assert_eq!(fees.split(), (None, None, Some(5), None));
+        // A zero tip without a fee cap stays a free call.
+        let fees = FeeDetails::new(None, None, Some(0), None).unwrap().or_zero_fees();
+        assert_eq!(fees.split(), (Some(0), Some(0), Some(0), None));
+        assert!(matches!(
+            FeeDetails::new(None, Some(4), Some(5), None),
+            Err(BlockchainError::InvalidFeeInput)
+        ));
     }
 }

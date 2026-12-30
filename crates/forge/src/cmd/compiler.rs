@@ -3,12 +3,13 @@ use eyre::Result;
 use foundry_cli::install;
 use foundry_common::shell;
 use foundry_compilers::{
-    Graph, Project,
+    Compiler as _, Graph, Project,
     artifacts::EvmVersion,
     compilers::{
         multi::{MultiCompiler, MultiCompilerLanguage},
         solc::{Solc, SolcCompiler},
     },
+    svm_untagged,
 };
 use foundry_config::{Config, SolcReq};
 use semver::{BuildMetadata, Version};
@@ -348,19 +349,34 @@ fn resolved_compiler_path(
     compiler: &ResolvedCompiler,
 ) -> Result<PathBuf> {
     match compiler.language {
-        MultiCompilerLanguage::Solc(_) => {
+        MultiCompilerLanguage::Solc(language) => {
             let solc = project
                 .compiler
                 .solc
                 .as_ref()
                 .ok_or_else(|| eyre::eyre!("Solidity compiler is not available"))?;
-            match solc {
-                SolcCompiler::AutoDetect => Solc::find_svm_installed_version(&compiler.version)?
-                    .map(|solc| solc.solc)
-                    .ok_or_else(|| {
-                        eyre::eyre!("Solidity compiler {} is not installed", compiler.version)
-                    }),
-                SolcCompiler::Specific(solc) => Ok(solc.solc.clone()),
+            // A restriction's compiler is identified by the build metadata of its versions, and a
+            // file restricted to solc releases can resolve to one the configured compiler lacks.
+            let restricted = project.compiler.restricted_solc.iter().find(|solc| {
+                !compiler.version.build.is_empty() && solc.version.build == compiler.version.build
+            });
+            match (restricted, solc) {
+                (Some(solc), _) => Ok(solc.solc.clone()),
+                (None, SolcCompiler::Specific(specific))
+                    if solc
+                        .available_versions(&language)
+                        .iter()
+                        .any(|version| *version.as_ref() == compiler.version) =>
+                {
+                    Ok(specific.solc.clone())
+                }
+                _ => Solc::find_svm_installed_version(
+                    &svm_untagged(&compiler.version).unwrap_or_else(|| compiler.version.clone()),
+                )?
+                .map(|solc| solc.solc)
+                .ok_or_else(|| {
+                    eyre::eyre!("Solidity compiler {} is not installed", compiler.version)
+                }),
             }
         }
         MultiCompilerLanguage::Vyper(_) => project

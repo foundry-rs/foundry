@@ -33,7 +33,7 @@ impl SymbolicExecutor {
         while let Some(mut outcome) =
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
-            if !matches!(outcome.status, CallStatus::Success) {
+            if outcome.failed() {
                 return Ok(vec![InvariantCheckOutcome { failed: true, state: outcome.state }]);
             }
 
@@ -56,7 +56,7 @@ impl SymbolicExecutor {
             while let Some(after_outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
-                let failed = !matches!(after_outcome.status, CallStatus::Success);
+                let failed = after_outcome.failed();
                 let checked_outcome = InvariantCheckOutcome { failed, state: after_outcome.state };
                 if failed {
                     return Ok(vec![checked_outcome]);
@@ -194,7 +194,7 @@ impl SymbolicExecutor {
                                 break;
                             }
                         };
-                        if !matches!(predicate_outcome.status, CallStatus::Success) {
+                        if predicate_outcome.failed() {
                             candidate_states.push(predicate_outcome.state);
                             continue;
                         }
@@ -228,16 +228,14 @@ impl SymbolicExecutor {
                                 &mut after,
                                 &mut completed_paths,
                             ) {
-                                Ok(Some(outcome)) => {
-                                    if !matches!(outcome.status, CallStatus::Success) {
-                                        candidate_states.push(outcome.state);
-                                    }
+                                Ok(Some(outcome)) if outcome.failed() => {
+                                    candidate_states.push(outcome.state);
                                 }
+                                Ok(Some(_)) => {}
                                 Ok(None) => break,
                                 Err(error) => {
-                                    if record_candidate_limitation(limitation, error) {
-                                        stop_after_predicate = true;
-                                    }
+                                    stop_after_predicate =
+                                        record_candidate_limitation(limitation, error);
                                     break;
                                 }
                             }
@@ -288,31 +286,33 @@ impl SymbolicExecutor {
         calldata: SymCalldata,
         constraints: Vec<SymBoolExpr>,
     ) -> Result<SequenceCall, SymbolicError> {
-        state.world.clear_transaction_scoped_state(&mut self.cx);
+        state.world.clear_transaction_scoped_state(&mut self.cx, executor);
         state.mapping_hook_keccak_preimages.clear();
-        let code = state.world.extcode(&mut self.cx, executor, target)?;
+        let code_address = self.call_code_account(executor, &mut state, target)?;
+        let code = state.world.extcode(&mut self.cx, executor, code_address)?;
         state.call_depth = 0;
         state.call_depth_base = 0;
+        // Like a nested call, each sequence call has the full loop bound.
+        state.loops = PathLoops::default();
         state.assertion_failed = false;
-        // Like Forge, expectations end with the root call; only a met count 0 one can remain.
-        state.expected_emit = None;
+        state.state_snapshot_failure = false;
+        // Like Forge, a `vm.assumeNoRevert` ends with the root call.
+        state.assume_no_revert_next_call = None;
         // Each sequence call runs with a fresh block hash overlay.
         state.block.block_hashes.clear();
-        state.origin = sender;
-        state.origin_word = SymExpr::constant(&mut self.cx, address_word(sender));
-        // Like Forge, a prank applies only to calls from the contract that set it.
-        let prank = std::mem::take(&mut state.prank);
-        if prank.has_active() {
-            state.root_pranks.insert(state.address, prank);
+        // Forge drops an origin that equals the one of the transaction that ran, so whether a
+        // symbolic one still replaces the origin of this call stays open.
+        if state.pranks.origin_override.as_ref().is_some_and(|origin| origin.as_const().is_none()) {
+            return Err(SymbolicError::Unsupported("symbolic tx.origin left by an earlier call"));
         }
-        state.prank = state.root_pranks.remove(&target).unwrap_or_default();
+        state.origin_word = SymExpr::constant(&mut self.cx, address_word(sender));
         let callvalue = SymExpr::zero(&mut self.cx);
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
         state.constraints.extend(constraints);
         Ok(SequenceCall {
             code,
-            worklist: VecDeque::from([state]),
+            worklist: self.apply_root_call_hooks(executor, state)?.into(),
             deferred_worklist: VecDeque::new(),
         })
     }
@@ -335,6 +335,23 @@ impl SymbolicExecutor {
         )?;
         debug_assert!(outcomes.len() <= 1);
         Ok(outcomes.pop())
+    }
+
+    /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    pub(super) fn invariant_counterexample(
+        &mut self,
+        kind: SymbolicInvariantCounterexampleKind,
+        steps: &[SequenceStepTemplate],
+        state: &PathState,
+        completed_paths: usize,
+    ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
+        let (sequence, storage) = self.materialize_sequence(steps, state, true)?;
+        Ok(SymbolicInvariantRunResult::Counterexample {
+            kind,
+            sequence,
+            storage,
+            stats: self.stats_with_paths(completed_paths),
+        })
     }
 
     pub(super) fn materialize_sequence(
@@ -366,5 +383,47 @@ impl SymbolicExecutor {
             .collect::<Result<Vec<_>, SymbolicError>>()?;
         let storage = state.world.replay_storage_assignments(&self.cx, &model, false)?;
         Ok((sequence, storage))
+    }
+
+    /// Records that a call depends on its `msg.sender`.
+    pub(super) fn observe_caller(&mut self, state: &PathState) {
+        // The sender of predicates and `afterInvariant` is always `CALLER`.
+        if !state.invariant_predicate {
+            self.observe_sender(&state.caller_word);
+        }
+    }
+
+    /// Records that a call reads the address `word`, which it may get from the sender of a handler
+    /// call.
+    pub(super) fn observe_sender(&mut self, word: &SymExpr) {
+        // `CALLER` is the origin of predicates and `afterInvariant`, unless an earlier handler call
+        // left a prank active. Forge then restores the origin of that call.
+        if let Some(sender) = self.unobserved_sender
+            && word
+                .as_const()
+                .is_some_and(|word| [sender, CALLER].map(address_word).contains(&word))
+        {
+            self.unobserved_sender = None;
+        }
+    }
+
+    /// Records that a call depends on the storage of `account`. An earlier call of the sequence
+    /// may have deleted it if the account sent that call without having code.
+    pub(super) fn observe_account_storage(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        account: SymExpr,
+    ) -> Result<(), SymbolicError> {
+        if self.unobserved_sender.is_some()
+            && state
+                .extcode_size_word(&mut self.cx, executor, account)?
+                .as_const()
+                // One byte can be the code that a mock gave the account since.
+                .is_none_or(|size| size <= U256::ONE)
+        {
+            self.unobserved_sender = None;
+        }
+        Ok(())
     }
 }
