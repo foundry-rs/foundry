@@ -783,6 +783,11 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                     "0xe5fd5cf0be56af58ad5751b401410d6b7a09d830fa459789746a3d0dd1c79834",
                     "ink-sepolia",
                 ),
+                ("0x49d7ec7085e77bf5a403d0fcb4cfc42a4084a89dfff60477579c5e09c9e03c54", "tempo"),
+                (
+                    "0xba49153e6f3996a340f3fe3d69e7c0826b717ae672cb115cf0527cada0b78e9e",
+                    "tempo-moderato",
+                ),
             ];
 
             let block_hash = async |number: u64| -> Result<String> {
