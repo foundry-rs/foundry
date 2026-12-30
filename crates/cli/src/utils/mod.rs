@@ -12,6 +12,7 @@ use foundry_common::{
 };
 use foundry_config::{Chain, Config};
 use foundry_evm::hardforks::{FoundryHardfork, TempoHardfork};
+use foundry_evm_networks::NetworkVariant;
 use itertools::Itertools;
 use path_slash::PathExt;
 use regex::Regex;
@@ -246,6 +247,43 @@ where
         Some(chain) => Ok(chain),
         None => Ok(Chain::from_id(provider.get_chain_id().await?)),
     }
+}
+
+/// Validates a Tempo transaction requirement against an explicit execution family.
+pub fn validate_tempo_network(config: &Config, requires_tempo: bool) -> Result<()> {
+    if requires_tempo && config.networks.has_network_selection() {
+        let network = config.networks.execution_network();
+        eyre::ensure!(
+            network.is_tempo(),
+            "Tempo transaction options conflict with configured network `{}`",
+            config.networks.execution_profile_name()
+        );
+    }
+    Ok(())
+}
+
+/// Resolves the RPC request family before typed transaction construction, with the chain when it
+/// is configured or was read from the RPC to select the family.
+pub async fn resolve_transaction_network_and_chain(
+    config: &Config,
+    requires_tempo: bool,
+) -> Result<(NetworkVariant, Option<Chain>)> {
+    validate_tempo_network(config, requires_tempo)?;
+    if requires_tempo {
+        return Ok((NetworkVariant::Tempo, config.chain));
+    }
+    if config.networks.has_network_selection() {
+        return Ok((config.networks.execution_network(), config.chain));
+    }
+    if let Some(chain) = config.chain {
+        return Ok((chain.id().into(), Some(chain)));
+    }
+    if config.eth_rpc_curl {
+        return Ok((NetworkVariant::Ethereum, None));
+    }
+
+    let chain = Chain::from_id(get_provider(config)?.get_chain_id().await?);
+    Ok((chain.id().into(), Some(chain)))
 }
 
 /// Parses an ether value from a string.

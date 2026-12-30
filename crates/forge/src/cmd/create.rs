@@ -17,7 +17,7 @@ use foundry_cli::{
     utils::{
         LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, estimate_gas_and_cap_hardfork,
         find_contract_artifacts, maybe_print_resolved_lane, parse_constructor_args,
-        read_constructor_args_file, resolve_lane,
+        read_constructor_args_file, resolve_lane, resolve_transaction_network_and_chain,
     },
 };
 use foundry_common::{
@@ -27,7 +27,7 @@ use foundry_common::{
     shell,
     tempo::{
         TempoAccountSigner, explain_fee_allowance_error, is_lane_nonce_key, lane_nonce,
-        maybe_print_fee_token, resolve_and_set_fee_token,
+        maybe_print_fee_token, resolve_and_set_fee_token, stored_user_fee_token,
     },
 };
 use foundry_compilers::{
@@ -155,22 +155,30 @@ impl CreateArgs {
             "--tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE"
         );
 
-        // Resolve chain early so we can dispatch to the correct network type.
-        let chain = if let Some(chain) = self.chain_id() {
-            chain
-        } else {
-            let config = self.load_config()?;
-            let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
-            let chain_id = provider.get_chain_id().await?;
-            let chain = Chain::from(chain_id);
-            self.eth.etherscan.chain = Some(chain);
-            chain
+        // Resolve the request family the way `cast send` does, so a configured `network` selects
+        // Tempo even on a chain ID that does not identify it, such as a local Anvil.
+        // Only `--chain` overrides the RPC chain ID; a `chain_id` in foundry.toml configures tests.
+        let mut config = self.load_config()?;
+        config.chain = self.chain_id();
+        let (network, chain) = resolve_transaction_network_and_chain(
+            &config,
+            self.tx.tempo.is_tempo() || self.eth.wallet.tempo_access_key.is_some(),
+        )
+        .await?;
+        let chain = match self.chain_id().or(chain) {
+            Some(chain) => chain,
+            None => {
+                let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
+                Chain::from(provider.get_chain_id().await?)
+            }
         };
+        self.eth.etherscan.chain = Some(chain);
         let mut wallet = self.eth.wallet.clone();
         let pq_key = self.tx.tempo.pq_key.is_some();
-        if pq_key || !chain.is_tempo() && !self.tx.tempo.is_tempo() {
+        if pq_key || self.unlocked || !network.is_tempo() {
             // Do not let a matching entry in the Tempo Accounts store change an ordinary Ethereum
-            // deployment into a Tempo transaction, or sign instead of a post-quantum key.
+            // deployment into a Tempo transaction, or sign instead of a post-quantum key or the
+            // node of an unlocked sender, which `self.eth.wallet.from` still names.
             wallet.from = None;
         }
         let (mut signer, tempo_access_key) =
@@ -179,9 +187,21 @@ impl CreateArgs {
         // A post-quantum key signs for itself, and a configurable account sender deploys with its
         // owners' approvals.
         let config = self.load_config_no_warnings()?;
+        // Every Tempo node serves the fee manager, so a configured Tempo network fails here on any
+        // other node instead of after broadcasting a transaction whose receipt it cannot decode.
+        // A known Tempo chain ID needs no probe.
+        if network.is_tempo() && !chain.is_tempo() && !config.eth_rpc_curl {
+            let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
+            stored_user_fee_token(&provider, Address::ZERO).await.wrap_err_with(|| {
+                format!(
+                    "configured network `tempo`, but the RPC (chain {}) is not a Tempo node; drop \
+                     `network` or point at a Tempo RPC",
+                    chain.id()
+                )
+            })?;
+        }
         let is_tempo = tempo_access_key.is_some()
-            || self.tx.tempo.is_tempo()
-            || chain.is_tempo()
+            || network.is_tempo()
             || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;
         let account_signer = if pq_key {
             eyre::ensure!(

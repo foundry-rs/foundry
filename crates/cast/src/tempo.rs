@@ -366,7 +366,7 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
 ) -> Result<(NetworkVariant, Option<Chain>, Option<WalletSigner>, Option<TempoAccountsWallet>)> {
     let has_session = tempo.session_id()?.is_some();
     let requires_tempo = tempo.is_tempo() || has_session;
-    crate::cmd::validate_tempo_network(config, requires_tempo)?;
+    foundry_cli::utils::validate_tempo_network(config, requires_tempo)?;
     if has_session {
         return Ok((NetworkVariant::Tempo, config.chain, None, None));
     }
@@ -406,9 +406,10 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
     Ok((network, Some(chain), signer, access_key))
 }
 
-/// Resolves the network and chain like [`crate::cmd::resolve_transaction_network_and_chain`], for
-/// a transaction sent from `wallet`, whose keystore may be linked to a configurable account on a
-/// Tempo node that its chain ID does not identify (see [`TempoOpts::linked_account_on_tempo`]).
+/// Resolves the network and chain like
+/// [`foundry_cli::utils::resolve_transaction_network_and_chain`], for a transaction sent from
+/// `wallet`, whose keystore may be linked to a configurable account on a Tempo node that its chain
+/// ID does not identify (see [`TempoOpts::linked_account_on_tempo`]).
 pub(crate) async fn resolve_sender_network(
     config: &Config,
     requires_tempo: bool,
@@ -416,7 +417,7 @@ pub(crate) async fn resolve_sender_network(
     wallet: &WalletOpts,
 ) -> Result<(NetworkVariant, Option<Chain>)> {
     let (network, chain) =
-        crate::cmd::resolve_transaction_network_and_chain(config, requires_tempo).await?;
+        foundry_cli::utils::resolve_transaction_network_and_chain(config, requires_tempo).await?;
     if network == NetworkVariant::Ethereum
         && let Some(id) = chain
         && tempo.linked_account_on_tempo(config, wallet, id).await?
