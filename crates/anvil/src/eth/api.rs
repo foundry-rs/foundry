@@ -1259,6 +1259,10 @@ impl<N: Network> EthApi<N> {
     /// Handler for ETH RPC call: `eth_getBlockTransactionCountByHash`
     pub async fn block_transaction_count_by_hash(&self, hash: B256) -> Result<Option<U256>> {
         rpc_info!("eth_getBlockTransactionCountByHash");
+        if let Some(count) = self.backend.with_block(hash, |block| block.body.transactions.len()) {
+            return Ok(Some(U256::from(count)));
+        }
+
         let block = self.backend.block_by_hash(hash).await?;
         Ok(block.map(|b| U256::from(b.transactions().len())))
     }
@@ -3283,6 +3287,12 @@ impl EthApi<FoundryNetwork> {
             let txs = self.pool.ready_transactions().collect();
             let block = self.backend.pending_block(txs).await?;
             return Ok(Some(U256::from(block.block.body.transactions.len())));
+        }
+
+        if let Some(count) =
+            self.backend.with_block(block_number, |block| block.body.transactions.len())
+        {
+            return Ok(Some(U256::from(count)));
         }
 
         let block = self.backend.block_by_number(block_number).await?;
