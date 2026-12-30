@@ -78,6 +78,7 @@ use alloy_eips::{
     eip7840::BlobParams,
     eip7910::SystemContract,
     eip7928::{BlockAccessList, EMPTY_BLOCK_ACCESS_LIST_HASH, compute_block_access_list_hash},
+    eip8282,
 };
 use alloy_genesis::Genesis;
 use alloy_network::{

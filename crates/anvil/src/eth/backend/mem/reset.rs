@@ -566,6 +566,16 @@ impl<N: Network> Backend<N> {
                 eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_CODE.clone(),
             )?;
         }
+        if hardfork >= EthereumHardfork::Amsterdam {
+            db.set_code(
+                eip8282::BUILDER_DEPOSIT_CONTRACT_ADDRESS,
+                eip8282::BUILDER_DEPOSIT_CONTRACT_CODE.clone(),
+            )?;
+            db.set_code(
+                eip8282::BUILDER_EXIT_CONTRACT_ADDRESS,
+                eip8282::BUILDER_EXIT_CONTRACT_CODE.clone(),
+            )?;
+        }
         Ok(())
     }
 
