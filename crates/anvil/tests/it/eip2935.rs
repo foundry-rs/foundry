@@ -11,7 +11,8 @@ use alloy_rpc_types::{
     TransactionRequest,
     simulate::{SimBlock, SimulatePayload},
     trace::{
-        geth::{GethDebugBuiltInTracerType, GethDebugTracingOptions, TraceResult},
+        common::TraceResult,
+        geth::{GethDebugBuiltInTracerType, GethDebugTracingOptions},
         opcode::{BlockOpcodeGas, TransactionOpcodeGas},
         parity::{Delta, TraceResults, TraceResultsWithTransactionHash, TraceType},
     },
@@ -432,11 +433,15 @@ async fn eip2935_local_block_replay_applies_pre_execution_changes() {
         .unwrap();
     let second = api.backend.debug_trace_transaction(second_hash, options.clone()).await.unwrap();
     assert_eq!(
-        api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap(),
-        vec![
-            TraceResult::Success { result, tx_hash: Some(receipt.transaction_hash) },
+        serde_json::to_value(
+            api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(vec![
+            TraceResult::<_, String>::Success { result, tx_hash: Some(receipt.transaction_hash) },
             TraceResult::Success { result: second, tx_hash: Some(second_hash) },
-        ],
+        ])
+        .unwrap(),
     );
 
     let opcode_gas: Option<BlockOpcodeGas> = provider
@@ -496,16 +501,15 @@ async fn eip2935_local_block_replay_propagates_pre_execution_errors() {
         .debug_trace_transaction(receipt.transaction_hash, options.clone())
         .await
         .unwrap_err();
-    assert_eq!(
+    assert!(matches!(
         api.backend
             .debug_trace_block_by_number(block_number.into(), options.clone())
             .await
-            .unwrap(),
-        vec![TraceResult::Error {
-            error: error.to_string(),
-            tx_hash: Some(receipt.transaction_hash)
-        }],
-    );
+            .unwrap()
+            .as_slice(),
+        [TraceResult::Error { error: block_error, tx_hash: Some(hash) }]
+            if *block_error == error.to_string() && *hash == receipt.transaction_hash
+    ));
     assert!(
         api.backend
             .debug_trace_block_by_number(empty_block_number.into(), options)
@@ -560,8 +564,11 @@ async fn geth_block_replay_discards_partial_results_on_execution_error() {
     assert!(expected[1].is_error());
     assert!(expected[2].is_error());
     assert_eq!(
-        api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap(),
-        expected,
+        serde_json::to_value(
+            api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(expected).unwrap(),
     );
     assert_eq!(provider.get_balance(to).await.unwrap(), balance);
     assert_eq!(provider.get_transaction_count(from).await.unwrap(), 3);

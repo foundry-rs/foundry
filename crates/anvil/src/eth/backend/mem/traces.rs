@@ -851,14 +851,15 @@ where
         &self,
         hash: B256,
         opts: GethDebugTracingOptions,
-    ) -> Result<GethTrace, BlockchainError> {
+    ) -> Result<DebugTrace, BlockchainError> {
         #[cfg(feature = "js-tracer")]
         if let Some(tracer_type) = opts.tracer.as_ref()
             && tracer_type.is_js()
         {
             return self
                 .trace_tx_with_js_tracer(hash, tracer_type.as_str().to_string(), opts.clone())
-                .await;
+                .await
+                .map(DebugTrace::Geth);
         }
 
         if let Some(trace) = self.mined_geth_trace_transaction(hash, opts.clone()).await {
@@ -866,7 +867,7 @@ where
         }
 
         if let Some(fork) = self.get_fork() {
-            return Ok(fork.debug_trace_transaction(hash, opts).await?);
+            return Ok(DebugTrace::Geth(fork.debug_trace_transaction(hash, opts).await?));
         }
 
         Err(BlockchainError::TransactionNotFound)
@@ -877,7 +878,7 @@ where
         &self,
         rlp_block: Bytes,
         opts: GethDebugTracingOptions,
-    ) -> Result<Vec<TraceResult>, BlockchainError> {
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>, BlockchainError> {
         let mut rlp = rlp_block.as_ref();
         let block = Block::<FoundryTxEnvelope>::decode(&mut rlp).map_err(|err| {
             BlockchainError::RpcError(RpcError::invalid_params(format!(
@@ -898,13 +899,13 @@ where
         &self,
         block_hash: B256,
         opts: GethDebugTracingOptions,
-    ) -> Result<Vec<TraceResult>, BlockchainError> {
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>, BlockchainError> {
         if let Some(block) = self.blockchain.get_block_by_hash(&block_hash) {
             return self.debug_trace_mined_block(&block, opts).await;
         }
 
         if let Some(fork) = self.get_fork() {
-            return Ok(fork.debug_trace_block_by_hash(block_hash, opts).await?);
+            return Ok(fork_debug_traces(fork.debug_trace_block_by_hash(block_hash, opts).await?));
         }
 
         Err(BlockchainError::BlockNotFound)
@@ -915,7 +916,7 @@ where
         &self,
         block_number: BlockNumber,
         opts: GethDebugTracingOptions,
-    ) -> Result<Vec<TraceResult>, BlockchainError> {
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>, BlockchainError> {
         // `pending` resolves to the head, which on a fresh node is the untraceable genesis block.
         // The pending block builds on top of it, so keep returning the empty genesis traces.
         if block_number.is_pending()
@@ -931,7 +932,7 @@ where
         }
 
         if let Some(fork) = self.get_fork() {
-            return Ok(fork.debug_trace_block_by_number(number, opts).await?);
+            return Ok(fork_debug_traces(fork.debug_trace_block_by_number(number, opts).await?));
         }
 
         Err(BlockchainError::BlockNotFound)
@@ -941,7 +942,7 @@ where
         &self,
         block: &Block,
         opts: GethDebugTracingOptions,
-    ) -> Result<Vec<TraceResult>, BlockchainError> {
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>, BlockchainError> {
         // Like geth, the genesis block cannot be traced, as it has no parent state to replay from.
         if self.is_local_genesis(block) {
             return Err(BlockchainError::RpcError(RpcError {
@@ -963,21 +964,29 @@ where
                     call_config_from_tracer_config(opts.tracer_config.clone()).ok().map(|config| {
                         self.replay_block_geth_traces(
                             block,
-                            TracingInspectorConfig::from_geth_call_config(&config),
-                            |inspector, gas_used, _, _| {
-                                inspector.geth_builder().geth_call_traces(config, gas_used).into()
+                            |inspector| {
+                                inspector.with_tracing_config(
+                                    TracingInspectorConfig::from_geth_call_config(&config),
+                                )
+                            },
+                            |inspector, _, gas_limit, mined| {
+                                let tracer = inspector.tracer.expect("the replay inspector traces");
+                                DebugTrace::Geth(
+                                    tracer
+                                        .with_transaction_gas_limit(gas_limit)
+                                        .geth_builder()
+                                        .geth_call_traces(config, mined.gas_used)
+                                        .into(),
+                                )
                             },
                         )
                     })
                 }
                 None => Some(self.replay_block_geth_traces(
                     block,
-                    TracingInspectorConfig::from_geth_config(&opts.config),
-                    |inspector, gas_used, failed, output| {
-                        inspector
-                            .geth_builder()
-                            .geth_traces(gas_used, failed, output, opts.config)
-                            .into()
+                    |inspector| (inspector, RawStructLogInspector::new(opts.config)),
+                    |(_, mut logger), executed, _, mined| {
+                        mined_struct_logs(logger.take_frame(&executed.result), mined)
                     },
                 )),
                 _ => None,
@@ -1012,24 +1021,23 @@ where
     }
 
     /// Replays a local block once, keeping each transaction's committed state for the next call.
-    fn replay_block_geth_traces(
+    ///
+    /// `inspector` builds on the replay inspector of each transaction, and `build_trace` receives
+    /// it with the result, gas limit and stored record of the transaction.
+    fn replay_block_geth_traces<I: AnyInspector>(
         &self,
         block: &Block,
-        tracing_config: TracingInspectorConfig,
-        build_trace: impl Fn(&TracingInspector, u64, bool, Bytes) -> GethTrace,
-    ) -> Result<Vec<TraceResult>, BlockchainError> {
+        inspector: impl Fn(AnvilInspector) -> I,
+        build_trace: impl Fn(I, &Executed, u64, &TransactionInfo) -> DebugTrace,
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>, BlockchainError> {
         let mined = self.mined_block_transactions(block)?;
         self.replay_mined_block(
             block,
             &mined,
-            |info| self.build_replay_inspector(info).with_tracing_config(tracing_config),
-            |tx, mined, inspector, _, _, _| {
-                let mined = &mined.info;
-                let mut tracer = inspector.tracer.expect("the replay inspector traces");
-                tracer.set_transaction_gas_limit(tx.gas_limit());
-                let output = mined.out.clone().unwrap_or_default();
+            |info| inspector(self.build_replay_inspector(info)),
+            |tx, mined, inspector, executed, _, _| {
                 Ok(TraceResult::Success {
-                    result: build_trace(&tracer, mined.gas_used, !mined.exit.is_success(), output),
+                    result: build_trace(inspector, executed, tx.gas_limit(), &mined.info),
                     tx_hash: Some(tx.hash()),
                 })
             },
@@ -1040,7 +1048,7 @@ where
         &self,
         tx: &MinedTransaction<N>,
         opts: GethDebugTracingOptions,
-    ) -> Result<GethTrace, BlockchainError> {
+    ) -> Result<DebugTrace, BlockchainError> {
         let GethDebugTracingOptions { config, tracer, tracer_config, .. } = opts;
 
         if let Some(tracer) = tracer {
@@ -1050,7 +1058,9 @@ where
                         return self.replay_tx_with_inspector(
                             tx.info.transaction_hash,
                             |_| FourByteInspector::default(),
-                            |_, _, inspector, _, _| FourByteFrame::from(inspector).into(),
+                            |_, _, inspector, _, _| {
+                                DebugTrace::Geth(FourByteFrame::from(inspector).into())
+                            },
                         );
                     }
                     GethDebugBuiltInTracerType::CallTracer => {
@@ -1063,11 +1073,13 @@ where
                             tx.info.transaction_hash,
                             |_| inspector,
                             |_, _, inspector, prepared, _| {
-                                inspector
-                                    .with_transaction_gas_limit(prepared.tx.gas_limit())
-                                    .geth_builder()
-                                    .geth_call_traces(call_config, tx.info.gas_used)
-                                    .into()
+                                DebugTrace::Geth(
+                                    inspector
+                                        .with_transaction_gas_limit(prepared.tx.gas_limit())
+                                        .geth_builder()
+                                        .geth_call_traces(call_config, tx.info.gas_used)
+                                        .into(),
+                                )
                             },
                         );
                     }
@@ -1091,7 +1103,7 @@ where
                                 )
                             },
                         )??;
-                        return Ok(frame.into());
+                        return Ok(DebugTrace::Geth(frame.into()));
                     }
                     GethDebugBuiltInTracerType::NoopTracer => {}
                     GethDebugBuiltInTracerType::MuxTracer
@@ -1107,26 +1119,16 @@ where
                 GethDebugTracerType::JsTracer(_) => {}
             }
 
-            return Ok(NoopFrame::default().into());
+            return Ok(DebugTrace::Geth(NoopFrame::default().into()));
         }
-
-        // default structlog tracer
-        let return_value = tx.info.out.clone().unwrap_or_default();
-        let failed = !tx.info.exit.is_success();
 
         // Steps are not recorded when mining because they would be kept for every transaction, so
         // replay the transaction to record only what this request asks for.
         self.replay_tx_with_inspector(
             tx.info.transaction_hash,
-            |inspector| {
-                inspector.with_tracing_config(TracingInspectorConfig::from_geth_config(&config))
-            },
-            |_, _, inspector, _, _| {
-                let tracer = inspector.tracer.expect("the replay inspector traces");
-                tracer
-                    .geth_builder()
-                    .geth_traces(tx.info.gas_used, failed, return_value, config)
-                    .into()
+            |inspector| (inspector, RawStructLogInspector::new(config)),
+            |executed, _, (_, mut logger), _, _| {
+                mined_struct_logs(logger.take_frame(&executed.result), &tx.info)
             },
         )
     }
@@ -1135,7 +1137,7 @@ where
         &self,
         hash: B256,
         opts: GethDebugTracingOptions,
-    ) -> Option<Result<GethTrace, BlockchainError>> {
+    ) -> Option<Result<DebugTrace, BlockchainError>> {
         // Replay may wait for a state history lock, which mining holds while it waits for storage.
         self.mined_transaction(hash).map(|tx| self.geth_trace(&tx, opts))
     }
@@ -1151,4 +1153,33 @@ const fn fork_block_id(block_id: BlockId, number: u64) -> BlockId {
         BlockId::Hash(_) => block_id,
         _ => BlockId::number(number),
     }
+}
+
+/// Returns the struct logger trace of a mined transaction, with the gas, outcome and output of
+/// its stored record.
+fn mined_struct_logs(frame: RawDefaultFrame, mined: &TransactionInfo) -> DebugTrace {
+    DebugTrace::RawDefault(RawDefaultFrame {
+        failed: !mined.exit.is_success(),
+        gas: mined.gas_used,
+        execution_gas_used: None,
+        state_gas_used: None,
+        gas_refund: None,
+        return_value: mined.out.clone().unwrap_or_default(),
+        struct_logs: frame.struct_logs,
+    })
+}
+
+/// Wraps the block traces of the fork.
+fn fork_debug_traces(
+    traces: Vec<TraceResult<GethTrace, String>>,
+) -> Vec<TraceResult<DebugTrace, String>> {
+    traces
+        .into_iter()
+        .map(|trace| match trace {
+            TraceResult::Success { result, tx_hash } => {
+                TraceResult::Success { result: DebugTrace::Geth(result), tx_hash }
+            }
+            TraceResult::Error { error, tx_hash } => TraceResult::Error { error, tx_hash },
+        })
+        .collect()
 }
