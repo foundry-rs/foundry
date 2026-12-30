@@ -623,7 +623,7 @@ impl<N: Network> EthApi<N> {
             },
             environment: NodeEnvironment {
                 base_fee: self.backend.base_fee() as u128,
-                chain_id: self.backend.chain_id().to::<u64>(),
+                chain_id: self.chain_id(),
                 gas_limit: self.backend.gas_limit(),
                 gas_price: self.gas_price(),
             },
@@ -667,7 +667,7 @@ impl<N: Network> EthApi<N> {
             client_version: CLIENT_VERSION.to_string(),
             client_semver: Some(SEMVER_VERSION.to_string()),
             client_commit_sha: Some(COMMIT_SHA.to_string()),
-            chain_id: self.backend.chain_id().to::<u64>(),
+            chain_id: self.chain_id(),
             latest_block_hash: self.backend.best_hash(),
             latest_block_number: self.backend.best_number(),
             instance_id: self.backend.instance_id(),
@@ -1133,7 +1133,7 @@ impl<N: Network> EthApi<N> {
     /// Handler for ETH RPC call: `eth_networkId`
     pub fn network_id(&self) -> Result<Option<String>> {
         rpc_info!("eth_networkId");
-        let chain_id = self.backend.chain_id().to::<u64>();
+        let chain_id = self.chain_id();
         Ok(Some(format!("{chain_id}")))
     }
 
@@ -1310,7 +1310,7 @@ impl<N: Network> EthApi<N> {
         rpc_info!("eth_signTypedData_v4");
         let signer = self.get_signer(address).ok_or(BlockchainError::NoSignerAvailable)?;
         let signature = signer.sign_typed_data(address, data).await?;
-        Ok(alloy_primitives::hex::encode_prefixed(signature.as_bytes()))
+        Ok(signature.to_string())
     }
 
     /// The sign method calculates an Ethereum specific signature
@@ -1320,7 +1320,7 @@ impl<N: Network> EthApi<N> {
         rpc_info!("eth_sign");
         let signer = self.get_signer(address).ok_or(BlockchainError::NoSignerAvailable)?;
         let signature = signer.sign(address, content.as_ref()).await?;
-        Ok(alloy_primitives::hex::encode_prefixed(signature.as_bytes()))
+        Ok(signature.to_string())
     }
 
     /// Returns transaction at given block hash and index.
@@ -1405,7 +1405,7 @@ impl<N: Network> EthApi<N> {
             current: EthForkConfig {
                 activation_time: 0,
                 blob_schedule: self.backend.blob_params(),
-                chain_id: self.backend.chain_id().to::<u64>(),
+                chain_id: self.chain_id(),
                 fork_id: Bytes::from_static(&[0; 4]),
                 precompiles: self.backend.precompiles(),
                 system_contracts: self.backend.system_contracts(),
@@ -2895,16 +2895,12 @@ impl EthApi<FoundryNetwork> {
     fn sign_request(&self, from: &Address, typed_tx: FoundryTypedTx) -> Result<FoundryTxEnvelope> {
         match typed_tx {
             #[cfg(feature = "optimism")]
-            FoundryTypedTx::Deposit(_) => return Ok(typed_tx.into_impersonated()),
-            _ => {
-                for signer in self.signers.iter() {
-                    if signer.accounts().contains(from) {
-                        return signer.sign_transaction_from(from, typed_tx);
-                    }
-                }
-            }
+            FoundryTypedTx::Deposit(_) => Ok(typed_tx.into_impersonated()),
+            _ => self
+                .get_signer(*from)
+                .ok_or(BlockchainError::NoSignerAvailable)?
+                .sign_transaction_from(from, typed_tx),
         }
-        Err(BlockchainError::NoSignerAvailable)
     }
 
     /// Signs `typed_tx` as `from`, or impersonates `from` if it is impersonated.
@@ -3207,11 +3203,7 @@ impl EthApi<FoundryNetwork> {
             BlockId::Hash(hash) => self.backend.block_access_list_by_hash(hash.block_hash),
             BlockId::Number(_) => self.backend.block_access_list_by_number(number),
         };
-        Ok(block_access_list.map(|bal| {
-            let mut encoded = Vec::new();
-            alloy_rlp::encode_list(&bal, &mut encoded);
-            encoded.into()
-        }))
+        Ok(block_access_list.map(|bal| alloy_rlp::encode(&bal).into()))
     }
 
     /// Returns the number of transactions sent from given address at given time (block number).
@@ -4091,14 +4083,14 @@ impl EthApi<FoundryNetwork> {
         pending: PendingTransaction<FoundryTxEnvelope>,
     ) -> AnyRpcTransaction {
         let from = *pending.sender();
-        let tx = transaction_build(Some(*pending.hash()), pending.transaction, None, None, None);
+        let mut tx =
+            transaction_build(Some(*pending.hash()), pending.transaction, None, None, None);
 
-        let WithOtherFields { inner: mut tx, other } = tx.0;
         // we set the from field here explicitly to the set sender of the pending transaction,
         // in case the transaction is impersonated.
-        tx.inner = Recovered::new_unchecked(tx.inner.into_inner(), from);
+        tx.0.inner.inner = Recovered::new_unchecked(tx.0.inner.inner.into_inner(), from);
 
-        AnyRpcTransaction(WithOtherFields { inner: tx, other })
+        tx
     }
 
     /// Builds a pooled transaction, or its mined version if its block is already stored, because
