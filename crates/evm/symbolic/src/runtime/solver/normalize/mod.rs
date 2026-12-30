@@ -18,7 +18,8 @@ pub(super) use mul_div::{shift_power, shifted_operands};
 
 /// Per-expression normalization facts reused across solver queries.
 ///
-/// Keys are strong hash-consed handles, so each map is bounded like the SAT cache.
+/// Keys are strong hash-consed handles, so each map starts over once it reaches the size of the SAT
+/// cache.
 #[derive(Default)]
 pub(super) struct NormalizationCache {
     normalized: HashMap<SymBoolExpr, SymBoolExpr>,
@@ -41,6 +42,12 @@ impl NormalizationCache {
         self.without_implied_monotonic.clear();
     }
 
+    /// Returns whether [`normalize_constraints_for_solver_cached`] holds the result for
+    /// `constraints`.
+    pub(super) fn is_normalized(&self, constraints: &[SymBoolExpr]) -> bool {
+        self.sets.contains_key(constraints)
+    }
+
     /// Returns the memoized [`remove_implied_monotonic_constraints`] of a normalized conjunction.
     pub(super) fn remove_implied_monotonic_constraints(
         &mut self,
@@ -50,9 +57,7 @@ impl NormalizationCache {
             return reduced.clone();
         }
         let reduced = remove_implied_monotonic_constraints(constraints.clone());
-        if self.without_implied_monotonic.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
-            self.without_implied_monotonic.insert(constraints, reduced.clone());
-        }
+        insert_bounded(&mut self.without_implied_monotonic, constraints, reduced.clone());
         reduced
     }
 
@@ -62,11 +67,18 @@ impl NormalizationCache {
             return *requires;
         }
         let requires = ConstraintContext::requires_independent_context(constraint);
-        if self.requires_independent_context.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
-            self.requires_independent_context.insert(constraint.clone(), requires);
-        }
+        insert_bounded(&mut self.requires_independent_context, constraint.clone(), requires);
         requires
     }
+}
+
+/// Inserts into a map of pure results, starting it over once it is full. A long run leaves the
+/// expressions of its first paths behind, so the entries that stop fitting are the useful ones.
+fn insert_bounded<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+    if map.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+        map.clear();
+    }
+    map.insert(key, value);
 }
 
 /// Reuses context-free normalization results while retaining per-query contextual rewrites.
@@ -80,8 +92,8 @@ pub(super) fn normalize_constraints_for_solver_cached(
     }
     let normalized = normalize_constraints_for_solver_uncached(cx, constraints, cache);
     // A run that timed out may have skipped rewrites, so only complete results are reused.
-    if cache.sets.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out() {
-        cache.sets.insert(constraints.to_vec(), normalized.clone());
+    if !cx.timed_out() {
+        insert_bounded(&mut cache.sets, constraints.to_vec(), normalized.clone());
     }
     normalized
 }
@@ -98,9 +110,8 @@ fn normalize_constraints_for_solver_uncached(
                 normalized.clone()
             } else {
                 let normalized = normalize_bool_for_solver(cx, constraint.clone());
-                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out()
-                {
-                    cache.normalized.insert(constraint.clone(), normalized.clone());
+                if !cx.timed_out() {
+                    insert_bounded(&mut cache.normalized, constraint.clone(), normalized.clone());
                 }
                 normalized
             };
@@ -192,8 +203,8 @@ fn normalize_bounded_comparisons(
             simplified.clone()
         } else {
             let simplified = normalize_bounded_group(cx, group.clone());
-            if cache.groups.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out() {
-                cache.groups.insert(group, simplified.clone());
+            if !cx.timed_out() {
+                insert_bounded(&mut cache.groups, group, simplified.clone());
             }
             simplified
         };
