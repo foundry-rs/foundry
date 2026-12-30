@@ -58,7 +58,7 @@ pub enum ExpectedCallType {
 }
 
 /// Call kinds used by Foundry expectations independently of the execution engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExpectedCallScheme {
     /// CALL.
     Call,
@@ -769,9 +769,7 @@ pub(crate) fn first_unmet_call(tracker: &ExpectedCallTracker, succeeded: bool) -
             // Non-counted expectations require at least the requested number of calls.
             ExpectedCallType::NonCount => expected.count > **actual_count,
         })
-        .min_by_key(|(address, calldata, scheme, ..)| {
-            (*address, *calldata, call_scheme_rank(**scheme))
-        })?;
+        .min_by_key(|(address, calldata, scheme, ..)| (*address, *calldata, **scheme))?;
 
     let ExpectedCallData { gas, min_gas, value, count, .. } = expected;
     let expected_values = [
@@ -797,16 +795,6 @@ pub(crate) fn first_unmet_call(tracker: &ExpectedCallTracker, succeeded: bool) -
         "expected call to {address} with {expected_values} \
          to be called {count} time{s}, but {but}"
     ))
-}
-
-const fn call_scheme_rank(scheme: Option<ExpectedCallScheme>) -> u8 {
-    match scheme {
-        None => 0,
-        Some(ExpectedCallScheme::Call) => 1,
-        Some(ExpectedCallScheme::CallCode) => 2,
-        Some(ExpectedCallScheme::DelegateCall) => 3,
-        Some(ExpectedCallScheme::StaticCall) => 4,
-    }
 }
 
 fn expect_emit<FEN: FoundryEvmNetwork>(
