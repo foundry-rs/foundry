@@ -2183,6 +2183,58 @@ async fn base_validity_transaction_automines_once_predicates_hold() {
     assert!(receipt.status());
 }
 
+// A validity transaction waiting for a lower base fee leaves the pool with the block after its
+// bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_validity_transaction_waiting_for_base_fee_leaves_the_pool() {
+    let gwei = 1_000_000_000u128;
+    let (api, handle) = spawn(base(BaseUpgrade::Beryl)).await;
+    let provider = handle.http_provider();
+    let mut wallets = handle.dev_wallets();
+    let (signer, other) = (wallets.next().unwrap(), wallets.next().unwrap().address());
+    api.anvil_set_mining_paused(true).await.unwrap();
+
+    let mut tx = TxEip1559 {
+        chain_id: api.chain_id(),
+        to: TxKind::Call(other),
+        max_fee_per_gas: 2 * gwei,
+        max_priority_fee_per_gas: gwei,
+        gas_limit: 21_000,
+        ..Default::default()
+    };
+    let signature = signer.sign_transaction_sync(&mut tx).unwrap();
+    let raw = Bytes::from(tx.into_signed(signature).encoded_2718());
+    let validity = serde_json::json!({ "validity": [
+        { "type": "block_number", "params": { "op": "<=", "value": "0x1" } },
+    ]});
+    let hash = provider
+        .raw_request::<_, B256>("base_sendRawTransactionValidity".into(), (raw, validity))
+        .await
+        .unwrap();
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
+
+    let mine_other = async || {
+        let tx = TransactionRequest::default()
+            .from(other)
+            .to(other)
+            .max_fee_per_gas(100 * gwei)
+            .max_priority_fee_per_gas(gwei);
+        let pending = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+        pending.get_receipt().await.unwrap().block_number
+    };
+    assert_eq!(mine_other().await, Some(1));
+    assert!(provider.get_transaction_by_hash(hash).await.unwrap().is_some());
+    assert_eq!(mine_other().await, Some(2));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.get_transaction_by_hash(hash).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("expired validity transaction stayed in the pool");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn base_transaction_status_reports_pool_and_mined_transactions() {
     let (api, handle) = spawn(NodeConfig::test_base().with_no_mining(true)).await;
