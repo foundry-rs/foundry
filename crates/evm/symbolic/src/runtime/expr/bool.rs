@@ -1,4 +1,5 @@
 use super::{hashcons::HashConsed, *};
+use std::sync::OnceLock;
 
 /// Bounds both the number of distinct word nodes inspected by constant-ITE equality expansion and
 /// the unfolded size of the Boolean expression it could produce.
@@ -7,7 +8,33 @@ const MAX_CONSTANT_ITE_EQ_UNFOLDED_NODES: usize = 8 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SymBoolExpr {
-    pub(in crate::runtime::expr) kind: HashConsed<SymBoolExprKind>,
+    pub(in crate::runtime::expr) kind: HashConsed<SymBoolExprKind, SymBoolExprMemo>,
+}
+
+/// Facts computed once per expression node.
+#[derive(Default)]
+pub(in crate::runtime) struct SymBoolExprMemo {
+    /// Structural facts about the word nodes the condition reaches.
+    facts: ExprFacts,
+    /// The variables [`SymBoolExpr::collect_eval_vars`] adds, set on first use. Solver passes
+    /// check the same path constraints against many models.
+    eval_vars: OnceLock<Box<[Symbol]>>,
+    /// The variables [`SymBoolExpr::collect_vars`] adds, set on first use.
+    vars: OnceLock<Box<[Symbol]>>,
+}
+
+impl SymBoolExprMemo {
+    pub(in crate::runtime::expr) fn new(kind: &SymBoolExprKind) -> Self {
+        let facts = match kind {
+            SymBoolExprKind::Const(_) => ExprFacts::NONE,
+            SymBoolExprKind::Not(value) => value.facts(),
+            SymBoolExprKind::And(values) => {
+                values.iter().fold(ExprFacts::NONE, |facts, value| facts.union(value.facts()))
+            }
+            SymBoolExprKind::Cmp(_, left, right) => left.facts().union(right.facts()),
+        };
+        Self { facts: facts.of_condition(), ..Default::default() }
+    }
 }
 
 impl fmt::Debug for SymBoolExpr {
@@ -101,12 +128,16 @@ impl SymBoolExpr {
             }
         }
 
+        if let Some(value) = Self::keccak_cmp_small_constant(op, &left, &right) {
+            return Self::constant(cx, value);
+        }
+
         match op {
             SymCmpOp::Eq => {
                 if let Some(condition) = Self::ite_eq_arm(cx, &left, &right)
                     .or_else(|| Self::ite_eq_arm(cx, &right, &left))
-                    .or_else(|| Self::keccak_eq_known_preimage(cx, &left, &right))
-                    .or_else(|| Self::keccak_eq_known_preimage(cx, &right, &left))
+                    .or_else(|| Self::hash_eq_known_preimage(cx, &left, &right))
+                    .or_else(|| Self::hash_eq_known_preimage(cx, &right, &left))
                     .or_else(|| Self::address_keccak_eq(cx, &left, &right))
                     .or_else(|| Self::address_keccak_eq(cx, &right, &left))
                 {
@@ -119,29 +150,16 @@ impl SymBoolExpr {
                         // `const == const => const`.
                         Self::constant(cx, left == right)
                     }
-                    (_, SymExprKind::Const(right_value)) => {
-                        if let Some(condition) = Self::bool_word_eq_const(cx, &left, *right_value) {
+                    (_, SymExprKind::Const(value)) | (SymExprKind::Const(value), _) => {
+                        let word = if left.as_const().is_some() { &right } else { &left };
+                        if let Some(condition) = Self::bool_word_eq_const(cx, word, *value) {
                             return condition;
                         }
-                        if let Some(left_value) = left.known_word() {
+                        if let Some(known) = word.known_word() {
                             // `known(a) == const => const`.
-                            return Self::constant(cx, left_value == *right_value);
+                            return Self::constant(cx, known == *value);
                         }
-                        // `a == b => ordered(a, b)`.
-                        let (left, right) = SymExpr::ordered_commutative_operands(left, right);
-                        Self::from_kind(cx, SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right))
-                    }
-                    (SymExprKind::Const(left_value), _) => {
-                        if let Some(condition) = Self::bool_word_eq_const(cx, &right, *left_value) {
-                            return condition;
-                        }
-                        if let Some(right_value) = right.known_word() {
-                            // `const == known(a) => const`.
-                            return Self::constant(cx, *left_value == right_value);
-                        }
-                        // `a == b => ordered(a, b)`.
-                        let (left, right) = SymExpr::ordered_commutative_operands(left, right);
-                        Self::from_kind(cx, SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right))
+                        Self::ordered_eq(cx, left, right)
                     }
                     (
                         SymExprKind::BinOp(SymBinOp::Add, left_value, left_offset),
@@ -151,124 +169,72 @@ impl SymBoolExpr {
                         // reaches the Keccak rewrite below.
                         Self::eq(cx, left_value.clone(), right_value.clone())
                     }
-                    (
-                        SymExprKind::Keccak { len: left_len, .. },
-                        SymExprKind::Keccak { len: right_len, .. },
-                    ) if left_len
-                        .as_const()
-                        .zip(right_len.as_const())
-                        .is_some_and(|(left_len, right_len)| left_len != right_len) =>
+                    _ if let (
+                        Some((left_hash, left_len, left_bytes)),
+                        Some((right_hash, right_len, right_bytes)),
+                    ) = (
+                        Self::collision_resistant_hash_input(&left),
+                        Self::collision_resistant_hash_input(&right),
+                    ) && left_hash == right_hash =>
                     {
-                        // `keccak(a) == keccak(b) => false` for different input lengths.
-                        Self::constant(cx, false)
+                        if left_len
+                            .as_const()
+                            .zip(right_len.as_const())
+                            .is_some_and(|(left_len, right_len)| left_len != right_len)
+                        {
+                            // `hash(a) == hash(b) => false` for different input lengths.
+                            Self::constant(cx, false)
+                        } else if left_bytes.len() == right_bytes.len() {
+                            // `hash(a) == hash(b) => len(a) == len(b) && bytes(a) == bytes(b)`.
+                            // The bytes compare as words so a nested sha256 or Keccak hash
+                            // reaches its rewrite again.
+                            let mut conditions =
+                                vec![Self::eq(cx, left_len.clone(), right_len.clone())];
+                            conditions.extend(Self::bytes_eq(cx, left_bytes, right_bytes));
+                            Self::and(cx, conditions)
+                        } else {
+                            Self::ordered_eq(cx, left, right)
+                        }
                     }
-                    (
-                        SymExprKind::Keccak { len: left_len, bytes: left_bytes, .. },
-                        SymExprKind::Keccak { len: right_len, bytes: right_bytes, .. },
-                    ) if left_bytes.len() == right_bytes.len() => {
-                        // `keccak(a) == keccak(b) => len(a) == len(b) && bytes(a) == bytes(b)`.
-                        let mut conditions =
-                            vec![Self::eq(cx, left_len.clone(), right_len.clone())];
-                        conditions.extend(Self::bytes_eq(cx, left_bytes, right_bytes));
-                        Self::and(cx, conditions)
-                    }
-                    (
-                        SymExprKind::Hash { algorithm: left_algorithm, bytes: left_bytes, .. },
-                        SymExprKind::Hash {
-                            algorithm: right_algorithm, bytes: right_bytes, ..
-                        },
-                    ) if left_algorithm == right_algorithm
-                        && matches!(*left_algorithm, "sha256" | "ripemd160")
-                        && left_bytes.len() == right_bytes.len() =>
-                    {
-                        // `hash(a) == hash(b) => bytes(a) == bytes(b)` for collision-resistant
-                        // hashes. Other precompile outputs, such as modexp, BLAKE2f with zero
-                        // rounds, and ecrecover, collide, so they compare as words.
-                        let conditions = left_bytes
-                            .iter()
-                            .cloned()
-                            .zip(right_bytes.iter().cloned())
-                            .map(|(left, right)| Self::eq(cx, left, right))
-                            .collect();
-                        Self::and(cx, conditions)
-                    }
-                    _ => {
-                        // `a == b => ordered(a, b)`.
-                        let (left, right) = SymExpr::ordered_commutative_operands(left, right);
-                        Self::from_kind(cx, SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right))
-                    }
+                    _ => Self::ordered_eq(cx, left, right),
                 }
             }
-            SymCmpOp::Ult => match (left.kind(), right.kind()) {
-                // `a < a => false`.
-                _ if left == right => Self::constant(cx, false),
-                (SymExprKind::Const(left), SymExprKind::Const(right)) => {
-                    // `const < const => const`.
-                    Self::constant(cx, op.eval(*left, *right))
+            // `a < a => false`, `a <= a => true`, and likewise for the other orders.
+            _ if left == right => Self::constant(cx, op.eval(U256::ZERO, U256::ZERO)),
+            // `const < const => const`.
+            _ if let (Some(left), Some(right)) = (left.as_const(), right.as_const()) => {
+                Self::constant(cx, op.eval(left, right))
+            }
+            SymCmpOp::Ult | SymCmpOp::Ugt | SymCmpOp::Ule | SymCmpOp::Uge => {
+                // Read the order as `low < high` or `low <= high`.
+                let (low, high) = if matches!(op, SymCmpOp::Ult | SymCmpOp::Ule) {
+                    (&left, &right)
+                } else {
+                    (&right, &left)
+                };
+                // `a < 0`, `MAX < a`, and `a < a & low_mask` are false, while `0 <= a`,
+                // `a <= MAX`, and `a & low_mask <= a` are true.
+                let strict = matches!(op, SymCmpOp::Ult | SymCmpOp::Ugt);
+                let (small, large) = if strict { (high, low) } else { (low, high) };
+                if small.as_const().is_some_and(|value| value.is_zero())
+                    || large.as_const() == Some(U256::MAX)
+                    || low_masked_source_any(small) == Some(large)
+                {
+                    Self::constant(cx, !strict)
+                } else {
+                    Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right))
                 }
-                // `a < 0 => false`.
-                (_, SymExprKind::Const(value)) if value.is_zero() => Self::constant(cx, false),
-                // `MAX < a => false`.
-                (SymExprKind::Const(value), _) if *value == U256::MAX => Self::constant(cx, false),
-                // `a < a & low_mask => false`.
-                _ if low_masked_source_any(&right) == Some(&left) => Self::constant(cx, false),
-                _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
-            },
-            SymCmpOp::Ugt => match (left.kind(), right.kind()) {
-                // `a > a => false`.
-                _ if left == right => Self::constant(cx, false),
-                (SymExprKind::Const(left), SymExprKind::Const(right)) => {
-                    // `const > const => const`.
-                    Self::constant(cx, op.eval(*left, *right))
-                }
-                // `0 > a => false`.
-                (SymExprKind::Const(value), _) if value.is_zero() => Self::constant(cx, false),
-                // `a > MAX => false`.
-                (_, SymExprKind::Const(value)) if *value == U256::MAX => Self::constant(cx, false),
-                // `a & low_mask > a => false`.
-                _ if low_masked_source_any(&left) == Some(&right) => Self::constant(cx, false),
-                _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
-            },
-            SymCmpOp::Ule => match (left.kind(), right.kind()) {
-                // `a <= a => true`.
-                _ if left == right => Self::constant(cx, true),
-                (SymExprKind::Const(left), SymExprKind::Const(right)) => {
-                    // `const <= const => const`.
-                    Self::constant(cx, op.eval(*left, *right))
-                }
-                // `0 <= a => true`.
-                (SymExprKind::Const(value), _) if value.is_zero() => Self::constant(cx, true),
-                // `a <= MAX => true`.
-                (_, SymExprKind::Const(value)) if *value == U256::MAX => Self::constant(cx, true),
-                // `a & low_mask <= a => true`.
-                _ if low_masked_source_any(&left) == Some(&right) => Self::constant(cx, true),
-                _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
-            },
-            SymCmpOp::Uge => match (left.kind(), right.kind()) {
-                // `a >= a => true`.
-                _ if left == right => Self::constant(cx, true),
-                (SymExprKind::Const(left), SymExprKind::Const(right)) => {
-                    // `const >= const => const`.
-                    Self::constant(cx, op.eval(*left, *right))
-                }
-                // `a >= 0 => true`.
-                (_, SymExprKind::Const(value)) if value.is_zero() => Self::constant(cx, true),
-                // `MAX >= a => true`.
-                (SymExprKind::Const(value), _) if *value == U256::MAX => Self::constant(cx, true),
-                // `a >= a & low_mask => true`.
-                _ if low_masked_source_any(&right) == Some(&left) => Self::constant(cx, true),
-                _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
-            },
-            SymCmpOp::Slt | SymCmpOp::Sgt => match (left.kind(), right.kind()) {
-                // `a <s a => false`, `a >s a => false`.
-                _ if left == right => Self::constant(cx, false),
-                (SymExprKind::Const(left), SymExprKind::Const(right)) => {
-                    // `const <s const => const`.
-                    Self::constant(cx, op.eval(*left, *right))
-                }
-                _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
-            },
+            }
+            SymCmpOp::Slt | SymCmpOp::Sgt => {
+                Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right))
+            }
         }
+    }
+
+    /// Builds `a == b` with the operands in canonical order.
+    fn ordered_eq(cx: &mut SymCx, left: SymExpr, right: SymExpr) -> Self {
+        let (left, right) = SymExpr::ordered_commutative_operands(left, right);
+        Self::from_kind(cx, SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right))
     }
 
     pub(crate) fn and(cx: &mut SymCx, values: Vec<Self>) -> Self {
@@ -332,31 +298,19 @@ impl SymBoolExpr {
 
     fn bool_word_eq_const(cx: &mut SymCx, word: &SymExpr, value: U256) -> Option<Self> {
         let SymExprKind::Ite(condition, then_expr, else_expr) = word.kind() else { return None };
-        match (then_expr.as_const(), else_expr.as_const()) {
-            (Some(then_value), Some(else_value))
-                if then_value == U256::ONE && else_value.is_zero() =>
-            {
-                Some(if value.is_zero() {
-                    Self::not_bool(cx, condition.clone())
-                } else if value == U256::ONE {
-                    condition.clone()
-                } else {
-                    Self::constant(cx, false)
-                })
-            }
-            (Some(then_value), Some(else_value))
-                if then_value.is_zero() && else_value == U256::ONE =>
-            {
-                Some(if value.is_zero() {
-                    condition.clone()
-                } else if value == U256::ONE {
-                    Self::not_bool(cx, condition.clone())
-                } else {
-                    Self::constant(cx, false)
-                })
-            }
-            _ => None,
-        }
+        // Whether the word is one when `condition` holds.
+        let one_when_true = match (then_expr.as_const()?, else_expr.as_const()?) {
+            (then_value, else_value) if then_value == U256::ONE && else_value.is_zero() => true,
+            (then_value, else_value) if then_value.is_zero() && else_value == U256::ONE => false,
+            _ => return None,
+        };
+        Some(if value > U256::ONE {
+            Self::constant(cx, false)
+        } else if (value == U256::ONE) == one_when_true {
+            condition.clone()
+        } else {
+            Self::not_bool(cx, condition.clone())
+        })
     }
 
     fn ite_eq_arm(cx: &mut SymCx, conditional: &SymExpr, expected: &SymExpr) -> Option<Self> {
@@ -364,11 +318,13 @@ impl SymBoolExpr {
             return None;
         };
         if then_expr == expected {
-            let else_matches = Self::eq(cx, else_expr.clone(), expected.clone());
+            let else_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, else_expr.clone(), expected.clone()));
             return Some(Self::or(cx, vec![condition.clone(), else_matches]));
         }
         if else_expr == expected {
-            let then_matches = Self::eq(cx, then_expr.clone(), expected.clone());
+            let then_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, then_expr.clone(), expected.clone()));
             let condition = Self::not_bool(cx, condition.clone());
             return Some(Self::or(cx, vec![condition, then_matches]));
         }
@@ -378,9 +334,7 @@ impl SymBoolExpr {
             if Self::constant_ite_eq_unfolded_nodes(conditional, &mut cost_cache, &mut remaining)
                 .is_none()
             {
-                let (left, right) =
-                    SymExpr::ordered_commutative_operands(conditional.clone(), expected.clone());
-                return Some(Self::from_kind(cx, SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)));
+                return Some(Self::ordered_eq(cx, conditional.clone(), expected.clone()));
             }
 
             let mut cache = HashMap::default();
@@ -396,30 +350,44 @@ impl SymBoolExpr {
         None
     }
 
-    /// Compares a symbolic Keccak with a hash whose preimage was computed during the run.
+    /// Compares a symbolic Keccak or SHA256 hash with a hash of the same function whose preimage
+    /// was computed during the run.
     ///
-    /// Assuming no collisions, the hashes are equal only when the inputs are equal.
-    fn keccak_eq_known_preimage(cx: &mut SymCx, keccak: &SymExpr, hash: &SymExpr) -> Option<Self> {
-        let SymExprKind::Keccak { len, bytes, .. } = keccak.kind() else {
-            return None;
+    /// Assuming no collisions, the hashes are equal only when the inputs are equal. A SHA256 hash
+    /// also keeps its value as two bounds, which this rewrite leaves alone, since the solver does
+    /// not tie the hash to its input otherwise.
+    fn hash_eq_known_preimage(cx: &mut SymCx, hash: &SymExpr, known: &SymExpr) -> Option<Self> {
+        let value = known.as_const()?;
+        let (len, bytes, preimage, sha256) = match hash.kind() {
+            SymExprKind::Keccak { len, bytes, .. } => {
+                (len.as_const()?, &bytes[..], cx.concrete_keccak_preimage(value)?, false)
+            }
+            // The first entry of a SHA256 hash is its input length.
+            SymExprKind::Hash { algorithm: "sha256", bytes, .. } => {
+                (bytes[0].as_const()?, &bytes[1..], cx.concrete_sha256_preimage(value)?, true)
+            }
+            _ => return None,
         };
-        let preimage = cx.concrete_keccak_preimage(hash.as_const()?)?;
-        let len = len.as_const()?;
         if len != U256::from(preimage.len()) {
-            // `keccak(a) == keccak(b) => false` for different input lengths.
+            // `hash(a) == hash(b) => false` for different input lengths.
             return Some(Self::constant(cx, false));
         }
-        // `keccak(a) == keccak(b) => bytes(a) == bytes(b)`.
-        let conditions = Self::bytes_eq(cx, bytes.get(..preimage.len())?, &preimage);
+        // `hash(a) == hash(b) => bytes(a) == bytes(b)`.
+        let mut conditions = Self::bytes_eq(cx, bytes.get(..preimage.len())?, &preimage);
+        if sha256 {
+            conditions.push(Self::cmp(cx, SymCmpOp::Ule, known.clone(), hash.clone()));
+            conditions.push(Self::cmp(cx, SymCmpOp::Ule, hash.clone(), known.clone()));
+        }
         Some(Self::and(cx, conditions))
     }
 
     /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
     /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
-    /// preimage, which may compare by its own preimage in turn. Since a preimage may hold a hash
-    /// many times, which compares it as many times, that nesting is bounded in depth and in the
-    /// words one comparison and those it nests compare; past either bound, bytes compare one by
-    /// one.
+    /// preimage, and 20 bytes that spell out an address as that address, such as the creator in a
+    /// CREATE preimage, both of which may compare by their own preimage in turn. Since a preimage
+    /// may hold a hash many times, which compares it as many times, that nesting is bounded in
+    /// depth and in the words one comparison and those it nests compare; past either bound, bytes
+    /// compare one by one.
     fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
         const MAX_WORD_EQ_DEPTH: usize = 4;
         const WORD_EQ_BUDGET: usize = 32;
@@ -434,12 +402,14 @@ impl SymBoolExpr {
             if words
                 && cx.word_eq_budget > 0
                 && left[index] != right[index]
-                && let Some(left) = SymExpr::word_of_bytes(cx, &left[index..])
-                && let Some(right) = SymExpr::word_of_bytes(cx, &right[index..])
+                && let Some((len, left, right)) = [32, 20].into_iter().find_map(|len| {
+                    let left = SymExpr::word_of_bytes(cx, &left[index..], len)?;
+                    Some((len, left, SymExpr::word_of_bytes(cx, &right[index..], len)?))
+                })
             {
                 cx.word_eq_budget -= 1;
                 conditions.push(Self::eq(cx, left, right));
-                index += 32;
+                index += len;
             } else {
                 conditions.push(Self::eq(cx, left[index].clone(), right[index].clone()));
                 index += 1;
@@ -447,6 +417,22 @@ impl SymBoolExpr {
         }
         cx.word_eq_depth -= 1;
         conditions
+    }
+
+    /// Returns the hash kind, input length, and input bytes of a Keccak, sha256, or ripemd160
+    /// hash. Keccak keeps the length in its `len` field, while sha256 and ripemd160 store it as
+    /// their first `Hash` entry. Other precompile outputs, such as modexp, BLAKE2f with zero
+    /// rounds, and ecrecover, collide, so they compare as words.
+    fn collision_resistant_hash_input(
+        expr: &SymExpr,
+    ) -> Option<(&'static str, &SymExpr, &[SymExpr])> {
+        match expr.kind() {
+            SymExprKind::Keccak { len, bytes, .. } => Some(("keccak256", len, bytes)),
+            SymExprKind::Hash {
+                algorithm: algorithm @ ("sha256" | "ripemd160"), bytes, ..
+            } => bytes.split_first().map(|(len, bytes)| (*algorithm, len, bytes)),
+            _ => None,
+        }
     }
 
     /// Compares a word that keeps the low 160 bits of a Keccak hash, such as a CREATE2 address,
@@ -469,9 +455,28 @@ impl SymBoolExpr {
             return Some(Self::constant(cx, false));
         }
         // `keccak(a) & mask == keccak(b) & mask => keccak(a) == keccak(b)` for a known `b`.
-        let known = cx.concrete_keccak_with_address(other)?;
+        let known = cx.concrete_address_hash(other)?;
         let known = SymExpr::constant(cx, known);
         Some(Self::eq(cx, hash, known))
+    }
+
+    /// Decides an unsigned comparison of a Keccak hash with a constant below `2^64`. No hash is
+    /// assumed to be that small, as for the address bits of a hash.
+    fn keccak_cmp_small_constant(op: SymCmpOp, left: &SymExpr, right: &SymExpr) -> Option<bool> {
+        if matches!(op, SymCmpOp::Slt | SymCmpOp::Sgt) {
+            return None;
+        }
+        let is_small = |value: &U256| *value < U256::ONE << 64;
+        // Each hash compares with such a constant as the largest word does.
+        match (left.kind(), right.kind()) {
+            (SymExprKind::Keccak { .. }, SymExprKind::Const(value)) if is_small(value) => {
+                Some(op.eval(U256::MAX, *value))
+            }
+            (SymExprKind::Const(value), SymExprKind::Keccak { .. }) if is_small(value) => {
+                Some(op.eval(*value, U256::MAX))
+            }
+            _ => None,
+        }
     }
 
     /// Computes a conservative upper bound for the unfolded Boolean result without interning it.
@@ -549,16 +554,12 @@ impl SymBoolExpr {
                 let condition = condition.clone();
                 let then_matches = Self::constant_ite_eq(cx, then_expr, expected, cache, remaining);
                 let else_matches = Self::constant_ite_eq(cx, else_expr, expected, cache, remaining);
-                match (then_matches, else_matches) {
-                    (Some(then_matches), Some(else_matches)) => {
-                        let then_selected =
-                            Self::and_ite_branch(cx, condition.clone(), then_matches);
-                        let condition = Self::not_bool(cx, condition);
-                        let else_selected = Self::and_ite_branch(cx, condition, else_matches);
-                        Some(Self::or(cx, vec![then_selected, else_selected]))
-                    }
-                    _ => None,
-                }
+                then_matches.zip(else_matches).map(|(then_matches, else_matches)| {
+                    let then_selected = Self::and_ite_branch(cx, condition.clone(), then_matches);
+                    let condition = Self::not_bool(cx, condition);
+                    let else_selected = Self::and_ite_branch(cx, condition, else_matches);
+                    Self::or(cx, vec![then_selected, else_selected])
+                })
             }
             _ => None,
         };
@@ -599,16 +600,40 @@ impl SymBoolExpr {
         }
     }
 
+    pub(in crate::runtime::expr) fn facts(&self) -> ExprFacts {
+        self.kind.memo().facts
+    }
+
     pub(crate) fn contains_keccak(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::Keccak { .. }))
+        self.facts().contains_keccak()
     }
 
     pub(crate) fn contains_gasleft(&self) -> bool {
-        self.visit_bool(|expr| expr.is_raw_gasleft())
+        self.facts().contains_gasleft()
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+        self.facts().contains_udiv()
+    }
+
+    /// Returns whether evaluating this condition depends on any symbolic variable.
+    pub(crate) fn has_eval_vars(&self) -> bool {
+        self.facts().has_eval_vars()
+    }
+
+    /// Like [`SymExpr::contains_var`].
+    pub(in crate::runtime::expr) fn contains_var(&self) -> bool {
+        self.facts().contains_var()
+    }
+
+    /// Returns whether a word node is [`SymExprKind::is_hard_arith`].
+    pub(crate) fn contains_hard_arith(&self) -> bool {
+        self.facts().contains_hard_arith()
+    }
+
+    /// Returns whether a word node is a non-Keccak `Hash`.
+    pub(crate) fn contains_symbolic_hash(&self) -> bool {
+        self.facts().contains_symbolic_hash()
     }
 
     /// Returns whether a conjunct or negated conjunct equates a variable with a nonzero constant,
@@ -660,17 +685,16 @@ impl SymBoolExpr {
             SymBoolExprKind::And(values) if expected => values
                 .iter()
                 .any(|value| value.implies_unsigned_less_or_equal(true, left, right, remaining)),
-            SymBoolExprKind::Cmp(op, fact_left, fact_right) => match (*op, expected) {
-                (SymCmpOp::Ult | SymCmpOp::Ule, true) => fact_left == left && fact_right == right,
-                (SymCmpOp::Uge | SymCmpOp::Ugt, true) => fact_right == left && fact_left == right,
-                (SymCmpOp::Ult | SymCmpOp::Ule, false) => fact_right == left && fact_left == right,
-                (SymCmpOp::Uge | SymCmpOp::Ugt, false) => fact_left == left && fact_right == right,
-                (SymCmpOp::Eq, true) => {
-                    (fact_left == left && fact_right == right)
-                        || (fact_right == left && fact_left == right)
+            SymBoolExprKind::Cmp(op, fact_left, fact_right) => {
+                let direct = fact_left == left && fact_right == right;
+                let swapped = fact_right == left && fact_left == right;
+                match op {
+                    SymCmpOp::Ult | SymCmpOp::Ule => (expected && direct) || (!expected && swapped),
+                    SymCmpOp::Uge | SymCmpOp::Ugt => (expected && swapped) || (!expected && direct),
+                    SymCmpOp::Eq => expected && (direct || swapped),
+                    SymCmpOp::Slt | SymCmpOp::Sgt => false,
                 }
-                (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt, _) => false,
-            },
+            }
             SymBoolExprKind::Const(_) | SymBoolExprKind::And(_) => false,
         }
     }
@@ -681,17 +705,15 @@ impl SymBoolExpr {
         context: &[Self],
     ) -> Option<U256> {
         match self.kind() {
-            SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => match right.kind() {
-                SymExprKind::Const(value) => left.equality_forces_const(*value, expr, context),
-                _ => None,
-            },
+            SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+                left.equality_forces_const(right.as_const()?, expr, context)
+            }
             SymBoolExprKind::Not(value) => match value.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => match right.kind() {
-                    SymExprKind::Const(value) if value.is_zero() => {
-                        left.nonzero_forces_const(expr, context)
-                    }
-                    _ => None,
-                },
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
+                    if right.as_const().is_some_and(|value| value.is_zero()) =>
+                {
+                    left.nonzero_forces_const(expr, context)
+                }
                 SymBoolExprKind::Not(value) => value.forces_expr_const_with_context(expr, context),
                 _ => None,
             },
@@ -720,13 +742,7 @@ impl SymBoolExpr {
                 _ => None,
             },
             SymBoolExprKind::And(values) => {
-                let mut bound: Option<usize> = None;
-                for value in values.iter() {
-                    if let Some(candidate) = value.upper_bound_usize(expr) {
-                        bound = Some(bound.map_or(candidate, |bound| bound.min(candidate)));
-                    }
-                }
-                bound
+                values.iter().filter_map(|value| value.upper_bound_usize(expr)).min()
             }
             SymBoolExprKind::Cmp(op, left, right) => cmp_upper_bound_usize(*op, left, right, expr),
         }
@@ -736,16 +752,17 @@ impl SymBoolExpr {
         &self,
         model: &M,
     ) -> Result<bool, SymbolicError> {
-        ModelEvaluator::new(model).eval_bool(self)
+        ModelEvaluator::new().eval_bool(model, self)
     }
 
     pub(crate) fn eval_model_if_complete<M: SymbolicModelLookup + ?Sized>(
         &self,
         model: &M,
     ) -> Result<Option<bool>, SymbolicError> {
-        let mut vars = SymbolicVars::default();
-        self.collect_eval_vars(&mut vars);
-        if vars.iter().copied().all(|var| model.contains_name(var)) {
+        if let Some(value) = self.as_const() {
+            return Ok(Some(value));
+        }
+        if self.eval_vars().iter().all(|&var| model.contains_name(var)) {
             self.eval_model(model).map(Some)
         } else {
             Ok(None)
@@ -757,7 +774,7 @@ impl SymBoolExpr {
         &self,
         visitor: &mut impl FnMut(&SymExpr) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        visit_unique(None, Some(self), visitor)
+        visit_unique(std::iter::empty(), std::iter::once(self), visitor)
     }
 
     /// Returns whether any word node satisfies `visitor`, visiting each distinct node once.
@@ -790,7 +807,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_cached(cx, folder, folded);
@@ -802,9 +819,9 @@ impl SymBoolExpr {
                 Self::and(cx, values)
             }
             SymBoolExprKind::Cmp(op, left, right) => {
-                Self::cmp_word_expr(cx, *op, left, right.clone())
+                Self::cmp(cx, *op, left.clone(), right.clone())
             }
-        };
+        });
         let expr = folder(cx, expr);
         folded.insert(self, expr.clone());
         expr
@@ -832,7 +849,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_exprs_cached(cx, folder, folded);
@@ -850,7 +867,7 @@ impl SymBoolExpr {
                 let right = right.fold_cached(cx, folder, folded);
                 Self::cmp(cx, *op, left, right)
             }
-        };
+        });
         folded.bools.insert(self, expr.clone());
         expr
     }
@@ -868,18 +885,40 @@ impl SymBoolExpr {
         Self::not_bool(cx, self)
     }
 
+    /// Adds the variables, `gasleft` values, and hashes of this condition to `vars`, in the order
+    /// of [`visit_unique`].
     pub(crate) fn collect_vars(&self, vars: &mut SymbolicVars) {
-        let _ = self.visit_exprs::<()>(&mut |expr| {
-            vars.extend(expr.kind().get_var());
-            ControlFlow::Continue(())
+        let cached = self.kind.memo().vars.get_or_init(|| {
+            let mut vars = SymbolicVars::default();
+            // Subexpressions without such leaves are skipped without being visited.
+            let _ = visit_unique_nodes::<()>(
+                std::iter::empty(),
+                std::iter::once(self),
+                true,
+                |expr| expr.contains_var() || expr.contains_gasleft(),
+                |expr| expr.contains_var() || expr.contains_gasleft(),
+                |expr| {
+                    vars.extend(expr.kind().get_var());
+                    ControlFlow::Continue(())
+                },
+            );
+            vars.into_iter().collect()
         });
+        vars.extend(cached.iter().copied());
     }
 
     pub(crate) fn collect_eval_vars(&self, vars: &mut SymbolicVars) {
-        let _ = self.visit_exprs::<()>(&mut |expr| {
-            vars.extend(expr.kind().get_eval_var());
-            ControlFlow::Continue(())
-        });
+        vars.extend(self.eval_vars().iter().copied());
+    }
+
+    /// Returns the variables that evaluating this condition reads, in the order of
+    /// [`visit_unique`].
+    fn eval_vars(&self) -> &[Symbol] {
+        self.kind.memo().eval_vars.get_or_init(|| {
+            let mut vars = SymbolicVars::default();
+            collect_unique_eval_vars(std::iter::empty(), std::iter::once(self), &mut vars);
+            vars.into_iter().collect()
+        })
     }
 }
 
@@ -918,6 +957,21 @@ impl SymCmpOp {
             Self::Sgt => I256::from_raw(left) > I256::from_raw(right),
         }
     }
+
+    /// Returns `(small, large, strict)` for an unsigned order comparison of `left` and `right`.
+    pub(crate) const fn unsigned_order<'a>(
+        self,
+        left: &'a SymExpr,
+        right: &'a SymExpr,
+    ) -> Option<(&'a SymExpr, &'a SymExpr, bool)> {
+        match self {
+            Self::Ult => Some((left, right, true)),
+            Self::Ugt => Some((right, left, true)),
+            Self::Ule => Some((left, right, false)),
+            Self::Uge => Some((right, left, false)),
+            Self::Eq | Self::Slt | Self::Sgt => None,
+        }
+    }
 }
 
 /// Returns the constant upper bound a comparison places on `expr`, when it fits a `usize`.
@@ -927,33 +981,17 @@ fn cmp_upper_bound_usize(
     right: &SymExpr,
     expr: &SymExpr,
 ) -> Option<usize> {
-    if op == SymCmpOp::Eq {
-        return match (left == expr, right == expr) {
-            (true, _) => right.as_const().and_then(|value| usize::try_from(value).ok()),
-            (_, true) => left.as_const().and_then(|value| usize::try_from(value).ok()),
-            _ => None,
-        };
-    }
-    if left == expr {
-        match op {
-            SymCmpOp::Ult => right
-                .as_const()
-                .and_then(|bound| (!bound.is_zero()).then(|| bound - U256::ONE))
-                .and_then(|value| usize::try_from(value).ok()),
-            SymCmpOp::Ule => right.as_const().and_then(|value| usize::try_from(value).ok()),
-            _ => None,
-        }
-    } else if right == expr {
-        match op {
-            SymCmpOp::Ugt => left
-                .as_const()
-                .and_then(|bound| (!bound.is_zero()).then(|| bound - U256::ONE))
-                .and_then(|value| usize::try_from(value).ok()),
-            SymCmpOp::Uge => left.as_const().and_then(|value| usize::try_from(value).ok()),
-            _ => None,
-        }
-    } else {
-        None
+    // A strict bound `expr < k` is `expr <= k - 1`, and no word is below zero.
+    let bound = |bound: &SymExpr, strict: bool| {
+        let bound = bound.as_const()?;
+        usize::try_from(if strict { bound.checked_sub(U256::ONE)? } else { bound }).ok()
+    };
+    match (op, left == expr, right == expr) {
+        (SymCmpOp::Eq, true, _) => bound(right, false),
+        (SymCmpOp::Eq, _, true) => bound(left, false),
+        (SymCmpOp::Ult | SymCmpOp::Ule, true, _) => bound(right, op == SymCmpOp::Ult),
+        (SymCmpOp::Ugt | SymCmpOp::Uge, false, true) => bound(left, op == SymCmpOp::Ugt),
+        _ => None,
     }
 }
 
@@ -962,8 +1000,51 @@ fn cmp_upper_bound_usize(
 /// Expressions are hash-consed DAGs, so each distinct node is visited once. A tree walk would
 /// revisit shared subexpressions, which grows exponentially along chains such as nested hashes.
 pub(crate) fn visit_unique<'a, B>(
-    word: Option<&'a SymExpr>,
-    condition: Option<&'a SymBoolExpr>,
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    visit_unique_nodes(words, conditions, true, |_| true, |_| true, visitor)
+}
+
+/// Like [`visit_unique`], but visits `Keccak` and `Hash` nodes without their preimage bytes, as
+/// the SMT writer sees them.
+pub(crate) fn visit_unique_solver<'a, B>(
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    visit_unique_nodes(words, conditions, false, |_| true, |_| true, visitor)
+}
+
+/// Adds the variables that evaluating the expressions reads to `vars`, in the order of
+/// [`visit_unique`]. Subexpressions without such variables are skipped without being visited.
+pub(crate) fn collect_unique_eval_vars<'a>(
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    vars: &mut SymbolicVars,
+) {
+    let _ = visit_unique_nodes::<()>(
+        words,
+        conditions,
+        true,
+        SymExpr::has_eval_vars,
+        SymBoolExpr::has_eval_vars,
+        |expr| {
+            vars.extend(expr.kind().get_eval_var());
+            ControlFlow::Continue(())
+        },
+    );
+}
+
+/// Walks the DAG like [`visit_unique`], skipping nodes, and their operands, for which `enter_word`
+/// or `enter_bool` returns false.
+fn visit_unique_nodes<'a, B>(
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    hash_bytes: bool,
+    enter_word: impl Fn(&SymExpr) -> bool,
+    enter_bool: impl Fn(&SymBoolExpr) -> bool,
     mut visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
     enum Node<'a> {
@@ -971,15 +1052,17 @@ pub(crate) fn visit_unique<'a, B>(
         Bool(&'a SymBoolExpr),
     }
 
-    let mut pending = Vec::new();
-    pending.extend(word.map(Node::Word));
-    pending.extend(condition.map(Node::Bool));
+    let mut pending = conditions.into_iter().map(Node::Bool).collect::<Vec<_>>();
+    pending.reverse();
+    let word_start = pending.len();
+    pending.extend(words.into_iter().map(Node::Word));
+    pending[word_start..].reverse();
     let mut visited_bools = HashSet::<&SymBoolExpr>::default();
     let mut visited_words = HashSet::<&SymExpr>::default();
     while let Some(node) = pending.pop() {
         match node {
             Node::Bool(expr) => {
-                if !visited_bools.insert(expr) {
+                if !enter_bool(expr) || !visited_bools.insert(expr) {
                     continue;
                 }
                 match expr.kind() {
@@ -995,12 +1078,13 @@ pub(crate) fn visit_unique<'a, B>(
                 }
             }
             Node::Word(expr) => {
-                if !visited_words.insert(expr) {
+                if !enter_word(expr) || !visited_words.insert(expr) {
                     continue;
                 }
                 visitor(expr)?;
                 match expr.kind() {
                     SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => {}
+                    SymExprKind::Keccak { .. } | SymExprKind::Hash { .. } if !hash_bytes => {}
                     SymExprKind::Keccak { len, bytes, .. } => {
                         pending.extend(bytes.iter().rev().map(Node::Word));
                         pending.push(Node::Word(len));

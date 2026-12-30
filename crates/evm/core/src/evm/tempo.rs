@@ -2,13 +2,13 @@
 
 use super::{
     EvmEnv, FoundryEvmExt, FoundryEvmFactory, FoundryEvmNetwork, FoundryExecutionHooks,
-    FoundryTxConversion, FoundryTxResultExt, SendableExt, TransactionRequestFor, TxEnvelopeFor,
-    TxPayload, placeholder_signature,
+    FoundryTxConversion, FoundryTxResultExt, PrecompileStorageAccess, SendableExt,
+    TransactionRequestFor, TxEnvelopeFor, TxPayload, placeholder_signature,
 };
 use crate::{
     constants::{CALLER, SYSTEM_PRECOMPILE_STUB, TEST_CONTRACT_ADDRESS},
     edgecov,
-    tempo::{PATH_USD_ADDRESS, initialize_tempo_test_genesis_inner},
+    tempo::{PATH_USD_ADDRESS, initialize_tempo_test_genesis_inner, install_fork_zone_contracts},
 };
 use alloy_consensus::{SignableTransaction, transaction::Recovered};
 use alloy_eips::Typed2718;
@@ -19,9 +19,11 @@ use alloy_primitives::{Address, Bytes};
 use evm2::{
     Evm, EvmConfig, ExecutionConfig, OpcodeConfig, SpecId, TxResult, Version,
     bytecode::Bytecode,
-    evm::{AccountInfo, precompile::PrecompileProvider},
+    evm::{AccountInfo, CacheDB, DynDatabase, precompile::PrecompileProvider},
     registry::TxRegistry,
 };
+use foundry_common::sh_warn;
+use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::TEMPO_PRECOMPILE_ADDRESSES;
 use std::sync::Arc;
 use tempo_alloy::{TempoNetwork, primitives::TEMPO_TX_TYPE_ID};
@@ -32,7 +34,7 @@ use tempo_evm::{
 use tempo_hardfork::TempoHardfork;
 use tempo_precompiles::{
     TempoPrecompiles,
-    storage::{StorageActions, StorageCtx},
+    storage::{StorageAction, StorageActions, StorageCtx},
 };
 
 /// Tempo EVM network.
@@ -43,11 +45,32 @@ pub struct TempoEvmNetwork;
 type TempoNetworkTxEnvelope = TxEnvelopeFor<TempoEvmNetwork>;
 
 impl FoundryEvmExt<TempoTxEnv> for TempoEvmExt {
+    fn for_transaction(&mut self, _tx: &Recovered<TempoTxEnv>) {
+        // Bounds the storage actions retained where no inspector drains them.
+        self.actions.clear();
+    }
+
+    fn for_block(
+        &mut self,
+        _grandparent: &[Recovered<TempoTxEnv>],
+        _parent: &[Recovered<TempoTxEnv>],
+        _current: &[Recovered<TempoTxEnv>],
+        _index: usize,
+    ) {
+        self.actions.clear();
+    }
+
     fn resume_context(&mut self, _ext: Self) {
         // Tempo has no context state: the EVM kind, fee manager and pool flags are the same in
         // every context, and the resolved fee token, key expiry, storage actions and
         // non-creditable slots belong to the running transaction, the last two shared with its
         // precompiles.
+    }
+
+    fn replace_while_executing(&mut self, ext: Self) {
+        // The running EVM's precompiles keep recording into this storage-action recorder.
+        let actions = std::mem::replace(&mut self.actions, StorageActions::disabled());
+        *self = Self { actions, ..ext };
     }
 }
 
@@ -81,6 +104,35 @@ impl FoundryEvmNetwork for TempoEvmNetwork {
 impl FoundryExecutionHooks for TempoEvmTypes {
     fn tx_call_depth_offset(tx: &TempoTxEnv) -> u16 {
         u16::from(tx.is_aa())
+    }
+
+    fn track_precompile_storage_accesses(
+        evm: &Evm<'_, Self>,
+        mut on_access: impl FnMut(PrecompileStorageAccess),
+    ) {
+        let Some(mut actions) = evm.ext().actions.take() else { return };
+        for &action in &actions {
+            let address = action.address();
+            let access = match action {
+                StorageAction::Sload(_, slot, _)
+                | StorageAction::FeeTokenBalanceCheck(_, slot, ..)
+                | StorageAction::FeeAmmLiquidityCheck(slot, ..) => {
+                    PrecompileStorageAccess::Read { address, slot }
+                }
+                StorageAction::Sstore(_, slot, ..)
+                | StorageAction::Sinc(_, slot, ..)
+                | StorageAction::Sdec(_, slot, ..)
+                | StorageAction::FeeAmmSwap(slot, ..) => {
+                    PrecompileStorageAccess::Write { address, slot }
+                }
+                // Account configuration commitments and fee hook markers touch no storage slot.
+                StorageAction::ConfigCommitment(..) | StorageAction::Marker(_) => continue,
+            };
+            on_access(access);
+        }
+        // Returning the buffer spares the next recording precompile a reallocation.
+        actions.clear();
+        evm.ext().actions.replace(actions);
     }
 }
 
@@ -153,10 +205,17 @@ impl FoundryEvmFactory for TempoEvmFactory {
         spec: TempoHardfork,
         version: Version,
     ) -> ExecutionConfig<TempoEvmTypes> {
-        evm2::spec_to_generic!(SpecId::from(spec), |BASE_SPEC_ID| ExecutionConfig::for_config::<
-            InstrumentedTempoConfig<BASE_SPEC_ID>,
+        evm2::spec_to_generic!(SpecId::from(spec), |BASE_SPEC_ID| edgecov::select_config::<
+            _,
+            InstrumentedTempoConfig<BASE_SPEC_ID, false>,
+            InstrumentedTempoConfig<BASE_SPEC_ID, true>,
         >()
         .with_version(version))
+    }
+
+    fn evm_ext(&self, _env: &EvmEnv<TempoEvmTypes>) -> TempoEvmExt {
+        // Precompiles record into this shared recorder for `track_precompile_storage_accesses`.
+        TempoEvmExt { actions: StorageActions::enabled(), ..Default::default() }
     }
 
     fn tx_registry(
@@ -203,14 +262,32 @@ impl FoundryEvmFactory for TempoEvmFactory {
         result.expect("tempo genesis initialization failed");
         evm.state_mut().commit_transaction();
     }
+
+    fn upgrade_fork(
+        &self,
+        db: &mut CacheDB<Box<dyn DynDatabase + '_>>,
+        spec: TempoHardfork,
+        fork_hardfork: Option<FoundryHardfork>,
+    ) {
+        // The node already installed the contracts of the fork's own hardfork, so only a later one
+        // reads them from the fork.
+        if matches!(fork_hardfork, Some(FoundryHardfork::Tempo(active)) if active >= spec) {
+            return;
+        }
+        if let Err(err) = install_fork_zone_contracts(db, spec) {
+            let _ = sh_warn!("could not install the zone contracts of {spec:?} on the fork: {err}");
+        }
+    }
 }
 
-/// Tempo's opcode table of `BASE_SPEC_ID` with the [`edgecov`] instrumentation opcodes.
-struct InstrumentedTempoConfig<const BASE_SPEC_ID: u32>;
+/// Tempo's opcode table of `BASE_SPEC_ID` with the [`edgecov`] instrumentation.
+struct InstrumentedTempoConfig<const BASE_SPEC_ID: u32, const CANCELLABLE: bool>;
 
-impl<const BASE_SPEC_ID: u32> EvmConfig<TempoEvmTypes> for InstrumentedTempoConfig<BASE_SPEC_ID> {
+impl<const BASE_SPEC_ID: u32, const CANCELLABLE: bool> EvmConfig<TempoEvmTypes>
+    for InstrumentedTempoConfig<BASE_SPEC_ID, CANCELLABLE>
+{
     const BASE_SPEC_ID: SpecId =
         SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid Tempo base spec id");
     const OPCODE_CONFIG: &'static OpcodeConfig<TempoEvmTypes> =
-        &edgecov::with_instrumentation(tempo_opcode_config::<BASE_SPEC_ID>());
+        &edgecov::with_instrumentation(tempo_opcode_config::<BASE_SPEC_ID>(), CANCELLABLE);
 }

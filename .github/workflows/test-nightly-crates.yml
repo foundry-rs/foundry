@@ -45,6 +45,7 @@ jobs:
       - name: Test
         env:
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
+          BLOCKSCOUT_API_KEY: ${{ secrets.BLOCKSCOUT_API_KEY }}
         run: >-
           cargo nextest run --all-features --locked --no-fail-fast --ignore-default-filter
           -p foundry-block-explorers -p foundry-compilers -p foundry-compilers-artifacts

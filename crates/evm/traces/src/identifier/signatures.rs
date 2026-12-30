@@ -1,6 +1,6 @@
 use alloy_json_abi::{Error, Event, Function, JsonAbi};
 use alloy_primitives::{
-    B256, Selector,
+    B256, Selector, keccak256_uncached,
     map::{HashMap, HashSet},
 };
 use eyre::Result;
@@ -13,10 +13,14 @@ use foundry_config::Config;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::BufWriter,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::RwLock;
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 
 /// Cache for function, event and error signatures. Used by [`SignaturesIdentifier`].
 #[derive(Debug, Default, Deserialize)]
@@ -105,16 +109,66 @@ impl SignaturesCache {
     /// Saves the cache to a file.
     #[instrument(target = "evm::traces", name = "SignaturesCache::save", skip(self))]
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            warn!(target: "evm::traces", ?parent, %err, "failed to create cache");
-        }
-        if let Err(err) = fs::write_json_file(path, self) {
-            warn!(target: "evm::traces", %err, "failed to flush signature cache");
+        if let Err(err) = self.save_atomic(path) {
+            warn!(target: "evm::traces", ?path, %err, "failed to flush signature cache");
         } else {
             trace!(target: "evm::traces", "flushed signature cache")
         }
+    }
+
+    fn save_atomic(&self, path: &Path) -> Result<()> {
+        // Follow an existing symlink instead of replacing it with the cache.
+        let target = if path.is_symlink() {
+            if !path.try_exists()? {
+                // A dangling link has no previous cache to preserve.
+                return Ok(fs::write_json_file(path, self)?);
+            }
+            fs::canonicalize_path(path)?
+        } else {
+            path.to_owned()
+        };
+        let parent = target.parent().ok_or_else(|| eyre::eyre!("missing cache directory"))?;
+        fs::create_dir_all(parent)?;
+        let existing = target.metadata().ok();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".signatures");
+        #[cfg(unix)]
+        if existing.is_none() {
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let tmp = builder.tempfile_in(parent)?;
+        if let Some(metadata) = &existing {
+            eyre::ensure!(metadata.is_file(), "not a regular cache file");
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+        }
+        // Keep the previous cache readable until the entire replacement has been flushed.
+        let mut writer = BufWriter::new(tmp);
+        serde_json::to_writer(&mut writer, self)?;
+        let tmp = writer.into_inner()?;
+        if let Some(metadata) = existing {
+            let file = tmp.as_file();
+            #[cfg(unix)]
+            {
+                let current = file.metadata()?;
+                let same_owner = (current.uid(), current.gid()) == (metadata.uid(), metadata.gid());
+                let permissions = std::fs::Permissions::from_mode(metadata.mode() & 0o777);
+                // A shared cache may be writable even if we cannot reproduce its ownership or mode.
+                if (!same_owner
+                    && fchown(file, Some(metadata.uid()), Some(metadata.gid())).is_err())
+                    || file.set_permissions(permissions).is_err()
+                {
+                    return Ok(fs::write_json_file(&target, self)?);
+                }
+            }
+            #[cfg(not(unix))]
+            file.set_permissions(metadata.permissions())?;
+        }
+        // The cache cannot be replaced while another handle holds it open on Windows, so write
+        // it in place.
+        if tmp.persist(&target).is_err() {
+            fs::write_json_file(&target, self)?;
+        }
+        Ok(())
     }
 
     /// Updates the cache from an ABI.
@@ -139,16 +193,24 @@ impl SignaturesCache {
         }
     }
 
-    fn signatures_from_abi(abi: &JsonAbi) -> impl Iterator<Item = (SelectorKind, String)> + '_ {
-        abi.items().filter_map(|item| match item {
+    /// Returns the signatures of all functions, errors and events of an ABI.
+    ///
+    /// This does not use the global Keccak cache. Most signatures are only hashed once, and filling
+    /// the cache with those of a whole project costs more than hashing them.
+    pub fn signatures_from_abi(abi: &JsonAbi) -> impl Iterator<Item = (SelectorKind, String)> + '_ {
+        let selector = |signature: &str| Selector::from_slice(&keccak256_uncached(signature)[..4]);
+        abi.items().filter_map(move |item| match item {
             alloy_json_abi::AbiItem::Function(f) => {
-                Some((SelectorKind::Function(f.selector()), f.signature()))
+                let signature = f.signature();
+                Some((SelectorKind::Function(selector(&signature)), signature))
             }
             alloy_json_abi::AbiItem::Error(e) => {
-                Some((SelectorKind::Error(e.selector()), e.signature()))
+                let signature = e.signature();
+                Some((SelectorKind::Error(selector(&signature)), signature))
             }
             alloy_json_abi::AbiItem::Event(e) => {
-                Some((SelectorKind::Event(e.selector()), event_cache_signature(&e)))
+                let selector = keccak256_uncached(e.signature());
+                Some((SelectorKind::Event(selector), event_cache_signature(&e)))
             }
             _ => None,
         })
@@ -156,13 +218,26 @@ impl SignaturesCache {
 
     /// Inserts a single signature into the cache.
     pub fn insert(&mut self, key: SelectorKind, value: String) {
-        self.extend(std::iter::once((key, value)));
+        self.signatures.insert(key, (!value.is_empty()).then_some(value));
     }
 
-    /// Extends the cache with multiple signatures.
-    pub fn extend(&mut self, signatures: impl IntoIterator<Item = (SelectorKind, String)>) {
-        self.signatures
-            .extend(signatures.into_iter().map(|(k, v)| (k, (!v.is_empty()).then_some(v))));
+    /// Extends the cache with multiple signatures. The last signature of a selector wins.
+    ///
+    /// Returns `true` if this changed the signatures that [`Self::save`] writes.
+    pub fn extend(&mut self, signatures: impl IntoIterator<Item = (SelectorKind, String)>) -> bool {
+        // Collect them first, because a selector can have several signatures, such as an event
+        // whose parameter names differ between contracts.
+        let signatures = signatures.into_iter().collect::<HashMap<_, _>>();
+        let mut changed = false;
+        for (selector, signature) in signatures {
+            let signature = (!signature.is_empty()).then_some(signature);
+            let cached = self.signatures.entry(selector).or_default();
+            if *cached != signature {
+                *cached = signature;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Gets a signature from the cache.
@@ -436,6 +511,46 @@ mod tests {
     }
 
     #[test]
+    fn saving_preserves_in_flight_signature_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signatures");
+        let mut cache = SignaturesCache::default();
+        cache.save(&path);
+        // An open handle makes the second save write in place on Windows.
+        let reader = std::fs::File::open(&path).unwrap();
+
+        let selector = SelectorKind::Function(Selector::ZERO);
+        cache.insert(selector, "foo()".into());
+        cache.save(&path);
+
+        assert!(SignaturesCache::load(&path).contains_key(&selector));
+        if cfg!(unix) {
+            let previous: SignaturesCache = serde_json::from_reader(reader).unwrap();
+            assert!(!previous.contains_key(&selector));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_preserves_signature_cache_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signatures");
+        let file = std::fs::File::create(&path).unwrap();
+        // Keep group write access for containers that can change owners but cannot bypass modes.
+        file.set_permissions(std::fs::Permissions::from_mode(0o660)).unwrap();
+        // Exercise replacement of another user's cache when running as root.
+        if file.metadata().unwrap().uid() == 0 {
+            // A restricted container may lack permission to change owners.
+            let _ = fchown(&file, Some(1000), None);
+        }
+        let before = file.metadata().unwrap();
+        SignaturesCache::default().save_atomic(&path).unwrap();
+        let after = path.metadata().unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    #[test]
     fn unknown_signatures_not_persisted_to_disk() {
         let known_selector = SelectorKind::Function(Selector::from([0xaa, 0xbb, 0xcc, 0xdd]));
         let unknown_selector = SelectorKind::Error(Selector::from([0x11, 0x22, 0x33, 0x44]));
@@ -457,6 +572,25 @@ mod tests {
         // Unknown signature is gone — it will be re-queried next session.
         assert_eq!(reloaded.get(&unknown_selector), None);
         assert!(!reloaded.contains_key(&unknown_selector));
+    }
+
+    #[test]
+    fn extending_reports_changes_to_the_final_signatures() {
+        let selector = SelectorKind::Function(Selector::from([0xaa, 0xbb, 0xcc, 0xdd]));
+        let extend = |cache: &mut SignaturesCache, signatures: &[&str]| {
+            cache.extend(signatures.iter().map(|signature| (selector, signature.to_string())))
+        };
+
+        let mut cache = SignaturesCache::default();
+        assert!(extend(&mut cache, &["first()", "second()"]));
+        assert_eq!(cache.get(&selector), Some(Some("second()".into())));
+        assert!(!extend(&mut cache, &["first()", "second()"]));
+        assert!(!extend(&mut cache, &[]));
+
+        assert!(extend(&mut cache, &["second()", "first()"]));
+        assert_eq!(cache.get(&selector), Some(Some("first()".into())));
+        assert!(extend(&mut cache, &[""]));
+        assert_eq!(cache.get(&selector), Some(None));
     }
 
     #[tokio::test]

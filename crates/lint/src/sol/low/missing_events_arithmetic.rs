@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use solar::{
-    ast::{ContractKind, StateMutability},
+    ast::{ContractKind, DataLocation, StateMutability},
     data_structures::map::FxIndexSet,
     interface::Span,
     sema::{
@@ -57,6 +57,7 @@ impl<'gcx> LateLintPass<'gcx> for MissingEventsArithmetic {
                 var.kind.is_state()
                     && !var.is_constant()
                     && !var.is_immutable()
+                    && var.data_location != Some(DataLocation::Transient)
                     && matches!(
                         var.ty.kind,
                         TypeKind::Elementary(ElementaryType::Int(_) | ElementaryType::UInt(_))

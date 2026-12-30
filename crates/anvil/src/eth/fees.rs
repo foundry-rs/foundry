@@ -10,6 +10,7 @@ use alloy_consensus::{BlockHeader, Transaction, TxReceipt};
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_network::Network;
 use alloy_primitives::{B256, Bytes};
+use alloy_rpc_types::TransactionRequest;
 use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -35,9 +36,6 @@ pub const INITIAL_BASE_FEE: u64 = 1_000_000_000;
 
 /// Initial default gas price for the first block
 pub const INITIAL_GAS_PRICE: u128 = 1_875_000_000;
-
-/// Bounds the amount the base fee can change between blocks.
-pub const BASE_FEE_CHANGE_DENOMINATOR: u128 = 8;
 
 /// Minimum suggested priority fee
 pub const MIN_SUGGESTED_PRIORITY_FEE: u128 = 1e9 as u128;
@@ -111,14 +109,7 @@ impl BaseFeeRules {
                 let inherited = optimism::OptimismBaseFeeRules::decode(header.extra_data());
                 ParentHeaderFees {
                     base_fee: inherited.map_or_else(
-                        || {
-                            calc_next_block_base_fee(
-                                header.gas_used(),
-                                header.gas_limit(),
-                                header.base_fee_per_gas().unwrap_or_default(),
-                                fallback,
-                            )
-                        },
+                        || Self::Standard(fallback).parent_header_fees(header).base_fee,
                         |rules| rules.next_block_base_fee(header),
                     ),
                     extra_data: inherited
@@ -291,16 +282,6 @@ impl FeeManager {
 
     pub fn is_eip4844(&self) -> bool {
         self.state.read().rules.spec_id.enables(SpecId::CANCUN)
-    }
-
-    /// Calculates the current blob gas price
-    pub fn blob_gas_price(&self) -> u128 {
-        let state = self.state.read();
-        if state.rules.spec_id.enables(SpecId::CANCUN) {
-            state.blob_excess_gas_and_price.blob_gasprice
-        } else {
-            0
-        }
     }
 
     pub fn base_fee(&self) -> u64 {
@@ -511,20 +492,12 @@ where
 
     /// Inserts a new cache entry for the given block
     pub(crate) fn insert_cache_entry_for_block(&self, hash: B256, header: &impl BlockHeader) {
-        let (result, block_number) = self.create_cache_entry(hash, header);
-        self.insert_cache_entry(result, block_number);
-    }
-
-    /// Create a new history entry for the block
-    fn create_cache_entry(
-        &self,
-        hash: B256,
-        header: &impl BlockHeader,
-    ) -> (FeeHistoryCacheItem, Option<u64>) {
-        create_fee_history_cache_item(hash, header, &self.storage_info, self.fees.blob_params())
-    }
-
-    fn insert_cache_entry(&self, item: FeeHistoryCacheItem, block_number: Option<u64>) {
+        let (item, block_number) = create_fee_history_cache_item(
+            hash,
+            header,
+            &self.storage_info,
+            self.fees.blob_params(),
+        );
         insert_fee_history_cache_item(&self.cache, item, block_number, self.fee_history_limit);
     }
 }
@@ -794,6 +767,17 @@ impl FeeDetails {
                 })
             }
         }
+    }
+
+    /// Returns the fees of a call request, which pays nothing when it sets no fee or tip.
+    pub fn for_call(request: &TransactionRequest) -> Result<Self, BlockchainError> {
+        Ok(Self::new(
+            request.gas_price,
+            request.max_fee_per_gas,
+            request.max_priority_fee_per_gas,
+            request.max_fee_per_blob_gas,
+        )?
+        .or_zero_fees())
     }
 }
 

@@ -142,13 +142,7 @@ pub(super) fn normalize_mul_high_factor_cmp(
     left: &SymExpr,
     right: &SymExpr,
 ) -> Option<SymBoolExpr> {
-    let (small, large, strict) = match op {
-        SymCmpOp::Ult => (left, right, true),
-        SymCmpOp::Ugt => (right, left, true),
-        SymCmpOp::Ule => (left, right, false),
-        SymCmpOp::Uge => (right, left, false),
-        SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt => return None,
-    };
+    let (small, large, strict) = op.unsigned_order(left, right)?;
     // `a * b < 2**256 * b`, so `mul_high(a, b) < b` exactly when `b != 0`.
     if is_mul_high_factor(small, large) {
         return Some(if strict {
@@ -253,11 +247,7 @@ fn is_product_of(expr: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
             .into_iter()
             .any(|(factor, power)| factor == value && is_shift_power(power, shift));
     }
-    matches!(
-        expr.kind(),
-        SymExprKind::BinOp(SymBinOp::Mul, a, b)
-            if (a == left && b == right) || (a == right && b == left)
-    )
+    is_binop_of(expr, SymBinOp::Mul, left, right)
 }
 
 /// Returns `(x, n)` for `x << n`, the low word of the product `x * 2**n` for every `n`.
@@ -281,13 +271,7 @@ fn is_shift_power(power: &SymExpr, shift: &SymExpr) -> bool {
 }
 
 fn is_less_than_word(word: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
-    matches!(
-        word.kind(),
-        SymExprKind::Ite(condition, one, zero)
-            if one.as_const() == Some(U256::ONE)
-                && zero.as_const() == Some(U256::ZERO)
-                && is_less_than(condition, left, right)
-    )
+    bool_word_condition(word).is_some_and(|condition| is_less_than(condition, left, right))
 }
 
 fn is_less_than(condition: &SymBoolExpr, left: &SymExpr, right: &SymExpr) -> bool {
@@ -330,19 +314,10 @@ fn newton_inverse_operand(mut expr: &SymExpr) -> Option<&SymExpr> {
                         else {
                             return None;
                         };
-                        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = product.kind() else {
-                            return None;
-                        };
                         if two.as_const() != Some(U256::from(2)) {
                             return None;
                         }
-                        if a == previous {
-                            Some((previous, b))
-                        } else if b == previous {
-                            Some((previous, a))
-                        } else {
-                            None
-                        }
+                        Some((previous, product.other_operand(SymBinOp::Mul, previous)?))
                     },
                 )?;
                 if odd.is_some_and(|odd| odd != value) {
@@ -362,8 +337,9 @@ fn is_lowest_set_bit(twos: &SymExpr, denominator: &SymExpr) -> bool {
     let SymExprKind::BinOp(SymBinOp::And, left, right) = twos.kind() else {
         return false;
     };
-    (left == denominator && is_negation_of(right, denominator))
-        || (right == denominator && is_negation_of(left, denominator))
+    [(left, right), (right, left)]
+        .into_iter()
+        .any(|(value, negated)| value == denominator && is_negation_of(negated, denominator))
 }
 
 fn is_negation_of(expr: &SymExpr, value: &SymExpr) -> bool {
@@ -489,10 +465,15 @@ fn exact_product_parts<'a>(
 }
 
 fn is_mul_high_of(expr: &SymExpr, a: &SymExpr, b: &SymExpr) -> bool {
+    is_binop_of(expr, SymBinOp::MulHigh, a, b)
+}
+
+/// Returns whether `expr` is `a op b` in either operand order.
+fn is_binop_of(expr: &SymExpr, op: SymBinOp, a: &SymExpr, b: &SymExpr) -> bool {
     matches!(
         expr.kind(),
-        SymExprKind::BinOp(SymBinOp::MulHigh, left, right)
-            if (left == a && right == b) || (left == b && right == a)
+        SymExprKind::BinOp(found, left, right)
+            if *found == op && ((left == a && right == b) || (left == b && right == a))
     )
 }
 

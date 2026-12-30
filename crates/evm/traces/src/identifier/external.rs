@@ -764,24 +764,19 @@ impl ExternalFetcherT for SourcifyFetcher {
                     _ => EtherscanError::Unknown(format!("{error:#?}")),
                 });
             }
+            // An error body would parse as metadata, because every metadata field is optional.
+            _ if !code.is_success() => {
+                return Err(EtherscanError::Unknown(format!("Sourcify returned {code}")));
+            }
             _ => {}
         }
-        let response: SourcifyResponse =
-            response.json().await.map_err(|e| EtherscanError::Unknown(e.to_string()))?;
-        trace!(target: "evm::traces::external", "Sourcify response for {address}: {response:#?}");
-        match response {
-            SourcifyResponse::Success(metadata) => Ok(Some(metadata.into())),
-            SourcifyResponse::Error(error) => Err(EtherscanError::Unknown(format!("{error:#?}"))),
-        }
+        let metadata = response
+            .json::<SourcifyMetadata>()
+            .await
+            .map_err(|e| EtherscanError::Unknown(e.to_string()))?;
+        trace!(target: "evm::traces::external", "Sourcify response for {address}: {metadata:#?}");
+        Ok(Some(metadata.into()))
     }
-}
-
-/// Sourcify API response for `/v2/contract/{chainId}/{address}`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum SourcifyResponse {
-    Success(SourcifyMetadata),
-    Error(SourcifyError),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -793,6 +788,10 @@ struct SourcifyError {
     error_id: String,
 }
 
+/// Sourcify API response for `/v2/contract/{chainId}/{address}`.
+///
+/// Deserialize this directly from JSON. `RawValue` does not work inside untagged enums or
+/// flattened structs.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourcifyMetadata {
@@ -1406,22 +1405,29 @@ mod tests {
         assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
     }
 
-    /// Serves one HTTP response with status 400 and `body`, then returns the Sourcify result.
-    async fn sourcify_bad_request(body: &'static str) -> EtherscanError {
+    /// Serves one HTTP response with `status` and `body`, then returns the Sourcify result.
+    async fn sourcify_response(
+        status: &'static str,
+        body: &'static str,
+    ) -> Result<Option<Metadata>, EtherscanError> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.read(&mut [0; 4096]);
             let response = format!(
-                "HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).unwrap();
         });
         let mut fetcher = SourcifyFetcher::new(Chain::mainnet());
         fetcher.url = format!("http://{addr}");
-        fetcher.fetch(Address::with_last_byte(1)).await.unwrap_err()
+        fetcher.fetch(Address::with_last_byte(1)).await
+    }
+
+    async fn sourcify_bad_request(body: &'static str) -> EtherscanError {
+        sourcify_response("400 Bad Request", body).await.unwrap_err()
     }
 
     #[tokio::test]
@@ -1441,6 +1447,40 @@ mod tests {
         assert!(matches!(error, EtherscanError::Unknown(_)));
 
         let error = sourcify_bad_request("<html>bad request</html>").await;
+        assert!(matches!(error, EtherscanError::Unknown(_)));
+    }
+
+    #[tokio::test]
+    async fn sourcify_metadata_includes_name_and_abi() {
+        let metadata = sourcify_response(
+            "200 OK",
+            r#"{"abi":[{"name":"deposit","type":"function","inputs":[],"outputs":[],"stateMutability":"payable"}],"compilation":{"compilerVersion":"0.4.19+commit.c4cbbb05","name":"WETH9"},"match":"match"}"#,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(metadata.contract_name, "WETH9");
+        assert_eq!(metadata.compiler_version, "0.4.19+commit.c4cbbb05");
+        assert!(metadata.abi().unwrap().functions.contains_key("deposit"));
+
+        let metadata = sourcify_response(
+            "200 OK",
+            r#"{"abi":null,"compilation":{"compilerVersion":"0.8.35+commit.47b9dedd","name":"BeaconRootsPredeploy"},"match":"match"}"#,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(metadata.contract_name, "BeaconRootsPredeploy");
+    }
+
+    #[tokio::test]
+    async fn sourcify_server_error_is_not_metadata() {
+        let error = sourcify_response(
+            "500 Internal Server Error",
+            r#"{"customCode":"internal_error","message":"","errorId":""}"#,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, EtherscanError::Unknown(_)));
     }
 

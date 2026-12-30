@@ -1,6 +1,6 @@
 use crate::{
-    cmd::send::SendTxArgs,
-    tempo::{print_payload, tempo_provider},
+    cmd::{print_json_success_or, send::SendTxArgs},
+    tempo::tempo_provider,
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
@@ -140,14 +140,15 @@ pub(super) async fn has_role(
         "account": format!("{account}"),
         "has_role": has_role,
     });
-    print_payload(payload, |_| {
-        sh_println!(
+    print_json_success_or(
+        payload,
+        format!(
             "Token:    {token}\n\
              Role:     {role}\n\
              Account:  {account}\n\
              Has role: {has_role}"
-        )
-    })
+        ),
+    )
 }
 
 /// Fails early when `sender` does not hold the admin role of `role`, instead of submitting a

@@ -1,5 +1,5 @@
 use alloy_dyn_abi::TypedData;
-use alloy_primitives::{Address, B256, hex};
+use alloy_primitives::{Address, B256, Signature, hex};
 use alloy_signer::Signer;
 use eyre::Result;
 use foundry_cli::utils::now;
@@ -20,7 +20,7 @@ pub(super) async fn sign_delegate(
 
 pub(super) async fn sign_safe_hash(signer: &WalletSigner, safe_tx_hash: B256) -> Result<String> {
     let signature = signer.sign_message(safe_tx_hash.as_slice()).await?;
-    Ok(normalize_signature(&signature.as_bytes(), true))
+    Ok(normalize_signature(&signature, true))
 }
 
 fn delegate_typed_data(delegate: Address, chain_id: u64, totp: u64) -> Result<TypedData> {
@@ -59,17 +59,14 @@ async fn sign_delegate_typed_data(
     } else {
         signer.sign_dynamic_typed_data(typed_data).await?
     };
-    Ok(normalize_signature(&signature.as_bytes(), safe_eth_sign))
+    Ok(normalize_signature(&signature, safe_eth_sign))
 }
 
-fn normalize_signature(signature: &[u8], safe_eth_sign: bool) -> String {
-    let mut signature = signature.to_vec();
-    let v = &mut signature[64];
-    if *v < 27 {
-        *v += 27;
-    }
+/// Encodes `signature` with `v` as 27 or 28, plus 4 for Safe's `eth_sign` signature type.
+fn normalize_signature(signature: &Signature, safe_eth_sign: bool) -> String {
+    let mut signature = signature.as_bytes();
     if safe_eth_sign {
-        *v += 4;
+        signature[64] += 4;
     }
     hex::encode_prefixed(signature)
 }
@@ -77,17 +74,16 @@ fn normalize_signature(signature: &[u8], safe_eth_sign: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::Signature;
+    use alloy_primitives::U256;
 
     #[test]
     fn normalizes_signature_v() {
-        let mut signature = [0u8; 65];
-        signature[64] = 1;
-        assert!(normalize_signature(&signature, true).ends_with("20"));
-        signature[64] = 27;
-        assert!(normalize_signature(&signature, true).ends_with("1f"));
-        signature[64] = 0;
-        assert!(normalize_signature(&signature, false).ends_with("1b"));
+        let signature = |y_parity| Signature::new(U256::ZERO, U256::ZERO, y_parity);
+        let encoded = |v: &str| format!("0x{}{v}", "00".repeat(64));
+        assert_eq!(normalize_signature(&signature(false), false), encoded("1b"));
+        assert_eq!(normalize_signature(&signature(true), false), encoded("1c"));
+        assert_eq!(normalize_signature(&signature(false), true), encoded("1f"));
+        assert_eq!(normalize_signature(&signature(true), true), encoded("20"));
     }
 
     #[tokio::test]

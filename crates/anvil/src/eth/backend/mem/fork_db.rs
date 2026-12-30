@@ -4,15 +4,16 @@ use crate::eth::backend::{
     db::{
         AccountInfo, AccountState, BlockEnv, BlockchainDb, Bytecode, CacheDB, DatabaseError,
         DatabaseRef, DatabaseResult, Db, DbAccount, EmptyDb, MaybeForkedDatabase,
-        MaybeFullDatabase, RevertStateSnapshotAction, SerializableAccountRecord, SerializableBlock,
+        MaybeFullDatabase, RevertStateSnapshotAction, SerializableBlock,
         SerializableHistoricalStates, SerializableState, SerializableTransaction, SharedBackend,
         StateDb, StateSnapshot, StateSnapshots, cache_block_hash,
     },
-    mem::in_memory_db::{HistoricalStateCache, PersistentStateDb},
+    mem::in_memory_db::{HistoricalStateCache, PersistentStateDb, dump_cache_db},
 };
-use alloy_network::Network;
-use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
+use alloy_network::{AnyNetwork, Network};
+use alloy_primitives::{Address, B256, U256, keccak256, map::AddressMap};
 use evm2::evm::BlockStateAccumulator;
+use foundry_common::provider::RetryProvider;
 use foundry_evm_core::evm::ForkCode;
 use foundry_fork_db::{backend::BlockingMode, cache::MemDb as RemoteState};
 use parking_lot::Mutex;
@@ -196,7 +197,7 @@ impl<N: Network> DatabaseRef for ForkedDatabase<N> {
     }
 }
 
-impl<N: Network> Db for ForkedDatabase<N> {
+impl Db for ForkedDatabase<AnyNetwork> {
     fn insert_account(&mut self, address: Address, account: AccountInfo) {
         self.history.get_mut().record_account(address);
         self.cache_db.insert_account_info(address, account)
@@ -231,46 +232,7 @@ impl<N: Network> Db for ForkedDatabase<N> {
         transactions: Vec<SerializableTransaction>,
         historical_states: Option<SerializableHistoricalStates>,
     ) -> DatabaseResult<Option<SerializableState>> {
-        let accounts = self
-            .cache_db
-            .cache
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.account_state != AccountState::NotExisting)
-            .map(|(address, account)| -> DatabaseResult<_> {
-                let code = match &account.info.code {
-                    Some(code) => code.clone(),
-                    None => self.cache_db.code_by_hash_ref(account.info.code_hash)?,
-                };
-                Ok((
-                    *address,
-                    SerializableAccountRecord {
-                        nonce: account.info.nonce,
-                        balance: account.info.balance,
-                        code: code.original_bytes(),
-                        extension: Bytes::copy_from_slice(&account.info.extension),
-                        storage: account
-                            .storage
-                            .iter()
-                            .map(|(k, v)| ((*k).into(), (*v).into()))
-                            .collect(),
-                    },
-                ))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Some(SerializableState {
-            block: Some(at),
-            accounts,
-            best_block_number: Some(best_number),
-            blocks,
-            transactions,
-            #[cfg(feature = "monad")]
-            monad_block_participants: Default::default(),
-            #[cfg(feature = "monad")]
-            monad_block_replay_profiles: Default::default(),
-            historical_states,
-            fork_replayed_blocks: Default::default(),
-        }))
+        dump_cache_db(&self.cache_db, at, best_number, blocks, transactions, historical_states)
     }
 
     fn snapshot_state(&mut self) -> U256 {
@@ -349,7 +311,7 @@ impl<N: Network> MaybeFullDatabase for ForkedDatabase<N> {
     }
 }
 
-impl<N: Network> MaybeForkedDatabase for ForkedDatabase<N> {
+impl MaybeForkedDatabase for ForkedDatabase<AnyNetwork> {
     fn maybe_flush_cache(&self) -> Result<(), String> {
         self.flush_cache();
         Ok(())
@@ -357,6 +319,22 @@ impl<N: Network> MaybeForkedDatabase for ForkedDatabase<N> {
 
     fn maybe_inner(&self) -> Result<&BlockchainDb, String> {
         Ok(self.inner())
+    }
+
+    fn maybe_set_fork_source(
+        &self,
+        provider: RetryProvider,
+        source_id: B256,
+    ) -> Result<(), String> {
+        // The cache keeps the first endpoint's file, so its label must stop matching that
+        // endpoint for good, also after switching back to it.
+        let mut meta = self.db.meta().write();
+        if meta.source_id != Some(source_id) {
+            let previous = meta.source_id.unwrap_or_default();
+            meta.source_id = Some(keccak256([previous, source_id].concat()));
+        }
+        drop(meta);
+        self.cache_db.db.backend.set_provider(provider).map_err(|err| err.to_string())
     }
 }
 
@@ -476,7 +454,6 @@ impl<N: Network> MaybeFullDatabase for ForkDbStateSnapshot<N> {
 mod tests {
     use super::*;
     use crate::eth::backend::{db::BlockchainDbMeta, mem::in_memory_db::MemDb};
-    use alloy_network::AnyNetwork;
     use alloy_primitives::address;
     use alloy_provider::ProviderBuilder;
     use alloy_transport::mock::Asserter;

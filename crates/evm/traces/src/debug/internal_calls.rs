@@ -173,7 +173,8 @@ pub fn track_internal_calls(
             tracker.jump(i);
         }
     }
-    tracker.finish()
+    // Leave open frames out: the steps end before any calls and logs after the last jump.
+    tracker.calls
 }
 
 struct Tracker<'a> {
@@ -215,14 +216,13 @@ impl Tracker<'_> {
                     None => (entries[0].parameter_slots, entries[0].return_slots, None),
                 })
                 .clone();
-            let convention = self.context.convention;
-            self.call(i, parameter_slots, return_slots, function, convention);
+            self.call(i, parameter_slots, return_slots, function, context.convention);
         } else if let Some(k) = self.frames.iter().rposition(|frame| {
             frame.return_address == target
                 && landed.len() == frame.return_address_index + frame.return_slots
         }) {
             self.ret(i, k, landing);
-        } else if let Some(found) = (self.context.from_source_map)(i) {
+        } else if let Some(found) = (context.from_source_map)(i) {
             let function = Some(Arc::new(found.function));
             self.call(i, found.parameter_slots, found.return_slots, function, found.convention);
         }
@@ -353,13 +353,6 @@ impl Tracker<'_> {
         let call =
             DecodedInternalCall { func_name: function.name.clone(), args: frame.args, return_data };
         self.calls.push(InternalCall { start: frame.start, end, call });
-    }
-
-    /// The calls that returned. The frames that are still open when the call ends, by a revert,
-    /// a halt, or a return from inside the functions, are not shown, as the recorded steps end
-    /// before the calls and logs that follow the last jump.
-    fn finish(self) -> Vec<InternalCall> {
-        self.calls
     }
 }
 

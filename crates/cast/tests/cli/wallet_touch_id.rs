@@ -1,8 +1,48 @@
 //! CLI tests for wallet touch id commands.
 
 use super::*;
+use foundry_test_utils::TestCommand;
 
-// tests that we can outputting multiple keys without a keystore path
+fn import_test_account(cmd: &mut TestCommand, keystore_dir: &Path, password: &str) {
+    cmd.args([
+        "wallet",
+        "import",
+        "testAccount",
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--keystore-dir",
+        keystore_dir.to_str().unwrap(),
+        "--unsafe-password",
+        password,
+    ])
+    .assert_success();
+}
+
+fn assert_password_unchanged(cmd: &mut TestCommand, keystore_dir: &Path) {
+    cmd.cast_fuse()
+        .args([
+            "wallet",
+            "decrypt-keystore",
+            "testAccount",
+            "--keystore-dir",
+            keystore_dir.to_str().unwrap(),
+            "--unsafe-password",
+            "old_password",
+        ])
+        .assert_success();
+
+    cmd.cast_fuse()
+        .args([
+            "wallet",
+            "decrypt-keystore",
+            "testAccount",
+            "--keystore-dir",
+            keystore_dir.to_str().unwrap(),
+            "--unsafe-password",
+            "new_password",
+        ])
+        .assert_failure();
+}
 
 #[cfg(all(target_os = "macos", feature = "touch-id"))]
 #[casttest]
@@ -37,18 +77,7 @@ fn wallet_touch_id_help_lists_lifecycle_commands(cmd: _) {
 #[casttest]
 fn wallet_touch_id_status_missing_and_json(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
 
     cmd.cast_fuse()
         .args([
@@ -86,18 +115,7 @@ Touch ID is not enrolled for keystore `testAccount`.
 fn wallet_touch_id_status_recognized_is_non_mutating(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
     let sidecar = keystore_dir.join("testAccount.touchid");
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(1, "current-biometry")).unwrap();
     let original_sidecar = fs::read(&sidecar).unwrap();
 
@@ -124,18 +142,7 @@ fn wallet_touch_id_remove_is_idempotent(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
     let keystore = keystore_dir.join("testAccount");
     let sidecar = keystore_dir.join("testAccount.touchid");
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(1, "user-presence")).unwrap();
 
     cmd.cast_fuse()
@@ -175,18 +182,7 @@ Touch ID is not enrolled for keystore `testAccount`.
 fn wallet_touch_id_remove_refuses_unknown_sidecar(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
     let sidecar = keystore_dir.join("testAccount.touchid");
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(2, "user-presence")).unwrap();
 
     cmd.cast_fuse()
@@ -227,18 +223,7 @@ fn wallet_touch_id_remove_refuses_keystore_collision(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
     let keystore = keystore_dir.join("testAccount");
     let sidecar = keystore_dir.join("testAccount.touchid");
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
     fs::copy(&keystore, &sidecar).unwrap();
 
     cmd.cast_fuse()
@@ -267,18 +252,7 @@ fn wallet_remove_touch_id_sidecar(prj: _, cmd: _) {
     let account_name = "testAccount";
     let keystore_file = keystore_dir.join(account_name);
 
-    cmd.args([
-        "wallet",
-        "import",
-        account_name,
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
 
     let sidecar = keystore_dir.join(format!("{account_name}.touchid"));
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(1, "user-presence")).unwrap();
@@ -329,18 +303,7 @@ fn wallet_remove_preserves_invalid_touch_id_payload(prj: _, cmd: _) {
     let keystore_path = keystore_dir.join("testAccount");
     let sidecar_path = keystore_dir.join("testAccount.touchid");
 
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
 
     let invalid_sidecar_content = serde_json::json!({
         "version": 1,
@@ -380,18 +343,7 @@ fn wallet_remove_preserves_touch_id_named_keystore(prj: _, cmd: _) {
     let keystore_file = keystore_dir.join("testAccount");
     let legacy_keystore = keystore_dir.join("testAccount.touchid");
 
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
     fs::copy(&keystore_file, &legacy_keystore).unwrap();
 
     cmd.cast_fuse()
@@ -421,18 +373,7 @@ fn wallet_remove_preserves_ambiguous_touch_id_file(prj: _, cmd: _) {
     let keystore_file = keystore_dir.join("testAccount");
     let sidecar = keystore_dir.join("testAccount.touchid");
 
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
     fs::write(&sidecar, "malformed").unwrap();
 
     cmd.cast_fuse()
@@ -583,18 +524,7 @@ Error: `--touch-id` requires macOS and a cast build with the `touch-id` feature
 #[casttest]
 fn wallet_touch_id_enroll_unsupported(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("touch-id-keystore");
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "test",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "test");
 
     cmd.cast_fuse()
         .args([
@@ -623,18 +553,7 @@ fn wallet_change_password_rejects_unsupported_touch_id_sidecar_before_rewrite(pr
     let sidecar = keystore_dir.join("testAccount.touchid");
     let sidecar_content = valid_touch_id_sidecar_fixture(2, "user-presence");
 
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "old_password",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "old_password");
     fs::write(&sidecar, &sidecar_content).unwrap();
 
     cmd.cast_fuse()
@@ -658,29 +577,7 @@ Error: unsupported Touch ID sidecar version 2; re-enroll this keystore to regene
     assert!(sidecar.exists());
     assert_eq!(fs::read_to_string(&sidecar).unwrap(), sidecar_content);
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "old_password",
-        ])
-        .assert_success();
-
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "new_password",
-        ])
-        .assert_failure();
+    assert_password_unchanged(&mut cmd, &keystore_dir);
 }
 
 #[casttest]
@@ -689,18 +586,7 @@ fn wallet_change_password_refuses_unknown_touch_id_sidecar(prj: _, cmd: _) {
     let keystore_path = keystore_dir.join("testAccount");
     let sidecar_path = keystore_dir.join("testAccount.touchid");
 
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "old_password",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "old_password");
 
     let unknown_sidecar_content = r#"{"application":"unrelated"}"#;
     fs::write(&sidecar_path, unknown_sidecar_content).unwrap();
@@ -725,29 +611,7 @@ fn wallet_change_password_refuses_unknown_touch_id_sidecar(prj: _, cmd: _) {
     assert_eq!(fs::read(&keystore_path).unwrap(), original_keystore_bytes);
     assert_eq!(fs::read(&sidecar_path).unwrap(), original_sidecar_bytes);
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "old_password",
-        ])
-        .assert_success();
-
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "new_password",
-        ])
-        .assert_failure();
+    assert_password_unchanged(&mut cmd, &keystore_dir);
 }
 
 #[cfg(not(all(target_os = "macos", feature = "touch-id")))]
@@ -756,18 +620,7 @@ fn wallet_change_password_removes_touch_id_sidecar(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
     let sidecar = keystore_dir.join("testAccount.touchid");
 
-    cmd.args([
-        "wallet",
-        "import",
-        "testAccount",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--keystore-dir",
-        keystore_dir.to_str().unwrap(),
-        "--unsafe-password",
-        "old_password",
-    ])
-    .assert_success();
+    import_test_account(&mut cmd, &keystore_dir, "old_password");
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(1, "user-presence")).unwrap();
 
     cmd.cast_fuse()

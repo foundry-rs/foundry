@@ -218,6 +218,18 @@ mod tests {
         }
     }
 
+    /// Posts `body` to the HTTP router of `handler` and returns the JSON response.
+    fn post_json(handler: TestHandler, body: &'static str) -> serde_json::Value {
+        let request = HttpRequest::post("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response =
+            run_ready(http_router(ServerConfig::default(), handler).oneshot(request)).unwrap();
+        let body = run_ready(to_bytes(response.into_body(), usize::MAX)).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
     fn run_ready<F: Future>(future: F) -> F::Output {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -297,20 +309,33 @@ mod tests {
 
     #[test]
     fn malformed_json_returns_parse_error() {
-        let request = HttpRequest::post("/")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from("{"))
-            .unwrap();
-        let response = run_ready(
-            http_router(ServerConfig::default(), TestHandler::default()).oneshot(request),
-        )
-        .unwrap();
-        let body = run_ready(to_bytes(response.into_body(), usize::MAX)).unwrap();
+        for body in ["{", r#"[{"jsonrpc":"2.0","method":"record","id":1},"#] {
+            assert_eq!(
+                post_json(TestHandler::default(), body),
+                serde_json::to_value(Response::error(RpcError::parse_error())).unwrap()
+            );
+        }
+    }
 
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::to_value(Response::error(RpcError::parse_error())).unwrap()
+    #[test]
+    fn batch_reports_invalid_entries_without_rejecting_valid_calls() {
+        let handler = TestHandler::default();
+        let response = post_json(
+            handler.clone(),
+            r#"[{"jsonrpc":"2.0","method":"record","id":1},1,{"jsonrpc":"2.0","method":"record","id":1.5}]"#,
         );
+
+        let invalid = RpcResponse::invalid_request(Id::Null);
+        assert_eq!(
+            response,
+            serde_json::to_value(Response::Batch(vec![
+                RpcResponse::new(Id::Number(1), ResponseResult::success(())),
+                invalid.clone(),
+                invalid,
+            ]))
+            .unwrap()
+        );
+        assert_eq!(handler.requests.load(Ordering::Relaxed), 1);
     }
 
     #[test]

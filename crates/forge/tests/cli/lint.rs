@@ -6,11 +6,13 @@ use foundry_config::{
     DenyLevel, LintSeverity, LinterConfig, SolidityErrorCode,
     lint::{ContractException, LintSpecificConfig},
 };
+use foundry_test_utils::TestProject;
+use solar::interface::diagnostics::JsonDiagnostic;
 use std::fs;
 
 mod geiger;
 
-const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode` and `environment-read-across-mutation`; all other lints are skipped for files under the configured `test` and `script` directories\n";
+const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode`, `environment-read-across-mutation`, `nested-call-after-expect-revert`; all other lints are skipped for files under the configured `test` and `script` directories\n";
 
 const CONTRACT: &str = r#"
 // SPDX-License-Identifier: MIT
@@ -1563,6 +1565,180 @@ Context:
 "#]]);
 }
 
+// An unchanged build replays the stored lint result, including a denied exit, and a configuration
+// change invalidates it.
+#[forgetest]
+fn build_replays_lint_result_until_inputs_change(prj: _, cmd: _) {
+    // Denying notes disables the compiler cache, so the lint cache creates the cache directory.
+    prj.clear_cache_dir();
+    prj.add_source("CounterAWithLints", COUNTER_A);
+    prj.update_config(|config| {
+        config.lint.severity = vec![LintSeverity::Info];
+        config.deny = DenyLevel::Notes;
+    });
+
+    let denied = str![[r#"
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:6:20
+  │
+6 │     uint256 public CounterA_Fail_Lint;
+  │                    ━━━━━━━━━━━━━━━━━━ help: consider using: `counterAFailLint`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter note(s)
+
+"#]];
+    cmd.arg("build").assert_failure().stderr_eq(denied);
+
+    // Mark the stored output to prove that the next run replays it with the stored denial.
+    mark_lint_cache(&prj);
+    cmd.forge_fuse().arg("build").assert_failure().stderr_eq(str![[r#"
+replayed lint output
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter note(s)
+
+"#]]);
+
+    // A configuration change lints again: files under the script directory only get the test
+    // and script lints.
+    prj.update_config(|config| config.script = "src".into());
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(str![[""]]);
+
+    // `forge clean` removes the stored result.
+    let cache = prj.root().join("cache/lint-cache.json");
+    assert!(cache.exists());
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!cache.exists());
+}
+
+// Changing a linted source, one of its imports, or passing `--force` lints again instead of
+// replaying the stored result.
+#[forgetest]
+fn build_relints_after_source_or_import_change(prj: _, cmd: _) {
+    let dep = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Dep {}
+"#;
+    prj.add_lib("Dep", dep);
+    let counter = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "../lib/Dep.sol";
+
+contract CounterA is Dep {
+    uint256 public CounterA_Fail_Lint;
+}
+"#;
+    prj.add_source("CounterA", counter);
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    let linted = || {
+        str![[r#"
+note[unaliased-plain-import]: plain import has no alias; use named imports `{A, B}` or alias `import ".." as X`
+  [FILE]:4:8
+  │
+4 │ import "../lib/Dep.sol";
+  │        ━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/unaliased-plain-import
+
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:7:20
+  │
+7 │     uint256 public CounterA_Fail_Lint;
+  │                    ━━━━━━━━━━━━━━━━━━ help: consider using: `counterAFailLint`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+
+"#]]
+    };
+    cmd.arg("build").assert_success().stderr_eq(linted());
+
+    mark_lint_cache(&prj);
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(str![[r#"
+replayed lint output
+
+"#]]);
+
+    mark_lint_cache(&prj);
+    prj.add_lib("Dep", &format!("{dep}// edited\n"));
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(linted());
+
+    mark_lint_cache(&prj);
+    prj.add_source("CounterA", &format!("{counter}// edited\n"));
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(linted());
+
+    mark_lint_cache(&prj);
+    cmd.forge_fuse().args(["build", "--force"]).assert_success().stderr_eq(linted());
+}
+
+// Solar loads an import from disk when the compiled sources omit it, here a file without artifacts
+// whose pragma excludes the newest compiler version. That file is not part of the cache key, so
+// the run is not stored.
+#[forgetest]
+fn build_does_not_store_lint_result_with_unhashed_imports(prj: _, cmd: _) {
+    prj.add_lib(
+        "Old",
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity =0.8.20;
+
+struct S {
+    uint256 x;
+}
+"#,
+    );
+    prj.add_source(
+        "A",
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity =0.8.20;
+
+import "../lib/Old.sol";
+
+contract A {
+    S s;
+}
+"#,
+    );
+    prj.add_source(
+        "B",
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity =0.8.30;
+
+contract B {}
+"#,
+    );
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    cmd.arg("build").assert_success().stderr_eq(str![[r#"
+note[unaliased-plain-import]: plain import has no alias; use named imports `{A, B}` or alias `import ".." as X`
+  [FILE]:4:8
+  │
+4 │ import "../lib/Old.sol";
+  │        ━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/unaliased-plain-import
+
+note[pragma-inconsistent]: 2 different Solidity pragma version requirements are used: `=0.8.20`, `=0.8.30`
+  [FILE]:2:1
+  │
+2 │ pragma solidity =0.8.20;
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/pragma-inconsistent
+
+
+"#]]);
+    assert!(!prj.root().join("cache/lint-cache.json").exists());
+}
+
 // Solar currently rejects enum `@param` tags while solc accepts them. This recoverable frontend
 // diagnostic must not prevent type-dependent late lints from running.
 #[forgetest]
@@ -1841,17 +2017,17 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
       "spans": [
         {
           "file_name": "src/UnwrappedModifierTest.sol",
-          "byte_start": 174,
+          "byte_start": 195,
           "byte_end": 355,
           "line_start": 8,
           "line_end": 12,
-          "column_start": 13,
+          "column_start": 34,
           "column_end": 14,
           "is_primary": true,
           "text": [
             {
               "text": "            modifier onlyOwner() {",
-              "highlight_start": 13,
+              "highlight_start": 34,
               "highlight_end": 35
             },
             {
@@ -1876,8 +2052,8 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
             }
           ],
           "label": null,
-          "suggested_replacement": "modifier onlyOwner() {\n                _onlyOwner();\n                _;\n            }\n\n            function _onlyOwner() internal {\n                require(isOwner[msg.sender], \"Not owner\");\n                require(msg.sender != address(0), \"Zero address\");\n            }",
-          "suggestion_applicability": "MachineApplicable",
+          "suggested_replacement": "{\n                _onlyOwner();\n                _;\n            }\n\n            function _onlyOwner() internal view {\n                require(isOwner[msg.sender], \"Not owner\");\n                require(msg.sender != address(0), \"Zero address\");\n            }",
+          "suggestion_applicability": "MaybeIncorrect",
           "expansion": null
         }
       ],
@@ -1885,11 +2061,62 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
       "rendered": null
     }
   ],
-  "rendered": "note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size\n\nhelp: wrap modifier logic to reduce code size\n 9 +                 _onlyOwner();\n10 +                 _;\n11 +             }\n12 + \n13 +             function _onlyOwner() internal {\n14 +                 require(isOwner[msg.sender], \"Not owner\");\n15 +                 require(msg.sender != address(0), \"Zero address\");\n16 +             }\n   ╭▸ src/UnwrappedModifierTest.sol:8:13\n   │\n 8 │ ┏             modifier onlyOwner() {\n 9 │ ┃                 require(isOwner[msg.sender], \"Not owner\");\n10 │ ┃                 require(msg.sender != address(0), \"Zero address\");\n11 │ ┃                 _;\n12 │ ┃             }\n   │ ┗━━━━━━━━━━━━━┛\n   │\n   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic\n   ╭╴\n 8 ±             modifier onlyOwner() {\n   ╰╴\n"
+  "rendered": "note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size\n\nhelp: wrap modifier logic to reduce code size\n 9 +                 _onlyOwner();\n10 +                 _;\n11 +             }\n12 + \n13 +             function _onlyOwner() internal view {\n14 +                 require(isOwner[msg.sender], \"Not owner\");\n15 +                 require(msg.sender != address(0), \"Zero address\");\n16 +             }\n   ╭▸ src/UnwrappedModifierTest.sol:8:13\n   │\n 8 │ ┏             modifier onlyOwner() {\n 9 │ ┃                 require(isOwner[msg.sender], \"Not owner\");\n10 │ ┃                 require(msg.sender != address(0), \"Zero address\");\n11 │ ┃                 _;\n12 │ ┃             }\n   │ ┗━━━━━━━━━━━━━┛\n   │\n   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic\n   ╭╴\n 8 ±             modifier onlyOwner() {\n   ╰╴\n"
 }
 "#]],
         )
         .stderr_eq("");
+}
+
+#[forgetest]
+fn unwrapped_modifier_suggestions_compile(prj: _, cmd: _) {
+    let guards = r"
+        contract Base {
+            address owner;
+            modifier onlyOwner() { require(msg.sender == owner); _; }
+            modifier nonempty(uint, bytes calldata data) virtual { require(data.length > 0); _; }
+        }
+        contract Guards is Base {
+            modifier nonempty(uint, bytes calldata data) override { require(data.length != 0); _; }
+            function check(bytes calldata data) external pure nonempty(0, data) {}
+            function read() external view onlyOwner {}
+            function _guard() internal {}
+            modifier guard() { require(block.number > 0); _; }
+            modifier shadow() {
+                uint _shadow = 1;
+                assembly { pop(_shadow) }
+                _;
+                require(block.number > 0);
+            }
+            modifier audit() { require(block.number > 0); _; require(block.timestamp > 0); }
+            modifier auditBefore() { require(msg.sender != address(0)); _; }
+            modifier costs(uint price) { require(msg.value >= price); _; }
+            function quote() internal view costs(1) {}
+            mapping(address => uint) paid;
+            modifier record() { paid[msg.sender] += msg.value; _; }
+        }
+    ";
+    let path = prj.add_source("Guards", guards);
+    let output =
+        cmd.args(["lint", "--json", "--only-lint", "unwrapped-modifier-logic"]).assert_success();
+    let mut diagnostics = 0;
+    let mut edits = serde_json::Deserializer::from_slice(&output.get_output().stdout)
+        .into_iter::<JsonDiagnostic<'_>>()
+        .inspect(|_| diagnostics += 1)
+        .flat_map(|d| d.unwrap().children)
+        .flat_map(|c| c.spans)
+        .filter_map(|s| Some((s.byte_start, s.byte_end, s.suggested_replacement?)))
+        .collect::<Vec<_>>();
+    // Skip the virtual modifier, conflicts with _guard, _shadow and _auditBefore, and `msg.value`
+    // reads: `quote` rules out a non-payable helper, and the write in `record` a `view` one.
+    assert_eq!((diagnostics, edits.len()), (9, 3));
+    edits.sort_unstable_by_key(|edit| edit.0);
+    let mut source = fs::read_to_string(&path).unwrap();
+    for (start, end, text) in edits.into_iter().rev() {
+        source.replace_range(start as usize..end as usize, &text);
+    }
+    fs::write(path, source).unwrap();
+    cmd.forge_fuse().args(["build", "--no-lint"]).assert_success();
 }
 
 #[forgetest]
@@ -2882,6 +3109,106 @@ note[unsafe-cheatcode]: usage of unsafe cheatcodes that can perform dangerous op
   │
   ╰ help: https://getfoundry.sh/forge/linting/unsafe-cheatcode
 
+
+"#]]);
+}
+
+// Retargeting a directory symlink changes which rules apply, so it must not replay the old result.
+#[cfg(unix)]
+#[forgetest]
+fn build_lint_cache_follows_retargeted_directory_symlink(prj: _, cmd: _) {
+    let source = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n\ncontract A {\n    uint256 public value;\n}\n";
+    fs::write(prj.paths().tests.join("A.sol"), source).unwrap();
+    fs::write(prj.paths().sources.join("A.sol"), source).unwrap();
+    std::os::unix::fs::symlink("test", prj.root().join("suite")).unwrap();
+    cmd.args(["build", "suite/A.sol", "-D", "warnings"]).assert_success();
+
+    fs::remove_file(prj.root().join("suite")).unwrap();
+    std::os::unix::fs::symlink("src", prj.root().join("suite")).unwrap();
+    cmd.assert_failure().stderr_eq(str![[r#"
+warning[uninitialized-state]: state variable is read but never written
+  [FILE]:5:5
+  │
+5 │     uint256 public value;
+  │     ━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/uninitialized-state
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter warning(s)
+
+"#]]);
+}
+
+// `forge clean` removes the cache directory along with the stored lint result.
+#[forgetest]
+fn clean_removes_cache_dir_with_lint_result(prj: _, cmd: _) {
+    prj.add_source("CounterAWithLints", COUNTER_A);
+    cmd.arg("build").assert_success();
+    assert!(prj.root().join("cache/lint-cache.json").exists());
+
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!prj.root().join("cache").exists());
+
+    // A denied build stores only the lint result.
+    cmd.forge_fuse().args(["build", "-D", "warnings"]).assert_failure();
+    assert_eq!(fs::read_dir(prj.root().join("cache")).unwrap().count(), 1);
+
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!prj.root().join("cache").exists());
+}
+
+// `--force` lints again even when cleaning cannot remove the stored result.
+#[cfg(unix)]
+#[forgetest]
+fn build_force_relints_when_cache_dir_is_readonly(prj: _, cmd: _) {
+    use std::os::unix::fs::PermissionsExt;
+
+    prj.add_source(
+        "A",
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n\ncontract A {\n    uint256 public value;\n}\n",
+    );
+    cmd.args(["build", "-D", "warnings"]).assert_failure();
+
+    mark_lint_cache(&prj);
+    let cache_dir = prj.root().join("cache");
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = cmd.forge_fuse().args(["build", "-D", "warnings", "--force"]).assert_failure();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    output.stderr_eq(str![[r#"
+warning[uninitialized-state]: state variable is read but never written
+  [FILE]:5:5
+  │
+5 │     uint256 public value;
+  │     ━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/uninitialized-state
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter warning(s)
+
+"#]]);
+}
+
+/// Replaces the stored lint output with a marker, so a test can tell a replay from a new lint run.
+fn mark_lint_cache(prj: &TestProject) {
+    let cache = prj.root().join("cache/lint-cache.json");
+    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    entry["output"] = "replayed lint output\n".into();
+    fs::write(&cache, serde_json::to_vec(&entry).unwrap()).unwrap();
+}
+
+#[forgetest]
+fn lint_missing_file_names_path(cmd: _) {
+    cmd.args(["lint", "src/Missing.sol"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
 
 "#]]);
 }

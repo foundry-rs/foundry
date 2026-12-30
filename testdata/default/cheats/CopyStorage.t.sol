@@ -197,3 +197,37 @@ contract CopyStorageLoadedSlotsTest is Test {
         }
     }
 }
+
+/// Isolated calls run in their own transaction, but slots that the test loaded before count.
+/// forge-config: default.isolate = true
+contract CopyStorageIsolatedCallTest is Test {
+    address constant source = address(0x10000);
+
+    function setUp() public {
+        vm.etch(source, hex"6000");
+        vm.store(source, bytes32(uint256(7)), bytes32(uint256(17)));
+        vm.store(source, bytes32(uint256(8)), bytes32(uint256(29)));
+    }
+
+    function copyLoadedSlots(string memory path) external {
+        vm.copyStorage(source, address(0x20000));
+        vm.cloneAccount(source, address(0x30000));
+        vm.dumpState(path);
+    }
+
+    function test_copy_storage_isolated_call() public {
+        assertEq(vm.load(source, bytes32(uint256(7))), bytes32(uint256(17)));
+        string memory path = string.concat(vm.projectRoot(), "/fixtures/Json/test_copy_storage_isolated_call.json");
+        this.copyLoadedSlots(path);
+        for (uint160 target = 0x20000; target <= 0x30000; target += 0x10000) {
+            assertEq(vm.load(address(target), bytes32(uint256(7))), bytes32(uint256(17)));
+            assertEq(vm.load(address(target), bytes32(uint256(8))), bytes32(0));
+        }
+
+        string memory json = vm.readFile(path);
+        vm.removeFile(path);
+        string[] memory slots = vm.parseJsonKeys(json, string.concat(".", vm.toString(source), ".storage"));
+        assertEq(slots.length, 1);
+        assertEq(slots[0], vm.toString(bytes32(uint256(7))));
+    }
+}

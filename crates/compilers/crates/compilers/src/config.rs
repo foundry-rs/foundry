@@ -180,11 +180,8 @@ impl ProjectPathsConfig<SolcLanguage> {
 
             // Iterate over all aliased imports, and replace alias with real name via regexes
             for alias in node.data.imports.iter().flat_map(|i| i.data().aliases()) {
-                let (alias, target) = match alias {
-                    SolImportAlias::Contract(alias, target) => (alias.clone(), target.clone()),
-                    _ => continue,
-                };
-                let name_regex = utils::create_contract_or_lib_name_regex(&alias);
+                let SolImportAlias::Contract(alias, target) = alias else { continue };
+                let name_regex = utils::create_contract_or_lib_name_regex(alias);
                 let target_len = target.len() as isize;
                 let mut replace_offset = 0;
                 for cap in name_regex.captures_iter(&content.clone()) {
@@ -197,7 +194,7 @@ impl ProjectPathsConfig<SolcLanguage> {
                         let name_match_range =
                             utils::range_by_offset(&name_match.range(), replace_offset);
                         replace_offset += target_len - (name_match_range.len() as isize);
-                        content.replace_range(name_match_range, &target);
+                        content.replace_range(name_match_range, target);
                     }
                 }
             }
@@ -297,13 +294,11 @@ impl<L> ProjectPathsConfig<L> {
         if let Some(parent) = self.cache.parent() {
             fs::create_dir_all(parent).map_err(|err| SolcIoError::new(err, parent))?;
         }
-        fs::create_dir_all(&self.artifacts)
-            .map_err(|err| SolcIoError::new(err, &self.artifacts))?;
-        fs::create_dir_all(&self.sources).map_err(|err| SolcIoError::new(err, &self.sources))?;
-        fs::create_dir_all(&self.tests).map_err(|err| SolcIoError::new(err, &self.tests))?;
-        fs::create_dir_all(&self.scripts).map_err(|err| SolcIoError::new(err, &self.scripts))?;
-        for lib in &self.libraries {
-            fs::create_dir_all(lib).map_err(|err| SolcIoError::new(err, lib))?;
+        for dir in [&self.artifacts, &self.sources, &self.tests, &self.scripts]
+            .into_iter()
+            .chain(&self.libraries)
+        {
+            fs::create_dir_all(dir).map_err(|err| SolcIoError::new(err, dir))?;
         }
         Ok(())
     }
@@ -372,24 +367,20 @@ impl<L> ProjectPathsConfig<L> {
     /// Ok::<_, Box<dyn std::error::Error>>(())
     /// ```
     pub fn find_library_ancestor(&self, file: &Path) -> Option<&Path> {
-        for lib in &self.libraries {
-            if lib.is_relative()
-                && file.is_absolute()
-                && file.starts_with(&self.root)
-                && file.starts_with(self.root.join(lib))
-                || file.is_relative()
-                    && lib.is_absolute()
-                    && lib.starts_with(&self.root)
-                    && self.root.join(file).starts_with(lib)
-            {
-                return Some(lib);
-            }
-            if file.starts_with(lib) {
-                return Some(lib);
-            }
-        }
-
-        None
+        self.libraries
+            .iter()
+            .find(|lib| {
+                lib.is_relative()
+                    && file.is_absolute()
+                    && file.starts_with(&self.root)
+                    && file.starts_with(self.root.join(lib))
+                    || file.is_relative()
+                        && lib.is_absolute()
+                        && lib.starts_with(&self.root)
+                        && self.root.join(file).starts_with(lib)
+                    || file.starts_with(lib)
+            })
+            .map(PathBuf::as_path)
     }
 
     /// Attempts to resolve an `import` from the given working directory.
@@ -686,7 +677,9 @@ impl<L: Language> ProjectPathsConfig<L> {
 
     /// Returns the combined set of `Self::read_sources` + `Self::read_tests` + `Self::read_scripts`
     pub fn read_input_files(&self) -> Result<Sources> {
-        Ok(Source::read_all(self.input_files_iter())?)
+        // The parallel read fails with any of the errors, so read again to report the first one.
+        Ok(Source::par_read_all(self.input_files_iter())
+            .or_else(|_| Source::read_all(self.input_files_iter()))?)
     }
 }
 
@@ -735,20 +728,14 @@ impl ProjectPaths {
 
     /// Removes `base` from all folders
     pub fn strip_prefix_all(&mut self, base: &Path) -> &mut Self {
-        if let Ok(stripped) = self.artifacts.strip_prefix(base) {
-            self.artifacts = stripped.to_path_buf();
-        }
-        if let Ok(stripped) = self.build_infos.strip_prefix(base) {
-            self.build_infos = stripped.to_path_buf();
-        }
-        if let Ok(stripped) = self.sources.strip_prefix(base) {
-            self.sources = stripped.to_path_buf();
-        }
-        if let Ok(stripped) = self.tests.strip_prefix(base) {
-            self.tests = stripped.to_path_buf();
-        }
-        if let Ok(stripped) = self.scripts.strip_prefix(base) {
-            self.scripts = stripped.to_path_buf();
+        for path in [
+            &mut self.artifacts,
+            &mut self.build_infos,
+            &mut self.sources,
+            &mut self.tests,
+            &mut self.scripts,
+        ] {
+            *path = strip_prefix_owned(std::mem::take(path), base);
         }
         self.libraries = std::mem::take(&mut self.libraries)
             .into_iter()
@@ -885,10 +872,9 @@ impl ProjectPathsConfigBuilder {
     }
 
     pub fn libs(mut self, libs: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
-        let libraries = self.libraries.get_or_insert_with(Vec::new);
-        for lib in libs {
-            libraries.push(utils::canonicalized(lib));
-        }
+        self.libraries
+            .get_or_insert_with(Vec::new)
+            .extend(libs.into_iter().map(utils::canonicalized));
         self
     }
 
@@ -898,10 +884,7 @@ impl ProjectPathsConfigBuilder {
     }
 
     pub fn remappings(mut self, remappings: impl IntoIterator<Item = Remapping>) -> Self {
-        let our_remappings = self.remappings.get_or_insert_with(Vec::new);
-        for remapping in remappings {
-            our_remappings.push(remapping);
-        }
+        self.remappings.get_or_insert_with(Vec::new).extend(remappings);
         self
     }
 
@@ -928,9 +911,7 @@ impl ProjectPathsConfigBuilder {
         I: IntoIterator<Item = S>,
         S: Into<PathBuf>,
     {
-        for arg in args {
-            self = self.allowed_path(arg);
-        }
+        self.allowed_paths.extend(args.into_iter().map(Into::into));
         self
     }
 
@@ -946,9 +927,7 @@ impl ProjectPathsConfigBuilder {
         I: IntoIterator<Item = S>,
         S: Into<PathBuf>,
     {
-        for arg in args {
-            self = self.include_path(arg);
-        }
+        self.include_paths.extend(args.into_iter().map(Into::into));
         self
     }
 
@@ -1064,9 +1043,7 @@ impl SolcConfigBuilder {
         I: IntoIterator<Item = S>,
         S: Into<ContractOutputSelection>,
     {
-        for out in outputs {
-            self = self.additional_output(out);
-        }
+        self.output_selection.extend(outputs.into_iter().map(Into::into));
         self
     }
 
@@ -1103,12 +1080,7 @@ fn path_starts_with_rooted(a: &Path, b: &Path, root: &Path) -> bool {
 }
 
 fn path_starts_with_rooted_native(a: &Path, b: &Path, root: &Path) -> bool {
-    if path_starts_with(a, b) {
-        return true;
-    }
-    if let Ok(b) = b.strip_prefix(root)
-        && path_starts_with(a, b)
-    {
+    if path_starts_with(a, b) || b.strip_prefix(root).is_ok_and(|b| path_starts_with(a, b)) {
         return true;
     }
     let Ok(a) = utils::normalize_solidity_import_path(root, a) else { return false };
@@ -1260,6 +1232,26 @@ mod tests {
             config.find_library_ancestor("/root/test/src/Greeter.sol".as_ref()).unwrap(),
             Path::new("/root/test/")
         );
+    }
+
+    #[test]
+    fn read_input_files_returns_the_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            ProjectPathsConfig::builder().root(dir.path()).build::<SolcLanguage>().unwrap();
+        config.create_all().unwrap();
+        for i in 0..64 {
+            // Not valid UTF-8.
+            fs::write(config.sources.join(format!("{i}.sol")), [0xff]).unwrap();
+        }
+        // The first file takes the longest to fail.
+        let mut content = vec![b' '; 1 << 22];
+        content.push(0xff);
+        fs::write(config.input_files_iter().next().unwrap(), content).unwrap();
+        let first = Source::read_all(config.input_files_iter()).unwrap_err().to_string();
+        for _ in 0..8 {
+            assert_eq!(config.read_input_files().unwrap_err().to_string(), first);
+        }
     }
 
     #[test]

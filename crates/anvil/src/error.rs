@@ -5,7 +5,5 @@ pub type NodeResult<T> = Result<T, NodeError>;
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     #[error(transparent)]
-    Hyper(#[from] hyper::Error),
-    #[error(transparent)]
     Io(#[from] std::io::Error),
 }

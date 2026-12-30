@@ -54,6 +54,7 @@ pub const MONAD_CHEATCODE_ADDRESS: Address = address!("0xc0FFeeCD43A10e1C2b0De63
 
 pub mod arbitrum;
 pub mod celo;
+pub mod hyperevm;
 
 #[cfg(feature = "optimism")]
 mod optimism;

@@ -522,11 +522,11 @@ impl DerefMut for ResolvedRpcEndpoints {
     }
 }
 
-/// Tempo mainnet's MPP-enabled RPC endpoint.
-pub const TEMPO_RPC_URL: &str = "https://rpc.mpp.tempo.xyz";
+/// Public RPC endpoint for Tempo mainnet.
+pub const TEMPO_RPC_URL: &str = "https://rpc.tempo.xyz";
 
-/// Tempo testnet's MPP-enabled RPC endpoint.
-pub const MODERATO_RPC_URL: &str = "https://rpc.mpp.moderato.tempo.xyz";
+/// Public RPC endpoint for the Moderato testnet.
+pub const MODERATO_RPC_URL: &str = "https://rpc.moderato.tempo.xyz";
 
 /// Returns the URL for a built-in RPC alias, if one exists.
 ///
@@ -545,11 +545,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_tempo_aliases_use_mpp_endpoints() {
-        assert_eq!(builtin_rpc_url("tempo"), Some(TEMPO_RPC_URL));
-        assert_eq!(builtin_rpc_url("moderato"), Some(MODERATO_RPC_URL));
-        assert!(TEMPO_RPC_URL.contains(".mpp."));
-        assert!(MODERATO_RPC_URL.contains(".mpp."));
+    fn builtin_tempo_aliases_use_public_endpoints() {
+        assert_eq!(builtin_rpc_url("tempo"), Some("https://rpc.tempo.xyz"));
+        assert_eq!(builtin_rpc_url("moderato"), Some("https://rpc.moderato.tempo.xyz"));
     }
 
     #[test]

@@ -97,15 +97,17 @@ Make sure it's connected and unlocked, with no other conflicting desktop wallet 
     })
 }
 
+pub(crate) fn default_keystore_dir() -> Result<PathBuf> {
+    dirs::home_dir()
+        .map(|p| p.join(".foundry").join("keystores"))
+        .ok_or_else(|| eyre::eyre!("Could not find the default keystore directory."))
+}
+
 pub fn maybe_get_keystore_path(
     maybe_path: Option<&str>,
     maybe_name: Option<&str>,
 ) -> Result<Option<PathBuf>> {
-    // TODO: temporary replacement for `Config::foundry_keystores_dir` to not depend on
-    // `foundry-config` crate
-    let default_keystore_dir = dirs::home_dir()
-        .map(|p| p.join(".foundry").join("keystores"))
-        .ok_or_else(|| eyre::eyre!("Could not find the default keystore directory."))?;
+    let default_keystore_dir = default_keystore_dir()?;
     Ok(maybe_path
         .map(PathBuf::from)
         .or_else(|| maybe_name.map(|name| default_keystore_dir.join(name))))

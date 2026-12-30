@@ -136,14 +136,8 @@ impl<'gcx> StructDefinitionResolver<'gcx> {
         let ty = ty.peel_refs();
         let res = match ty.kind {
             sema::ty::TyKind::Elementary(e) => e.to_string(),
-            sema::ty::TyKind::Array(ty, size) => {
-                let inner_type = self.ty_to_string(ty)?;
-                format!("{inner_type}[{size}]")
-            }
-            sema::ty::TyKind::DynArray(ty) => {
-                let inner_type = self.ty_to_string(ty)?;
-                format!("{inner_type}[]")
-            }
+            sema::ty::TyKind::Array(ty, size) => format!("{}[{size}]", self.ty_to_string(ty)?),
+            sema::ty::TyKind::DynArray(ty) => format!("{}[]", self.ty_to_string(ty)?),
             sema::ty::TyKind::Struct(id) => {
                 // Ensure the nested struct is resolved before proceeding.
                 self.resolve_struct_definition(id).ok()?;

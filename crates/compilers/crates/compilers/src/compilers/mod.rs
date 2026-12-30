@@ -86,6 +86,12 @@ pub trait CompilerSettings:
     /// to be a subset of `cached.output_selection`.
     fn can_use_cached(&self, other: &Self) -> bool;
 
+    /// Whether the cached output selection covers this request, ignoring unrelated settings.
+    /// Files without artifacts need recompilation when new outputs are requested.
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.can_use_cached(other)
+    }
+
     /// Method which might be invoked to add remappings to the input.
     fn with_remappings(self, _remappings: &[Remapping]) -> Self {
         self
@@ -412,16 +418,10 @@ impl CompilerContract for Contract {
         self.abi.as_ref()
     }
     fn bin_ref(&self) -> Option<&BytecodeObject> {
-        if let Some(ref evm) = self.evm { evm.bytecode.as_ref().map(|c| &c.object) } else { None }
+        self.evm.as_ref()?.bytecode.as_ref().map(|c| &c.object)
     }
     fn bin_runtime_ref(&self) -> Option<&BytecodeObject> {
-        if let Some(ref evm) = self.evm {
-            evm.deployed_bytecode
-                .as_ref()
-                .and_then(|deployed| deployed.bytecode.as_ref().map(|evm| &evm.object))
-        } else {
-            None
-        }
+        self.evm.as_ref()?.deployed_bytecode.as_ref()?.bytecode.as_ref().map(|c| &c.object)
     }
 }
 

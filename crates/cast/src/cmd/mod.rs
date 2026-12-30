@@ -5,20 +5,27 @@
 //! implement `figment::Provider` which allows the subcommand to override the config's defaults, see
 //! [`foundry_config::Config`].
 
+use crate::{
+    cmd::send::SendTxArgs,
+    tx::{SendTxOpts, TxParams},
+};
+use alloy_ens::NameOrAddress;
 use alloy_network::Network;
 use alloy_primitives::{Address, Bytes, map::AddressHashMap};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
+use alloy_sol_types::SolCall;
+use clap::Args;
 use eyre::Result;
 use foundry_cli::{
-    json::print_scalar,
+    json::{JsonMessage, print_json_success, print_scalar},
     opts::RpcOpts,
     utils::{LoadConfig, get_provider, load_config_from_provider},
 };
 use foundry_common::{provider::RetryProvider, shell};
-use foundry_config::{Chain, Config, figment::Figment};
+use foundry_config::{Chain, Config, FoundryHardfork, figment::Figment};
 use foundry_evm::{core::bytecode::InstIter, opts::EvmOpts};
-use foundry_evm_networks::NetworkVariant;
+use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
@@ -37,6 +44,62 @@ pub(crate) fn load_cast_config_and_evm_opts(figment: Figment) -> Result<(Box<Con
 /// Loads the config for `rpc` and builds the default provider from it.
 pub(crate) fn rpc_provider(rpc: &RpcOpts) -> Result<RetryProvider> {
     get_provider(&rpc.load_config()?)
+}
+
+/// The block and RPC options of a read-only query.
+#[derive(Args, Clone, Debug)]
+pub struct ReadOpts {
+    /// The block height to query at.
+    ///
+    /// Can also be the tags earliest, finalized, safe, latest, or pending.
+    #[arg(long, short = 'B')]
+    pub block: Option<BlockId>,
+
+    #[command(flatten)]
+    pub rpc: RpcOpts,
+}
+
+/// Builds the default provider for `rpc` and resolves `accounts` against it, in order.
+pub(crate) async fn rpc_provider_and_addresses<const N: usize>(
+    rpc: &RpcOpts,
+    accounts: [NameOrAddress; N],
+) -> Result<(RetryProvider, [Address; N])> {
+    let provider = rpc_provider(rpc)?;
+    let mut addresses = [Address::ZERO; N];
+    for (address, account) in addresses.iter_mut().zip(accounts) {
+        *address = account.resolve(&provider).await?;
+    }
+    Ok((provider, addresses))
+}
+
+/// Resolves `accounts` in order with one provider built from `rpc`.
+pub(crate) async fn resolve<const N: usize>(
+    rpc: &RpcOpts,
+    accounts: [NameOrAddress; N],
+) -> Result<[Address; N]> {
+    Ok(rpc_provider_and_addresses(rpc, accounts).await?.1)
+}
+
+/// Resolves `contract` with the provider for `rpc` and binds it with `new`, such as
+/// `IERC20::new`, returning the provider too.
+pub(crate) async fn contract_at<C>(
+    rpc: &RpcOpts,
+    contract: NameOrAddress,
+    new: impl FnOnce(Address, RetryProvider) -> C,
+) -> Result<(RetryProvider, C)> {
+    let (provider, [address]) = rpc_provider_and_addresses(rpc, [contract]).await?;
+    Ok((provider.clone(), new(address, provider)))
+}
+
+/// Sends `call` to `contract` like `cast send`.
+pub(crate) async fn send(
+    contract: NameOrAddress,
+    call: impl SolCall,
+    send_tx: SendTxOpts,
+    tx: TxParams,
+) -> Result<()> {
+    // Boxed to keep the large `cast send` future off this command's stack frame.
+    Box::pin(SendTxArgs::contract_call(contract, call.abi_encode(), send_tx, tx).run()).await
 }
 
 /// Asks whether to continue after a warning, printing `Aborted.` when the user declines.
@@ -59,6 +122,11 @@ pub(crate) fn print_json_or(json: Value, plain: impl Display) -> Result<()> {
     Ok(())
 }
 
+/// Prints `json` in a success envelope in JSON mode, `plain` otherwise.
+pub(crate) fn print_json_success_or(json: Value, plain: impl Display) -> Result<()> {
+    if shell::is_json() { print_json_success(json) } else { sh_println!("{plain}") }
+}
+
 /// Prints the primary result of a command: a JSON envelope in `--json` mode, otherwise a raw line
 /// that bypasses the shell verbosity layer so `--quiet` does not suppress it.
 pub(crate) fn print_result_line(value: impl Serialize + Display) -> Result<()> {
@@ -75,6 +143,14 @@ pub(crate) fn print_raw_line(value: impl Display) -> Result<()> {
     let out = shell.out();
     writeln!(out, "{value}")?;
     out.flush()?;
+    Ok(())
+}
+
+/// Prints each warning's message to stderr.
+pub(crate) fn print_warnings(warnings: &[JsonMessage]) -> Result<()> {
+    for warning in warnings {
+        sh_warn!("{}", warning.message)?;
+    }
     Ok(())
 }
 
@@ -121,8 +197,11 @@ pub mod create2;
 pub mod creation_code;
 #[cfg(any(feature = "base", feature = "optimism"))]
 pub mod da_estimate;
+pub mod erc1155;
 pub mod erc20;
+pub mod erc4337;
 pub mod erc4626;
+pub mod erc721;
 pub mod estimate;
 pub mod events;
 pub mod find_block;
@@ -131,6 +210,10 @@ pub mod keychain;
 pub mod logs;
 pub(crate) mod miner;
 pub mod mktx;
+pub mod multicall;
+pub(crate) mod permit;
+pub mod permit2;
+pub mod price_feed;
 pub mod receive_policy;
 pub mod rpc;
 pub mod run;
@@ -160,7 +243,20 @@ pub(crate) fn validate_tempo_network(config: &Config, requires_tempo: bool) -> R
     Ok(())
 }
 
+/// Validates that a `--hardfork` belongs to the network that executes it, which is only known once
+/// it was inferred from the endpoint. Local execution ignores a hardfork of another network.
+pub(crate) fn validate_hardfork_network(
+    hardfork: Option<FoundryHardfork>,
+    networks: NetworkConfigs,
+) -> Result<()> {
+    if let Some(hardfork) = hardfork {
+        networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?;
+    }
+    Ok(())
+}
+
 /// Resolves the RPC request family before typed transaction construction.
+#[cfg(any(test, feature = "base", feature = "optimism"))]
 pub(crate) async fn resolve_transaction_network(
     config: &Config,
     requires_tempo: bool,
@@ -192,12 +288,12 @@ pub(crate) async fn resolve_transaction_network_and_chain(
     Ok((chain.id().into(), Some(chain)))
 }
 
-pub(crate) fn disassemble(code: &[u8]) -> Result<String> {
+pub(crate) fn disassemble(code: &[u8]) -> String {
     let mut output = String::new();
     for (pc, inst) in InstIter::new(code).with_pc() {
-        writeln!(output, "{pc:08x}: {inst}")?;
+        let _ = writeln!(output, "{pc:08x}: {inst}");
     }
-    Ok(output)
+    output
 }
 
 /// Rejects blob options before Base's transaction builder can discard them.

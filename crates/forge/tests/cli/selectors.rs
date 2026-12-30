@@ -231,3 +231,64 @@ fn find_cache_preserves_explicit_outputs(prj: _, cmd: _) {
     assert!(prj.paths().artifacts.join("Counter.sol/Counter.json").is_file());
     assert!(fs::read_dir(prj.paths().artifacts.join("build-info")).unwrap().next().is_some());
 }
+
+const ANONYMOUS_EVENT_SOURCE: &str = r"
+contract Counter {
+    event Anon(uint256 indexed value) anonymous;
+    event Named(uint256 indexed value);
+}
+";
+
+#[forgetest]
+fn list_marks_anonymous_events(prj: _, cmd: _) {
+    prj.add_source("Counter.sol", ANONYMOUS_EVENT_SOURCE);
+
+    cmd.args(["selectors", "list", "--md"]).assert_success().stdout_eq(str![[r#"
+Counter
+
+| Type  | Signature               | Selector                                                           |
+|-------|-------------------------|--------------------------------------------------------------------|
+| Event | Anon(uint256) anonymous |                                                                    |
+| Event | Named(uint256)          | 0x777a0592353ae62153e2a1e2794c3996571e5dd9bfb633b5a0a4bdf8675e5c43 |
+
+"#]]);
+}
+
+#[forgetest]
+fn find_skips_anonymous_events(prj: _, cmd: _) {
+    prj.add_source("Counter.sol", ANONYMOUS_EVENT_SOURCE);
+
+    // An anonymous event never emits its signature hash as a topic.
+    let topic = alloy_primitives::keccak256("Anon(uint256)").to_string();
+    cmd.args(["selectors", "find", &topic]).assert_failure().stderr_eq(str![[r#"
+Searching for selector "0xe128bbe1fe4110a3ca2b1ef460259c503b6883f8717fd3c99cd60691e5666e8c" in the project...
+Error: Selector not found in the project.
+
+"#]]);
+}
+
+#[forgetest]
+fn collision_missing_file_names_path(cmd: _) {
+    cmd.args(["selectors", "collision", "src/Missing.sol:First", "Second"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
+}
+
+#[forgetest]
+fn collision_second_missing_file_names_path(cmd: _) {
+    cmd.args(["selectors", "collision", "First", "src/Missing.sol:Second"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
+}

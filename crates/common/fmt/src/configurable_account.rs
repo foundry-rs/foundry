@@ -169,6 +169,8 @@ impl UIfmt for ConfigurableAccountSignatureDetails {
                     SignatureType::P256 => "p256",
                     SignatureType::WebAuthn => "webAuthn",
                     SignatureType::ConfigurableAccount => "configurableAccount",
+                    SignatureType::SlhDsa128s => "slhDsa128",
+                    SignatureType::MlDsa65 => "mlDsa65",
                 };
                 match (approval.owner, approval.weight) {
                     (Some(owner), Some(weight)) => format!("{owner} ({ty}, weight {weight})"),

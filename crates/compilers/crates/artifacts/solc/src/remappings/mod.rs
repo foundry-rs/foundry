@@ -151,42 +151,33 @@ impl<'de> Deserialize<'de> for Remapping {
 // Remappings are printed as `prefix=target`
 impl fmt::Display for Remapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::new();
-        if let Some(context) = self.context.as_ref() {
-            #[cfg(target_os = "windows")]
-            {
-                // ensure we have `/` slashes on windows, keeping the trailing separator that
-                // marks the context as a directory prefix
-                s.push_str(&slash_prefix(context));
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                s.push_str(context);
-            }
-            s.push(':');
-        }
-        let name = if needs_trailing_slash(&self.name) {
-            format!("{}/", self.name)
-        } else {
-            self.name.clone()
-        };
-        s.push_str(&{
-            #[cfg(target_os = "windows")]
-            {
-                // ensure we have `/` slashes on windows
-                format!("{}={}", name, std::path::Path::new(&self.path).to_slash_lossy())
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                format!("{}={}", name, self.path)
-            }
-        });
-
-        if needs_trailing_slash(&s) {
-            s.push('/');
-        }
-        f.write_str(&s)
+        let slash = if needs_trailing_slash(&self.name) { "/" } else { "" };
+        fmt_remapping(
+            f,
+            self.context.as_deref(),
+            format_args!("{}{slash}", self.name),
+            Path::new(&self.path),
+        )
     }
+}
+
+fn fmt_remapping(
+    f: &mut fmt::Formatter<'_>,
+    context: Option<&str>,
+    name: impl fmt::Display,
+    path: &Path,
+) -> fmt::Result {
+    if let Some(context) = context {
+        #[cfg(target_os = "windows")]
+        let context = slash_prefix(context);
+        write!(f, "{context}:")?;
+    }
+    #[cfg(target_os = "windows")]
+    let path = path.to_slash_lossy();
+    #[cfg(not(target_os = "windows"))]
+    let path = path.to_string_lossy();
+    let slash = if needs_trailing_slash(&path) { "/" } else { "" };
+    write!(f, "{name}={path}{slash}")
 }
 
 impl Remapping {
@@ -268,36 +259,7 @@ impl RelativeRemapping {
 // Remappings are printed as `prefix=target`
 impl fmt::Display for RelativeRemapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::new();
-        if let Some(context) = self.context.as_ref() {
-            #[cfg(target_os = "windows")]
-            {
-                // ensure we have `/` slashes on windows, keeping the trailing separator that
-                // marks the context as a directory prefix
-                s.push_str(&slash_prefix(context));
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                s.push_str(context);
-            }
-            s.push(':');
-        }
-        s.push_str(&{
-            #[cfg(target_os = "windows")]
-            {
-                // ensure we have `/` slashes on windows
-                format!("{}={}", self.name, self.path.original().to_slash_lossy())
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                format!("{}={}", self.name, self.path.original().display())
-            }
-        });
-
-        if needs_trailing_slash(&s) {
-            s.push('/');
-        }
-        f.write_str(&s)
+        fmt_remapping(f, self.context.as_deref(), &self.name, self.path.original())
     }
 }
 

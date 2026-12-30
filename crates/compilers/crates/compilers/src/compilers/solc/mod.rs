@@ -31,7 +31,10 @@ pub use foundry_compilers_artifacts::SolcLanguage;
 
 mod command;
 mod compiler;
+mod cost;
 pub use compiler::{SOLC_EXTENSIONS, Solc};
+
+pub(crate) use compiler::write_standard_json;
 
 #[cfg(feature = "svm-solc")]
 mod solar_release;
@@ -89,10 +92,12 @@ impl Compiler for SolcCompiler {
         // Only solc is known to produce the same outputs for a split selection, and only svm
         // installs are known to be solc: other compilers, such as solx, report a solc version
         // and may already compile in parallel.
-        let parts = (jobs > 1 && input.compiler_name() == "Solc")
-            .then(|| input.input.split(jobs))
-            .flatten()
-            .filter(|_| solc.is_svm_installed());
+        let parts = (jobs > 1
+            && input.compiler_name() == "Solc"
+            && solc.is_svm_installed()
+            && !input.input.settings.output_selection.contains_ast())
+        .then(|| input.input.split(cost::compile_costs(&input.input), jobs))
+        .flatten();
         let solc_output = match parts {
             Some(mut parts) => {
                 trace!(parts = parts.len(), "compiling output selection in parts");
@@ -103,10 +108,30 @@ impl Compiler for SolcCompiler {
                     outputs.push(solc.compile(&part)?);
                     parts.push(part);
                 }
-                // solc reports some errors only for some output selections: in an import cycle
-                // it rejects a derived contract whose base is defined in a file that the part
-                // does not select (error 2449). The whole input is the source of truth for
-                // errors, so compile it once when any part fails.
+                // In an import cycle, a part can enter the cycle at another file than the whole
+                // input and fail with error 2449 on a derived contract that then precedes its
+                // base. Requesting every file of the whole input restores its order, so only
+                // such parts pay for analyzing it. Other errors compile the whole input anyway.
+                let out_of_order = |error: &Error| error.error_code == Some(2449);
+                if outputs.iter().flat_map(|output| &output.errors).any(out_of_order)
+                    && !outputs
+                        .iter()
+                        .flat_map(|output| &output.errors)
+                        .any(|error| error.is_error() && !out_of_order(error))
+                {
+                    trace!("a part entered an import cycle out of order, requesting every file");
+                    parts
+                        .par_iter_mut()
+                        .zip(&mut outputs)
+                        .filter(|(_, output)| output.errors.iter().any(out_of_order))
+                        .try_for_each(|(part, output)| {
+                            request_every_file(part, &input.input);
+                            *output = solc.compile(part)?;
+                            Ok::<_, SolcError>(())
+                        })?;
+                }
+                // The whole input is the source of truth for errors, so compile it once when
+                // any part fails.
                 if outputs.iter().any(|output| output.errors.iter().any(|error| error.is_error())) {
                     trace!("a part reported errors, compiling the whole input");
                     solc.compile(&input.input)?
@@ -139,11 +164,7 @@ impl Compiler for SolcCompiler {
                     .collect()
             }
 
-            Self::Specific(solc) => vec![CompilerVersion::Installed(Version::new(
-                solc.version.major,
-                solc.version.minor,
-                solc.version.patch,
-            ))],
+            Self::Specific(solc) => vec![CompilerVersion::Installed(solc.version_short())],
 
             #[cfg(feature = "svm-solc")]
             Self::AutoDetect => {
@@ -191,9 +212,7 @@ fn unlisted_part(
         .sources
         .keys()
         .map(|path| path.display().to_string())
-        .filter(|file| {
-            !parts.iter().any(|part| part.settings.output_selection.0.contains_key(file))
-        })
+        .filter(|file| !parts.iter().any(|part| selects_outputs(part, file)))
         .map(|file| (file, all.clone()))
         .collect::<BTreeMap<_, _>>();
     if selection.is_empty() {
@@ -204,11 +223,25 @@ fn unlisted_part(
     Some(part)
 }
 
+/// Makes `part` of a split input also request every file of the whole `input` without outputs,
+/// so that solc analyzes the sources in the same order as for the whole input.
+fn request_every_file(part: &mut SolcInput, input: &SolcInput) {
+    // `-` is not a contract name. Before 0.8.28, solc generates the code of every contract that a
+    // `*` contract key selects when any file requests code, even for an empty output list.
+    for file in input.settings.output_selection.0.keys() {
+        part.settings
+            .output_selection
+            .0
+            .entry(file.clone())
+            .or_insert_with(|| [("-".to_string(), vec![])].into());
+    }
+}
+
 /// Merges the outputs of the parts of one split input, see [`SolcInput::split`].
 ///
 /// Every part reports the same sources and the same analysis diagnostics again, so each source
-/// is kept once and repeated errors are dropped. Contracts come only from the part that selects
-/// their file, because old solc versions also report empty contracts for the other files.
+/// is kept once and repeated errors are dropped. Each contract comes only from the part that
+/// selects its outputs, because old solc versions also report empty contracts for the others.
 fn merge_parts(
     parts: &[SolcInput],
     outputs: Vec<foundry_compilers_artifacts::CompilerOutput>,
@@ -220,15 +253,25 @@ fn merge_parts(
         for (path, source) in output.sources {
             merged.sources.entry(path).or_insert(source);
         }
-        let selection = &part.settings.output_selection.0;
-        merged.contracts.extend(
-            output
-                .contracts
-                .into_iter()
-                .filter(|(path, _)| selection.contains_key(&path.display().to_string())),
-        );
+        for (path, mut contracts) in output.contracts {
+            let file = path.display().to_string();
+            contracts
+                .retain(|name, _| part.settings.output_selection.selects_contract(&file, name));
+            if !contracts.is_empty() {
+                merged.contracts.entry(path).or_default().extend(contracts);
+            }
+        }
     }
     merged
+}
+
+/// Returns whether the part of a split input selects outputs for the file.
+fn selects_outputs(part: &SolcInput, file: &str) -> bool {
+    part.settings
+        .output_selection
+        .0
+        .get(file)
+        .is_some_and(|selection| selection.values().any(|outputs| !outputs.is_empty()))
 }
 
 fn compiler_output(
@@ -512,6 +555,10 @@ impl CompilerSettings for SolcSettings {
         f(&mut self.settings.output_selection);
     }
 
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.settings.output_selection.is_subset_of(&other.settings.output_selection)
+    }
+
     fn can_use_cached(&self, other: &Self) -> bool {
         let Self {
             settings:
@@ -521,7 +568,7 @@ impl CompilerSettings for SolcSettings {
                     optimizer,
                     model_checker,
                     metadata,
-                    output_selection,
+                    output_selection: _,
                     evm_version,
                     via_ir,
                     via_ssa_cfg,
@@ -545,7 +592,7 @@ impl CompilerSettings for SolcSettings {
             && *debug == other.settings.debug
             && *solar == other.settings.solar
             && *libraries == other.settings.libraries
-            && output_selection.is_subset_of(&other.settings.output_selection)
+            && self.can_use_cached_outputs(other)
             && self.cli_settings.extra_args == other.cli_settings.extra_args
     }
 

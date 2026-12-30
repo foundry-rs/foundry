@@ -628,6 +628,8 @@ contract Vault {
         .assert_success()
         .get_output()
         .stdout_lossy();
+    // A `cast storage` without a build cache writes the one the next run reuses.
+    cmd.forge_fuse().arg("clean").assert_success();
     let clone_code = format!(
         "0x3d602d80600a3d3981f3363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
         hex::encode(sender.create(1))
@@ -660,7 +662,9 @@ Error: Provided proxy address has no deployed code and thus no storage layout
         .args(["storage", &clone, "--proxy", &implementation, "--rpc-url", &rpc, "--block", "3"])
         .assert_success()
         .stdout_eq(str![[r#"
-No files changed, compilation skipped
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
 
 ╭---------------+---------+------+--------+-------+---------------------------------------------------+--------------------------------------------------------------------+---------------------╮
 | Name          | Type    | Slot | Offset | Bytes | Value                                             | Hex Value                                                          | Contract            |

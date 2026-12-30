@@ -7,7 +7,7 @@ use clap::Parser;
 use eyre::{Context, Result};
 use forge_fmt::FormatterConfig;
 use foundry_cli::{
-    json::print_json_object,
+    json::print_json_success,
     opts::EtherscanOpts,
     utils::{LoadConfig, fetch_abi_from_etherscan},
 };
@@ -134,7 +134,7 @@ impl InterfaceArgs {
             fs::write(&loc, res)?;
             sh_status!("Saved interface at {}", loc.display())?;
         } else if shell::is_json() {
-            print_json_object(json_abis)?;
+            print_json_success(json_abis)?;
         } else {
             sh_print!("{source}")?;
         }

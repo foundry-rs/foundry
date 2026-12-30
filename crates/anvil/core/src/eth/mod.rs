@@ -22,17 +22,13 @@ use alloy_rpc_types::{
     },
 };
 use alloy_rpc_types_mev::EthCallBundle;
-use alloy_serde::WithOtherFields;
-use foundry_common::serde_helpers::{
-    deserialize_number, deserialize_number_opt, deserialize_number_seq, deserialize_u64_seq,
-    deserialize_u64_seq_opt,
-};
+use alloy_serde::{WithOtherFields, json_rpc, null_as_default};
+use foundry_common::serde_helpers::deserialize_u64_seq_opt;
 
 pub mod block;
 pub mod subscription;
 pub mod transaction;
 pub mod validity;
-pub mod wallet;
 
 pub mod serde_helpers;
 use self::serde_helpers::*;
@@ -92,6 +88,9 @@ pub enum EthRequest {
 
     #[serde(rename = "net_listening", with = "empty_params")]
     NetListening(()),
+
+    #[serde(rename = "net_peerCount", with = "empty_params")]
+    NetPeerCount(()),
 
     /// Returns the number of hashes per second with which the node is mining.
     #[serde(rename = "eth_hashrate", with = "empty_params")]
@@ -398,9 +397,9 @@ pub enum EthRequest {
 
     #[serde(rename = "eth_feeHistory")]
     EthFeeHistory(
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
         BlockNumber,
-        #[serde(default)] Vec<f64>,
+        #[serde(default, deserialize_with = "null_as_default")] Vec<f64>,
     ),
 
     #[serde(rename = "eth_syncing", with = "empty_params")]
@@ -435,14 +434,25 @@ pub enum EthRequest {
 
     /// geth's `debug_traceTransaction`  endpoint
     #[serde(rename = "debug_traceTransaction")]
-    DebugTraceTransaction(B256, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceTransaction(
+        B256,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// geth's `debug_traceCall`  endpoint
     #[serde(rename = "debug_traceCall")]
     DebugTraceCall(
         WithOtherFields<TransactionRequest>,
         #[serde(default)] Option<BlockId>,
-        #[serde(default)] GethDebugTracingCallOptions,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingCallOptions,
+    ),
+
+    /// `debug_traceCallMany` endpoint
+    #[serde(rename = "debug_traceCallMany")]
+    DebugTraceCallMany(
+        Vec<Bundle<WithOtherFields<TransactionRequest>>>,
+        #[serde(default)] Option<StateContext>,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingCallOptions,
     ),
 
     /// reth's `debug_codeByHash` endpoint
@@ -471,15 +481,24 @@ pub enum EthRequest {
 
     /// geth's `debug_traceBlock` endpoint.
     #[serde(rename = "debug_traceBlock")]
-    DebugTraceBlock(Bytes, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceBlock(
+        Bytes,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// geth's `debug_traceBlockByHash` endpoint
     #[serde(rename = "debug_traceBlockByHash")]
-    DebugTraceBlockByHash(B256, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceBlockByHash(
+        B256,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// geth's `debug_traceBlockByNumber` endpoint
     #[serde(rename = "debug_traceBlockByNumber")]
-    DebugTraceBlockByNumber(BlockNumber, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceBlockByNumber(
+        BlockNumber,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// Trace call endpoint for parity's `trace_call`.
     #[serde(rename = "trace_call")]
@@ -572,12 +591,12 @@ pub enum EthRequest {
     #[serde(rename = "anvil_mine", alias = "hardhat_mine")]
     Mine(
         /// Number of blocks to mine, if not set `1` block is mined
-        #[serde(default, deserialize_with = "deserialize_number_opt")]
+        #[serde(default, deserialize_with = "json_rpc::opt::deserialize")]
         Option<U256>,
         /// The time interval between each block in seconds, defaults to `1` seconds
         /// The interval is applied only to blocks mined in the given method invocation, not to
         /// blocks mined afterwards. Set this to `0` to instantly mine _all_ blocks
-        #[serde(default, deserialize_with = "deserialize_number_opt")]
+        #[serde(default, deserialize_with = "json_rpc::opt::deserialize")]
         Option<U256>,
     ),
 
@@ -590,7 +609,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setIntervalMining",
         alias = "evm_setIntervalMining",
-        deserialize_with = "deserialize_u64_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     SetIntervalMining(u64),
 
@@ -632,7 +651,7 @@ pub enum EthRequest {
         alias = "hardhat_setBalance",
         alias = "tenderly_setBalance"
     )]
-    SetBalance(Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    SetBalance(Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Increases the balance of an account.
     #[serde(
@@ -640,7 +659,7 @@ pub enum EthRequest {
         alias = "hardhat_addBalance",
         alias = "tenderly_addBalance"
     )]
-    AddBalance(Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    AddBalance(Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Modifies the ERC20 balance of an account.
     #[serde(
@@ -648,11 +667,11 @@ pub enum EthRequest {
         alias = "hardhat_dealERC20",
         alias = "anvil_setERC20Balance"
     )]
-    DealERC20(Address, Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    DealERC20(Address, Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Modifies the TIP-20 balance of an account.
     #[serde(rename = "anvil_dealTIP20")]
-    DealTIP20(Address, Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    DealTIP20(Address, Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Sets the ERC20 allowance for a spender
     #[serde(rename = "anvil_setERC20Allowance")]
@@ -660,7 +679,7 @@ pub enum EthRequest {
         Address,
         Address,
         Address,
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
     ),
 
     /// Sets the code of a contract
@@ -669,7 +688,7 @@ pub enum EthRequest {
 
     /// Sets the nonce of an address
     #[serde(rename = "anvil_setNonce", alias = "hardhat_setNonce", alias = "evm_setAccountNonce")]
-    SetNonce(Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    SetNonce(Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Writes a single slot of the account's storage
     #[serde(rename = "anvil_setStorageAt", alias = "hardhat_setStorageAt")]
@@ -699,7 +718,7 @@ pub enum EthRequest {
     SetNextBlockParentBeaconBlockRoot(B256),
 
     /// Sets the chain id
-    #[serde(rename = "anvil_setChainId", deserialize_with = "deserialize_u64_seq")]
+    #[serde(rename = "anvil_setChainId", deserialize_with = "json_rpc::seq::deserialize")]
     SetChainId(u64),
 
     /// Enable or disable logging
@@ -714,7 +733,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setMinGasPrice",
         alias = "hardhat_setMinGasPrice",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     SetMinGasPrice(U256),
 
@@ -722,7 +741,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setNextBlockBaseFeePerGas",
         alias = "hardhat_setNextBlockBaseFeePerGas",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     SetNextBlockBaseFeePerGas(U256),
 
@@ -732,7 +751,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setTime",
         alias = "evm_setTime",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmSetTime(U256),
 
@@ -767,7 +786,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_revert",
         alias = "evm_revert",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmRevert(U256),
 
@@ -775,7 +794,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_increaseTime",
         alias = "evm_increaseTime",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmIncreaseTime(U256),
 
@@ -783,7 +802,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setNextBlockTimestamp",
         alias = "evm_setNextBlockTimestamp",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmSetNextBlockTimeStamp(U256),
 
@@ -791,14 +810,17 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setBlockGasLimit",
         alias = "evm_setBlockGasLimit",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmSetBlockGasLimit(U256),
 
     /// Similar to `evm_increaseTime` but takes sets a block timestamp `interval`.
     ///
     /// The timestamp of the next block will be computed as `lastBlock_timestamp + interval`.
-    #[serde(rename = "anvil_setBlockTimestampInterval", deserialize_with = "deserialize_u64_seq")]
+    #[serde(
+        rename = "anvil_setBlockTimestampInterval",
+        deserialize_with = "json_rpc::seq::deserialize"
+    )]
     EvmSetBlockTimeStampInterval(u64),
 
     /// Removes a `anvil_setBlockTimestampInterval` if it exists
@@ -870,7 +892,10 @@ pub enum EthRequest {
     #[serde(rename = "ots_hasCode")]
     OtsHasCode(
         Address,
-        #[serde(deserialize_with = "lenient_block_number::lenient_block_number", default)]
+        #[serde(
+            deserialize_with = "lenient_block_number::lenient_block_number_or_default",
+            default
+        )]
         BlockNumber,
     ),
 
@@ -922,7 +947,7 @@ pub enum EthRequest {
     #[serde(rename = "ots_getTransactionBySenderAndNonce")]
     OtsGetTransactionBySenderAndNonce(
         Address,
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
     ),
 
     /// Returns the transaction by sender and nonce
@@ -930,7 +955,7 @@ pub enum EthRequest {
     #[serde(rename = "eth_getTransactionBySenderAndNonce")]
     EthGetTransactionBySenderAndNonce(
         Address,
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
     ),
 
     /// Otterscan's `ots_getTransactionBySenderAndNonce` endpoint
@@ -967,7 +992,7 @@ pub enum EthRequest {
         /// validator_token
         Address,
         /// amount
-        #[serde(deserialize_with = "deserialize_number")]
+        #[serde(deserialize_with = "json_rpc::deserialize")]
         U256,
     ),
 
@@ -1131,6 +1156,14 @@ mod tests {
         let s = r#"{"method": "net_listening", "params":[]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+    }
+
+    #[test]
+    fn test_net_peer_count() {
+        let s = r#"{"method": "net_peerCount", "params":[]}"#;
+        let value: serde_json::Value = serde_json::from_str(s).unwrap();
+        let req = serde_json::from_value::<EthRequest>(value).unwrap();
+        assert!(matches!(req, EthRequest::NetPeerCount(())));
     }
 
     #[test]
@@ -1405,11 +1438,44 @@ mod tests {
             EthRequest::Rollback(depth) => assert_eq!(depth, None),
             req => panic!("unexpected request: {req:?}"),
         }
+        // Like other u64 params, rollback rejects negative zero.
+        assert!(parse(r#"{"method": "anvil_rollback", "params": [-0]}"#).is_err());
 
         assert!(
             parse(r#"{"method": "anvil_setIntervalMining", "params": ["0x10000000000000000"]}"#)
                 .is_err()
         );
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": []}"#).is_err());
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": [1, 2]}"#).is_err());
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": null}"#).is_err());
+    }
+
+    #[test]
+    fn test_u256_params_accept_json_numbers_above_u64() {
+        let parse = |s: &str| {
+            let value: serde_json::Value = serde_json::from_str(s).unwrap();
+            serde_json::from_value::<EthRequest>(value)
+        };
+
+        // JSON integers above `u64::MAX` reach the deserializer as `u128` from a `Value`.
+        match parse(
+            r#"{"method": "anvil_setBalance", "params": ["0x00000000000000000000000000000000000000aa", 20000000000000000000]}"#,
+        )
+        .unwrap()
+        {
+            EthRequest::SetBalance(_, balance) => {
+                assert_eq!(balance, U256::from(20_000_000_000_000_000_000u128))
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
+        match parse(r#"{"method": "anvil_setMinGasPrice", "params": [20000000000000000000]}"#)
+            .unwrap()
+        {
+            EthRequest::SetMinGasPrice(price) => {
+                assert_eq!(price, U256::from(20_000_000_000_000_000_000u128))
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
     }
 
     #[test]
@@ -2083,6 +2149,15 @@ mod tests {
 true}]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+
+        let s = r#"{"method": "debug_traceTransaction", "params":
+["0x4a3b0fce2cb9707b0baa68640cf2fe858c8bb4121b2a8cb904ff369d38a560ff", null]}"#;
+        match serde_json::from_str::<EthRequest>(s).unwrap() {
+            EthRequest::DebugTraceTransaction(_, opts) => {
+                assert_eq!(opts, GethDebugTracingOptions::default())
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
     }
 
     #[test]
@@ -2172,6 +2247,14 @@ true}]}"#;
             EthRequest::DebugTraceCall(_, _, opts) => assert_eq!(opts.tx_index, Some(0)),
             _ => panic!("expected debug_traceCall"),
         }
+
+        let s = r#"{"method": "debug_traceCall", "params": [{"data":"0xcfae3217","from":"0xd84de507f3fada7df80908082d3239466db55a71","to":"0xcbe828fdc46e3b1c351ec90b1a5e7d9742c0398d"}, "latest", null]}"#;
+        match serde_json::from_str::<EthRequest>(s).unwrap() {
+            EthRequest::DebugTraceCall(_, Some(_), opts) => {
+                assert_eq!(opts, GethDebugTracingCallOptions::default())
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
     }
 
     #[test]
@@ -2238,6 +2321,59 @@ true}]}"#;
         let s = r#"{"method":"debug_traceBlock","params":["0xc0",{"tracer":"callTracer"}]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+
+        let requests = [
+            r#"{"method":"debug_traceBlock","params":["0xc0",null]}"#,
+            r#"{"method":"debug_traceBlockByHash","params":["0x4a3b0fce2cb9707b0baa68640cf2fe858c8bb4121b2a8cb904ff369d38a560ff",null]}"#,
+            r#"{"method":"debug_traceBlockByNumber","params":["latest",null]}"#,
+        ];
+        for request in requests {
+            match serde_json::from_str::<EthRequest>(request).unwrap() {
+                EthRequest::DebugTraceBlock(_, opts)
+                | EthRequest::DebugTraceBlockByHash(_, opts)
+                | EthRequest::DebugTraceBlockByNumber(_, opts) => {
+                    assert_eq!(opts, GethDebugTracingOptions::default())
+                }
+                req => panic!("unexpected request: {req:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_serde_null_optional_params() {
+        for params in [r#"["0x1","latest"]"#, r#"["0x1","latest",null]"#] {
+            let s = format!(r#"{{"method":"eth_feeHistory","params":{params}}}"#);
+            match serde_json::from_str::<EthRequest>(&s).unwrap() {
+                EthRequest::EthFeeHistory(_, BlockNumber::Latest, percentiles) => {
+                    assert!(percentiles.is_empty())
+                }
+                req => panic!("unexpected request: {req:?}"),
+            }
+        }
+
+        let address = r#""0x295a70b2de5e3953354a6a8344e616ed314d7251""#;
+        for (block, expected) in [
+            ("", BlockNumber::Latest),
+            (",null", BlockNumber::Latest),
+            (",1", BlockNumber::Number(1)),
+            (r#","0x2""#, BlockNumber::Number(2)),
+        ] {
+            let s = format!(r#"{{"method":"ots_hasCode","params":[{address}{block}]}}"#);
+            match serde_json::from_str::<EthRequest>(&s).unwrap() {
+                EthRequest::OtsHasCode(_, block) => assert_eq!(block, expected),
+                req => panic!("unexpected request: {req:?}"),
+            }
+        }
+
+        // A value of the wrong type is still an error.
+        for (method, params) in [
+            ("eth_feeHistory", r#""0x1","latest","x""#.to_string()),
+            ("ots_hasCode", format!(r#"{address},"x""#)),
+            ("debug_traceTransaction", format!(r#""{}","x""#, B256::ZERO)),
+        ] {
+            let s = format!(r#"{{"method":"{method}","params":[{params}]}}"#);
+            assert!(serde_json::from_str::<EthRequest>(&s).is_err(), "{s}");
+        }
     }
 
     #[test]

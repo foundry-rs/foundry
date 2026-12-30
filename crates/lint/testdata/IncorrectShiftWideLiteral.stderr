@@ -1,0 +1,24 @@
+warning[incorrect-shift]: the order of args in a shift operation is incorrect
+   ╭▸ ROOT/testdata/IncorrectShiftWideLiteral.sol:LL:CC
+   │
+LL │             result := shr(x, 8)
+   │                       ━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/incorrect-shift
+
+warning[incorrect-shift]: the order of args in a shift operation is incorrect
+   ╭▸ ROOT/testdata/IncorrectShiftWideLiteral.sol:LL:CC
+   │
+LL │             result := shl(x, 255)
+   │                       ━━━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/incorrect-shift
+
+warning[incorrect-shift]: the order of args in a shift operation is incorrect
+   ╭▸ ROOT/testdata/IncorrectShiftWideLiteral.sol:LL:CC
+   │
+LL │             result := shr(shr(x, 8), 0x8421084210842108cc6318c6db6d54be)
+   │                           ━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/incorrect-shift
+

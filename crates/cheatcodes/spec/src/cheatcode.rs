@@ -140,22 +140,6 @@ impl Group {
             | Self::Utilities => Some(Safety::Safe),
         }
     }
-
-    /// Returns this value as a string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Evm => "evm",
-            Self::Testing => "testing",
-            Self::Scripting => "scripting",
-            Self::Filesystem => "filesystem",
-            Self::Environment => "environment",
-            Self::String => "string",
-            Self::Json => "json",
-            Self::Toml => "toml",
-            Self::Crypto => "crypto",
-            Self::Utilities => "utilities",
-        }
-    }
 }
 
 // TODO: Find a better name for this
@@ -170,19 +154,4 @@ pub enum Safety {
     /// The cheatcode is safe to use in scripts.
     #[default]
     Safe,
-}
-
-impl Safety {
-    /// Returns this value as a string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Safe => "safe",
-            Self::Unsafe => "unsafe",
-        }
-    }
-
-    /// Returns whether this value is safe.
-    pub const fn is_safe(self) -> bool {
-        matches!(self, Self::Safe)
-    }
 }

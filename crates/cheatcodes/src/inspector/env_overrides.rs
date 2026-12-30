@@ -1,5 +1,6 @@
 //! Cheatcode overrides of the `BASEFEE`, `GASPRICE`, `BLOBHASH` and `CHAINID` opcode values.
 
+use super::snapshot_copy;
 use alloy_primitives::{B256, U256, map::HashMap};
 use foundry_evm_core::backend::LocalForkId;
 use std::mem;
@@ -73,6 +74,13 @@ impl EnvOverrides {
         let blob_hashes = self.blob_hashes.as_ref()?;
         Some(blob_hashes.get(index as usize).copied().unwrap_or_default())
     }
+
+    /// Clears the opcode state captured in `step` for `step_end`.
+    #[inline]
+    pub(super) const fn clear_pending(&mut self) {
+        self.pending_opcode = None;
+        self.pending_blobhash_index = None;
+    }
 }
 
 /// Per-fork environment overrides and their state-snapshot copies.
@@ -110,6 +118,12 @@ impl EnvOverrideState {
         self.by_fork.get(&fork_id)
     }
 
+    /// Returns the chain ID override for `fork_id`, if one is set.
+    #[inline]
+    pub fn chain_id(&self, fork_id: Option<LocalForkId>) -> Option<u64> {
+        self.get(fork_id)?.chain_id
+    }
+
     /// Returns the overrides entry for `fork_id` mutably, without inserting one.
     #[inline]
     pub(super) fn get_mut(&mut self, fork_id: Option<LocalForkId>) -> Option<&mut EnvOverrides> {
@@ -128,7 +142,7 @@ impl EnvOverrideState {
 
     /// Clears the base fee restored for isolation on `fork_id`, without inserting an entry.
     pub(crate) fn clear_implicit_basefee(&mut self, fork_id: Option<LocalForkId>) {
-        if let Some(overrides) = self.by_fork.get_mut(&fork_id) {
+        if let Some(overrides) = self.get_mut(fork_id) {
             overrides.implicit_basefee = None;
         }
         self.refresh_any_set();
@@ -143,12 +157,7 @@ impl EnvOverrideState {
     ///
     /// Does nothing if no copy was saved under `snapshot_id`.
     pub(crate) fn restore_snapshot(&mut self, snapshot_id: U256, delete: bool) {
-        let snapshot = if delete {
-            self.snapshots.remove(&snapshot_id)
-        } else {
-            self.snapshots.get(&snapshot_id).cloned()
-        };
-        if let Some(snapshot) = snapshot {
+        if let Some(snapshot) = snapshot_copy(&mut self.snapshots, snapshot_id, delete) {
             self.by_fork = snapshot;
             self.refresh_any_set();
         }
@@ -171,16 +180,15 @@ impl EnvOverrideState {
         gas_price: &mut Option<u128>,
         blob_hashes: &mut Option<Vec<B256>>,
     ) {
-        let overrides = self.by_fork.entry(fork_id).or_default();
-        mem::swap(&mut overrides.gas_price, gas_price);
-        mem::swap(&mut overrides.blob_hashes, blob_hashes);
-        self.refresh_any_set();
+        self.update(fork_id, |overrides| {
+            mem::swap(&mut overrides.gas_price, gas_price);
+            mem::swap(&mut overrides.blob_hashes, blob_hashes);
+        });
     }
 
     /// Swaps a fork's current overrides without changing other forks or snapshot copies.
     pub fn swap(&mut self, fork_id: Option<LocalForkId>, overrides: &mut EnvOverrides) {
-        mem::swap(self.by_fork.entry(fork_id).or_default(), overrides);
-        self.refresh_any_set();
+        self.update(fork_id, |current| mem::swap(current, overrides));
     }
 }
 

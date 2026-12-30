@@ -26,9 +26,10 @@ use solar::{
 use solar_lint::{LintRegistry, LintRunContext, LintRunError, LintSource, LintSuite, run_lints};
 use std::{
     collections::{HashMap, hash_map::Entry},
+    io::Write,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
 };
 use thiserror::Error;
 
@@ -66,7 +67,7 @@ static DEFAULT_LINT_SPECIFIC_CONFIG: LazyLock<LintSpecificConfig> =
 
 /// IDs of the lints that also run on files under the configured test and script directories.
 pub const TEST_AND_SCRIPT_LINTS: &[&str] =
-    &["unsafe-cheatcode", "environment-read-across-mutation"];
+    &["unsafe-cheatcode", "environment-read-across-mutation", "nested-call-after-expect-revert"];
 
 struct OwnedLintPolicy {
     inline: Option<Arc<InlineConfig<Vec<String>>>>,
@@ -199,6 +200,7 @@ pub struct SolidityLinter<'a> {
     with_json_emitter: bool,
     json_emitter_stdout: bool,
     report_unused_suppressions: bool,
+    capture: Option<LintCapture>,
     // lint-specific configuration
     lint_specific: &'a LintSpecificConfig,
 }
@@ -214,6 +216,7 @@ impl<'a> SolidityLinter<'a> {
             with_json_emitter: false,
             json_emitter_stdout: false,
             report_unused_suppressions: false,
+            capture: None,
             lint_specific: &DEFAULT_LINT_SPECIFIC_CONFIG,
         }
     }
@@ -255,6 +258,12 @@ impl<'a> SolidityLinter<'a> {
 
     pub const fn with_lint_specific(mut self, lint_specific: &'a LintSpecificConfig) -> Self {
         self.lint_specific = lint_specific;
+        self
+    }
+
+    /// Copies the diagnostics the linter writes into `capture`.
+    pub fn with_capture(mut self, capture: Option<LintCapture>) -> Self {
+        self.capture = capture;
         self
     }
 
@@ -307,10 +316,16 @@ impl<'a> Linter for SolidityLinter<'a> {
             } else {
                 Box::new(std::io::BufWriter::new(std::io::stderr()))
             };
+            let writer = match &self.capture {
+                Some(capture) => Box::new(capture.tee(writer)),
+                None => writer,
+            };
             let json_emitter = JsonEmitter::new(writer, sm, ColorChoice::Never)
                 .rustc_like(true)
                 .ui_testing(ui_testing);
             Box::new(json_emitter)
+        } else if let Some(capture) = &self.capture {
+            Box::new(capture.human_emitter().source_map(Some(sm)))
         } else {
             Box::new(HumanEmitter::stderr(Default::default()).source_map(Some(sm)))
         });
@@ -355,23 +370,12 @@ impl<'a> Linter for SolidityLinter<'a> {
                     // Issue a warning rather than panicking when some input files use old
                     // Solidity versions that Solar does not support.
                     _ = sh_warn!("AST source not found for {}", path.display());
+                    if let Some(capture) = &self.capture {
+                        capture.mark_incomplete();
+                    }
                     continue;
                 };
-                // A file gets the test or script policy when a directory it is named under
-                // resolves into the test or script directory, including through symlinks. A file
-                // alias keeps the policy of the directory that holds it.
-                let named = normalize_solidity_import_path(&self.path_config.root, &path)
-                    .unwrap_or_else(|_| path.clone());
-                let policy_path = named
-                    .ancestors()
-                    .skip(1)
-                    .find_map(|dir| {
-                        let canonical = canonicalize_path(dir).ok()?;
-                        let rest = named.strip_prefix(dir).ok()?;
-                        self.path_config.is_test_or_script(&canonical).then(|| canonical.join(rest))
-                    })
-                    .unwrap_or(named);
-                let active = suite.active_lints(Some(&policy_path));
+                let active = suite.active_lints(Some(&lint_policy_path(&self.path_config, &path)));
                 // Inputs that resolve to the same source share one target with their combined
                 // lints.
                 match seen_sources.entry(source.file.start_pos) {
@@ -510,6 +514,73 @@ pub enum SolLintError {
 #[error("{0}")]
 pub struct DeniedLintDiagnostics(String);
 
+impl DeniedLintDiagnostics {
+    /// Creates the error with the denial summary of a previous run.
+    pub const fn new(summary: String) -> Self {
+        Self(summary)
+    }
+}
+
+/// Records the bytes a linter writes to its diagnostic destination, so that a later run with the
+/// same inputs can replay them instead of linting again.
+#[derive(Clone, Debug, Default)]
+pub struct LintCapture(Arc<Mutex<CaptureState>>);
+
+#[derive(Debug, Default)]
+struct CaptureState {
+    output: Vec<u8>,
+    /// Set when some output bypassed the diagnostic emitter, so the capture cannot be replayed.
+    incomplete: bool,
+}
+
+impl LintCapture {
+    /// Returns a writer that forwards to `inner` and records what it writes.
+    fn tee<W: Write + Send + 'static>(&self, inner: W) -> impl Write + Send + 'static {
+        TeeWriter { inner, capture: self.clone() }
+    }
+
+    /// Returns the color choice human output to stderr resolves to.
+    pub fn stderr_color() -> ColorChoice {
+        anstream::AutoStream::choice(&std::io::stderr())
+    }
+
+    /// Returns a human emitter for stderr that records what it writes.
+    pub fn human_emitter(&self) -> HumanEmitter {
+        HumanEmitter::new(
+            self.tee(std::io::BufWriter::new(std::io::stderr())),
+            Self::stderr_color(),
+        )
+    }
+
+    /// Marks the capture as unusable for replay.
+    fn mark_incomplete(&self) {
+        self.0.lock().unwrap().incomplete = true;
+    }
+
+    /// Returns the recorded output, or `None` if some output was not recorded.
+    pub fn output(&self) -> Option<Vec<u8>> {
+        let state = self.0.lock().unwrap();
+        (!state.incomplete).then(|| state.output.clone())
+    }
+}
+
+struct TeeWriter<W> {
+    inner: W,
+    capture: LintCapture,
+}
+
+impl<W: Write> Write for TeeWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.capture.0.lock().unwrap().output.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct SolLint {
     id: &'static str,
@@ -548,6 +619,25 @@ impl FromStr for SolLint {
             .copied()
             .ok_or_else(|| SolLintError::InvalidId(value.to_string()))
     }
+}
+
+/// Returns the path that decides whether the test or script rules apply to the input `path`.
+///
+/// A file gets the test or script policy when a directory it is named under resolves into the test
+/// or script directory, including through symlinks. A file alias keeps the policy of the directory
+/// that holds it.
+pub fn lint_policy_path(path_config: &ProjectPathsConfig, path: &Path) -> PathBuf {
+    let path = path_config.root.join(path);
+    let named = normalize_solidity_import_path(&path_config.root, &path).unwrap_or(path);
+    named
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| {
+            let canonical = canonicalize_path(dir).ok()?;
+            let rest = named.strip_prefix(dir).ok()?;
+            path_config.is_test_or_script(&canonical).then(|| canonical.join(rest))
+        })
+        .unwrap_or(named)
 }
 
 #[cfg(test)]

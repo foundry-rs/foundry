@@ -5,9 +5,8 @@ use alloy_primitives::{
     B256, Bytes, U256, keccak256,
     map::{AddressMap, B256Map, HashSet, U256Map},
 };
-use alloy_rlp::Encodable;
 use alloy_trie::{
-    EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieMask,
+    EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieAccount, TrieMask,
     nodes::{BranchNodeRef, ExtensionNodeRef, LeafNodeRef, RlpNode},
 };
 use evm2::evm::BlockStateAccumulator;
@@ -27,25 +26,69 @@ pub struct StateRootCache {
     rlp_buf: Vec<u8>,
 }
 
+/// An account or storage slots changed since a cached state was last brought up to date.
 #[derive(Debug, Default)]
-struct DirtyAccount {
-    storage: HashSet<U256>,
-    reset_storage: bool,
+pub(crate) struct DirtyAccount {
+    pub(crate) storage: HashSet<U256>,
+    pub(crate) reset_storage: bool,
+}
+
+/// Marks the accounts and storage slots that `changes` will commit to the database.
+pub(crate) fn record_dirty_changes(
+    dirty: &mut AddressMap<DirtyAccount>,
+    changes: &BlockStateAccumulator,
+) {
+    for (address, delta) in changes.accounts() {
+        let account = dirty.entry(address).or_default();
+        account.reset_storage |= delta.original.is_none() || delta.current.is_none();
+    }
+    for address in changes.storage_wipes() {
+        dirty.entry(address).or_default().reset_storage = true;
+    }
+    for (key, _) in changes.storage() {
+        dirty.entry(key.address()).or_default().storage.insert(key.key());
+    }
+}
+
+/// Marks the accounts and storage slots of `accounts` that differ from `previous`.
+pub(crate) fn record_dirty_diff(
+    dirty: &mut AddressMap<DirtyAccount>,
+    accounts: &AddressMap<DbAccount>,
+    previous: &AddressMap<DbAccount>,
+) {
+    // Removed accounts can return before the caches are used again, without their old storage.
+    for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
+        dirty.entry(*address).or_default().reset_storage = true;
+    }
+    for (address, account) in accounts {
+        // New and recreated accounts have no storage left to update.
+        let Some(previous) = previous.get(address).filter(|previous| {
+            previous.account_state != AccountState::NotExisting
+                || account.account_state == AccountState::NotExisting
+        }) else {
+            dirty.entry(*address).or_default().reset_storage = true;
+            continue;
+        };
+        if previous.account_state != account.account_state || previous.info != account.info {
+            dirty.entry(*address).or_default();
+        }
+        for (slot, value) in &account.storage {
+            if previous.storage.get(slot) != Some(value) {
+                dirty.entry(*address).or_default().storage.insert(*slot);
+            }
+        }
+        for slot in previous.storage.keys() {
+            if !account.storage.contains_key(slot) {
+                dirty.entry(*address).or_default().storage.insert(*slot);
+            }
+        }
+    }
 }
 
 impl StateRootCache {
     /// Records changes that will be committed to the database.
     pub fn record_changes(&mut self, changes: &BlockStateAccumulator) {
-        for (address, delta) in changes.accounts() {
-            let dirty = self.dirty.entry(address).or_default();
-            dirty.reset_storage |= delta.original.is_none() || delta.current.is_none();
-        }
-        for address in changes.storage_wipes() {
-            self.dirty.entry(address).or_default().reset_storage = true;
-        }
-        for (key, _) in changes.storage() {
-            self.dirty.entry(key.address()).or_default().storage.insert(key.key());
-        }
+        record_dirty_changes(&mut self.dirty, changes);
     }
 
     /// Records an account-info change or a database load caused by `basic`.
@@ -105,34 +148,7 @@ impl StateRootCache {
         accounts: &AddressMap<DbAccount>,
         previous: &AddressMap<DbAccount>,
     ) {
-        for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
-            self.record_account(*address);
-        }
-        for (address, account) in accounts {
-            // New and recreated accounts have no storage trie left to update.
-            let Some(previous) = previous
-                .get(address)
-                .filter(|previous| previous.account_state != AccountState::NotExisting)
-            else {
-                if account.account_state != AccountState::NotExisting {
-                    self.dirty.entry(*address).or_default().reset_storage = true;
-                }
-                continue;
-            };
-            if previous.account_state != account.account_state || previous.info != account.info {
-                self.record_account(*address);
-            }
-            for (slot, value) in &account.storage {
-                if previous.storage.get(slot) != Some(value) {
-                    self.record_storage(*address, *slot);
-                }
-            }
-            for slot in previous.storage.keys() {
-                if !account.storage.contains_key(slot) {
-                    self.record_storage(*address, *slot);
-                }
-            }
-        }
+        record_dirty_diff(&mut self.dirty, accounts, previous);
     }
 
     /// Invalidates the trie after wholesale database replacement or clearing.
@@ -560,12 +576,7 @@ pub fn trie_account_rlp(info: &AccountInfo, storage: &U256Map<U256>) -> Vec<u8> 
 
 /// Returns the RLP for this account with an already computed storage root.
 fn trie_account_rlp_with_storage_root(info: &AccountInfo, storage_root: B256) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let list: [&dyn Encodable; 4] = [&info.nonce, &info.balance, &storage_root, &info.code_hash];
-
-    alloy_rlp::encode_list::<_, dyn Encodable>(&list, &mut out);
-
-    out
+    alloy_rlp::encode(TrieAccount::new(info.nonce, info.balance, storage_root, info.code_hash))
 }
 
 #[cfg(test)]

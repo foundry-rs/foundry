@@ -1008,7 +1008,7 @@ mod tests {
         assert!(api.backend.list_state_snapshots().is_empty());
         assert!(!api.evm_revert(stale).await.unwrap());
         let fresh = api.evm_snapshot().await.unwrap();
-        assert_eq!(fresh, stale);
+        assert_ne!(fresh, stale);
         assert!(consensus(&api).latest().is_none());
         assert_eq!(consensus(&api).identity(), initial);
         api.mine_one().await.unwrap();
@@ -1139,7 +1139,7 @@ mod tests {
         assert!(api.backend.list_state_snapshots().is_empty());
         assert!(!api.evm_revert(stale).await.unwrap());
         let fresh = api.evm_snapshot().await.unwrap();
-        assert_eq!(fresh, stale);
+        assert_ne!(fresh, stale);
         assert!(consensus(&api).latest().is_none());
         assert_eq!(consensus(&api).identity().from_epoch, 1);
         api.mine_one().await.unwrap();

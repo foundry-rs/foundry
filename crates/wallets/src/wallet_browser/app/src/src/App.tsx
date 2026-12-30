@@ -1,7 +1,5 @@
 import "./styles/App.css";
 
-import { Provider } from "accounts";
-import { KeyAuthorization } from "ox/tempo";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type Address, type Chain, createWalletClient, custom, type Hex } from "viem";
 import { waitForTransactionReceipt } from "viem/actions";
@@ -24,11 +22,8 @@ import type {
   EIP6963AnnounceProviderEvent,
   EIP6963ProviderInfo,
   HistoryEntry,
-  KeyAuthorization as KeyAuthorizationDto,
-  KeyAuthorizationHistoryEntry,
   PendingAny,
   PendingChainSwitch,
-  PendingKeyAuthorization,
   PendingSigning,
   SessionInfo,
   SignHistoryEntry,
@@ -41,12 +36,6 @@ const CHAIN_SWITCH_EVENT_GRACE_MS = 5000;
 const USER_REJECTION_SIGNAL = "__foundry_user_rejected__";
 
 export function App() {
-  useEffect(() => {
-    if (!window.__ACCOUNTS_PROVIDER__) {
-      window.__ACCOUNTS_PROVIDER__ = Provider.create();
-    }
-  }, []);
-
   const [providers, setProviders] = useState<{ info: EIP6963ProviderInfo; provider: EIP1193 }[]>(
     [],
   );
@@ -66,12 +55,10 @@ export function App() {
     error?: string;
   } | null>(null);
   const [pendingSigning, setPendingSigning] = useState<PendingSigning | null>(null);
-  const [pendingKeyAuthorization, setPendingKeyAuthorization] =
-    useState<PendingKeyAuthorization | null>(null);
   const [isSending, setIsSending] = useState<boolean>(false);
 
-  // In-session history of every signed transaction, message, and key
-  // authorization. Flushed on page reload.
+  // In-session history of every signed transaction and message. Flushed on
+  // page reload.
   const [history, setHistory] = useState<HistoryEntry[]>([]);
 
   // Tracks whether the BrowserSigner server is still alive.
@@ -155,7 +142,6 @@ export function App() {
     setPendingChainSwitch(null);
     setSwitchStatus(null);
     setPendingSigning(null);
-    setPendingKeyAuthorization(null);
     setAccount(undefined);
     setChainId(undefined);
     setChain(undefined);
@@ -374,87 +360,8 @@ export function App() {
     }
   };
 
-  // Sign the current pending Tempo `KeyAuthorization`. Drives
-  // `wallet_authorizeAccessKey` on the connected wallet, then RLP-encodes
-  // the returned `keyAuthorization` so the Foundry server can decode it as
-  // a `SignedKeyAuthorization`.
-  const signCurrentKeyAuthorization = async () => {
-    if (!selected || !pendingKeyAuthorization || !sessionAlive || isSending) return;
-    setIsSending(true);
-
-    const { id, keyAuthorization: auth, rootAccount } = pendingKeyAuthorization;
-
-    const placeholder: KeyAuthorizationHistoryEntry = {
-      kind: "key-authorization",
-      id,
-      ts: Date.now(),
-      keyAuthorization: auth,
-      rootAccount,
-      status: "pending",
-    };
-    upsertHistory(placeholder);
-
-    try {
-      // Connected wallet must be the root account.
-      if (account && account.toLowerCase() !== rootAccount.toLowerCase()) {
-        throw new Error(
-          `Connected wallet ${account} does not match requested root account ${rootAccount}`,
-        );
-      }
-
-      const params = keyAuthorizationToWalletParams(auth);
-
-      type WalletKeyAuthorizationRpc = Parameters<typeof KeyAuthorization.fromRpc>[0];
-      const resp = (await selected.provider.request({
-        method: "wallet_authorizeAccessKey",
-        params: [params],
-      })) as { keyAuthorization: WalletKeyAuthorizationRpc; rootAddress: `0x${string}` };
-
-      // Convert the wallet's RPC-form keyAuthorization back to the canonical
-      // RLP encoding expected by Foundry's BrowserKeyAuthorizationRequest handler.
-      const decoded = KeyAuthorization.fromRpc(resp.keyAuthorization);
-
-      // Verify the returned root address matches what the server requested.
-      if (resp.rootAddress.toLowerCase() !== rootAccount.toLowerCase()) {
-        throw new Error(`Wallet authorized with root ${resp.rootAddress}, expected ${rootAccount}`);
-      }
-
-      // Verify the wallet signed the same payload the server queued.
-      const actualDigest = KeyAuthorization.hash(decoded);
-      if (actualDigest.toLowerCase() !== pendingKeyAuthorization.digest.toLowerCase()) {
-        throw new Error(
-          `KeyAuthorization digest mismatch: expected ${pendingKeyAuthorization.digest}, got ${actualDigest}`,
-        );
-      }
-
-      const signedHex = KeyAuthorization.serialize(decoded) as Hex;
-
-      const result = await api<ApiOk<null> | ApiErr>("/api/key-authorization/response", "POST", {
-        id,
-        signedHex,
-        error: null,
-      });
-
-      if (isOk(result)) {
-        updateHistory(id, "key-authorization", { status: "authorized", signedHex });
-      }
-    } catch (e: unknown) {
-      const msg = errMessage(e);
-      console.error("key authorization failed:", msg);
-
-      try {
-        await api("/api/key-authorization/response", "POST", { id, signedHex: null, error: msg });
-      } catch {}
-
-      updateHistory(id, "key-authorization", { status: "failed", error: msg });
-    } finally {
-      setPendingKeyAuthorization(null);
-      setIsSending(false);
-    }
-  };
-
-  // Reject the currently pending transaction, signing, or key-authorization
-  // request without touching the wallet. Keeps the session alive.
+  // Reject the currently pending transaction or signing request without
+  // touching the wallet. Keeps the session alive.
   const rejectCurrent = useCallback(async () => {
     if (isSending) return;
     if (pendingTx) {
@@ -494,30 +401,8 @@ export function App() {
         error: reason,
       });
       setPendingSigning(null);
-      return;
     }
-    if (pendingKeyAuthorization) {
-      const { id, keyAuthorization, rootAccount } = pendingKeyAuthorization;
-      const reason = "Rejected by user";
-      try {
-        await api("/api/key-authorization/response", "POST", {
-          id,
-          signedHex: null,
-          error: reason,
-        });
-      } catch {}
-      upsertHistory({
-        kind: "key-authorization",
-        id,
-        ts: Date.now(),
-        keyAuthorization,
-        rootAccount,
-        status: "failed",
-        error: reason,
-      });
-      setPendingKeyAuthorization(null);
-    }
-  }, [isSending, pendingTx, pendingSigning, pendingKeyAuthorization, upsertHistory]);
+  }, [isSending, pendingTx, pendingSigning, upsertHistory]);
 
   // --- effects ---------------------------------------------------------------
 
@@ -616,19 +501,11 @@ export function App() {
   }, [pendingChainSwitch, isSending, switchCurrentChain]);
 
   // Combined poller: while the session is alive, we are confirmed, and there
-  // is no in-flight request, look for the next transaction, signing, or
-  // key-authorization request. Polling re-arms automatically as soon as the
+  // is no in-flight request, look for the next transaction or signing
+  // request. Polling re-arms automatically as soon as the
   // pending state is cleared by the completion handlers.
   useEffect(() => {
-    if (
-      !confirmed ||
-      pendingTx ||
-      pendingChainSwitch ||
-      pendingSigning ||
-      pendingKeyAuthorization ||
-      !sessionAlive
-    )
-      return;
+    if (!confirmed || pendingTx || pendingChainSwitch || pendingSigning || !sessionAlive) return;
 
     let active = true;
     const id = window.setInterval(async () => {
@@ -657,16 +534,6 @@ export function App() {
         const sig = await api<ApiOk<PendingSigning> | ApiErr>("/api/signing/request");
         if (isOk(sig)) {
           if (active) setPendingSigning(sig.data);
-          return;
-        }
-      } catch {}
-
-      try {
-        const auth = await api<ApiOk<PendingKeyAuthorization> | ApiErr>(
-          "/api/key-authorization/request",
-        );
-        if (isOk(auth)) {
-          if (active) setPendingKeyAuthorization(auth.data);
         }
       } catch {}
     }, POLL_REQUEST_INTERVAL_MS);
@@ -675,14 +542,7 @@ export function App() {
       active = false;
       window.clearInterval(id);
     };
-  }, [
-    confirmed,
-    pendingTx,
-    pendingChainSwitch,
-    pendingSigning,
-    pendingKeyAuthorization,
-    sessionAlive,
-  ]);
+  }, [confirmed, pendingTx, pendingChainSwitch, pendingSigning, sessionAlive]);
 
   // Session liveness poller: detect when the BrowserSigner server is gone
   // (script finished, server stopped) so we can stop spamming the request
@@ -881,49 +741,15 @@ rpc:     ${chain?.rpcUrls?.default?.http?.[0] ?? chain?.rpcUrls?.public?.http?.[
         {selected &&
           account &&
           confirmed &&
-          sessionAlive &&
-          !pendingTx &&
-          !pendingSigning &&
-          pendingKeyAuthorization && (
-            <>
-              <div className="section-title">Authorize Access Key</div>
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={signCurrentKeyAuthorization}
-                  disabled={isSending || !sessionAlive}
-                >
-                  Authorize
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => void rejectCurrent()}
-                  disabled={isSending || !sessionAlive}
-                >
-                  Reject
-                </button>
-              </div>
-              <div className="box">
-                <pre>{summarizeKeyAuthorization(pendingKeyAuthorization)}</pre>
-              </div>
-            </>
-          )}
-
-        {selected &&
-          account &&
-          confirmed &&
           !pendingTx &&
           !pendingChainSwitch &&
           !pendingSigning &&
-          !pendingKeyAuthorization &&
           history.length === 0 &&
           sessionAlive && (
             <>
               <div className="section-title">Waiting</div>
               <div className="box">
-                <pre>No pending transaction, signing, or key authorization request</pre>
+                <pre>No pending transaction or signing request</pre>
               </div>
             </>
           )}
@@ -1003,78 +829,35 @@ function HistoryCard({ entry }: { entry: HistoryEntry }) {
     );
   }
 
-  if (entry.kind === "sign") {
-    const summary =
-      entry.status === "signed"
-        ? `signed ${shortHash(entry.signature)}`
-        : entry.status === "failed"
-          ? `failed ${(entry.error ?? "").split("\n")[0]}`
-          : "pending";
-    return (
-      <div className={`history-entry sign status-${entry.status}${open ? " open" : ""}`}>
-        <button
-          type="button"
-          className="history-summary"
-          onClick={() => setOpen((o) => !o)}
-          aria-expanded={open}
-        >
-          <span className="history-kind">sig</span>
-          <span className="history-status">{summary}</span>
-          <Chevron />
-        </button>
-        {open && (
-          <div className="history-details">
-            <div className="section-subtitle">Type</div>
-            <pre className="box">{entry.signType}</pre>
-            <div className="section-subtitle">Request</div>
-            <pre className="box">{renderMaybeParsedJSON(entry.request)}</pre>
-            {entry.signature && (
-              <>
-                <div className="section-subtitle">Signature</div>
-                <pre className="box">{entry.signature}</pre>
-              </>
-            )}
-            {entry.error && (
-              <>
-                <div className="section-subtitle">Error</div>
-                <pre className="box error">{entry.error}</pre>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  // entry.kind === "key-authorization"
+  // entry.kind === "sign"
   const summary =
-    entry.status === "authorized"
-      ? `authorized ${shortHash(entry.signedHex)}`
+    entry.status === "signed"
+      ? `signed ${shortHash(entry.signature)}`
       : entry.status === "failed"
         ? `failed ${(entry.error ?? "").split("\n")[0]}`
         : "pending";
   return (
-    <div className={`history-entry key-authorization status-${entry.status}${open ? " open" : ""}`}>
+    <div className={`history-entry sign status-${entry.status}${open ? " open" : ""}`}>
       <button
         type="button"
         className="history-summary"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
       >
-        <span className="history-kind">key</span>
+        <span className="history-kind">sig</span>
         <span className="history-status">{summary}</span>
         <Chevron />
       </button>
       {open && (
         <div className="history-details">
-          <div className="section-subtitle">Key ID</div>
-          <pre className="box">{entry.keyAuthorization.keyId}</pre>
-          <div className="section-subtitle">Root Account</div>
-          <pre className="box">{entry.rootAccount}</pre>
-          {entry.signedHex && (
+          <div className="section-subtitle">Type</div>
+          <pre className="box">{entry.signType}</pre>
+          <div className="section-subtitle">Request</div>
+          <pre className="box">{renderMaybeParsedJSON(entry.request)}</pre>
+          {entry.signature && (
             <>
-              <div className="section-subtitle">Signed Authorization</div>
-              <pre className="box">{entry.signedHex}</pre>
+              <div className="section-subtitle">Signature</div>
+              <pre className="box">{entry.signature}</pre>
             </>
           )}
           {entry.error && (
@@ -1112,18 +895,6 @@ function Chevron() {
 
 // --- utilities --------------------------------------------------------------
 
-function parseTempoChainId(chainId: `0x${string}`): bigint {
-  return chainId === "0x" ? 0n : BigInt(chainId);
-}
-
-function hexToSafeNumber(hex: `0x${string}`): number {
-  const n = BigInt(hex);
-  if (n > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error(`Value ${n} exceeds Number.MAX_SAFE_INTEGER`);
-  }
-  return Number(n);
-}
-
 function shortHash(h?: string): string {
   if (!h) return "";
   return h.length > 18 ? `${h.slice(0, 10)}…${h.slice(-8)}` : h;
@@ -1136,97 +907,4 @@ function errMessage(e: unknown): string {
     typeof (e as { message?: unknown }).message === "string"
     ? (e as { message: string }).message
     : String(e);
-}
-
-// Convert a Tempo `KeyAuthorization` (as emitted by Foundry's
-// `BrowserKeyAuthorizationRequest`) into the parameter shape required by the
-// `wallet_authorizeAccessKey` RPC method (see `accounts/dist/core/zod/rpc`).
-function keyAuthorizationToWalletParams(auth: KeyAuthorizationDto): Record<string, unknown> {
-  const expiry =
-    auth.expiry == null || auth.expiry === "0x" || auth.expiry === "0x0"
-      ? 0
-      : hexToSafeNumber(auth.expiry as `0x${string}`);
-
-  const limits = auth.limits?.map((l) => ({
-    token: l.token,
-    limit: BigInt(l.limit),
-    ...(l.period ? { period: hexToSafeNumber(l.period as `0x${string}`) } : {}),
-  }));
-
-  // Flatten Tempo's nested `allowedCalls` into the SDK's flat `scopes`:
-  //   - CallScope without selectorRules -> `{ address: target }` (any selector)
-  //   - CallScope with selectorRules    -> one scope per rule
-  const scopes = (auth.allowedCalls ?? []).flatMap((cs) => {
-    if (!cs.selectorRules || cs.selectorRules.length === 0) {
-      return [{ address: cs.target }];
-    }
-    return cs.selectorRules.map((r) => ({
-      address: cs.target,
-      selector: r.selector,
-      ...(r.recipients && r.recipients.length > 0 ? { recipients: r.recipients } : {}),
-    }));
-  });
-
-  return {
-    address: auth.keyId,
-    chainId: parseTempoChainId(auth.chainId),
-    expiry,
-    keyType: auth.keyType,
-    ...(auth.limits != null ? { limits } : {}),
-    ...(auth.allowedCalls ? { scopes } : {}),
-  };
-}
-
-// Render a human-readable summary of a pending Tempo `KeyAuthorization`
-// for the approval card.
-function summarizeKeyAuthorization(req: PendingKeyAuthorization): string {
-  const { keyAuthorization: auth, rootAccount, digest } = req;
-  const lines: string[] = [];
-  lines.push(`Authorize key: ${auth.keyId}`);
-  lines.push(`On account:    ${rootAccount}`);
-  lines.push(`Chain ID:      ${parseTempoChainId(auth.chainId).toString()}`);
-  lines.push(`Key type:      ${auth.keyType}`);
-
-  if (auth.expiry == null || auth.expiry === "0x" || auth.expiry === "0x0") {
-    lines.push("Expiry:        never");
-  } else {
-    const ts = hexToSafeNumber(auth.expiry as `0x${string}`);
-    lines.push(`Expiry:        ${new Date(ts * 1000).toISOString()} (${ts})`);
-  }
-
-  if (auth.limits == null) {
-    lines.push("Spending:      unlimited");
-  } else if (auth.limits.length === 0) {
-    lines.push("Spending:      none (deny all)");
-  } else {
-    lines.push("Spending limits:");
-    for (const l of auth.limits) {
-      const period = l.period ? ` per ${BigInt(l.period).toString()}s` : "";
-      lines.push(`  - ${l.token}: ${BigInt(l.limit).toString()}${period}`);
-    }
-  }
-
-  if (auth.allowedCalls == null) {
-    lines.push("Allowed calls: any");
-  } else if (auth.allowedCalls.length === 0) {
-    lines.push("Allowed calls: none (deny all)");
-  } else {
-    lines.push("Allowed calls:");
-    for (const cs of auth.allowedCalls) {
-      if (!cs.selectorRules || cs.selectorRules.length === 0) {
-        lines.push(`  - ${cs.target}: any selector`);
-      } else {
-        for (const r of cs.selectorRules) {
-          const recipients =
-            r.recipients && r.recipients.length > 0 ? ` to [${r.recipients.join(", ")}]` : "";
-          lines.push(`  - ${cs.target}: ${r.selector}${recipients}`);
-        }
-      }
-    }
-  }
-
-  lines.push("");
-  lines.push(`Digest: ${digest}`);
-
-  return lines.join("\n");
 }

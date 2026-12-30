@@ -6,8 +6,7 @@
 //! * `natspec_doc`: resolves effective NatSpec for a callable item.
 //! * `replace_inline_links`: rewrites `{Ident}` to markdown links.
 
-use crate::utils::{contract_kind_str, page_path, relative_source_path};
-use path_slash::PathBufExt;
+use crate::utils::{contract_kind_str, function_name, page_link, page_path, relative_source_path};
 use solar::{
     ast::{DataLocation, FunctionKind, ItemKind, NatSpecItem, NatSpecKind, Visibility},
     interface::{Span, source_map::FileName},
@@ -157,20 +156,13 @@ pub fn inheritance_links(
         .bases
         .iter()
         .map(|&base_id| {
-            let base = gcx.hir.contract(base_id);
-            let name = base.name.as_str();
+            let name = gcx.hir.contract(base_id).name.as_str();
             // Prefer the exact base id; only fall back to the ambiguous name
             // index when the base has no rendered page of its own.
-            if let Some(page) = name_to_page.get_contract(base_id) {
-                let link = page_link(page);
-                format!("[{name}]({link})")
-            } else if let Some(candidates) = name_to_page.get(name) {
-                let page = resolve_page(candidates, current_page);
-                let link = page_link(page);
-                format!("[{name}]({link})")
-            } else {
-                name.to_string()
-            }
+            let page = name_to_page.get_contract(base_id).or_else(|| {
+                name_to_page.get(name).map(|candidates| resolve_page(candidates, current_page))
+            });
+            page.map_or_else(|| name.to_string(), |page| format!("[{name}]({})", page_link(page)))
         })
         .collect();
 
@@ -719,12 +711,7 @@ fn insert_function_anchors(
         return None;
     }
     let params = function_source_param_types(gcx, id)?;
-    let name = match function.kind {
-        FunctionKind::Constructor => "constructor".to_string(),
-        FunctionKind::Fallback => "fallback".to_string(),
-        FunctionKind::Receive => "receive".to_string(),
-        FunctionKind::Function | FunctionKind::Modifier => function.name?.as_str().to_string(),
-    };
+    let name = function_name(function.kind, function.name)?;
     anchors.insert(slug_anchor_segment(&name));
     anchors.insert(function_signature_anchor(&name, &params));
     Some(name)
@@ -891,16 +878,21 @@ pub fn replace_inline_links(
             if let Some((end, ident, part, label)) = parse_inline_link(&text[i..]) {
                 // Strip the leading `xref-` prefix if present.
                 let lookup_name = ident.strip_prefix("xref-").unwrap_or(ident);
-                let lookup_name = if let Some(pos) = lookup_name.find('-') {
-                    &lookup_name[..pos]
-                } else {
-                    lookup_name
+                let lookup_name = lookup_name.split_once('-').map_or(lookup_name, |(head, _)| head);
+                // The default display is `Type.member` for a member reference.
+                let display = || {
+                    let default_display = match part {
+                        Some(member) => format!("{lookup_name}.{member}"),
+                        None => lookup_name.to_string(),
+                    };
+                    escape_link_label(label.unwrap_or(&default_display))
                 };
 
                 // Same-contract references resolve to anchor-only links: a bare
                 // `{member}` documented on this page, or `{Contract-member}` where
-                // `Contract` is the contract being rendered.
-                if let Some(local) = local {
+                // `Contract` is the contract being rendered. Otherwise an inherited member
+                // links to its base page. A known name without a rendered target becomes code.
+                let local_link = local.and_then(|local| {
                     let local_anchor = match part {
                         None => local.member_anchor(lookup_name).map(Some),
                         Some(member) if lookup_name == local.name => {
@@ -908,41 +900,23 @@ pub fn replace_inline_links(
                         }
                         Some(_) => None,
                     };
-                    if let Some(anchor) = local_anchor {
-                        if let Some(anchor) = anchor {
-                            let default_display = match part {
-                                Some(member) => format!("{lookup_name}.{member}"),
-                                None => lookup_name.to_string(),
-                            };
-                            let display = escape_link_label(label.unwrap_or(&default_display));
-                            write!(out, "[{display}](#{anchor})").unwrap();
-                        } else {
-                            let safe_name = lookup_name.replace('`', "'");
-                            write!(out, "`{safe_name}`").unwrap();
-                        }
-                        i += end;
-                        continue;
+                    local_anchor.map(|anchor| anchor.map(|anchor| format!("#{anchor}"))).or_else(
+                        || match part {
+                            None => local.inherited_member_link(lookup_name),
+                            Some(member) => {
+                                local.inherited_contract_member_link(lookup_name, member)
+                            }
+                        },
+                    )
+                });
+                if let Some(link) = local_link {
+                    if let Some(link) = link {
+                        write!(out, "[{}]({link})", display()).unwrap();
+                    } else {
+                        write!(out, "`{}`", lookup_name.replace('`', "'")).unwrap();
                     }
-
-                    let inherited_link = match part {
-                        None => local.inherited_member_link(lookup_name),
-                        Some(member) => local.inherited_contract_member_link(lookup_name, member),
-                    };
-                    if let Some(link) = inherited_link {
-                        if let Some(link) = link {
-                            let default_display = match part {
-                                Some(member) => format!("{lookup_name}.{member}"),
-                                None => lookup_name.to_string(),
-                            };
-                            let display = escape_link_label(label.unwrap_or(&default_display));
-                            write!(out, "[{display}]({link})").unwrap();
-                        } else {
-                            let safe_name = lookup_name.replace('`', "'");
-                            write!(out, "`{safe_name}`").unwrap();
-                        }
-                        i += end;
-                        continue;
-                    }
+                    i += end;
+                    continue;
                 }
 
                 if let Some(candidates) = name_to_page.get(lookup_name) {
@@ -958,14 +932,7 @@ pub fn replace_inline_links(
                             link.push_str(&safe_member);
                         }
                     }
-                    let default_display = if let Some(member) = part {
-                        // default display: "Type.member"
-                        format!("{lookup_name}.{member}")
-                    } else {
-                        lookup_name.to_string()
-                    };
-                    let display = escape_link_label(label.unwrap_or(&default_display));
-                    write!(out, "[{display}]({link})").unwrap();
+                    write!(out, "[{}]({link})", display()).unwrap();
                     i += end;
                     continue;
                 }
@@ -1092,18 +1059,6 @@ fn parse_inline_link(s: &str) -> Option<(usize, &str, Option<&str>, Option<&str>
     };
 
     Some((consumed, raw_ident, raw_part, label))
-}
-
-// ── path helpers ──────────────────────────────────────────────────────────────
-
-/// Produce a vocs-style link from `page` relative to `current_page`.
-///
-/// vocs uses root-relative links (starting with `/`). Forward slashes are
-/// always used so the URL stays correct on Windows.
-fn page_link(page: &Path) -> String {
-    // Strip .mdx extension and produce an absolute path from the pages root.
-    let without_ext = page.with_extension("");
-    format!("/{}", without_ext.to_slash_lossy())
 }
 
 #[cfg(test)]
