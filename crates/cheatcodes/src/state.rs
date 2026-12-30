@@ -1,8 +1,7 @@
 //! Cheatcode state shared by both execution engines.
 
 use crate::{
-    CheatcodeAnalysis, CheatsConfig, ExpectedCallTracker, Result, Wallets,
-    evm::mock::{MockCallDataContext, MockCallReturnData},
+    CheatcodeAnalysis, CheatsConfig, ExpectedCallTracker, Result, Wallets, evm::mock::MockedCalls,
     inspector::ArbitraryStorage,
 };
 use alloy_primitives::{
@@ -51,11 +50,11 @@ pub struct CheatcodesCore {
     /// execution also reads the signers cached by setUp for the public keys their addresses hash.
     /// Shared, so cloning the state per call is cheap.
     pub private_key_signers: Arc<HashMap<U256, PrivateKeySigner>>,
-    /// Mocked calls
-    // **Note**: inner must a BTreeMap because of special `Ord` impl for `MockCallDataContext`
-    pub mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
+    /// Mocked calls. Shared, so cloning the state per call is cheap.
+    pub mocked_calls: Arc<MockedCalls>,
     /// Mocked functions. Maps target address to be mocked to pair of (calldata, mock address).
-    pub mocked_functions: HashMap<Address, HashMap<Bytes, Address>>,
+    /// Shared, so cloning the state per call is cheap.
+    pub mocked_functions: Arc<HashMap<Address, HashMap<Bytes, Address>>>,
     /// The address of the symbolic `svm.*` helpers, their selectors, and the data a `CALL` or
     /// `STATICCALL` with one of these selectors reverts with while the address has no code,
     /// unless a mock answers it.
@@ -138,6 +137,8 @@ impl CheatcodesCore {
     pub fn unshare(&mut self) {
         Arc::make_mut(&mut self.labels);
         Arc::make_mut(&mut self.private_key_signers);
+        Arc::make_mut(&mut self.mocked_calls);
+        Arc::make_mut(&mut self.mocked_functions);
         Arc::make_mut(&mut self.create2_deployments);
         Arc::make_mut(&mut self.setup_keccak_preimages);
     }

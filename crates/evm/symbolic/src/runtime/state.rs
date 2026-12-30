@@ -986,7 +986,7 @@ impl PathState {
                 ));
             }
         }
-        for (callee, mocks) in &cheats.mocked_functions {
+        for (callee, mocks) in cheats.mocked_functions.iter() {
             let callee = SymExpr::constant(cx, address_word(*callee));
             for (data, target) in mocks {
                 let data = SymBytes::concrete(cx, data.to_vec());
