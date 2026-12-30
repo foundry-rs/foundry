@@ -1,13 +1,14 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{erc20::print_amount, rpc_provider, send::SendTxArgs},
+    cmd::{ReadOpts, contract_at, erc20::print_amount, print_warnings, send},
     tx::{SendTxOpts, TxParams},
 };
+use alloy_contract::SolCallBuilder;
 use alloy_eips::BlockId;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
-use alloy_primitives::{Address, FixedBytes, U256};
+use alloy_primitives::{Address, FixedBytes, U256, utils::Unit};
 use alloy_provider::Provider;
 use alloy_sol_types::{SolCall, sol};
 use clap::Parser;
@@ -16,7 +17,6 @@ use foundry_cli::{
     json::{
         JsonError, JsonMessage, print_json_success, print_json_success_with_warnings, print_scalar,
     },
-    opts::RpcOpts,
     utils::parse_uint,
 };
 use foundry_common::{provider::RetryProvider, shell};
@@ -112,12 +112,8 @@ pub enum Erc4626Subcommand {
         #[arg(long)]
         human: bool,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Show an account's shares, asset value, and withdrawal limits
@@ -159,12 +155,8 @@ pub enum Erc4626Subcommand {
         #[arg(long)]
         human: bool,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Probe synchronous ERC-4626 interface compatibility
@@ -216,12 +208,8 @@ pub enum Erc4626Subcommand {
         #[arg(long, value_parser = NameOrAddress::from_str)]
         account: Option<NameOrAddress>,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query the vault's underlying asset token
@@ -244,12 +232,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         vault: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query the total amount of underlying assets managed by the vault
@@ -272,12 +256,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         vault: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Convert an asset amount to the corresponding share amount
@@ -304,12 +284,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Convert a share amount to the corresponding asset amount
@@ -337,12 +313,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Query the maximum assets that may be deposited for a receiver
@@ -370,12 +342,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         receiver: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Preview the shares received by depositing an asset amount
@@ -402,12 +370,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Deposit assets into the vault
@@ -472,12 +436,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         receiver: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Preview the assets required to mint a share amount
@@ -505,12 +465,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Mint vault shares
@@ -576,12 +532,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         owner: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Preview the shares burned to withdraw an asset amount
@@ -608,12 +560,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Withdraw assets from the vault
@@ -681,12 +629,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         owner: NameOrAddress,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Preview the assets received by redeeming a share amount
@@ -714,12 +658,8 @@ pub enum Erc4626Subcommand {
         #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
-        /// The block height to query at.
-        #[arg(long, short = 'B')]
-        block: Option<BlockId>,
-
         #[command(flatten)]
-        rpc: RpcOpts,
+        read: ReadOpts,
     },
 
     /// Redeem vault shares for assets
@@ -811,12 +751,6 @@ struct VaultPosition {
     max_redeem: TokenAmount,
 }
 
-#[derive(Debug)]
-struct VaultWarning {
-    code: &'static str,
-    message: String,
-}
-
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum CheckStatus {
@@ -826,10 +760,72 @@ enum CheckStatus {
 }
 
 #[derive(Debug, Serialize)]
-struct CompatibilityCheck {
-    name: String,
+struct Check {
+    name: &'static str,
     status: CheckStatus,
     detail: String,
+}
+
+impl Check {
+    fn new(name: &'static str, status: CheckStatus, detail: impl Into<String>) -> Self {
+        Self { name, status, detail: detail.into() }
+    }
+
+    fn required<T>(name: &'static str, result: alloy_contract::Result<T>) -> Self {
+        if result.is_ok() {
+            Self::new(name, CheckStatus::Pass, "call succeeded")
+        } else {
+            Self::new(name, CheckStatus::Fail, "call failed or returned incompatible data")
+        }
+    }
+
+    fn conversion(name: &'static str, result: alloy_contract::Result<U256>) -> Self {
+        match result {
+            Ok(value) if value.is_zero() => Self::new(name, CheckStatus::Pass, "returned zero"),
+            Ok(value) => Self::new(
+                name,
+                CheckStatus::Warn,
+                format!("returned {value}; zero input normally converts to zero"),
+            ),
+            Err(_) => {
+                Self::new(name, CheckStatus::Fail, "call failed or returned incompatible data")
+            }
+        }
+    }
+
+    fn preview(
+        name: &'static str,
+        request_kind: &str,
+        async_supported: bool,
+        result: alloy_contract::Result<U256>,
+    ) -> Self {
+        if async_supported {
+            let detail = if result.is_ok() {
+                format!(
+                    "vault advertises asynchronous ERC-7540 {request_kind} support, which requires \
+                     this preview to revert"
+                )
+            } else {
+                format!(
+                    "reverted as required by advertised asynchronous ERC-7540 {request_kind} support"
+                )
+            };
+            return Self::new(name, CheckStatus::Warn, detail);
+        }
+        match result {
+            Ok(value) if value.is_zero() => Self::new(name, CheckStatus::Pass, "returned zero"),
+            Ok(value) => Self::new(
+                name,
+                CheckStatus::Warn,
+                format!("returned {value}; a zero-amount preview normally returns zero"),
+            ),
+            Err(_) => Self::new(
+                name,
+                CheckStatus::Fail,
+                "call failed or returned incompatible data without advertised ERC-7540 support",
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -841,7 +837,7 @@ struct CompatibilityReport {
     passed: usize,
     warnings: usize,
     failed: usize,
-    checks: Vec<CompatibilityCheck>,
+    checks: Vec<Check>,
 }
 
 const CHECK_DISCLAIMER: &str = "This probes read-call behavior only; it does not prove state-changing selector coverage or \
@@ -850,69 +846,67 @@ const CHECK_DISCLAIMER: &str = "This probes read-call behavior only; it does not
 impl Erc4626Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Info { vault, human, block, rpc } => show_info(vault, human, block, rpc).await,
-            Self::Position { vault, owner, human, block, rpc } => {
-                show_position(vault, owner, human, block, rpc).await
+            Self::Info { vault, human, read } => show_info(vault, human, read).await,
+            Self::Position { vault, owner, human, read } => {
+                show_position(vault, owner, human, read).await
             }
-            Self::Check { vault, account, block, rpc } => {
-                check_compatibility(vault, account, block, rpc).await
-            }
-            Self::Asset { vault, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::Check { vault, account, read } => check_compatibility(vault, account, read).await,
+            Self::Asset { vault, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let asset = vault.asset().block(block.unwrap_or_default()).call().await?;
                 warn_if_native_asset(asset)?;
                 print_scalar(asset.to_string())
             }
-            Self::TotalAssets { vault, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::TotalAssets { vault, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 print_amount(vault.totalAssets().block(block.unwrap_or_default()).call().await?)
             }
-            Self::ConvertToShares { vault, assets, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::ConvertToShares { vault, assets, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.convertToShares(assets).block(block.unwrap_or_default());
                 print_amount(call.call().await?)
             }
-            Self::ConvertToAssets { vault, shares, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::ConvertToAssets { vault, shares, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.convertToAssets(shares).block(block.unwrap_or_default());
                 print_amount(call.call().await?)
             }
-            Self::MaxDeposit { vault, receiver, block, rpc } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+            Self::MaxDeposit { vault, receiver, read: ReadOpts { block, rpc } } => {
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let receiver = receiver.resolve(&provider).await?;
                 let assets =
                     vault.maxDeposit(receiver).block(block.unwrap_or_default()).call().await?;
                 warn_if_zero_entry_max("maxDeposit", assets)?;
                 print_amount(assets)
             }
-            Self::PreviewDeposit { vault, assets, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::PreviewDeposit { vault, assets, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewDeposit(assets).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Deposit"))?)
             }
             Self::Deposit { vault, assets, receiver, send_tx, tx } => {
                 let [receiver] = prepare_write(&vault, [receiver], &send_tx).await?;
-                send_call(vault, IERC4626::depositCall { assets, receiver }, send_tx, tx).await
+                send(vault, IERC4626::depositCall { assets, receiver }, send_tx, tx).await
             }
-            Self::MaxMint { vault, receiver, block, rpc } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+            Self::MaxMint { vault, receiver, read: ReadOpts { block, rpc } } => {
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let receiver = receiver.resolve(&provider).await?;
                 let shares =
                     vault.maxMint(receiver).block(block.unwrap_or_default()).call().await?;
                 warn_if_zero_entry_max("maxMint", shares)?;
                 print_amount(shares)
             }
-            Self::PreviewMint { vault, shares, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::PreviewMint { vault, shares, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewMint(shares).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Mint"))?)
             }
             Self::Mint { vault, shares, receiver, send_tx, tx } => {
                 let [receiver] = prepare_write(&vault, [receiver], &send_tx).await?;
-                send_call(vault, IERC4626::mintCall { shares, receiver }, send_tx, tx).await
+                send(vault, IERC4626::mintCall { shares, receiver }, send_tx, tx).await
             }
-            Self::MaxWithdraw { vault, owner, block, rpc } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+            Self::MaxWithdraw { vault, owner, read: ReadOpts { block, rpc } } => {
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let block = block.unwrap_or_default();
                 let assets = vault.maxWithdraw(owner).block(block).call().await?;
@@ -921,18 +915,18 @@ impl Erc4626Subcommand {
                 }
                 print_amount(assets)
             }
-            Self::PreviewWithdraw { vault, assets, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::PreviewWithdraw { vault, assets, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewWithdraw(assets).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Withdraw"))?)
             }
             Self::Withdraw { vault, assets, receiver, owner, send_tx, tx } => {
                 let [receiver, owner] = prepare_write(&vault, [receiver, owner], &send_tx).await?;
                 let call = IERC4626::withdrawCall { assets, receiver, owner };
-                send_call(vault, call, send_tx, tx).await
+                send(vault, call, send_tx, tx).await
             }
-            Self::MaxRedeem { vault, owner, block, rpc } => {
-                let (provider, vault) = vault_at(&rpc, vault).await?;
+            Self::MaxRedeem { vault, owner, read: ReadOpts { block, rpc } } => {
+                let (provider, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let owner = owner.resolve(&provider).await?;
                 let block = block.unwrap_or_default();
                 let shares = vault.maxRedeem(owner).block(block).call().await?;
@@ -941,15 +935,15 @@ impl Erc4626Subcommand {
                 }
                 print_amount(shares)
             }
-            Self::PreviewRedeem { vault, shares, block, rpc } => {
-                let (_, vault) = vault_at(&rpc, vault).await?;
+            Self::PreviewRedeem { vault, shares, read: ReadOpts { block, rpc } } => {
+                let (_, vault) = contract_at(&rpc, vault, IERC4626::new).await?;
                 let call = vault.previewRedeem(shares).block(block.unwrap_or_default());
                 print_amount(call.call().await.wrap_err_with(|| preview_error("Redeem"))?)
             }
             Self::Redeem { vault, shares, receiver, owner, send_tx, tx } => {
                 let [receiver, owner] = prepare_write(&vault, [receiver, owner], &send_tx).await?;
                 let call = IERC4626::redeemCall { shares, receiver, owner };
-                send_call(vault, call, send_tx, tx).await
+                send(vault, call, send_tx, tx).await
             }
         }
     }
@@ -957,10 +951,12 @@ impl Erc4626Subcommand {
 
 type Vault = IERC4626::IERC4626Instance<RetryProvider, AnyNetwork>;
 
-async fn vault_at(rpc: &RpcOpts, vault: NameOrAddress) -> Result<(RetryProvider, Vault)> {
-    let provider = rpc_provider(rpc)?;
-    let vault = vault.resolve(&provider).await?;
-    Ok((provider.clone(), IERC4626::new(vault, provider)))
+// Own the builder so concurrent reads can borrow it for the duration of the call.
+async fn call_at<C: SolCall>(
+    block: BlockId,
+    call: SolCallBuilder<impl Provider<AnyNetwork>, C, AnyNetwork>,
+) -> alloy_contract::Result<C::Return> {
+    call.block(block).call().await
 }
 
 async fn has_shares(vault: &Vault, owner: Address, block: BlockId) -> bool {
@@ -976,29 +972,18 @@ fn preview_error(method: &str) -> String {
     )
 }
 
-async fn show_info(
-    vault: NameOrAddress,
-    human: bool,
-    block: Option<BlockId>,
-    rpc: RpcOpts,
-) -> Result<()> {
-    let (provider, contract) = vault_at(&rpc, vault).await?;
+async fn show_info(vault: NameOrAddress, human: bool, read: ReadOpts) -> Result<()> {
+    let (provider, contract) = contract_at(&read.rpc, vault, IERC4626::new).await?;
     let vault = *contract.address();
-    let block = block.unwrap_or_default();
+    let block = read.block.unwrap_or_default();
 
-    let name_call = contract.name().block(block);
-    let symbol_call = contract.symbol().block(block);
-    let decimals_call = contract.decimals().block(block);
-    let asset_call = contract.asset().block(block);
-    let total_assets_call = contract.totalAssets().block(block);
-    let total_supply_call = contract.totalSupply().block(block);
     let (name, symbol, decimals, asset, total_assets, total_supply) = tokio::join!(
-        name_call.call(),
-        symbol_call.call(),
-        decimals_call.call(),
-        asset_call.call(),
-        total_assets_call.call(),
-        total_supply_call.call(),
+        call_at(block, contract.name()),
+        call_at(block, contract.symbol()),
+        call_at(block, contract.decimals()),
+        call_at(block, contract.asset()),
+        call_at(block, contract.totalAssets()),
+        call_at(block, contract.totalSupply()),
     );
 
     let asset = asset.wrap_err("asset() call failed")?;
@@ -1014,20 +999,20 @@ async fn show_info(
         (None, None, Some(NATIVE_ASSET_DECIMALS))
     } else {
         let asset_contract = IERC20Metadata::new(asset, &provider);
-        let name_call = asset_contract.name().block(block);
-        let symbol_call = asset_contract.symbol().block(block);
-        let decimals_call = asset_contract.decimals().block(block);
-        let (name, symbol, decimals) =
-            tokio::join!(name_call.call(), symbol_call.call(), decimals_call.call());
+        let (name, symbol, decimals) = tokio::join!(
+            call_at(block, asset_contract.name()),
+            call_at(block, asset_contract.symbol()),
+            call_at(block, asset_contract.decimals()),
+        );
         (name.ok(), symbol.ok(), decimals.ok())
     };
 
-    let assets_per_share = match decimals.and_then(decimal_unit) {
+    let assets_per_share = match decimals.and_then(Unit::new).map(Unit::wei) {
         Some(unit) => contract.convertToAssets(unit).block(block).call().await.ok(),
         None => None,
     }
     .map(|value| TokenAmount::new(value, asset_decimals));
-    let shares_per_asset = match asset_decimals.and_then(decimal_unit) {
+    let shares_per_asset = match asset_decimals.and_then(Unit::new).map(Unit::wei) {
         Some(unit) => contract.convertToShares(unit).block(block).call().await.ok(),
         None => None,
     }
@@ -1057,27 +1042,20 @@ async fn show_position(
     vault: NameOrAddress,
     owner: NameOrAddress,
     human: bool,
-    block: Option<BlockId>,
-    rpc: RpcOpts,
+    read: ReadOpts,
 ) -> Result<()> {
-    let (provider, contract) = vault_at(&rpc, vault).await?;
+    let (provider, contract) = contract_at(&read.rpc, vault, IERC4626::new).await?;
     let vault = *contract.address();
     let owner = owner.resolve(&provider).await?;
-    let block = block.unwrap_or_default();
+    let block = read.block.unwrap_or_default();
 
-    let asset_call = contract.asset().block(block);
-    let symbol_call = contract.symbol().block(block);
-    let decimals_call = contract.decimals().block(block);
-    let balance_call = contract.balanceOf(owner).block(block);
-    let max_withdraw_call = contract.maxWithdraw(owner).block(block);
-    let max_redeem_call = contract.maxRedeem(owner).block(block);
     let (asset, share_symbol, share_decimals, share_balance, max_withdraw, max_redeem) = tokio::join!(
-        asset_call.call(),
-        symbol_call.call(),
-        decimals_call.call(),
-        balance_call.call(),
-        max_withdraw_call.call(),
-        max_redeem_call.call(),
+        call_at(block, contract.asset()),
+        call_at(block, contract.symbol()),
+        call_at(block, contract.decimals()),
+        call_at(block, contract.balanceOf(owner)),
+        call_at(block, contract.maxWithdraw(owner)),
+        call_at(block, contract.maxRedeem(owner)),
     );
 
     let asset = asset.wrap_err("asset() call failed")?;
@@ -1099,9 +1077,10 @@ async fn show_position(
         (None, Some(NATIVE_ASSET_DECIMALS))
     } else {
         let asset_contract = IERC20Metadata::new(asset, &provider);
-        let symbol_call = asset_contract.symbol().block(block);
-        let decimals_call = asset_contract.decimals().block(block);
-        let (symbol, decimals) = tokio::join!(symbol_call.call(), decimals_call.call());
+        let (symbol, decimals) = tokio::join!(
+            call_at(block, asset_contract.symbol()),
+            call_at(block, asset_contract.decimals()),
+        );
         (symbol.ok(), decimals.ok())
     };
 
@@ -1136,39 +1115,17 @@ async fn show_position(
 async fn check_compatibility(
     vault: NameOrAddress,
     account: Option<NameOrAddress>,
-    block: Option<BlockId>,
-    rpc: RpcOpts,
+    read: ReadOpts,
 ) -> Result<()> {
-    let (provider, contract) = vault_at(&rpc, vault).await?;
+    let (provider, contract) = contract_at(&read.rpc, vault, IERC4626::new).await?;
     let vault = *contract.address();
     let account = match account {
         Some(account) => account.resolve(&provider).await?,
         None => Address::ZERO,
     };
-    let block = block.unwrap_or_default();
+    let block = read.block.unwrap_or_default();
 
-    let code_call = provider.get_code_at(vault).block_id(block);
-    let asset_call = contract.asset().block(block);
-    let total_assets_call = contract.totalAssets().block(block);
-    let convert_to_shares_call = contract.convertToShares(U256::ZERO).block(block);
-    let convert_to_assets_call = contract.convertToAssets(U256::ZERO).block(block);
-    let max_deposit_call = contract.maxDeposit(account).block(block);
-    let preview_deposit_call = contract.previewDeposit(U256::ZERO).block(block);
-    let max_mint_call = contract.maxMint(account).block(block);
-    let preview_mint_call = contract.previewMint(U256::ZERO).block(block);
-    let max_withdraw_call = contract.maxWithdraw(account).block(block);
-    let preview_withdraw_call = contract.previewWithdraw(U256::ZERO).block(block);
-    let max_redeem_call = contract.maxRedeem(account).block(block);
-    let preview_redeem_call = contract.previewRedeem(U256::ZERO).block(block);
-    let name_call = contract.name().block(block);
-    let symbol_call = contract.symbol().block(block);
-    let decimals_call = contract.decimals().block(block);
-    let total_supply_call = contract.totalSupply().block(block);
-    let balance_call = contract.balanceOf(account).block(block);
-    let allowance_call = contract.allowance(account, vault).block(block);
     let erc165 = IERC165::new(vault, &provider);
-    let async_deposit_call = erc165.supportsInterface(ERC7540_ASYNC_DEPOSIT_INTERFACE).block(block);
-    let async_redeem_call = erc165.supportsInterface(ERC7540_ASYNC_REDEEM_INTERFACE).block(block);
     let (
         code,
         asset,
@@ -1192,117 +1149,89 @@ async fn check_compatibility(
         async_deposit,
         async_redeem,
     ) = tokio::join!(
-        code_call,
-        asset_call.call(),
-        total_assets_call.call(),
-        convert_to_shares_call.call(),
-        convert_to_assets_call.call(),
-        max_deposit_call.call(),
-        preview_deposit_call.call(),
-        max_mint_call.call(),
-        preview_mint_call.call(),
-        max_withdraw_call.call(),
-        preview_withdraw_call.call(),
-        max_redeem_call.call(),
-        preview_redeem_call.call(),
-        name_call.call(),
-        symbol_call.call(),
-        decimals_call.call(),
-        total_supply_call.call(),
-        balance_call.call(),
-        allowance_call.call(),
-        async_deposit_call.call(),
-        async_redeem_call.call(),
+        provider.get_code_at(vault).block_id(block),
+        call_at(block, contract.asset()),
+        call_at(block, contract.totalAssets()),
+        call_at(block, contract.convertToShares(U256::ZERO)),
+        call_at(block, contract.convertToAssets(U256::ZERO)),
+        call_at(block, contract.maxDeposit(account)),
+        call_at(block, contract.previewDeposit(U256::ZERO)),
+        call_at(block, contract.maxMint(account)),
+        call_at(block, contract.previewMint(U256::ZERO)),
+        call_at(block, contract.maxWithdraw(account)),
+        call_at(block, contract.previewWithdraw(U256::ZERO)),
+        call_at(block, contract.maxRedeem(account)),
+        call_at(block, contract.previewRedeem(U256::ZERO)),
+        call_at(block, contract.name()),
+        call_at(block, contract.symbol()),
+        call_at(block, contract.decimals()),
+        call_at(block, contract.totalSupply()),
+        call_at(block, contract.balanceOf(account)),
+        call_at(block, contract.allowance(account, vault)),
+        call_at(block, erc165.supportsInterface(ERC7540_ASYNC_DEPOSIT_INTERFACE)),
+        call_at(block, erc165.supportsInterface(ERC7540_ASYNC_REDEEM_INTERFACE)),
     );
     let async_deposit = async_deposit.unwrap_or(false);
     let async_redeem = async_redeem.unwrap_or(false);
 
-    let mut checks = Vec::new();
-    match code {
-        Ok(code) if !code.is_empty() => push_check(
-            &mut checks,
-            "contract code",
-            CheckStatus::Pass,
-            "contract bytecode is present",
-        ),
-        Ok(_) => push_check(
-            &mut checks,
-            "contract code",
-            CheckStatus::Fail,
-            "no contract bytecode was found",
-        ),
-        Err(_) => push_check(
-            &mut checks,
-            "contract code",
-            CheckStatus::Fail,
-            "contract bytecode could not be read",
-        ),
-    }
+    let (status, detail) = match code {
+        Ok(code) if !code.is_empty() => (CheckStatus::Pass, "contract bytecode is present"),
+        Ok(_) => (CheckStatus::Fail, "no contract bytecode was found"),
+        Err(_) => (CheckStatus::Fail, "contract bytecode could not be read"),
+    };
+    let mut checks = vec![Check::new("contract code", status, detail)];
 
-    if let Ok(asset) = asset {
-        if asset.is_zero() {
-            push_check(&mut checks, "asset()", CheckStatus::Fail, "returned the zero address");
-        } else if asset == NATIVE_ASSET {
-            push_check(
-                &mut checks,
+    match asset {
+        Ok(asset) if asset.is_zero() => {
+            checks.push(Check::new("asset()", CheckStatus::Fail, "returned the zero address"));
+        }
+        Ok(NATIVE_ASSET) => {
+            checks.push(Check::new(
                 "asset()",
                 CheckStatus::Warn,
                 "returned the ERC-7535 native-asset sentinel",
-            );
-        } else {
-            push_check(&mut checks, "asset()", CheckStatus::Pass, format!("returned {asset}"));
-            match provider.get_code_at(asset).block_id(block).await {
-                Ok(code) if !code.is_empty() => push_check(
-                    &mut checks,
-                    "asset contract",
-                    CheckStatus::Pass,
-                    "underlying asset bytecode is present",
-                ),
-                Ok(_) => push_check(
-                    &mut checks,
-                    "asset contract",
+            ));
+        }
+        Ok(asset) => {
+            checks.push(Check::new("asset()", CheckStatus::Pass, format!("returned {asset}")));
+            let (status, detail) = match provider.get_code_at(asset).block_id(block).await {
+                Ok(code) if !code.is_empty() => {
+                    (CheckStatus::Pass, "underlying asset bytecode is present")
+                }
+                Ok(_) => (
                     CheckStatus::Warn,
                     "underlying asset has no bytecode and may be a system contract or precompile",
                 ),
-                Err(_) => push_check(
-                    &mut checks,
-                    "asset contract",
-                    CheckStatus::Warn,
-                    "underlying asset bytecode could not be read",
-                ),
-            }
-            record_required(
-                &mut checks,
+                Err(_) => (CheckStatus::Warn, "underlying asset bytecode could not be read"),
+            };
+            checks.push(Check::new("asset contract", status, detail));
+            checks.push(Check::required(
                 "asset balanceOf(address)",
                 IERC20Metadata::new(asset, &provider).balanceOf(vault).block(block).call().await,
-            );
+            ));
         }
-    } else {
-        push_check(
-            &mut checks,
-            "asset()",
-            CheckStatus::Fail,
-            "call failed or returned incompatible data",
-        );
+        err @ Err(_) => checks.push(Check::required("asset()", err)),
     }
 
-    record_required(&mut checks, "totalAssets()", total_assets);
-    record_required(&mut checks, "totalSupply()", total_supply);
-    record_required(&mut checks, "balanceOf(address)", balance);
-    record_required(&mut checks, "allowance(address,address)", allowance);
-    record_zero_conversion(&mut checks, "convertToShares(0)", convert_to_shares);
-    record_zero_conversion(&mut checks, "convertToAssets(0)", convert_to_assets);
-    record_required(&mut checks, "maxDeposit(address)", max_deposit);
-    record_preview(&mut checks, "previewDeposit(0)", "deposit", async_deposit, preview_deposit);
-    record_required(&mut checks, "maxMint(address)", max_mint);
-    record_preview(&mut checks, "previewMint(0)", "deposit", async_deposit, preview_mint);
-    record_required(&mut checks, "maxWithdraw(address)", max_withdraw);
-    record_preview(&mut checks, "previewWithdraw(0)", "redeem", async_redeem, preview_withdraw);
-    record_required(&mut checks, "maxRedeem(address)", max_redeem);
-    record_preview(&mut checks, "previewRedeem(0)", "redeem", async_redeem, preview_redeem);
-    record_required(&mut checks, "name()", name);
-    record_required(&mut checks, "symbol()", symbol);
-    record_required(&mut checks, "decimals()", decimals);
+    checks.extend([
+        Check::required("totalAssets()", total_assets),
+        Check::required("totalSupply()", total_supply),
+        Check::required("balanceOf(address)", balance),
+        Check::required("allowance(address,address)", allowance),
+        Check::conversion("convertToShares(0)", convert_to_shares),
+        Check::conversion("convertToAssets(0)", convert_to_assets),
+        Check::required("maxDeposit(address)", max_deposit),
+        Check::preview("previewDeposit(0)", "deposit", async_deposit, preview_deposit),
+        Check::required("maxMint(address)", max_mint),
+        Check::preview("previewMint(0)", "deposit", async_deposit, preview_mint),
+        Check::required("maxWithdraw(address)", max_withdraw),
+        Check::preview("previewWithdraw(0)", "redeem", async_redeem, preview_withdraw),
+        Check::required("maxRedeem(address)", max_redeem),
+        Check::preview("previewRedeem(0)", "redeem", async_redeem, preview_redeem),
+        Check::required("name()", name),
+        Check::required("symbol()", symbol),
+        Check::required("decimals()", decimals),
+    ]);
 
     let passed = checks.iter().filter(|check| matches!(check.status, CheckStatus::Pass)).count();
     let warnings = checks.iter().filter(|check| matches!(check.status, CheckStatus::Warn)).count();
@@ -1332,9 +1261,9 @@ async fn check_compatibility(
     print_compatibility_report(&report)
 }
 
-fn print_info(info: VaultInfo, human: bool, warnings: Vec<VaultWarning>) -> Result<()> {
+fn print_info(info: VaultInfo, human: bool, warnings: Vec<JsonMessage>) -> Result<()> {
     if shell::is_json() {
-        return print_json_with_warnings(info, warnings);
+        return print_json_success_with_warnings(info, warnings);
     }
 
     print_warnings(&warnings)?;
@@ -1362,9 +1291,9 @@ fn print_info(info: VaultInfo, human: bool, warnings: Vec<VaultWarning>) -> Resu
     )
 }
 
-fn print_position(position: VaultPosition, human: bool, warnings: Vec<VaultWarning>) -> Result<()> {
+fn print_position(position: VaultPosition, human: bool, warnings: Vec<JsonMessage>) -> Result<()> {
     if shell::is_json() {
-        return print_json_with_warnings(position, warnings);
+        return print_json_success_with_warnings(position, warnings);
     }
 
     print_warnings(&warnings)?;
@@ -1414,27 +1343,6 @@ fn print_field(label: &str, value: impl std::fmt::Display) -> Result<()> {
     sh_println!("{label:<20} {value}")
 }
 
-fn print_json_with_warnings<T: Serialize>(value: T, warnings: Vec<VaultWarning>) -> Result<()> {
-    if warnings.is_empty() {
-        print_json_success(value)
-    } else {
-        print_json_success_with_warnings(
-            value,
-            warnings
-                .into_iter()
-                .map(|warning| JsonMessage::warning(warning.code, warning.message))
-                .collect(),
-        )
-    }
-}
-
-fn print_warnings(warnings: &[VaultWarning]) -> Result<()> {
-    for warning in warnings {
-        sh_warn!("{}", warning.message)?;
-    }
-    Ok(())
-}
-
 fn or_unavailable(value: Option<impl std::fmt::Display>) -> String {
     value.map_or_else(|| "<unavailable>".to_string(), |value| value.to_string())
 }
@@ -1444,97 +1352,6 @@ fn display_amount(amount: &TokenAmount, human: bool, symbol: Option<&str>) -> St
         (Some(formatted), Some(symbol)) if human => format!("{formatted} {symbol}"),
         (Some(formatted), None) if human => formatted.clone(),
         _ => amount.raw.clone(),
-    }
-}
-
-/// `10^decimals`, or `None` when it overflows.
-fn decimal_unit(decimals: u8) -> Option<U256> {
-    U256::from(10).checked_pow(U256::from(decimals))
-}
-
-fn push_check(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: impl Into<String>,
-    status: CheckStatus,
-    detail: impl Into<String>,
-) {
-    checks.push(CompatibilityCheck { name: name.into(), status, detail: detail.into() });
-}
-
-fn record_required<T, E>(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: &str,
-    result: std::result::Result<T, E>,
-) {
-    let (status, detail) = if result.is_ok() {
-        (CheckStatus::Pass, "call succeeded")
-    } else {
-        (CheckStatus::Fail, "call failed or returned incompatible data")
-    };
-    push_check(checks, name, status, detail);
-}
-
-fn record_zero_conversion<E>(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: &str,
-    result: std::result::Result<U256, E>,
-) {
-    match result {
-        Ok(value) if value.is_zero() => {
-            push_check(checks, name, CheckStatus::Pass, "returned zero")
-        }
-        Ok(value) => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!("returned {value}; zero input normally converts to zero"),
-        ),
-        Err(_) => {
-            push_check(checks, name, CheckStatus::Fail, "call failed or returned incompatible data")
-        }
-    }
-}
-
-fn record_preview<E>(
-    checks: &mut Vec<CompatibilityCheck>,
-    name: &str,
-    request_kind: &str,
-    async_supported: bool,
-    result: std::result::Result<U256, E>,
-) {
-    match result {
-        Ok(_) if async_supported => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!(
-                "vault advertises asynchronous ERC-7540 {request_kind} support, which requires \
-                 this preview to revert"
-            ),
-        ),
-        Ok(value) if value.is_zero() => {
-            push_check(checks, name, CheckStatus::Pass, "returned zero")
-        }
-        Ok(value) => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!("returned {value}; a zero-amount preview normally returns zero"),
-        ),
-        Err(_) if async_supported => push_check(
-            checks,
-            name,
-            CheckStatus::Warn,
-            format!(
-                "reverted as required by advertised asynchronous ERC-7540 {request_kind} support"
-            ),
-        ),
-        Err(_) => push_check(
-            checks,
-            name,
-            CheckStatus::Fail,
-            "call failed or returned incompatible data without advertised ERC-7540 support",
-        ),
     }
 }
 
@@ -1559,28 +1376,27 @@ fn warn_if_native_asset(asset: Address) -> Result<()> {
     Ok(())
 }
 
-fn zero_exit_warning(method: &str) -> VaultWarning {
-    VaultWarning {
-        code: match method {
+fn zero_exit_warning(method: &str) -> JsonMessage {
+    JsonMessage::warning(
+        match method {
             "maxWithdraw" => "erc4626_zero_max_withdraw",
             "maxRedeem" => "erc4626_zero_max_redeem",
             _ => "erc4626_zero_exit_max",
         },
-        message: format!(
+        format!(
             "Vault reported zero from {method} even though the owner has shares; liquidity, \
              gates, withdrawal queues, or a conservative implementation may prevent the base \
              ERC-4626 exit."
         ),
-    }
+    )
 }
 
-fn native_asset_warning() -> VaultWarning {
-    VaultWarning {
-        code: "erc4626_native_asset",
-        message: "Vault uses the ERC-7535 native-asset sentinel; base ERC-4626 write commands do \
-                  not attach native value, so use `cast send --value` when the vault requires it."
-            .to_string(),
-    }
+fn native_asset_warning() -> JsonMessage {
+    JsonMessage::warning(
+        "erc4626_native_asset",
+        "Vault uses the ERC-7535 native-asset sentinel; base ERC-4626 write commands do not \
+         attach native value, so use `cast send --value` when the vault requires it.",
+    )
 }
 
 /// Warns when the vault holds the native asset and resolves the write's account arguments.
@@ -1589,7 +1405,7 @@ async fn prepare_write<const N: usize>(
     accounts: [NameOrAddress; N],
     send_tx: &SendTxOpts,
 ) -> Result<[Address; N]> {
-    let (provider, vault) = vault_at(&send_tx.eth.rpc, vault.clone()).await?;
+    let (provider, vault) = contract_at(&send_tx.eth.rpc, vault.clone(), IERC4626::new).await?;
     if let Ok(asset) = vault.asset().call().await {
         warn_if_native_asset(asset)?;
     }
@@ -1599,16 +1415,6 @@ async fn prepare_write<const N: usize>(
         *slot = account.resolve(&provider).await?;
     }
     Ok(resolved)
-}
-
-async fn send_call<C: SolCall>(
-    vault: NameOrAddress,
-    call: C,
-    send_tx: SendTxOpts,
-    tx: TxParams,
-) -> Result<()> {
-    // Boxed to keep the large `cast send` future off this command's stack frame.
-    Box::pin(SendTxArgs::contract_call(vault, call.abi_encode(), send_tx, tx).run()).await
 }
 
 #[cfg(test)]

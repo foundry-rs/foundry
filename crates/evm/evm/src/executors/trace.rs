@@ -4,7 +4,7 @@ use alloy_rpc_types::state::StateOverride;
 use evm2::bytecode::Bytecode;
 use eyre::{Context, ContextCompat};
 use foundry_compilers::artifacts::EvmVersion;
-use foundry_config::{Chain, Config, evm_spec_id};
+use foundry_config::{Config, evm_spec_id};
 use foundry_evm_core::{
     backend::Backend,
     evm::{EvmEnvFor, EvmFactoryFor, FoundryEvmNetwork, SpecFor, TransactionRequestFor},
@@ -89,26 +89,6 @@ impl<FEN: FoundryEvmNetwork> TracingFork<FEN> {
             self.context.networks(),
             create2_deployer,
             state_overrides,
-        )
-    }
-
-    fn into_parts(
-        self,
-    ) -> (
-        EvmEnvFor<FEN>,
-        TransactionRequestFor<FEN>,
-        Backend<FEN>,
-        Chain,
-        NetworkConfigs,
-        Option<FoundryHardfork>,
-    ) {
-        (
-            self.evm_env,
-            self.tx,
-            self.fork,
-            self.context.chain(),
-            self.context.networks(),
-            self.context.hardfork(),
         )
     }
 }
@@ -200,21 +180,6 @@ impl<FEN: FoundryEvmNetwork> TracingExecutor<FEN> {
         let context = TraceContext::new(chain, networks, remote.exact_hardfork());
         Ok(TracingFork { evm_env, tx, fork, context })
     }
-
-    /// Returns the tracing fork as its legacy tuple representation.
-    pub async fn get_fork_material(
-        config: &mut Config,
-        evm_opts: EvmOpts,
-    ) -> eyre::Result<(
-        EvmEnvFor<FEN>,
-        TransactionRequestFor<FEN>,
-        Backend<FEN>,
-        Chain,
-        NetworkConfigs,
-        Option<FoundryHardfork>,
-    )> {
-        Ok(Self::get_fork(config, evm_opts).await?.into_parts())
-    }
 }
 
 fn apply_state_overrides<FEN: FoundryEvmNetwork>(
@@ -266,6 +231,7 @@ mod tests {
     use super::*;
     use alloy_network::TransactionBuilder;
     use alloy_rpc_types::state::AccountOverride;
+    use foundry_config::Chain;
     use foundry_evm_core::evm::{EthEvmNetwork, EvmEnv, FoundryEvmFactory};
 
     #[cfg(feature = "base")]

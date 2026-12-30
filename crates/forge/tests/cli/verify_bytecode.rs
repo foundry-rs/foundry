@@ -10,7 +10,7 @@ use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{
     TestCommand, TestProject,
     etherscan::fetch_etherscan_source_flattened,
-    rpc::{next_etherscan_api_key, next_http_archive_rpc_url},
+    rpc::{blockscout_api_key, next_etherscan_api_key, next_http_archive_rpc_url},
     util::OutputExt,
 };
 use std::{collections::HashMap, fs};
@@ -103,6 +103,25 @@ async fn can_verify_bytecode_with_local_creation_data_fork(prj: _, cmd: _) {
         {"bytecode_type":"runtime", "match_type":"full"}
     ]"#,
     );
+    // Verification reuses the build cache.
+    cmd.forge_fuse().arg("build").assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+"#]]);
+
+    // A native build's cache is kept with `--no-dynamic-test-linking`.
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success();
+    cmd.forge_fuse()
+        .args(["verify-bytecode", &address, "src/Counter.sol:Counter", "--rpc-url", &rpc])
+        .args(["--verifier", "etherscan", "--verifier-url", &url, "--etherscan-api-key", "test"])
+        .args(["--json", "--no-dynamic-test-linking"])
+        .assert_success();
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success().stdout_eq(str![
+        [r#"
+No files changed, compilation skipped
+
+"#]
+    ]);
     server.abort();
 }
 
@@ -144,6 +163,11 @@ async fn test_verify_bytecode(
         "--rpc-url",
         &rpc_url,
     ];
+
+    let blockscout_key = (verifier == "blockscout").then(blockscout_api_key);
+    if let Some(key) = &blockscout_key {
+        args.extend(["--verifier-api-key", key]);
+    }
 
     if let Some(constructor_args) = constructor_args {
         args.push("--constructor-args");
@@ -294,7 +318,7 @@ async fn flaky_verify_bytecode_with_blockscout(prj: _, cmd: _) {
             ..Default::default()
         },
         "blockscout",
-        "https://eth.blockscout.com/api",
+        "https://api.blockscout.com/1/api",
         ("partial", "partial"),
         Chain::mainnet(),
     )
@@ -319,7 +343,7 @@ async fn flaky_verify_bytecode_create2_with_blockscout(prj: _, cmd: _) {
             ..Default::default()
         },
         "blockscout",
-        "https://eth.blockscout.com/api",
+        "https://api.blockscout.com/1/api",
         ("partial", "partial"),
         Chain::mainnet(),
     )

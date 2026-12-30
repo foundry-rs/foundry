@@ -21,6 +21,11 @@ impl<T> StateSnapshots<T> {
         self.state_snapshots.get(&id)
     }
 
+    /// Iterates over active snapshot IDs and their states.
+    pub fn iter(&self) -> impl Iterator<Item = (&U256, &T)> {
+        self.state_snapshots.iter()
+    }
+
     /// Returns `true` if there are no state snapshots.
     pub fn is_empty(&self) -> bool {
         self.state_snapshots.is_empty()
@@ -44,6 +49,8 @@ impl<T> StateSnapshots<T> {
     }
 
     /// Removes all state snapshots.
+    ///
+    /// Keeps the ID counter, so later snapshots do not reuse the IDs of removed ones.
     pub fn clear(&mut self) {
         self.state_snapshots.clear();
     }
@@ -68,6 +75,11 @@ impl<T> StateSnapshots<T> {
     pub fn insert_at(&mut self, state_snapshot: T, id: U256) {
         self.state_snapshots.insert(id, state_snapshot);
     }
+
+    /// Returns the id the next inserted state snapshot gets.
+    pub const fn peek_next_id(&self) -> U256 {
+        self.id
+    }
 }
 
 impl<T> Default for StateSnapshots<T> {
@@ -88,6 +100,11 @@ mod tests {
         assert_eq!(snapshots.remove_at(old), Some("old"));
         assert_eq!(snapshots.remove(old), None);
         assert_eq!(snapshots.get(new), Some(&"new"));
+
+        // Cleared snapshots do not give their IDs to later ones.
+        snapshots.clear();
+        assert!(snapshots.is_empty());
+        assert!(snapshots.insert("fresh") > new);
     }
 
     #[derive(Clone, Debug, ephyra::Arbitrary)]

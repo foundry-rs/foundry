@@ -239,6 +239,36 @@ pub fn lower_sources(output: &mut ProjectCompileOutput) {
     });
 }
 
+/// Warns about the build sources of `output` that no longer exist on disk, whose artifacts are
+/// stale until the next `forge clean`.
+pub fn warn_removed_sources(output: &ProjectCompileOutput) -> Result<()> {
+    warn_missing_sources(
+        output
+            .builds()
+            .flat_map(|(_, build)| build.source_id_to_path.values())
+            .filter(|path| !path.exists()),
+    )
+}
+
+/// Warns about the given build sources that do not exist on disk.
+fn warn_missing_sources<'a>(missing: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    let removed_files = missing
+        .into_iter()
+        // Preprocessor deploy helpers are compiled from memory and never exist on disk.
+        .filter(|path| !is_deploy_helper_path(path))
+        .collect::<HashSet<_>>();
+    if !removed_files.is_empty() {
+        let mut warning = "Detected artifacts built from source files that no longer exist. \
+            Run `forge clean` to make sure builds are in sync with project files."
+            .to_string();
+        for file in removed_files {
+            write!(warning, "\n - {}", file.display())?;
+        }
+        let _ = sh_warn!("{}", warning);
+    }
+    Ok(())
+}
+
 /// A function of the sources that has a body, for finding the functions that have the same code.
 #[derive(Clone, Debug)]
 pub struct BodyFunction {
@@ -327,14 +357,11 @@ impl ContractSources {
         // Not all source files produce artifacts, so we are populating sources by using build
         // infos.
         let mut files: BTreeMap<PathBuf, Vec<Arc<SourceData>>> = BTreeMap::new();
-        let mut removed_files = HashSet::new();
+        let mut missing = Vec::new();
         for (build_id, build) in output.builds() {
             for (source_id, path) in &build.source_id_to_path {
                 if !path.exists() {
-                    // Preprocessor deploy helpers are compiled from memory and never exist on disk.
-                    if !is_deploy_helper_path(path) {
-                        removed_files.insert(path);
-                    }
+                    missing.push(path);
                     continue;
                 }
 
@@ -391,17 +418,7 @@ impl ContractSources {
             }
         }
 
-        if !removed_files.is_empty() {
-            let mut warning = "Detected artifacts built from source files that no longer exist. \
-                Run `forge clean` to make sure builds are in sync with project files."
-                .to_string();
-            for file in removed_files {
-                write!(warning, "\n - {}", file.display())?;
-            }
-            let _ = sh_warn!("{}", warning);
-        }
-
-        Ok(())
+        warn_missing_sources(missing)
     }
 
     /// Replaces each source that the compiler saw with different text than the file on disk, such
@@ -532,16 +549,6 @@ impl ContractSources {
                 Some((name.as_str(), artifact, source.as_ref()))
             })
         })
-    }
-
-    pub fn find_source_mapping(
-        &self,
-        contract_name: &str,
-        pc: u32,
-        init_code: bool,
-    ) -> Option<(SourceElement, &SourceData)> {
-        self.get_sources(contract_name)?
-            .find_map(|(artifact, source)| self.source_mapping(artifact, source, pc, init_code))
     }
 
     /// Returns the source map element at `pc` of the code of `artifact`, with the source that it

@@ -13,6 +13,10 @@ use foundry_evm_traces::identifier::SignaturesIdentifier;
 use itertools::izip;
 use std::{collections::VecDeque, fmt::Write, iter::repeat};
 
+/// Failure message for expected emits whose call reverted.
+const CALL_REVERTED: &str = "expected an emit, but the call reverted instead. \
+                             ensure you're testing the happy path when using `expectEmit`";
+
 #[derive(Clone, Debug)]
 pub struct ExpectedEmit {
     /// The depth at which we expect this emit to have occurred
@@ -234,9 +238,8 @@ impl LogCountMap {
     /// Returns true if the log was inserted and count was incremented.
     fn insert(&mut self, log: &RawLog) -> bool {
         // If its already in the map, increment the count without checking.
-        if self.map.contains_key(log) {
-            self.map.entry(log.clone()).and_modify(|c| *c += 1);
-
+        if let Some(count) = self.map.get_mut(log) {
+            *count += 1;
             return true;
         }
 
@@ -244,7 +247,7 @@ impl LogCountMap {
             return false;
         }
 
-        self.map.entry(log.clone()).and_modify(|c| *c += 1).or_insert(1);
+        self.map.insert(log.clone(), 1);
 
         true
     }
@@ -314,10 +317,7 @@ fn decode_event(
     log: &RawLog,
 ) -> Option<(Event, DecodedEvent)> {
     let topics = log.topics();
-    if topics.is_empty() {
-        return None;
-    }
-    let t0 = topics[0]; // event sig
+    let t0 = *topics.first()?; // event sig
     // Try to identify the event
     let event = foundry_common::block_on(
         identifier.identify_event_with_indexed_count(t0, topics.len().saturating_sub(1)),
@@ -370,6 +370,8 @@ pub(crate) fn get_emit_mismatch_message(
 
     // Consume one pair per ABI input in declaration order, including unchecked inputs.
     if let (Some((event, expected)), Some((_, actual))) = (expected_decoded, actual_decoded) {
+        // `checks[1..4]` assumes topic 0 holds the event signature.
+        debug_assert!(!is_anonymous, "anonymous logs must not be decoded");
         let mut topics = izip!(&checks[1..4], &expected.indexed, &actual.indexed);
         let mut data = izip!(repeat(&checks[4]), &expected.body, &actual.body);
         let mut message = String::new();
@@ -408,49 +410,21 @@ pub(crate) fn get_emit_mismatch_message(
         }
     }
 
-    // expected and actual events are the same, so check individual parameters
+    // Without an ABI, topics and data words cannot be mapped to inputs, so report positions.
     let mut mismatches = Vec::new();
-
-    // Check topics (indexed parameters)
-    for (i, (expected_topic, actual_topic)) in
-        expected.topics().iter().zip(actual.topics().iter()).enumerate()
+    for (i, (check, want, got)) in
+        izip!(&checks[..4], expected.topics(), actual.topics()).enumerate()
     {
-        // Skip topic[0] for non-anonymous events (already checked above)
-        if i == 0 && !is_anonymous {
-            continue;
-        }
-
-        // Only check if the corresponding check flag is set
-        if i < checks.len() && checks[i] && expected_topic != actual_topic {
-            let param_idx = if is_anonymous {
-                i // For anonymous events, topic[0] is param 0
-            } else {
-                i - 1 // For regular events, topic[0] is event signature, so topic[1] is param 0
-            };
-            mismatches
-                .push(format!("param {param_idx}: expected={expected_topic}, got={actual_topic}"));
+        // Topic 0 of a non-anonymous log is the signature, compared above.
+        if (is_anonymous || i > 0) && *check && want != got {
+            mismatches.push(format!("topic {i}: expected={want}, got={got}"));
         }
     }
-
-    // Check data (non-indexed parameters)
-    if checks[4] && expected_data != actual_data {
-        let num_indexed_params = if is_anonymous {
-            expected.topics().len()
-        } else {
-            expected.topics().len().saturating_sub(1)
-        };
-
-        for (i, (expected_chunk, actual_chunk)) in
-            expected_data.chunks(32).zip(actual_data.chunks(32)).enumerate()
-        {
-            if expected_chunk != actual_chunk {
-                let param_idx = num_indexed_params + i;
-                mismatches.push(format!(
-                    "param {}: expected={}, got={}",
-                    param_idx,
-                    hex::encode_prefixed(expected_chunk),
-                    hex::encode_prefixed(actual_chunk)
-                ));
+    if checks[4] {
+        for (i, (want, got)) in expected_data.chunks(32).zip(actual_data.chunks(32)).enumerate() {
+            if want != got {
+                let (want, got) = (hex::encode_prefixed(want), hex::encode_prefixed(got));
+                mismatches.push(format!("data word {i}: expected={want}, got={got}"));
             }
         }
     }
@@ -503,10 +477,7 @@ impl UnmetEmit {
             Self::Count { expected, actual } => {
                 Error::encode(format!("log emitted {actual} times, expected {expected}"))
             }
-            Self::Failed => Error::encode(
-                "expected an emit, but the call reverted instead. \
-                 ensure you're testing the happy path when using `expectEmit`",
-            ),
+            Self::Failed => Error::encode(CALL_REVERTED),
         }
     }
 }
@@ -527,23 +498,18 @@ pub(crate) fn check_call_emits(
         return None;
     }
 
-    let expected_counts = tracker
-        .iter()
-        .filter_map(|(expected, count_map)| {
-            let count = matched_count(expected.address, count_map, expected.log.as_ref());
-            (count != expected.count).then_some((expected, count))
-        })
-        .collect::<Vec<_>>();
-
     if let Some((expected, _)) =
         tracker.iter().find(|(expected, _)| !expected.found && expected.count > 0)
     {
         return Some(UnmetEmit::Unmatched(expected.clone()));
     }
 
-    if let Some((expected, count)) = expected_counts.first() {
+    if let Some((expected, actual)) = tracker.iter().find_map(|(expected, count_map)| {
+        let count = matched_count(expected.address, count_map, expected.log.as_ref());
+        (count != expected.count).then_some((expected.count, count))
+    }) {
         return Some(if succeeded {
-            UnmetEmit::Count { expected: expected.count, actual: *count }
+            UnmetEmit::Count { expected, actual }
         } else {
             UnmetEmit::Failed
         });
@@ -563,12 +529,7 @@ pub(crate) fn first_unmet_root_emit(
     succeeded: bool,
 ) -> Option<&'static str> {
     // A count=0 expectation is met when its log was never emitted.
-    for (expected, _) in tracker.iter_mut() {
-        if expected.count == 0 && !expected.found {
-            expected.found = true;
-        }
-    }
-    tracker.retain(|(expected, _)| !expected.found);
+    tracker.retain(|(expected, _)| !expected.found && expected.count != 0);
     if tracker.is_empty() {
         return None;
     }
@@ -576,8 +537,7 @@ pub(crate) fn first_unmet_root_emit(
         "expected an emit, but no logs were emitted afterwards. \
          you might have mismatched events or not enough events were emitted"
     } else {
-        "expected an emit, but the call reverted instead. \
-         ensure you're testing the happy path when using `expectEmit`"
+        CALL_REVERTED
     })
 }
 
@@ -846,6 +806,22 @@ mod tests {
             "log != expected log"
         );
         assert!(resolved, "non-anonymous log mismatches resolve signatures");
+
+        // Undecodable logs report raw positions, and never topic 0 of a non-anonymous log.
+        let expected = log(EMITTER, vec![TOPIC_A, TOPIC_A], b"");
+        let mismatch = EmitMismatch::Log { actual: log(EMITTER, vec![TOPIC_A, TOPIC_B], b"").data };
+        assert_eq!(
+            mismatch.to_error_msg(|| None, ALL, Some(&expected.data), false),
+            "log mismatch at topic 1: \
+             expected=0x000000000000000000000000000000000000000000000000000000000000000a, \
+             got=0x000000000000000000000000000000000000000000000000000000000000000b"
+        );
+        let mismatch = EmitMismatch::Log { actual: log(EMITTER, vec![TOPIC_B, TOPIC_A], b"").data };
+        let no_signature = [false, true, true, true, true];
+        assert_eq!(
+            mismatch.to_error_msg(|| None, no_signature, Some(&expected.data), false),
+            "log != expected log"
+        );
     }
 
     /// Signatures are only resolved for non-anonymous log mismatches.

@@ -44,21 +44,17 @@ pub struct ResolvedLane {
 
 /// Parses a fee token address, numeric TIP-20 token id, or known Tempo fee-token symbol.
 pub fn parse_fee_token_address(symbol_or_address: &str) -> eyre::Result<Address> {
-    parse_fee_token_symbol(symbol_or_address).map_or_else(
-        || {
-            if let Ok(address) = Address::from_str(symbol_or_address) {
-                return Ok(address);
-            }
-
-            symbol_or_address.parse::<u64>().map(token_id_to_address).map_err(|e| {
-                eyre!(
-                    "invalid fee token '{symbol_or_address}': expected address, numeric TIP-20 token \
-                     id, or one of PathUSD, AlphaUSD, BetaUSD, ThetaUSD, OUSD: {e}"
-                )
-            })
-        },
-        Ok,
-    )
+    if let Some(address) = parse_fee_token_symbol(symbol_or_address)
+        .or_else(|| Address::from_str(symbol_or_address).ok())
+    {
+        return Ok(address);
+    }
+    symbol_or_address.parse::<u64>().map(Address::new_tip20).map_err(|e| {
+        eyre!(
+            "invalid fee token '{symbol_or_address}': expected address, numeric TIP-20 token \
+             id, or one of PathUSD, AlphaUSD, BetaUSD, ThetaUSD, OUSD: {e}"
+        )
+    })
 }
 
 fn parse_fee_token_symbol(symbol: &str) -> Option<Address> {
@@ -70,13 +66,6 @@ fn parse_fee_token_symbol(symbol: &str) -> Option<Address> {
         "ousd" => Some(OUSD_ADDRESS),
         _ => None,
     }
-}
-
-fn token_id_to_address(token_id: u64) -> Address {
-    let mut address_bytes = [0u8; 20];
-    address_bytes[..12].copy_from_slice(&Address::TIP20_PREFIX);
-    address_bytes[12..20].copy_from_slice(&token_id.to_be_bytes());
-    Address::from(address_bytes)
 }
 
 /// Loads a TOML lanes file from `path`.

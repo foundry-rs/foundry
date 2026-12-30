@@ -1,4 +1,4 @@
-use crate::tempo::configurable_account::ConfigurableAccountSigner;
+use crate::tempo::TempoAccountSigner;
 use alloy_consensus::{
     BlobTransactionSidecar, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant,
 };
@@ -17,8 +17,8 @@ use tempo_alloy::{
     rpc::{ConfigurableAccountSimulationSpec, TempoTransactionRequest},
 };
 use tempo_primitives::{
-    SignatureType, TempoTxType,
-    transaction::{Call, TempoSignedAuthorization},
+    TempoTxType,
+    transaction::{Call, SignatureType, TempoSignedAuthorization},
 };
 
 #[cfg(feature = "base")]
@@ -212,17 +212,6 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         self
     }
 
-    /// Clone this request and prepare it for browser-wallet gas estimation.
-    ///
-    /// Complete signer hints are preserved. Missing or incomplete hints default to a conservative
-    /// WebAuthn signature size.
-    fn browser_wallet_gas_estimation_request(&self) -> Self
-    where
-        Self: Clone,
-    {
-        self.clone()
-    }
-
     /// Get the access key ID for a Tempo transaction.
     fn key_id(&self) -> Option<Address> {
         None
@@ -239,6 +228,9 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         self.set_key_id(key_id);
         self
     }
+
+    /// Set the type of the key whose signature gas estimation models for a Tempo transaction.
+    fn set_key_type(&mut self, _key_type: SignatureType) {}
 
     /// Set the configurable account owner quorum that gas estimation models for the sender of a
     /// Tempo transaction signed with a `0x05` signature.
@@ -334,13 +326,13 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         )))
     }
 
-    /// Sign a prepared request as a Tempo configurable account with its owners' approvals.
-    fn sign_with_configurable_account(
+    /// Sign a prepared request as a Tempo configurable account or with a post-quantum key.
+    fn sign_with_tempo_account(
         self,
-        _signer: &ConfigurableAccountSigner,
+        _signer: &TempoAccountSigner,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send {
         std::future::ready(Err(eyre::eyre!(
-            "Tempo configurable accounts are not supported for this network"
+            "Tempo account signers are not supported for this network"
         )))
     }
 }
@@ -479,12 +471,6 @@ impl FoundryTransactionBuilder<Optimism> for OpTransactionRequest {
     }
 }
 
-/// Viem's Tempo formatter uses a 1,400-byte WebAuthn placeholder when the signature is not yet
-/// available. Tempo RPC encodes that size as a two-byte big-endian `keyData` value (`0x0578`).
-///
-/// See <https://github.com/wevm/viem/blob/61a40ec943652a09ee6622e2349c5fedca97ed5e/src/tempo/Formatters.ts#L148-L159>.
-const TEMPO_BROWSER_WEBAUTHN_DATA_SIZE: u16 = 1_400;
-
 impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
     fn reset_gas_limit(&mut self) {
         self.gas = None;
@@ -567,26 +553,16 @@ impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
         self.nonce_key = Some(nonce_key);
     }
 
-    fn browser_wallet_gas_estimation_request(&self) -> Self {
-        let mut request = self.clone();
-        if request.key_type.is_none() {
-            request.key_type = Some(SignatureType::WebAuthn);
-            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
-        } else if matches!(request.key_type, Some(SignatureType::WebAuthn))
-            && request.key_data.is_none()
-        {
-            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
-        }
-        request.convert_create_to_call();
-        request
-    }
-
     fn key_id(&self) -> Option<Address> {
         self.key_id
     }
 
     fn set_key_id(&mut self, key_id: Address) {
         self.key_id = Some(key_id);
+    }
+
+    fn set_key_type(&mut self, key_type: SignatureType) {
+        self.key_type = Some(key_type);
     }
 
     fn set_configurable_account_simulation(&mut self, spec: ConfigurableAccountSimulationSpec) {
@@ -655,10 +631,7 @@ impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
         wallet.sign_request(self).await.map(|envelope| envelope.encoded_2718()).map_err(Into::into)
     }
 
-    async fn sign_with_configurable_account(
-        self,
-        signer: &ConfigurableAccountSigner,
-    ) -> Result<Vec<u8>> {
+    async fn sign_with_tempo_account(self, signer: &TempoAccountSigner) -> Result<Vec<u8>> {
         signer.sign_request(self).await.map(|envelope| envelope.encoded_2718())
     }
 }

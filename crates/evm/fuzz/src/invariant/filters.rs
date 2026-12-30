@@ -2,11 +2,12 @@ use alloy_json_abi::{Function, JsonAbi};
 use alloy_primitives::{Address, Selector};
 use foundry_compilers::ArtifactId;
 use foundry_evm_core::utils::get_function;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Contains which contracts are to be targeted or excluded on an invariant test through their
 /// artifact identifiers.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactFilters {
     /// List of `contract_path:contract_name` along with selectors, which are to be targeted. If
     /// list of functions is not empty, target only those.

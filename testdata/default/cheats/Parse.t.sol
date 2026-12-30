@@ -149,9 +149,37 @@ contract ParseTest is Test {
         );
     }
 
+    // The parser already takes hex without "0x", so these fail for their own reason, and adding the
+    // prefix would not help.
+    function testParseErrorBytesNoPrefixHint() public {
+        assertParseErrorReason(abi.encodeCall(vm.parseBytes32, ("12")), "invalid string length");
+        assertParseErrorReason(abi.encodeCall(vm.parseBytes, ("123")), "odd number of digits");
+        assertParseErrorReason(abi.encodeCall(vm.parseBytes32, ("")), "parser error");
+        assertParseErrorReason(
+            abi.encodeWithSignature("parseJsonBytes32(string,string)", '{"a":"12"}', ".a"), "invalid string length"
+        );
+        // An empty `bytes` value is the one case the prefix fixes.
+        assertParseError(
+            abi.encodeCall(vm.parseBytes, ("")),
+            "vm.parseBytes: failed parsing \"\" as type `bytes`: missing hex prefix (\"0x\") for hex string"
+        );
+    }
+
     function assertParseError(bytes memory call, string memory expected) internal {
         (bool success, bytes memory data) = address(vm).call(call);
         assertTrue(!success);
         assertEq(data, abi.encodeWithSignature("CheatcodeError(string)", expected));
+    }
+
+    function assertParseErrorReason(bytes memory call, string memory reason) internal {
+        (bool success, bytes memory data) = address(vm).call(call);
+        assertTrue(!success);
+        bytes memory encoded = new bytes(data.length - 4);
+        for (uint256 i = 0; i < encoded.length; i++) {
+            encoded[i] = data[i + 4];
+        }
+        string memory message = abi.decode(encoded, (string));
+        assertTrue(vm.contains(message, reason), message);
+        assertTrue(!vm.contains(message, "missing hex prefix"), message);
     }
 }

@@ -9,8 +9,8 @@ Flags protected public or external functions that change ownership, roles, or ot
 state used in authorization checks without a related event containing the changed value
 or key.
 
-Constructors, unprotected setters, and fixed-value assignments are excluded, except
-clearing the authority used to authorize the update.
+Constructors, unprotected setters, transient state, and fixed-value assignments are excluded,
+except clearing the persistent authority used to authorize the update.
 
 A related event can appear before or after the write within the same straight-line path,
 including in an internal helper. An event confined to a conditional branch, a

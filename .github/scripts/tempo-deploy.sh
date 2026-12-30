@@ -24,6 +24,20 @@ fi
 
 echo -e "\n=== USING FEE TOKEN: $FEE_TOKEN ==="
 
+# The testnet faucet stopped minting BetaUSD and ThetaUSD. Buy the missing ones with PathUSD on the
+# stablecoin DEX, because the deployments pay fees in them.
+buy_fee_tokens() {
+  local addr="$1" pk="$2" token bal
+  for token in 0x20C0000000000000000000000000000000000002 0x20C0000000000000000000000000000000000003; do
+    bal=$(cast call --rpc-url "$ETH_RPC_URL" "$token" 'balanceOf(address)(uint256)' "$addr")
+    if [[ "$bal" == "0" ]]; then
+      cast erc20 approve 0x20c0000000000000000000000000000000000000 0xdec0000000000000000000000000000000000000 10000000000 --rpc-url "$ETH_RPC_URL" --private-key "$pk" >/dev/null
+      cast send 0xdec0000000000000000000000000000000000000 'swapExactAmountIn(address,address,uint128,uint128)' 0x20c0000000000000000000000000000000000000 "$token" 10000000000 9000000000 --rpc-url "$ETH_RPC_URL" --private-key "$pk" >/dev/null
+      echo "Bought $(cast call --rpc-url "$ETH_RPC_URL" "$token" 'balanceOf(address)(uint256)' "$addr") of $token"
+    fi
+  done
+}
+
 wallet_json_field() {
   local wallet_json="$1"
   local field="$2"
@@ -63,6 +77,10 @@ else
 
   echo -e "\n=== WAIT FOR BLOCKS TO MINE ==="
   sleep 5
+
+  if [[ ${#FEE_TOKEN_ARG[@]} -eq 0 ]]; then
+    buy_fee_tokens "$ADDR" "$PK"
+  fi
 fi
 
 echo -e "\n=== FORGE SCRIPT DEPLOY ==="

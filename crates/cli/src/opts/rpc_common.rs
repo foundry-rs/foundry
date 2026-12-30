@@ -9,7 +9,6 @@ use foundry_config::{
         value::{Dict, Map},
     },
 };
-use serde::Serialize;
 use std::borrow::Cow;
 
 /// Common RPC-related options shared across CLI commands.
@@ -22,11 +21,10 @@ use std::borrow::Cow;
 /// fallback; otherwise it would be inherited by `EvmArgs` and silently
 /// fork all `forge test` runs. Cast resolves `ETH_RPC_URL` explicitly
 /// at the call site (see [`super::RpcOpts::url`]).
-#[derive(Clone, Debug, Default, Serialize, Parser)]
+#[derive(Clone, Debug, Default, Parser)]
 pub struct RpcCommonOpts {
     /// The RPC endpoint.
     #[arg(short, long, visible_alias = "fork-url", value_name = "URL")]
-    #[serde(rename = "eth_rpc_url", skip_serializing_if = "Option::is_none")]
     pub rpc_url: Option<String>,
 
     /// Allow insecure RPC connections (accept invalid HTTPS certificates).
@@ -34,7 +32,6 @@ pub struct RpcCommonOpts {
     /// When the provider's inner runtime transport variant is HTTP, this configures the reqwest
     /// client to accept invalid certificates.
     #[arg(short = 'k', long = "insecure", default_value = "false")]
-    #[serde(skip)]
     pub accept_invalid_certs: bool,
 
     /// Timeout for the RPC request in seconds.
@@ -43,7 +40,6 @@ pub struct RpcCommonOpts {
     ///
     /// Default value: 45
     #[arg(long, env = "ETH_RPC_TIMEOUT")]
-    #[serde(rename = "eth_rpc_timeout", skip_serializing_if = "Option::is_none")]
     pub rpc_timeout: Option<u64>,
 
     /// Disable automatic proxy detection.
@@ -52,7 +48,6 @@ pub struct RpcCommonOpts {
     /// system proxy detection causes crashes. When enabled, HTTP_PROXY/HTTPS_PROXY environment
     /// variables and system proxy settings will be ignored.
     #[arg(long = "no-proxy", alias = "disable-proxy", default_value = "false")]
-    #[serde(skip)]
     pub no_proxy: bool,
 
     /// Sets the number of assumed available compute units per second for this provider.
@@ -61,14 +56,12 @@ pub struct RpcCommonOpts {
     ///
     /// See also <https://docs.alchemy.com/reference/compute-units#what-are-cups-compute-units-per-second>
     #[arg(long, alias = "cups", value_name = "CUPS")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub compute_units_per_second: Option<u64>,
 
     /// Disables rate limiting for this node's provider.
     ///
     /// See also <https://docs.alchemy.com/reference/compute-units#what-are-cups-compute-units-per-second>
     #[arg(long, value_name = "NO_RATE_LIMITS", visible_alias = "no-rate-limit")]
-    #[serde(skip)]
     pub no_rpc_rate_limit: bool,
 }
 
@@ -99,7 +92,9 @@ impl RpcCommonOpts {
         if let Ok(Some(url)) = self.url(None) {
             dict.insert("eth_rpc_url".into(), url.into_owned().into());
         }
-        if let Some(rpc_timeout) = self.rpc_timeout {
+        if let Some(rpc_timeout) = self.rpc_timeout
+            && Config::option_outranks_env("eth_rpc_timeout", &rpc_timeout, "ETH_RPC_TIMEOUT")
+        {
             dict.insert("eth_rpc_timeout".into(), rpc_timeout.into());
         }
         if self.accept_invalid_certs {

@@ -87,7 +87,7 @@ pub(crate) async fn handle_traces(
             }
         }
         let project = config.project()?;
-        let compiler = ProjectCompiler::new();
+        let compiler = ProjectCompiler::new().dynamic_test_linking(config.dynamic_test_linking);
         let mut output = compiler.compile(&project)?;
         lower_sources(&mut output);
         let mut sources = ContractSources::from_project_output(&output, project.root(), None)?;

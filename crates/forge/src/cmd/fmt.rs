@@ -1,11 +1,14 @@
 use super::watch::WatchArgs;
 use clap::{Parser, ValueHint};
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::utils::{FoundryPathExt, LoadConfig};
 use foundry_common::{errors::convert_solar_errors, fs};
 use foundry_compilers::{compilers::solc::SolcLanguage, solc::SOLC_EXTENSIONS};
 use foundry_config::{
-    Config, filter::expand_globs, find_project_root, fmt::FormatterConfig,
+    Config,
+    filter::{expand_globs, is_ignored_path},
+    find_project_root,
+    fmt::FormatterConfig,
     impl_figment_convert_basic,
 };
 use rayon::prelude::*;
@@ -85,15 +88,11 @@ impl FmtArgs {
             .flat_map(fs::canonicalize_path)
             .collect::<Vec<_>>();
 
-        // Helper to check if a file path is under any of the given directories.
         let is_under_dir = |file_path: &Path, dirs: &[PathBuf]| -> bool {
-            let check_against_dir = |dir: &PathBuf| {
-                file_path.starts_with(dir)
-                    || cwd.join(file_path).starts_with(dir)
-                    || fs::canonicalize_path(file_path).is_ok_and(|p| p.starts_with(dir))
-            };
-
-            dirs.iter().any(check_against_dir)
+            !dirs.is_empty()
+                && (is_ignored_path(file_path, dirs, &cwd)
+                    || fs::canonicalize_path(file_path)
+                        .is_ok_and(|p| dirs.iter().any(|dir| p.starts_with(dir))))
         };
 
         // Directory walks follow symlinks, so only keep discovered files that resolve inside the
@@ -140,14 +139,12 @@ impl FmtArgs {
                     if path.is_dir() {
                         // Only explicitly requested library directories opt in to formatting libs.
                         let exclude_libs = default_paths || !is_under_dir(path, &libs);
-                        let dir = fs::canonicalize_path(path)?;
+                        let dir = fs::canonicalize_path(path)
+                            .wrap_err_with(|| format!("could not resolve `{}`", path.display()))?;
                         inputs.extend(
                             foundry_compilers::utils::source_files_iter(path, SOLC_EXTENSIONS)
                                 .filter(|p| {
-                                    !((!self.nearest
-                                        && (ignored.contains(p)
-                                            || ignored.contains(&cwd.join(p))
-                                            || is_under_dir(p, &ignored)))
+                                    !((!self.nearest && is_under_dir(p, &ignored))
                                         || (exclude_libs && is_under_dir(p, &libs)))
                                 })
                                 .filter(|p| is_contained(p, &dir, !default_paths)),
@@ -182,7 +179,8 @@ impl FmtArgs {
             let mut filtered_paths = Vec::with_capacity(paths.len());
 
             for path in std::mem::take(paths) {
-                let path = fs::canonicalize_path(path)?;
+                let path = fs::canonicalize_path(&path)
+                    .wrap_err_with(|| format!("could not resolve `{}`", path.display()))?;
                 let root = find_project_root(path.parent())?;
                 let (fmt_config, ignored) = match root_configs.entry(root) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -356,6 +354,7 @@ fn format_diff_summary<'a>(name: &str, diff: &'a TextDiff<'a, 'a, str>) -> Strin
             let s =
                 "--------------------------------------------------------------------------------";
             diff_summary.push_str(s);
+            diff_summary.push('\n');
         }
         for op in group {
             for change in diff.iter_inline_changes(&op) {

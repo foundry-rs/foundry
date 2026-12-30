@@ -209,6 +209,22 @@ contract UninitializedLocal {
         return x; //~WARN: local variable is read before being initialized
     }
 
+    // SHOULD WARN in source order: several findings in one function.
+    function manyReads() public pure returns (uint256) {
+        uint256 a;
+        uint256 b;
+        uint256 c;
+        uint256 d;
+        uint256 e;
+        uint256 f;
+        return a //~WARN: local variable is read before being initialized
+            + b //~WARN: local variable is read before being initialized
+            + c //~WARN: local variable is read before being initialized
+            + d //~WARN: local variable is read before being initialized
+            + e //~WARN: local variable is read before being initialized
+            + f; //~WARN: local variable is read before being initialized
+    }
+
     function foo() internal pure returns (uint256, uint256) {
         return (1, 2);
     }

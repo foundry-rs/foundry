@@ -2,7 +2,8 @@
 
 use super::*;
 use ::anvil::{
-    NodeConfig,
+    NodeConfig, NodeHandle,
+    eth::EthApi,
     logging::{LoggingManager, NodeLogLayer},
     spawn,
 };
@@ -11,6 +12,7 @@ use alloy_provider::{IpcConnect, Provider, builder};
 use alloy_rpc_types::TransactionRequest;
 use alloy_serde::WithOtherFields;
 use anvil_core::eth::EthRequest;
+use foundry_primitives::FoundryNetwork;
 use foundry_test_utils::{assert_data_eq, str};
 use serde_json::json;
 use std::{fs, sync::Arc, time::Duration};
@@ -58,20 +60,25 @@ fn node_log_subscriber(writer: Arc<fs::File>, verbosity: u8) -> tracing::Dispatc
     )
 }
 
+/// Signs a nonce 0 self transfer from the first dev account with a 30,000 gas limit.
+async fn sign_self_transfer(api: &EthApi<FoundryNetwork>, handle: &NodeHandle) -> String {
+    let from = handle.dev_accounts().next().unwrap();
+    let transaction = TransactionRequest::default()
+        .from(from)
+        .to(from)
+        .gas_limit(30_000)
+        .gas_price(2_000_000_000)
+        .nonce(0);
+    api.sign_transaction(WithOtherFields::new(transaction)).await.unwrap()
+}
+
 async fn assert_rpc_logs_preserve_failed_requests(trace: bool) {
     let file = tempfile::NamedTempFile::new().unwrap();
     let subscriber = rpc_subscriber(&file, trace);
     let raw = tokio::time::timeout(Duration::from_secs(10), async {
         let (api, handle) =
             spawn(NodeConfig::test().with_tracing(false).with_no_mining(true)).await;
-        let from = handle.dev_accounts().next().unwrap();
-        let transaction = TransactionRequest::default()
-            .from(from)
-            .to(from)
-            .gas_limit(30_000)
-            .gas_price(2_000_000_000)
-            .nonce(0);
-        let raw = api.sign_transaction(WithOtherFields::new(transaction)).await.unwrap();
+        let raw = sign_self_transfer(&api, &handle).await;
         let expected_hash = keccak256(raw.parse::<Bytes>().unwrap());
         // The current-thread runtime keeps spawned server tasks under this subscriber.
         let _subscriber = tracing::dispatcher::set_default(&subscriber);
@@ -177,14 +184,7 @@ RPC request failed method="hardhat_reset" id=Number(7) params=[[["[REDACTED_URL]
 #[tokio::test]
 async fn mining_logs_omit_signed_transactions() {
     let (api, handle) = spawn(NodeConfig::test().with_tracing(false).with_no_mining(true)).await;
-    let from = handle.dev_accounts().next().unwrap();
-    let transaction = TransactionRequest::default()
-        .from(from)
-        .to(from)
-        .gas_limit(30_000)
-        .gas_price(2_000_000_000)
-        .nonce(0);
-    let raw = api.sign_transaction(WithOtherFields::new(transaction)).await.unwrap();
+    let raw = sign_self_transfer(&api, &handle).await;
     let hash = api.send_raw_transaction(raw.parse().unwrap()).await.unwrap();
     api.evm_set_block_gas_limit(U256::from(21_000)).unwrap();
 

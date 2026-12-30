@@ -24,6 +24,8 @@ use watchexec::{
     Watchexec,
     action::ActionHandler,
     command::{Command, Program},
+    error::RuntimeError,
+    filter::Filterer,
     job::{CommandState, Job},
     paths::summarise_events_to_env,
 };
@@ -33,6 +35,8 @@ use watchexec_events::{
 };
 use watchexec_signals::Signal;
 use yansi::{Color, Paint};
+
+mod deps;
 
 type SpawnHook = Arc<dyn Fn(&[Event], &mut TokioCommand) + Send + Sync + 'static>;
 type KeyboardConfig = Arc<OnceLock<Weak<watchexec::Config>>>;
@@ -391,43 +395,72 @@ pub async fn watch_gas_snapshot(args: GasSnapshotArgs) -> Result<()> {
 pub async fn watch_test(args: TestArgs) -> Result<()> {
     let config: Config = args.build.load_config()?;
     let filter = args.filter(&config)?;
-    // Marker to check whether to override the command.
-    let no_reconfigure = filter.args().test_pattern.is_some()
+    let watch_deps = args.watch_deps;
+    // Config exclusions still apply alongside the generated --match-path. Explicit CLI
+    // filters take precedence in dependency mode, including negative filters.
+    let no_reconfigure = args.watch.run_all
+        || filter.args().test_pattern.is_some()
         || filter.args().path_pattern.is_some()
         || filter.args().contract_pattern.is_some()
-        || args.watch.run_all;
+        || (watch_deps && (args.rerun || !args.filter.is_empty()));
 
     let last_test_files = Mutex::new(HashSet::<String>::default());
-    let project_root = config.root.clone();
-    let test_failures_file = config.test_failures_file.clone();
+    let default_paths = [config.test.clone(), config.src.clone()];
     let rerun_failed = args.watch.rerun_failed;
     let watch_keyboard = std::io::stdin().is_terminal();
 
     let (config, keyboard_config) = args.watch.watchexec_config_with_override(
-        || Ok([&config.test, &config.src]),
+        || Ok(default_paths),
         watch_keyboard,
         move |events, command| {
             let rerun = if keyboard_action(events) == Some(KeyboardAction::Rerun) {
                 TestRerun::Unchanged
-            } else if rerun_failed && test_failures_file.exists() {
+            } else if rerun_failed && config.test_failures_file.exists() {
                 TestRerun::Failures
+            } else if no_reconfigure {
+                TestRerun::Unchanged
+            } else if watch_deps {
+                // A child loads config afresh. Never apply a selection from stale remappings.
+                args.build
+                    .load_config_no_warnings()
+                    .ok()
+                    .filter(|new| new == &config)
+                    .and_then(|current| deps::affected_tests(&current, events))
+                    .map_or(TestRerun::Unchanged, TestRerun::MatchPath)
             } else {
-                changed_test_rerun(
-                    events,
-                    &mut last_test_files.lock(),
-                    &project_root,
-                    no_reconfigure,
-                )
+                changed_test_rerun(events, &mut last_test_files.lock(), &config.root)
             };
             rerun.apply(command);
         },
     )?;
+
+    config.filterer(TestWatchFilter);
 
     if watch_keyboard {
         let _ = sh_eprintln!("[Press 'a' to rerun all tests]");
     }
 
     run_inner(config, keyboard_config).await
+}
+
+/// Discard editor-only writes before they can restart a test run.
+#[derive(Debug)]
+struct TestWatchFilter;
+
+impl Filterer for TestWatchFilter {
+    fn check_event(&self, event: &Event, _: Priority) -> Result<bool, RuntimeError> {
+        let mut paths = event.paths().peekable();
+        Ok(paths.peek().is_none() || paths.any(|(path, _)| !is_editor_backup(path)))
+    }
+}
+
+fn is_editor_backup(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str).and_then(|name| name.rsplit_once(".sol")).is_some_and(
+        |(stem, suffix)| {
+            matches!(suffix, "~" | "___jb_tmp___" | "___jb_old___")
+                || (stem.starts_with('.') && matches!(suffix, ".swp" | ".swo" | ".swn" | ".swx"))
+        },
+    )
 }
 
 /// How `forge test --watch` narrows the test command for one batch of events.
@@ -437,7 +470,7 @@ enum TestRerun {
     Unchanged,
     /// Rerun the failures that the last run recorded, ahead of anything else.
     Failures,
-    /// Run only the tests of this project-relative file.
+    /// Run only tests matching this project-relative glob.
     MatchPath(String),
 }
 
@@ -462,13 +495,10 @@ impl TestRerun {
 ///
 /// A single changed test file becomes the last test files, so later changes to non-test files
 /// keep running its tests.
-///
-/// `no_reconfigure` keeps the command as given, for runs that the user already filtered.
 fn changed_test_rerun(
     events: &[Event],
     last_test_files: &mut HashSet<String>,
     project_root: &Path,
-    no_reconfigure: bool,
 ) -> TestRerun {
     let mut changed_sol_test_files: HashSet<_> = events
         .iter()
@@ -504,7 +534,7 @@ fn changed_test_rerun(
 
     trace!(?file, "reconfigure test command");
 
-    if no_reconfigure { TestRerun::Unchanged } else { TestRerun::MatchPath(file) }
+    TestRerun::MatchPath(file)
 }
 
 pub async fn watch_coverage(args: CoverageArgs) -> Result<()> {
@@ -654,6 +684,9 @@ fn clean_cmd_args(cmd_args: Vec<OsString>) -> Vec<OsString> {
             break;
         }
 
+        if arg == "--watch-deps" {
+            continue;
+        }
         match watch_flag(&arg, &value_less_short_flags) {
             WatchFlag::Other => {
                 let option = arg.as_encoded_bytes().strip_prefix(b"--").map(|bytes| {
@@ -848,7 +881,7 @@ mod tests {
         }
     }
 
-    fn path_event(path: &str) -> Event {
+    pub(super) fn path_event(path: &str) -> Event {
         Event {
             tags: vec![Tag::Path { path: PathBuf::from(path), file_type: None }],
             ..Default::default()
@@ -856,29 +889,43 @@ mod tests {
     }
 
     #[test]
+    fn ignores_editor_writes_but_keeps_saves_and_keyboard_events() {
+        let accepts = |event: &Event| TestWatchFilter.check_event(event, Priority::Normal).unwrap();
+        assert!(!accepts(&path_event("src/.A.sol.swp")));
+        assert!(accepts(&path_event("test/.env")));
+        assert!(accepts(&key_event('a', Modifiers::default())));
+
+        let mut rename = path_event("src/A.sol___jb_tmp___");
+        assert!(!accepts(&rename));
+        rename.tags.extend(path_event("src/A.sol").tags);
+        assert!(accepts(&rename));
+    }
+
+    #[test]
+    fn watch_deps_requires_watch_and_stays_out_of_the_child() {
+        assert!(TestArgs::try_parse_from(["forge", "--watch-deps"]).is_err());
+        assert!(TestArgs::parse_from(["forge", "-w", "--watch-deps"]).watch_deps);
+        assert_eq!(
+            clean(&["forge", "test", "--watch", "src", "--watch-deps", "--offline"]),
+            ["forge", "test", "--offline"]
+        );
+    }
+
+    #[test]
     fn narrows_test_reruns_to_changed_test_file() {
-        let rerun = |events: &[Event], no_reconfigure| {
-            changed_test_rerun(
-                events,
-                &mut HashSet::default(),
-                Path::new("/project"),
-                no_reconfigure,
-            )
+        let rerun = |events: &[Event]| {
+            changed_test_rerun(events, &mut HashSet::default(), Path::new("/project"))
         };
 
         assert_eq!(
-            rerun(&[path_event("/project/test/A.t.sol")], false),
+            rerun(&[path_event("/project/test/A.t.sol")]),
             TestRerun::MatchPath("test/A.t.sol".to_string())
         );
-        assert_eq!(rerun(&[path_event("/project/test/A.t.sol")], true), TestRerun::Unchanged);
         assert_eq!(
-            rerun(
-                &[path_event("/project/test/A.t.sol"), path_event("/project/test/B.t.sol")],
-                false
-            ),
+            rerun(&[path_event("/project/test/A.t.sol"), path_event("/project/test/B.t.sol")]),
             TestRerun::Unchanged
         );
-        assert_eq!(rerun(&[path_event("/project/src/A.sol")], false), TestRerun::Unchanged);
+        assert_eq!(rerun(&[path_event("/project/src/A.sol")]), TestRerun::Unchanged);
 
         let mut last = HashSet::from_iter(["/project/test/B.t.sol".to_string()]);
         assert_eq!(
@@ -886,7 +933,6 @@ mod tests {
                 &[path_event("/project/src/A.sol")],
                 &mut last,
                 Path::new("/project"),
-                false,
             ),
             TestRerun::MatchPath("test/B.t.sol".to_string())
         );
@@ -900,7 +946,6 @@ mod tests {
                 &[path_event("/project-extra/test/Foo.t.sol")],
                 &mut HashSet::default(),
                 Path::new("/project"),
-                false,
             ),
             TestRerun::MatchPath("/project-extra/test/Foo.t.sol".to_string())
         );
@@ -913,7 +958,6 @@ mod tests {
             &[path_event(r"C:\work\app\test\Foo.t.sol")],
             &mut HashSet::default(),
             Path::new(r"C:\work\app"),
-            false,
         );
         let TestRerun::MatchPath(pattern) = rerun else { panic!("expected a path filter") };
         assert_eq!(pattern, r"test\Foo.t.sol");
@@ -932,7 +976,6 @@ mod tests {
                 &[path_event("/project/test/A.t.sol")],
                 &mut last,
                 Path::new("/project"),
-                false
             ),
             TestRerun::MatchPath("test/A.t.sol".to_string())
         );
@@ -942,7 +985,6 @@ mod tests {
                 &[path_event("/project/src/A.sol")],
                 &mut last,
                 Path::new("/project"),
-                false,
             ),
             TestRerun::MatchPath("test/A.t.sol".to_string())
         );
@@ -952,7 +994,6 @@ mod tests {
                 &[path_event("/project/test/B.t.sol"), path_event("/project/test/C.t.sol")],
                 &mut last,
                 Path::new("/project"),
-                false
             ),
             TestRerun::Unchanged
         );
@@ -961,7 +1002,6 @@ mod tests {
                 &[path_event("/project/src/C.sol")],
                 &mut last,
                 Path::new("/project"),
-                false,
             ),
             TestRerun::Unchanged
         );

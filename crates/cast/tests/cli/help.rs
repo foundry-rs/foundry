@@ -62,7 +62,8 @@ Options:
           Print help (see a summary with '-h')
 
   -j, --threads <THREADS>
-          Number of threads to use. Specifying 0 defaults to the number of logical cores
+          Number of threads to use; also caps parallel solc processes. Specifying 0 defaults to the
+          number of logical cores
 ...
           [alias: --jobs]
 

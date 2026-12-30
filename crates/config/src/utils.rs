@@ -177,22 +177,6 @@ pub(crate) fn foundry_toml_dir_entries(root: impl AsRef<Path>) -> Vec<FoundryTom
     dirs
 }
 
-/// Returns a remapping for the given dir
-pub(crate) fn get_dir_remapping(dir: impl AsRef<Path>) -> Option<Remapping> {
-    let dir = dir.as_ref();
-    dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(|dir_name| {
-        let mut r = Remapping {
-            context: None,
-            name: format!("{dir_name}/"),
-            path: format!("{}", dir.display()),
-        };
-        if !r.path.ends_with('/') {
-            r.path.push('/')
-        }
-        r
-    })
-}
-
 /// Deserialize stringified percent. The value must be between 0 and 100 inclusive.
 pub(crate) fn deserialize_stringified_percent<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where

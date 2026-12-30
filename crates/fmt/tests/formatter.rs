@@ -1,5 +1,5 @@
 use forge_fmt::{DocCommentStyle, FormatterConfig};
-use foundry_config::fmt::{IndentStyle, SingleLineBlockStyle};
+use foundry_config::fmt::{IndentStyle, IntTypes, MultilineFuncHeaderStyle, SingleLineBlockStyle};
 use foundry_test_utils::init_tracing;
 use snapbox::{Data, assert_data_eq, str};
 use solar::{
@@ -386,6 +386,115 @@ fn disable_line_uses_comment_context() {
         format(source, Path::new("test.sol"), Arc::new(FormatterConfig::default())),
         expected
     );
+}
+
+#[test]
+fn disabled_line_inside_statement_prints_keywords_once() {
+    // Each directive covers only part of a statement, so the statement is printed while its
+    // disabled line is copied verbatim. The copy must not repeat a keyword or operator that the
+    // printer already printed.
+    let source = r#"contract C {
+    function f(uint256 kind) internal returns (uint256) {
+        if (kind == 1) a();
+        else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        if (kind == 3) a();
+        else b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        emit   Transfer(alpha00000001,     alpha00000002);
+        // forgefmt: disable-next-line
+        total = gasInstructionCount        * GAS_INSTRUCTION_SIZE
+            + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue =
+            Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
+        unchecked {
+            // forgefmt: disable-next-line
+            return gasInstructionCount        * GAS_INSTRUCTION_SIZE
+                + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 kind) internal returns (uint256) {
+        if (kind == 1) {
+            a();
+        } else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        if (kind == 3) a();
+        else b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        emit   Transfer(alpha00000001,     alpha00000002);
+        // forgefmt: disable-next-line
+        total = gasInstructionCount        * GAS_INSTRUCTION_SIZE
+            + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue = Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
+        unchecked {
+            // forgefmt: disable-next-line
+            return gasInstructionCount        * GAS_INSTRUCTION_SIZE
+                + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config.clone()), expected);
+    // A disabled line starts after the `\n` of a CRLF line break.
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
+}
+
+#[test]
+fn disabled_line_after_split_keyword_keeps_code() {
+    // The keyword ends a line and the disabled line after it is copied verbatim. The copy must not
+    // drop the start of that line, join it to the keyword, or put it inside a comment.
+    let source = r#"contract C {
+    function f(uint256 kind) internal {
+        if (kind == 1) {
+            a();
+        } else
+            if (kind == 2)   b(); // forgefmt: disable-line
+        unchecked // forgefmt: disable-line
+        {   total = kind   * 2; } // forgefmt: disable-line
+        unchecked // comment
+        {   total = kind   * 2; // forgefmt: disable-line
+            total   += 1;
+        }
+        // forgefmt: disable-next-line
+        foo = new
+            Foo(kind,   total); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        delete
+            values[  kind]; // forgefmt: disable-line
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 kind) internal {
+        if (kind == 1) {
+            a();
+        } else if (kind == 2)   b(); // forgefmt: disable-line
+        unchecked // forgefmt: disable-line
+        {   total = kind   * 2; } // forgefmt: disable-line
+        unchecked // comment
+        {   total = kind   * 2; // forgefmt: disable-line
+            total += 1;
+        }
+        // forgefmt: disable-next-line
+        foo = new
+            Foo(kind,   total); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        delete
+            values[  kind]; // forgefmt: disable-line
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config.clone()), expected);
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
 }
 
 #[test]
@@ -936,6 +1045,33 @@ fn doc_style_conversion_keeps_adjacent_regular_comments() {
     }
 }
 
+#[test]
+fn doc_style_conversion_replaces_line_terminators() {
+    for terminator in ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+        let source = format!(
+            "contract A {{\n    /**\n     * @notice a{terminator}b\n     */\n    function f() external {{}}\n}}\n"
+        );
+        let expected = "contract A {\n    /// @notice a b\n    function f() external {}\n}\n";
+        let config =
+            Arc::new(FormatterConfig { docs_style: DocCommentStyle::Line, ..Default::default() });
+        assert_data_eq!(format(&source, Path::new("test.sol"), config), expected);
+    }
+}
+
+// Multi-byte whitespace before the text of a doc block line used to panic on a byte offset inside
+// that whitespace.
+#[test]
+fn doc_block_line_starting_with_multibyte_whitespace() {
+    for whitespace in ['\u{a0}', '\u{2028}', '\u{3000}'] {
+        let source = format!(
+            "contract A {{\n    /**\n     * a\n{whitespace}b\n     */\n    function f() external {{}}\n}}\n"
+        );
+        let expected =
+            "contract A {\n    /**\n     * a\n     * b\n     */\n    function f() external {}\n}\n";
+        assert_data_eq!(format(&source, Path::new("test.sol"), Default::default()), expected);
+    }
+}
+
 fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
 }
@@ -1398,8 +1534,9 @@ fn for_normalization_is_stable() {
 
 #[test]
 fn existing_condition_layouts_are_preserved() {
-    for source in [
-        r#"contract C {
+    for (source, expected) in [
+        (
+            r#"contract C {
     function f() external {
         if (_sel == this.superchainConfigProxy.selector) _superchainConfigProxy = _addr;
         else if (_sel == this.delayedWethPermissionlessGameProxy.selector) _delayedWethPermissionlessGameProxy = _addr;
@@ -1407,7 +1544,11 @@ fn existing_condition_layouts_are_preserved() {
     }
 }
 "#,
-        r#"contract C {
+            None,
+        ),
+        // The header ends at column 119, so the body does not fit beside it.
+        (
+            r#"contract C {
     function f() external {
         for (uint256 i; i < logs.length; ++i) {
             Vm.Log memory entry = logs[i];
@@ -1417,9 +1558,25 @@ fn existing_condition_layouts_are_preserved() {
     }
 }
 "#,
+            Some(
+                r#"contract C {
+    function f() external {
+        for (uint256 i; i < logs.length; ++i) {
+            Vm.Log memory entry = logs[i];
+            if (entry.emitter != address(hook) || entry.topics.length == 0 || entry.topics[0] != NATIVE_FEE_PAID_TOPIC)
+            {
+                continue;
+            }
+            ++count;
+        }
+    }
+}
+"#,
+            ),
+        ),
     ] {
         let config = Arc::new(FormatterConfig { line_length: 120, ..Default::default() });
-        assert_eq!(format(source, Path::new("test.sol"), config), source);
+        assert_eq!(format(source, Path::new("test.sol"), config), expected.unwrap_or(source));
     }
 }
 
@@ -1809,4 +1966,79 @@ fn ephyra_format_commented_expression(
         assert_eq!(formatted.matches(&format!("marker_{i}_")).count(), 1, "{formatted}");
     }
     assert_eq!(format(&formatted, path, config), formatted);
+}
+
+#[test]
+fn function_header_layout_measures_printed_int_types() {
+    // With `int_types = "short"` the header is printed with `uint` and fits in 120 columns, so the
+    // first pass must not split the parameters because the source spells `uint256`.
+    let source = r#"contract C {
+    function initCode(address implementation_, bytes32 salt_, uint256 chainId_, address tokenContract_, uint256 tokenId_) internal pure returns (bytes memory result) {}
+}
+"#;
+    let expected = r#"contract C {
+    function initCode(address implementation_, bytes32 salt_, uint chainId_, address tokenContract_, uint tokenId_)
+        internal
+        pure
+        returns (bytes memory result)
+    {}
+}
+"#;
+    let config = Arc::new(FormatterConfig { int_types: IntTypes::Short, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn function_header_returns_layout_measures_printed_int_types() {
+    // `multiline_func_header = all` also sizes the return variables, which are printed as
+    // `uint256` although the source spells `uint`.
+    let source = r#"contract C {
+    function fabcdefghijklmnopqr(uint a, uint b, address c, int d) external view returns (uint x, uint y) {}
+}
+"#;
+    let expected = r#"contract C {
+    function fabcdefghijklmnopqr(
+        uint256 a,
+        uint256 b,
+        address c,
+        int256 d
+    )
+        external
+        view
+        returns (uint256 x, uint256 y)
+    {}
+}
+"#;
+    let config = Arc::new(FormatterConfig {
+        multiline_func_header: MultilineFuncHeaderStyle::All,
+        ..Default::default()
+    });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn variable_layout_measures_printed_int_types() {
+    // `uint` is printed as `uint256` by default, so the declaration is three columns wider than the
+    // source and the initializer has to move to its own line on the first pass.
+    let source = r#"contract C {
+    function f() external {
+        uint shares = _isRedeemAsync() ? _consumeClaimableWithdraw(assets, ownerOrController) : previewWithdraw(assets);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        uint256 shares =
+            _isRedeemAsync() ? _consumeClaimableWithdraw(assets, ownerOrController) : previewWithdraw(assets);
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
 }

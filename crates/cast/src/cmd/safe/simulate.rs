@@ -3,7 +3,7 @@ use super::{
     contracts::{ISafe, ISimulateTxAccessor, SIMULATE_TX_ACCESSOR_V1_4_1},
     deploy::ensure_contract,
     rpc_provider,
-    service::{SafeServiceOpts, SafeTransaction},
+    service::SafeServiceOpts,
 };
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, B256, Bytes, U256, hex};
@@ -44,19 +44,19 @@ impl SimulateArgs {
         let Self { safe, safe_tx_hash, from, accessor, service, rpc } = self;
         let (provider, chain_id) = rpc_provider(&rpc).await?;
         let transaction = service.get_transaction(chain_id, "v2", safe_tx_hash).await?;
-        transaction.verify_hash(safe, &provider, chain_id).await?;
+        let safe_tx = transaction.verify_hash(safe, &provider, chain_id).await?;
         transaction.show_transaction_summary(chain_id)?;
         ensure!(
-            SafeTransaction::number(&transaction.gas_price, "gasPrice")?.is_zero(),
+            safe_tx.gasPrice.is_zero(),
             "cannot simulate reimbursed Safe transactions (gasPrice > 0): SimulateTxAccessor does not enforce safeTxGas"
         );
         ensure_contract(&provider, accessor, "SimulateTxAccessor", "--accessor").await?;
 
         let accessor_call = ISimulateTxAccessor::simulateCall {
-            to: transaction.to,
-            value: SafeTransaction::number(&transaction.value, "value")?,
-            data: transaction.data.clone(),
-            operation: transaction.operation,
+            to: safe_tx.to,
+            value: safe_tx.value,
+            data: safe_tx.data,
+            operation: safe_tx.operation,
         }
         .abi_encode();
         let simulation_call = ISafe::simulateAndRevertCall {

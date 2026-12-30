@@ -10,7 +10,8 @@ use alloy_primitives::{
     map::{HashMap, HashSet},
 };
 use alloy_rlp::Encodable;
-use anvil_core::eth::transaction::PendingTransaction;
+use alloy_rpc_types::erc4337::TransactionConditional;
+use anvil_core::eth::{transaction::PendingTransaction, validity::ValidityPredicate};
 use parking_lot::RwLock;
 use std::{
     cmp::{Ordering, Reverse},
@@ -105,6 +106,11 @@ pub struct PoolTransaction<T> {
     pub priority: TransactionPriority,
     /// Whether this transaction is being replayed from chain history.
     pub is_replay: bool,
+    /// Predicates that must all hold where the transaction is included.
+    pub validity: Vec<ValidityPredicate>,
+    /// The `eth_sendRawTransactionConditional` condition that must hold where the transaction is
+    /// included.
+    pub conditional: Option<TransactionConditional>,
 }
 
 // == impl PoolTransaction ==
@@ -117,6 +123,8 @@ impl<T> PoolTransaction<T> {
             provides: vec![],
             priority: TransactionPriority { max_fee_per_gas: 0, max_priority_fee_per_gas: None },
             is_replay: false,
+            validity: vec![],
+            conditional: None,
         }
     }
 
@@ -167,14 +175,7 @@ where
     type Error = eyre::Error;
     fn try_from(value: AnyRpcTransaction) -> Result<Self, Self::Error> {
         let typed_transaction = T::try_from(value).map_err(Into::into)?;
-        let pending_transaction = PendingTransaction::new(typed_transaction)?;
-        Ok(Self {
-            pending_transaction,
-            requires: vec![],
-            provides: vec![],
-            priority: TransactionPriority::default(),
-            is_replay: false,
-        })
+        Ok(Self::new(PendingTransaction::new(typed_transaction)?))
     }
 }
 
@@ -470,7 +471,7 @@ impl<T> Iterator for TransactionsIterator<T> {
             let (_, best) = self.independent.pop_last()?;
             let hash = best.transaction.hash();
 
-            let Some(ready) = self.all.get(&hash).cloned() else { continue };
+            let Some(ready) = self.all.remove(&hash) else { continue };
 
             // Insert transactions that just got unlocked.
             for hash in &ready.unlocks {
@@ -573,6 +574,20 @@ impl<T> ReadyTransactions<T> {
         self.ready_tx.read().get(hash).cloned()
     }
 
+    /// Returns the ready transactions that `f` selects, without ranking them.
+    pub fn select(
+        &self,
+        mut f: impl FnMut(&PoolTransaction<T>) -> bool,
+    ) -> Vec<Arc<PoolTransaction<T>>> {
+        self.ready_tx
+            .read()
+            .values()
+            .map(|tx| &tx.transaction.transaction)
+            .filter(|tx| f(tx))
+            .cloned()
+            .collect()
+    }
+
     pub const fn provided_markers(&self) -> &HashMap<TxMarker, TxHash> {
         &self.provided_markers
     }
@@ -581,12 +596,6 @@ impl<T> ReadyTransactions<T> {
         let id = self.id;
         self.id = self.id.wrapping_add(1);
         id
-    }
-
-    /// Removes the transactions from the ready queue and returns the removed transactions.
-    /// This will also remove all transactions that depend on those.
-    pub fn clear_transactions(&mut self, tx_hashes: &[TxHash]) -> Vec<Arc<PoolTransaction<T>>> {
-        self.remove_with_markers(tx_hashes.to_vec(), None)
     }
 
     /// Removes the transactions that provide the marker

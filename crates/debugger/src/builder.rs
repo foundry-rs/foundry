@@ -54,14 +54,6 @@ impl DebuggerBuilder {
         self
     }
 
-    /// Extends the debug arena.
-    #[inline]
-    pub fn trace_arena(mut self, arena: CallTraceArena) -> Self {
-        self.trace_arenas.push(arena);
-        self.debug_steps.push(None);
-        self
-    }
-
     /// Extends the identified contracts from multiple decoders.
     #[inline]
     pub fn decoders(mut self, decoders: &[CallTraceDecoder]) -> Self {

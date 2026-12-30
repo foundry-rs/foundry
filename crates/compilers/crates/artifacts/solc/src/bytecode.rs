@@ -8,7 +8,7 @@ use alloy_primitives::{Address, Bytes, hex};
 use foundry_compilers_core::utils;
 use regex::Regex;
 use serde::{Deserialize, Serialize, Serializer};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,22 +80,7 @@ impl CompactBytecode {
     /// Returns true if the bytecode object is fully linked, false otherwise
     /// This is a noop if the bytecode object is already fully linked.
     pub fn link(&mut self, file: &str, library: &str, address: Address) -> bool {
-        if !self.object.is_unlinked() {
-            return true;
-        }
-
-        if let Some((key, mut contracts)) = self.link_references.remove_entry(file) {
-            if contracts.remove(library).is_some() {
-                self.object.link(file, library, address);
-            }
-            if !contracts.is_empty() {
-                self.link_references.insert(key, contracts);
-            }
-            if self.link_references.is_empty() {
-                return self.object.resolve().is_some();
-            }
-        }
-        false
+        self.object.link_reference(&mut self.link_references, file, library, address)
     }
 
     /// Returns the bytes of the bytecode object.
@@ -158,11 +143,7 @@ impl Bytecode {
 
     /// Same as `Bytecode::link` but with fully qualified name (`file.sol:Math`)
     pub fn link_fully_qualified(&mut self, name: &str, addr: Address) -> bool {
-        if let Some((file, lib)) = name.split_once(':') {
-            self.link(file, lib, addr)
-        } else {
-            false
-        }
+        name.split_once(':').is_some_and(|(file, lib)| self.link(file, lib, addr))
     }
 
     /// Tries to link the bytecode object with the `file` and `library` name.
@@ -171,22 +152,7 @@ impl Bytecode {
     /// Returns true if the bytecode object is fully linked, false otherwise
     /// This is a noop if the bytecode object is already fully linked.
     pub fn link(&mut self, file: &str, library: &str, address: Address) -> bool {
-        if !self.object.is_unlinked() {
-            return true;
-        }
-
-        if let Some((key, mut contracts)) = self.link_references.remove_entry(file) {
-            if contracts.remove(library).is_some() {
-                self.object.link(file, library, address);
-            }
-            if !contracts.is_empty() {
-                self.link_references.insert(key, contracts);
-            }
-            if self.link_references.is_empty() {
-                return self.object.resolve().is_some();
-            }
-        }
-        false
+        self.object.link_reference(&mut self.link_references, file, library, address)
     }
 
     /// Links the bytecode object with all provided `(file, lib, addr)`
@@ -196,12 +162,7 @@ impl Bytecode {
         S: AsRef<str>,
         T: AsRef<str>,
     {
-        for (file, lib, addr) in libs {
-            if self.link(file.as_ref(), lib.as_ref(), addr) {
-                return true;
-            }
-        }
-        false
+        libs.into_iter().any(|(file, lib, addr)| self.link(file.as_ref(), lib.as_ref(), addr))
     }
 
     /// Links the bytecode object with all provided `(fully_qualified, addr)`
@@ -210,12 +171,7 @@ impl Bytecode {
         I: IntoIterator<Item = (S, Address)>,
         S: AsRef<str>,
     {
-        for (name, addr) in libs {
-            if self.link_fully_qualified(name.as_ref(), addr) {
-                return true;
-            }
-        }
-        false
+        libs.into_iter().any(|(name, addr)| self.link_fully_qualified(name.as_ref(), addr))
     }
 
     /// Returns a reference to the underlying `Bytes` if the object is a valid bytecode.
@@ -241,6 +197,26 @@ pub enum BytecodeObject {
 }
 
 impl BytecodeObject {
+    fn link_reference(
+        &mut self,
+        references: &mut BTreeMap<String, BTreeMap<String, Vec<Offsets>>>,
+        file: &str,
+        library: &str,
+        address: Address,
+    ) -> bool {
+        if !self.is_unlinked() {
+            return true;
+        }
+        let Some(contracts) = references.get_mut(file) else { return false };
+        if contracts.remove(library).is_some() {
+            self.link(file, library, address);
+        }
+        if contracts.is_empty() {
+            references.remove(file);
+        }
+        references.is_empty() && self.resolve().is_some()
+    }
+
     /// Returns a reference to the underlying `Bytes` if the object is a valid bytecode.
     pub const fn as_bytes(&self) -> Option<&Bytes> {
         match self {
@@ -269,6 +245,14 @@ impl BytecodeObject {
         match self {
             Self::Bytecode(_) => None,
             Self::Unlinked(s) => Some(s.as_str()),
+        }
+    }
+
+    /// Returns the bytecode without a `0x` prefix, preserving library placeholders.
+    pub fn to_unprefixed_string(&self) -> Cow<'_, str> {
+        match self {
+            Self::Bytecode(code) => Cow::Owned(hex::encode(code)),
+            Self::Unlinked(code) => Cow::Borrowed(code.strip_prefix("0x").unwrap_or(code)),
         }
     }
 
@@ -346,12 +330,10 @@ impl BytecodeObject {
 
     /// Returns whether the bytecode contains a matching placeholder using the qualified name.
     pub fn contains_fully_qualified_placeholder(&self, name: &str) -> bool {
-        if let Self::Unlinked(unlinked) = self {
+        self.as_str().is_some_and(|unlinked| {
             unlinked.contains(&utils::library_hash_placeholder(name))
                 || unlinked.contains(&utils::library_fully_qualified_placeholder(name))
-        } else {
-            false
-        }
+        })
     }
 
     /// Returns whether the bytecode contains a matching placeholder.
@@ -366,11 +348,8 @@ impl BytecodeObject {
     pub fn strip_bytecode_placeholders(&self) -> Option<Bytes> {
         match &self {
             Self::Bytecode(bytes) => Some(bytes.clone()),
-            Self::Unlinked(s) => {
-                // Replace all __$xxx$__ placeholders with 20 zero bytes
-                let bytes = replace_placeholders_and_decode(s).ok()?;
-                Some(bytes.into())
-            }
+            // Replace all __$xxx$__ placeholders with 20 zero bytes
+            Self::Unlinked(s) => replace_placeholders_and_decode(s).ok().map(Into::into),
         }
     }
 }
@@ -454,10 +433,7 @@ pub fn serialize_bytecode_without_prefix<S>(
 where
     S: Serializer,
 {
-    match bytecode {
-        BytecodeObject::Bytecode(code) => s.serialize_str(&hex::encode(code)),
-        BytecodeObject::Unlinked(code) => s.serialize_str(code.strip_prefix("0x").unwrap_or(code)),
-    }
+    s.serialize_str(&bytecode.to_unprefixed_string())
 }
 
 // Replace all __$xxx$__ placeholders with 20 zero bytes

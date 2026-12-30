@@ -3,6 +3,8 @@
 use super::*;
 use alloy_primitives::bytes;
 use foundry_test_utils::{TestCommand, rpc::spawn_rpc_proxy_mapping_method};
+use tempo_contracts::precompiles::CURRENT_COMMITTEE_ADDRESS;
+use tempo_hardfork::TempoHardfork;
 
 // https://github.com/foundry-rs/foundry/issues/9476
 #[forgetest]
@@ -43,17 +45,7 @@ contract Counter {
    "#,
     );
 
-    // Deploy counter contract.
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     // Override state, `number()` should return overridden value.
     cmd.cast_fuse()
@@ -134,16 +126,7 @@ async fn cast_call_debug_trace_call_with_local_artifacts(prj: _, cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
 
     prj.initialize_default_contracts();
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     cmd.cast_fuse();
     cmd.set_current_dir(prj.root());
@@ -182,16 +165,7 @@ async fn cast_call_debug_trace_call_override_code_local_artifacts(prj: _, cmd: _
     prj.initialize_default_contracts();
 
     // Deploy counter contract, only to read its runtime bytecode back.
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     let runtime_code = cmd
         .cast_fuse()
@@ -240,17 +214,7 @@ async fn cast_call_debug_trace_call_local_artifacts_json_stdout(prj: _, cmd: _) 
 
     prj.initialize_default_contracts();
 
-    // Deploy counter contract.
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     cmd.cast_fuse();
     cmd.set_current_dir(prj.root());
@@ -395,12 +359,60 @@ async fn cast_call_trace_selects_tempo_network(cmd: _) {
     }
 }
 
+// tests that `cast call --trace --hardfork` executes with the given hardfork rather than the
+// node's.
+#[casttest]
+async fn cast_call_trace_hardfork(cmd: _) {
+    let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T8.into()));
+    let (_, handle) = anvil::spawn(config).await;
+    let committee = CURRENT_COMMITTEE_ADDRESS.to_string();
+    let rpc = handle.http_endpoint();
+    let args = ["call", &committee, "getCommitteeMembers()", "--rpc-url", &rpc, "--trace"];
+
+    cmd.cast_fuse().args(args).assert_success().stdout_eq(str![[r#"
+Traces:
+  [..] CurrentCommittee::getCommitteeMembers()
+    └─ ← [Return] 0, []
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    // The precompile was introduced in T8.
+    cmd.cast_fuse()
+        .args(args)
+        .args(["--hardfork", "tempo:T7"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Traces:
+  [..] 0xC077e00000000000000000000000000000000000::getCommitteeMembers()
+    └─ ← [OpcodeNotFound] EvmError: OpcodeNotFound
+
+
+[GAS]
+
+"#]])
+        .stderr_eq(str![[r#"
+Error: Transaction failed.
+
+"#]]);
+
+    cmd.cast_fuse().args(args).args(["--hardfork", "shanghai"]).assert_failure().stderr_eq(str![[
+        r#"
+Error: hardfork `Shanghai` conflicts with network config `tempo`
+
+"#
+    ]]);
+}
+
 // tests that `cast call --trace` executes the call with the configured gas limit or the limit given
 // via `--gas-limit` rather than running with an unbounded gas limit.
 // <https://github.com/foundry-rs/foundry/issues/15357>
 #[forgetest]
 async fn cast_call_trace_respects_gas_limits(prj: _, cmd: _) {
-    let (_api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let (_api, handle) = anvil::spawn(NodeConfig::test().with_gas_limit(Some(10_000_000))).await;
     let endpoint = handle.http_endpoint();
     prj.update_config(|config| config.gas_limit = 1_000_000.into());
 
@@ -410,6 +422,7 @@ async fn cast_call_trace_respects_gas_limits(prj: _, cmd: _) {
         r#"
 contract GasDependent {
     function run(uint256 maxGas) external view returns (uint256) {
+        require(block.gaslimit == 10_000_000, "wrong block gas limit");
         require(gasleft() < maxGas, "unrealistic gas limit");
         return gasleft();
     }

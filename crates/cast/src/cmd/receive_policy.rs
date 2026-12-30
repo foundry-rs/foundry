@@ -1,5 +1,8 @@
 use crate::{
-    cmd::{rpc_provider, tip20::send_tip20_transaction, tip403::policy_type_label},
+    cmd::{
+        print_json_success_or, rpc_provider, rpc_provider_and_addresses,
+        tip20::send_tip20_transaction, tip403::policy_type_label,
+    },
     tempo::{ensure_tempo_precompile_active, print_payload, tempo_provider},
     tx::{SendTxOpts, TxParams},
 };
@@ -34,31 +37,7 @@ pub enum ReceivePolicySubcommand {
     /// Set the caller's TIP-403 receive policy.
     ///
     /// Create the sender and token-filter policies referenced here with `cast tip403 create`.
-    Set {
-        /// Sender policy ID to evaluate for inbound transfer originators.
-        sender_policy_id: u64,
-
-        /// Token filter policy ID to evaluate for inbound TIP-20 tokens.
-        token_filter_id: u64,
-
-        /// Address authorized to recover held receipts. Defaults to originator recovery.
-        #[arg(long, value_name = "ADDRESS", default_value_t = Address::ZERO)]
-        recovery_authority: Address,
-
-        /// Print the calldata and receive-policy warning without sending a transaction.
-        #[arg(long, visible_alias = "dry-run")]
-        preview: bool,
-
-        /// Suppress the originator-recovery/system-sender warning.
-        #[arg(long)]
-        force: bool,
-
-        #[command(flatten)]
-        send_tx: SendTxOpts,
-
-        #[command(flatten)]
-        tx: TxParams,
-    },
+    Set(SetArgs),
 
     /// Get an account's configured receive policy.
     Get {
@@ -148,26 +127,7 @@ pub enum ReceivePolicyReceiptSubcommand {
 impl ReceivePolicySubcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Set {
-                sender_policy_id,
-                token_filter_id,
-                recovery_authority,
-                preview,
-                force,
-                send_tx,
-                tx,
-            } => {
-                set(
-                    sender_policy_id,
-                    token_filter_id,
-                    recovery_authority,
-                    preview,
-                    force,
-                    send_tx,
-                    tx,
-                )
-                .await?
-            }
+            Self::Set(args) => args.run().await?,
             Self::Get { account, rpc } => get(account, rpc).await?,
             Self::Validate { token, sender, receiver, rpc } => {
                 validate(token, sender, receiver, rpc).await?
@@ -188,73 +148,103 @@ impl ReceivePolicySubcommand {
     }
 }
 
-async fn set(
+/// CLI arguments for `cast receive-policy set`.
+#[derive(Clone, Debug, Parser)]
+pub struct SetArgs {
+    /// Sender policy ID to evaluate for inbound transfer originators.
     sender_policy_id: u64,
+
+    /// Token filter policy ID to evaluate for inbound TIP-20 tokens.
     token_filter_id: u64,
+
+    /// Address authorized to recover held receipts. Defaults to originator recovery.
+    #[arg(long, value_name = "ADDRESS", default_value_t = Address::ZERO)]
     recovery_authority: Address,
+
+    /// Print the calldata and receive-policy warning without sending a transaction.
+    #[arg(long, visible_alias = "dry-run")]
     preview: bool,
+
+    /// Suppress the originator-recovery/system-sender warning.
+    #[arg(long)]
     force: bool,
+
+    #[command(flatten)]
     send_tx: SendTxOpts,
+
+    #[command(flatten)]
     tx: TxParams,
-) -> Result<()> {
-    // Reject authorities that can never satisfy `ReceivePolicyGuard.claim()` before doing
-    // anything else; `--force` only suppresses the softer originator-recovery warning below.
-    if let Some(message) = invalid_recovery_authority_message(recovery_authority) {
-        eyre::bail!("{message}");
+}
+
+impl SetArgs {
+    async fn run(self) -> Result<()> {
+        let Self {
+            sender_policy_id,
+            token_filter_id,
+            recovery_authority,
+            preview,
+            force,
+            send_tx,
+            tx,
+        } = self;
+        // Reject authorities that can never satisfy `ReceivePolicyGuard.claim()` before doing
+        // anything else; `--force` only suppresses the softer originator-recovery warning below.
+        if let Some(message) = invalid_recovery_authority_message(recovery_authority) {
+            eyre::bail!("{message}");
+        }
+
+        let warning = if force {
+            None
+        } else {
+            recovery_warning(sender_policy_id, recovery_authority, &send_tx.eth.rpc).await?
+        };
+
+        let calldata = ITIP403Registry::setReceivePolicyCall {
+            senderPolicyId: sender_policy_id,
+            tokenFilterId: token_filter_id,
+            recoveryAuthority: recovery_authority,
+        }
+        .abi_encode();
+
+        if preview {
+            let payload = json!({
+                "action": "set_receive_policy",
+                "registry": format!("{TIP403_REGISTRY_ADDRESS}"),
+                "sender_policy_id": sender_policy_id,
+                "token_filter_id": token_filter_id,
+                "recovery_authority": format!("{recovery_authority}"),
+                "recovery_mode": recovery_mode(recovery_authority),
+                "calldata": Bytes::from(calldata),
+                "warning": warning,
+            });
+            return print_payload(payload, |payload| {
+                sh_println!(
+                    "Registry:           {TIP403_REGISTRY_ADDRESS}\n\
+                     Sender policy ID:   {sender_policy_id}\n\
+                     Token filter ID:    {token_filter_id}\n\
+                     Recovery authority: {recovery_authority}\n\
+                     Recovery mode:      {}\n\
+                     Calldata:           {}",
+                    recovery_mode(recovery_authority),
+                    payload["calldata"].as_str().unwrap_or_default(),
+                )?;
+                if let Some(warning) = payload["warning"].as_str() {
+                    sh_warn!("{warning}")?;
+                }
+                Ok(())
+            });
+        }
+
+        if let Some(warning) = warning.as_deref() {
+            sh_warn!("{warning}")?;
+        }
+
+        send_tip20_transaction(TIP403_REGISTRY_ADDRESS, calldata, send_tx, tx).await
     }
-
-    let warning = if force {
-        None
-    } else {
-        recovery_warning(sender_policy_id, recovery_authority, &send_tx.eth.rpc).await?
-    };
-
-    let calldata = ITIP403Registry::setReceivePolicyCall {
-        senderPolicyId: sender_policy_id,
-        tokenFilterId: token_filter_id,
-        recoveryAuthority: recovery_authority,
-    }
-    .abi_encode();
-
-    if preview {
-        let payload = json!({
-            "action": "set_receive_policy",
-            "registry": format!("{TIP403_REGISTRY_ADDRESS}"),
-            "sender_policy_id": sender_policy_id,
-            "token_filter_id": token_filter_id,
-            "recovery_authority": format!("{recovery_authority}"),
-            "recovery_mode": recovery_mode(recovery_authority),
-            "calldata": Bytes::from(calldata),
-            "warning": warning,
-        });
-        return print_payload(payload, |payload| {
-            sh_println!(
-                "Registry:           {TIP403_REGISTRY_ADDRESS}\n\
-                 Sender policy ID:   {sender_policy_id}\n\
-                 Token filter ID:    {token_filter_id}\n\
-                 Recovery authority: {recovery_authority}\n\
-                 Recovery mode:      {}\n\
-                 Calldata:           {}",
-                recovery_mode(recovery_authority),
-                payload["calldata"].as_str().unwrap_or_default(),
-            )?;
-            if let Some(warning) = payload["warning"].as_str() {
-                sh_warn!("{warning}")?;
-            }
-            Ok(())
-        });
-    }
-
-    if let Some(warning) = warning.as_deref() {
-        sh_warn!("{warning}")?;
-    }
-
-    send_tip20_transaction(TIP403_REGISTRY_ADDRESS, calldata, send_tx, tx).await
 }
 
 async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
-    let provider = rpc_provider(&rpc)?;
-    let account = account.resolve(&provider).await?;
+    let (provider, [account]) = rpc_provider_and_addresses(&rpc, [account]).await?;
     let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, provider);
     let policy = registry.receivePolicy(account).call().await?;
 
@@ -268,9 +258,10 @@ async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
         "recovery_authority": format!("{}", policy.recoveryAuthority),
         "recovery_mode": recovery_mode(policy.recoveryAuthority),
     });
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Account:            {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Account:            {account}\n\
              Has receive policy: {}\n\
              Sender policy ID:   {}\n\
              Sender policy type: {}\n\
@@ -278,16 +269,15 @@ async fn get(account: NameOrAddress, rpc: RpcOpts) -> Result<()> {
              Token filter type:  {}\n\
              Recovery authority: {}\n\
              Recovery mode:      {}",
-            payload["account"].as_str().unwrap_or_default(),
-            payload["has_receive_policy"].as_bool().unwrap_or_default(),
-            payload["sender_policy_id"],
-            payload["sender_policy_type"].as_str().unwrap_or_default(),
-            payload["token_filter_id"],
-            payload["token_filter_type"].as_str().unwrap_or_default(),
-            payload["recovery_authority"].as_str().unwrap_or_default(),
-            payload["recovery_mode"].as_str().unwrap_or_default(),
-        )
-    })
+            policy.hasReceivePolicy,
+            policy.senderPolicyId,
+            policy_type_label(policy.senderPolicyType),
+            policy.tokenFilterId,
+            policy_type_label(policy.tokenFilterType),
+            policy.recoveryAuthority,
+            recovery_mode(policy.recoveryAuthority),
+        ),
+    )
 }
 
 async fn validate(
@@ -296,10 +286,8 @@ async fn validate(
     receiver: NameOrAddress,
     rpc: RpcOpts,
 ) -> Result<()> {
-    let provider = rpc_provider(&rpc)?;
-    let token = token.resolve(&provider).await?;
-    let sender = sender.resolve(&provider).await?;
-    let receiver = receiver.resolve(&provider).await?;
+    let (provider, [token, sender, receiver]) =
+        rpc_provider_and_addresses(&rpc, [token, sender, receiver]).await?;
     // From T15, TIP-20 transfers route a TIP-1094 zone deposit address to its zone's portal, so
     // the receive policy applies to the portal. Before T15 the address is an ordinary receiver,
     // which is also how it is validated when the RPC does not report its hardfork.
@@ -346,24 +334,20 @@ async fn validate(
         result.blockedReason,
         delivery_state,
     );
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Token:          {}\n\
-             Sender:         {}\n\
-             Receiver:       {}\n\
-             Effective recv: {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Token:          {token}\n\
+             Sender:         {sender}\n\
+             Receiver:       {receiver}\n\
+             Effective recv: {effective_receiver}\n\
              Authorized:     {}\n\
              Blocked reason: {}\n\
-             Delivery state: {}",
-            payload["token"].as_str().unwrap_or_default(),
-            payload["sender"].as_str().unwrap_or_default(),
-            payload["receiver"].as_str().unwrap_or_default(),
-            payload["effective_receiver"].as_str().unwrap_or_default(),
-            payload["authorized"].as_bool().unwrap_or_default(),
-            payload["blocked_reason"].as_str().unwrap_or_default(),
-            payload["delivery_state"].as_str().unwrap_or_default(),
-        )
-    })
+             Delivery state: {delivery_state}",
+            result.authorized,
+            blocked_reason(result.blockedReason as u8),
+        ),
+    )
 }
 
 fn validate_payload(

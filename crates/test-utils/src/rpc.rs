@@ -213,6 +213,17 @@ pub fn next_etherscan_api_key() -> String {
     key
 }
 
+/// Returns the Blockscout API key from `BLOCKSCOUT_API_KEY`.
+///
+/// Public Blockscout explorer hosts such as `eth.blockscout.com` answer scripted requests with a
+/// bot protection challenge, so tests use the keyed API at `https://api.blockscout.com`.
+pub fn blockscout_api_key() -> String {
+    env::var("BLOCKSCOUT_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+        .expect("BLOCKSCOUT_API_KEY must be set to a key from https://dev.blockscout.com")
+}
+
 fn next_url(is_ws: bool, chain: NamedChain) -> String {
     let url = next_url_inner(is_ws, chain);
     test_debug!("next_url(is_ws={is_ws}, chain={chain:?}) = {}", debug_url(&url));

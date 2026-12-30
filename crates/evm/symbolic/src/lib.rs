@@ -6,8 +6,8 @@ use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{
-    Address, B256, Bytes, I256, Keccak256, U256, U512, hex, keccak256,
-    map::{HashMap, HashSet, IndexSet},
+    Address, B256, Bytes, I256, Keccak256, U256, U512, address, hex, keccak256,
+    map::{HashMap, HashSet, IndexMap, IndexSet},
 };
 use alloy_signer::SignerSync;
 use alloy_signer_local::{
@@ -17,14 +17,11 @@ use alloy_signer_local::{
 use alloy_sol_types::{SolCall, SolInterface};
 use base64::prelude::*;
 use evm2::{
-    EvmFeatures, SpecId,
+    EvmFeatures, SpecId, Version,
     bytecode::{Bytecode, JumpTable},
     constants::{CALL_DEPTH_LIMIT, EIP7702_BYTECODE_LEN},
     interpreter::{GasTracker, op as opcode},
-    precompiles::{
-        Precompiles, blake2, bls12_381, bn254, hash, identity, kzg_point_evaluation, modexp,
-        secp256k1, secp256r1,
-    },
+    precompiles::{Precompiles, hash},
 };
 use foundry_cheatcodes_spec::{SymbolicVm, Vm};
 use foundry_common::FoundryTransactionBuilder;
@@ -34,7 +31,7 @@ use foundry_config::{
 use foundry_evm::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS},
     core::{abi::console, evm::FoundryEvmNetwork},
-    executors::Executor,
+    executors::{DynamicTargetCtx, Executor},
     inspectors::cheatcodes::{decode_cheatcode_call, parse_value},
 };
 use serde::{Deserialize, Serialize};
@@ -43,12 +40,10 @@ use std::{
     fmt::{self, Write as _},
     io::Write,
     ops::{ControlFlow, Deref, DerefMut},
-    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -91,44 +86,41 @@ enum SymbolicVmCheatcode {
 
 impl SymbolicVmCheatcode {
     fn from_selector(selector: [u8; 4]) -> Option<Self> {
-        match selector {
-            SymbolicVm::createAddressCall::SELECTOR => Some(Self::CreateAddress),
-            SymbolicVm::createBoolCall::SELECTOR => Some(Self::CreateBool),
-            SymbolicVm::createBytes_0Call::SELECTOR => Some(Self::CreateBytes),
-            SymbolicVm::createBytes_1Call::SELECTOR => Some(Self::CreateBytesSized),
+        let calldata = |target, view_flag| Self::CreateCalldata { target, view_flag };
+        Some(match selector {
+            SymbolicVm::createAddressCall::SELECTOR => Self::CreateAddress,
+            SymbolicVm::createBoolCall::SELECTOR => Self::CreateBool,
+            SymbolicVm::createBytes_0Call::SELECTOR => Self::CreateBytes,
+            SymbolicVm::createBytes_1Call::SELECTOR => Self::CreateBytesSized,
             SymbolicVm::createCalldata_0Call::SELECTOR => {
-                Some(Self::CreateCalldata { target: CreateCalldataTarget::Name, view_flag: false })
+                calldata(CreateCalldataTarget::Name, false)
             }
             SymbolicVm::createCalldata_1Call::SELECTOR => {
-                Some(Self::CreateCalldata { target: CreateCalldataTarget::Name, view_flag: true })
+                calldata(CreateCalldataTarget::Name, true)
             }
-            SymbolicVm::createCalldata_2Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::FileAndName,
-                view_flag: false,
-            }),
-            SymbolicVm::createCalldata_3Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::FileAndName,
-                view_flag: true,
-            }),
-            SymbolicVm::createCalldata_4Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::Address,
-                view_flag: false,
-            }),
-            SymbolicVm::createCalldata_5Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::Address,
-                view_flag: true,
-            }),
-            SymbolicVm::createIntCall::SELECTOR => Some(Self::CreateInt),
-            SymbolicVm::createString_0Call::SELECTOR => Some(Self::CreateString),
-            SymbolicVm::createString_1Call::SELECTOR => Some(Self::CreateStringSized),
-            SymbolicVm::createUintCall::SELECTOR => Some(Self::CreateUint),
+            SymbolicVm::createCalldata_2Call::SELECTOR => {
+                calldata(CreateCalldataTarget::FileAndName, false)
+            }
+            SymbolicVm::createCalldata_3Call::SELECTOR => {
+                calldata(CreateCalldataTarget::FileAndName, true)
+            }
+            SymbolicVm::createCalldata_4Call::SELECTOR => {
+                calldata(CreateCalldataTarget::Address, false)
+            }
+            SymbolicVm::createCalldata_5Call::SELECTOR => {
+                calldata(CreateCalldataTarget::Address, true)
+            }
+            SymbolicVm::createIntCall::SELECTOR => Self::CreateInt,
+            SymbolicVm::createString_0Call::SELECTOR => Self::CreateString,
+            SymbolicVm::createString_1Call::SELECTOR => Self::CreateStringSized,
+            SymbolicVm::createUintCall::SELECTOR => Self::CreateUint,
             SymbolicVm::enableSymbolicStorageCall::SELECTOR
-            | Vm::setArbitraryStorage_0Call::SELECTOR => Some(Self::EnableSymbolicStorage),
-            SymbolicVm::snapshotStorageCall::SELECTOR => Some(Self::SnapshotStorage),
-            Vm::snapshotStateCall::SELECTOR => Some(Self::SnapshotState),
+            | Vm::setArbitraryStorage_0Call::SELECTOR => Self::EnableSymbolicStorage,
+            SymbolicVm::snapshotStorageCall::SELECTOR => Self::SnapshotStorage,
+            Vm::snapshotStateCall::SELECTOR => Self::SnapshotState,
             _ => {
                 let name = SymbolicVm::SymbolicVmCalls::name_by_selector(selector)?;
-                if let Some(bits) = name.strip_prefix("createUint") {
+                return if let Some(bits) = name.strip_prefix("createUint") {
                     bits.parse().ok().map(Self::CreateUintBits)
                 } else if let Some(bits) = name.strip_prefix("createInt") {
                     bits.parse().ok().map(Self::CreateIntBits)
@@ -136,9 +128,9 @@ impl SymbolicVmCheatcode {
                     bytes.parse().ok().map(Self::CreateBytesFixed)
                 } else {
                     None
-                }
+                };
             }
-        }
+        })
     }
 
     const fn min_input_words(self) -> usize {
@@ -171,6 +163,9 @@ pub fn symbolic_vm_selectors() -> impl Iterator<Item = [u8; 4]> {
         .chain([Vm::setArbitraryStorage_0Call::SELECTOR, Vm::snapshotStateCall::SELECTOR])
         .filter(|selector| SymbolicVmCheatcode::from_selector(*selector).is_some())
 }
+
+/// The selector of the `svm.snapshotStorage` helper.
+pub const SNAPSHOT_STORAGE_SELECTOR: [u8; 4] = SymbolicVm::snapshotStorageCall::SELECTOR;
 
 /// Returns whether concrete revert data from a `check*` or `prove*` test call is a failure that
 /// symbolic execution reports instead of pruning: an assertion failure or a `CheatcodeError`, such
@@ -224,6 +219,8 @@ pub enum SymbolicRunResult {
         calldata: Bytes,
         /// Return data of each `svm.*` helper call on the failing path, in call order.
         svm_returns: Vec<Bytes>,
+        /// Return data of each `vm.random*` call on the failing path, in call order.
+        random_returns: Vec<Bytes>,
         /// Pc in the test contract of the memory access beyond `memory_limit` or the host word
         /// that halted the failing path. Concrete execution may charge gas for that access first
         /// and run out of gas there.
@@ -247,6 +244,13 @@ pub enum SymbolicRunResult {
         /// Human-readable explanation of the unsupported construct or exhausted limit.
         reason: String,
         /// Execution counters collected before execution stopped.
+        stats: SymbolicStats,
+    },
+    /// No path succeeded or reverted, and a feasible path called `vm.skip(true)` at the test level.
+    Skipped {
+        /// The reason the first skipping path gave, if any.
+        reason: Option<String>,
+        /// Execution counters collected during the run.
         stats: SymbolicStats,
     },
 }
@@ -356,12 +360,65 @@ pub struct SymbolicInvariantRunInput<'a> {
     pub excluded_senders: Vec<Address>,
     /// Maximum number of sequence calls to execute.
     pub depth: usize,
+    /// Minimum number of calls after which a run can end. The checks at the end of a run apply to
+    /// every sequence of at least this many calls, and always to those of `depth` calls.
+    pub min_depth: usize,
     /// Concrete invariant check interval. `0` means only check at sequence end.
     pub check_interval: u32,
     /// Whether ordinary target-call reverts should be reported as failures.
     pub fail_on_revert: bool,
     /// Whether symbolic `vm.ffi` calls are allowed to execute subprocesses.
     pub ffi_enabled: bool,
+    /// Forge's discovery of new targets, set when it also targets project contracts that a
+    /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
+    /// such a contract makes the run incomplete instead of safe.
+    pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
+}
+
+/// Input for bounded symbolic invariant execution over one or more predicates sharing setup,
+/// targets, senders, and symbolic bounds.
+pub struct SymbolicInvariantSuiteRunInput<'a> {
+    /// Read-only view of the concrete Foundry executor used as the source of deployed bytecode and
+    /// backend state.
+    pub executor: ExecutorView<'a>,
+    /// Factory producing per-worker read-only executor views so multi-predicate suites can check
+    /// predicates in parallel while sharing one handler exploration.
+    pub make_executor: &'a (dyn Fn() -> ExecutorView<'a> + Sync),
+    /// Address of the deployed invariant test contract.
+    pub invariant_address: Address,
+    /// Default sender used when invariant targeting does not configure senders.
+    pub sender: Address,
+    /// Invariant functions checked after each symbolic sequence step.
+    pub invariants: Vec<&'a Function>,
+    /// Optional `afterInvariant` hook to execute after a passing invariant check.
+    pub after_invariant: Option<&'a Function>,
+    /// Concrete target/selector set discovered by Foundry invariant targeting.
+    pub targets: Vec<SymbolicInvariantTarget>,
+    /// Concrete sender set discovered by Foundry invariant targeting.
+    pub senders: Vec<Address>,
+    /// Sender addresses excluded by Foundry invariant targeting.
+    pub excluded_senders: Vec<Address>,
+    /// Maximum number of sequence calls to execute.
+    pub depth: usize,
+    /// Minimum number of calls after which a run can end. The checks at the end of a run apply to
+    /// every sequence of at least this many calls, and always to those of `depth` calls.
+    pub min_depth: usize,
+    /// Concrete invariant check interval. `0` means only check at sequence end.
+    pub check_interval: u32,
+    /// Whether ordinary target-call reverts should be reported as failures.
+    pub fail_on_revert: bool,
+    /// Whether symbolic `vm.ffi` calls are allowed to execute subprocesses.
+    pub ffi_enabled: bool,
+    /// Optional upper bound on worker threads used to check predicates in parallel. Defaults to
+    /// `std::thread::available_parallelism()`.
+    pub max_workers: Option<usize>,
+    /// Optional cancellation callback polled between exploration steps and predicate batches so
+    /// `--fail-fast` or Ctrl+C can stop a shared suite promptly.
+    pub should_stop: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Forge's discovery of new targets, set when it also targets project contracts that a
+    /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
+    /// such a contract makes the run incomplete instead of safe.
+    pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
 }
 
 /// One concrete storage value required to replay a symbolic invariant candidate.
@@ -373,6 +430,10 @@ pub struct SymbolicStorageAssignment {
     pub slot: U256,
     /// Concrete value extracted from the solver model.
     pub value: U256,
+    /// Whether the test itself makes the storage of the account arbitrary, so the value is only
+    /// what Forge draws for the slot from then on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked_in_test: bool,
 }
 
 /// Outcome of bounded symbolic invariant execution.
@@ -441,8 +502,6 @@ pub struct SymbolicEquivalenceInput<'a> {
     pub code_a: Bytes,
     /// Runtime bytecode of the second contract.
     pub code_b: Bytes,
-    /// Account that stands for the sender of the top-level call, whose address is symbolic.
-    pub sender: Address,
     /// Fixed call value of the top-level call; symbolic when `None`.
     pub value: Option<U256>,
     /// When set, calldata is limited to ABI-encoded calls of this function.
@@ -487,13 +546,20 @@ pub struct SymbolicEquivalenceEnv {
     pub blob_basefee: U256,
     /// Chain ID.
     pub chain_id: U256,
+    /// Beacon chain slot number, as `SLOTNUM` reads it.
+    pub slot_num: U256,
     /// Block beneficiary.
     pub coinbase: Address,
     /// Gas price.
     pub gas_price: U256,
-    /// Starting balances of the accounts the counterexample reads, keyed by the account that
-    /// stands for them in the check.
+    /// Starting balances of the accounts the counterexample reads.
     pub balances: Vec<(Address, U256)>,
+    /// Starting runtime bytecode of external accounts whose code size the counterexample
+    /// constrained to be non-empty, keyed by their concrete address in the counterexample.
+    pub code: Vec<(Address, Bytes)>,
+    /// Non-zero starting nonces of accounts whose `EXTCODEHASH` the counterexample constrained
+    /// to be non-empty without code or balance.
+    pub nonces: Vec<(Address, u64)>,
 }
 
 /// Outcome of a symbolic equivalence check.
@@ -519,6 +585,20 @@ pub enum SymbolicEquivalenceResult {
         unknown_calls: usize,
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
+        /// Whether a path read `BLOCKHASH`, whose hashes the model chooses freely.
+        reads_block_hashes: bool,
+        /// Whether a path read a blob hash that the model chooses freely, while replay reads zero.
+        /// Such a counterexample is only returned when none exists with zero blob hashes and empty
+        /// transient storage at entry.
+        reads_blob_hashes: bool,
+        /// Whether a path read or wrote transient storage, whose values at entry the model chooses
+        /// freely, like blob hashes.
+        uses_transient_storage: bool,
+        /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
+        reads_origin: bool,
+        /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
+        /// value other than the hash of replay's zero-filled placeholder bytecode.
+        unknown_codehash: bool,
         /// Execution counters collected before the counterexample was found.
         stats: SymbolicStats,
     },
@@ -562,7 +642,7 @@ pub struct SymbolicStats {
     /// Number of concrete model requests requested by the executor.
     #[serde(default)]
     pub model_queries: usize,
-    /// Number of satisfiability checks served from the normalized cache.
+    /// Number of satisfiability checks served from the normalized cache or a model of the path.
     #[serde(default)]
     pub sat_cache_hits: usize,
     /// Number of model requests served from the normalized model cache.
@@ -592,6 +672,34 @@ pub struct SymbolicStats {
     /// Number of raced queries whose `unsat` came from the integer encoding.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub int_encoding_unsat: usize,
+    /// Whether a `bytes`, `string` or array value only had the length
+    /// `symbolic.default_dynamic_length`, because no other setting covers it.
+    #[serde(skip)]
+    pub used_default_length: bool,
+}
+
+impl SymbolicStats {
+    /// Combines handler-exploration counters with a predicate worker's own counters.
+    pub(crate) fn combine_with(self, other: Self) -> Self {
+        Self {
+            paths: self.paths.saturating_add(other.paths),
+            solver_queries: self.solver_queries.saturating_add(other.solver_queries),
+            smt_queries: self.smt_queries.saturating_add(other.smt_queries),
+            sat_queries: self.sat_queries.saturating_add(other.sat_queries),
+            model_queries: self.model_queries.saturating_add(other.model_queries),
+            sat_cache_hits: self.sat_cache_hits.saturating_add(other.sat_cache_hits),
+            model_cache_hits: self.model_cache_hits.saturating_add(other.model_cache_hits),
+            heuristic_witnesses: self.heuristic_witnesses.saturating_add(other.heuristic_witnesses),
+            solver_time_ms: self.solver_time_ms.saturating_add(other.solver_time_ms),
+            smt_input_bytes: self.smt_input_bytes.saturating_add(other.smt_input_bytes),
+            smt_max_query_bytes: self.smt_max_query_bytes.max(other.smt_max_query_bytes),
+            smt_build_time_ms: self.smt_build_time_ms.saturating_add(other.smt_build_time_ms),
+            smt_max_query_time_ms: self.smt_max_query_time_ms.max(other.smt_max_query_time_ms),
+            int_encoding_races: self.int_encoding_races.saturating_add(other.int_encoding_races),
+            int_encoding_unsat: self.int_encoding_unsat.saturating_add(other.int_encoding_unsat),
+            used_default_length: self.used_default_length || other.used_default_length,
+        }
+    }
 }
 
 /// SMT-LIB-backed symbolic executor.
@@ -605,16 +713,48 @@ pub struct SymbolicExecutor {
     cx: runtime::SymCx,
     solver: runtime::SmtLibSubprocessSolver,
     deferred_incomplete: Option<DeferredIncomplete>,
+    /// Number of paths dropped at the depth limit.
+    depth_limited_paths: u32,
     deadline: Option<Instant>,
     nested_deferred_mode: DeferredPathMode,
     stateless_retry_safe: bool,
     folded_slots: runtime::FoldedSlots,
     /// Set while an equivalence check runs.
     equivalence: Option<EquivalenceMode>,
+    /// Unknown calls recorded on side A's current completed path, available for side B to reuse
+    /// when a call's inputs and ordinal provably match.
+    equivalence_side_a_calls: Option<Arc<[runtime::UnknownCall]>>,
     loop_merge: executor::LoopMerge,
+    /// The paths that `symbolic.loop` dropped.
+    cut_loops: Vec<runtime::CutLoop>,
+    /// Time spent on asking the solver which iterations that `symbolic.loop` counts really forked.
+    /// All of these checks share one timeout, which bounds none of the other exploration.
+    loop_fork_check_time: Duration,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,
+    /// The default sender of an invariant run without target senders, until an explored call may
+    /// tell it from another one. Forge draws a random sender for each handler call there, so
+    /// calls from this one prove nothing about the others once a call:
+    ///
+    /// - reads the sender with `CALLER`, `ORIGIN`, or `vm.readCallers`, in any frame. The origin
+    ///   counts in predicates and `afterInvariant` too, since a handler call that leaves a prank
+    ///   active passes its origin on to them.
+    /// - makes a `DELEGATECALL` as the sender while a prank is active, which Forge applies if the
+    ///   sender set it.
+    /// - uses the storage of an account without code, with `vm.load`, `vm.etch`, or a function
+    ///   mocked by `vm.mockFunction`. Forge deletes an empty account that sends a call, together
+    ///   with its storage.
+    ///
+    /// Nothing else the engine models depends on the sender. Its account does not change, since
+    /// handler calls carry no value and pay no fees, and Forge takes the nonce increment back.
+    /// Forge also accepts senders with code. Logs, `vm.accesses`, mocks, and expected calls do not
+    /// name the sender. A state diff names it, but the engine does not support state diffs.
+    unobserved_sender: Option<Address>,
+    /// The contract of a running fuzz test whose `fail_on_revert` is off.
+    lenient_fuzz_target: Option<Address>,
+    /// Per-predicate `symbolic.dynamic_lengths` keys used during the last multi-predicate suite.
+    suite_used_length_keys: Vec<HashSet<String>>,
 }
 
 /// Settings of a running equivalence check.
@@ -626,8 +766,27 @@ struct EquivalenceMode {
     max_returndata: usize,
     /// Whether a program read GAS, which counterexamples may then depend on.
     reads_gas: bool,
+    /// Whether a program read a block hash, which counterexamples may then depend on.
+    reads_block_hashes: bool,
+    /// Whether a program read a blob hash.
+    reads_blob_hashes: bool,
+    /// Whether a program read or wrote transient storage, so that its values at entry may matter.
+    uses_transient_storage: bool,
+    /// Whether the transaction's blob hashes and what its earlier calls left in transient storage
+    /// are unknown instead of zero, as replay reads them.
+    unknown_transaction: bool,
     /// Leave out inputs on which a program runs out of memory gas.
     ignore_out_of_gas: bool,
+}
+
+impl EquivalenceMode {
+    /// Forgets what the programs read, for another pass over their paths.
+    const fn reset_reads(&mut self) {
+        self.reads_gas = false;
+        self.reads_block_hashes = false;
+        self.reads_blob_hashes = false;
+        self.uses_transient_storage = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,10 +799,19 @@ enum DeferredPathMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredIncomplete {
     Unsupported(&'static str),
+    DepthLimit,
     SolverUnknown,
     HardArithmetic,
+    InvalidKeccakModel,
 }
 
 const fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// Returns whether `code` may reside at `tx.origin` on `spec_id` under EIP-3607 and EIP-7702.
+pub fn is_valid_origin_code(spec_id: SpecId, code: &Bytecode) -> bool {
+    code.is_empty()
+        || (spec_id >= SpecId::PRAGUE
+            && (code.is_eip7702() || Bytecode::new_eip7702_raw(code.original_bytes()).is_ok()))
 }

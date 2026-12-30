@@ -5,7 +5,7 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{Error, Visitor},
 };
-use std::{fmt, num::NonZeroUsize, path::PathBuf, str::FromStr};
+use std::{fmt, num::NonZeroUsize, ops::RangeInclusive, path::PathBuf, str::FromStr};
 
 /// Worker selection mode for invariant campaign sharding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -339,6 +339,18 @@ impl InvariantConfig {
     /// Creates invariant configuration to write failures in `{PROJECT_ROOT}/cache/fuzz` dir.
     pub fn new(cache_dir: PathBuf) -> Self {
         Self { failure_persist_dir: Some(cache_dir), ..Default::default() }
+    }
+
+    /// Returns the numbers of calls after which a run can end: only `depth` in fixed mode, and
+    /// every number from `min_depth` to `depth` in random mode.
+    pub fn run_depths(&self) -> RangeInclusive<u32> {
+        match self.depth_mode {
+            InvariantDepthMode::Fixed => self.depth..=self.depth,
+            InvariantDepthMode::Random => {
+                let max_depth = self.depth.max(1);
+                self.min_depth.clamp(1, max_depth)..=max_depth
+            }
+        }
     }
 
     /// Returns true if generated invariant calls may advance block time or height.

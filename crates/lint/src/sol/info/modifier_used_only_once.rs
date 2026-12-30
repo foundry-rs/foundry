@@ -1,9 +1,9 @@
 use super::ModifierUsedOnlyOnce;
 use crate::{
     linter::{Lint, ProjectLintEmitter, ProjectLintPass, ProjectSource},
-    sol::{Severity, SolLint},
+    sol::{Severity, SolLint, analysis::project_source_indices},
 };
-use solar::{ast::FunctionKind, interface::source_map::FileName, sema::hir};
+use solar::{ast::FunctionKind, sema::hir};
 use std::collections::HashMap;
 
 declare_forge_lint!(
@@ -21,15 +21,7 @@ impl<'ast> ProjectLintPass<'ast> for ModifierUsedOnlyOnce {
 
         // Only modifiers declared in user-provided files are reported, while invocations are
         // counted across the whole unit, dependencies included.
-        let input_source_idx: HashMap<_, _> = ctx
-            .gcx()
-            .hir
-            .sources_enumerated()
-            .filter_map(|(sid, src)| {
-                let FileName::Real(path) = &src.file.name else { return None };
-                Some((sid, sources.iter().position(|s| &s.path == path)?))
-            })
-            .collect();
+        let input_source_idx = project_source_indices(ctx.gcx(), sources);
         if input_source_idx.is_empty() {
             return;
         }

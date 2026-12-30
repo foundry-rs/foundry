@@ -25,13 +25,14 @@ use foundry_evm_core::{
     },
     fork::CreateFork,
 };
+use std::mem;
 
 pub use Vm::ForgeContext;
 pub use config::CheatsConfig;
 pub use error::{Error, ErrorKind, Result};
 pub use inspector::{
     BroadcastableTransaction, BroadcastableTransactions, Cheatcodes, CheatcodesExecutor,
-    StorageHook, decode_cheatcode_call, message_result, revert_frame,
+    StorageHook, apply_pure_cheatcode, decode_cheatcode_call, message_result, revert_frame,
 };
 pub use spec::{CheatcodeDef, Vm};
 
@@ -43,6 +44,7 @@ mod base64;
 mod config;
 
 mod crypto;
+pub use crypto::ThreadSigners;
 
 mod version;
 
@@ -57,6 +59,7 @@ mod expected_emit;
 mod external_storage;
 
 mod fs;
+pub use fs::get_artifact_code;
 
 mod inspector;
 pub use inspector::CheatcodeAnalysis;
@@ -71,7 +74,7 @@ mod script;
 pub use script::{Wallets, WalletsInner};
 
 mod state;
-pub use state::CheatcodesCore;
+pub use state::{CheatcodesCore, SymbolicReplay};
 
 mod string;
 pub use string::parse_value;
@@ -80,6 +83,7 @@ mod tempo;
 
 mod test;
 pub use test::{
+    assert::FailureProvenance,
     expect::{ExpectedCallTracker, ExpectedCallType},
     revert_handlers::{DUMMY_CALL_OUTPUT, DUMMY_CREATE_ADDRESS, expect_revert_mismatch},
 };
@@ -181,6 +185,25 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
         if self.is_precompile(address) { Err(precompile_error(address)) } else { Ok(()) }
     }
 
+    /// Fails when `address` runs as a precompile, including storage-backed ones that are not
+    /// registered, because code etched there would never run.
+    pub(crate) fn ensure_etchable(&self, address: &Address) -> Result<()> {
+        self.ensure_not_precompile(address)?;
+        // Etched code runs in frames of the requested spec, whose precompiles may differ.
+        let spec = self.spec();
+        let runs_precompile = if spec == evm_env(self.evm).spec {
+            self.evm.precompiles().contains(address)
+        } else {
+            EvmFactoryFor::<FEN>::default()
+                .precompiles(&self.evm_env(), self.evm.ext())
+                .contains(address)
+        };
+        if runs_precompile {
+            return Err(fmt_err!("{}", native_precompile_etch_error(address)));
+        }
+        Ok(())
+    }
+
     /// Returns whether `address` is one of the EVM's registered precompiles.
     ///
     /// Checks the provider's registered addresses rather than `PrecompileProvider::contains`:
@@ -206,6 +229,27 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
     #[inline]
     pub(crate) fn evm_db_mut(&mut self) -> (&mut FoundryEvmFor<'evm, FEN>, &mut Backend<FEN>) {
         (&mut *self.evm, self.backend.backend_mut())
+    }
+
+    /// Returns the slots of `address` loaded in the running transaction, or before an isolated call
+    /// in the transaction around it.
+    pub(crate) fn loaded_storage(&self, address: &Address) -> Vec<U256> {
+        let mut slots = self.db().lifecycle().loaded_storage(self.evm.state(), address);
+        for (loaded, keys) in &self.state.isolation_loaded {
+            if loaded == address {
+                slots.extend(keys);
+            }
+        }
+        slots
+    }
+
+    /// Records what the transaction around an isolated call loaded before the call as loaded, for
+    /// cheatcodes that replace the running state.
+    pub(crate) fn record_isolation_loaded(&mut self) {
+        let loaded = mem::take(&mut self.state.isolation_loaded);
+        if !loaded.is_empty() {
+            self.db_mut().record_loaded(loaded);
+        }
     }
 
     /// Returns the current call depth.
@@ -248,8 +292,7 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
     pub(crate) fn chain_id(&self) -> u64 {
         self.state
             .env_overrides
-            .get(self.active_fork_id())
-            .and_then(|overrides| overrides.chain_id)
+            .chain_id(self.active_fork_id())
             .unwrap_or(self.evm.version().chain_id)
     }
 
@@ -337,4 +380,14 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
 #[cold]
 fn precompile_error(address: &Address) -> Error {
     fmt_err!("cannot use precompile {address} as an argument")
+}
+
+/// Returns the `vm.etch` error for an address that runs a native precompile the network does not
+/// register, such as a Tempo token, where etched code would never run.
+#[cold]
+pub fn native_precompile_etch_error(address: &Address) -> String {
+    format!(
+        "cannot etch precompile {address}: calls to it run native code and ignore etched code; \
+         use `vm.mockCall` or `vm.mockCallRevert` to change results"
+    )
 }

@@ -869,10 +869,10 @@ impl<T: UIfmt> UIfmt for WithOtherFields<T> {
 #[serde(untagged)]
 #[expect(missing_docs)]
 pub enum EthValue {
-    // Must stay first: `U64` and `U256` also accept 64-digit hex strings.
+    // Must precede `U64` and `U256`, which also accept 64- and 40-digit hex strings.
     B256(B256),
-    U64(U64),
     Address(Address),
+    U64(U64),
     U256(U256),
     U64Array(Vec<U64>),
     U256Array(Vec<U256>),
@@ -1157,8 +1157,15 @@ where
             Some(alloy_network::TransactionResponse::block_number(transaction).pretty())
         }
         "from" => Some(alloy_network::TransactionResponse::from(transaction).pretty()),
-        "gas" => Some(TxTrait::gas_limit(transaction).pretty()),
-        "gasPrice" | "gas_price" => Some(rpc_gas_price(transaction).pretty()),
+        "gas" | "gasLimit" | "gas_limit" => Some(TxTrait::gas_limit(transaction).pretty()),
+        // The node can omit the price paid while the transaction is pending. `gasPrice` is then
+        // the fee cap, as in geth, and `effectiveGasPrice` is empty, as in its table row.
+        "gasPrice" | "gas_price" => Some(
+            rpc_gas_price(transaction)
+                .unwrap_or_else(|| U256::from(TxTrait::max_fee_per_gas(transaction)))
+                .pretty(),
+        ),
+        "effectiveGasPrice" | "effective_gas_price" => Some(rpc_gas_price(transaction).pretty()),
         "hash" => Some(alloy_network::TransactionResponse::tx_hash(transaction).pretty()),
         "input" => Some(TxTrait::input(transaction).pretty()),
         "nonce" => Some(TxTrait::nonce(transaction).to_string()),
@@ -1175,12 +1182,11 @@ where
 }
 
 /// Returns the `gasPrice` of a transaction response: the price paid once the transaction is
-/// included, or its fee cap while it is pending, as in geth.
-fn rpc_gas_price<T: Serialize + TxTrait>(transaction: &T) -> U256 {
+/// included.
+fn rpc_gas_price<T: Serialize>(transaction: &T) -> Option<U256> {
     serde_json::to_value(transaction)
         .ok()
         .and_then(|tx| serde_json::from_value(tx.get("gasPrice")?.clone()).ok())
-        .unwrap_or_else(|| U256::from(TxTrait::max_fee_per_gas(transaction)))
 }
 
 pub fn get_pretty_block_attr<N>(block: &N::BlockResponse, attr: &str) -> Option<String>
@@ -1218,12 +1224,16 @@ where
         "parentBeaconBlockRoot" | "parent_beacon_block_root" | "parentBeaconRoot" => {
             Some(block.header().parent_beacon_block_root().pretty())
         }
+        // Typed fields without an arm above (e.g. `withdrawals`) and unknown fields.
         other => {
-            if let Some(value) = block.other_fields().and_then(|fields| fields.get(other)) {
-                let val = EthValue::from(value.clone());
-                return Some(val.pretty());
+            let value = serde_json::to_value(block).ok()?.get_mut(other)?.take();
+            // `EthValue` would read a hash array (e.g. `uncles`) as `U256Array`.
+            match value {
+                serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                    Some(value.to_string())
+                }
+                value => Some(EthValue::from(value).pretty()),
             }
-            None
         }
     }
 }
@@ -1840,9 +1850,14 @@ yParity              0"
             get_pretty_tx_attr::<Ethereum>(&txs[0], "from")
         );
         assert_eq!(Some("90000".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "gas"));
+        assert_eq!(Some("90000".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "gasLimit"));
         assert_eq!(
             Some("20000000000".to_string()),
             get_pretty_tx_attr::<Ethereum>(&txs[0], "gasPrice")
+        );
+        assert_eq!(
+            Some("20000000000".to_string()),
+            get_pretty_tx_attr::<Ethereum>(&txs[0], "effectiveGasPrice")
         );
         assert_eq!(
             Some("0xc3c5f700243de37ae986082fd2af88d2a7c2752a0c0f7b9d6ac47c729d45e067".to_string()),
@@ -1874,9 +1889,11 @@ yParity              0"
         let mut tx: Transaction = serde_json::from_str(tx).unwrap();
         assert_eq!(Some("103581794".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
 
-        // A pending dynamic-fee transaction has no price paid yet, so it reports its fee cap.
+        // A pending dynamic-fee transaction has no price paid yet, so `gasPrice` reports its fee
+        // cap and `effectiveGasPrice` is empty.
         tx.effective_gas_price = None;
         assert_eq!(Some("117542223".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
+        assert_eq!(Some(String::new()), get_pretty_tx_attr::<Ethereum>(&tx, "effectiveGasPrice"));
     }
 
     #[test]
@@ -1933,6 +1950,23 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
     }
 
     #[test]
+    fn test_pretty_other_fields_address() {
+        // Arbitrum One tx 0x321c456ad5dad2bc61f3eb9d1dd8ea940224da9cab429bcba5daa3446727626a.
+        let fields: OtherFields = serde_json::from_value(serde_json::json!({
+            "nonce": "0x0",
+            "to": "0x00000000000000000000000000000000000a4b05",
+        }))
+        .unwrap();
+        assert_eq!(
+            fields.pretty(),
+            "
+nonce                0
+to                   0x00000000000000000000000000000000000A4B05
+"
+        );
+    }
+
+    #[test]
     fn test_pretty_block_attr() {
         let json = serde_json::json!(
         {
@@ -1961,12 +1995,23 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
             "gasUsed": "0x9f759",
             "timestamp": "0x54e34e8e",
             "transactions": [],
-            "uncles": [],
+            "uncles": ["0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8"],
             "withdrawalsRoot": "0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd",
             "parentBeaconBlockRoot": "0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4",
+            "withdrawals": [
+              {
+                "address": "0x2f0496133fa558617b45187c93111896fef0884e",
+                "amount": "0x2aa2fa",
+                "index": "0x4044b56",
+                "validatorIndex": "0x1987b5"
+              }
+            ],
+            "slotNumber": "0x465954",
+            "blockAccessListHash": "0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8",
           }
         );
 
+        let any_block: AnyRpcBlock = serde_json::from_value(json.clone()).unwrap();
         let block: Block = serde_json::from_value(json).unwrap();
 
         assert_eq!(None, get_pretty_block_attr::<Ethereum>(&block, ""));
@@ -2043,6 +2088,39 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
             Some("0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4".to_string()),
             get_pretty_block_attr::<Ethereum>(&block, "parentBeaconBlockRoot")
         );
+        let withdrawals = get_pretty_block_attr::<Ethereum>(&block, "withdrawals").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&withdrawals).unwrap(),
+            serde_json::json!([{
+                "address": "0x2f0496133fa558617b45187c93111896fef0884e",
+                "amount": "0x2aa2fa",
+                "index": "0x4044b56",
+                "validatorIndex": "0x1987b5"
+            }])
+        );
+        assert_eq!(
+            Some("4610388".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "slotNumber")
+        );
+        assert_eq!(
+            Some("0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "blockAccessListHash")
+        );
+        assert_eq!(
+            Some(
+                r#"["0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8"]"#
+                    .to_string()
+            ),
+            get_pretty_block_attr::<Ethereum>(&block, "uncles")
+        );
+        assert_eq!(
+            Some(
+                r#"["0xe04d296d2460cfb8472af2c5fd05b5a214109c25688d3704aed5484f9a7792f2","0x0000000000000042"]"#
+                    .to_string()
+            ),
+            get_pretty_block_attr::<AnyNetwork>(&any_block, "sealFields")
+        );
+        assert_eq!(None, get_pretty_block_attr::<Ethereum>(&block, "notAField"));
 
         let pretty = pretty_generic_header_response(block.header());
         assert!(pretty.contains("difficulty           1"), "{pretty}");
