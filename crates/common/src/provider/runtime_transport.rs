@@ -16,7 +16,7 @@ use alloy_pubsub::{PubSubConnect, PubSubFrontend};
 use alloy_rpc_types_engine::{Claims, JwtSecret};
 use alloy_transport::{
     Authorization, BoxTransport, TransportError, TransportErrorKind, TransportFut,
-    layers::TimeoutLayer, utils::guess_local_url,
+    utils::guess_local_url,
 };
 use alloy_transport_ipc::IpcConnect;
 use alloy_transport_ws::WsConnect;
@@ -37,7 +37,7 @@ use tokio::{
     runtime::{Handle, Id},
     sync::RwLock,
 };
-use tower::{Layer, Service};
+use tower::Service;
 use url::Url;
 
 static HTTP_URL_RE: LazyLock<Regex> =
@@ -381,7 +381,10 @@ impl RuntimeTransport {
                 RuntimeTransportError::TransportError(e, redact_url(self.url.as_str()))
             })?
         } else {
-            let mut ws = WsConnect::new(self.url.to_string());
+            // Longer than the request deadline, so a stalled first connect fails with the timeout
+            // that `is_transient_transport_error` recognizes, while reconnects stay bounded.
+            let mut ws = WsConnect::new(self.url.to_string())
+                .with_connect_timeout(self.timeout.saturating_mul(2));
             if let Some(auth) = auth {
                 ws = ws.with_auth(auth);
             }
@@ -413,7 +416,9 @@ impl RuntimeTransport {
     /// trait for more information.
     pub fn request(&self, req: RequestPacket) -> TransportFut<'static> {
         let this = self.clone();
-        Box::pin(async move {
+        let limit = self.timeout;
+        let pubsub = !matches!(self.url.scheme(), "http" | "https");
+        let request = async move {
             let runtime = Handle::current().id();
             let connected = this.connection.read().await.transport_for(runtime);
             let transport = match connected {
@@ -439,12 +444,19 @@ impl RuntimeTransport {
                     .call(req)
                     .await
                     .map_err(|error| format_http_transport_error(error, &this.url)),
-                // Reqwest enforces the timeout on HTTP; pubsub transports wait forever without it.
-                InnerTransport::Ws(ws) => TimeoutLayer::new(this.timeout).layer(ws).call(req).await,
-                InnerTransport::Ipc(ipc) => {
-                    TimeoutLayer::new(this.timeout).layer(ipc).call(req).await
-                }
+                InnerTransport::Ws(mut ws) => ws.call(req).await,
+                InnerTransport::Ipc(mut ipc) => ipc.call(req).await,
             }
+        };
+        if !pubsub {
+            return Box::pin(request);
+        }
+        // Reqwest enforces the timeout on HTTP. A WebSocket or IPC request gets one deadline that
+        // also covers waiting for and opening the connection, since it waits forever without it.
+        Box::pin(async move {
+            tokio::time::timeout(limit, request)
+                .await
+                .unwrap_or_else(|_| Err(TransportErrorKind::timeout(limit)))
         })
     }
 
@@ -1154,6 +1166,29 @@ mod tests {
         let error = response.unwrap_err();
         assert!(matches!(error, TransportError::Transport(TransportErrorKind::Timeout(_))));
         // Like an HTTP timeout, so an anvil fork defers the transaction instead of skipping it.
+        assert!(is_transient_transport_error(&error));
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        // A node that accepts the connection and never answers the WebSocket upgrade.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            while let Ok(1..) = stream.read(&mut chunk).await {}
+        });
+        let transport =
+            RuntimeTransportBuilder::new(url).with_timeout(Duration::from_millis(200)).build();
+
+        let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
+        let response = timeout(Duration::from_secs(5), transport.request(request.into()))
+            .await
+            .expect("request outlived its timeout");
+        server.abort();
+        let error = response.unwrap_err();
+        assert!(matches!(error, TransportError::Transport(TransportErrorKind::Timeout(_))));
         assert!(is_transient_transport_error(&error));
     }
 }
