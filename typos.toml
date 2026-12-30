@@ -27,5 +27,7 @@ ba = "ba"
 consts = "consts"
 Arguements = "Arguements"
 Lod = "Lod"
+# Polygon PoS tokens' `getDomainSeperator()`.
+Seperator = "Seperator"
 # Substring of `[Rr]elease` regex patterns in per-crate `cliff.toml` files.
 elease = "elease"

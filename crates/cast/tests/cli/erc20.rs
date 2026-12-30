@@ -956,3 +956,99 @@ Error: [..]Dai/invalid-nonce[..]
 
 "#]]);
 }
+
+#[casttest]
+async fn erc20_permit_polygon_dai_relay_and_revoke(prj: _, cmd: _) {
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PolygonDaiPermitToken.sol"))
+            .await;
+    let max = U256::MAX.to_string();
+    let permit = |amount: &str, deadline: &str| {
+        [
+            "erc20",
+            "permit",
+            token.as_str(),
+            anvil_const::ADDR2,
+            amount,
+            "--dai",
+            "--deadline",
+            deadline,
+            "--private-key",
+            anvil_const::PK1,
+            "--rpc-url",
+            rpc.as_str(),
+        ]
+        .map(str::to_string)
+    };
+    // Only DAI-style permits read Polygon DAI's getters, so an ERC-2612 permit still fails.
+    let erc2612 = permit(&max, "4000000000").into_iter().filter(|arg| arg != "--dai");
+    cmd.cast_fuse().args(erc2612).assert_failure().stderr_eq(str![[r#"
+Error: Could not read ERC-2612 DOMAIN_SEPARATOR()
+...
+"#]]);
+
+    // The domain puts the chain ID in the salt and has no chainId field.
+    let output = cmd
+        .cast_fuse()
+        .args(permit(&max, "4000000000"))
+        .arg("--json")
+        .assert_json_stdout_with_status(
+            true,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": true,
+  "data": {
+    "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+    "owner": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+    "spender": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "allowed": true,
+    "nonce": "0",
+    "deadline": "4000000000",
+    "signature": "[..]",
+    "calldata": "[..]",
+    "typed_data": {
+      "domain": {
+        "name": "(PoS) Dai Stablecoin",
+        "version": "1",
+        "verifyingContract": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+        "salt": "0x0000000000000000000000000000000000000000000000000000000000007a69"
+      },
+      "types": "{...}",
+      "primaryType": "Permit",
+      "message": "{...}"
+    }
+  },
+  "errors": [],
+  "warnings": []
+}
+"#]],
+        );
+    // Another account relays the signed permit to the token, which verifies it as Polygon DAI does.
+    let output = serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap();
+    let calldata = output["data"]["calldata"].as_str().unwrap();
+    let relay =
+        ["send", &token, "--data", calldata, "--private-key", anvil_const::_PK2, "--rpc-url", &rpc];
+    cmd.cast_fuse().args(relay).assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::MAX
+    );
+    cmd.cast_fuse().args(relay).assert_failure().stderr_eq(str![[r#"
+Error: [..]UChildDAI: INVALID-NONCE[..]
+
+"#]]);
+
+    cmd.cast_fuse().args(permit("0", "0")).arg("--broadcast").assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::ZERO
+    );
+    cmd.cast_fuse()
+        .args(["call", &token, "getNonce(address)(uint256)", anvil_const::ADDR1, "--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+2
+
+"#]]);
+}
