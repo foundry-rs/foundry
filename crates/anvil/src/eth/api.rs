@@ -863,6 +863,37 @@ impl<N: Network> EthApi<N> {
         rx.await.map_err(|_| BlockchainError::Internal("blocking task panicked".to_string()))?
     }
 
+    /// Mines `blocks` blocks with `c` while holding the mining lock, which `c` receives.
+    ///
+    /// A single block that only runs the EVM is mined on a runtime task. Anything else runs on a
+    /// blocking task that takes the lock itself, since forking mode can block for a while
+    /// <https://github.com/foundry-rs/foundry/issues/6036>. Either task keeps running if the
+    /// caller is dropped.
+    async fn on_mining_task<C, F, R>(&self, blocks: u64, c: C) -> Result<R>
+    where
+        C: FnOnce(Self, tokio::sync::OwnedMutexGuard<()>) -> F + Send + 'static,
+        F: Future<Output = Result<R>> + Send + 'static,
+        R: Send + 'static,
+    {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if blocks == 1 {
+                let mining_guard = this.backend.lock_mining_owned().await;
+                if !this.backend.mining_may_block() {
+                    return c(this, mining_guard).await;
+                }
+            }
+            this.clone()
+                .on_blocking_task(|this| async move {
+                    let mining_guard = this.backend.lock_mining_owned().await;
+                    c(this, mining_guard).await
+                })
+                .await
+        })
+        .await
+        .map_err(|_| BlockchainError::Internal("mining task panicked".to_string()))?
+    }
+
     /// Returns the chain ID used for transaction
     pub fn chain_id(&self) -> u64 {
         self.backend.chain_id().to::<u64>()
@@ -4639,11 +4670,11 @@ impl EthApi<FoundryNetwork> {
             return Ok(());
         }
 
-        self.on_blocking_task(|this| async move {
-            // Hold the mining lock for the whole run, so a concurrent chain-height mutation cannot
-            // unwind blocks this call already mined, and so an interval's time increase stays
-            // paired with the block it was applied for.
-            let _mining_guard = this.backend.lock_mining_owned().await;
+        // Hold the mining lock for the whole run, so a concurrent chain-height mutation cannot
+        // unwind blocks this call already mined, and so an interval's time increase stays paired
+        // with the block it was applied for.
+        self.on_mining_task(blocks.saturating_to(), move |this, mining_guard| async move {
+            let _mining_guard = mining_guard;
             let time = this.backend.time();
             // mine all the blocks
             for index in 0..blocks.saturating_to::<u64>() {
@@ -5334,15 +5365,11 @@ impl EthApi<FoundryNetwork> {
             None
         };
 
-        // this can be blocking for a bit, especially in forking mode
-        // <https://github.com/foundry-rs/foundry/issues/6036>
-        //
         // Hold the mining lock for the whole run instead of re-taking it per block, so that no
         // concurrent chain-height mutation can unwind blocks this call already mined, and so the
         // requested next-block timestamp cannot be consumed by another block producer first.
         let mining_guard = self
-            .on_blocking_task(|this| async move {
-                let mining_guard = this.backend.lock_mining_owned().await;
+            .on_mining_task(blocks_to_mine, move |this, mining_guard| async move {
                 if let Some(timestamp) = next_timestamp {
                     // timestamp was explicitly provided to be the next timestamp
                     this.evm_set_next_block_timestamp(timestamp)?;
