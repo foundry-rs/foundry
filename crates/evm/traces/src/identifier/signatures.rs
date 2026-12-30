@@ -130,38 +130,36 @@ impl SignaturesCache {
         let parent = target.parent().ok_or_else(|| eyre::eyre!("missing cache directory"))?;
         fs::create_dir_all(parent)?;
         let existing = target.metadata().ok();
+        if let Some(metadata) = &existing {
+            eyre::ensure!(metadata.is_file(), "not a regular cache file");
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+        }
         let mut builder = tempfile::Builder::new();
         builder.prefix(".signatures");
         #[cfg(unix)]
         if existing.is_none() {
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        let tmp = builder.tempfile_in(parent)?;
-        if let Some(metadata) = &existing {
-            eyre::ensure!(metadata.is_file(), "not a regular cache file");
-            std::fs::OpenOptions::new().write(true).open(&target)?;
-        }
+        // A read-only directory cannot hold the temporary file, so write the cache in place.
+        let Ok(tmp) = builder.tempfile_in(parent) else {
+            return Ok(fs::write_json_file(&target, self)?);
+        };
         // Keep the previous cache readable until the entire replacement has been flushed.
         let mut writer = BufWriter::new(tmp);
         serde_json::to_writer(&mut writer, self)?;
         let tmp = writer.into_inner()?;
+        #[cfg(unix)]
         if let Some(metadata) = existing {
             let file = tmp.as_file();
-            #[cfg(unix)]
+            let current = file.metadata()?;
+            let same_owner = (current.uid(), current.gid()) == (metadata.uid(), metadata.gid());
+            let permissions = std::fs::Permissions::from_mode(metadata.mode() & 0o777);
+            // A shared cache may be writable even if we cannot reproduce its ownership or mode.
+            if (!same_owner && fchown(file, Some(metadata.uid()), Some(metadata.gid())).is_err())
+                || file.set_permissions(permissions).is_err()
             {
-                let current = file.metadata()?;
-                let same_owner = (current.uid(), current.gid()) == (metadata.uid(), metadata.gid());
-                let permissions = std::fs::Permissions::from_mode(metadata.mode() & 0o777);
-                // A shared cache may be writable even if we cannot reproduce its ownership or mode.
-                if (!same_owner
-                    && fchown(file, Some(metadata.uid()), Some(metadata.gid())).is_err())
-                    || file.set_permissions(permissions).is_err()
-                {
-                    return Ok(fs::write_json_file(&target, self)?);
-                }
+                return Ok(fs::write_json_file(&target, self)?);
             }
-            #[cfg(not(unix))]
-            file.set_permissions(metadata.permissions())?;
         }
         // The cache cannot be replaced while another handle holds it open on Windows, so write
         // it in place.
@@ -548,6 +546,23 @@ mod tests {
         let after = path.metadata().unwrap();
         assert_eq!(after.mode(), before.mode());
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_overwrites_signature_cache_in_read_only_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signatures");
+        SignaturesCache::default().save(&path);
+        let selector = SelectorKind::Function(Selector::ZERO);
+        let mut cache = SignaturesCache::default();
+        cache.insert(selector, "foo()".into());
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        cache.save(&path);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(SignaturesCache::load(&path).contains_key(&selector));
     }
 
     #[test]
