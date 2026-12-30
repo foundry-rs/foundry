@@ -456,6 +456,7 @@ impl Pool<FoundryTxEnvelope> {
     /// Adds the ready transactions that expired by the mined block to its invalid ones. A block
     /// skips a transaction priced out of it without executing it, so it would never drop it.
     pub fn add_expired_transactions(&self, outcome: &mut MinedBlockOutcome<FoundryTxEnvelope>) {
+        let number = U256::from(outcome.block_number);
         let timestamp = U256::from(outcome.timestamp);
         let handled = outcome
             .included
@@ -466,10 +467,7 @@ impl Pool<FoundryTxEnvelope> {
             .collect::<HashSet<_>>();
         let expired = self
             .ready_transactions()
-            .filter(|tx| {
-                !handled.contains(&tx.hash())
-                    && is_expired(&tx.pending_transaction.transaction, timestamp)
-            })
+            .filter(|tx| !handled.contains(&tx.hash()) && is_expired(tx, number, timestamp))
             .collect::<Vec<_>>();
         outcome.invalid.extend(expired);
     }
