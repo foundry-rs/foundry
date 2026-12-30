@@ -7064,7 +7064,6 @@ name = "foundry-tui"
 version = "1.11.1"
 dependencies = [
  "crossterm",
- "ratatui",
 ]
 
 [[package]]
