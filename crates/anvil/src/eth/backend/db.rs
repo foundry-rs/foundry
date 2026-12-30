@@ -26,7 +26,7 @@ use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error as DeError, MapAccess, Visitor},
+    de::{Error as DeError, IntoDeserializer, MapAccess, Visitor},
     ser::SerializeStruct,
 };
 use serde_json::Value;
@@ -1521,8 +1521,8 @@ where
             M: MapAccess<'de>,
         {
             let mut btree = BTreeMap::new();
-            while let Some((key, value)) = mapping.next_entry::<U256, U256>()? {
-                btree.insert(B256::from(key), B256::from(value));
+            while let Some((StorageWord(key), StorageWord(value))) = mapping.next_entry()? {
+                btree.insert(key, value);
             }
 
             Ok(btree)
@@ -1530,6 +1530,47 @@ where
     }
 
     deserializer.deserialize_map(BTreeVisitor)
+}
+
+/// A storage slot or value, which deserializes like a [`U256`].
+struct StorageWord(B256);
+
+impl<'de> Deserialize<'de> for StorageWord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return U256::deserialize(deserializer).map(|word| Self(word.into()));
+        }
+        deserializer.deserialize_any(StorageWordVisitor)
+    }
+}
+
+/// Decodes 64-digit hex words as [`B256`] and hands every other input to [`U256`].
+struct StorageWordVisitor;
+
+impl Visitor<'_> for StorageWordVisitor {
+    type Value = StorageWord;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a 32 byte hex string")
+    }
+
+    fn visit_u64<E: DeError>(self, value: u64) -> Result<Self::Value, E> {
+        U256::deserialize(value.into_deserializer()).map(|word| StorageWord(word.into()))
+    }
+
+    fn visit_u128<E: DeError>(self, value: u128) -> Result<Self::Value, E> {
+        U256::deserialize(value.into_deserializer()).map(|word| StorageWord(word.into()))
+    }
+
+    fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+        if value.len() == 66
+            && value.starts_with("0x")
+            && let Ok(word) = value.parse()
+        {
+            return Ok(StorageWord(word));
+        }
+        U256::deserialize(value.into_deserializer()).map(|word| StorageWord(word.into()))
+    }
 }
 
 /// Defines a backwards-compatible enum for transactions.
@@ -1763,6 +1804,44 @@ mod test {
         assert_eq!(restored.storage_ref(cleared, kept_slot).unwrap(), U256::from(6));
         assert_eq!(restored.storage_ref(cleared, missing_slot).unwrap(), U256::ZERO);
         assert_eq!(restored.clear_into_state_snapshot().account_states, snapshot.account_states);
+    }
+
+    #[test]
+    fn storage_words_deserialize_like_u256() {
+        let full = format!("0x{}", "0123456789abcdefABCDEF".repeat(3).split_at(64).0);
+        for json in [
+            format!("\"{full}\""),
+            format!("\"{}\"", full.to_uppercase().replacen('X', "x", 1)),
+            "\"0x1\"".into(),
+            "\"0x\"".into(),
+            "\"0\"".into(),
+            "\"1234\"".into(),
+            "1234".into(),
+            "-1".into(),
+            "\"0X01\"".into(),
+            format!("\"0x{}\"", "f".repeat(65)),
+            format!("\"0x{}g\"", "f".repeat(63)),
+            "null".into(),
+        ] {
+            let expected = serde_json::from_str::<U256>(&json).map(B256::from);
+            let actual = serde_json::from_str::<StorageWord>(&json).map(|word| word.0);
+            assert_eq!(
+                actual.map_err(|err| err.to_string()),
+                expected.map_err(|err| err.to_string()),
+                "{json}"
+            );
+        }
+
+        let storage = serde_json::from_str::<SerializableAccountRecord>(&format!(
+            r#"{{"nonce":0,"balance":"0x0","code":"0x","storage":{{"{full}":"0x2","0x1":"{full}"}}}}"#
+        ))
+        .unwrap()
+        .storage;
+        let full = B256::from(full.parse::<U256>().unwrap());
+        assert_eq!(
+            storage,
+            BTreeMap::from([(full, B256::with_last_byte(2)), (B256::with_last_byte(1), full)])
+        );
     }
 
     #[test]
