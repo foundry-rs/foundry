@@ -37,6 +37,10 @@ impl<N: Network> RemoteDb<N> {
 }
 
 impl<N: Network> DatabaseRef for RemoteDb<N> {
+    fn prefetch_ahead(&self, slots: &[(Address, U256)]) {
+        self.backend.prefetch(slots.to_vec());
+    }
+
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let backend = self.backend.with_blocking_mode(BlockingMode::Block);
@@ -204,6 +208,10 @@ impl<N: Network> ForkedDatabase<N> {
 }
 
 impl<N: Network> DatabaseRef for ForkedDatabase<N> {
+    fn prefetch_ahead(&self, slots: &[(Address, U256)]) {
+        self.cache_db.prefetch_ahead(slots);
+    }
+
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         self.cache_db.prefetch(accounts, slots);
     }

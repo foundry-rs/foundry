@@ -301,6 +301,10 @@ fn deserialize_snapshot_code<'de, D: Deserializer<'de>>(
 /// maps it to evm2's absent account where execution requires it.
 #[auto_impl::auto_impl(&, Box)]
 pub trait DatabaseRef: Debug {
+    /// Starts batched upstream reads for storage slots later blocks are likely to access, see
+    /// [`SharedBackend::prefetch`](foundry_fork_db::SharedBackend::prefetch).
+    fn prefetch_ahead(&self, _slots: &[(Address, U256)]) {}
+
     /// Starts independent upstream reads for state a block is about to access.
     fn prefetch(&self, _accounts: &[Address], _slots: &[(Address, U256)]) {}
 
@@ -401,6 +405,20 @@ impl<ExtDB> CacheDB<ExtDB> {
         if account.account_state == AccountState::NotExisting {
             account.account_state = AccountState::StorageCleared;
         }
+    }
+
+    /// Returns the slots of `slots` whose value is not cached.
+    fn uncached_slots(&self, slots: &[(Address, U256)]) -> Vec<(Address, U256)> {
+        slots
+            .iter()
+            .copied()
+            .filter(|(address, slot)| {
+                self.cache.accounts.get(address).is_none_or(|account| {
+                    !account.account_state.is_storage_cleared()
+                        && !account.storage.contains_key(slot)
+                })
+            })
+            .collect()
     }
 }
 
@@ -671,22 +689,17 @@ pub(crate) fn commit_changes(cache: &mut Cache, changes: &BlockStateAccumulator)
 }
 
 impl<ExtDB: DatabaseRef> DatabaseRef for CacheDB<ExtDB> {
+    fn prefetch_ahead(&self, slots: &[(Address, U256)]) {
+        self.db.prefetch_ahead(&self.uncached_slots(slots));
+    }
+
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         let accounts = accounts
             .iter()
             .copied()
             .filter(|address| !self.cache.accounts.contains_key(address))
             .collect::<Vec<_>>();
-        let slots = slots
-            .iter()
-            .copied()
-            .filter(|(address, slot)| {
-                self.cache.accounts.get(address).is_none_or(|account| {
-                    !account.account_state.is_storage_cleared()
-                        && !account.storage.contains_key(slot)
-                })
-            })
-            .collect::<Vec<_>>();
+        let slots = self.uncached_slots(slots);
         self.db.prefetch(&accounts, &slots);
     }
 
@@ -1284,6 +1297,10 @@ impl StateDb {
 }
 
 impl DatabaseRef for StateDb {
+    fn prefetch_ahead(&self, slots: &[(Address, U256)]) {
+        self.0.prefetch_ahead(slots);
+    }
+
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         self.0.prefetch(accounts, slots);
     }

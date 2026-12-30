@@ -85,6 +85,11 @@ const MAX_PREFETCH_BATCHES: usize = 2;
 /// through them, so a slow batch counts as failed and those reads get their own requests.
 const PREFETCH_BATCH_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Batch sizes [`SharedBackend::prefetch`] steps through, smallest first, so an endpoint that caps
+/// or rate limits batches rejects only a few requests. Smaller caps, such as drpc's 3, carry too
+/// few slots per round trip to get ahead of the blocks.
+const LOOKAHEAD_BATCH_SIZES: [usize; 3] = [4, 10, PREFETCH_BATCH_SIZE];
+
 /// Whether an RPC error says the endpoint rejected the parameters.
 fn is_invalid_params(err: &eyre::Report) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
@@ -426,6 +431,8 @@ enum ProviderRequest<Err, N: Network = AnyNetwork> {
     Transaction(TransactionFuture<Err, N>),
     AccessList(AccessListFuture<Err>),
     StorageBatch(StorageBatchFuture<Err>),
+    /// A batch of [`SharedBackend::prefetch`], which no read joins.
+    LookaheadBatch(StorageBatchFuture<Err>),
     AnyRequest(Box<dyn WrappedAnyRequest>),
     RemoteCall(RemoteCallFuture),
 }
@@ -445,6 +452,8 @@ enum BackendRequest<N: Network = AnyNetwork> {
     Transaction(B256, TransactionSender<N>),
     /// Simulate a call and prefetch the accounts and slots it touches
     PrefetchAccessList(Box<(TransactionRequest, Option<StateOverride>, B256)>),
+    /// Prefetch storage slots in batches
+    Prefetch(Vec<(Address, U256)>),
     /// Sets the pinned block to fetch data from
     SetPinnedBlock(BlockId),
     /// Replaces the provider that fetches data
@@ -530,6 +539,18 @@ pub struct BackendHandler<N: Network = AnyNetwork, B = serde_json::Value> {
     prefetch_queue: VecDeque<(u64, Address, U256)>,
     /// Batch requests from the queue in flight.
     prefetch_batches: usize,
+    /// Slots of [`SharedBackend::prefetch`] waiting for a batch request, keyed by state
+    /// generation.
+    lookahead_queue: VecDeque<(u64, Address, U256)>,
+    /// The entry of [`LOOKAHEAD_BATCH_SIZES`] the batches of the queue use; past its end once the
+    /// provider rejected the smallest size or a size it answered before.
+    lookahead_size: usize,
+    /// Whether the provider answered a batch of the current size.
+    lookahead_confirmed: bool,
+    /// Whether the provider rejected the next larger size, so the queue stays at the current one.
+    lookahead_capped: bool,
+    /// Whether a batch of the queue is in flight.
+    lookahead_in_flight: bool,
     /// Outputs of the calls the endpoint executed, see [`SharedBackend::remote_call`].
     remote_calls: HashMap<(Address, Bytes), Bytes>,
 }
@@ -580,6 +601,11 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             account_queue: Default::default(),
             prefetch_queue: Default::default(),
             prefetch_batches: 0,
+            lookahead_queue: Default::default(),
+            lookahead_size: 0,
+            lookahead_confirmed: false,
+            lookahead_capped: false,
+            lookahead_in_flight: false,
             remote_calls: Default::default(),
         }
     }
@@ -670,6 +696,10 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 self.provider_generation = self.provider_generation.wrapping_add(1);
                 self.account_fetch_mode =
                     Arc::new(SharedAccountFetchMode::new(AccountFetchMode::Unchecked));
+                self.lookahead_size = 0;
+                self.lookahead_confirmed = false;
+                self.lookahead_capped = false;
+                self.lookahead_in_flight = false;
                 self.access_list_gate.supported.store(true, Ordering::Relaxed);
                 self.access_list_gate.overrides_supported.store(true, Ordering::Relaxed);
                 self.provider = provider;
@@ -712,6 +742,13 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             BackendRequest::PrefetchAccessList(call) => {
                 let (tx, overrides, code_hash) = *call;
                 self.request_access_list(tx, overrides, code_hash);
+            }
+            BackendRequest::Prefetch(slots) => {
+                // The latest slots replace the queue: they are the ones the next blocks read.
+                let generation = self.state_generation;
+                self.lookahead_queue =
+                    slots.into_iter().map(|(address, idx)| (generation, address, idx)).collect();
+                self.drain_lookahead_queue();
             }
             BackendRequest::AnyRequest(fut) => {
                 self.pending_requests.push(ProviderRequest::AnyRequest(fut));
@@ -814,6 +851,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
         self.prefetched_storage.clear();
         self.account_queue.clear();
         self.prefetch_queue.clear();
+        self.lookahead_queue.clear();
         self.state_generation = self.state_generation.wrapping_add(1);
     }
 
@@ -854,16 +892,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 let Some((slot_generation, address, idx)) = self.prefetch_queue.pop_front() else {
                     break;
                 };
-                if slot_generation != generation
-                    || self.storage_requests.contains_key(&(generation, address, idx))
-                    || self.prefetched_storage.contains_key(&(address, idx))
-                    || self
-                        .db
-                        .storage()
-                        .read()
-                        .get(&address)
-                        .is_some_and(|slots| slots.contains_key(&idx))
-                {
+                if slot_generation != generation || !self.wants_storage(address, idx) {
                     continue;
                 }
                 self.db.cache().record_cache_miss();
@@ -874,12 +903,94 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 return;
             }
             self.prefetch_batches += 1;
-            self.request_storage_batch(slots, generation);
+            self.request_storage_batch(slots, generation, false);
         }
     }
 
-    /// Reads `slots` with one `eth_getStorageAt` batch request.
-    fn request_storage_batch(&mut self, slots: Vec<(Address, U256)>, generation: u64) {
+    /// Whether the slot is neither cached, prefetched, nor requested at the current state.
+    fn wants_storage(&self, address: Address, idx: U256) -> bool {
+        !self.storage_requests.contains_key(&(self.state_generation, address, idx))
+            && !self.prefetched_storage.contains_key(&(address, idx))
+            && !self.db.storage().read().get(&address).is_some_and(|slots| slots.contains_key(&idx))
+    }
+
+    /// Sends the next batch of the [`SharedBackend::prefetch`] queue, one in flight at a time.
+    /// Reads never join these batches, so a slow or rejected one holds up no read.
+    fn drain_lookahead_queue(&mut self) {
+        let Some(&size) = LOOKAHEAD_BATCH_SIZES.get(self.lookahead_size) else { return };
+        if self.lookahead_in_flight {
+            return;
+        }
+        let generation = self.state_generation;
+        let mut slots = Vec::new();
+        while slots.len() < size {
+            let Some((slot_generation, address, idx)) = self.lookahead_queue.pop_front() else {
+                break;
+            };
+            if slot_generation == generation && self.wants_storage(address, idx) {
+                slots.push((address, idx));
+            }
+        }
+        if slots.is_empty() {
+            return;
+        }
+        self.lookahead_in_flight = true;
+        self.request_storage_batch(slots, generation, true);
+    }
+
+    /// Handles the answer to a batch of [`Self::drain_lookahead_queue`]. Values go to the prefetch
+    /// cache only if no read fetched or requested the slot meanwhile.
+    fn on_lookahead_response(
+        &mut self,
+        values: Vec<(Address, U256, eyre::Result<U256>)>,
+        generation: u64,
+        provider_generation: u64,
+    ) {
+        if provider_generation != self.provider_generation {
+            // Sent to the previous provider.
+            return;
+        }
+        self.lookahead_in_flight = false;
+        if values.iter().any(|(_, _, value)| value.is_err()) {
+            debug!(target: "backendhandler", size = LOOKAHEAD_BATCH_SIZES[self.lookahead_size], "lookahead batch request failed");
+            self.lookahead_queue.clear();
+            if self.lookahead_confirmed || self.lookahead_size == 0 {
+                // The endpoint takes no batches, or an answered size that fails now is rate
+                // limited, which smaller batches don't fix.
+                self.lookahead_size = LOOKAHEAD_BATCH_SIZES.len();
+            } else {
+                self.lookahead_size -= 1;
+                self.lookahead_confirmed = true;
+                self.lookahead_capped = true;
+            }
+            return;
+        }
+        if !self.lookahead_capped && self.lookahead_size + 1 < LOOKAHEAD_BATCH_SIZES.len() {
+            self.lookahead_size += 1;
+            self.lookahead_confirmed = false;
+        } else {
+            self.lookahead_confirmed = true;
+        }
+        if generation == self.state_generation {
+            for (address, idx, value) in values {
+                if let Ok(value) = value
+                    && self.wants_storage(address, idx)
+                {
+                    self.prefetched_storage.insert((address, idx), value);
+                }
+            }
+        }
+        self.drain_lookahead_queue();
+    }
+
+    /// Reads `slots` with one `eth_getStorageAt` batch request, for
+    /// [`Self::drain_lookahead_queue`] if `lookahead` is set.
+    fn request_storage_batch(
+        &mut self,
+        slots: Vec<(Address, U256)>,
+        generation: u64,
+        lookahead: bool,
+    ) {
         trace!(target: "backendhandler", slots = slots.len(), "preparing storage batch request");
         let client = self.provider.client();
         let block_id = StateBlockId(self.block_id.unwrap_or_default());
@@ -907,7 +1018,11 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 slots.into_iter().zip(values).map(|((address, idx), value)| (address, idx, value));
             (values.collect(), generation, provider_generation, block_id.0)
         });
-        self.pending_requests.push(ProviderRequest::StorageBatch(fut));
+        self.pending_requests.push(if lookahead {
+            ProviderRequest::LookaheadBatch(fut)
+        } else {
+            ProviderRequest::StorageBatch(fut)
+        });
     }
 
     /// Reads a slot of a failed batch on its own at the block the batch read at, when a read waits
@@ -1569,6 +1684,14 @@ impl<N: Network, B: ForkBlockEnv> Future for BackendHandler<N, B> {
                             continue;
                         }
                     }
+                    ProviderRequest::LookaheadBatch(fut) => {
+                        if let Poll::Ready((values, generation, provider_generation, _)) =
+                            fut.poll_unpin(cx)
+                        {
+                            pin.on_lookahead_response(values, generation, provider_generation);
+                            continue;
+                        }
+                    }
                     ProviderRequest::BlockHash(fut) => {
                         if let Poll::Ready((block_hash, number, generation, via_evm)) =
                             fut.poll_unpin(cx)
@@ -2037,6 +2160,18 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         self.do_get_storage(address, index, true).map(drop)
     }
 
+    /// Prefetches storage slots that later reads are likely to need, in batches, without waiting.
+    ///
+    /// The slots replace those still queued from the previous call. Unlike
+    /// [`Self::prefetch_storage`], no read waits for these requests, and an endpoint that rejects
+    /// every batch size gets none until the provider changes.
+    pub fn prefetch(&self, slots: Vec<(Address, U256)>) {
+        if slots.is_empty() {
+            return;
+        }
+        let _ = self.backend.unbounded_send(BackendRequest::Prefetch(slots));
+    }
+
     /// Simulates a call on the endpoint with `eth_createAccessList` and prefetches the accounts
     /// and slots it touches, in parallel and without waiting. Reads that reach those keys while
     /// the requests are in flight wait for them instead of sending their own.
@@ -2316,6 +2451,8 @@ mod tests {
         calls: Arc<Mutex<Vec<Value>>>,
         /// Answers every batch request with one error, like an endpoint without batch support.
         reject_batches: Arc<AtomicBool>,
+        /// The number of calls in each batch request, in order.
+        batch_sizes: Arc<Mutex<Vec<usize>>>,
     }
 
     impl MockRpc {
@@ -2344,6 +2481,8 @@ mod tests {
             let handler = Arc::<Handler>::from(handler);
             let (server2, calls2) = (Arc::clone(&server), Arc::clone(&calls));
             let reject_batches2 = Arc::clone(&reject_batches);
+            let batch_sizes = Arc::<Mutex<Vec<usize>>>::default();
+            let batch_sizes2 = Arc::clone(&batch_sizes);
             std::thread::spawn(move || {
                 for mut request in server2.incoming_requests() {
                     let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
@@ -2351,6 +2490,9 @@ mod tests {
                     calls2
                         .lock()
                         .extend(batch.iter().map(|rpc| json!([rpc["method"], rpc["params"]])));
+                    if body.is_array() {
+                        batch_sizes2.lock().push(batch.len());
+                    }
                     let handler = Arc::clone(&handler);
                     let reject_batch = body.is_array() && reject_batches2.load(Ordering::Relaxed);
                     let respond = move || {
@@ -2395,7 +2537,7 @@ mod tests {
                     }
                 }
             });
-            Self { server, calls, reject_batches }
+            Self { server, calls, reject_batches, batch_sizes }
         }
 
         /// A server for backends that must not make any RPC calls.
@@ -3080,6 +3222,87 @@ mod tests {
             "eth_getBlockByHash" => Ok(block(10, ANCHOR, parent_hash)),
             _ => Err(unsupported(method)),
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetch_finds_a_batch_size_the_endpoint_answers() {
+        /// Waits until the endpoint got `calls` calls and the handler took their answers.
+        async fn settle(rpc: &MockRpc, calls: usize) {
+            for _ in 0..200 {
+                if rpc.calls().len() >= calls {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(rpc.calls().len(), calls);
+        }
+
+        let target = Address::with_last_byte(1);
+        let slots = |range: std::ops::Range<u64>| {
+            range.map(|slot| (target, U256::from(slot))).collect::<Vec<_>>()
+        };
+        // Rejects batched reads of slots in `rejected`, set per case.
+        let rejected = Arc::new(Mutex::new(0..0));
+        let rpc = || {
+            let rejected = Arc::clone(&rejected);
+            MockRpc::serve(
+                Box::new(move |method, params, in_batch| {
+                    let slot = u64::from_str_radix(&params[1].as_str().unwrap()[2..], 16).unwrap();
+                    match method {
+                        "eth_getStorageAt" if in_batch && rejected.lock().contains(&slot) => {
+                            Err(json!({"code": 31, "message": "batch is too large"}))
+                        }
+                        "eth_getStorageAt" => Ok(json!("0x2a")),
+                        _ => Err(unsupported(method)),
+                    }
+                }),
+                false,
+            )
+        };
+
+        // An endpoint without batches rejects only the first probe.
+        *rejected.lock() = 0..u64::MAX;
+        let rpc1 = rpc();
+        let backend = rpc1.backend(rpc1.meta(), None).await;
+        backend.prefetch(slots(0..20));
+        settle(&rpc1, 4).await;
+        backend.prefetch(slots(0..20));
+        settle(&rpc1, 4).await;
+        assert_eq!(backend.storage_at(target, U256::ZERO).unwrap(), U256::from(42));
+        assert_eq!(*rpc1.batch_sizes.lock(), [4]);
+
+        // An endpoint that answers batches gets larger ones, until a rate limit stops them.
+        *rejected.lock() = 0..0;
+        let rpc2 = rpc();
+        let backend = rpc2.backend(rpc2.meta(), None).await;
+        backend.prefetch(slots(0..80));
+        settle(&rpc2, 80).await;
+        for slot in 0..80 {
+            assert_eq!(backend.storage_at(target, U256::from(slot)).unwrap(), U256::from(42));
+        }
+        assert_eq!(rpc2.calls().len(), 80);
+        *rejected.lock() = 0..u64::MAX;
+        backend.prefetch(slots(100..103));
+        settle(&rpc2, 83).await;
+        *rejected.lock() = 0..0;
+        backend.prefetch(slots(110..113));
+        settle(&rpc2, 83).await;
+        assert_eq!(*rpc2.batch_sizes.lock(), [4, 10, 64, 2, 3]);
+
+        // An endpoint that rejects the largest size keeps getting the size it answered.
+        *rejected.lock() = 14..78;
+        let rpc3 = rpc();
+        let backend = rpc3.backend(rpc3.meta(), None).await;
+        backend.prefetch(slots(0..80));
+        settle(&rpc3, 78).await;
+        backend.prefetch(slots(100..130));
+        settle(&rpc3, 108).await;
+        for slot in 100..130 {
+            assert_eq!(backend.storage_at(target, U256::from(slot)).unwrap(), U256::from(42));
+        }
+        assert_eq!(rpc3.calls().len(), 108);
+        assert_eq!(*rpc3.batch_sizes.lock(), [4, 10, 64, 10, 10, 10]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

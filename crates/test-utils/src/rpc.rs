@@ -391,8 +391,10 @@ pub async fn spawn_rpc_proxy_failing_method_when_enabled(
     let enabled = Arc::new(AtomicBool::new(false));
     let fails = enabled.clone();
     let proxy = spawn_rpc_proxy_failing_requests(endpoint, true, move |request| {
+        let calls = |request: &Value| request.get("method").and_then(Value::as_str) == Some(method);
+        // A batch that holds the method fails as a whole, like the request on its own.
         fails.load(Ordering::SeqCst)
-            && request.get("method").and_then(Value::as_str) == Some(method)
+            && request.as_array().map_or_else(|| calls(request), |batch| batch.iter().any(calls))
     })
     .await;
     (proxy, enabled)
