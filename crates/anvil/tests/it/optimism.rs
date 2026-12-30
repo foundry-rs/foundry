@@ -1039,6 +1039,32 @@ async fn test_set_nonce_drops_stale_tx_but_keeps_its_deposit() {
     assert!(provider.get_transaction_receipt(transfer).await.unwrap().is_none());
 }
 
+// A deposit that provides the nonce a promoted transaction once waited for is not its predecessor,
+// so mining that transaction leaves the deposit in the pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_mining_promoted_tx_keeps_later_deposit() {
+    let config = NodeConfig::test()
+        .with_optimism()
+        .with_no_mining(true)
+        .with_transaction_order(TransactionOrder::Fifo);
+    let (api, handle) = spawn(config).await;
+    let (from, to, provider) = senders_and_provider(&handle);
+    let transfer =
+        *provider.send_transaction(transfer_request(from, to, 1)).await.unwrap().tx_hash();
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+    let deposit = *provider.send_transaction(deposit_request(from, to)).await.unwrap().tx_hash();
+
+    // Only one of the two transactions fits in a block.
+    api.evm_set_block_gas_limit(U256::from(21_000)).unwrap();
+    api.mine_one().await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for (hash, block) in [(transfer, 1), (deposit, 2)] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert_eq!(receipt.block_number, Some(block));
+    }
+}
+
 // Linking a ready transaction to a deposit keeps its arrival order.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_nonce_deposit_link_keeps_fifo_order() {
