@@ -222,7 +222,7 @@ pub enum WalletSubcommands {
 
         /// Number of accounts to display.
         #[arg(long, short, default_value = "1")]
-        accounts: Option<u8>,
+        accounts: u8,
 
         /// Insecure mode: display private keys in the terminal.
         #[arg(long, default_value = "false")]
@@ -713,7 +713,7 @@ impl WalletSubcommands {
             Self::Derive { mnemonic, accounts, insecure } => {
                 let format_json = shell::is_json();
                 let mut accounts_json = Vec::new();
-                for i in 0..accounts.unwrap_or(1) {
+                for i in 0..accounts {
                     let wallet = raw_wallet(RawWalletOpts {
                         mnemonic: Some(mnemonic.clone()),
                         mnemonic_index: i as u32,
@@ -1070,7 +1070,7 @@ flag to set your key via:
                 let current_password =
                     password_or_prompt(unsafe_password, "Enter current password: ")?;
                 // decrypt the keystore to verify the current password and get the private key
-                let wallet = PrivateKeySigner::decrypt_keystore(&keypath, current_password.clone())
+                let wallet = PrivateKeySigner::decrypt_keystore(&keypath, &current_password)
                     .map_err(|_| eyre::eyre!("Invalid password - password change cancelled"))?;
 
                 let new_password = password_or_prompt(unsafe_new_password, "Enter new password: ")?;
@@ -1188,10 +1188,10 @@ fn new_keystores(
 
     let mut rng = thread_rng();
     let mut json_values = Vec::new();
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in names.into_iter().enumerate() {
         // Pick the file name up front, so the file can be created owner-only before the key is
         // written. Unnamed keystores keep the library's UUID naming.
-        let name = name.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let name = name.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let keystore_path = dir.join(&name);
         let (wallet, _) = write_owner_only_keystore(&keystore_path, || {
             PrivateKeySigner::new_keystore(dir, &mut rng, &password, Some(name.as_str()))
