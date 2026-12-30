@@ -1,6 +1,6 @@
 //! Tests for OP chain support.
 
-use crate::utils::{http_provider, http_provider_with_signer, zero_blob_sidecar};
+use crate::utils::{http_provider_with_signer, zero_blob_sidecar};
 use alloy_consensus::{
     EMPTY_ROOT_HASH, Eip658Value, Header, Receipt, proofs::calculate_receipt_root,
 };
@@ -338,7 +338,7 @@ async fn mine_deposit_receipt_after_two_transfers(config: NodeConfig) -> Value {
     let from = accounts[0].address();
     let to = accounts[1].address();
     // Unsigned requests go through `eth_sendTransaction`, which is where deposits are built.
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
 
     // Move the sender past nonce zero so pre- and post-execution nonces differ.
     for _ in 0..2 {
@@ -477,7 +477,7 @@ async fn test_deposit_tx_checks_sufficient_funds_after_applying_deposited_value(
     // enable the Optimism flag
     let (_api, handle) = spawn(optimism()).await;
 
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
 
     let sender = Address::random();
     let recipient = Address::random();
@@ -975,7 +975,7 @@ async fn test_set_nonce_keeps_pooled_deposit() {
     let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let from = accounts[0].address();
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     api.anvil_set_nonce(from, U256::ONE).await.unwrap();
 
     let deposit = deposit_request(from, accounts[1].address());
@@ -1049,7 +1049,7 @@ async fn test_set_nonce_deposit_link_keeps_fifo_order() {
     let (api, handle) = spawn(config).await;
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let (a, b, to) = (accounts[0].address(), accounts[1].address(), accounts[2].address());
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     api.anvil_set_nonce(a, U256::ONE).await.unwrap();
 
     let mut hashes = Vec::new();
@@ -1089,7 +1089,7 @@ async fn test_set_nonce_second_rewind_unlinks_deposit() {
 
 fn senders_and_provider(handle: &NodeHandle) -> (Address, Address, RetryProvider) {
     let accounts: Vec<_> = handle.dev_wallets().collect();
-    (accounts[0].address(), accounts[1].address(), http_provider(&handle.http_endpoint()))
+    (accounts[0].address(), accounts[1].address(), handle.http_provider())
 }
 
 /// Asserts that both transactions succeeded, `first` before `second`.
