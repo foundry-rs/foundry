@@ -83,8 +83,9 @@ use alloy_rpc_types::{
     simulate::{MAX_SIMULATE_BLOCKS, SimulatePayload, SimulatedBlock},
     state::{AccountOverride, EvmOverrides, StateOverride, StateOverridesBuilder},
     trace::{
+        common::TraceResult,
         filter::TraceFilter,
-        geth::{GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace, TraceResult},
+        geth::{GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace},
         opcode::{BlockOpcodeGas, TransactionOpcodeGas},
         parity::{
             LocalizedTransactionTrace, TraceResults, TraceResultsWithTransactionHash, TraceType,
@@ -110,6 +111,7 @@ use anvil_rpc::{
     response::ResponseResult,
 };
 use evm2::interpreter::InstrStop;
+use evm2_inspectors::tracing::DebugTrace;
 use foundry_common::{
     provider::redact_url,
     tempo::{PaymentLaneClassification, PaymentLaneReason, classify_payment_lane},
@@ -4508,7 +4510,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         tx_hash: B256,
         opts: GethDebugTracingOptions,
-    ) -> Result<GethTrace> {
+    ) -> Result<DebugTrace> {
         rpc_info!("debug_traceTransaction");
         self.backend.debug_trace_transaction(tx_hash, opts).await
     }
@@ -4520,7 +4522,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         rlp_block: Bytes,
         opts: GethDebugTracingOptions,
-    ) -> Result<Vec<TraceResult>> {
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>> {
         rpc_info!("debug_traceBlock");
         self.backend.debug_trace_block(rlp_block, opts).await
     }
@@ -4532,7 +4534,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         block_hash: B256,
         opts: GethDebugTracingOptions,
-    ) -> Result<Vec<TraceResult>> {
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>> {
         rpc_info!("debug_traceBlockByHash");
         self.backend.debug_trace_block_by_hash(block_hash, opts).await
     }
@@ -4544,7 +4546,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         block_number: BlockNumber,
         opts: GethDebugTracingOptions,
-    ) -> Result<Vec<TraceResult>> {
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>> {
         rpc_info!("debug_traceBlockByNumber");
         self.backend.debug_trace_block_by_number(block_number, opts).await
     }

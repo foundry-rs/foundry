@@ -106,11 +106,12 @@ use alloy_rpc_types::{
     },
     state::{EvmOverrides, StateOverride},
     trace::{
+        common::TraceResult,
         filter::{TraceFilter, TraceFilterBlockOption},
         geth::{
             CallConfig, FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig,
             GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
-            NoopFrame, TraceResult,
+            NoopFrame,
         },
         opcode::{BlockOpcodeGas, TransactionOpcodeGas},
         parity::{
@@ -151,7 +152,10 @@ use evm2::{
 use evm2_inspectors::{
     access_list::AccessListInspector,
     opcode::OpcodeGasInspector,
-    tracing::{FourByteInspector, TracingInspector, TracingInspectorConfig, types::CallTraceNode},
+    tracing::{
+        DebugTrace, FourByteInspector, RawDefaultFrame, RawStructLogInspector, TracingInspector,
+        TracingInspectorConfig, types::CallTraceNode,
+    },
 };
 use eyre::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
