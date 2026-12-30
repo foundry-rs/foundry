@@ -2545,14 +2545,36 @@ contract TempoExecuteTransactionTest is Test {
         vm.executeTransaction(transfer(hex"0f4240"));
     }
 
+    // A payment in a reverted transaction is rolled back, so it does not fail the test under
+    // `--tempo.deny-native-value`.
+    function test_try_reverted_payment() public {
+        // A call to a contract pays its fee in pathUSD.
+        deal(PATH_USD, vm.addr(0xA11CE), 1e18);
+        vm.deal(address(this), 1);
+        bytes memory raw = signed(address(this), abi.encodeCall(this.payThenRevert, ()), hex"0f4240");
+        (bool success, bytes memory output) = ITryExecuteTransaction(address(vm)).tryExecuteTransaction(raw);
+        assertFalse(success);
+        assertEq(output, abi.encodeWithSignature("Error(string)", "rollback"));
+    }
+
+    function payThenRevert() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+        revert("rollback");
+    }
+
     function transfer(bytes memory gasLimit) internal returns (bytes memory) {
+        return signed(PATH_USD, abi.encodeCall(ITIP20.transfer, (address(0xB0B), 1000000)), gasLimit);
+    }
+
+    function signed(address to, bytes memory data, bytes memory gasLimit) internal returns (bytes memory) {
         uint256 pk = 0xA11CE;
         bytes[] memory u = new bytes[](9);
         u[0] = trim(bytes32(uint256(vm.getNonce(vm.addr(pk)))));
         u[1] = hex"01";
         u[2] = gasLimit;
-        u[3] = abi.encodePacked(PATH_USD);
-        u[5] = abi.encodeCall(ITIP20.transfer, (address(0xB0B), 1000000));
+        u[3] = abi.encodePacked(to);
+        u[5] = data;
         u[6] = trim(bytes32(block.chainid));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, keccak256(vm.toRlp(u)));
         u[6] = trim(bytes32(uint256(v) - 27 + 35 + 2 * block.chainid));
@@ -2575,11 +2597,22 @@ contract TempoExecuteTransactionTest is Test {
         .assert_failure()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/TempoExecuteTransaction.t.sol:TempoExecuteTransactionTest
+Ran 4 tests for test/TempoExecuteTransaction.t.sol:TempoExecuteTransactionTest
 [FAIL: vm.executeTransaction: transaction reverted: 0x832f98b5000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f424000000000000000000000000020c0000000000000000000000000000000000000 (InsufficientBalance(0, 1000000 [1e6], 0x20C0000000000000000000000000000000000000))] test_execute_names_custom_error() ([GAS])
 [PASS] test_try_returns_exact_revert_data() ([GAS])
+[PASS] test_try_reverted_payment() ([GAS])
 [PASS] test_try_validation_error_reverts() ([GAS])
-Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--tempo.deny-native-value", "--no-isolate"])
+        .args(["--mt", "test_try_reverted_payment"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] test_try_reverted_payment() ([GAS])
 ...
 "#]]);
 }

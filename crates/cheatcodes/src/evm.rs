@@ -2,7 +2,10 @@
 
 use crate::{
     BroadcastableTransaction, Cheatcode, Cheatcodes, CheatcodesCore, CheatcodesExecutor,
-    CheatsCtxt, Error, Result, Vm::*, env::FORGE_CONTEXT, inspector::RecordDebugStepInfo,
+    CheatsCtxt, Error, Result,
+    Vm::*,
+    env::FORGE_CONTEXT,
+    inspector::{CreatedAccountsFrameKind, RecordDebugStepInfo},
 };
 use alloy_consensus::{Transaction as _, Typed2718, transaction::SignerRecoverable};
 use alloy_genesis::{Genesis, GenesisAccount};
@@ -1482,9 +1485,10 @@ fn execute_raw_transaction<FEN: FoundryEvmNetwork>(
     }
 
     let previous = enter_tx_warm_addresses(ccx.state, &env, access_list.as_ref());
-    // The nested transaction's root frame skips the cheatcode hooks, which drop the logs of a
-    // failed frame, so a failed transaction's logs are dropped here.
-    let logs = ccx.state.recorded_logs_checkpoint();
+    // The nested transaction's root frame skips the cheatcode hooks, which roll back a failed
+    // frame's logs, native value flag, and created accounts, so its frame is tracked here.
+    let depth = ccx.depth;
+    ccx.state.start_created_accounts_frame(false, CreatedAccountsFrameKind::Transaction, depth);
     let res = executor.nested_transaction(
         ccx.state,
         ccx.backend,
@@ -1494,12 +1498,11 @@ fn execute_raw_transaction<FEN: FoundryEvmNetwork>(
         Some(env),
     );
     ccx.state.tx_warm_addresses = previous;
+    let success = res.as_ref().is_ok_and(|res| res.status);
+    ccx.state.finish_created_accounts_frame(success, CreatedAccountsFrameKind::Transaction, depth);
     let res = res.map_err(|e| {
         fmt_err!("transaction execution failed: {e}").with_rpc_failure_of(e.as_ref())
     })?;
-    if !res.status {
-        ccx.state.revert_recorded_logs(logs);
-    }
 
     if res.status {
         Ok(Ok(res.output))
