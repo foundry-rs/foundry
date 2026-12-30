@@ -119,11 +119,12 @@ impl PermitRequest {
         let token = self.token.resolve(&provider).await?;
         let spender = self.spender.resolve(&provider).await?;
         let chain_id = U256::from(rpc_chain_id);
+        let dai = matches!(self.kind, PermitKind::Dai { .. });
         let domain = match &self.kind {
             PermitKind::Erc2612 { domain_name, domain_version }
             | PermitKind::Dai { domain_name, domain_version, .. } => {
                 let (name, version) = (domain_name.as_deref(), domain_version.as_deref());
-                erc2612_domain(&provider, token, chain_id, name, version).await?
+                erc2612_domain(&provider, token, chain_id, name, version, dai).await?
             }
             PermitKind::Permit2 { permit2, .. } => {
                 permit2_domain(&provider, *permit2, chain_id).await?
@@ -155,11 +156,12 @@ impl PermitRequest {
         );
         let (nonce, typed_data, permit2_call) = match &self.kind {
             PermitKind::Erc2612 { .. } | PermitKind::Dai { .. } => {
-                let nonce = IERC2612::new(token, &provider)
-                    .nonces(owner)
-                    .call()
-                    .await
-                    .wrap_err("Could not read ERC-2612 nonces(owner)")?;
+                let contract = IERC2612::new(token, &provider);
+                let nonce = match contract.nonces(owner).call().await {
+                    Err(err) if dai => contract.getNonce(owner).call().await.map_err(|_| err),
+                    nonce => nonce,
+                }
+                .wrap_err("Could not read ERC-2612 nonces(owner)")?;
                 let typed_data = if let PermitKind::Dai { allowed, .. } = self.kind {
                     let expiry = self.deadline;
                     let permit = IDai::Permit { holder: owner, spender, nonce, expiry, allowed };

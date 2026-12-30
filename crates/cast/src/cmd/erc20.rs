@@ -52,11 +52,13 @@ pub enum Erc20Subcommand {
     /// permit nonce is always read from the token.
     ///
     /// Uses EIP-5267 domain discovery when available. Otherwise uses name(), version "1", the
-    /// RPC chain ID, and the token address. --domain-name and --domain-version override the name
-    /// and version. The resulting domain must match DOMAIN_SEPARATOR() before signing.
+    /// RPC chain ID, and the token address, with the chain ID as the salt instead for Polygon PoS
+    /// bridged tokens. --domain-name and --domain-version override the name and version. The
+    /// resulting domain must match DOMAIN_SEPARATOR() before signing.
     ///
     /// --dai signs DAI's permit(holder, spender, nonce, expiry, allowed) instead, with the same
-    /// domain resolution. Its AMOUNT must be 0 to revoke or $(cast max-uint) for an unlimited
+    /// domain resolution, falling back to getDomainSeperator() and getNonce(owner) as on Polygon
+    /// PoS DAI. Its AMOUNT must be 0 to revoke or $(cast max-uint) for an unlimited
     /// allowance, a deadline of 0 never expires, and --json reports `allowed` instead of `value`.
     /// Use `cast permit2 permit` for Permit2.
     ///

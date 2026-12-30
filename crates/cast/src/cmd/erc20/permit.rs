@@ -25,6 +25,9 @@ sol! {
             bytes1 fields, string name, string version, uint256 chainId,
             address verifyingContract, bytes32 salt, uint256[] extensions
         );
+        // Polygon PoS DAI names these differently.
+        function getDomainSeperator() external view returns (bytes32);
+        function getNonce(address user) external view returns (uint256);
     }
 
     function permit(address owner, address spender, uint256 value, uint256 deadline,
@@ -123,20 +126,25 @@ impl PermitArgs {
 }
 
 /// Resolves an ERC-2612 token's EIP-712 domain and checks it against `DOMAIN_SEPARATOR()`.
+///
+/// For a DAI-style permit, the separator may come from Polygon PoS DAI's `getDomainSeperator()`.
 pub(crate) async fn erc2612_domain<N: Network>(
     provider: &impl Provider<N>,
     token: Address,
     chain_id: U256,
     domain_name: Option<&str>,
     domain_version: Option<&str>,
+    dai: bool,
 ) -> Result<Eip712Domain> {
     let contract = IERC2612::new(token, provider);
-    let separator = contract
-        .DOMAIN_SEPARATOR()
-        .call()
-        .await
-        .wrap_err("Could not read ERC-2612 DOMAIN_SEPARATOR()")?;
-    let mut domain = match contract.eip712Domain().call().await {
+    let separator = match contract.DOMAIN_SEPARATOR().call().await {
+        Err(err) if dai => contract.getDomainSeperator().call().await.map_err(|_| err),
+        separator => separator,
+    }
+    .wrap_err("Could not read ERC-2612 DOMAIN_SEPARATOR()")?;
+    let eip5267 = contract.eip712Domain().call().await;
+    let discovered = eip5267.is_ok();
+    let mut domain = match eip5267 {
         Ok(domain) => discovered_domain(domain)?,
         Err(_) => Eip712Domain {
             name: Some(
@@ -161,6 +169,11 @@ pub(crate) async fn erc2612_domain<N: Network>(
     }
     if let Some(version) = domain_version {
         domain.version = Some(version.to_string().into());
+    }
+    // Polygon PoS bridged tokens put the chain ID in the salt instead of a chainId field.
+    let salted = Eip712Domain { chain_id: None, salt: Some(chain_id.into()), ..domain.clone() };
+    if !discovered && salted.separator() == separator {
+        domain = salted;
     }
     validate_domain(&domain, separator, chain_id, token)?;
     Ok(domain)
