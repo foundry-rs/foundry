@@ -2517,7 +2517,7 @@ impl<N: Network> Backend<N> {
             inspector = inspector.with_log_collector();
         }
         if self.print_traces {
-            inspector = inspector.with_trace_printer();
+            inspector = inspector.with_trace_printer_for(&self.call_trace_decoder());
         }
 
         inspector
