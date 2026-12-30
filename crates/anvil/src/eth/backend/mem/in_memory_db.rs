@@ -20,7 +20,7 @@ use alloy_primitives::{
 use evm2::evm::BlockStateAccumulator;
 use imbl::HashMap as PersistentMap;
 use parking_lot::Mutex;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// In-memory local state with numbered snapshots.
 #[derive(Clone, Debug, Default)]
@@ -196,7 +196,11 @@ impl HistoricalStateCache {
             }
             state.accounts.insert(
                 address,
-                PersistentAccount { info, account_state: account.account_state.clone(), storage },
+                Arc::new(PersistentAccount {
+                    info,
+                    account_state: account.account_state.clone(),
+                    storage,
+                }),
             );
         }
 
@@ -215,7 +219,8 @@ struct PersistentAccount {
 /// A read-only historical state whose maps are cheap structural-sharing clones.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PersistentStateDb {
-    accounts: PersistentMap<Address, PersistentAccount>,
+    /// Accounts behind pointers, so each map node that a change copies is small.
+    accounts: PersistentMap<Address, Arc<PersistentAccount>>,
     contracts: PersistentMap<B256, Bytecode>,
     block_hashes: PersistentMap<U256, B256>,
     #[allow(clippy::type_complexity)]
@@ -236,7 +241,7 @@ impl PersistentStateDb {
             .map(|(address, account)| {
                 (
                     *address,
-                    PersistentAccount {
+                    Arc::new(PersistentAccount {
                         info: account_info_with_code(&account.info, &cache.contracts),
                         account_state: account.account_state.clone(),
                         storage: account
@@ -244,7 +249,7 @@ impl PersistentStateDb {
                             .iter()
                             .map(|(slot, value)| (*slot, *value))
                             .collect(),
-                    },
+                    }),
                 )
             })
             .collect();
@@ -399,7 +404,9 @@ impl MaybeFullDatabase for PersistentStateDb {
                     .unwrap_or_default()
                     .into_iter()
                     .collect::<PersistentMap<_, _>>();
-                (address, PersistentAccount { info, account_state: AccountState::None, storage })
+                let account =
+                    PersistentAccount { info, account_state: AccountState::None, storage };
+                (address, Arc::new(account))
             })
             .collect();
         let block_hashes = block_hashes.into_iter().collect();
