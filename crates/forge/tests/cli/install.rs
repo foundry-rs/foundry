@@ -7,8 +7,10 @@ use foundry_config::Config;
 use foundry_test_utils::util::{
     ExtTester, FORGE_STD_REVISION, OutputExt, TestCommand, pretty_err, read_string,
 };
+use path_slash::PathExt;
 use semver::Version;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -2096,4 +2098,129 @@ fn set_gitmodules_option(root: &Path, key: &str, value: &str) {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// Creates a Git repository with two Foundry projects in subfolders, which both have `source` as a
+/// dependency that tracks `branch`. Returns the paths of the projects.
+fn init_monorepo(root: &Path, source: &Path, branch: &str) -> [PathBuf; 2] {
+    let projects = ["contracts", "sibling"].map(|name| root.join(name));
+    for project in &projects {
+        fs::create_dir(project).unwrap();
+        fs::write(project.join(Config::FILE_NAME), "[profile.default]\n").unwrap();
+        add_local_submodule(project, source);
+    }
+    let git = Git::new(root);
+    for path in ["contracts/lib/dep", "sibling/lib/dep"] {
+        git.set_submodule_branch(Path::new(path), branch).unwrap();
+    }
+    git.add(["."]).unwrap();
+    git.commit("add projects").unwrap();
+    projects
+}
+
+fn lockfile_revs(root: &Path) -> BTreeMap<String, String> {
+    let mut lock = Lockfile::new(root);
+    lock.read().unwrap();
+    lock.iter().map(|(path, dep)| (path.to_slash_lossy().into(), dep.rev().into())).collect()
+}
+
+fn forge_in(cmd: &mut TestCommand, project: &Path, args: &[&str]) {
+    cmd.forge_fuse().current_dir(project);
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    cmd.args(args).assert_success();
+}
+
+// https://github.com/foundry-rs/foundry/issues/19924
+#[forgetest]
+fn update_in_subfolder_matches_install_lockfile(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let source_git = Git::new(source.path());
+    let (old, branch) = source_git.current_rev_branch(source.path()).unwrap();
+    let [project, sibling] = init_monorepo(prj.root(), source.path(), &branch);
+
+    fs::write(source.path().join("source.txt"), "updated dependency source\n").unwrap();
+    source_git.add(["source.txt"]).unwrap();
+    source_git.commit("update").unwrap();
+    let new = source_git.head().unwrap();
+
+    let revs = |dep: &str, sibling_dep: &str| {
+        BTreeMap::from([
+            ("lib/dep".to_string(), dep.to_string()),
+            ("../sibling/lib/dep".to_string(), sibling_dep.to_string()),
+        ])
+    };
+    forge_in(&mut cmd, &project, &["install"]);
+    assert_eq!(lockfile_revs(&project), revs(&old, &old));
+
+    // Only the selected dependency of this project is updated, not the one of its sibling.
+    forge_in(&mut cmd, &project, &["update", "dep"]);
+    assert_eq!(lockfile_revs(&project), revs(&new, &old));
+    assert_eq!(Git::new(&project.join("lib/dep")).head().unwrap(), new);
+    assert_eq!(Git::new(&sibling.join("lib/dep")).head().unwrap(), old);
+    forge_in(&mut cmd, &project, &["build", "--locked"]);
+
+    let old_ref = format!("fixture/dep@{old}");
+    forge_in(&mut cmd, &project, &["update", &old_ref]);
+    assert_eq!(lockfile_revs(&project), revs(&old, &old));
+    assert_eq!(Git::new(&project.join("lib/dep")).head().unwrap(), old);
+    forge_in(&mut cmd, &project, &["build", "--locked"]);
+
+    // A new lockfile has the same paths.
+    fs::remove_file(project.join(FOUNDRY_LOCK)).unwrap();
+    forge_in(&mut cmd, &project, &["update"]);
+    assert_eq!(
+        lockfile_revs(&project).keys().collect::<Vec<_>>(),
+        ["../sibling/lib/dep", "lib/dep"]
+    );
+    forge_in(&mut cmd, &project, &["build", "--locked"]);
+}
+
+#[forgetest]
+fn remove_in_subfolder_updates_lockfile(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let (rev, branch) = Git::new(source.path()).current_rev_branch(source.path()).unwrap();
+    let [project, sibling] = init_monorepo(prj.root(), source.path(), &branch);
+    forge_in(&mut cmd, &project, &["install"]);
+
+    forge_in(&mut cmd, &project, &["remove", "--force", "dep"]);
+    assert_eq!(
+        lockfile_revs(&project),
+        BTreeMap::from([("../sibling/lib/dep".to_string(), rev.clone())])
+    );
+    let modules = prj.root().join(".git/modules");
+    assert!(!project.join("lib/dep").exists());
+    assert!(!modules.join("contracts/lib/dep").exists());
+    assert!(modules.join("sibling/lib/dep").exists());
+    assert_eq!(Git::new(&sibling.join("lib/dep")).head().unwrap(), rev);
+    forge_in(&mut cmd, &project, &["build", "--locked"]);
+}
+
+#[forgetest]
+fn install_branch_in_subfolder(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let (rev, branch) = Git::new(source.path()).current_rev_branch(source.path()).unwrap();
+    let project = prj.root().join("contracts");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(Config::FILE_NAME), "[profile.default]\n").unwrap();
+
+    configure_local_install(&mut cmd, source.path());
+    cmd.current_dir(&project);
+    cmd.args(["install", &format!("fixture/parent@branch={branch}")]).assert_success();
+
+    assert_eq!(
+        lockfile_get(&project, Path::new("lib/parent")),
+        Some(DepIdentifier::Branch { name: branch.clone(), rev, r#override: false })
+    );
+    let configured = Command::new("git")
+        .current_dir(prj.root())
+        .args(["config", "-f", ".gitmodules", "submodule.contracts/lib/parent.branch"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&configured.stdout).trim(), branch);
 }
