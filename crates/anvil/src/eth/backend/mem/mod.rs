@@ -5,7 +5,7 @@ use self::{
     tempo::{SealedAccounts, TempoChain},
 };
 use crate::{
-    ForkChoice, NodeConfig, PrecompileFactory,
+    DEFAULT_GAS_LIMIT, ForkChoice, NodeConfig, PrecompileFactory,
     config::{ForkTransactionReplay, PruneStateHistoryConfig, source_hardfork},
     eth::{
         backend::{
@@ -1493,6 +1493,20 @@ impl<N: Network> Backend<N> {
     /// Whether we're forked off some remote client
     pub fn is_fork(&self) -> bool {
         self.fork.read().is_some()
+    }
+
+    /// Whether mining can block its thread for long: fork reads and trace printing block on more
+    /// than EVM work, and a block gas limit above the default lets one block's EVM work delay
+    /// other requests on the runtime.
+    ///
+    /// Only a reset installs a fork, and it holds the mining lock, so the answer holds while the
+    /// caller holds that lock.
+    pub(crate) fn mining_may_block(&self) -> bool {
+        let env = self.evm_env.read();
+        self.is_fork()
+            || self.print_traces
+            || env.cfg_env.disable_block_gas_limit
+            || env.block_env.gas_limit > DEFAULT_GAS_LIMIT
     }
 
     /// Writes the CREATE2 deployer code directly to the database at the address provided.
