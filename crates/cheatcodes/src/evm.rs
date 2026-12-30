@@ -2434,6 +2434,9 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
         ..Default::default()
     };
 
+    // Creating an identifier resolves every type of its layout, so each layout keeps one.
+    let mut identifiers = HashMap::<_, SlotIdentifier>::default();
+
     // Now process the records
     ccx.state.recorded_account_diffs().for_each(|account_access| {
         // Record account balance diffs.
@@ -2505,7 +2508,9 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
                             .and_then(|slots| slots.get(&storage_access.account));
 
                         let slot_info = layout.and_then(|layout| {
-                            let decoder = SlotIdentifier::new(layout.clone());
+                            let decoder = identifiers
+                                .entry(Arc::as_ptr(layout))
+                                .or_insert_with(|| SlotIdentifier::new(layout.clone()));
                             decoder.identify(&storage_access.slot, mapping_slots).or_else(|| {
                                 // Create a map of new values for bytes/string
                                 // identification. These values are used to determine
