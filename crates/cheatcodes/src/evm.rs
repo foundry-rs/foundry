@@ -15,7 +15,7 @@ use alloy_sol_types::{SolCall, SolValue};
 use evm2::{
     EvmFeatures, SpecId,
     bytecode::Bytecode,
-    evm::{DbResult, State, StorageSlotHandle},
+    evm::{AccountHandle, DbResult, State, StorageSlotHandle},
     interpreter::Host,
     registry::HandlerError,
 };
@@ -1862,12 +1862,15 @@ fn read_callers<FEN: FoundryEvmNetwork>(
     Ok((mode, new_caller, new_origin).abi_encode_params())
 }
 
-/// Ensures the account is loaded, warm and touched.
-pub(super) fn touch_account(state: &mut State<'_>, addr: Address) -> Result<()> {
+/// Ensures the account is loaded, warm and touched, and returns its handle.
+pub(super) fn touch_account<'a, 'db>(
+    state: &'a mut State<'db>,
+    addr: Address,
+) -> Result<AccountHandle<'a, 'db>> {
     let mut account = state.account(&addr)?;
     account.touch();
     account.warm();
-    Ok(())
+    Ok(account)
 }
 
 /// Loads the account, marks it warm and returns its nonce.
@@ -1883,9 +1886,7 @@ fn set_persistent_nonce<FEN: FoundryEvmNetwork>(
     address: Address,
     nonce: u64,
 ) -> Result {
-    let mut account = ccx.evm.state_mut().account(&address)?;
-    account.touch();
-    account.warm();
+    let mut account = touch_account(ccx.evm.state_mut(), address)?;
     let previous = account.nonce();
     account.set_nonce(nonce);
     let write = PersistentWrite::nonce(&account, previous).with_replay(Replay::Set);
