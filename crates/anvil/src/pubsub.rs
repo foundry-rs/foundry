@@ -287,33 +287,13 @@ pub(crate) fn filter_logs_ref<R>(block: &Block, receipts: &[R], filter: &Filtere
 where
     R: TxReceipt<Log = alloy_primitives::Log>,
 {
-    /// Determines whether to add this log
-    fn add_log(
-        block_hash: B256,
-        l: &alloy_primitives::Log,
-        block: &Block,
-        params: &FilteredParams,
-    ) -> bool {
-        if params.filter.is_some() {
-            let block_number = block.header.number();
-            if !params.filter_block_range(block_number)
-                || !params.filter_block_hash(block_hash)
-                || !params.filter_address(&l.address)
-                || !params.filter_topics(l.topics())
-            {
-                return false;
-            }
-        }
-        true
-    }
-
     let block_hash = block.header.hash_slow();
     let mut logs = vec![];
     let mut log_index: u32 = 0;
     for (receipt_index, receipt) in receipts.iter().enumerate() {
         let transaction_hash = block.body.transactions[receipt_index].hash();
         for log in receipt.logs() {
-            if add_log(block_hash, log, block, filter) {
+            if log_matches(filter, block.header.number(), block_hash, log) {
                 logs.push(Log {
                     inner: log.clone(),
                     block_hash: Some(block_hash),
@@ -338,14 +318,29 @@ where
 pub fn filter_removed_logs(logs: &[Log], filter: &FilteredParams) -> Vec<Log> {
     logs.iter()
         .filter(|log| {
-            filter.filter.is_none()
-                || (filter.filter_block_range(log.block_number.unwrap_or_default())
-                    && filter.filter_block_hash(log.block_hash.unwrap_or_default())
-                    && filter.filter_address(&log.inner.address)
-                    && filter.filter_topics(log.inner.topics()))
+            log_matches(
+                filter,
+                log.block_number.unwrap_or_default(),
+                log.block_hash.unwrap_or_default(),
+                &log.inner,
+            )
         })
         .cloned()
         .collect()
+}
+
+/// Returns whether a log included in the given block matches the filter.
+fn log_matches(
+    filter: &FilteredParams,
+    block_number: u64,
+    block_hash: B256,
+    log: &alloy_primitives::Log,
+) -> bool {
+    filter.filter.is_none()
+        || (filter.filter_block_range(block_number)
+            && filter.filter_block_hash(block_hash)
+            && filter.filter_address(&log.address)
+            && filter.filter_topics(log.topics()))
 }
 
 #[cfg(test)]
