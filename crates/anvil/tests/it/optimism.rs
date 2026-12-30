@@ -1087,6 +1087,32 @@ async fn test_set_nonce_second_rewind_unlinks_deposit() {
     assert!(receipt.status());
 }
 
+// Mining a transaction promoted by a nonce update keeps a later deposit that never unlocked it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_mined_promoted_tx_keeps_later_deposit() {
+    let config = NodeConfig::test()
+        .with_optimism()
+        .with_no_mining(true)
+        .with_transaction_order(TransactionOrder::Fifo);
+    let (api, handle) = spawn(config).await;
+    let (from, to, provider) = senders_and_provider(&handle);
+    let transfer =
+        *provider.send_transaction(transfer_request(from, to, 1)).await.unwrap().tx_hash();
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+
+    let deposit = *provider.send_transaction(deposit_request(from, to)).await.unwrap().tx_hash();
+    api.evm_set_block_gas_limit(U256::from(GAS_TRANSFER)).unwrap();
+    api.mine_one().await.unwrap();
+    let receipt = provider.get_transaction_receipt(transfer).await.unwrap().unwrap();
+    assert_eq!(receipt.block_number, Some(1));
+    assert!(provider.get_transaction_receipt(deposit).await.unwrap().is_none());
+
+    api.mine_one().await.unwrap();
+    let receipt = provider.get_transaction_receipt(deposit).await.unwrap().unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.block_number, Some(2));
+}
+
 fn senders_and_provider(handle: &NodeHandle) -> (Address, Address, RetryProvider) {
     let accounts: Vec<_> = handle.dev_wallets().collect();
     (accounts[0].address(), accounts[1].address(), handle.http_provider())

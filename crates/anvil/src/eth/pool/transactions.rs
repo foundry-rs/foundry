@@ -632,10 +632,10 @@ impl<T> ReadyTransactions<T> {
                     let mut previous_markers = |marker| -> Option<Vec<TxMarker>> {
                         let prev_hash = self.provided_markers.get(marker)?;
                         let tx2 = ready.get_mut(prev_hash)?;
-                        // remove hash
-                        if let Some(idx) = tx2.unlocks.iter().position(|i| i == &hash) {
-                            tx2.unlocks.swap_remove(idx);
-                        }
+                        // Only a provider that unlocked this transaction is its predecessor, not
+                        // one that arrived after it, such as a deposit.
+                        let idx = tx2.unlocks.iter().position(|i| i == &hash)?;
+                        tx2.unlocks.swap_remove(idx);
                         tx2.unlocks.is_empty().then(|| tx2.transaction.transaction.provides.clone())
                     };
 
