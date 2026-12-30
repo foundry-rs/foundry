@@ -15,18 +15,19 @@ use anvil_core::eth::{EthPubSub, EthRequest, EthRpcCall, subscription::Subscript
 use anvil_rpc::{error::RpcError, request::Id, response::ResponseResult};
 use anvil_server::{PubSubContext, PubSubRpcHandler, RpcHandler};
 use foundry_primitives::FoundryNetwork;
+use std::sync::Arc;
 
 /// A `RpcHandler` that expects `EthRequest` rpc calls via http
 #[derive(Clone)]
 pub struct HttpEthRpcHandler {
     /// Access to the node
-    api: EthApi<FoundryNetwork>,
+    api: Arc<EthApi<FoundryNetwork>>,
 }
 
 impl HttpEthRpcHandler {
     /// Creates a new instance of the handler using the given `EthApi`
-    pub const fn new(api: EthApi<FoundryNetwork>) -> Self {
-        Self { api }
+    pub fn new(api: EthApi<FoundryNetwork>) -> Self {
+        Self { api: Arc::new(api) }
     }
 }
 
@@ -52,13 +53,13 @@ impl RpcHandler for HttpEthRpcHandler {
 #[derive(Clone)]
 pub struct PubSubEthRpcHandler {
     /// Access to the node
-    api: EthApi<FoundryNetwork>,
+    api: Arc<EthApi<FoundryNetwork>>,
 }
 
 impl PubSubEthRpcHandler {
     /// Creates a new instance of the handler using the given `EthApi`
-    pub const fn new(api: EthApi<FoundryNetwork>) -> Self {
-        Self { api }
+    pub fn new(api: EthApi<FoundryNetwork>) -> Self {
+        Self { api: Arc::new(api) }
     }
 
     /// Invoked for an ethereum pubsub rpc call
