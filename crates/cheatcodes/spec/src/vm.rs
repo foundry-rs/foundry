@@ -3786,14 +3786,8 @@ impl PartialEq for ForgeContext {
             (_, Self::ScriptGroup) => {
                 matches!(self, Self::ScriptDryRun | Self::ScriptBroadcast | Self::ScriptResume)
             }
-            (Self::Test, Self::Test)
-            | (Self::Snapshot, Self::Snapshot)
-            | (Self::Coverage, Self::Coverage)
-            | (Self::ScriptDryRun, Self::ScriptDryRun)
-            | (Self::ScriptBroadcast, Self::ScriptBroadcast)
-            | (Self::ScriptResume, Self::ScriptResume)
-            | (Self::Unknown, Self::Unknown) => true,
-            _ => false,
+            (Self::__Invalid, _) => false,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
 }
