@@ -1221,6 +1221,12 @@ contract TempoPrecompiles is Precompiles {
         vm.etch(0x20C0000000000000000000000000000000000000, hex"00");
     }
 
+    // Every concrete suffix names a token, so the etch can never succeed and may not pass.
+    function checkEtchSuffix(uint16 i) public {
+        address t = address((uint160(0x20c0) << 144) | 0x12340000 | i);
+        assert(etches(t));
+    }
+
     // Every address with this prefix is a precompile, which fails without a token.
     function checkToken() public {
         address token = 0x20c0000000000000000000000000000012345678;
@@ -1291,7 +1297,8 @@ contract CeloPrecompiles is Precompiles {
 [PASS] checkT1(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkWrittenTargetMayBeToken(address) ([METRICS])
 "#,
-            r#"Ran 3 tests for test/NetworkPrecompiles.t.sol:TempoPrecompiles
+            r#"Ran 4 tests for test/NetworkPrecompiles.t.sol:TempoPrecompiles
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode address with too many alias candidates] checkEtchSuffix(uint16) ([METRICS])
 [FAIL: vm.etch: cannot etch precompile 0x20C0000000000000000000000000000000000000: calls to it run native code and ignore etched code; use `vm.mockCall` or `vm.mockCallRevert` to change results; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEtchToken() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkTargetMayBeToken(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkToken() ([METRICS])

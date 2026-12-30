@@ -189,7 +189,16 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
     /// registered, because code etched there would never run.
     pub(crate) fn ensure_etchable(&self, address: &Address) -> Result<()> {
         self.ensure_not_precompile(address)?;
-        if self.evm.precompiles().contains(address) {
+        // Etched code runs in frames of the requested spec, whose precompiles may differ.
+        let spec = self.spec();
+        let runs_precompile = if spec == evm_env(self.evm).spec {
+            self.evm.precompiles().contains(address)
+        } else {
+            EvmFactoryFor::<FEN>::default()
+                .precompiles(&self.evm_env(), self.evm.ext())
+                .contains(address)
+        };
+        if runs_precompile {
             return Err(fmt_err!("{}", native_precompile_etch_error(address)));
         }
         Ok(())

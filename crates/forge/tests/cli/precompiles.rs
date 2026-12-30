@@ -481,6 +481,15 @@ contract TempoEtchTest is Test {
         assertFalse(success);
     }
 
+    // The reserve is a precompile only from T5 on, so etched code runs in T4 frames.
+    function test_etch_after_downgrade() public {
+        address reserve = address(bytes20(hex"4D50500000000000000000000000000000000000"));
+        vm.setEvmVersion("tempo:T4");
+        vm.etch(reserve, hex"60006000fd");
+        (bool success,) = reserve.call("");
+        assertFalse(success);
+    }
+
     function test_store() public {
         vm.store(PATH_USD, bytes32(uint256(1234)), bytes32(uint256(1)));
         vm.store(FEE_MANAGER, bytes32(uint256(1234)), bytes32(uint256(2)));
@@ -493,6 +502,7 @@ contract TempoEtchTest is Test {
 
     cmd.args(["test", "--mc", "TempoEtchTest"]).assert_failure().stdout_eq(str![[r#"
 ...
+[PASS] test_etch_after_downgrade() ([GAS])
 [PASS] test_etch_contract() ([GAS])
 ...
 [PASS] test_store() ([GAS])
@@ -503,7 +513,7 @@ Encountered 3 failing tests in test/TempoEtch.t.sol:TempoEtchTest
 [FAIL: vm.etch: cannot etch precompile 0xfeEC000000000000000000000000000000000000: calls to it run native code and ignore etched code; use `vm.mockCall` or `vm.mockCallRevert` to change results] test_etch_system_precompile() ([GAS])
 [FAIL: vm.etch: cannot etch precompile 0x20C0000000000000000000000000000000000000: calls to it run native code and ignore etched code; use `vm.mockCall` or `vm.mockCallRevert` to change results] test_etch_tip20() ([GAS])
 
-Encountered a total of 3 failing tests, 2 tests succeeded
+Encountered a total of 3 failing tests, 3 tests succeeded
 ...
 "#]]);
 }
