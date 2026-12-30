@@ -2208,12 +2208,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     pub fn hook_steps(&self) -> OpcodeSet {
         if self.is_storage_hook_active()
             || self.has_storage_hooks()
-            || self.broadcast.is_some()
             || self.gas_metering.paused
             || self.gas_metering.reset
             || self.gas_metering.recording
             || self.core.arbitrary_storage.is_some()
-            || self.deploy_code_depth.is_some()
             || self.failure_trace.as_ref().is_some_and(|trace| !trace.paused)
         {
             return OpcodeSet::ALL;
@@ -2260,6 +2258,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
         if self.records_failure_sites() {
             steps = steps.union(opcodes([op::REVERT, op::INVALID]));
+        }
+        // A broadcast rejects `msg.sender` in the script and records whether the next call sets a
+        // gas limit, which any other message opcode resets.
+        if self.broadcast.is_some() {
+            steps = steps.union(BROADCAST_OPCODES);
+        }
+        // `deployCode` keeps the output its constructor returns.
+        if self.deploy_code_depth.is_some() {
+            steps = steps.union(opcodes([op::RETURN]));
         }
         steps
     }
@@ -4030,6 +4037,17 @@ const STATE_DIFF_OPCODES: OpcodeSet = opcodes([
     op::BALANCE,
 ]);
 
+/// The instructions that a broadcast steps: `CALLER` and the ones that execute a message.
+const BROADCAST_OPCODES: OpcodeSet = opcodes([
+    op::CALLER,
+    op::CREATE,
+    op::CALL,
+    op::CALLCODE,
+    op::DELEGATECALL,
+    op::CREATE2,
+    op::STATICCALL,
+]);
+
 /// The instructions that read or write memory, which `expectSafeMemory` checks.
 const MEMORY_OPCODES: OpcodeSet = opcodes([
     op::MSTORE,
@@ -4567,6 +4585,25 @@ mod tests {
         assert_eq!(cheats.steps(), [op::SSTORE, op::KECCAK256].into_iter().collect());
 
         cheats.core.mapping_slots = None;
+        cheats.broadcast = Some(Default::default());
+        assert_eq!(
+            cheats.steps(),
+            opcodes([
+                op::CALLER,
+                op::CALL,
+                op::CALLCODE,
+                op::STATICCALL,
+                op::DELEGATECALL,
+                op::CREATE,
+                op::CREATE2,
+            ])
+        );
+        cheats.broadcast = None;
+
+        cheats.deploy_code_depth = Some(1);
+        assert_eq!(cheats.steps(), opcodes([op::RETURN]));
+        cheats.deploy_code_depth = None;
+
         cheats.gas_metering.paused = true;
         assert_eq!(cheats.steps(), OpcodeSet::ALL);
         cheats.gas_metering.paused = false;
