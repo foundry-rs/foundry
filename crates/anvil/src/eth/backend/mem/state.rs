@@ -27,7 +27,7 @@ pub struct StateRootCache {
 }
 
 /// An account or storage slots changed since a cached state was last brought up to date.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DirtyAccount {
     pub(crate) storage: HashSet<U256>,
     pub(crate) reset_storage: bool,
@@ -82,6 +82,19 @@ pub(crate) fn record_dirty_diff(
                 dirty.entry(*address).or_default().storage.insert(*slot);
             }
         }
+    }
+}
+
+/// Adds the accounts and storage slots marked in `other` to `dirty`.
+pub(crate) fn merge_dirty(dirty: &mut AddressMap<DirtyAccount>, other: AddressMap<DirtyAccount>) {
+    if dirty.is_empty() {
+        *dirty = other;
+        return;
+    }
+    for (address, other) in other {
+        let account = dirty.entry(address).or_default();
+        account.reset_storage |= other.reset_storage;
+        account.storage.extend(other.storage);
     }
 }
 
@@ -149,6 +162,11 @@ impl StateRootCache {
         previous: &AddressMap<DbAccount>,
     ) {
         record_dirty_diff(&mut self.dirty, accounts, previous);
+    }
+
+    /// Records the accounts and storage slots marked in `dirty`, such as by [`record_dirty_diff`].
+    pub(crate) fn record_dirty(&mut self, dirty: AddressMap<DirtyAccount>) {
+        merge_dirty(&mut self.dirty, dirty);
     }
 
     /// Invalidates the trie after wholesale database replacement or clearing.
