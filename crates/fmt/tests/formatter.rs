@@ -814,6 +814,120 @@ fn disabled_end_of_split_head_keeps_spacing() {
 }
 
 #[test]
+fn disabled_brace_after_comment_keeps_spacing() {
+    // The indent before a disabled brace belongs to its line, which the printer joins to the head,
+    // and a comment copied from a disabled line keeps the spaces around it.
+    let source = r#"contract C {
+    function f(uint256 k) public {
+        while (k > 0) // z
+        { // forgefmt: disable-line
+            x(  1);
+        }
+        if (k > 0) {
+            x(  1);
+        } else // z
+        { // forgefmt: disable-line
+            x(  1);
+        }
+        if (k > 1) {
+            x(  1);
+        } /* z */ else
+        {   x(  1); // forgefmt: disable-line
+            x(  2);
+        }
+        if (k > 2) {
+            x(  1);
+        } /* y */ /* z */ else {   x(  1);   } // forgefmt: disable-line
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 k) public {
+        while (k > 0 // z
+) { // forgefmt: disable-line
+            x(1);
+        }
+        if (k > 0) {
+            x(1);
+        } // z
+else { // forgefmt: disable-line
+            x(1);
+        }
+        if (k > 1) {
+            x(1);
+        } /* z */ else {   x(  1); // forgefmt: disable-line
+            x(2);
+        }
+        if (k > 2) {
+            x(1);
+        } /* y */ /* z */ else {   x(  1);   } // forgefmt: disable-line
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 40, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn comment_between_disabled_head_and_body_is_idempotent() {
+    // A comment on its own line prints its line break itself, and the space before a disabled
+    // brace must not decide whether the condition fits.
+    let source = r#"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        if (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        { x(  1); }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        { x(  1); }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        /* c */ { x(  1); }
+        while (foo(aaaaaaa, bbbbbbbbb)) /* c */
+        { // forgefmt: disable-line
+            x(  1);
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        if (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        {
+            x(1);
+        }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        {
+            x(1);
+        }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        /* c */
+        {
+            x(1);
+        }
+        while (foo(aaaaaaa, bbbbbbbbb) /* c */
+) { // forgefmt: disable-line
+            x(1);
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 48, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
 fn narrow_multiline_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external {

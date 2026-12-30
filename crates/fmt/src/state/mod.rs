@@ -376,10 +376,14 @@ impl<'sess> State<'sess, '_> {
     /// Returns whether only whitespace precedes the span on its first line, and only whitespace
     /// or a line comment follows it on its last line.
     fn has_no_code_on_its_lines(&self, span: Span) -> bool {
-        let Some(lo) = span.lo().0.checked_sub(self.file.start_pos.0) else { return false };
-        let before = &self.file.src[..lo as usize];
+        self.is_first_on_line(span.lo()) && !self.has_code_after_on_its_line(span)
+    }
+
+    /// Returns whether only whitespace precedes `pos` on its line.
+    fn is_first_on_line(&self, pos: BytePos) -> bool {
+        let Some(offset) = pos.0.checked_sub(self.file.start_pos.0) else { return false };
+        let before = &self.file.src[..offset as usize];
         before[before.rfind('\n').map_or(0, |i| i + 1)..].trim().is_empty()
-            && !self.has_code_after_on_its_line(span)
     }
 
     /// Returns whether the comment is a non-empty block doc comment that `docs_style = "line"`

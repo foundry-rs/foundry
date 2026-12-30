@@ -2270,9 +2270,20 @@ impl<'ast> State<'_, 'ast> {
                 }
 
                 // Print while cond and its statement
-                if !self.print_if_cond("while", span.lo(), cond, body.span.lo()) {
+                let body_lo = body.span.lo();
+                if !self.print_if_cond("while", span.lo(), cond, body_lo)
+                    && !self.is_isolated_comment_next(body_lo)
+                {
+                    let brace = Span::new(body_lo, body_lo + BytePos(1));
+                    if self.inline_config.is_disabled(brace)
+                        && !self.inline_config.is_disabled(body.span)
+                    {
+                        // The next run copies the space before the brace with it, and the copy must
+                        // not wrap the condition.
+                        self.neverbreak();
+                    }
                     let close_paren = self.find_close_paren(cond.span.hi());
-                    self.print_nbsp_after_head(close_paren, body.span.lo());
+                    self.print_nbsp_after_head(close_paren, body_lo);
                 }
                 self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
 
@@ -2582,17 +2593,28 @@ impl<'ast> State<'_, 'ast> {
                     }
                 }
                 // Otherwise, ensure a non-breaking space is added
-                else if self
-                    .print_comments(
-                        els.span.lo(),
-                        CommentConfig::skip_ws()
-                            .mixed_no_break()
-                            .mixed_prev_space()
-                            .mixed_post_nbsp(),
-                    )
-                    .is_none()
-                {
-                    self.nbsp();
+                else {
+                    // A disabled comment is copied without the spaces around it.
+                    let is_copied = self.cursor.enabled
+                        && self
+                            .peek_comment_before(els.span.lo())
+                            .is_some_and(|cmnt| self.inline_config.is_disabled(cmnt.span));
+                    if is_copied {
+                        self.nbsp();
+                    }
+                    if self
+                        .print_comments(
+                            els.span.lo(),
+                            CommentConfig::skip_ws()
+                                .mixed_no_break()
+                                .mixed_prev_space()
+                                .mixed_post_nbsp(),
+                        )
+                        .is_none()
+                        || is_copied
+                    {
+                        self.nbsp();
+                    }
                 }
             } else {
                 self.hardbreak_if_not_bol();
@@ -2614,13 +2636,20 @@ impl<'ast> State<'_, 'ast> {
                     current_else = next_else.as_deref();
                 }
                 _ => {
-                    if self.cursor.enabled
-                        && self.char_at(self.cursor.pos) == Some('\n')
+                    // The space after `else` stands for the line break and the indent before the
+                    // brace. After a disabled comment, the line break is not printed yet.
+                    let at_brace_line = self.cursor.enabled
+                        || self
+                            .snippet(self.cursor.span(els.span.lo()))
+                            .is_some_and(|s| !s.contains('\n'));
+                    if at_brace_line
+                        && self.cursor.pos < els.span.lo()
+                        && !self.is_bol_or_only_ind()
                         && matches!(els.kind, ast::StmtKind::Block(_))
                         && !self.inline_config.is_disabled(els.span)
+                        && self.is_first_on_line(els.span.lo())
                     {
-                        // The space after `else` stands for the line break before the brace.
-                        self.cursor.advance_to(els.span.lo(), true);
+                        self.cursor.advance_to(els.span.lo(), self.cursor.enabled);
                     }
                     self.print_stmt_as_block(els, span.hi(), inline.outcome);
                     self.end(); // end ibox for final else
@@ -2955,8 +2984,19 @@ impl<'ast> State<'_, 'ast> {
             && !self.copied.is_some_and(|copied| copied.contains(body_start))
     }
 
+    /// Returns `true` if the next comment before the body at `body_lo` starts its own line. It
+    /// prints that line break itself, so a separator before it would leave a blank line or a
+    /// trailing space.
+    fn is_isolated_comment_next(&self, body_lo: BytePos) -> bool {
+        self.peek_comment_before(body_lo)
+            .is_some_and(|cmnt| !cmnt.style.is_blank() && self.is_first_on_line(cmnt.pos()))
+    }
+
     /// Prints the separator between a statement head and its body at `body_lo`.
     fn print_sep_before_body(&mut self, sep: Separator, body_lo: BytePos) {
+        if self.is_isolated_comment_next(body_lo) {
+            return;
+        }
         if self.is_cursor_off_body(body_lo) {
             self.print_sep_unhandled(sep);
             self.cursor.pos = body_lo;
