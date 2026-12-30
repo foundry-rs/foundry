@@ -8,6 +8,8 @@ interface ITryToken {
 }
 
 contract TryExecuteTransactionTest is Test {
+    event Emitted();
+
     uint256 internal written;
 
     function test_try_execute_success_returns_output() public {
@@ -43,6 +45,31 @@ contract TryExecuteTransactionTest is Test {
     function test_try_execute_malformed_is_cheatcode_error() public {
         vm._expectCheatcodeRevert("failed to decode RLP-encoded transaction");
         vm.tryExecuteTransaction(hex"ff");
+    }
+
+    function test_try_execute_records_logs_of_successful_transaction() public {
+        bytes memory raw = signedTransaction(abi.encodeCall(this.emitAndReturn, ()));
+        vm.recordLogs();
+        (bool success,) = vm.tryExecuteTransaction(raw);
+        assertTrue(success);
+        assertEq(vm.getRecordedLogs().length, 1);
+    }
+
+    function test_try_execute_drops_logs_of_reverted_transaction() public {
+        bytes memory raw = signedTransaction(abi.encodeCall(this.emitAndRevert, ()));
+        vm.recordLogs();
+        (bool success,) = vm.tryExecuteTransaction(raw);
+        assertTrue(!success);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    function emitAndReturn() external {
+        emit Emitted();
+    }
+
+    function emitAndRevert() external {
+        emit Emitted();
+        revert();
     }
 
     function ok() external pure returns (uint256) {

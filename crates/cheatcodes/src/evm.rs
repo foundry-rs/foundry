@@ -1482,6 +1482,9 @@ fn execute_raw_transaction<FEN: FoundryEvmNetwork>(
     }
 
     let previous = enter_tx_warm_addresses(ccx.state, &env, access_list.as_ref());
+    // The nested transaction's root frame skips the cheatcode hooks, which drop the logs of a
+    // failed frame, so a failed transaction's logs are dropped here.
+    let logs = ccx.state.recorded_logs_checkpoint();
     let res = executor.nested_transaction(
         ccx.state,
         ccx.backend,
@@ -1494,6 +1497,9 @@ fn execute_raw_transaction<FEN: FoundryEvmNetwork>(
     let res = res.map_err(|e| {
         fmt_err!("transaction execution failed: {e}").with_rpc_failure_of(e.as_ref())
     })?;
+    if !res.status {
+        ccx.state.revert_recorded_logs(logs);
+    }
 
     if res.status {
         Ok(Ok(res.output))

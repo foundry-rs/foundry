@@ -523,10 +523,17 @@ struct CreatedAccountsFrame {
     depth: usize,
     checkpoint: usize,
     unexpected_native_value: bool,
-    /// Recorded log count when the frame started.
-    recorded_logs: usize,
-    /// Recorded log buffer generation when the frame started.
-    recorded_logs_generation: u64,
+    /// Recorded logs when the frame started.
+    recorded_logs: RecordedLogsCheckpoint,
+}
+
+/// The recorded logs at some point, so the logs recorded after it can be dropped.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecordedLogsCheckpoint {
+    /// Recorded log count.
+    len: usize,
+    /// Recorded log buffer generation.
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1192,9 +1199,28 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             depth,
             checkpoint: self.created_account_changes.len(),
             unexpected_native_value: self.unexpected_native_value,
-            recorded_logs: self.core.recorded_logs.as_ref().map_or(0, Vec::len),
-            recorded_logs_generation: self.core.recorded_logs_generation,
+            recorded_logs: self.recorded_logs_checkpoint(),
         });
+    }
+
+    /// Returns the recorded logs now, to drop the logs recorded after it on revert.
+    pub(crate) fn recorded_logs_checkpoint(&self) -> RecordedLogsCheckpoint {
+        RecordedLogsCheckpoint {
+            len: self.core.recorded_logs.as_ref().map_or(0, Vec::len),
+            generation: self.core.recorded_logs_generation,
+        }
+    }
+
+    /// Drops the logs recorded after `checkpoint`. If the buffer was replaced since, every log it
+    /// holds was recorded after it.
+    pub(crate) fn revert_recorded_logs(&mut self, checkpoint: RecordedLogsCheckpoint) {
+        if let Some(logs) = &mut self.core.recorded_logs {
+            logs.truncate(if checkpoint.generation == self.core.recorded_logs_generation {
+                checkpoint.len
+            } else {
+                0
+            });
+        }
     }
 
     fn finish_created_accounts_frame(
@@ -1210,17 +1236,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         };
         if !success {
             self.unexpected_native_value = frame.unexpected_native_value;
-            // Logs of a failed frame are reverted. If the buffer was replaced inside the frame,
-            // every log it holds was recorded by the frame.
-            if let Some(logs) = &mut self.core.recorded_logs {
-                logs.truncate(
-                    if frame.recorded_logs_generation == self.core.recorded_logs_generation {
-                        frame.recorded_logs
-                    } else {
-                        0
-                    },
-                );
-            }
+            // Logs of a failed frame are reverted.
+            self.revert_recorded_logs(frame.recorded_logs);
             while self.created_account_changes.len() > frame.checkpoint {
                 let change = self.created_account_changes.pop().expect("length checked");
                 if change.committed {
