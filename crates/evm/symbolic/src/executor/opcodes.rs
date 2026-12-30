@@ -1470,7 +1470,7 @@ impl SymbolicExecutor {
                         let moved = SymExpr::ite(cx, to_itself, zero, balance);
                         let mut log = SymbolicLog::transfer(cx, from, beneficiary.clone(), moved);
                         log.unknown_world = Some(state.world.unknown_world(cx));
-                        state.record_log(log);
+                        state.record_log(cx, log)?;
                     }
                     state.world.equivalence_selfdestruct(
                         &mut self.cx,

@@ -11,7 +11,8 @@ use foundry_evm::{
     },
     executors::ITest,
     inspectors::cheatcodes::{
-        StorageHook, apply_pure_cheatcode, current_execution_context, native_precompile_etch_error,
+        RecordedLogsFilter, StorageHook, apply_pure_cheatcode, current_execution_context,
+        native_precompile_etch_error,
     },
 };
 use std::sync::LazyLock;
@@ -1754,7 +1755,17 @@ impl SymbolicExecutor {
                     Some(AssumeNoRevert { filters, reverted_by: None });
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
-            recordLogsCall::SELECTOR => {
+            recordLogs_0Call::SELECTOR | recordLogs_1Call::SELECTOR => {
+                state.recorded_logs_filter = if selector == recordLogs_0Call::SELECTOR {
+                    RecordedLogsFilter::default()
+                } else {
+                    let values =
+                        decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
+                    RecordedLogsFilter {
+                        emitters: dyn_array(&values[0], dyn_address)?,
+                        selectors: dyn_array(&values[1], dyn_bytes32)?,
+                    }
+                };
                 state.recorded_logs = Some(Vec::new());
                 state.recorded_logs_generation += 1;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))

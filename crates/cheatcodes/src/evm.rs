@@ -2,7 +2,7 @@
 
 use crate::{
     BroadcastableTransaction, Cheatcode, Cheatcodes, CheatcodesCore, CheatcodesExecutor,
-    CheatsCtxt, Error, Result,
+    CheatsCtxt, Error, RecordedLogsFilter, Result,
     Vm::*,
     env::FORGE_CONTEXT,
     inspector::{CreatedAccountsFrameKind, RecordDebugStepInfo},
@@ -503,11 +503,21 @@ impl Cheatcode for registerMappingSstoreHookCall {
     }
 }
 
-impl Cheatcode for recordLogsCall {
+impl Cheatcode for recordLogs_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self {} = self;
-        state.recorded_logs = Some(Default::default());
-        state.recorded_logs_generation += 1;
+        state.record_logs(Default::default());
+        Ok(Default::default())
+    }
+}
+
+impl Cheatcode for recordLogs_1Call {
+    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        let Self { emitters, selectors } = self;
+        state.record_logs(RecordedLogsFilter {
+            emitters: emitters.clone(),
+            selectors: selectors.clone(),
+        });
         Ok(Default::default())
     }
 }

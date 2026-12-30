@@ -1107,7 +1107,7 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         // Like Forge's `observe_log`, a log changes nothing once every expectation is found.
         if state.expected_emits.iter().all(|expected| expected.found()) {
-            state.record_log(log);
+            state.record_log(&mut self.cx, log)?;
             return Ok(StepOutcome::Continue);
         }
         // A log matching a `count = 0` expectation reverts the emitting frame first.
@@ -1185,14 +1185,14 @@ impl SymbolicExecutor {
         log: SymbolicLog,
     ) -> Result<(), SymbolicError> {
         let Some(index) = index else {
-            state.record_log(log);
+            state.record_log(&mut self.cx, log)?;
             return Ok(());
         };
         let mut expected = state.expected_emits.remove(index);
         let Some(template) = expected.template().cloned() else {
             expected.set_template(log.clone());
             state.expected_emits.insert(index, expected);
-            state.record_log(log);
+            state.record_log(&mut self.cx, log)?;
             return Ok(());
         };
 
@@ -1210,7 +1210,7 @@ impl SymbolicExecutor {
             self.constraints_with_condition(state, condition.clone())?;
         if !match_sat {
             state.expected_emits.insert(0, expected);
-            state.record_log(log);
+            state.record_log(&mut self.cx, log)?;
             return Ok(());
         }
         let mismatch = condition.not(&mut self.cx);
@@ -1218,7 +1218,7 @@ impl SymbolicExecutor {
             let mut mismatch_state = state.clone();
             mismatch_state.constraints = constraints;
             mismatch_state.expected_emits.insert(0, expected.clone());
-            mismatch_state.record_log(log.clone());
+            mismatch_state.record_log(&mut self.cx, log.clone())?;
             worklist.push_back(mismatch_state);
         }
         state.constraints = match_constraints;
@@ -1227,7 +1227,7 @@ impl SymbolicExecutor {
         } else {
             state.expected_emits.insert(0, expected);
         }
-        state.record_log(log);
+        state.record_log(&mut self.cx, log)?;
         Ok(())
     }
 

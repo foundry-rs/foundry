@@ -77,6 +77,8 @@ pub struct CheatcodesCore {
     pub mapping_slots: Option<AddressHashMap<MappingSlots>>,
     /// Recorded logs
     pub recorded_logs: Option<Vec<crate::Vm::Log>>,
+    /// Filter of the last `recordLogs` call, which selects the logs in `recorded_logs`.
+    pub recorded_logs_filter: RecordedLogsFilter,
     /// Bumped by `recordLogs` and `getRecordedLogs*` so open frame checkpoints know the buffer
     /// was reset.
     pub recorded_logs_generation: u64,
@@ -118,6 +120,7 @@ impl CheatcodesCore {
             expected_calls: Default::default(),
             mapping_slots: Default::default(),
             recorded_logs: Default::default(),
+            recorded_logs_filter: Default::default(),
             recorded_logs_generation: Default::default(),
             access_list: Default::default(),
             intercept_next_create_call: Default::default(),
@@ -212,6 +215,13 @@ impl CheatcodesCore {
         )
     }
 
+    /// Starts recording the logs that `filter` matches, dropping the ones recorded so far.
+    pub(crate) fn record_logs(&mut self, filter: RecordedLogsFilter) {
+        self.recorded_logs = Some(Default::default());
+        self.recorded_logs_filter = filter;
+        self.recorded_logs_generation += 1;
+    }
+
     /// Returns whether earlier cheatcodes leave the next call alone. See
     /// [`Cheatcodes::is_inert`](crate::Cheatcodes::is_inert).
     pub(crate) fn is_inert(&self) -> bool {
@@ -238,6 +248,7 @@ impl CheatcodesCore {
             setup_keccak_preimages: _,
             mapping_slots: _,
             recorded_logs: _,
+            recorded_logs_filter: _,
             recorded_logs_generation: _,
             // Fixed for all calls of an executor.
             config: _,
@@ -366,5 +377,24 @@ impl Create2Deployments {
             initcode
         };
         self.deployments.push((address, deployer, salt, initcode));
+    }
+}
+
+/// Selects the logs that `recordLogs` records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordedLogsFilter {
+    /// Accepted emitters. Empty accepts every emitter.
+    pub emitters: Vec<Address>,
+    /// Accepted first topics, which are event selectors unless the event is anonymous. Empty
+    /// accepts every log, also one without topics.
+    pub selectors: Vec<B256>,
+}
+
+impl RecordedLogsFilter {
+    /// Returns whether a log of `emitter` with the first topic `topic` is recorded.
+    pub fn matches(&self, emitter: &Address, topic: Option<&B256>) -> bool {
+        (self.emitters.is_empty() || self.emitters.contains(emitter))
+            && (self.selectors.is_empty()
+                || topic.is_some_and(|topic| self.selectors.contains(topic)))
     }
 }

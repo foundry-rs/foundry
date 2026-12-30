@@ -74,7 +74,7 @@ mod script;
 pub use script::{Wallets, WalletsInner};
 
 mod state;
-pub use state::{CheatcodesCore, SymbolicReplay};
+pub use state::{CheatcodesCore, RecordedLogsFilter, SymbolicReplay};
 
 mod string;
 pub use string::parse_value;

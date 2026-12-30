@@ -258,7 +258,8 @@ impl SymbolicExecutor {
     /// Forks the current opcode step on an `Ite` condition when a concrete-requiring operand
     /// (such as a `BLOBHASH` index, jump destination, storage key, or memory offset/size) reduces
     /// to constant arms under the current path constraints, or on whether a CALL or CREATE sends
-    /// ether, see [`Self::transfer_log_split`].
+    /// ether, see [`Self::transfer_log_split`], or a LOG is recorded, see
+    /// [`Self::recorded_log_split`].
     ///
     /// Both branches rewind `pc` and `depth` by one to re-run `op` under the added condition.
     pub(super) fn split_concrete_ite_operands(
@@ -291,9 +292,9 @@ impl SymbolicExecutor {
             opcode::KECCAK256 | opcode::RETURN | opcode::REVERT => {
                 self.stack_range_ite_split(state, 1, &[0])
             }
-            opcode::LOG0..=opcode::LOG4 if !state.is_static => {
-                self.stack_range_ite_split(state, 1, &[0])
-            }
+            opcode::LOG0..=opcode::LOG4 if !state.is_static => self
+                .stack_range_ite_split(state, 1, &[0])
+                .or_else(|| self.recorded_log_split(state, op)),
             opcode::MCOPY | opcode::CALLDATACOPY | opcode::CODECOPY | opcode::RETURNDATACOPY => {
                 self.stack_range_ite_split(state, 2, &[0, 1])
             }
@@ -372,6 +373,14 @@ impl SymbolicExecutor {
         }
         let no_ether = SymBoolExpr::eq_word_const(&mut self.cx, value, U256::ZERO);
         state.constrained_bool(&mut self.cx, &no_ether).is_none().then_some(no_ether)
+    }
+
+    /// Splits on whether `vm.recordLogs` records the log that the `LOG` opcode `op` emits.
+    fn recorded_log_split(&mut self, state: &PathState, op: u8) -> Option<SymBoolExpr> {
+        let topic = if op == opcode::LOG0 { None } else { Some(state.stack.peek(2).ok()?) };
+        let emitter = state.address_word.clone().address_operand(&mut self.cx);
+        let recorded = state.records_log_condition(&mut self.cx, &emitter, topic);
+        state.constrained_bool(&mut self.cx, &recorded).is_none().then_some(recorded)
     }
 
     fn stack_concrete_ite_split(

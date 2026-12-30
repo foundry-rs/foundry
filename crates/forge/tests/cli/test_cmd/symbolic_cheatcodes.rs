@@ -4326,6 +4326,10 @@ import "forge-std/Test.sol";
 import {IERC20} from "forge-std/interfaces/IERC20.sol";
 import {IERC721} from "forge-std/interfaces/IERC721.sol";
 
+interface FilterVm {
+    function recordLogs(address[] calldata emitters, bytes32[] calldata selectors) external;
+}
+
 contract Killable {
     constructor() payable {}
 
@@ -4377,6 +4381,31 @@ contract SymbolicAmsterdamEther is Test {
         assertTransfer(logs[next], address(this), address(created), 2);
         assertTransfer(logs[next + 1], address(created), BOB, 2);
         assertTransfer(logs[next + 2], address(this), deployed, 3);
+    }
+
+    // The filter leaves out the log of the transfer. So the value is not split.
+    /// forge-config: default.symbolic.max_paths = 1
+    function checkFilteredTransferLog(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        recordOnly(IERC20.Approval.selector);
+        (bool ok,) = BOB.call{value: value}("");
+        assertTrue(ok);
+        new Killable{value: value}();
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    function checkSelectedTransferLog(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        recordOnly(Transfer.selector);
+        (bool ok,) = BOB.call{value: value}("");
+        assertTrue(ok);
+        assertEq(vm.getRecordedLogs().length, value == 0 ? 0 : 1);
+    }
+
+    function recordOnly(bytes32 selector) internal {
+        bytes32[] memory selectors = new bytes32[](1);
+        selectors[0] = selector;
+        FilterVm(address(vm)).recordLogs(new address[](0), selectors);
     }
 
     function checkNoTransferLog(uint256 value) public {
@@ -4553,19 +4582,21 @@ Ran 1 test for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEtherInvariant
  invariant_selfdestructBurnsEther() ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
-Ran 11 tests for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEther
+Ran 13 tests for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEther
 [PASS] checkCreatedLogs(uint256,uint256) ([METRICS])
 [PASS] checkExpectOtherLogs(uint256) ([METRICS])
 [PASS] checkExpectTransferLog() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: vm.expectEmit that may match the log of an ether transfer] checkForbidTransferLog() ([METRICS])
+[PASS] checkFilteredTransferLog(uint256) ([METRICS])
 [PASS] checkMockedCallLogsNothing() ([METRICS])
 [FAIL: assertion failed: 1 != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoTransferLog(uint256) ([METRICS])
+[PASS] checkSelectedTransferLog(uint256) ([METRICS])
 [FAIL: assertion failed: [..] != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelfdestructBurnsEther(uint256) ([METRICS])
 [PASS] checkSelfdestructKeepsEther(uint256) ([METRICS])
 [PASS] checkTransferLogs(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: log of an ether transfer that may be zero or to its sender] checkUnknownSenderLogs(address) ([METRICS])
 [PASS] checkUnknownTargetLogs(address) ([METRICS])
-Suite result: FAILED. 7 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 9 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),
@@ -14004,6 +14035,211 @@ Ran 3 tests for test/SymbolicMissingArtifact.t.sol:SymbolicMissingArtifact
 [FAIL: vm.deployCode: no matching artifact found; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMissingArtifactFails() ([METRICS])
 [PASS] checkMissingArtifactReverts() ([METRICS])
 [PASS] checkStaticDeployCodeRevertsEmpty() ([METRICS])
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_record_logs_filter(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRecordLogsFilter.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface FilterVm {
+    function recordLogs(address[] calldata emitters, bytes32[] calldata selectors) external;
+}
+
+contract FilteredEmitter {
+    event First(uint256 indexed value);
+    event Second(uint256 indexed value);
+    event Anonymous(bytes32 indexed topic) anonymous;
+
+    function emitBoth(uint256 value) external {
+        emit First(value);
+        emit Second(value);
+    }
+
+    function emitAnonymous(bytes32 topic) external {
+        emit Anonymous(topic);
+    }
+
+    function emitBothAndRevert(uint256 value) external {
+        emit First(value);
+        emit Second(value);
+        revert();
+    }
+}
+
+contract SymbolicRecordLogsFilter is Test {
+    bytes32 constant FIRST = keccak256("First(uint256)");
+    bytes32 constant SECOND = keccak256("Second(uint256)");
+
+    FilteredEmitter emitter;
+    FilteredEmitter other;
+    uint256 stored;
+
+    function setUp() public {
+        emitter = new FilteredEmitter();
+        other = new FilteredEmitter();
+        record(address(emitter), FIRST);
+    }
+
+    /// Zero arguments leave their array empty.
+    function record(address from, bytes32 selector) public {
+        address[] memory emitters = new address[](from == address(0) ? 0 : 1);
+        if (from != address(0)) emitters[0] = from;
+        bytes32[] memory selectors = new bytes32[](selector == 0 ? 0 : 1);
+        if (selector != 0) selectors[0] = selector;
+        FilterVm(address(vm)).recordLogs(emitters, selectors);
+    }
+
+    function checkFilterFromSetUp(uint256 value) public {
+        emitter.emitBoth(value);
+        other.emitBoth(value);
+        try emitter.emitBothAndRevert(value) {} catch {}
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].emitter, address(emitter));
+        assertEq(logs[0].topics[0], FIRST);
+        assertEq(logs[0].topics[1], bytes32(value));
+    }
+
+    function checkFilterReplaced(uint256 value) public {
+        record(address(0), SECOND);
+        emitter.emitBoth(value);
+        other.emitBoth(value);
+        assertEq(vm.getRecordedLogs().length, 2);
+
+        // The filter outlives the read.
+        emitter.emitBoth(value);
+        other.emitBoth(value);
+        assertEq(vm.getRecordedLogs().length, 2);
+
+        // A filter set in a call applies to its caller.
+        this.record(address(other), FIRST);
+        emitter.emitBoth(value);
+        other.emitBoth(value);
+        assertEq(vm.getRecordedLogs().length, 1);
+
+        vm.recordLogs();
+        emitter.emitBoth(value);
+        other.emitBoth(value);
+        assertEq(vm.getRecordedLogs().length, 4);
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32) external {
+        vm.recordLogs();
+    }
+
+    // The callback's `recordLogs` leaves the filter of the interrupted frame alone.
+    function checkFilterAfterStorageHook(uint256 value) public {
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        stored = value;
+        emitter.emitBoth(value);
+        assertEq(vm.getRecordedLogs().length, 1);
+    }
+
+    function checkAnonymousKnownTopic(bytes32 topic, bytes32 unrelated) public {
+        vm.assume(topic == FIRST && unrelated != FIRST);
+        emitter.emitAnonymous(topic);
+        emitter.emitAnonymous(unrelated);
+        assertEq(vm.getRecordedLogs().length, 1);
+    }
+
+    function checkAnonymousUnknownTopic(bytes32 topic) public {
+        emitter.emitAnonymous(topic);
+        assertEq(vm.getRecordedLogs().length, topic == FIRST ? 1 : 0);
+    }
+
+    function checkAnonymousUnknownTopics(bytes32 topic, bytes32 unrelated) public {
+        bytes32[] memory selectors = new bytes32[](2);
+        (selectors[0], selectors[1]) = (FIRST, SECOND);
+        FilterVm(address(vm)).recordLogs(new address[](0), selectors);
+        emitter.emitAnonymous(topic);
+        emitter.emitAnonymous(unrelated);
+        uint256 expected = topic == FIRST || topic == SECOND ? 1 : 0;
+        if (unrelated == FIRST || unrelated == SECOND) expected++;
+        assertEq(vm.getRecordedLogs().length, expected);
+    }
+
+    // No address equals the selector, which only the solver can tell.
+    function checkAnonymousAddressTopic(address who) public {
+        emitter.emitAnonymous(bytes32(uint256(uint160(who))));
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    function checkAnonymousCounterexample(bytes32 topic) public {
+        emitter.emitAnonymous(topic);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkUnknownEmitter(bool first) public {
+        FilteredEmitter target = first ? emitter : other;
+        target.emitBoth(1);
+        assertEq(vm.getRecordedLogs().length, first ? 1 : 0);
+    }
+
+    function checkCreatedEmitter(bytes32 salt) public {
+        FilteredEmitter created = new FilteredEmitter{salt: salt}();
+        vm.assume(address(created) != address(emitter));
+        created.emitBoth(1);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    event Second(uint256 indexed value);
+
+    // `expectEmit` also sees the logs that the filter leaves out.
+    function checkFilterKeepsExpectEmit(uint256 value) public {
+        vm.expectEmit(address(emitter));
+        emit Second(value);
+        emitter.emitBoth(value);
+        assertEq(vm.getRecordedLogs().length, 1);
+    }
+
+    uint256 hookLogs;
+
+    // Never calls `recordLogs`, so a filter of the interrupted frame would show here.
+    function onStoreReadLogs(address, bytes32, bytes32, bytes32) external {
+        vm.getRecordedLogs();
+        other.emitBoth(1);
+        hookLogs = vm.getRecordedLogs().length;
+    }
+
+    function checkFilterSkipsStorageHook(uint256 value) public {
+        vm.registerSstoreHook(address(this), this.onStoreReadLogs.selector);
+        stored = value;
+        assertEq(hookLogs, 2);
+    }
+
+    function checkCounterexample(uint256 value) public {
+        emitter.emitBoth(value);
+        assertEq(vm.getRecordedLogs().length, 2);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicRecordLogsFilter")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 13 tests for test/SymbolicRecordLogsFilter.t.sol:SymbolicRecordLogsFilter
+[PASS] checkAnonymousAddressTopic(address) ([METRICS])
+[FAIL: assertion failed: 1 != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAnonymousCounterexample(bytes32) ([METRICS])
+[PASS] checkAnonymousKnownTopic(bytes32,bytes32) ([METRICS])
+[PASS] checkAnonymousUnknownTopic(bytes32) ([METRICS])
+[PASS] checkAnonymousUnknownTopics(bytes32,bytes32) ([METRICS])
+[FAIL: assertion failed: 1 != 2; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCounterexample(uint256) ([METRICS])
+[PASS] checkCreatedEmitter(bytes32) ([METRICS])
+[PASS] checkFilterAfterStorageHook(uint256) ([METRICS])
+[PASS] checkFilterFromSetUp(uint256) ([METRICS])
+[PASS] checkFilterKeepsExpectEmit(uint256) ([METRICS])
+[PASS] checkFilterReplaced(uint256) ([METRICS])
+[PASS] checkFilterSkipsStorageHook(uint256) ([METRICS])
+[PASS] checkUnknownEmitter(bool) ([METRICS])
 ...
 "#]]);
 }
