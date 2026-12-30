@@ -147,10 +147,10 @@ where
     evm.state_mut().storage_slot(&CHEATCODE_ADDRESS, GLOBAL_FAIL_SLOT).unwrap().set(U256::ONE);
     evm.state_mut().commit_transaction();
     let remove = RevertStateSnapshotAction::RevertRemove;
-    assert!(backend.revert_state(snapshot, &mut evm, remove, boundary).is_some());
+    assert!(backend.revert_state(snapshot, &mut evm, remove, boundary, true).is_some());
     assert_eq!((slot(&mut evm), nonce(&mut evm, caller)), (U256::from(7), 1));
     assert!(backend.has_state_snapshot_failure());
-    assert!(backend.revert_state(snapshot, &mut evm, remove, boundary).is_none());
+    assert!(backend.revert_state(snapshot, &mut evm, remove, boundary, true).is_none());
 
     // Persistent accounts follow fork selection; everything else stays per fork.
     let fork = memory_fork(&mut backend, db_with(&[(caller, ETHER)], 100), env);

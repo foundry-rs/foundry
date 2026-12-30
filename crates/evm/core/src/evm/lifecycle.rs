@@ -1053,8 +1053,10 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         }))
     }
 
-    /// Restores snapshot `id` and returns the running state it replaced, or `None` if it does not
-    /// exist.
+    /// Restores snapshot `id`, or returns `None` if it does not exist.
+    ///
+    /// With `capture`, returns a copy of the running state that it replaced. Only a frame that can
+    /// still fail needs one, see [`SnapshotRestores::retains_next`](super::SnapshotRestores).
     ///
     /// Logs emitted since the snapshot are kept. Only the context that was active at the snapshot
     /// gets its state back and becomes active again; other contexts, persistent
@@ -1067,7 +1069,8 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         id: U256,
         action: RevertStateSnapshotAction,
         phase: ExecutionPhase,
-    ) -> Option<CapturedState> {
+        capture: bool,
+    ) -> Option<Option<CapturedState>> {
         let snapshot = if action.is_keep() {
             self.snapshots.get(id).cloned()
         } else {
@@ -1088,7 +1091,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let active = fork.as_ref().map(|(id, _)| *id);
         // A failing frame needs the replaced state with its logs. Move the live logs into
         // the restored state after capturing that rollback point.
-        let replaced = CapturedState::new(evm.state());
+        let replaced = capture.then(|| CapturedState::new(evm.state()));
         let logs = mem::take(evm.state_mut().logs_mut());
         if active != self.forks.active {
             // Other contexts are not part of the snapshot. The running context keeps what reached
