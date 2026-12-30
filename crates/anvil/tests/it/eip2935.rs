@@ -1,4 +1,3 @@
-use crate::utils::http_provider;
 use alloy_eips::{
     BlockId, BlockNumberOrTag, eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS,
     eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
@@ -182,7 +181,7 @@ async fn tempo_gates_ethereum_system_calls_at_t13() {
         let called = U256::from(u64::from(!hardfork.is_t13()));
         let (api, handle) =
             spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
-        let provider = http_provider(&handle.http_endpoint());
+        let provider = handle.http_provider();
         for address in ethereum_only {
             let code = provider.get_code_at(address).await.unwrap();
             assert!(code.is_empty(), "{address} predeployed at {hardfork:?}");
@@ -297,7 +296,7 @@ async fn transaction_prefix_replay_does_not_drain_post_block_queues() {
 #[tokio::test(flavor = "multi_thread")]
 async fn eip2935_genesis_deployment() {
     let (_api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let code = provider.get_code_at(HISTORY_STORAGE_ADDRESS).await.unwrap();
     assert!(!code.is_empty(), "EIP-2935 history storage contract should be deployed at genesis");
     // No system call runs at genesis, so no parent hash is written into its storage.
@@ -306,7 +305,7 @@ async fn eip2935_genesis_deployment() {
 
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
     let (_api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let code = provider.get_code_at(HISTORY_STORAGE_ADDRESS).await.unwrap();
     assert!(code.is_empty(), "EIP-2935 contract should NOT be deployed before Prague");
 }
@@ -315,7 +314,7 @@ async fn eip2935_genesis_deployment() {
 async fn eip2935_stores_parent_block_hash() {
     let node_config = prague();
     let (api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
 
     // Mine a few blocks so there are parent hashes to store
     api.mine_one().await.unwrap();
@@ -582,7 +581,7 @@ async fn fork_system_calls_store_parent_hash_and_beacon_root() {
             .with_eth_rpc_url(Some(origin_handle.http_endpoint())),
     )
     .await;
-    let provider = http_provider(&fork_handle.http_endpoint());
+    let provider = fork_handle.http_provider();
     let history = |number: u64| {
         TransactionRequest::default()
             .with_to(HISTORY_STORAGE_ADDRESS)
