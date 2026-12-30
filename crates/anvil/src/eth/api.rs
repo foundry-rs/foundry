@@ -1959,12 +1959,7 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<TraceResults> {
         rpc_info!("trace_rawTransaction");
 
-        if tx.is_empty() {
-            return Err(BlockchainError::EmptyRawTransactionData);
-        }
-
-        let transaction = FoundryTxEnvelope::decode_2718_exact(&tx)
-            .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
+        let transaction = decode_raw_transaction(&tx)?;
         self.ensure_typed_transaction_supported(&transaction)?;
 
         let pending_transaction = new_pending_transaction(transaction)?;
@@ -2242,6 +2237,22 @@ impl EthApi<FoundryNetwork> {
             highest_gas_limit = highest_gas_limit.min(u128::from(allowance));
         }
 
+        let call_with_gas_limit = |gas_limit: u64, console_logs: ConsoleLogs| {
+            self.backend.call_with_state_typed_gas_limit(
+                &state,
+                request.clone(),
+                fees.clone(),
+                block_env.clone(),
+                GasEstimateCallOptions::new(
+                    gas_limit,
+                    disable_fee_charge,
+                    monad_context.clone(),
+                    console_logs,
+                    precompile_overrides.clone(),
+                ),
+            )
+        };
+
         // If the request is a simple native token transfer we can optimize
         // We assume it's a transfer if we have no input data.
         // Skip this optimization for Tempo mode since native ETH transfers are not allowed
@@ -2257,18 +2268,9 @@ impl EthApi<FoundryNetwork> {
             // With no bytecode or authorizations, a successful run receives no refunds and
             // its gas used is the exact gas required. A new-account state charge can make
             // this probe fail, in which case estimation continues below.
-            let probe = self.backend.call_with_state_typed_gas_limit(
-                &state,
-                request.clone(),
-                fees.clone(),
-                block_env.clone(),
-                GasEstimateCallOptions::new(
-                    highest_gas_limit.min(MIN_TRANSACTION_GAS) as u64,
-                    disable_fee_charge,
-                    monad_context.clone(),
-                    ConsoleLogs::Never,
-                    precompile_overrides.clone(),
-                ),
+            let probe = call_with_gas_limit(
+                highest_gas_limit.min(MIN_TRANSACTION_GAS) as u64,
+                ConsoleLogs::Never,
             );
             if let Ok(GasEstimationCallResult::Success { gas_used, .. }) = probe.try_into() {
                 return Ok(gas_used);
@@ -2278,19 +2280,7 @@ impl EthApi<FoundryNetwork> {
         // Execute the call without writing to db. Its console logs are printed only if it fails,
         // where they explain the error. A successful estimate is usually followed by the
         // transaction itself, which prints them.
-        let ethres = self.backend.call_with_state_typed_gas_limit(
-            &state,
-            request.clone(),
-            fees.clone(),
-            block_env.clone(),
-            GasEstimateCallOptions::new(
-                highest_gas_limit as u64,
-                disable_fee_charge,
-                monad_context.clone(),
-                ConsoleLogs::OnFailure,
-                precompile_overrides.clone(),
-            ),
-        );
+        let ethres = call_with_gas_limit(highest_gas_limit as u64, ConsoleLogs::OnFailure);
 
         let (gas_used, gas_spent) = match ethres.try_into()? {
             GasEstimationCallResult::Success { gas_used, gas_spent } => Ok((gas_used, gas_spent)),
@@ -2326,19 +2316,7 @@ impl EthApi<FoundryNetwork> {
             let gas_limit = likely_gas_limits
                 .find(|limit| (lowest_gas_limit + 1..highest_gas_limit).contains(limit))
                 .unwrap_or((highest_gas_limit + lowest_gas_limit) / 2);
-            let ethres = self.backend.call_with_state_typed_gas_limit(
-                &state,
-                request.clone(),
-                fees.clone(),
-                block_env.clone(),
-                GasEstimateCallOptions::new(
-                    gas_limit as u64,
-                    disable_fee_charge,
-                    monad_context.clone(),
-                    ConsoleLogs::Never,
-                    precompile_overrides.clone(),
-                ),
-            );
+            let ethres = call_with_gas_limit(gas_limit as u64, ConsoleLogs::Never);
 
             match ethres.try_into()? {
                 GasEstimationCallResult::Success { .. } => {
@@ -3549,12 +3527,7 @@ impl EthApi<FoundryNetwork> {
     /// Classifies a raw transaction with the Tempo payment-lane rules of the active hardfork.
     pub fn anvil_classify_transaction(&self, tx: Bytes) -> Result<PaymentLaneClassification> {
         rpc_info!("anvil_classifyTransaction");
-        if tx.is_empty() {
-            return Err(BlockchainError::EmptyRawTransactionData);
-        }
-
-        FoundryTxEnvelope::decode_2718_exact(&tx)
-            .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
+        decode_raw_transaction(&tx)?;
 
         Ok(self.classify_transaction_lane(tx.as_ref()))
     }
@@ -3773,11 +3746,7 @@ impl EthApi<FoundryNetwork> {
             .txs
             .iter()
             .map(|raw| {
-                if raw.is_empty() {
-                    return Err(BlockchainError::EmptyRawTransactionData);
-                }
-                let transaction = FoundryTxEnvelope::decode_2718_exact(raw)
-                    .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
+                let transaction = decode_raw_transaction(raw)?;
                 self.ensure_typed_transaction_supported(&transaction)?;
                 PendingTransaction::new(transaction).map_err(Into::into)
             })
@@ -6590,6 +6559,15 @@ fn rpc_header(block: AnyRpcBlock) -> WithOtherFields<AnyRpcHeader> {
     header.size = None;
     header.total_difficulty = None;
     WithOtherFields { inner: header, other }
+}
+
+/// Decodes a non-empty EIP-2718 encoded signed transaction.
+fn decode_raw_transaction(raw: &[u8]) -> Result<FoundryTxEnvelope> {
+    if raw.is_empty() {
+        return Err(BlockchainError::EmptyRawTransactionData);
+    }
+    FoundryTxEnvelope::decode_2718_exact(raw)
+        .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)
 }
 
 #[cfg(test)]
