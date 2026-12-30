@@ -140,9 +140,15 @@ impl SignaturesCache {
         if existing.is_none() {
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        // A read-only directory cannot hold the temporary file, so write the cache in place.
-        let Ok(tmp) = builder.tempfile_in(parent) else {
-            return Ok(fs::write_json_file(&target, self)?);
+        let tmp = match builder.tempfile_in(parent) {
+            Ok(tmp) => tmp,
+            // A read-only directory cannot hold the temporary file, so write the cache in place.
+            // Other errors, such as a full disk, would also fail the in-place write after it
+            // truncated the cache.
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(fs::write_json_file(&target, self)?);
+            }
+            Err(err) => return Err(err.into()),
         };
         // Keep the previous cache readable until the entire replacement has been flushed.
         let mut writer = BufWriter::new(tmp);
