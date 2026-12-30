@@ -9,7 +9,8 @@ use crate::{
         StateSnapshot, StateSnapshots, cache_block_hash,
     },
     mem::state::{
-        DirtyAccount, StateRootCache, record_dirty_changes, record_dirty_diff, state_root,
+        DirtyAccount, StateRootCache, merge_dirty, record_dirty_changes, record_dirty_diff,
+        state_root,
     },
 };
 use alloy_primitives::{
@@ -139,12 +140,13 @@ impl HistoricalStateCache {
         }
     }
 
-    /// Records everything in `cache` that differs from `previous`, which it replaces.
-    pub(crate) fn record_revert(&mut self, cache: &Cache, previous: &Cache) {
+    /// Records a revert to `cache`, whose accounts differ from the replaced ones as marked in
+    /// `dirty`.
+    pub(crate) fn record_revert(&mut self, cache: &Cache, dirty: &AddressMap<DirtyAccount>) {
         let Some(state) = &mut self.state else { return };
         state.block_hashes =
             cache.block_hashes.iter().map(|(number, hash)| (*number, *hash)).collect();
-        record_dirty_diff(&mut self.dirty, &cache.accounts, &previous.accounts);
+        merge_dirty(&mut self.dirty, dirty.clone());
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -489,8 +491,10 @@ impl Db for StateRootDb {
         }
         // Comparing the states is much cheaper than hashing and copying the reverted one again.
         let cache = &self.inner.inner.cache;
-        self.state_root.get_mut().record_diff(&cache.accounts, &previous.cache.accounts);
-        self.history.get_mut().record_revert(cache, &previous.cache);
+        let mut dirty = AddressMap::default();
+        record_dirty_diff(&mut dirty, &cache.accounts, &previous.cache.accounts);
+        self.history.get_mut().record_revert(cache, &dirty);
+        self.state_root.get_mut().record_dirty(dirty);
         self.block_hash_head = cache.block_hashes.keys().copied().max();
         true
     }
