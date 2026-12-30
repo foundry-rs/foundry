@@ -4505,7 +4505,30 @@ impl EthApi<FoundryNetwork> {
             && let BlockRequest::Number(number) = self.trace_block_request(block).await?
             && fork.predates_fork_inclusive(number)
         {
-            return fork.raw_header(number).await?.ok_or(BlockchainError::BlockNotFound);
+            if let BlockId::Hash(hash) = block {
+                let by_hash = fork.raw_header(block).await;
+                if let Ok(Some(raw)) = &by_hash
+                    && alloy_primitives::keccak256(raw) == hash.block_hash
+                {
+                    return Ok(raw.clone());
+                }
+                // Some upstreams only accept numbers. Do not attribute a new canonical block
+                // at the same height to an old hash after a reorg.
+                let by_number = fork.raw_header(BlockId::number(number)).await;
+                if let Ok(Some(raw)) = &by_number
+                    && alloy_primitives::keccak256(raw) == hash.block_hash
+                {
+                    return Ok(raw.clone());
+                }
+                return match (by_hash, by_number) {
+                    (Err(error), _) | (_, Err(error)) => Err(error.into()),
+                    _ => Err(BlockchainError::BlockNotFound),
+                };
+            }
+            return fork
+                .raw_header(BlockId::number(number))
+                .await?
+                .ok_or(BlockchainError::BlockNotFound);
         }
         Err(BlockchainError::BlockNotFound)
     }
@@ -4523,7 +4546,28 @@ impl EthApi<FoundryNetwork> {
             && let BlockRequest::Number(number) = self.trace_block_request(block).await?
             && fork.predates_fork_inclusive(number)
         {
-            return fork.raw_block(number).await?.ok_or(BlockchainError::BlockNotFound);
+            if let BlockId::Hash(hash) = block {
+                let by_hash = fork.raw_block(block).await;
+                if let Ok(Some(raw)) = &by_hash
+                    && raw_block_matches_hash(raw, hash.block_hash)
+                {
+                    return Ok(raw.clone());
+                }
+                let by_number = fork.raw_block(BlockId::number(number)).await;
+                if let Ok(Some(raw)) = &by_number
+                    && raw_block_matches_hash(raw, hash.block_hash)
+                {
+                    return Ok(raw.clone());
+                }
+                return match (by_hash, by_number) {
+                    (Err(error), _) | (_, Err(error)) => Err(error.into()),
+                    _ => Err(BlockchainError::BlockNotFound),
+                };
+            }
+            return fork
+                .raw_block(BlockId::number(number))
+                .await?
+                .ok_or(BlockchainError::BlockNotFound);
         }
         Err(BlockchainError::BlockNotFound)
     }
@@ -6600,6 +6644,16 @@ fn is_base_tx_request(request: &WithOtherFields<TransactionRequest>) -> bool {
 fn encode_rpc_transaction(transaction: &AnyRpcTransaction) -> Result<Bytes> {
     FoundryTxEnvelope::encode_rpc_2718(transaction)
         .map_err(|_| BlockchainError::UnsupportedTransactionEncoding(transaction.ty()))
+}
+
+/// Checks the hash of the first RLP item (the encoded header) in a raw block.
+fn raw_block_matches_hash(raw: &[u8], expected: B256) -> bool {
+    let mut encoded = raw;
+    let Ok(PayloadView::List(fields)) = Header::decode_raw(&mut encoded) else {
+        return false;
+    };
+    encoded.is_empty()
+        && fields.first().is_some_and(|header| alloy_primitives::keccak256(header) == expected)
 }
 
 fn txpool_transaction_key(pending_transaction: &PendingTransaction<FoundryTxEnvelope>) -> String {
