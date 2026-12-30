@@ -219,35 +219,54 @@ fn normalize_bounded_comparisons(
 }
 
 fn normalize_bounded_group(cx: &mut SymCx, mut constraints: Vec<SymBoolExpr>) -> Vec<SymBoolExpr> {
+    // The conjuncts from this index on are settled: the last pass left them as they are, next to
+    // the same other conjuncts. That holds until this pass changes a conjunct before them.
+    let mut settled = usize::MAX;
     // Later predicates can expose guards needed by earlier ones. Revisit the retained
     // conjunction, but bound the work; unfinished simplification is still sound SMT input.
     for _ in 0..MAX_CONTEXTUAL_PASSES {
         let previous = constraints.clone();
         let mut index = 0;
+        // The index after the last conjunct this pass changed.
+        let mut changed_to = 0;
         while index < constraints.len() && !cx.timed_out() {
+            if changed_to == 0 && index >= settled {
+                break;
+            }
             let context = ConstraintContext::for_rewrite(cx, &constraints, index);
-            constraints[index] = context.normalize_bool(cx, constraints[index].clone(), false);
+            let rewritten = context.normalize_bool(cx, constraints[index].clone(), false);
+            let changed = rewritten != constraints[index];
+            constraints[index] = rewritten;
             // Revisit each newly exposed conjunct with the retained supporting facts. Otherwise a
             // division rewrite can leave a simple contradiction hidden until the SMT fallback.
             if let SymBoolExprKind::And(terms) = constraints[index].kind() {
                 let terms = terms.to_vec();
                 constraints.splice(index..=index, terms);
+                changed_to = index + 1;
                 continue;
             }
             match context.bounded_bool_value(&constraints[index]) {
                 Some(false) => return vec![SymBoolExpr::constant(cx, false)],
                 Some(true) => {
                     constraints.remove(index);
+                    changed_to = index.max(1);
                 }
-                None => index += 1,
+                None => {
+                    index += 1;
+                    if changed {
+                        changed_to = index;
+                    }
+                }
             }
         }
         // Contextual rewrites may change sort order or expose a conjunction.
+        let visited = constraints.clone();
         let count = constraints.len();
         constraints = normalize_constraint_batch(constraints, count);
         if constraints == previous || constraints.iter().any(|c| c.as_const() == Some(false)) {
             break;
         }
+        settled = if constraints == visited && !cx.timed_out() { changed_to } else { usize::MAX };
     }
     constraints
 }
@@ -3299,8 +3318,12 @@ impl ConstraintContext {
 
     /// Learns multiplication safety from a retained successful overflow guard.
     fn record_non_wrapping_product(&mut self, cx: &mut SymCx, constraint: &SymBoolExpr) -> bool {
+        // Every guard shape below divides by a factor. The fact only holds words of the constraint,
+        // and negating a term keeps its words.
+        if !constraint.contains_udiv() {
+            return false;
+        }
         let fact = bitwise_bool_word_fact(cx, constraint).unwrap_or_else(|| constraint.clone());
-        // Every guard shape below divides by a factor, and negating a term keeps its words.
         if !fact.contains_udiv() {
             return false;
         }
