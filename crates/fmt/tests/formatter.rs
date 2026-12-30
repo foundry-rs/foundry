@@ -721,6 +721,99 @@ contract C {
 }
 
 #[test]
+fn disabled_block_before_body_is_idempotent() {
+    // The comment after a head is printed inside its parentheses, and a disabled block that starts
+    // or ends there meets the disabled line of the brace.
+    let source = r#"contract C {
+    // forgefmt: disable-start
+    function g()   returns   (uint256 r)
+    // forgefmt: disable-end
+    {   r = 1;   } // forgefmt: disable-line
+
+    function f(bool a) public {
+        while (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        if (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        for (uint256 i; i < 1; i++) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    // forgefmt: disable-start
+    function g()   returns   (uint256 r)
+    // forgefmt: disable-end
+    {   r = 1;   } // forgefmt: disable-line
+
+
+    function f(bool a) public {
+        while (a // forgefmt: disable-start
+) { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        if (a // forgefmt: disable-start
+) { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        for (uint256 i; i < 1; i++)  // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn disabled_end_of_split_head_keeps_spacing() {
+    let source = r#"contract C {
+    function f(uint256 a) public {
+        for (uint256 i; i < 1;
+            i++)   {   x(  1); } // forgefmt: disable-line
+        while (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
+        if (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    let expected = r#"contract C {
+    function f(uint256 a) public {
+        for (uint256 i; i < 1;
+            i++)   {   x(  1); } // forgefmt: disable-line
+        while (a == 1)   {   x(  1); } // forgefmt: disable-line
+        if (a == 1)   {   x(  1); } // forgefmt: disable-line
+    }
+}
+"#;
+    assert_eq!(format(source, path, config.clone()), expected);
+    // The `\r` before a disabled line is not part of it, so the head is joined.
+    assert_eq!(
+        format(&source.replace('\n', "\r\n"), path, config),
+        expected.replace("i < 1;\n            i++", "i < 1; i++")
+    );
+}
+
+#[test]
 fn narrow_multiline_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external {

@@ -865,14 +865,18 @@ impl<'sess> State<'sess, '_> {
 
 /// Comment-related methods.
 impl<'sess> State<'sess, '_> {
+    /// Returns `true` if the source from the cursor to the end of a comment at `span` is disabled,
+    /// so that the copy of the comment includes the source before it.
+    fn continues_disabled_region(&self, span: Span) -> bool {
+        !self.cursor.enabled && self.inline_config.is_disabled(self.cursor.span(span.hi()))
+    }
+
     /// Returns `None` if the span is disabled and has been printed as-is.
     #[must_use]
     fn handle_comment(&mut self, cmnt: Comment, skip_break: bool) -> Option<Comment> {
         // A disabled comment that does not continue the previous disabled region (e.g. a
         // `disable-next-line` right after a `disable-line`) must be laid out like the enabled case.
-        let continues_disabled_region = !self.cursor.enabled
-            && self.inline_config.is_disabled(self.cursor.span(cmnt.span.hi()));
-        if !continues_disabled_region {
+        if !self.continues_disabled_region(cmnt.span) {
             if self.inline_config.is_disabled(cmnt.span) {
                 // The comment is copied verbatim below, which appends it to whatever was printed
                 // last. An isolated comment had a line of its own in the source, so give it that

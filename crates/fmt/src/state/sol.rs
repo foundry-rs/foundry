@@ -793,15 +793,18 @@ impl<'ast> State<'_, 'ast> {
                         // A trailing line comment moves to its own line, where it is isolated on
                         // the next run, so break explicitly and let it be
                         // printed as isolated.
-                        if cmnt.style.is_trailing()
-                            && matches!(cmnt.kind, ast::CommentKind::Line)
-                            && !cmnt.is_doc
-                        {
-                            self.hardbreak();
-                        } else {
-                            self.zerobreak();
+                        // The copy of a disabled comment can include its line break.
+                        if !self.continues_disabled_region(cmnt.span) {
+                            if cmnt.style.is_trailing()
+                                && matches!(cmnt.kind, ast::CommentKind::Line)
+                                && !cmnt.is_doc
+                            {
+                                self.hardbreak();
+                            } else {
+                                self.zerobreak();
+                            }
+                            self.s.offset(-self.ind);
                         }
-                        self.s.offset(-self.ind);
                         self.print_comments(body_span.lo(), CommentConfig::skip_ws());
                         self.s.offset(-self.ind);
                     }
@@ -818,7 +821,12 @@ impl<'ast> State<'_, 'ast> {
                         self.s.offset(-self.ind);
                     }
                 }
-                self.cursor.advance_to(body_span.lo(), true);
+                // A line started by a copy gets no indent, so copy the one of a disabled brace.
+                if !self.is_bol_after_verbatim_break()
+                    || !self.print_span_if_disabled(self.cursor.span(body_span.lo()))
+                {
+                    self.cursor.advance_to(body_span.lo(), true);
+                }
             }
             self.print_word("{");
             self.end();
@@ -2513,7 +2521,12 @@ impl<'ast> State<'_, 'ast> {
         // Print next clause.
         match next {
             Some(next_expr) => {
-                self.space();
+                // The copy of a disabled clause includes the space before it, but not a `\r`.
+                if self.is_at_crlf() {
+                    self.space();
+                } else {
+                    self.print_sep(Separator::Space);
+                }
                 self.print_expr(next_expr);
             }
             None => self.zerobreak(),
@@ -2817,7 +2830,7 @@ impl<'ast> State<'_, 'ast> {
                 && self.peek_comment_before(then.span.hi()).is_none()
             {
                 self.neverbreak();
-                self.print_sep(Separator::Nbsp);
+                self.print_sep_before_body(Separator::Nbsp, then.span.lo());
             } else if inline
                 && is_call(&cond.kind)
                 && matches!(
@@ -2827,9 +2840,9 @@ impl<'ast> State<'_, 'ast> {
             {
                 // Keep the body beside a wrapped call condition so Preserve sees the same
                 // layout on the next pass.
-                self.print_sep(Separator::Nbsp);
+                self.print_sep_before_body(Separator::Nbsp, then.span.lo());
             } else {
-                self.print_sep(Separator::Space);
+                self.print_sep_before_body(Separator::Space, then.span.lo());
             }
         }
         self.end();
@@ -2910,20 +2923,45 @@ impl<'ast> State<'_, 'ast> {
         }
     }
 
-    /// Prints the space between a statement head and its body at `body_lo`, or copies the line
-    /// break there if the body starts a disabled line.
+    /// Prints the space between a statement head and its body at `body_lo`, or keeps the source
+    /// there if the body starts on a disabled line.
     fn print_nbsp_after_head(&mut self, close_paren: BytePos, body_lo: BytePos) {
         let is_body_next = self.is_body_next(close_paren, body_lo);
-        if is_body_next
-            && self.char_at(self.cursor.pos) == Some('\n')
-            && self.inline_config.is_disabled(self.cursor.span(body_lo + BytePos(1)))
-        {
-            self.print_sep(Separator::Nbsp);
+        if is_body_next && self.inline_config.is_disabled(self.cursor.span(body_lo + BytePos(1))) {
+            // The copy of the body includes the spaces before it.
+            if self.char_at(self.cursor.pos) == Some('\n') {
+                self.print_sep(Separator::Nbsp);
+            }
             return;
         }
         self.nbsp();
         if is_body_next && self.cursor.enabled {
             self.cursor.pos = body_lo;
+        }
+    }
+
+    /// Returns `true` if the cursor left the whitespace before the body of a statement at `body_lo`
+    /// although the body has not been printed.
+    ///
+    /// Comments between the head and the body are printed inside the parentheses of the head, so
+    /// the tokens printed after them move the cursor through unrelated source.
+    fn is_cursor_off_body(&self, body_lo: BytePos) -> bool {
+        let is_before_body = self.cursor.pos <= body_lo
+            && self.snippet(self.cursor.span(body_lo)).is_some_and(|gap| gap.trim().is_empty());
+        let body_start = Span::new(body_lo, body_lo + BytePos(1));
+        self.cursor.enabled
+            && !is_before_body
+            && self.peek_comment_before(body_lo).is_none()
+            && !self.copied.is_some_and(|copied| copied.contains(body_start))
+    }
+
+    /// Prints the separator between a statement head and its body at `body_lo`.
+    fn print_sep_before_body(&mut self, sep: Separator, body_lo: BytePos) {
+        if self.is_cursor_off_body(body_lo) {
+            self.print_sep_unhandled(sep);
+            self.cursor.pos = body_lo;
+        } else {
+            self.print_sep(sep);
         }
     }
 
@@ -2984,6 +3022,9 @@ impl<'ast> State<'_, 'ast> {
 
     // Body of a if/loop.
     fn print_stmt_as_block(&mut self, stmt: &'ast ast::Stmt<'ast>, pos_hi: BytePos, inline: bool) {
+        if self.is_cursor_off_body(stmt.span.lo()) {
+            self.cursor.pos = stmt.span.lo();
+        }
         if self.handle_span(stmt.span, false) {
             return;
         }
