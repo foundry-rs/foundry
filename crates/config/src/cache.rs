@@ -139,9 +139,7 @@ impl PartialEq for CachedEndpoints {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Pattern(a), Self::Pattern(b)) => a.as_str() == b.as_str(),
-            (&Self::All, &Self::All) => true,
-            (&Self::Remote, &Self::Remote) => true,
-            _ => false,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
 }
