@@ -185,6 +185,25 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
         if self.is_precompile(address) { Err(precompile_error(address)) } else { Ok(()) }
     }
 
+    /// Fails when `address` runs as a precompile, including storage-backed ones that are not
+    /// registered, because code etched there would never run.
+    pub(crate) fn ensure_etchable(&self, address: &Address) -> Result<()> {
+        self.ensure_not_precompile(address)?;
+        // Etched code runs in frames of the requested spec, whose precompiles may differ.
+        let spec = self.spec();
+        let runs_precompile = if spec == evm_env(self.evm).spec {
+            self.evm.precompiles().contains(address)
+        } else {
+            EvmFactoryFor::<FEN>::default()
+                .precompiles(&self.evm_env(), self.evm.ext())
+                .contains(address)
+        };
+        if runs_precompile {
+            return Err(fmt_err!("{}", native_precompile_etch_error(address)));
+        }
+        Ok(())
+    }
+
     /// Returns whether `address` is one of the EVM's registered precompiles.
     ///
     /// Checks the provider's registered addresses rather than `PrecompileProvider::contains`:
@@ -361,4 +380,14 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
 #[cold]
 fn precompile_error(address: &Address) -> Error {
     fmt_err!("cannot use precompile {address} as an argument")
+}
+
+/// Returns the `vm.etch` error for an address that runs a native precompile the network does not
+/// register, such as a Tempo token, where etched code would never run.
+#[cold]
+pub fn native_precompile_etch_error(address: &Address) -> String {
+    format!(
+        "cannot etch precompile {address}: calls to it run native code and ignore etched code; \
+         use `vm.mockCall` or `vm.mockCallRevert` to change results"
+    )
 }

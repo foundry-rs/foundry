@@ -10,7 +10,9 @@ use foundry_evm::{
         },
     },
     executors::ITest,
-    inspectors::cheatcodes::{StorageHook, apply_pure_cheatcode, current_execution_context},
+    inspectors::cheatcodes::{
+        StorageHook, apply_pure_cheatcode, current_execution_context, native_precompile_etch_error,
+    },
 };
 use std::sync::LazyLock;
 
@@ -2358,6 +2360,12 @@ impl SymbolicExecutor {
                     return Ok(CheatcodeOutcome::Revert(error_string_return_data(
                         &mut self.cx,
                         &format!("vm.etch: cannot use precompile {target} as an argument"),
+                    )));
+                }
+                if executor.precompiles.contains(target) {
+                    return Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                        &mut self.cx,
+                        &format!("vm.etch: {}", native_precompile_etch_error(&target)),
                     )));
                 }
                 // Constant code is read whole. Other code is never longer than the input.

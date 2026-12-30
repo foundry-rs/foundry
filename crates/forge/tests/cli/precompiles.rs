@@ -443,6 +443,81 @@ contract TempoT5PrecompileSmokeTest is Test {
     assert!(stdout.contains("TIP20ChannelReserve::domainSeparator"), "{stdout}");
 }
 
+// <https://linear.app/tempoxyz/issue/OSS-1860>
+#[forgetest_init]
+fn tempo_etch_rejects_native_precompiles(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.networks = NetworkConfigs::with_tempo();
+    });
+
+    prj.add_test(
+        "TempoEtch.t.sol",
+        r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+contract TempoEtchTest is Test {
+    address constant PATH_USD = address(bytes20(hex"20C0000000000000000000000000000000000000"));
+    address constant FEE_MANAGER = address(bytes20(hex"feec000000000000000000000000000000000000"));
+
+    function test_etch_tip20() public {
+        vm.etch(PATH_USD, hex"60006000fd");
+    }
+
+    function test_etch_system_precompile() public {
+        vm.etch(FEE_MANAGER, hex"60006000fd");
+    }
+
+    function test_etch_ethereum_precompile() public {
+        vm.etch(address(1), hex"60006000fd");
+    }
+
+    function test_etch_contract() public {
+        address target = makeAddr("target");
+        vm.etch(target, hex"60006000fd");
+        (bool success,) = target.call("");
+        assertFalse(success);
+    }
+
+    // The reserve is a precompile only from T5 on, so etched code runs in T4 frames.
+    function test_etch_after_downgrade() public {
+        address reserve = address(bytes20(hex"4D50500000000000000000000000000000000000"));
+        vm.setEvmVersion("tempo:T4");
+        vm.etch(reserve, hex"60006000fd");
+        (bool success,) = reserve.call("");
+        assertFalse(success);
+    }
+
+    function test_store() public {
+        vm.store(PATH_USD, bytes32(uint256(1234)), bytes32(uint256(1)));
+        vm.store(FEE_MANAGER, bytes32(uint256(1234)), bytes32(uint256(2)));
+        assertEq(vm.load(PATH_USD, bytes32(uint256(1234))), bytes32(uint256(1)));
+        assertEq(vm.load(FEE_MANAGER, bytes32(uint256(1234))), bytes32(uint256(2)));
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "TempoEtchTest"]).assert_failure().stdout_eq(str![[r#"
+...
+[PASS] test_etch_after_downgrade() ([GAS])
+[PASS] test_etch_contract() ([GAS])
+...
+[PASS] test_store() ([GAS])
+...
+Failing tests:
+Encountered 3 failing tests in test/TempoEtch.t.sol:TempoEtchTest
+[FAIL: vm.etch: cannot use precompile 0x0000000000000000000000000000000000000001 as an argument] test_etch_ethereum_precompile() ([GAS])
+[FAIL: vm.etch: cannot etch precompile 0xfeEC000000000000000000000000000000000000: calls to it run native code and ignore etched code; use `vm.mockCall` or `vm.mockCallRevert` to change results] test_etch_system_precompile() ([GAS])
+[FAIL: vm.etch: cannot etch precompile 0x20C0000000000000000000000000000000000000: calls to it run native code and ignore etched code; use `vm.mockCall` or `vm.mockCallRevert` to change results] test_etch_tip20() ([GAS])
+
+Encountered a total of 3 failing tests, 3 tests succeeded
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn tempo_t6_keychain_helpers_and_decoding(prj: _, cmd: _) {
     prj.update_config(|config| {
