@@ -45,17 +45,7 @@ contract Counter {
    "#,
     );
 
-    // Deploy counter contract.
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     // Override state, `number()` should return overridden value.
     cmd.cast_fuse()
@@ -136,16 +126,7 @@ async fn cast_call_debug_trace_call_with_local_artifacts(prj: _, cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
 
     prj.initialize_default_contracts();
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     cmd.cast_fuse();
     cmd.set_current_dir(prj.root());
@@ -184,16 +165,7 @@ async fn cast_call_debug_trace_call_override_code_local_artifacts(prj: _, cmd: _
     prj.initialize_default_contracts();
 
     // Deploy counter contract, only to read its runtime bytecode back.
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     let runtime_code = cmd
         .cast_fuse()
@@ -242,17 +214,7 @@ async fn cast_call_debug_trace_call_local_artifacts_json_stdout(prj: _, cmd: _) 
 
     prj.initialize_default_contracts();
 
-    // Deploy counter contract.
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     cmd.cast_fuse();
     cmd.set_current_dir(prj.root());

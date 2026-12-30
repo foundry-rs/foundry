@@ -138,22 +138,7 @@ to                   0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 
 #[casttest]
 fn send_eip7702_auth_disclosure_declined(cmd: _) {
-    cmd.args([
-        "send",
-        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-        "--auth",
-        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--chain",
-        "31337",
-        "--rpc-url",
-        "http://127.0.0.1:1",
-    ])
-    .stdin("n\n")
-    .assert_success()
-    .stdout_eq(str![""])
-    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
+    assert_eip7702_auth_declined(&mut cmd, "send");
 }
 
 #[casttest]
@@ -804,17 +789,7 @@ async fn cast_send_with_data(prj: _, cmd: _) {
 
     prj.initialize_default_contracts();
 
-    // Deploy counter contract
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     // setNumber(111) encoded: selector 0x3fb5c1cb + uint256(111)
     let calldata = "0x3fb5c1cb000000000000000000000000000000000000000000000000000000000000006f";
@@ -834,12 +809,7 @@ async fn cast_send_with_data(prj: _, cmd: _) {
         .assert_success();
 
     // Verify via trace that setNumber(111) was called
-    let tx_hash = api
-        .transaction_by_block_number_and_index(BlockNumberOrTag::Latest, Index::from(0))
-        .await
-        .unwrap()
-        .unwrap()
-        .tx_hash();
+    let tx_hash = latest_tx_hash(&api).await;
 
     cmd.cast_fuse()
         .args([

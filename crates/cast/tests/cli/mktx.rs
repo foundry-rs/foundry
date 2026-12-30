@@ -29,22 +29,7 @@ fn mktx(cmd: _) {
 
 #[casttest]
 fn mktx_eip7702_auth_disclosure_declined(cmd: _) {
-    cmd.args([
-        "mktx",
-        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-        "--auth",
-        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--chain",
-        "31337",
-        "--rpc-url",
-        "http://127.0.0.1:1",
-    ])
-    .stdin("n\n")
-    .assert_success()
-    .stdout_eq(str![""])
-    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
+    assert_eip7702_auth_declined(&mut cmd, "mktx");
 }
 
 #[casttest]

@@ -1,5 +1,6 @@
 //! CLI tests for shared Tempo transaction options.
 
+use super::configurable_account::json_data;
 use alloy_consensus::Transaction;
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{AnyNetwork, ReceiptResponse, TransactionBuilder};
@@ -41,12 +42,6 @@ use tempo_primitives::{
         PrimitiveSignature, configurable_account_digest,
     },
 };
-
-fn json_success_data(output: &str) -> serde_json::Value {
-    let envelope: serde_json::Value = parse_json(output.trim()).expect("command emits JSON");
-    assert_eq!(envelope["success"], true, "unexpected JSON envelope: {envelope}");
-    envelope["data"].clone()
-}
 
 #[casttest]
 fn tempo_state_changing_help_includes_expires(cmd: _) {
@@ -100,7 +95,7 @@ async fn receive_policy_receipt_json_and_claim_flow(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    let warning_preview = json_success_data(&warning_preview);
+    let warning_preview = json_data(&warning_preview);
     let warning = warning_preview["warning"].as_str().expect("warning should be present");
     assert!(warning.contains("originator recovery is enabled"), "{warning}");
     assert!(warning.contains("system/precompile sender"), "{warning}");
@@ -122,7 +117,7 @@ async fn receive_policy_receipt_json_and_claim_flow(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    let safe_preview = json_success_data(&safe_preview);
+    let safe_preview = json_data(&safe_preview);
     assert_eq!(safe_preview["action"], "set_receive_policy");
     assert_eq!(safe_preview["recovery_mode"], "authority");
     assert!(safe_preview["calldata"].as_str().is_some_and(|s| s.starts_with("0x")));
@@ -158,7 +153,7 @@ async fn receive_policy_receipt_json_and_claim_flow(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    let validate = json_success_data(&validate);
+    let validate = json_data(&validate);
     assert_eq!(validate["authorized"], false);
     assert_eq!(validate["blocked_reason"], "receive_policy");
     assert_eq!(validate["delivery_state"], "held");
@@ -203,7 +198,7 @@ async fn receive_policy_receipt_json_and_claim_flow(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    let decoded_output = json_success_data(&decoded_output);
+    let decoded_output = json_data(&decoded_output);
     assert_eq!(decoded_output["receipt"], receipt_arg);
     assert_eq!(decoded_output["token"], path_usd);
     assert_eq!(decoded_output["recovery_mode"], "authority");
@@ -229,7 +224,7 @@ async fn receive_policy_receipt_json_and_claim_flow(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    let balance_output = json_success_data(&balance_output);
+    let balance_output = json_data(&balance_output);
     assert_eq!(balance_output["held_balance"], amount.to_string());
     assert_eq!(balance_output["delivery_state"], "held");
 
@@ -254,7 +249,7 @@ async fn receive_policy_receipt_json_and_claim_flow(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    let claimed_balance_output = json_success_data(&claimed_balance_output);
+    let claimed_balance_output = json_data(&claimed_balance_output);
     assert_eq!(claimed_balance_output["held_balance"], "0");
     assert_eq!(claimed_balance_output["delivery_state"], "not_held");
 }
@@ -363,7 +358,7 @@ async fn tip403_policy_lifecycle(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    let info = json_success_data(&info);
+    let info = json_data(&info);
     assert_eq!(info["exists"], true);
     assert_eq!(info["policy_type"], "whitelist");
     assert_eq!(info["admin"], admin.to_string());
@@ -375,7 +370,7 @@ async fn tip403_policy_lifecycle(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&before)["authorized"], false);
+    assert_eq!(json_data(&before)["authorized"], false);
 
     cmd.cast_fuse()
         .args([
@@ -397,7 +392,7 @@ async fn tip403_policy_lifecycle(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&after)["authorized"], true);
+    assert_eq!(json_data(&after)["authorized"], true);
 
     // Built-in policies are labeled.
     let allow_all = cmd
@@ -406,7 +401,7 @@ async fn tip403_policy_lifecycle(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&allow_all)["builtin"], "allow-all");
+    assert_eq!(json_data(&allow_all)["builtin"], "allow-all");
 }
 
 #[casttest]
@@ -471,7 +466,7 @@ async fn tip403_blacklist_semantics(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&before)["authorized"], true);
+    assert_eq!(json_data(&before)["authorized"], true);
 
     cmd.cast_fuse()
         .args([
@@ -492,7 +487,7 @@ async fn tip403_blacklist_semantics(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&blocked)["authorized"], false);
+    assert_eq!(json_data(&blocked)["authorized"], false);
 
     cmd.cast_fuse()
         .args([
@@ -513,7 +508,7 @@ async fn tip403_blacklist_semantics(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&restored)["authorized"], true);
+    assert_eq!(json_data(&restored)["authorized"], true);
 }
 
 #[casttest]
@@ -549,7 +544,7 @@ async fn tip403_create_with_members(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&check)["authorized"], true);
+    assert_eq!(json_data(&check)["authorized"], true);
 }
 
 #[casttest]
@@ -582,7 +577,7 @@ async fn tip403_works_pre_t6(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&info)["policy_type"], "whitelist");
+    assert_eq!(json_data(&info)["policy_type"], "whitelist");
 
     cmd.cast_fuse()
         .args([
@@ -603,7 +598,7 @@ async fn tip403_works_pre_t6(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&check)["authorized"], true);
+    assert_eq!(json_data(&check)["authorized"], true);
 }
 
 #[casttest]
@@ -622,7 +617,7 @@ async fn storage_credits_reads_and_writes(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&balance)["balance"], 0);
+    assert_eq!(json_data(&balance)["balance"], 0);
 
     let mode = cmd
         .cast_fuse()
@@ -630,7 +625,7 @@ async fn storage_credits_reads_and_writes(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&mode)["mode"], "refund");
+    assert_eq!(json_data(&mode)["mode"], "refund");
 
     let budget = cmd
         .cast_fuse()
@@ -638,7 +633,7 @@ async fn storage_credits_reads_and_writes(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&budget)["budget"], 0);
+    assert_eq!(json_data(&budget)["budget"], 0);
 
     // set-mode / set-budget send valid transactions that the precompile accepts.
     cmd.cast_fuse()
@@ -656,7 +651,7 @@ async fn storage_credits_reads_and_writes(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&mode)["mode"], "refund");
+    assert_eq!(json_data(&mode)["mode"], "refund");
 
     let budget = cmd
         .cast_fuse()
@@ -664,7 +659,7 @@ async fn storage_credits_reads_and_writes(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    assert_eq!(json_success_data(&budget)["budget"], 0);
+    assert_eq!(json_data(&budget)["budget"], 0);
 }
 
 #[casttest]

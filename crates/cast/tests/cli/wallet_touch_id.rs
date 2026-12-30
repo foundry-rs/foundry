@@ -18,6 +18,32 @@ fn import_test_account(cmd: &mut TestCommand, keystore_dir: &Path, password: &st
     .assert_success();
 }
 
+fn assert_password_unchanged(cmd: &mut TestCommand, keystore_dir: &Path) {
+    cmd.cast_fuse()
+        .args([
+            "wallet",
+            "decrypt-keystore",
+            "testAccount",
+            "--keystore-dir",
+            keystore_dir.to_str().unwrap(),
+            "--unsafe-password",
+            "old_password",
+        ])
+        .assert_success();
+
+    cmd.cast_fuse()
+        .args([
+            "wallet",
+            "decrypt-keystore",
+            "testAccount",
+            "--keystore-dir",
+            keystore_dir.to_str().unwrap(),
+            "--unsafe-password",
+            "new_password",
+        ])
+        .assert_failure();
+}
+
 #[cfg(all(target_os = "macos", feature = "touch-id"))]
 #[casttest]
 fn wallet_new_help_describes_touch_id_fallback(cmd: _) {
@@ -551,29 +577,7 @@ Error: unsupported Touch ID sidecar version 2; re-enroll this keystore to regene
     assert!(sidecar.exists());
     assert_eq!(fs::read_to_string(&sidecar).unwrap(), sidecar_content);
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "old_password",
-        ])
-        .assert_success();
-
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "new_password",
-        ])
-        .assert_failure();
+    assert_password_unchanged(&mut cmd, &keystore_dir);
 }
 
 #[casttest]
@@ -607,29 +611,7 @@ fn wallet_change_password_refuses_unknown_touch_id_sidecar(prj: _, cmd: _) {
     assert_eq!(fs::read(&keystore_path).unwrap(), original_keystore_bytes);
     assert_eq!(fs::read(&sidecar_path).unwrap(), original_sidecar_bytes);
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "old_password",
-        ])
-        .assert_success();
-
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "decrypt-keystore",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "new_password",
-        ])
-        .assert_failure();
+    assert_password_unchanged(&mut cmd, &keystore_dir);
 }
 
 #[cfg(not(all(target_os = "macos", feature = "touch-id")))]

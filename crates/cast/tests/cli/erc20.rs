@@ -252,13 +252,8 @@ async fn erc20_metadata_success(prj: _, cmd: _) {
     assert_eq!(output.trim(), "18");
 
     // Test totalSupply
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "total-supply", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let total_supply: U256 = output.split_whitespace().next().unwrap().parse().unwrap();
+    let total_supply =
+        get_u256_from_cmd(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
     assert_eq!(total_supply, U256::from(1_000_000_000_000_000_000_000u128));
 }
 
@@ -294,13 +289,8 @@ async fn erc20_mint_success(prj: _, cmd: _) {
     assert_eq!(addr2_balance_after, mint_amount);
 
     // Verify totalSupply increased
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "total-supply", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let total_supply: U256 = output.split_whitespace().next().unwrap().parse().unwrap();
+    let total_supply =
+        get_u256_from_cmd(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
     assert_eq!(total_supply, initial_supply + mint_amount);
 }
 
@@ -335,13 +325,8 @@ async fn erc20_burn_success(prj: _, cmd: _) {
     assert_eq!(addr1_balance_after, addr1_balance_before - burn_amount);
 
     // Verify totalSupply decreased
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "total-supply", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let total_supply: U256 = output.split_whitespace().next().unwrap().parse().unwrap();
+    let total_supply =
+        get_u256_from_cmd(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
     assert_eq!(total_supply, initial_supply - burn_amount);
 }
 
