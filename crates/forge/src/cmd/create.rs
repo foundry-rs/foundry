@@ -185,15 +185,16 @@ impl CreateArgs {
         let config = self.load_config_no_warnings()?;
         // Every Tempo node serves the fee manager, so a configured Tempo network fails here on any
         // other node instead of after broadcasting a transaction whose receipt it cannot decode.
-        if network.is_tempo() && !config.eth_rpc_curl {
+        // A known Tempo chain ID needs no probe.
+        if network.is_tempo() && !chain.is_tempo() && !config.eth_rpc_curl {
             let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
-            if stored_user_fee_token(&provider, Address::ZERO).await.is_err() {
-                eyre::bail!(
+            stored_user_fee_token(&provider, Address::ZERO).await.wrap_err_with(|| {
+                format!(
                     "configured network `tempo`, but the RPC (chain {}) is not a Tempo node; drop \
                      `network` or point at a Tempo RPC",
                     chain.id()
-                );
-            }
+                )
+            })?;
         }
         let is_tempo = tempo_access_key.is_some()
             || network.is_tempo()

@@ -1166,6 +1166,10 @@ async fn create_rejects_configured_tempo_network_on_non_tempo_rpc(prj: _, cmd: _
         .stderr_eq(str![[r#"
 Error: configured network `tempo`, but the RPC (chain 31337) is not a Tempo node; drop `network` or point at a Tempo RPC
 
+Context:
+- Error #0: failed to decode Tempo fee token lookup
+- Error #1: ABI decoding failed: buffer overrun while deserializing
+
 "#]]);
     let nonce = handle.http_provider().get_transaction_count(wallet.address()).await.unwrap();
     assert_eq!(nonce, 0);
