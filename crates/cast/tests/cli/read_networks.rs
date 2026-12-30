@@ -318,5 +318,5 @@ network_read_tests! {
     flaky_read_monad => ("monad", "https://rpc.monad.xyz", 143),
 
     // Produces long runs of empty blocks, which is what the block scan is sized for.
-    flaky_read_tempo => ("tempo", "https://rpc.mpp.tempo.xyz", 4217),
+    flaky_read_tempo => ("tempo", "https://rpc.tempo.xyz", 4217),
 }

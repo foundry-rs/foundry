@@ -21,6 +21,7 @@ use alloy_transport::{
 use alloy_transport_ipc::IpcConnect;
 use alloy_transport_ws::WsConnect;
 use eyre::Chain;
+use mpp::client::HttpError as MppHttpError;
 use regex::{Captures, Regex};
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{
@@ -38,12 +39,6 @@ use tokio::{
 };
 use tower::Service;
 use url::Url;
-
-/// Known MPP-enabled RPC host suffixes.
-///
-/// Endpoints matching these patterns always use the MPP WebSocket transport,
-/// regardless of whether local MPP keys have been discovered.
-const KNOWN_MPP_HOSTS: &[&str] = &[".mpp.tempo.xyz", ".mpp.moderato.tempo.xyz"];
 
 static HTTP_URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"']+"#).expect("valid URL regex"));
@@ -377,7 +372,7 @@ impl RuntimeTransport {
             .transpose()
             .map_err(|e| RuntimeTransportError::InvalidJwt(e.to_string()))?;
 
-        let service = if is_known_mpp_endpoint(&self.url) {
+        let service = if mpp_rpc_alias(&self.url).is_some() {
             let mut ws = lazy_mpp_ws_connect(&self.url, !self.no_mpp);
             if let Some(auth) = auth {
                 ws = ws.with_auth(auth);
@@ -443,7 +438,7 @@ impl RuntimeTransport {
                 InnerTransport::Http(mut http) => http
                     .call(req)
                     .await
-                    .map_err(|error| redact_http_transport_error(error, &this.url)),
+                    .map_err(|error| format_http_transport_error(error, &this.url)),
                 InnerTransport::Ws(mut ws) => ws.call(req).await,
                 InnerTransport::Ipc(mut ipc) => ipc.call(req).await,
             }
@@ -456,12 +451,31 @@ impl RuntimeTransport {
     }
 }
 
-/// Returns `true` if `url` points to a known MPP-enabled RPC service.
-fn is_known_mpp_endpoint(url: &Url) -> bool {
-    url.host_str().is_some_and(|host| KNOWN_MPP_HOSTS.iter().any(|suffix| host.ends_with(suffix)))
+/// Returns the network alias for a known Tempo payment endpoint.
+fn mpp_rpc_alias(url: &Url) -> Option<&'static str> {
+    let host = url.host_str()?;
+    if host.ends_with(".mpp.tempo.xyz") {
+        Some("tempo")
+    } else if host.ends_with(".mpp.moderato.tempo.xyz") {
+        Some("moderato")
+    } else {
+        None
+    }
 }
 
-fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> TransportError {
+fn append_public_rpc_hint(message: &mut String, endpoint: &Url) {
+    if let Some(url) = mpp_rpc_alias(endpoint).and_then(foundry_config::builtin_rpc_url) {
+        message.push_str("\n\nFor public RPC access, use --rpc-url ");
+        message.push_str(url);
+    }
+}
+
+fn format_http_transport_error(mut error: TransportError, endpoint: &Url) -> TransportError {
+    if let alloy_json_rpc::RpcError::Transport(TransportErrorKind::HttpError(http)) = &mut error
+        && matches!(http.status, 401 | 402)
+    {
+        append_public_rpc_hint(&mut http.body, endpoint);
+    }
     let alloy_json_rpc::RpcError::Transport(TransportErrorKind::Custom(source)) = &error else {
         return error;
     };
@@ -470,12 +484,20 @@ fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> Transpo
     let source: &(dyn StdError + 'static) = source.as_ref();
     // An error that shows its source in its own message, as mpp's payment errors do, would
     // otherwise repeat it.
-    let message = dedup_chain(source).join(": ");
+    let mut message = dedup_chain(source).join(": ");
     let transient = Chain::new(source).any(|source| {
         source.downcast_ref::<reqwest::Error>().is_some_and(|error| {
             error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
         })
     });
+    if Chain::new(source).any(|cause| {
+        matches!(
+            cause.downcast_ref::<MppHttpError>(),
+            Some(MppHttpError::Payment(_) | MppHttpError::NoSupportedChallenge(_))
+        )
+    }) {
+        append_public_rpc_hint(&mut message, endpoint);
+    }
     let message = HTTP_URL_RE.replace_all(&message, |captures: &Captures<'_>| {
         let candidate = &captures[0];
         let Ok(url) = Url::parse(candidate) else { return candidate.to_owned() };
@@ -672,6 +694,42 @@ mod tests {
     }
 
     #[test]
+    fn public_rpc_hint_only_for_tempo_payment_failures() {
+        for (host, status, expected) in [
+            (
+                "rpc.mpp.moderato.tempo.xyz",
+                401,
+                "denied\n\nFor public RPC access, use --rpc-url https://rpc.moderato.tempo.xyz",
+            ),
+            (
+                "rpc.mpp.tempo.xyz",
+                402,
+                "denied\n\nFor public RPC access, use --rpc-url https://rpc.tempo.xyz",
+            ),
+            ("rpc.mpp.tempo.xyz", 429, "denied"),
+            ("rpc.mpp.tempo.xyz.example.org", 402, "denied"),
+        ] {
+            let endpoint = Url::parse(&format!("https://{host}")).unwrap();
+            let error = TransportErrorKind::http_error(status, "denied".to_owned());
+            let error = format_http_transport_error(error, &endpoint);
+            let http = error.as_transport_err().unwrap().as_http_error().unwrap();
+            assert_eq!(http.status, status);
+            assert_eq!(http.body, expected);
+        }
+
+        let endpoint = Url::parse("https://rpc.mpp.tempo.xyz").unwrap();
+        let error = TransportErrorKind::custom(MppHttpError::NoSupportedChallenge("unpaid".into()));
+        let error = format_http_transport_error(error, &endpoint);
+        let TransportErrorKind::Custom(source) = error.as_transport_err().unwrap() else {
+            panic!("expected a custom error");
+        };
+        assert_eq!(
+            source.to_string(),
+            "unpaid\n\nFor public RPC access, use --rpc-url https://rpc.tempo.xyz"
+        );
+    }
+
+    #[test]
     fn http_transport_errors_preserve_provider_guidance() {
         let endpoint =
             Url::parse("https://user:password@example.com/private-api-key?token=secret").unwrap();
@@ -681,7 +739,7 @@ mod tests {
             ),
         });
 
-        let report = redact_http_transport_error(error, &endpoint).to_string();
+        let report = format_http_transport_error(error, &endpoint).to_string();
 
         assert!(report.contains("https://example.com/"));
         assert!(report.contains("cast tempo login --no-browser"));
@@ -726,12 +784,13 @@ mod tests {
         ));
         let endpoint = Url::parse("https://rpc.mpp.tempo.xyz").unwrap();
         assert_eq!(
-            redact_http_transport_error(error, &endpoint).to_string(),
+            format_http_transport_error(error, &endpoint).to_string(),
             "MPP HTTP request to https://rpc.mpp.tempo.xyz/ failed: payment failed: Invalid \
              configuration: RPC endpoint returned HTTP 402 Payment Required, but Foundry's Tempo \
              Accounts store has no access key that can pay it\n\nAuthorize an access key \
              with:\n  cast tempo login --chain-id 42431\n\nIn a headless environment, use:\n  \
-             cast tempo login --chain-id 42431 --no-browser"
+             cast tempo login --chain-id 42431 --no-browser\n\n\
+             For public RPC access, use --rpc-url https://rpc.tempo.xyz"
         );
     }
 
@@ -744,7 +803,7 @@ mod tests {
             "Authorize an access key with:\n  cast tempo login"
         ));
 
-        let error = redact_http_transport_error(error, &endpoint);
+        let error = format_http_transport_error(error, &endpoint);
         let report = error.to_string();
 
         assert!(report.contains("https://example.com/"));
@@ -763,7 +822,7 @@ mod tests {
             "request to https://USER:normalized@example.com:443/different%2Fpath?key=other failed",
         );
 
-        let report = redact_http_transport_error(error, &endpoint).to_string();
+        let report = format_http_transport_error(error, &endpoint).to_string();
 
         assert!(report.contains("https://example.com/"));
         assert!(!report.contains("normalized"));
