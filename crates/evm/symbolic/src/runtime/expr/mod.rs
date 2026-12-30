@@ -160,8 +160,9 @@ impl<'a> DigestNode<'a> {
 /// Evaluates hash-consed expressions once per model.
 ///
 /// Symbolic expressions form a DAG, so recursively evaluating both operands without caching can
-/// revisit the same node exponentially many times. Callers that mutate or change the model between
-/// evaluations must call [`Self::clear`] before reusing the cache.
+/// revisit the same node exponentially many times. A caller that changes or removes an assignment
+/// between evaluations must start over with a new evaluator. Adding assignments keeps the cache
+/// valid as long as the evaluated expressions only read variables that were already assigned.
 #[derive(Default)]
 pub(crate) struct ModelEvaluator<'e> {
     words: HashMap<&'e SymExpr, U256>,
@@ -171,11 +172,6 @@ pub(crate) struct ModelEvaluator<'e> {
 impl<'e> ModelEvaluator<'e> {
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.words.clear();
-        self.bools.clear();
     }
 
     pub(crate) fn eval_word<M: SymbolicModelLookup + ?Sized>(
@@ -301,6 +297,22 @@ impl<'e> ModelEvaluator<'e> {
                 op.eval(self.eval_word(model, left)?, self.eval_word(model, right)?)
             }
         })
+    }
+
+    /// Evaluates `expr` when `model` assigns every variable that its evaluation can read.
+    pub(crate) fn eval_word_if_complete<M: SymbolicModelLookup + ?Sized>(
+        &mut self,
+        model: &M,
+        expr: &'e SymExpr,
+    ) -> Result<Option<U256>, SymbolicError> {
+        if let Some(value) = expr.as_const() {
+            return Ok(Some(value));
+        }
+        if expr.eval_vars().iter().all(|&var| model.contains_name(var)) {
+            self.eval_word(model, expr).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 

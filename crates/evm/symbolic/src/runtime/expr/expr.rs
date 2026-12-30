@@ -474,6 +474,9 @@ pub(in crate::runtime) struct SymExprMemo {
     unsigned_bits: OnceLock<u16>,
     /// Structural facts about the node and the nodes it reaches.
     facts: ExprFacts,
+    /// The variables [`SymExpr::collect_eval_vars`] adds, set on first use. Witness searches check
+    /// the same operands against many partial models.
+    eval_vars: OnceLock<Box<[Symbol]>>,
 }
 
 impl SymExprMemo {
@@ -1680,16 +1683,7 @@ impl SymExpr {
         &self,
         model: &M,
     ) -> Result<Option<U256>, SymbolicError> {
-        if let Some(value) = self.as_const() {
-            return Ok(Some(value));
-        }
-        let mut vars = SymbolicVars::default();
-        self.collect_eval_vars(&mut vars);
-        if vars.iter().copied().all(|var| model.contains_name(var)) {
-            self.eval_model(model).map(Some)
-        } else {
-            Ok(None)
-        }
+        ModelEvaluator::new().eval_word_if_complete(model, self)
     }
 
     /// Evaluates `self` under `model` and records the concrete preimage of every Keccak node it
@@ -1882,7 +1876,17 @@ impl SymExpr {
     }
 
     pub(crate) fn collect_eval_vars(&self, vars: &mut SymbolicVars) {
-        collect_unique_eval_vars(std::iter::once(self), std::iter::empty(), vars);
+        vars.extend(self.eval_vars().iter().copied());
+    }
+
+    /// Returns the variables that evaluating this expression reads, in the order of
+    /// [`visit_unique`].
+    pub(in crate::runtime::expr) fn eval_vars(&self) -> &[Symbol] {
+        self.kind.memo().eval_vars.get_or_init(|| {
+            let mut vars = SymbolicVars::default();
+            collect_unique_eval_vars(std::iter::once(self), std::iter::empty(), &mut vars);
+            vars.into_iter().collect()
+        })
     }
 
     /// Returns whether evaluating this expression depends on any symbolic variable.
