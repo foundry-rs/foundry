@@ -934,14 +934,12 @@ pub(super) fn with_private_key_signer<R>(
 }
 
 fn derive_key_str(mnemonic: &str, path: &str, index: u32, language: &str) -> Result {
-    let private_key = derive_private_key_with_language(mnemonic, path, index, language)
-        .map_err(|e| fmt_err!("{e}"))?;
+    let private_key = derive_private_key_with_language(mnemonic, path, index, language)?;
     Ok(private_key.abi_encode())
 }
 
 fn derive_key<W: Wordlist>(mnemonic: &str, path: &str, index: u32) -> Result {
-    let private_key =
-        derive_private_key::<W>(mnemonic, path, index).map_err(|e| fmt_err!("{e}"))?;
+    let private_key = derive_private_key::<W>(mnemonic, path, index)?;
     Ok(private_key.abi_encode())
 }
 
@@ -971,12 +969,11 @@ fn derive_wallets<W: Wordlist>(
     path: &str,
     count: u32,
 ) -> Result<Vec<PrivateKeySigner>> {
-    foundry_common::wallet::validate_bip32_path(path).map_err(|e| fmt_err!("{e}"))?;
+    foundry_common::wallet::validate_bip32_path(path)?;
 
     let mut wallets = Vec::with_capacity(count as usize);
     for idx in 0..count {
-        let full_path = foundry_common::wallet::derive_key_path_checked(path, idx)
-            .map_err(|e| fmt_err!("{e}"))?;
+        let full_path = foundry_common::wallet::derive_key_path_checked(path, idx)?;
         let wallet =
             MnemonicBuilder::<W>::default().phrase(mnemonic).derivation_path(full_path)?.build()?;
         wallets.push(wallet);
