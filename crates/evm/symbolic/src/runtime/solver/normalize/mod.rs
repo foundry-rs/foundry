@@ -306,7 +306,7 @@ fn write_bool_structural_key(out: &mut String, expr: &SymBoolExpr) {
             }
         }
         SymBoolExprKind::Cmp(op, left, right) => {
-            let _ = write!(out, "3:{}:", cmp_op_key(*op));
+            let _ = write!(out, "3:{}:", *op as u8);
             write_expr_structural_key(out, left);
             out.push(':');
             write_expr_structural_key(out, right);
@@ -339,13 +339,13 @@ fn write_expr_structural_key(out: &mut String, expr: &SymExpr) {
             write_expr_structural_key(out, value);
         }
         SymExprKind::BinOp(op, left, right) => {
-            let _ = write!(out, "6:{}:", expr_binop_key(*op));
+            let _ = write!(out, "6:{}:", *op as u8);
             write_expr_structural_key(out, left);
             out.push(':');
             write_expr_structural_key(out, right);
         }
         SymExprKind::TernOp(op, left, right, modulus) => {
-            let _ = write!(out, "7:{}:", expr_ternop_key(*op));
+            let _ = write!(out, "7:{}:", *op as u8);
             write_expr_structural_key(out, left);
             out.push(':');
             write_expr_structural_key(out, right);
@@ -368,45 +368,6 @@ fn write_exprs_structural_key(out: &mut String, exprs: &[SymExpr]) {
     for expr in exprs {
         write_expr_structural_key(out, expr);
         out.push(';');
-    }
-}
-
-const fn cmp_op_key(op: SymCmpOp) -> u8 {
-    match op {
-        SymCmpOp::Eq => 0,
-        SymCmpOp::Ult => 1,
-        SymCmpOp::Ugt => 2,
-        SymCmpOp::Ule => 3,
-        SymCmpOp::Uge => 4,
-        SymCmpOp::Slt => 5,
-        SymCmpOp::Sgt => 6,
-    }
-}
-
-const fn expr_binop_key(op: SymBinOp) -> u8 {
-    match op {
-        SymBinOp::Add => 0,
-        SymBinOp::Sub => 1,
-        SymBinOp::Mul => 2,
-        SymBinOp::UDiv => 3,
-        SymBinOp::URem => 4,
-        SymBinOp::SDiv => 5,
-        SymBinOp::SRem => 6,
-        SymBinOp::And => 7,
-        SymBinOp::Or => 8,
-        SymBinOp::Xor => 9,
-        SymBinOp::Shl => 10,
-        SymBinOp::Shr => 11,
-        SymBinOp::Sar => 12,
-        SymBinOp::MulHigh => 13,
-    }
-}
-
-const fn expr_ternop_key(op: SymTernOp) -> u8 {
-    match op {
-        SymTernOp::AddMod => 0,
-        SymTernOp::MulMod => 1,
-        SymTernOp::MulDiv => 2,
     }
 }
 
