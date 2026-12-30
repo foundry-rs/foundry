@@ -814,21 +814,8 @@ pub(crate) fn write_bundle(
         }
         let (source_map_key, bytecode_key) =
             if program.init { ("srcmap", "bin") } else { ("srcmap-runtime", "bin-runtime") };
-        let source_map = program
-            .source_map
-            .iter()
-            .map(|element| {
-                format!(
-                    "{}:{}:{}:{}:{}",
-                    element.offset(),
-                    element.length(),
-                    element.index_i32(),
-                    element.jump().to_str(),
-                    element.modifier_depth()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(";");
+        let source_map =
+            program.source_map.iter().map(ToString::to_string).collect::<Vec<_>>().join(";");
         contract.fields.insert(source_map_key.to_string(), source_map.into());
         contract.fields.insert(bytecode_key.to_string(), hex::encode(program.code).into());
         if let Some(layout) = &program.storage_layout {
