@@ -574,6 +574,11 @@ impl<T> ReadyTransactions<T> {
         self.ready_tx.read().get(hash).cloned()
     }
 
+    /// Returns whether any ready transaction matches `f` without copying or ranking the pool.
+    pub(super) fn any(&self, mut f: impl FnMut(&PoolTransaction<T>) -> bool) -> bool {
+        self.ready_tx.read().values().any(|tx| f(&tx.transaction.transaction))
+    }
+
     /// Returns the ready transactions that `f` selects, without ranking them.
     pub fn select(
         &self,
