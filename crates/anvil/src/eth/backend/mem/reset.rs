@@ -169,6 +169,7 @@ impl<N: Network> Backend<N> {
             #[cfg(test)]
             rollback_unwind_hook: Default::default(),
             disable_pool_balance_checks,
+            tempo_startup_funding: OnceLock::new(),
             startup_fork_cache_user,
         };
 
@@ -197,7 +198,7 @@ impl<N: Network> Backend<N> {
 
         if self.fork.read().is_some() {
             let parent_env = self.evm_env.read().clone();
-            return self
+            let funding = self
                 .apply_fork_genesis(
                     Arc::clone(&self.db),
                     self.startup_fork_cache_user.cache_lease.clone(),
@@ -207,7 +208,11 @@ impl<N: Network> Backend<N> {
                     // A transaction-hash fork funds fee tokens after replaying its block prefix.
                     self.get_fork().is_some_and(|fork| fork.transaction_hash().is_none()),
                 )
-                .await;
+                .await?;
+            if let Some(funding) = funding {
+                let _ = self.tempo_startup_funding.set(funding);
+            }
+            return Ok(());
         }
 
         let mut db = self.db.write().await;
@@ -243,7 +248,7 @@ impl<N: Network> Backend<N> {
             let timestamp = self.genesis.timestamp;
             let hardfork = self.tempo_hardfork();
             let mut db = self.db.write().await;
-            crate::eth::backend::tempo::initialize_tempo_precompiles(
+            let funding = crate::eth::backend::tempo::initialize_tempo_precompiles_funding(
                 &mut **db,
                 &tempo_genesis_env(chain_id, timestamp, hardfork),
                 &self.genesis,
@@ -253,6 +258,7 @@ impl<N: Network> Backend<N> {
                 tracing::error!(target: "backend", "failed to initialize Tempo precompiles: {e}");
                 DatabaseError::AnyRequest(Arc::new(eyre::eyre!("{e}")))
             })?;
+            let _ = self.tempo_startup_funding.set(funding);
             trace!(target: "backend", "initialized Tempo precompiles and fee tokens for {} accounts", self.genesis.accounts.len());
         }
 
@@ -279,7 +285,7 @@ impl<N: Network> Backend<N> {
         parent_hash: B256,
         hardfork: FoundryHardfork,
         fund_fee_tokens: bool,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<Option<crate::eth::backend::tempo::TempoFunding>, DatabaseError> {
         let user = StagedForkDbUser { db: Some(db), cache_lease };
         #[cfg(feature = "base")]
         let denim =
@@ -360,15 +366,19 @@ impl<N: Network> Backend<N> {
             .map_err(tempo_db_err)?;
         }
         // Tempo pays fees in TIP-20 tokens, so dev accounts also need fee tokens to transact.
-        if is_tempo && fund_fee_tokens {
-            crate::eth::backend::tempo::fund_fork_test_accounts(
-                &mut **db_guard,
-                parent_env,
-                &self.genesis,
-                hardfork,
+        let funding = if is_tempo && fund_fee_tokens {
+            Some(
+                crate::eth::backend::tempo::fund_fork_test_accounts_funding(
+                    &mut **db_guard,
+                    parent_env,
+                    &self.genesis,
+                    hardfork,
+                )
+                .map_err(tempo_db_err)?,
             )
-            .map_err(tempo_db_err)?;
-        }
+        } else {
+            None
+        };
         // A fork taken before the remote chain activated Denim has no BaseTime deployment, but
         // Denim blocks mined locally still send the BaseTime deposit. Existing deployments and
         // their admin are preserved.
@@ -385,7 +395,8 @@ impl<N: Network> Backend<N> {
         #[cfg(not(feature = "base"))]
         let _ = parent_hash;
         drop(db_guard);
-        self.apply_funded_accounts(user.db()).await
+        self.apply_funded_accounts(user.db()).await?;
+        Ok(funding)
     }
 
     /// Applies explicit `--fund` balances while preserving account metadata inherited from a fork.

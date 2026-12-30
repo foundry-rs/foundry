@@ -152,7 +152,17 @@ pub fn initialize_tempo_precompiles(
     genesis: &GenesisConfig,
     hardfork: FoundryHardfork,
 ) -> Result<(), BlockchainError> {
-    let initialized = with_tempo_storage(db, env, hardfork, || {
+    initialize_tempo_precompiles_funding(db, env, genesis, hardfork).map(drop)
+}
+
+/// Like [`initialize_tempo_precompiles`], and returns what it funded.
+pub(crate) fn initialize_tempo_precompiles_funding(
+    db: &mut dyn Db,
+    env: &EvmEnv,
+    genesis: &GenesisConfig,
+    hardfork: FoundryHardfork,
+) -> Result<TempoFunding, BlockchainError> {
+    let (initialized, funding) = with_tempo_storage(db, env, hardfork, || {
         initialize_tempo_genesis(genesis, hardfork)
             .map_err(|err| BlockchainError::Message(format!("failed to initialize Tempo: {err}")))
     })?;
@@ -164,7 +174,7 @@ pub fn initialize_tempo_precompiles(
     for address in addresses {
         db.set_nonce(address, 1)?;
     }
-    Ok(())
+    Ok(funding)
 }
 
 /// Loads the state [`fund_fork_test_accounts`] reads for `account`, so a fork database can fetch
@@ -200,12 +210,24 @@ pub fn fund_fork_test_accounts(
     genesis: &GenesisConfig,
     hardfork: FoundryHardfork,
 ) -> Result<(), BlockchainError> {
+    fund_fork_test_accounts_funding(db, env, genesis, hardfork).map(drop)
+}
+
+/// Like [`fund_fork_test_accounts`], and returns what it funded.
+pub(crate) fn fund_fork_test_accounts_funding(
+    db: &mut dyn Db,
+    env: &EvmEnv,
+    genesis: &GenesisConfig,
+    hardfork: FoundryHardfork,
+) -> Result<TempoFunding, BlockchainError> {
     with_tempo_storage(db, env, hardfork, || {
-        (|| -> Result<(), TempoPrecompileError> {
+        (|| -> Result<TempoFunding, TempoPrecompileError> {
+            let mut funding = TempoFunding::default();
             let factory = TIP20Factory::new();
             let fallback_tokens = TempoHardfork::from(hardfork).fallback_fee_tokens();
             for &account in &genesis.accounts {
                 let mut fee_token = TipFeeManager::new().user_tokens[account].read()?;
+                funding.accounts.push(((!fee_token.is_zero()).then_some(fee_token), Vec::new()));
                 if fee_token.is_zero() {
                     let mut richest = U256::ZERO;
                     // An undeployed token reads as a zero balance and is skipped below.
@@ -230,8 +252,11 @@ pub fn fund_fork_test_accounts(
                     continue;
                 }
                 mint_without_issuer(&mut token, account, amount)?;
+                if let Some((_, minted)) = funding.accounts.last_mut() {
+                    minted.push((fee_token, amount));
+                }
             }
-            Ok(())
+            Ok(funding)
         })()
         .map_err(|err| {
             BlockchainError::Message(format!("failed to fund Tempo fork accounts: {err}"))
@@ -294,7 +319,7 @@ fn mint_without_issuer(
 fn initialize_tempo_genesis(
     genesis: &GenesisConfig,
     hardfork: FoundryHardfork,
-) -> Result<bool, TempoPrecompileError> {
+) -> Result<(bool, TempoFunding), TempoPrecompileError> {
     let initialized = initialize_tempo_genesis_inner(ADMIN, SENDER, hardfork.into())?;
     // Unlike the token admin, the factory owner needs a key: only it can create zones. The first
     // test account also administers Tempo's localnet genesis.
@@ -309,18 +334,31 @@ fn initialize_tempo_genesis(
         }
     }
 
-    let mint = |accounts: &[Address]| -> Result<(), TempoPrecompileError> {
+    let mut funding = TempoFunding {
+        symbols: Vec::new(),
+        accounts: vec![Default::default(); genesis.accounts.len()],
+    };
+    let mint = |accounts: &[Address], mut record: Option<&mut TempoFunding>| {
         for &address in &tokens {
             let mut token = TIP20Token::from_address(address)?;
-            for &account in accounts {
+            if let Some(funding) = record.as_deref_mut()
+                // Symbols only label the banner, so an unreadable one is left out.
+                && let Ok(symbol) = token.symbol()
+            {
+                funding.symbols.push((address, symbol));
+            }
+            for (idx, &account) in accounts.iter().enumerate() {
                 if !genesis.allocates_storage(address, token.balances[account].slot()) {
                     mint_without_issuer(&mut token, account, TEST_ACCOUNT_FEE_TOKEN_BALANCE)?;
+                    if let Some(funding) = record.as_deref_mut() {
+                        funding.accounts[idx].1.push((address, TEST_ACCOUNT_FEE_TOKEN_BALANCE));
+                    }
                 }
             }
         }
-        Ok(())
+        Ok::<_, TempoPrecompileError>(())
     };
-    mint(&genesis.accounts)?;
+    mint(&genesis.accounts, Some(&mut funding))?;
 
     // Each test account authorizes its own secp256k1 key, which Tempo rejects from T16.
     let mut keychain = AccountKeychain::new();
@@ -362,10 +400,11 @@ fn initialize_tempo_genesis(
         let token = defaults.get(i).copied().filter(|token| tokens.contains(token));
         let token = token.unwrap_or(PATH_USD_ADDRESS);
         fee_manager.set_user_token(account, IFeeManager::setUserTokenCall { token })?;
+        funding.accounts[i].0 = Some(token);
     }
 
     // Fund both directions of each FeeAMM pair for fee swaps.
-    mint(&[TIP_FEE_MANAGER_ADDRESS])?;
+    mint(&[TIP_FEE_MANAGER_ADDRESS], None)?;
     let liquidity_amount = U256::from(10u64.pow(10));
     for &user_token in &tokens {
         for &validator_token in &tokens {
@@ -384,8 +423,21 @@ fn initialize_tempo_genesis(
         }
     }
 
-    Ok(initialized)
+    Ok((initialized, funding))
 }
+
+/// What Tempo initialization did for each dev account: the fee token preference it stored, if
+/// any, and the TIP-20 amounts it minted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TempoFunding {
+    /// Symbols of the funded tokens, when they were read from local state.
+    pub symbols: Vec<(Address, String)>,
+    /// Per dev account, in order: its stored fee token preference and the amounts minted to it.
+    pub accounts: Vec<(Option<Address>, TempoMinted)>,
+}
+
+/// TIP-20 tokens and the amounts minted of each.
+pub(crate) type TempoMinted = Vec<(Address, U256)>;
 
 /// Returns the name of a native precompile active at `hardfork`, using Tempo's execution lookup.
 pub(crate) fn native_precompile_name(address: Address, hardfork: TempoHardfork) -> Option<String> {

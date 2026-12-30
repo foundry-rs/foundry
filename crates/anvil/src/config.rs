@@ -12,6 +12,7 @@ use crate::{
             },
             genesis::GenesisConfig,
             mem::fork_db::ForkedDatabase,
+            tempo::TempoFunding,
             tempo_consensus::TempoConsensus,
             time::{ClockSource, SystemClock},
         },
@@ -63,6 +64,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tempo_contracts::precompiles::DECIMALS as TIP20_DECIMALS;
 use tempo_hardfork::{
     TempoHardfork,
     constants::gas::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
@@ -391,7 +393,7 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    fn as_string(&self, fork: Option<&ClientFork>) -> String {
+    fn as_string(&self, fork: Option<&ClientFork>, tempo: Option<&TempoFunding>) -> String {
         let mut s: String = String::new();
         let _ = write!(s, "\n{}", BANNER.green());
         let _ = write!(s, "\n    {VERSION_MESSAGE}");
@@ -405,9 +407,13 @@ Available Accounts
 ==================
 "#
         );
-        let balance = alloy_primitives::utils::format_ether(self.genesis_balance);
-        for (idx, wallet) in self.genesis_accounts.iter().enumerate() {
-            write!(s, "\n({idx}) {} ({balance} ETH)", wallet.address()).unwrap();
+        if self.networks.is_tempo() {
+            write_tempo_accounts(&mut s, &self.genesis_accounts, tempo);
+        } else {
+            let balance = alloy_primitives::utils::format_ether(self.genesis_balance);
+            for (idx, wallet) in self.genesis_accounts.iter().enumerate() {
+                write!(s, "\n({idx}) {} ({balance} ETH)", wallet.address()).unwrap();
+            }
         }
 
         let _ = write!(
@@ -1365,13 +1371,22 @@ impl NodeConfig {
 
     /// Prints the config info
     pub fn print(&self, fork: Option<&ClientFork>) -> Result<()> {
+        self.print_with_tempo(fork, None)
+    }
+
+    /// Prints the config info, with what Tempo initialization funded, if known.
+    pub(crate) fn print_with_tempo(
+        &self,
+        fork: Option<&ClientFork>,
+        tempo: Option<&TempoFunding>,
+    ) -> Result<()> {
         if let Some(path) = &self.config_out {
             let value = self.as_json(fork);
             foundry_common::fs::write_sensitive_json_file(path, &value)
                 .wrap_err("failed writing JSON")?;
         }
         if !self.silent {
-            sh_println!("{}", self.as_string(fork))?;
+            sh_println!("{}", self.as_string(fork, tempo))?;
             if self.networks.is_celo() {
                 foundry_common::sh_warn!(
                     "CIP-64 uses native fee accounting; feeCurrency is preserved but token fees are not charged"
@@ -2888,10 +2903,64 @@ async fn find_latest_fork_block<P: Provider<AnyNetwork>>(
     Ok(num)
 }
 
+/// Writes the Tempo dev accounts with what initialization funded: each stored fee token
+/// preference and the TIP-20 amounts minted. Facts initialization did not record are omitted.
+fn write_tempo_accounts(
+    s: &mut String,
+    accounts: &[PrivateKeySigner],
+    funding: Option<&TempoFunding>,
+) {
+    let records = funding.map(|funding| funding.accounts.as_slice()).unwrap_or_default();
+    let label = |token: &Address| {
+        funding
+            .and_then(|funding| funding.symbols.iter().find(|(address, _)| address == token))
+            .map_or_else(|| token.to_string(), |(address, symbol)| format!("{symbol} ({address})"))
+    };
+    for (idx, wallet) in accounts.iter().enumerate() {
+        let _ = write!(s, "\n({idx}) {}", wallet.address());
+        if let Some((Some(token), _)) = records.get(idx) {
+            let _ = write!(s, " (fee token preference: {})", label(token));
+        }
+    }
+
+    let minted = |minted: &[(Address, U256)]| {
+        minted
+            .iter()
+            .map(|(token, amount)| {
+                let amount = alloy_primitives::utils::format_units(*amount, TIP20_DECIMALS)
+                    .unwrap_or_else(|_| amount.to_string());
+                format!("{amount} {}", label(token))
+            })
+            .collect::<Vec<_>>()
+    };
+    if records.iter().all(|(_, tokens)| tokens.is_empty()) {
+        return;
+    }
+    let _ = write!(s, "\n\nTIP-20 Minted At Startup\n==================\n");
+    if let Some((_, first)) = records.first()
+        && records.len() == accounts.len()
+        && records.iter().all(|(_, tokens)| tokens == first)
+    {
+        let _ = write!(s, "\nEach account:");
+        for line in minted(first) {
+            let _ = write!(s, "\n  {line}");
+        }
+    } else {
+        for (idx, (_, tokens)) in records.iter().enumerate() {
+            if !tokens.is_empty() {
+                let _ = write!(s, "\n({idx}) {}", minted(tokens).join(", "));
+            }
+        }
+    }
+    let _ = write!(s, "\n\nFund other accounts with `tempo_fundAddress` or `anvil_dealTIP20`.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use foundry_evm_hardforks::latest_active_tempo_hardfork;
+    use foundry_test_utils::{assert_data_eq, str};
+    use tempo_precompiles::{tip_fee_manager::TipFeeManager, tip20::TIP20Token};
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -2946,7 +3015,7 @@ mod tests {
 
         let fork = api.backend.get_fork().unwrap();
         let node_info = api.anvil_node_info().await.unwrap();
-        let output = config.as_string(Some(&fork));
+        let output = config.as_string(Some(&fork), None);
         let temp = tempfile::tempdir().unwrap();
         let config_out = temp.path().join("config.json");
         config.config_out = Some(config_out.clone());
@@ -3306,5 +3375,72 @@ mod tests {
             .with_tempo_consensus_seed(Some(seed));
         assert_eq!(config.effective_tempo_epoch_length(NonZeroU64::new(3)), NonZeroU64::MIN);
         assert_eq!(config.tempo_consensus_seed(), seed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tempo_banner_reports_startup_funding_from_state() {
+        let config = NodeConfig::test_tempo();
+        let (api, _handle) = crate::spawn(config.clone()).await;
+        let funding = api.backend.tempo_startup_funding().unwrap();
+        assert_eq!(funding.accounts.len(), config.genesis_accounts.len());
+
+        // The record matches the state initialization wrote.
+        let db = api.backend.get_db().read().await;
+        for (wallet, (preference, minted)) in config.genesis_accounts.iter().zip(&funding.accounts)
+        {
+            let account = wallet.address();
+            let slot = TipFeeManager::new().user_tokens[account].slot();
+            let stored =
+                Address::from_word(db.storage_ref(TIP_FEE_MANAGER_ADDRESS, slot).unwrap().into());
+            assert_eq!(*preference, Some(stored));
+            assert!(!minted.is_empty());
+            for (token, amount) in minted {
+                let slot = TIP20Token::from_address_unchecked(*token).balances[account].slot();
+                assert_eq!(db.storage_ref(*token, slot).unwrap(), *amount);
+            }
+        }
+        drop(db);
+
+        // The banner shows the record; four accounts cover every default preference.
+        let accounts = &config.genesis_accounts[..4];
+        let funding = TempoFunding { accounts: funding.accounts[..4].to_vec(), ..funding.clone() };
+        let mut output = String::new();
+        write_tempo_accounts(&mut output, accounts, Some(&funding));
+        assert_data_eq!(
+            output,
+            str![[r#"
+
+(0) 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 (fee token preference: AlphaUSD (0x20C0000000000000000000000000000000000001))
+(1) 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 (fee token preference: BetaUSD (0x20C0000000000000000000000000000000000002))
+(2) 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC (fee token preference: ThetaUSD (0x20C0000000000000000000000000000000000003))
+(3) 0x90F79bf6EB2c4f870365E785982E1f101E93b906 (fee token preference: PathUSD (0x20C0000000000000000000000000000000000000))
+
+TIP-20 Minted At Startup
+==================
+
+Each account:
+  18446744073709.551615 PathUSD (0x20C0000000000000000000000000000000000000)
+  18446744073709.551615 AlphaUSD (0x20C0000000000000000000000000000000000001)
+  18446744073709.551615 BetaUSD (0x20C0000000000000000000000000000000000002)
+  18446744073709.551615 ThetaUSD (0x20C0000000000000000000000000000000000003)
+  18446744073709.551615 OUSD (0x20c0000000000000000000006a37DA5C996874BE)
+
+Fund other accounts with `tempo_fundAddress` or `anvil_dealTIP20`.
+"#]]
+        );
+
+        // Without a record, as after loading state, accounts are listed without funding facts.
+        let mut output = String::new();
+        write_tempo_accounts(&mut output, accounts, None);
+        assert_data_eq!(
+            output,
+            str![[r#"
+
+(0) 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+(1) 0x70997970C51812dc3A010C7d01b50e0d17dc79C8
+(2) 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
+(3) 0x90F79bf6EB2c4f870365E785982E1f101E93b906
+"#]]
+        );
     }
 }
