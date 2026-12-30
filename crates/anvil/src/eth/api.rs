@@ -27,8 +27,8 @@ use crate::{
             BlockchainError, FeeHistoryError, InvalidTransactionError, Result, ToRpcResponseResult,
         },
         fees::{
-            FeeDetails, FeeHistoryCache, FeeHistoryCacheItem, MIN_SUGGESTED_PRIORITY_FEE,
-            create_fee_history_cache_item,
+            FeeDetails, FeeHistoryCache, FeeHistoryCacheItem, MAX_FEE_HISTORY_CACHE_SIZE,
+            MIN_SUGGESTED_PRIORITY_FEE, create_fee_history_cache_item,
         },
         macros::rpc_info,
         miner::FixedBlockTimeMiner,
@@ -194,14 +194,10 @@ pub struct EthApi<N: Network> {
     /// Holds all blockchain related data
     /// In-Memory only for now
     pub backend: Arc<backend::mem::Backend<N>>,
-    /// Whether this node is mining
-    is_mining: bool,
     /// available signers
     signers: Arc<Vec<Box<dyn Signer<N>>>>,
     /// data required for `eth_feeHistory`
     fee_history_cache: FeeHistoryCache,
-    /// max number of items kept in fee cache
-    fee_history_limit: u64,
     /// access to the actual miner
     ///
     /// This access is required in order to adjust miner settings based on requests received from
@@ -213,8 +209,6 @@ pub struct EthApi<N: Network> {
     filters: Filters<N>,
     /// How transactions are ordered in the pool
     transaction_order: Arc<RwLock<TransactionOrder>>,
-    /// Whether we're listening for RPC calls
-    net_listening: bool,
     /// Queues lifecycle transitions for the lifecycle task, which runs them in order.
     lifecycle: mpsc::Sender<LifecycleTransition>,
     /// Serializes automatic nonce assignment through pool insertion for each sender.
@@ -235,7 +229,6 @@ impl<N: Network> EthApi<N> {
         backend: Arc<backend::mem::Backend<N>>,
         signers: Arc<Vec<Box<dyn Signer<N>>>>,
         fee_history_cache: FeeHistoryCache,
-        fee_history_limit: u64,
         miner: Miner<N::TxEnvelope>,
         logger: LoggingManager,
         filters: Filters<N>,
@@ -253,14 +246,11 @@ impl<N: Network> EthApi<N> {
             pool,
             pool_snapshots: Arc::new(Mutex::new(HashMap::default())),
             backend,
-            is_mining: true,
             signers,
             fee_history_cache,
-            fee_history_limit,
             miner,
             logger,
             filters,
-            net_listening: true,
             transaction_order: Arc::new(RwLock::new(transactions_order)),
             lifecycle,
             nonce_locks: Default::default(),
@@ -1110,14 +1100,6 @@ impl<N: Network> EthApi<N> {
         Ok(self.backend.coinbase())
     }
 
-    /// Returns true if client is actively mining new blocks.
-    ///
-    /// Handler for ETH RPC call: `eth_mining`
-    pub fn is_mining(&self) -> Result<bool> {
-        rpc_info!("eth_mining");
-        Ok(self.is_mining)
-    }
-
     /// Returns the chain ID used for transaction signing at the
     /// current best block. None is returned if not
     /// available.
@@ -1142,7 +1124,7 @@ impl<N: Network> EthApi<N> {
     /// Handler for ETH RPC call: `net_listening`
     pub fn net_listening(&self) -> Result<bool> {
         rpc_info!("net_listening");
-        Ok(self.net_listening)
+        Ok(true)
     }
 
     /// Returns the number of peers connected to the node, which is always zero.
@@ -1170,14 +1152,6 @@ impl<N: Network> EthApi<N> {
     /// Returns the excess blob gas and current blob gas price
     pub fn excess_blob_gas_and_price(&self) -> Result<Option<BlobExcessGasAndPrice>> {
         Ok(self.backend.excess_blob_gas_and_price())
-    }
-
-    /// Returns a fee per gas that is an estimate of how much you can pay as a priority fee, or
-    /// 'tip', to get a transaction included in the current block.
-    ///
-    /// Handler for ETH RPC call: `eth_maxPriorityFeePerGas`
-    pub fn gas_max_priority_fee_per_gas(&self) -> Result<U256> {
-        self.max_priority_fee_per_gas()
     }
 
     /// Returns the base fee per blob required to send an EIP-4844 tx.
@@ -1496,7 +1470,7 @@ impl<N: Network> EthApi<N> {
         };
 
         // only support ranges that are in cache range
-        if lowest < self.backend.best_number().saturating_sub(self.fee_history_limit) {
+        if lowest < self.backend.best_number().saturating_sub(MAX_FEE_HISTORY_CACHE_SIZE) {
             return Err(FeeHistoryError::InvalidBlockRange.into());
         }
 
@@ -1589,7 +1563,7 @@ impl<N: Network> EthApi<N> {
                 for (block_number, item) in warmed {
                     cache.insert(block_number, item);
                 }
-                while cache.len() as u64 > self.fee_history_limit {
+                while cache.len() as u64 > MAX_FEE_HISTORY_CACHE_SIZE {
                     cache.pop_first();
                 }
             }
@@ -2410,7 +2384,7 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthGasPrice(_) => self.eth_gas_price().to_rpc_result(),
             EthRequest::EthBaseFee(_) => self.base_fee().to_rpc_result(),
             EthRequest::EthMaxPriorityFeePerGas(_) => {
-                self.gas_max_priority_fee_per_gas().to_rpc_result()
+                self.max_priority_fee_per_gas().to_rpc_result()
             }
             EthRequest::EthBlobBaseFee(_) => self.blob_base_fee().to_rpc_result(),
             EthRequest::EthAccounts(_) => self.accounts().to_rpc_result(),
@@ -5161,7 +5135,6 @@ impl EthApi<FoundryNetwork> {
                         );
                     }
                 }
-                block.transactions = BlockTransactions::Full(block_txs.clone());
                 blocks.push(block);
             }
         }

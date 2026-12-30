@@ -247,7 +247,6 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
         Arc::clone(&backend),
         Arc::new(signers),
         fee_history_cache,
-        fee_history_service.fee_history_limit(),
         miner.clone(),
         logger,
         filters.clone(),
