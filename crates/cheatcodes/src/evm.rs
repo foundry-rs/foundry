@@ -47,6 +47,7 @@ use itertools::Itertools;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt::Display,
+    mem,
     path::{Component, Path},
     str::FromStr,
     sync::Arc,
@@ -88,18 +89,22 @@ impl Serialize for StateDump<'_> {
 }
 
 /// Records storage slots reads and writes.
+///
+/// Each EVM call clones the cheatcode state, and `vm.record` can stay on for a whole test, so the
+/// accesses that earlier calls recorded are shared between clones instead of copied.
 #[derive(Clone, Debug, Default)]
 pub struct RecordAccess {
-    /// Storage slots reads.
-    pub reads: HashMap<Address, Vec<U256>>,
-    /// Storage slots writes.
-    pub writes: HashMap<Address, Vec<U256>>,
+    /// Accesses of earlier calls, oldest first, see [`Self::seal`].
+    sealed: Vec<Arc<AccessLog>>,
+    /// Accesses recorded since.
+    live: AccessLog,
 }
 
 impl RecordAccess {
     /// Records a read access to a storage slot.
     pub fn record_read(&mut self, target: Address, slot: U256) {
-        self.reads.entry(target).or_default().push(slot);
+        self.live.reads.entry(target).or_default().push(slot);
+        self.live.len += 1;
     }
 
     /// Records a write access to a storage slot.
@@ -107,13 +112,86 @@ impl RecordAccess {
     /// This also records a read internally as `SSTORE` does an implicit `SLOAD`.
     pub fn record_write(&mut self, target: Address, slot: U256) {
         self.record_read(target, slot);
-        self.writes.entry(target).or_default().push(slot);
+        self.live.writes.entry(target).or_default().push(slot);
+    }
+
+    /// Returns the slots of `target` that were read, in order.
+    pub fn reads(&self, target: Address) -> Vec<U256> {
+        self.logs().filter_map(|log| log.reads.get(&target)).flatten().copied().collect()
+    }
+
+    /// Returns the slots of `target` that were written, in order.
+    pub fn writes(&self, target: Address) -> Vec<U256> {
+        self.logs().filter_map(|log| log.writes.get(&target)).flatten().copied().collect()
+    }
+
+    /// Returns the addresses with recorded accesses. A write also records a read.
+    pub fn targets(&self) -> AddressSet {
+        self.logs().flat_map(|log| log.reads.keys()).copied().collect()
+    }
+
+    /// Returns whether no access is recorded.
+    pub fn is_empty(&self) -> bool {
+        self.logs().all(|log| log.len == 0)
+    }
+
+    /// Makes later clones share the accesses recorded so far.
+    ///
+    /// Logs of similar size are merged, so their number is logarithmic in the number of accesses
+    /// and each access is copied a logarithmic number of times.
+    pub fn seal(&mut self) {
+        if self.live.len == 0 {
+            return;
+        }
+        let mut last = mem::take(&mut self.live);
+        while let Some(previous) = self.sealed.pop_if(|log| log.len <= 2 * last.len) {
+            let mut merged = Arc::unwrap_or_clone(previous);
+            merged.append(last);
+            last = merged;
+        }
+        self.sealed.push(Arc::new(last));
+    }
+
+    /// Gives this record its own copies of the logs that its clones share.
+    pub fn unshare(&mut self) {
+        for log in &mut self.sealed {
+            Arc::make_mut(log);
+        }
     }
 
     /// Clears the recorded reads and writes.
     pub fn clear(&mut self) {
         // Also frees memory.
         *self = Default::default();
+    }
+
+    /// Iterates over the recorded logs, oldest first.
+    fn logs(&self) -> impl Iterator<Item = &AccessLog> {
+        self.sealed.iter().map(|log| &**log).chain([&self.live])
+    }
+}
+
+/// A part of the accesses in a [`RecordAccess`].
+#[derive(Clone, Debug, Default)]
+struct AccessLog {
+    /// Storage slots reads.
+    reads: AddressMap<Vec<U256>>,
+    /// Storage slots writes.
+    writes: AddressMap<Vec<U256>>,
+    /// Number of recorded reads.
+    len: usize,
+}
+
+impl AccessLog {
+    /// Appends the accesses of `later`.
+    fn append(&mut self, later: Self) {
+        for (target, slots) in later.reads {
+            self.reads.entry(target).or_default().extend(slots);
+        }
+        for (target, slots) in later.writes {
+            self.writes.entry(target).or_default().extend(slots);
+        }
+        self.len += later.len;
     }
 }
 
@@ -461,11 +539,8 @@ impl Cheatcode for stopRecordCall {
 impl Cheatcode for accessesCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { target } = *self;
-        let result = (
-            ccx.state.accesses.reads.entry(target).or_default().as_slice(),
-            ccx.state.accesses.writes.entry(target).or_default().as_slice(),
-        );
-        Ok(result.abi_encode_params())
+        let accesses = &ccx.state.accesses;
+        Ok((accesses.reads(target), accesses.writes(target)).abi_encode_params())
     }
 }
 
@@ -2646,5 +2721,43 @@ mod tests {
                 assert!(!is_valid_snapshot_group(group), "expected `{group}` to be invalid");
             }
         }
+    }
+
+    #[test]
+    fn sealed_accesses_keep_order_and_duplicates() {
+        let targets = [Address::ZERO, CALLER];
+        let mut accesses = RecordAccess::default();
+        let mut expected = [const { (Vec::new(), Vec::new()) }; 2];
+        accesses.seal();
+        assert!(accesses.is_empty());
+
+        for call in 0..200 {
+            let before = accesses.clone();
+            for access in 0..call % 7 {
+                let (index, slot) = ((call + access) % 2, U256::from(access % 3));
+                expected[index].0.push(slot);
+                if access % 2 == 0 {
+                    accesses.record_read(targets[index], slot);
+                } else {
+                    accesses.record_write(targets[index], slot);
+                    expected[index].1.push(slot);
+                }
+            }
+            accesses.seal();
+            // Recording on top of shared logs leaves the clones alone.
+            for (index, target) in targets.into_iter().enumerate() {
+                assert!(expected[index].0.starts_with(&before.reads(target)));
+                assert!(expected[index].1.starts_with(&before.writes(target)));
+            }
+            assert!(before.sealed.len() < 10);
+            for (index, target) in targets.into_iter().enumerate() {
+                assert_eq!(accesses.reads(target), expected[index].0);
+                assert_eq!(accesses.writes(target), expected[index].1);
+            }
+        }
+        assert_eq!(accesses.targets(), AddressSet::from_iter(targets));
+
+        accesses.clear();
+        assert!(accesses.is_empty() && accesses.targets().is_empty());
     }
 }

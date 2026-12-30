@@ -1071,7 +1071,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         if worker_count > 1 {
             executor.backend_mut().unshare_code();
             if let Some(cheatcodes) = &mut executor.inspector_mut().cheatcodes {
-                cheatcodes.core.unshare();
+                cheatcodes.unshare();
             }
         }
 
