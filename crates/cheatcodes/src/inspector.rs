@@ -1878,7 +1878,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             // The opcode already warmed a `DELEGATECALL` or `CALLCODE` callee, and a
             // `vm.mockFunction` target is never accessed by the EVM, so keep it cold.
             let (initialized, old_balance, old_nonce) =
-                account_state(evm.state_mut(), &state_account, state_account == call.destination);
+                account_state(evm.state_mut(), state_account, state_account == call.destination);
             // Fork switches and `vm.chainId` take effect before the execution version changes.
             let chain_id = self
                 .env_overrides
@@ -3743,7 +3743,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 let target = try_or_return!(interp.stack().peek(0));
                 let target = Address::from_word(B256::from(target));
                 let state = interp.host().state_mut();
-                let (initialized, old_balance, old_nonce) = account_state(state, &target, true);
+                let (initialized, old_balance, old_nonce) = account_state(state, target, true);
 
                 // load balance of this account
                 let value = state
@@ -4431,9 +4431,9 @@ fn snapshot_copy<V: Clone>(
 
 /// Loads `address`, marking it warm if `warm` is set, and returns whether it is initialized, its
 /// balance and its nonce, or defaults if loading fails.
-fn account_state(state: &mut State<'_>, address: &Address, warm: bool) -> (bool, U256, u64) {
+fn account_state(state: &mut State<'_>, address: Address, warm: bool) -> (bool, U256, u64) {
     state
-        .account(address)
+        .account(&address)
         .map(|mut account| {
             if warm {
                 account.warm();

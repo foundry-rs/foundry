@@ -1862,7 +1862,7 @@ fn read_callers<FEN: FoundryEvmNetwork>(
     Ok((mode, new_caller, new_origin).abi_encode_params())
 }
 
-/// Ensures the account is loaded, warm and touched.
+/// Ensures the account is loaded, warm and touched, and returns its handle.
 pub(super) fn touch_account<'a, 'db>(
     state: &'a mut State<'db>,
     addr: Address,
