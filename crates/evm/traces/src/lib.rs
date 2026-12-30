@@ -1334,15 +1334,15 @@ mod tests {
     fn resolve_arena_preserves_order_around_ignored_internal_calls() {
         let mut arena = CallTraceArena::default();
         let root = &mut arena.nodes_mut()[0];
-        root.ordering = (0..7).map(TraceMemberOrder::Step).collect();
-        root.trace.steps = vec![storage_step(OpCode::JUMP); 7];
+        root.ordering = (0..9).map(TraceMemberOrder::Step).collect();
+        root.trace.steps = vec![storage_step(OpCode::JUMP); 9];
         *root.trace.steps[1].decoded_mut() = DecodedTraceStep::InternalCall(
             DecodedInternalCall { func_name: "f".into(), args: None, return_data: None },
             3,
         );
         let traces = SparsedTraceArena {
             arena,
-            ignored: HashMap::from_iter([((0, 2), (0, 4)), ((0, 6), (0, 6))]),
+            ignored: HashMap::from_iter([((0, 2), (0, 4)), ((0, 8), (0, 8))]),
             diagnostics: Default::default(),
             transient_storage: Default::default(),
             debug_steps: None,
@@ -1350,7 +1350,7 @@ mod tests {
 
         assert_eq!(
             traces.resolve_arena().nodes()[0].ordering,
-            [TraceMemberOrder::Step(0), TraceMemberOrder::Step(4), TraceMemberOrder::Step(6)]
+            [0, 4, 5, 6, 8].map(TraceMemberOrder::Step)
         );
     }
 
