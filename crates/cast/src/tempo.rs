@@ -178,13 +178,7 @@ pub(crate) async fn resolve_session_or_wallet_signer(
         Some(session) => (None, Some(session.access_key)),
         None => foundry_common::tempo::maybe_signer(&store_wallet, Some(chain_id)).await?,
     };
-    if let (Some(from), Some(access_key)) = (wallet.from, &access_key) {
-        eyre::ensure!(
-            access_key.account() == from,
-            "sender {from} does not match Tempo account {}",
-            access_key.account()
-        );
-    }
+    ensure_access_key_sender(wallet.from, access_key.as_ref())?;
     Ok((signer, access_key))
 }
 
@@ -383,13 +377,7 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
     let (network, chain) =
         resolve_sender_network(config, requires_tempo || access_key.is_some(), tempo, &eth.wallet)
             .await?;
-    if let (Some(from), Some(access_key)) = (eth.wallet.from, &access_key) {
-        eyre::ensure!(
-            access_key.account() == from,
-            "sender {from} does not match Tempo account {}",
-            access_key.account()
-        );
-    }
+    ensure_access_key_sender(eth.wallet.from, access_key.as_ref())?;
     // `--from` may name the parent of a configurable or post-quantum access key, which signs
     // instead of its keys.
     if !network.is_tempo()
@@ -693,6 +681,21 @@ where
     }
 
     Ok(prepared)
+}
+
+/// Rejects a `--from` sender that is not the account of the Tempo access key signing for it.
+fn ensure_access_key_sender(
+    from: Option<Address>,
+    access_key: Option<&TempoAccountsWallet>,
+) -> Result<()> {
+    if let (Some(from), Some(access_key)) = (from, access_key) {
+        eyre::ensure!(
+            access_key.account() == from,
+            "sender {from} does not match Tempo account {}",
+            access_key.account()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

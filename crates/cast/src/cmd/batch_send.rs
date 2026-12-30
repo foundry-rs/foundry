@@ -12,7 +12,7 @@ use crate::{
         },
     },
     tempo,
-    tx::{self, CastTxBuilder, InitState, InputState, SendTxOpts, apply_poll_interval},
+    tx::{self, CastTxBuilder, InputState, SendTxOpts, apply_poll_interval},
 };
 use alloy_network::EthereumWallet;
 use alloy_provider::{Provider, ProviderBuilder as AlloyProviderBuilder};
@@ -22,6 +22,8 @@ use foundry_cli::{
     opts::TransactionOpts,
     utils::{self, resolve_lane},
 };
+use foundry_common::tempo::TempoAccountSigner;
+use foundry_config::Config;
 use tempo_alloy::TempoNetwork;
 
 /// CLI arguments for `cast batch-send`.
@@ -97,11 +99,8 @@ impl BatchSendArgs {
 
         tempo::set_access_key_id(&mut tx.tempo, tempo_access_key.as_ref(), unlocked)?;
 
-        let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;
-        let mut builder = with_batch_calls(&calls, builder, &provider).await?;
-        if let Some(account) = &account_signer {
-            account.prepare_request::<TempoNetwork>(builder.tx_mut());
-        }
+        let builder =
+            batch_tx_builder(&calls, &provider, tx, &config, account_signer.as_ref()).await?;
         tempo::print_expires(expires_at)?;
 
         let send_opts = SendOptions::new(&send_tx, &config).resolving_fee_token(true, &config);
@@ -142,19 +141,22 @@ impl BatchSendArgs {
     }
 }
 
-/// Parses the `--call` specs, resolves them against the builder's chain and sets them as the
-/// batch calls of the transaction.
-pub(super) async fn with_batch_calls<P: Provider<TempoNetwork>>(
+/// Creates the batch transaction builder: parses the `--call` specs, resolves them against the
+/// chain, sets them as the batch calls and prepares the request for `account_signer`.
+pub(super) async fn batch_tx_builder<P: Provider<TempoNetwork> + Clone>(
     calls: &[String],
-    mut builder: CastTxBuilder<TempoNetwork, P, InitState>,
-    provider: &impl Provider<TempoNetwork>,
+    provider: P,
+    tx: TransactionOpts,
+    config: &Config,
+    account_signer: Option<&TempoAccountSigner>,
 ) -> Result<CastTxBuilder<TempoNetwork, P, InputState>> {
+    let mut builder = CastTxBuilder::new(provider.clone(), tx, config).await?;
     let specs = calls.iter().map(|s| CallSpec::parse(s)).collect::<Result<Vec<_>>>()?;
     let (etherscan_api_key, etherscan_api_url) = builder.etherscan_api();
     let mut tempo_calls = Vec::with_capacity(specs.len());
     for (i, spec) in specs.iter().enumerate() {
         tempo_calls.push(
-            spec.resolve(i, builder.chain(), provider, etherscan_api_key, etherscan_api_url)
+            spec.resolve(i, builder.chain(), &provider, etherscan_api_key, etherscan_api_url)
                 .await?,
         );
     }
@@ -163,9 +165,13 @@ pub(super) async fn with_batch_calls<P: Provider<TempoNetwork>>(
 
     // The builder requires a `to`; `build_aa` uses the calls instead, so point it at the first
     // call's target.
-    builder
+    let mut builder = builder
         .with_to(specs.first().map(|spec| spec.to.into()))
         .await?
         .with_code_sig_and_args(None, None, vec![])
-        .await
+        .await?;
+    if let Some(account) = account_signer {
+        account.prepare_request::<TempoNetwork>(builder.tx_mut());
+    }
+    Ok(builder)
 }

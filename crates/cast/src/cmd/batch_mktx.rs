@@ -6,10 +6,9 @@
 use crate::{
     cmd::{
         auth::{confirm_and_build, confirm_and_build_with_tempo_wallet},
-        batch_send::with_batch_calls,
+        batch_send::batch_tx_builder,
     },
-    tempo,
-    tx::{self, CastTxBuilder},
+    tempo, tx,
 };
 use alloy_consensus::SignableTransaction;
 use alloy_eips::eip2718::Encodable2718;
@@ -118,11 +117,8 @@ impl BatchMakeTxArgs {
             .await?
         };
 
-        let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;
-        let mut tx_builder = with_batch_calls(&calls, builder, &provider).await?;
-        if let Some(account) = &account_signer {
-            account.prepare_request::<TempoNetwork>(tx_builder.tx_mut());
-        }
+        let tx_builder =
+            batch_tx_builder(&calls, &provider, tx, &config, account_signer.as_ref()).await?;
         tempo::print_expires(expires_at)?;
 
         if raw_unsigned {
