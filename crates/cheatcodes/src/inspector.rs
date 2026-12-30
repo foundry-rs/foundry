@@ -1875,22 +1875,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             // nonce, a non-zero KECCAK_EMPTY codehash, or non-empty code.
             let evm = interp.host();
             let state_account = recorded_call_state_account(call);
+            // The opcode already warmed a `DELEGATECALL` or `CALLCODE` callee, and a
+            // `vm.mockFunction` target is never accessed by the EVM, so keep it cold.
             let (initialized, old_balance, old_nonce) =
-                match evm.state_mut().account(&state_account) {
-                    Ok(mut account) => {
-                        // The opcode already warmed a `DELEGATECALL` or `CALLCODE` callee, and a
-                        // `vm.mockFunction` target is never accessed by the EVM, so keep it cold.
-                        if state_account == call.destination {
-                            account.warm();
-                        }
-                        (
-                            account.get().is_some_and(|info| !info.is_empty()),
-                            account.balance(),
-                            account.nonce(),
-                        )
-                    }
-                    Err(_) => (false, U256::ZERO, 0),
-                };
+                account_state(evm.state_mut(), &state_account, state_account == call.destination);
             // Fork switches and `vm.chainId` take effect before the execution version changes.
             let chain_id = self
                 .env_overrides
@@ -3755,17 +3743,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 let target = try_or_return!(interp.stack().peek(0));
                 let target = Address::from_word(B256::from(target));
                 let state = interp.host().state_mut();
-                let (initialized, old_balance, old_nonce) = state
-                    .account(&target)
-                    .map(|mut account| {
-                        account.warm();
-                        (
-                            account.get().is_some_and(|info| !info.is_empty()),
-                            account.balance(),
-                            account.nonce(),
-                        )
-                    })
-                    .unwrap_or_default();
+                let (initialized, old_balance, old_nonce) = account_state(state, &target, true);
 
                 // load balance of this account
                 let value = state
@@ -4431,9 +4409,7 @@ fn apply_authorization_nonces<FEN: FoundryEvmNetwork>(
         let Ok(authority) = auth.recover_authority() else { continue };
         // The authority code check is skipped because attaching the delegation already replaced
         // the local code that EIP-7702 validates.
-        let mut account = evm.state_mut().account(&authority)?;
-        account.touch();
-        account.warm();
+        let mut account = touch_account(evm.state_mut(), authority)?;
         // The sender nonce has not been incremented for the transaction yet.
         let nonce = account.nonce();
         if auth.nonce() == nonce + u64::from(authority == sender) {
@@ -4451,6 +4427,20 @@ fn snapshot_copy<V: Clone>(
     remove: bool,
 ) -> Option<V> {
     if remove { snapshots.remove(&snapshot_id) } else { snapshots.get(&snapshot_id).cloned() }
+}
+
+/// Loads `address`, marking it warm if `warm` is set, and returns whether it is initialized, its
+/// balance and its nonce, or defaults if loading fails.
+fn account_state(state: &mut State<'_>, address: &Address, warm: bool) -> (bool, U256, u64) {
+    state
+        .account(address)
+        .map(|mut account| {
+            if warm {
+                account.warm();
+            }
+            (account.get().is_some_and(|info| !info.is_empty()), account.balance(), account.nonce())
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use crate::{Cheatcode, CheatsCtxt, Result, Vm::*};
+use crate::{Cheatcode, CheatsCtxt, Result, Vm::*, evm::touch_account};
 use alloy_primitives::Address;
 use foundry_evm_core::evm::FoundryEvmNetwork;
 
@@ -157,9 +157,7 @@ fn prank<FEN: FoundryEvmNetwork>(
     // Ensure that we load the account of the pranked address and mark it as touched.
     // This is necessary to ensure that account state changes (such as the account's `nonce`) are
     // properly tracked.
-    let mut account = ccx.evm.state_mut().account(new_caller)?;
-    account.touch();
-    account.warm();
+    let mut account = touch_account(ccx.evm.state_mut(), *new_caller)?;
 
     // Ensure that code exists at `msg.sender` if delegate calling.
     if delegate_call {
