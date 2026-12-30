@@ -11,12 +11,13 @@ use evm2_inspectors::{
     tracing::{TracingInspector, TracingInspectorConfig},
     transfer::{TRANSFER_EVENT_TOPIC, TRANSFER_LOG_EMITTER},
 };
-use foundry_common::{ErrorExt, fmt::ConsoleFmt};
+use foundry_common::{ErrorExt, fmt::ConsoleFmt, shell};
 use foundry_evm_core::{
     abi::console, constants::HARDHAT_CONSOLE_ADDRESS, decode::decode_console_logs,
 };
 use foundry_evm_traces::{
-    CallTraceDecoder, SparsedTraceArena, TransientStorageTracer, render_trace_arena_with_depth,
+    CallTraceDecoder, SparsedTraceArena, TraceRequirements, TransientStorageTracer,
+    render_trace_arena_with_depth,
 };
 use std::sync::Arc;
 
@@ -288,8 +289,32 @@ impl AnvilInspector {
     }
 
     /// Configures the `Tracer` [`evm2::Inspector`] with a trace printer.
-    pub fn with_trace_printer(mut self) -> Self {
-        self.tracer = Some(TracingInspector::new(TracingInspectorConfig::all().with_state_diffs()));
+    ///
+    /// Text traces record every step, without snapshots, since the decoder may print opcodes.
+    /// JSON traces show every step with its stack, memory and bytecode.
+    pub fn with_trace_printer(self) -> Self {
+        self.trace_printer(true)
+    }
+
+    /// Like [`Self::with_trace_printer`], but text traces record only the storage steps a state
+    /// diff needs when `decoder` prints no opcodes, since text traces then show only calls, logs
+    /// and storage changes.
+    pub fn with_trace_printer_for(self, decoder: &CallTraceDecoder) -> Self {
+        self.trace_printer(!decoder.opcodes.is_empty())
+    }
+
+    fn trace_printer(mut self, all_steps: bool) -> Self {
+        let config = if shell::is_json() {
+            TracingInspectorConfig::all().with_state_diffs()
+        } else {
+            TraceRequirements::none()
+                .with_calls(true)
+                .with_state_changes(true)
+                .with_state_diff_all_steps(all_steps)
+                .into_config()
+                .expect("the trace printer records calls")
+        };
+        self.tracer = Some(TracingInspector::new(config));
         self.transient_storage_tracer = Some(TransientStorageTracer::default());
         self
     }
