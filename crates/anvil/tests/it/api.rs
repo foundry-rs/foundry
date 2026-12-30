@@ -54,13 +54,37 @@ async fn unknown_block_transaction_count_is_none() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
-    let count: Option<U256> = provider
-        .client()
-        .request("eth_getBlockTransactionCountByNumber", (BlockNumberOrTag::Number(1),))
-        .await
-        .unwrap();
+    assert_eq!(provider.get_block_transaction_count_by_number(1.into()).await.unwrap(), None);
+    assert_eq!(provider.get_block_transaction_count_by_hash(B256::ZERO).await.unwrap(), None);
+}
 
-    assert!(count.is_none());
+#[tokio::test(flavor = "multi_thread")]
+async fn local_block_transaction_count_before_and_after_pruning() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_no_mining(true).with_transaction_block_keeper(Some(2usize)))
+            .await;
+    let provider = handle.http_provider();
+
+    for from in handle.dev_accounts().take(2) {
+        let tx = TransactionRequest::default().from(from).to(Address::ZERO).gas_limit(21_000);
+        api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    }
+    api.mine_one().await.unwrap();
+    let hash = api.backend.best_hash();
+    let number = BlockNumberOrTag::Number(1);
+
+    // The new head is empty, but the previous block still has both transactions.
+    api.mine_one().await.unwrap();
+    let latest =
+        provider.get_block_transaction_count_by_number(BlockNumberOrTag::Latest).await.unwrap();
+    assert_eq!(latest, Some(0));
+    assert_eq!(provider.get_block_transaction_count_by_number(number).await.unwrap(), Some(2));
+    assert_eq!(provider.get_block_transaction_count_by_hash(hash).await.unwrap(), Some(2));
+
+    // Pruning clears the transactions but leaves the block available.
+    api.mine_one().await.unwrap();
+    assert_eq!(provider.get_block_transaction_count_by_number(number).await.unwrap(), Some(0));
+    assert_eq!(provider.get_block_transaction_count_by_hash(hash).await.unwrap(), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
