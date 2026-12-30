@@ -2782,7 +2782,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         &assume_no_revert,
                         outcome.stop,
                         &outcome.output,
-                        &self.core.config.available_artifacts,
                     ) {
                         // if result is Ok, it was an anticipated revert; return an "assume" error
                         // to reject this run
