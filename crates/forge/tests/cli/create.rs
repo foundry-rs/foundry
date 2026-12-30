@@ -1174,3 +1174,71 @@ Context:
     let nonce = handle.http_provider().get_transaction_count(wallet.address()).await.unwrap();
     assert_eq!(nonce, 0);
 }
+
+// The node signs an unlocked deployment, so the Tempo Accounts store must not supply an access key,
+// even one for another chain, when a configured Tempo network keeps `--from`.
+#[forgetest_init]
+async fn create_unlocked_ignores_tempo_accounts_on_configured_tempo(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Tempo.into()
+    });
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let dev = handle.dev_accounts().next().unwrap();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let wallet_dir = tempo_home.path().join("wallet");
+    fs::create_dir_all(&wallet_dir).unwrap();
+    let store = serde_json::json!({
+        "tempo-cli.store": {
+            "state": {
+                "activeAccount": 0,
+                "chainId": 4217,
+                "accounts": [{"address": format!("{dev:?}")}],
+                "accessKeys": [{
+                    "access": format!("{dev:?}"),
+                    "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+                    "chainId": 4217,
+                    "keyType": "secp256k1",
+                    "privateKey": "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+                }],
+            },
+        },
+    });
+    fs::write(wallet_dir.join("store.json"), serde_json::to_vec(&store).unwrap()).unwrap();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let output = cmd
+        .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--from", &format!("{dev:?}")])
+        .args(["--unlocked", "--broadcast", "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let output: Value = serde_json::from_str(output.trim()).unwrap();
+    assert_eq!(
+        output["deployer"].as_str().unwrap().parse::<alloy_primitives::Address>().unwrap(),
+        dev
+    );
+}
+
+// An explicit Tempo access key requires Tempo like any other Tempo option, so it conflicts with an
+// explicit non-Tempo network before anything is signed.
+#[forgetest_init]
+async fn create_rejects_tempo_access_key_on_configured_ethereum(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Ethereum.into();
+    });
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let root = handle.dev_accounts().next().unwrap();
+    cmd.args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--broadcast", "--tempo.access-key"])
+        .arg("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d")
+        .args(["--tempo.root-account", &format!("{root:?}")])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo transaction options conflict with configured network `ethereum`
+
+"#]]);
+    let nonce = handle.http_provider().get_transaction_count(root).await.unwrap();
+    assert_eq!(nonce, 0);
+}

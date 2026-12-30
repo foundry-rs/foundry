@@ -160,8 +160,11 @@ impl CreateArgs {
         // Only `--chain` overrides the RPC chain ID; a `chain_id` in foundry.toml configures tests.
         let mut config = self.load_config()?;
         config.chain = self.chain_id();
-        let (network, chain) =
-            resolve_transaction_network_and_chain(&config, self.tx.tempo.is_tempo()).await?;
+        let (network, chain) = resolve_transaction_network_and_chain(
+            &config,
+            self.tx.tempo.is_tempo() || self.eth.wallet.tempo_access_key.is_some(),
+        )
+        .await?;
         let chain = match self.chain_id().or(chain) {
             Some(chain) => chain,
             None => {
@@ -172,9 +175,10 @@ impl CreateArgs {
         self.eth.etherscan.chain = Some(chain);
         let mut wallet = self.eth.wallet.clone();
         let pq_key = self.tx.tempo.pq_key.is_some();
-        if pq_key || !network.is_tempo() {
+        if pq_key || self.unlocked || !network.is_tempo() {
             // Do not let a matching entry in the Tempo Accounts store change an ordinary Ethereum
-            // deployment into a Tempo transaction, or sign instead of a post-quantum key.
+            // deployment into a Tempo transaction, or sign instead of a post-quantum key or the
+            // node of an unlocked sender, which `self.eth.wallet.from` still names.
             wallet.from = None;
         }
         let (mut signer, tempo_access_key) =
