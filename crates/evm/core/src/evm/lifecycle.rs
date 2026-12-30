@@ -469,7 +469,9 @@ impl PersistentWrite {
 pub struct ExecutionLifecycle<F: FoundryEvmFactory> {
     factory: F,
     forks: ForkRegistry<F::Types>,
-    snapshots: StateSnapshots<LifecycleSnapshot<F::Types>>,
+    /// User-visible snapshots. Shared, so cloning the lifecycle does not copy the states they
+    /// hold.
+    snapshots: StateSnapshots<Arc<LifecycleSnapshot<F::Types>>>,
     pending_env: Option<EvmEnv<F::Types>>,
     /// Base warm set of the running transaction from before a fork switch carried warmth into it.
     tx_prewarm: Option<PrewarmSet>,
@@ -1041,14 +1043,14 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let logs = mem::take(evm.state_mut().logs_mut());
         let state = CapturedState::new(evm.state());
         *evm.state_mut().logs_mut() = logs;
-        self.snapshots.insert(LifecycleSnapshot {
+        self.snapshots.insert(Arc::new(LifecycleSnapshot {
             state,
             context,
             fork,
             env,
             ext: StoredExt::new(evm.ext()),
             transaction: self.transactions,
-        })
+        }))
     }
 
     /// Restores snapshot `id` and returns the running state it replaced, or `None` if it does not
@@ -1072,7 +1074,8 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
             self.snapshots.remove_at(id)
         }?;
         self.detach(evm);
-        let LifecycleSnapshot { state, mut context, fork, env, ext, transaction } = snapshot;
+        let LifecycleSnapshot { state, mut context, fork, env, ext, transaction } =
+            Arc::unwrap_or_clone(snapshot);
         // A snapshot an earlier transaction took holds that transaction in flight, which ended
         // since. Its changes are accepted, and the accounts it created are no longer created ones,
         // which EIP-6780 SELFDESTRUCT would delete, here or when the running transaction resumes
