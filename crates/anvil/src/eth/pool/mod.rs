@@ -458,6 +458,14 @@ impl Pool<FoundryTxEnvelope> {
     pub fn add_expired_transactions(&self, outcome: &mut MinedBlockOutcome<FoundryTxEnvelope>) {
         let number = U256::from(outcome.block_number);
         let timestamp = U256::from(outcome.timestamp);
+        // Avoid copying and ranking the ready pool when nothing has expired.
+        let ready = {
+            let pool = self.inner.read();
+            if !pool.ready_transactions.any(|tx| is_expired(tx, number, timestamp)) {
+                return;
+            }
+            pool.ready_transactions(self.base_fee())
+        };
         let handled = outcome
             .included
             .iter()
@@ -465,11 +473,9 @@ impl Pool<FoundryTxEnvelope> {
             .chain(&outcome.invalid)
             .map(|tx| tx.hash())
             .collect::<HashSet<_>>();
-        let expired = self
-            .ready_transactions()
-            .filter(|tx| !handled.contains(&tx.hash()) && is_expired(tx, number, timestamp))
-            .collect::<Vec<_>>();
-        outcome.invalid.extend(expired);
+        outcome.invalid.extend(
+            ready.filter(|tx| !handled.contains(&tx.hash()) && is_expired(tx, number, timestamp)),
+        );
     }
 }
 
