@@ -34,8 +34,6 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     fmt::{self, Debug},
-    fs::File,
-    io::BufReader,
     path::Path,
     sync::Arc,
 };
@@ -1455,14 +1453,7 @@ impl SerializableState {
             path = path.join("state.json");
         }
 
-        let file = File::open(&path).map_err(|err| FsPathError::read(err, &path))?;
-        serde_json::from_reader(BufReader::new(file)).map_err(|err| {
-            if err.is_io() {
-                FsPathError::read(err.into(), &path)
-            } else {
-                FsPathError::ReadJson { source: err, path }
-            }
-        })
+        foundry_common::fs::read_json_file(&path)
     }
 
     /// This is used as the clap `value_parser` implementation
