@@ -512,11 +512,26 @@ fn disabled_line_after_condition_or_header_keeps_code() {
         (  uint256);
     function set(address self) external returns
         (  uint256); // forgefmt: disable-line
+    function list(address self) external returns // comment
+        ( // forgefmt: disable-line
+        uint256 a, uint256 b);
 }
 
 contract C {
     function g(uint256 kind)
         only(  kind) {} // forgefmt: disable-line
+
+    function g(bool self) public
+        returns (  uint256) // forgefmt: disable-line
+        /* comment */ {
+        a();
+    }
+
+    function g(bytes32 self) public
+        returns (  uint256) // forgefmt: disable-line
+        /* one */ /* two */ {
+        a();
+    }
 
     function g(address self)
         returns (  uint256) // forgefmt: disable-line
@@ -546,10 +561,31 @@ contract C {
             (  kind > 4) { // forgefmt: disable-line
             a();
         }
+        if // comment
+            (kind == 2)   a(); // forgefmt: disable-line
+        while (kind == 3)
+            {   a(); } // forgefmt: disable-line
         do {
             a();
         } while
             (  kind > 5); // forgefmt: disable-line
+        for (uint256 i; i < 1; i++)
+            {   a(); // forgefmt: disable-line
+        }
+        for (uint256 i = 0; // comment
+            i < 10; ++i)
+            { // forgefmt: disable-line
+            a();
+        }
+        for (uint256 i;   i < 1; i++) { // forgefmt: disable-line
+            a();
+        }
+        if (kind == 4) {
+            a();
+        } else
+            { // forgefmt: disable-line
+            a();
+        }
         (uint256 x, uint256 y) =
             two(  kind); // forgefmt: disable-line
         // forgefmt: disable-next-line
@@ -568,14 +604,39 @@ contract C {
         returns (  uint256); // forgefmt: disable-line
     function count(address self)
         external
+        returns
         // forgefmt: disable-next-line
-returns         (  uint256);
+        (  uint256);
     function set(address self) external returns (  uint256); // forgefmt: disable-line
+    function list(address self)
+        external
+        returns // comment
+        ( // forgefmt: disable-line
+            uint256 a,
+            uint256 b
+        );
 }
 
 contract C {
     function g(uint256 kind)
         only(  kind) {} // forgefmt: disable-line
+
+    function g(bool self)
+        public
+        returns (  uint256) // forgefmt: disable-line
+        /* comment */
+    {
+        a();
+    }
+
+    function g(bytes32 self)
+        public
+        returns (  uint256) // forgefmt: disable-line
+        /* one */
+        /* two */
+    {
+        a();
+    }
 
     function g(address self)
         returns (  uint256) // forgefmt: disable-line
@@ -605,9 +666,34 @@ contract C {
         while (  kind > 4) { // forgefmt: disable-line
             a();
         }
+        if // comment
+            (kind == 2)   a(); // forgefmt: disable-line
+        while (kind == 3)
+            {   a(); } // forgefmt: disable-line
         do {
             a();
         } while (  kind > 5); // forgefmt: disable-line
+        for (uint256 i; i < 1; i++)
+            {   a(); // forgefmt: disable-line
+        }
+        for (
+            uint256 i = 0;
+
+            // comment
+            i < 10;
+            ++i
+        )
+            { // forgefmt: disable-line
+            a();
+        }
+        for (uint256 i;   i < 1; i++) { // forgefmt: disable-line
+            a();
+        }
+        if (kind == 4) {
+            a();
+        } else { // forgefmt: disable-line
+            a();
+        }
         (uint256 x, uint256 y) =
             two(  kind); // forgefmt: disable-line
         // forgefmt: disable-next-line
@@ -622,11 +708,16 @@ contract C {
     let path = Path::new("test.sol");
     assert_eq!(format(source, path, config.clone()), expected);
     assert_eq!(format(expected, path, config.clone()), expected);
-    let formatted = format(&source.replace('\n', "\r\n"), path, config.clone());
-    assert_eq!(formatted.replace("\r\n", "\n"), expected);
+    // A `disable-next-line` comment is copied with the `\r` before its line break. All other line
+    // breaks are printed or start a copy, which leaves out the `\r`.
+    let directive = "// forgefmt: disable-next-line";
+    assert_eq!(
+        format(&source.replace('\n', "\r\n"), path, config.clone()),
+        expected.replace(&format!("{directive}\n"), &format!("{directive}\r\n"))
+    );
     // Whitespace before the line break is not part of the disabled line.
-    let formatted = format(&source.replace("pure\n", "pure \n"), path, config);
-    assert_eq!(formatted, expected);
+    let source = source.replace("pure\n", "pure \n").replace("else\n", "else \n");
+    assert_eq!(format(&source, path, config), expected);
 }
 
 #[test]

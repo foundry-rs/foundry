@@ -597,11 +597,19 @@ impl<'sess> State<'sess, '_> {
             self.print_word_at(hi, " ");
             return;
         }
-        // Comments on the disabled line are copied with the line break before them.
-        self.cursor.advance_to(hi, true);
+        // Comments on a disabled line are copied with the source before them, which is the line
+        // break or the rest of the keyword's line.
+        self.cursor.advance_to(hi, !self.inline_config.is_disabled(Span::new(pos, hi)));
         self.move_cursor_before_disabled_line(hi);
         if !self.print_span_if_disabled(self.cursor.span(next_pos)) {
-            self.print_comments(next_pos, CommentConfig::default());
+            let last = self.print_comments(next_pos, CommentConfig::default().trailing_no_break());
+            if last.is_some_and(|style| style.is_trailing()) {
+                self.move_cursor_before_disabled_line(self.cursor.pos);
+                self.print_sep(Separator::Hardbreak);
+            }
+            if !self.cursor.enabled {
+                let _ = self.print_span_if_disabled(self.cursor.span(next_pos));
+            }
         }
     }
 
