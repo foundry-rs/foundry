@@ -17,7 +17,10 @@ use alloy_rpc_types::{
             OtsBlockTransactions, OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry,
             TransactionsWithReceipts,
         },
-        parity::{Action, CallType, CreateAction, CreateOutput, CreationMethod, TraceOutput},
+        parity::{
+            Action, CallType, CreateAction, CreateOutput, CreationMethod,
+            LocalizedTransactionTrace, TraceOutput,
+        },
     },
 };
 use evm2_inspectors::tracing::types::{CallKind, CallTraceNode};
@@ -226,7 +229,7 @@ impl EthApi<FoundryNetwork> {
                     let hashes = traces
                         .into_iter()
                         .rev()
-                        .filter(|trace| trace.contains_address(address))
+                        .filter(|trace| trace_contains_address(trace, address))
                         .filter_map(|trace| trace.transaction_hash)
                         .unique();
                     res.extend(hashes);
@@ -278,7 +281,7 @@ impl EthApi<FoundryNetwork> {
                 Ok(Some(traces)) => {
                     let hashes = traces
                         .into_iter()
-                        .filter(|trace| trace.contains_address(address))
+                        .filter(|trace| trace_contains_address(trace, address))
                         .filter_map(|trace| trace.transaction_hash)
                         .unique();
                     res.extend(hashes);
@@ -512,6 +515,15 @@ impl EthApi<FoundryNetwork> {
     fn first_local_block(&self) -> u64 {
         self.get_fork().map_or_else(|| self.backend.genesis_number(), |fork| fork.block_number())
     }
+}
+
+/// Alloy's `contains_address` omits the SELFDESTRUCT beneficiary.
+fn trace_contains_address(trace: &LocalizedTransactionTrace, address: Address) -> bool {
+    trace.contains_address(address)
+        || matches!(
+            &trace.trace.action,
+            Action::Selfdestruct(selfdestruct) if selfdestruct.refund_address == address
+        )
 }
 
 /// Returns the internal ETH transfers, contract creations, and self-destructs of a traced

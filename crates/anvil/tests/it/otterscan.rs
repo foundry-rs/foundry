@@ -193,16 +193,31 @@ async fn ots_get_internal_operations_contract_selfdestruct() {
 
         let receipt = contract.goodbye().send().await.unwrap().get_receipt().await.unwrap();
 
+        let beneficiary = address!("0xDcDD539DA22bfFAa499dBEa4d37d086Dde196E75");
         let res = api.ots_get_internal_operations(receipt.transaction_hash).await.unwrap();
         assert_eq!(
             res,
             [InternalOperation {
                 r#type: OperationType::OpSelfDestruct,
                 from: contract_address,
-                to: address!("0xDcDD539DA22bfFAa499dBEa4d37d086Dde196E75"),
+                to: beneficiary,
                 value,
             }],
             "{hardfork}",
+        );
+
+        let hash = receipt.transaction_hash;
+        let before = api.ots_search_transactions_before(beneficiary, 0, 25).await.unwrap();
+        let after = api.ots_search_transactions_after(beneficiary, 0, 25).await.unwrap();
+        assert_eq!(
+            before.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(),
+            [hash],
+            "{hardfork}"
+        );
+        assert_eq!(
+            after.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(),
+            [hash],
+            "{hardfork}"
         );
     }
 }
