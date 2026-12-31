@@ -618,7 +618,8 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
         }
         a /** amount */ // explanation
             += a;
-        this.f{value: 1}( /** doc */
+        this.f{value: 1}(
+            /// doc
             a, b
         );
         uint256
@@ -2040,4 +2041,44 @@ fn variable_layout_measures_printed_int_types() {
     let path = Path::new("test.sol");
     assert_eq!(format(source, path, config.clone()), expected);
     assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn whitespace_after_block_comments_does_not_move_them() {
+    let expected = r#"contract C {
+    uint256 a; /* trailing */
+    uint256 b;
+    /* isolated */
+    uint256 c;
+
+    function f(
+        uint256 x, /* trailing */
+        uint256 y
+    )
+        external
+    {
+        x = y; /* trailing */
+        g(x); /* trailing */
+        /* isolated */
+        g(y);
+    } /* trailing */
+
+    /**
+     * doc
+     */
+    function g(uint256 x) internal {
+        assembly {
+            /* isolated */
+            let y := x /* trailing */
+            let z := y
+        }
+    }
+} /* trailing */
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    for line_break in ["\n", " \n", "\t \n", " \r\n"] {
+        let source = expected.replace("*/\n", &format!("*/{line_break}"));
+        assert_eq!(format(&source, path, config.clone()), expected);
+    }
 }

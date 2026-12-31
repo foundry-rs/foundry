@@ -242,10 +242,10 @@ impl<'ast> CommentGatherer<'ast> {
                 }
             }
             TokenKind::BlockComment { is_doc, .. } => {
-                let code_to_the_right = !matches!(
-                    self.text[self.pos + token.len as usize..].chars().next(),
-                    Some('\r' | '\n')
-                );
+                // Whitespace that ends the line is not printed, so it must not affect the style.
+                let code_to_the_right = !self.text[self.pos + token.len as usize..]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with(['\r', '\n']);
                 let style = match (self.code_to_the_left, code_to_the_right) {
                     (_, true) => CommentStyle::Mixed,
                     (false, false) => CommentStyle::Isolated,
