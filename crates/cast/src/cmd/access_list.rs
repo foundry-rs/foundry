@@ -14,7 +14,7 @@ use foundry_cli::{
     utils::{LoadConfig, get_chain},
 };
 use foundry_common::{FoundryTransactionBuilder, provider::ProviderBuilder, shell};
-use foundry_config::Config;
+use foundry_config::{Chain, Config};
 use foundry_wallets::{BrowserWalletOpts, WalletOpts};
 use std::str::FromStr;
 use tempo_alloy::TempoNetwork;
@@ -81,28 +81,33 @@ impl AccessListArgs {
             )?;
         }
         let requires_tempo = self.tx.tempo.is_tempo() || self.tx.tempo.session_id()?.is_some();
-        let (network, _) =
+        let (network, chain) =
             tempo::resolve_sender_network(&config, requires_tempo, &self.tx.tempo, &self.wallet)
                 .await?;
         if network.is_tempo() {
-            return self.run_with_network::<TempoNetwork>(config).await;
+            return self.run_with_network::<TempoNetwork>(config, chain).await;
         }
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_with_network::<Base>(config).await;
+            return self.run_with_network::<Base>(config, chain).await;
         }
-        self.run_with_network::<Ethereum>(config).await
+        self.run_with_network::<Ethereum>(config, chain).await
     }
 
-    async fn run_with_network<N: Network + Unpin>(self, config: Config) -> Result<()>
+    async fn run_with_network<N: Network + Unpin>(
+        self,
+        config: Config,
+        chain: Option<Chain>,
+    ) -> Result<()>
     where
         N::TransactionRequest: FoundryTransactionBuilder<N>,
     {
         let Self { to, sig, args, data, tx, force, rpc: _, wallet, browser, block } = self;
 
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
-        let chain_id = get_chain(config.chain, &provider).await?.id();
+        let chain = get_chain(chain.or(config.chain), &provider).await?;
+        let chain_id = chain.id();
         let (sender, is_browser, _) =
             read_only_sender::<N>(&browser, wallet.clone(), &tx, chain_id).await?;
         let sender = tempo::read_only_configurable_account_sender::<N>(
@@ -115,7 +120,7 @@ impl AccessListArgs {
         )
         .await?;
 
-        let builder = CastTxBuilder::new(&provider, tx, &config)
+        let builder = CastTxBuilder::for_chain(&provider, tx, &config, chain)
             .await?
             .with_to(to)
             .await?
