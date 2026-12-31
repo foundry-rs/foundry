@@ -17118,6 +17118,12 @@ contract SymbolicIntegerSkips {
             if (x + y == z + 7) assert(z + 7 - y == x);
         }
     }
+
+    // Both encodings are quick here. The race starts at once, since a quotient by a constant can
+    // also be one that z3 does not decide on bit-vectors.
+    function checkDigits(uint8 x, uint8 y) public pure {
+        if (x / 10 == y / 10 && x % 10 == y % 10) assert(x == y);
+    }
 }
 "#,
     );
@@ -17144,6 +17150,14 @@ contract SymbolicIntegerSkips {
         assert_eq!(linear["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {linear}");
         assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {linear}");
         assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let digits = json_test_result(&output, "checkDigits(uint8,uint8)");
+        let stats = &digits["symbolic"]["solver"]["stats"];
+        assert_eq!(digits["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {digits}");
+        assert_eq!(
+            stats["int_encoding_races"].as_u64() > Some(0),
+            raced,
+            "{encoding:?} {portfolio:?}: {digits}"
+        );
         let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
         let stats = &residue["symbolic"]["solver"]["stats"];
         assert_eq!(

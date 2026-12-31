@@ -16,8 +16,9 @@ use super::*;
 use crate::runtime::solver::normalize::SignedInterval;
 use std::cell::{Cell, RefCell};
 
-/// Returns whether a query has nonlinear arithmetic between symbolic words, the shape that
-/// bit-blasting handles poorly and the integer encoding targets.
+/// Returns whether a query has nonlinear arithmetic between symbolic words or divides by a
+/// constant that is no power of two, the shapes that bit-blasting handles poorly and the integer
+/// encoding targets.
 pub(in crate::runtime::solver) fn has_nonlinear_arithmetic(constraints: &[SymBoolExpr]) -> bool {
     constraints.iter().any(|constraint| {
         constraint
@@ -31,7 +32,9 @@ pub(in crate::runtime::solver) fn has_nonlinear_arithmetic(constraints: &[SymBoo
                     SymBinOp::UDiv | SymBinOp::URem | SymBinOp::SDiv | SymBinOp::SRem,
                     _,
                     right,
-                ) if right.as_const().is_none() => ControlFlow::Break(()),
+                ) if right.as_const().is_none_or(|divisor| !divisor.is_power_of_two()) => {
+                    ControlFlow::Break(())
+                }
                 SymExprKind::TernOp(..) => ControlFlow::Break(()),
                 _ => ControlFlow::Continue(()),
             })

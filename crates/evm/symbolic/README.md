@@ -1135,7 +1135,8 @@ operators only against a constant mask or a `0`/`1` word and shifts only by a
 constant; other queries stay bit-vector. Integer solvers decide many products
 and quotients that bit-blasting times out on, and lose on most other queries.
 So for a query that multiplies, divides, or takes a remainder between symbolic
-words or uses `addmod` or `mulmod`, the integer query starts first and the
+words, divides or takes a remainder by a constant that is no power of two, or
+uses `addmod` or `mulmod`, the integer query starts first and the
 configured solver's bit-vector query shortly after; for any other query, the
 integer query starts only once the bit-vector query has run for a short time
 without an answer, which rescues linear queries that bit-blasting is slow on,
