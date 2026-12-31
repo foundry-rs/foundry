@@ -49,15 +49,9 @@ where
             .map(|fork| fork.execution_chain_id())
             .unwrap_or_else(|| self.chain_id().to());
         let execution_chain_id = prepared.execution_chain_id(fallback_execution_chain_id)?;
-        let PreparedForkTransactionReplay {
-            transactions,
-            beneficiary,
-            gas_limit,
-            prevrandao,
-            source_block,
-            timestamp,
-            parent_beacon_block_root,
-        } = prepared;
+        let PreparedForkTransactionReplay { transactions, source_block } = prepared;
+        let timestamp = source_block.header().timestamp();
+        let parent_beacon_block_root = source_block.header().parent_beacon_block_root();
         eyre::ensure!(!transactions.is_empty(), "fork transaction replay prefix is empty");
         let next_timestamp = timestamp.checked_add(1).ok_or_else(|| {
             eyre::eyre!("fork transaction replay timestamp cannot be incremented")
@@ -86,12 +80,13 @@ where
         let mut replay_env = evm_env.clone();
         // Execute the prefix with the source block's coinbase so priority fees, COINBASE, and the
         // header miner match the source. Later blocks keep the local beneficiary.
-        replay_env.block_env.beneficiary = beneficiary;
+        replay_env.block_env.beneficiary = source_block.header().beneficiary();
         let local_gas_limit = replay_env.block_env.gas_limit;
+        let gas_limit = source_block.header().gas_limit();
         if gas_limit != 0 {
             replay_env.block_env.gas_limit = gas_limit;
         }
-        replay_env.block_env.prevrandao = prevrandao;
+        replay_env.block_env.prevrandao = source_block.header().mix_hash();
         let blob_excess_gas_and_price = replay_env.block_env.blob_excess_gas_and_price;
         replay_env.block_env.difficulty = source_block.header().difficulty();
         apply_chain_and_block_specific_env_changes_for_chain::<AnyNetwork>(
