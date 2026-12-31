@@ -1,6 +1,8 @@
 use super::symbolic_helpers::{
-    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_contract_json,
+    assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract,
+    symbolic_contract_json,
 };
+use alloy_primitives::{Address, bytes};
 use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 use serde_json::Value;
@@ -1038,4 +1040,119 @@ contract StaleExpectRevertInvalid is SelfTarget {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], "pass", "{result}");
     }
+}
+
+// Forge rebuilds a fork that a test rolls, also to its current block, so what the test changed on
+// the fork is gone. Selecting the active fork keeps it. Both make the caller persistent, even a
+// roll that fails without a fork.
+#[forgetest_init]
+async fn symbolic_fork_roll_to_current_block_is_incomplete(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    api.anvil_set_code(Address::repeat_byte(0x70), bytes!("00")).await.unwrap();
+    prj.add_test(
+        "SymbolicForkRoll.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Selector {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function select() external {
+        vm.selectFork(vm.activeFork());
+    }
+
+    function roll() external {
+        vm.rollFork(1);
+    }
+}
+
+contract SymbolicForkRoll is Test {
+    address constant TOKEN = 0x7070707070707070707070707070707070707070;
+
+    function checkRoll(uint256 value) public {
+        vm.store(TOKEN, 0, bytes32(value));
+        vm.rollFork(block.number);
+        assert(uint256(vm.load(TOKEN, 0)) == value);
+    }
+
+    function testRoll() public {
+        checkRoll(1);
+    }
+
+    function checkRollById(uint256 value) public {
+        vm.store(TOKEN, 0, bytes32(value));
+        vm.rollFork(vm.activeFork(), block.number);
+        assert(uint256(vm.load(TOKEN, 0)) == value);
+    }
+
+    function testRollById() public {
+        checkRollById(1);
+    }
+
+    function checkSelect(uint256 value) public {
+        vm.store(TOKEN, 0, bytes32(value));
+        vm.selectFork(vm.activeFork());
+        assert(uint256(vm.load(TOKEN, 0)) == value);
+    }
+
+    function checkSelectingContractPersists() public {
+        Selector selector = new Selector();
+        assert(!vm.isPersistent(address(selector)));
+        selector.select();
+        assert(vm.isPersistent(address(selector)));
+    }
+
+    function testSelectingContractPersists() public {
+        checkSelectingContractPersists();
+    }
+}
+
+// Runs without a fork.
+contract SymbolicFailedForkRoll is Test {
+    function rollPersists() internal returns (bool) {
+        Selector selector = new Selector();
+        (bool success,) = address(selector).call(abi.encodeCall(Selector.roll, ()));
+        assert(!success);
+        return vm.isPersistent(address(selector));
+    }
+
+    function checkPersists() public {
+        assert(rollPersists());
+    }
+
+    function checkPersistsNot() public {
+        assert(!rollPersists());
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkRoll")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicForkRoll.t.sol:SymbolicForkRoll
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic fork creation and fork block mutation must happen before symbolic execution] checkRoll(uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic fork creation and fork block mutation must happen before symbolic execution] checkRollById(uint256) (block: 0) ([METRICS])
+[PASS] checkSelect(uint256) ([METRICS])
+[PASS] checkSelectingContractPersists() ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testRoll() (block: 0) ([GAS])
+[FAIL: panic: assertion failed (0x01)] testRollById() (block: 0) ([GAS])
+[PASS] testSelectingContractPersists() ([GAS])
+Suite result: FAILED. 3 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicFailedForkRoll")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicForkRoll.t.sol:SymbolicFailedForkRoll
+[PASS] checkPersists() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkPersistsNot() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }

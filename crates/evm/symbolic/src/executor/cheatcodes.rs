@@ -2588,9 +2588,12 @@ impl SymbolicExecutor {
                 let id = SymExpr::constant(&mut self.cx, id);
                 Ok(CheatcodeOutcome::Continue(vec![id]))
             }
+            // Like in Forge, a contract that selects or rolls a fork persists, even if that fails.
             selectForkCall::SELECTOR => {
                 let id = read_constrained_word(&mut self.cx, 0, "symbolic vm.selectFork id")?;
                 if executor.active_fork_id == Some(id) {
+                    let caller = state.address;
+                    state.persistent_accounts.insert(caller);
                     return Ok(CheatcodeOutcome::Continue(Vec::new()));
                 }
                 Err(SymbolicError::Unsupported(
@@ -2598,37 +2601,24 @@ impl SymbolicExecutor {
                 ))
             }
             rollFork_0Call::SELECTOR if executor.active_fork_id.is_none() => {
+                let caller = state.address;
+                state.persistent_accounts.insert(caller);
                 Ok(CheatcodeOutcome::Revert(error_string_return_data(
                     &mut self.cx,
                     "vm.rollFork: No fork active",
                 )))
             }
-            rollFork_0Call::SELECTOR | rollFork_2Call::SELECTOR => {
-                let with_id = selector == rollFork_2Call::SELECTOR;
-                let active_fork = !with_id
-                    || executor.active_fork_id
-                        == Some(read_constrained_word(&mut self.cx, 0, "symbolic vm.rollFork id")?);
-                let block_number = read_constrained_word(
-                    &mut self.cx,
-                    usize::from(with_id),
-                    "symbolic vm.rollFork block number",
-                )?;
-                let current =
-                    state.block.number.as_const_or("symbolic vm.rollFork current block")?;
-                if active_fork && block_number == current {
-                    return Ok(CheatcodeOutcome::Continue(Vec::new()));
-                }
-                Err(SymbolicError::Unsupported(
-                    "symbolic vm.rollFork cannot change the active fork block during symbolic execution",
-                ))
-            }
+            // Forge drops the changes that the test made to a fork that it rolls, also to the
+            // current block.
             createFork_0Call::SELECTOR
             | createFork_1Call::SELECTOR
             | createFork_2Call::SELECTOR
             | createSelectFork_0Call::SELECTOR
             | createSelectFork_1Call::SELECTOR
             | createSelectFork_2Call::SELECTOR
+            | rollFork_0Call::SELECTOR
             | rollFork_1Call::SELECTOR
+            | rollFork_2Call::SELECTOR
             | rollFork_3Call::SELECTOR => Err(SymbolicError::Unsupported(
                 "symbolic fork creation and fork block mutation must happen before symbolic execution",
             )),
