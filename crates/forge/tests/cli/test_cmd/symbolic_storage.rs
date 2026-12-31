@@ -2270,6 +2270,333 @@ Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The slots of a fixed-size array and of the lists of a mapping, of an entry that a condition
+// selects, and of an index that a hash gives are no other mapping entry, unless the index is large.
+#[forgetest_init]
+fn symbolic_storage_layout_compares_indices_and_conditions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageKeys.t.sol",
+        r#"
+contract SymbolicFixedArrayIndex {
+    uint256[4] quarter;
+    mapping(uint256 => uint256)[2] books;
+    mapping(address => mapping(address => uint256)) claims;
+    mapping(address => uint256) balance;
+
+    function checkArrayWriteKeepsBalance(address user, uint256 amount, uint256 i, uint256 value)
+        public
+    {
+        balance[user] = amount;
+        quarter[i] = value;
+        assert(balance[user] == amount);
+    }
+
+    function checkBalanceWriteKeepsArray(address user, uint256 amount, uint256 i) public {
+        require(i < 4);
+        uint256 before = quarter[i];
+        balance[user] = amount;
+        assert(quarter[i] == before);
+    }
+
+    function checkBookWriteKeepsClaims(address a, address b, uint256 i, uint256 id, uint256 value)
+        public
+    {
+        uint256 before = claims[a][b];
+        books[i][id] = value;
+        assert(claims[a][b] == before);
+    }
+
+    function checkHashedIndexKeepsBalance(address user, uint256 amount, uint256 seed) public {
+        balance[user] = amount;
+        quarter[uint256(keccak256(abi.encode(seed))) % 4] = 7;
+        assert(balance[user] == amount);
+    }
+
+    // `i == j`.
+    function checkElementsAreDistinct(uint256 i, uint256 j) public {
+        quarter[i] = 1;
+        quarter[j] = 2;
+        assert(quarter[i] == 1);
+    }
+
+    // `i == j`.
+    function checkBooksAreDistinct(uint256 i, uint256 j, uint256 id) public {
+        books[i][id] = 1;
+        books[j][id] = 2;
+        assert(books[i][id] == 1);
+    }
+
+    // `index == keccak(user, 7) - quarter.slot`.
+    function checkRawIndexReachesNoBalance(address user, uint256 index) public {
+        balance[user] = 1;
+        assembly {
+            sstore(add(quarter.slot, index), 2)
+        }
+        assert(balance[user] == 1);
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicListTail {
+    mapping(address => uint256[]) lists;
+    mapping(address => uint256) balance;
+
+    function fill(uint256[] storage list) internal {
+        list.push(1);
+        list.push(2);
+        list.push(3);
+    }
+
+    function checkSwapAndPopKeepsOtherList(address owner, address other, uint256 i) public {
+        require(owner != other);
+        lists[other].push(9);
+        uint256[] storage list = lists[owner];
+        fill(list);
+        list[i] = list[list.length - 1];
+        list.pop();
+        assert(lists[other][0] == 9);
+    }
+
+    function checkPushAfterWriteKeepsBalance(address user, address owner, uint256 amount, uint256 i)
+        public
+    {
+        balance[user] = amount;
+        uint256[] storage list = lists[owner];
+        fill(list);
+        list[i] = 5;
+        list.push(4);
+        assert(balance[user] == amount);
+    }
+
+    function checkHashedIndexKeepsBalance(address user, address owner, uint256 amount, uint256 seed)
+        public
+    {
+        uint256[] storage list = lists[owner];
+        fill(list);
+        balance[user] = amount;
+        list[uint256(keccak256(abi.encode(seed))) % list.length] = 7;
+        assert(balance[user] == amount);
+    }
+
+    // `owner == other` and `i == 0`.
+    function checkSwapAndPopKeepsFirst(address owner, address other, uint256 i) public {
+        lists[other].push(9);
+        uint256[] storage list = lists[owner];
+        fill(list);
+        list[i] = list[list.length - 1];
+        list.pop();
+        assert(lists[other][0] == 9);
+    }
+}
+
+contract SymbolicOneBitIndex {
+    uint256[] slots;
+    mapping(uint256 => uint256[2]) rounds;
+    mapping(address => uint256[3]) book;
+    mapping(address => uint256) balance;
+
+    function checkDynamicArray(address user, uint256 amount, uint256 epoch) public {
+        slots.push(0);
+        slots.push(0);
+        balance[user] = amount;
+        slots[epoch % 2] = 1;
+        assert(balance[user] == amount);
+    }
+
+    function checkArrayInMapping(address user, uint256 amount, uint256 epoch) public {
+        balance[user] = amount;
+        rounds[7][epoch % 2] = 1;
+        assert(balance[user] == amount);
+    }
+
+    function checkBoolIndex(address user, address other, uint256 amount, uint256 x) public {
+        balance[user] = amount;
+        uint256 i;
+        assembly {
+            i := lt(x, 5)
+        }
+        book[other][i] = 7;
+        assert(balance[user] == amount);
+    }
+
+    // `epoch % 2 == 1`.
+    function checkElementsAreDistinct(uint256 epoch) public {
+        rounds[7][1] = 1;
+        rounds[7][epoch % 2] = 2;
+        assert(rounds[7][1] == 1);
+    }
+}
+
+contract SymbolicChosenPointer {
+    struct Pool {
+        uint256 reserve;
+        uint256 volume;
+    }
+
+    mapping(address => Pool) pools;
+    mapping(address => uint256) balance;
+    Pool main;
+
+    function checkChosenPoolsKeepBalance(
+        address user,
+        address x,
+        address y,
+        uint256 amount,
+        bool flip
+    ) public {
+        balance[user] = amount;
+        Pool storage a = pools[x];
+        Pool storage b = pools[y];
+        (Pool storage from, Pool storage to) = flip ? (a, b) : (b, a);
+        from.volume = 7;
+        to.volume = 8;
+        assert(balance[user] == amount);
+    }
+
+    function checkMainOrPoolKeepsBalance(address user, address x, uint256 amount, bool useMain)
+        public
+    {
+        balance[user] = amount;
+        Pool storage pool = pools[x];
+        Pool storage target = useMain ? main : pool;
+        target.volume = 1;
+        assert(balance[user] == amount);
+    }
+
+    // `x == y`.
+    function checkChosenPoolsAreDistinct(address x, address y, bool flip) public {
+        Pool storage a = pools[x];
+        Pool storage b = pools[y];
+        (Pool storage from, Pool storage to) = flip ? (a, b) : (b, a);
+        from.volume = 7;
+        to.volume = 8;
+        assert(from.volume == 7);
+    }
+}
+
+contract SymbolicFoldedArrayEntry {
+    mapping(uint256 => mapping(uint256 => uint256[4])) values;
+
+    // `a == 7`, `b == 9` and `i == j`.
+    function checkEntriesAreDistinct(uint256 a, uint256 b, uint256 i, uint256 j) public {
+        require(i < 4 && j < 4);
+        values[7][9][i] = 1;
+        values[a][b][j] = 2;
+        assert(values[7][9][i] == 1);
+    }
+}
+"#,
+    );
+
+    // No source spells the key of `RESERVE`, whose slot the optimizer folds.
+    prj.add_lib(
+        "book/Book.sol",
+        r#"
+library Accounts {
+    address internal constant RESERVE = address(uint160(uint256(keccak256("book.reserve"))));
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicChosenFoldedKey.t.sol",
+        r#"
+import {Accounts} from "../lib/book/Book.sol";
+
+contract SymbolicChosenFoldedKey {
+    struct Position {
+        uint256 assets;
+        uint256 debt;
+    }
+
+    mapping(address => Position) positions;
+
+    // `owner == RESERVE` and `isReserve`.
+    function checkOtherDebt(address owner, address other, bool isReserve) public {
+        require(owner != other);
+        Position storage reserve = positions[Accounts.RESERVE];
+        Position storage position = positions[other];
+        positions[owner].debt = 5;
+        (isReserve ? reserve : position).debt = 7;
+        assert(positions[owner].debt == 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicFixedArrayIndex")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicStorageKeys.t.sol:SymbolicFixedArrayIndex
+[PASS] checkArrayWriteKeepsBalance(address,uint256,uint256,uint256) ([METRICS])
+[PASS] checkBalanceWriteKeepsArray(address,uint256,uint256) ([METRICS])
+[PASS] checkBookWriteKeepsClaims(address,address,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBooksAreDistinct(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkElementsAreDistinct(uint256,uint256) ([METRICS])
+[PASS] checkHashedIndexKeepsBalance(address,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRawIndexReachesNoBalance(address,uint256) ([METRICS])
+Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicListTail")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicStorageKeys.t.sol:SymbolicListTail
+[PASS] checkHashedIndexKeepsBalance(address,address,uint256,uint256) ([METRICS])
+[PASS] checkPushAfterWriteKeepsBalance(address,address,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSwapAndPopKeepsFirst(address,address,uint256) ([METRICS])
+[PASS] checkSwapAndPopKeepsOtherList(address,address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicOneBitIndex")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicStorageKeys.t.sol:SymbolicOneBitIndex
+[PASS] checkArrayInMapping(address,uint256,uint256) ([METRICS])
+[PASS] checkBoolIndex(address,address,uint256,uint256) ([METRICS])
+[PASS] checkDynamicArray(address,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkElementsAreDistinct(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicChosenPointer")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicStorageKeys.t.sol:SymbolicChosenPointer
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChosenPoolsAreDistinct(address,address,bool) ([METRICS])
+[PASS] checkChosenPoolsKeepBalance(address,address,address,uint256,bool) ([METRICS])
+[PASS] checkMainOrPoolKeepsBalance(address,address,uint256,bool) ([METRICS])
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // The optimizer folds the slot of `values[7][9]` into a constant that is no fixed slot.
+    prj.update_config(|config| config.optimizer = Some(true));
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicFoldedArrayEntry")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicStorageKeys.t.sol:SymbolicFoldedArrayEntry
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEntriesAreDistinct(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    // Nor is the slot for a key that no search finds, so the words of the two slots decide.
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicChosenFoldedKey")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicChosenFoldedKey.t.sol:SymbolicChosenFoldedKey
+[FAIL: incomplete symbolic execution ([..]] checkOtherDebt(address,address,bool) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // A symbolic Keccak compared with a hash computed during the run, or with a symbolic Keccak over a
 // different input length, is decided by its input instead of a free alias. The optimizer folds the
 // slots of `balances[KEY]` and `nested[KEY][1]` into constants. The storage layout and source
