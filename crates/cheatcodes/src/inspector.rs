@@ -4070,9 +4070,34 @@ const fn recorded_call_state_account<E>(call: &MessageExt<E>) -> Address {
     }
 }
 
-/// Returns the [`spec::Cheatcode`] definition for a given [`spec::CheatcodeDef`] implementor.
-const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<'static> {
-    T::CHEATCODE
+/// Only the metadata used during dispatch. Keeping this separate lets the linker discard the
+/// full cheatcode specification, including its NatSpec and Solidity declaration.
+struct DispatchInfo {
+    id: &'static str,
+    signature: &'static str,
+    selector: [u8; 4],
+    mutability: spec::Mutability,
+    group: spec::Group,
+    /// The replacement, if deprecated. Some deprecated cheatcodes have no replacement.
+    deprecated: Option<Option<&'static str>>,
+}
+
+impl DispatchInfo {
+    const fn of<T: spec::CheatcodeDef>(_: &T) -> &'static Self {
+        const {
+            &Self {
+                id: T::CHEATCODE.func.id,
+                signature: T::CHEATCODE.func.signature,
+                selector: T::SELECTOR,
+                mutability: T::CHEATCODE.func.mutability,
+                group: T::CHEATCODE.group,
+                deprecated: match T::CHEATCODE.status {
+                    spec::Status::Deprecated(replacement) => Some(replacement),
+                    _ => None,
+                },
+            }
+        }
+    }
 }
 
 /// Applies `calls` if its result depends on nothing but its arguments, and returns `None` for any
@@ -4085,7 +4110,7 @@ pub fn apply_pure_cheatcode(calls: &Vm::VmCalls) -> Option<Result> {
             match calls {
                 $(Vm::VmCalls::$variant(cheat) => cheat
                     .apply_context_free()
-                    .map_err(|error| error.with_cheatcode_name(cheatcode_of(cheat))),)*
+                    .map_err(|error| error.with_cheatcode_name(DispatchInfo::of(cheat).signature)),)*
                 _ => return None,
             }
         };
@@ -4184,14 +4209,14 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     macro_rules! get_cheatcode {
         ($($variant:ident),*) => {
             match calls {
-                $(Vm::VmCalls::$variant(cheat) => cheatcode_of(cheat),)*
+                $(Vm::VmCalls::$variant(cheat) => DispatchInfo::of(cheat),)*
             }
         };
     }
     let cheat = vm_calls!(get_cheatcode);
 
-    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.func.id).entered();
-    trace!(target: "cheatcodes", cheat = %cheat.func.signature, "applying");
+    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.id).entered();
+    trace!(target: "cheatcodes", cheat = %cheat.signature, "applying");
 
     if std::mem::take(&mut ccx.state.isolation_loaded_in_place) {
         let loaded = running_loaded_slots(ccx.evm.state());
@@ -4199,8 +4224,8 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
         ccx.state.isolation_loaded = loaded.unwrap_or_default();
     }
 
-    if let spec::Status::Deprecated(replacement) = cheat.status {
-        ccx.state.deprecated.insert(cheat.func.signature, replacement);
+    if let Some(replacement) = cheat.deprecated {
+        ccx.state.deprecated.insert(cheat.signature, replacement);
     }
     ccx.state.unrepeatable |= !repeat::is_repeatable(calls, cheat);
 
@@ -4218,7 +4243,7 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
             }
         };
     }
-    let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.func.selector_bytes) {
+    let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.selector) {
         Err(fmt_err!("disabled during restricted execution"))
     } else if let Some(trace) = &mut ccx.state.failure_trace
         && has_host_effects(calls)
@@ -4242,7 +4267,7 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     } else {
         vm_calls!(dispatch)
     }
-    .map_err(|error| error.with_cheatcode_name(cheat));
+    .map_err(|error| error.with_cheatcode_name(cheat.signature));
 
     trace!(
         target: "cheatcodes",
@@ -4301,7 +4326,7 @@ const fn has_host_effects(call: &Vm::VmCalls) -> bool {
 /// Returns whether `call` of `cheatcode` can give a call that runs again from the same state with
 /// the same seed another result: it reads files or environment variables, uses a fork or state that
 /// runs share, or [has effects outside the EVM](has_host_effects).
-fn uses_host(call: &Vm::VmCalls, cheatcode: &spec::Cheatcode<'_>) -> bool {
+fn uses_host(call: &Vm::VmCalls, cheatcode: &DispatchInfo) -> bool {
     match call {
         // Artifacts do not change while tests run, unlike other files.
         Vm::VmCalls::deployCode_0(Vm::deployCode_0Call { artifactPath, .. })
