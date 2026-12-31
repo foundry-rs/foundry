@@ -250,10 +250,12 @@ pub struct SymbolicConfig {
     /// merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
-    /// Halmos-compatible alias for `max_depth`, which it overrides when set.
+    /// Halmos-compatible alias for `max_depth`, which it overrides when set, unless the test sets
+    /// `max_depth` inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<u32>,
-    /// Halmos-compatible alias for `max_paths`, which it overrides when set.
+    /// Halmos-compatible alias for `max_paths`, which it overrides when set, unless the test sets
+    /// `max_paths` inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     /// Maximum number of opcodes to execute along one symbolic path.

@@ -2929,6 +2929,38 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A native limit wins over the Halmos flag for the same limit.
+#[forgetest_init]
+fn symbolic_native_limits_override_halmos_limits(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNativeLimits.t.sol",
+        r#"
+contract SymbolicNativeLimits {
+    /// @custom:halmos --width 1
+    /// forge-config: default.symbolic.max_paths = 100
+    function checkPaths(uint256 x) public pure {
+        if (x > 7) assert(x != 7);
+    }
+
+    /// @custom:halmos --depth 10
+    /// forge-config: default.symbolic.max_depth = 10000
+    function checkDepth(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicNativeLimits"))).success().stdout_eq(str![
+        [r#"
+...
+[PASS] checkDepth(uint256) ([METRICS])
+[PASS] checkPaths(uint256) ([METRICS])
+...
+"#]
+    ]);
+}
+
 #[forgetest_init]
 fn symbolic_warns_about_unknown_inline_config_keys(prj: _, cmd: _) {
     prj.add_test(

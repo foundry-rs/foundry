@@ -1949,7 +1949,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_DEPTH"
       ],
-      "description": "Halmos-compatible alias for `max_depth`, which it overrides when set."
+      "description": "Halmos-compatible alias for `max_depth`, which it overrides when set, unless the test sets\n`max_depth` inline."
     },
     {
       "key": "symbolic.width",
@@ -1960,7 +1960,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_WIDTH"
       ],
-      "description": "Halmos-compatible alias for `max_paths`, which it overrides when set."
+      "description": "Halmos-compatible alias for `max_paths`, which it overrides when set, unless the test sets\n`max_paths` inline."
     },
     {
       "key": "symbolic.max_depth",
