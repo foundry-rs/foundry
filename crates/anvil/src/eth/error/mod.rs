@@ -28,8 +28,6 @@ pub enum BlockchainError {
     Pool(#[from] PoolError),
     #[error("No signer available")]
     NoSignerAvailable,
-    #[error("Chain Id not available")]
-    ChainIdNotAvailable,
     #[error("Invalid input: `max_priority_fee_per_gas` greater than `max_fee_per_gas`")]
     InvalidFeeInput,
     #[error("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")]
@@ -66,8 +64,6 @@ pub enum BlockchainError {
     EvmError(InstrStop),
     #[error("Evm override error: {0}")]
     EvmOverrideError(String),
-    #[error("Invalid url {0:?}")]
-    InvalidUrl(String),
     #[error("unsupported fork network for chain {chain_id}: {reason}")]
     UnsupportedForkNetwork { chain_id: u64, reason: &'static str },
     #[error("Internal error: {0:?}")]
@@ -92,10 +88,6 @@ pub enum BlockchainError {
     /// Thrown when replaying a mined transaction no longer reproduces its mined success or failure.
     #[error("replay of transaction {0} does not match its mined result")]
     ReplayMismatch(B256),
-    #[error("Trie error: {0}")]
-    TrieError(String),
-    #[error("{0}")]
-    UintConversion(&'static str),
     #[error("State override error: {0}")]
     StateOverrideError(String),
     #[error("Timestamp error: {0}")]
@@ -146,8 +138,6 @@ pub enum BlockchainError {
     #[cfg(feature = "base")]
     #[error("Base transactions require native Base execution; run Anvil with --network base")]
     BaseTransactionUnsupported,
-    #[error("Unknown transaction type not supported")]
-    UnknownTransactionType,
     #[error("Excess blob gas not set.")]
     ExcessBlobGasNotSet,
     #[error("{0}")]
@@ -606,15 +596,13 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
         },
         err @ (BlockchainError::UnsupportedTransactionEncoding(_)
         | BlockchainError::DataUnavailable
-        | BlockchainError::TrieError(_)
         | BlockchainError::DatabaseError(_)
         | BlockchainError::Message(_)) => RpcError::internal_error_with(err.to_string()),
         #[cfg(feature = "base")]
         err @ BlockchainError::BaseTransactionUnsupported => {
             RpcError::invalid_params(err.to_string())
         }
-        err @ (BlockchainError::ChainIdNotAvailable
-        | BlockchainError::InvalidFeeInput
+        err @ (BlockchainError::InvalidFeeInput
         | BlockchainError::ConflictingFeeFields
         | BlockchainError::FailedToDecodeTransaction
         | BlockchainError::FailedToDecodeReceipt
@@ -623,10 +611,8 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
         | BlockchainError::SignerError(_)
         | BlockchainError::FeeHistory(_)
         | BlockchainError::EvmOverrideError(_)
-        | BlockchainError::InvalidUrl(_)
         | BlockchainError::UnsupportedForkNetwork { .. }
         | BlockchainError::BlockOutOfRange(_, _)
-        | BlockchainError::UintConversion(_)
         | BlockchainError::StateOverrideError(_)
         | BlockchainError::TimestampError(_)
         | BlockchainError::EIP1559TransactionUnsupportedAtHardfork
@@ -635,7 +621,6 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
         | BlockchainError::EIP7702TransactionUnsupportedAtHardfork
         | BlockchainError::DepositTransactionUnsupported
         | BlockchainError::TempoTransactionUnsupported
-        | BlockchainError::UnknownTransactionType
         | BlockchainError::ExcessBlobGasNotSet
         | BlockchainError::InvalidTransactionRequest(_)) => {
             RpcError::invalid_params(err.to_string())
