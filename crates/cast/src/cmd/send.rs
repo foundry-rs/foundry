@@ -166,23 +166,36 @@ impl SendTxArgs {
             }
         }
 
+        let config = self.send_tx.eth.load_config()?;
         let (network, chain, signer, tempo_access_key) =
-            tempo::resolve_transaction_network_and_signer(&self.tx.tempo, &self.send_tx.eth)
-                .await?;
+            tempo::resolve_transaction_network_and_signer_with_config(
+                &self.tx.tempo,
+                &self.send_tx.eth,
+                &config,
+            )
+            .await?;
+        let config = Some(config);
 
         if network.is_tempo() {
             return self
-                .run_generic_inner::<TempoNetwork>(signer, tempo_access_key, None, None, chain)
+                .run_generic_inner::<TempoNetwork>(
+                    config,
+                    signer,
+                    tempo_access_key,
+                    None,
+                    None,
+                    chain,
+                )
                 .await;
         }
 
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_generic_inner::<Base>(signer, None, None, None, chain).await;
+            return self.run_generic_inner::<Base>(config, signer, None, None, None, chain).await;
         }
 
-        self.run_generic_inner::<Ethereum>(signer, None, None, None, chain).await
+        self.run_generic_inner::<Ethereum>(config, signer, None, None, None, chain).await
     }
 
     /// Sends hex-encoded calldata `data` to `to` from the Tempo account that `account` signs for,
@@ -196,13 +209,15 @@ impl SendTxArgs {
         account: TempoAccountSigner,
     ) -> Result<()> {
         Self::calldata(NameOrAddress::Address(to), data, send_tx, tx, force)
-            .run_generic_inner::<TempoNetwork>(None, None, None, Some(account), None)
+            .run_generic_inner::<TempoNetwork>(None, None, None, None, Some(account), None)
             .await
     }
 
-    /// Runs a contract call with an already resolved browser signer.
+    /// Runs a contract call with an already resolved browser signer and the caller's config, if
+    /// it loaded one.
     pub(crate) async fn run_generic_with_browser<N: Network>(
         self,
+        config: Option<Config>,
         browser: BrowserSigner<N>,
     ) -> Result<()>
     where
@@ -211,11 +226,13 @@ impl SendTxArgs {
         N::TransactionRequest: FoundryTransactionBuilder<N>,
         N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
     {
-        self.run_generic_inner::<N>(None, None, Some(browser), None, None).await
+        self.run_generic_inner::<N>(config, None, None, Some(browser), None, None).await
     }
 
+    /// Sends the transaction with the caller's config, if it loaded one.
     pub(crate) async fn run_generic<N: Network>(
         self,
+        config: Option<Config>,
         pre_resolved_signer: Option<WalletSigner>,
         access_key: Option<TempoAccountsWallet>,
     ) -> Result<()>
@@ -225,13 +242,14 @@ impl SendTxArgs {
         N::TransactionRequest: FoundryTransactionBuilder<N>,
         N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
     {
-        self.run_generic_inner::<N>(pre_resolved_signer, access_key, None, None, None).await
+        self.run_generic_inner::<N>(config, pre_resolved_signer, access_key, None, None, None).await
     }
 
-    /// Sends the transaction. `chain` is the chain the caller already resolved, which is otherwise
-    /// read from the config or the RPC.
+    /// Sends the transaction. `config` and `chain` are what the caller already loaded and resolved,
+    /// which are otherwise loaded and read from the config or the RPC.
     async fn run_generic_inner<N: Network>(
         self,
+        config: Option<Config>,
         mut pre_resolved_signer: Option<WalletSigner>,
         mut access_key: Option<TempoAccountsWallet>,
         pre_resolved_browser: Option<BrowserSigner<N>>,
@@ -318,7 +336,10 @@ impl SendTxArgs {
             }
         }
 
-        let config = send_tx.eth.load_config()?;
+        let config = match config {
+            Some(config) => config,
+            None => send_tx.eth.load_config()?,
+        };
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
         // The provider is not consulted for fee tokens in `--curl` mode.
         let fee_provider = (!config.eth_rpc_curl).then_some(&provider);

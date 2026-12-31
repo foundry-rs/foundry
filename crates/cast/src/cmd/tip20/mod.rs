@@ -198,7 +198,7 @@ pub(crate) async fn send_tip20_transaction(
 ) -> Result<()> {
     let (signer, access_key) = resolve_tip20_signer(&send_tx, &tx).await?;
     SendTxArgs::contract_call(NameOrAddress::Address(to), data, send_tx, tx)
-        .run_generic::<TempoNetwork>(signer, access_key)
+        .run_generic::<TempoNetwork>(None, signer, access_key)
         .await
 }
 
