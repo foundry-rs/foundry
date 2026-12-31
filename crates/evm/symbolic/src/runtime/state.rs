@@ -502,7 +502,7 @@ fn simplify_expr_cached(
         cache.words.insert(expr.clone(), constant.clone());
         return constant;
     }
-    let simplified = ensure_sufficient_stack(|| match expr.kind() {
+    let mut simplified = ensure_sufficient_stack(|| match expr.kind() {
         SymExprKind::Const(_) | SymExprKind::GasLeft(_) => expr.clone(),
         SymExprKind::Var(symbol) => {
             model.get(symbol).map_or_else(|| expr.clone(), |value| SymExpr::constant(cx, *value))
@@ -574,6 +574,13 @@ fn simplify_expr_cached(
             }
         }
     });
+    // A rewrite can make a condition that the facts decide, such as `a != 0` in
+    // `one_bit_word(a) + k => ite(a != 0, k + 1, k)`.
+    while let SymExprKind::Ite(condition, then_expr, else_expr) = simplified.kind()
+        && let Some(branch) = facts.eval_known_bool(condition)
+    {
+        simplified = if branch { then_expr.clone() } else { else_expr.clone() };
+    }
     cache.words.insert(expr.clone(), simplified.clone());
     simplified
 }
@@ -1306,6 +1313,10 @@ impl PathState {
         }
         let cond = simplified.first_ite_condition()?;
         if cond.contains_gasleft() {
+            return None;
+        }
+        // Splitting on a condition that the path fixes would run the current step again for ever.
+        if ConstraintFacts::cached(cx, &self.constraints).eval_known_bool(&cond).is_some() {
             return None;
         }
         let mut probe = self.constraints.clone();

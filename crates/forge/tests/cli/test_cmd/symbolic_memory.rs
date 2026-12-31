@@ -1892,3 +1892,41 @@ Suite result: FAILED. 2 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// The offset of the outer read is a byte of `table`, which can only be zero or one once the first
+// entry is ruled out. Each path fixes that offset and goes on.
+#[forgetest_init]
+fn symbolic_memory_reads_at_loaded_offset(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLoadedOffset.t.sol",
+        r#"
+contract SymbolicLoadedOffset {
+    function lookup(uint256 index) internal pure returns (uint256 value) {
+        bytes memory table = hex"03010100";
+        bytes memory values = hex"0a0b0c0d";
+        assembly {
+            let offset := byte(0, mload(add(add(table, 0x20), index)))
+            value := byte(0, mload(add(add(values, 0x20), offset)))
+        }
+    }
+
+    function checkNeverReadsUnlisted(uint256 index) public pure {
+        if (index < 4) assert(lookup(index) != 0x0c);
+    }
+
+    function checkReadsListed(uint256 index) public pure {
+        if (index < 4) assert(lookup(index) != 0x0b);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoadedOffset")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[PASS] checkNeverReadsUnlisted(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReadsListed(uint256) ([METRICS])
+...
+"#]]);
+}
