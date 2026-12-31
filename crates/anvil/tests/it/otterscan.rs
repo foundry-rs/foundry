@@ -1,7 +1,7 @@
 //! Tests for otterscan endpoints.
 
 use crate::abi::Multicall;
-use alloy_network::{AnyNetwork, AnyTransactionReceipt, TransactionResponse};
+use alloy_network::{AnyNetwork, AnyTransactionReceipt, ReceiptResponse, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
@@ -459,8 +459,34 @@ async fn ots_get_transaction_error() {
     let receipt = contract.trigger_revert().send().await.unwrap().get_receipt().await.unwrap();
 
     let err = api.ots_get_transaction_error(receipt.transaction_hash).await.unwrap();
-    let expected = Contract::CustomError { msg: String::from("RevertStringFooBar") }.abi_encode();
-    assert_eq!(err, Bytes::from(expected));
+    let expected =
+        Bytes::from(Contract::CustomError { msg: String::from("RevertStringFooBar") }.abi_encode());
+    assert_eq!(err, expected);
+
+    let ok = send(&provider, transfer()).await;
+    let empty = send(&provider, TransactionRequest::default().to(*contract.address())).await;
+    assert!(!empty.status());
+    let halt_to = Address::random();
+    api.anvil_set_code(halt_to, Bytes::from_static(&[0xfe])).await.unwrap();
+    let halt = send(&provider, TransactionRequest::default().to(halt_to)).await;
+    assert!(!halt.status());
+
+    let fork_block = provider.get_block_number().await.unwrap();
+    let (fork_api, _fork) = spawn(
+        NodeConfig::test()
+            .with_eth_rpc_url(Some(handle.http_endpoint()))
+            .with_fork_block_number(Some(fork_block)),
+    )
+    .await;
+
+    let err = fork_api.ots_get_transaction_error(receipt.transaction_hash).await.unwrap();
+    assert_eq!(err, expected);
+    let ok_err = fork_api.ots_get_transaction_error(ok.transaction_hash).await.unwrap();
+    assert!(ok_err.is_empty(), "{ok_err}");
+    let empty_err = fork_api.ots_get_transaction_error(empty.transaction_hash).await.unwrap();
+    assert!(empty_err.is_empty(), "{empty_err}");
+    let halt_err = fork_api.ots_get_transaction_error(halt.transaction_hash).await.unwrap();
+    assert!(halt_err.is_empty(), "{halt_err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
