@@ -771,7 +771,7 @@ impl SmtLibSubprocessSolver {
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
         smt_constraints: &[SymBoolExpr],
-        mut congruence: Option<CongruencePlan>,
+        congruence: Option<CongruencePlan>,
         defer_hard_arith_without_witness: bool,
         split_mode: GroupSplitMode,
     ) -> Result<BranchFeasibility, SymbolicError> {
@@ -790,29 +790,51 @@ impl SmtLibSubprocessSolver {
             self.cache_unsat_superset(cache_key);
             return Ok(BranchFeasibility::Unsat);
         }
+        // Nearly every branch is asked about before its other side was decided, so only look for
+        // the answer to that side up front when its query already ran.
         if defer_hard_arith_without_witness
+            && split_mode == GroupSplitMode::All
             && let Some((condition, base)) = constraints.split_last()
-            && {
-                let normalized_base =
-                    normalize_sat_constraints(cx, base, &mut self.normalization_cache);
-                self.sat_cache.get(&normalized_base) == Some(&true)
-            }
-            && {
-                let mut complement = Vec::with_capacity(constraints.len());
-                complement.extend(base.iter().cloned());
-                complement.push(condition.clone().not(cx));
-                let normalized_complement =
-                    normalize_sat_constraints(cx, &complement, &mut self.normalization_cache);
-                self.sat_cache.get(&normalized_complement) == Some(&false)
-                    || self.has_cached_unsat_subset(&normalized_complement)
-            }
+            && self.normalization_cache.is_normalized(&branch_complement(cx, condition, base))
+            && self.complement_is_unsat(cx, condition, base)
         {
-            self.sat_cache_hits += 1;
-            trace!("is_sat: branch complement unsat cache hit");
             self.cache_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
 
+        let feasibility = self.decide_normalized(
+            cx,
+            constraints,
+            smt_constraints,
+            congruence,
+            defer_hard_arith_without_witness,
+            split_mode,
+        );
+        // Leaving the branch undecided can drop its path, so first look for any proof that decides
+        // its other side. This includes errors such as an exhausted query budget or a timeout,
+        // which the proof answers without a query.
+        if defer_hard_arith_without_witness
+            && matches!(feasibility, Ok(BranchFeasibility::NeedsSolver) | Err(_))
+            && let Some((condition, base)) = constraints.split_last()
+            && self.complement_is_unsat(cx, condition, base)
+        {
+            self.cache_sat_result(cache_key, true);
+            return Ok(BranchFeasibility::Sat);
+        }
+        feasibility
+    }
+
+    /// Decides a conjunction that no cached result answers.
+    fn decide_normalized(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+        mut congruence: Option<CongruencePlan>,
+        defer_hard_arith_without_witness: bool,
+        split_mode: GroupSplitMode,
+    ) -> Result<BranchFeasibility, SymbolicError> {
+        let cache_key = smt_constraints.to_vec();
         let zero_witness = !constraints.is_empty()
             && eval_model_constraints(constraints, &SymbolicModel::default())
             && !constraints.iter().any(SymBoolExpr::contains_gasleft);
@@ -1204,6 +1226,31 @@ impl SmtLibSubprocessSolver {
         None
     }
 
+    /// Returns whether cached results prove that `base` is satisfiable, but not together with the
+    /// negation of `condition`, so that `base` and `condition` are satisfiable.
+    fn complement_is_unsat(
+        &mut self,
+        cx: &mut SymCx,
+        condition: &SymBoolExpr,
+        base: &[SymBoolExpr],
+    ) -> bool {
+        let normalized_base = normalize_sat_constraints(cx, base, &mut self.normalization_cache);
+        if self.sat_cache.get(&normalized_base) != Some(&true) {
+            return false;
+        }
+        let complement = branch_complement(cx, condition, base);
+        let normalized_complement =
+            normalize_sat_constraints(cx, &complement, &mut self.normalization_cache);
+        if self.sat_cache.get(&normalized_complement) != Some(&false)
+            && !self.has_cached_unsat_subset(&normalized_complement)
+        {
+            return false;
+        }
+        self.sat_cache_hits += 1;
+        trace!("is_sat: branch complement unsat cache hit");
+        true
+    }
+
     /// Returns whether an already-proved unsat constraint set is a subset of `key`.
     fn has_cached_unsat_subset(&self, key: &[SymBoolExpr]) -> bool {
         if self.unsat_by_anchor.is_empty() {
@@ -1563,11 +1610,23 @@ impl SmtLibSubprocessSolver {
         [condition, negated].into_iter().all(|branch| {
             let mut split = smt_constraints.to_vec();
             split.push(branch);
-            normalize_sat_constraints(cx, &split, &mut self.normalization_cache)
+            normalize_constraints_for_solver_cached(cx, &split, &mut self.normalization_cache)
                 .iter()
                 .any(|constraint| constraint.as_const() == Some(false))
         })
     }
+}
+
+/// Returns the constraints of the other side of the branch on `condition` after `base`.
+fn branch_complement(
+    cx: &mut SymCx,
+    condition: &SymBoolExpr,
+    base: &[SymBoolExpr],
+) -> Vec<SymBoolExpr> {
+    let mut complement = Vec::with_capacity(base.len() + 1);
+    complement.extend(base.iter().cloned());
+    complement.push(condition.clone().not(cx));
+    complement
 }
 
 fn cache_result<K, V>(cache: &mut HashMap<K, V>, key: K, value: V, max_entries: usize)
