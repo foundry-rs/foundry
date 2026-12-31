@@ -379,8 +379,13 @@ impl<'ast> State<'_, 'ast> {
             } else {
                 CommentConfig::skip_ws().no_breaks().mixed_prev_space().offset(self.ind)
             };
+            let last_style = self.print_comments(span.lo(), cmnt_config);
+            // The first item stays on the disabled line of the comment before it.
+            if !self.cursor.enabled && self.print_span_if_disabled(self.cursor.span(span.lo())) {
+                return true;
+            }
             // Apply spacing based on comment styles.
-            if let Some(last_style) = self.print_comments(span.lo(), cmnt_config) {
+            if let Some(last_style) = last_style {
                 match (cmnt_style.is_mixed(), last_style.is_mixed()) {
                     (true, true) => {
                         if format.breaks_with_comments() {
@@ -395,9 +400,13 @@ impl<'ast> State<'_, 'ast> {
                     (false, true) => {
                         self.nbsp();
                     }
-                    (false, false) if !format.with_delimiters && !cmnt_disabled => {
-                        self.hardbreak();
-                        self.s.offset(self.ind);
+                    (_, false) if !format.with_delimiters => {
+                        if !self.is_bol_or_only_ind() {
+                            self.print_sep(Separator::Hardbreak);
+                        }
+                        if self.is_beginning_of_line() {
+                            self.break_offset_if_not_bol(SIZE_INFINITY as usize, self.ind, false);
+                        }
                     }
                     _ => {}
                 }

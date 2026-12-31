@@ -1093,3 +1093,24 @@ contract DisabledTryClauses {
           } // note
     }
 }
+
+contract DisabledCommentsBeforeArgs {
+    function f() public {
+        a.b{ value: c }( // forgefmt: disable-line
+            d   + 1, e);
+        a.b{ value: c }( // forgefmt: disable-line
+            // note
+            d   + 1, e);
+        a.b{value: c}(/* note */ // forgefmt: disable-line
+            d   + 1, e);
+        a.b{value: c}( // note
+            // forgefmt: disable-next-line
+            d   + 1, e);
+        a.b{value: c}(
+            // forgefmt: disable-next-line
+            /* note */ d   + 1, e);
+        a(
+            // forgefmt: disable-next-line
+            /* note */ d   + 1, e);
+    }
+}
