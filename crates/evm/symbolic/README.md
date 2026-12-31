@@ -1290,7 +1290,8 @@ Only a call that names the helper address concretely reaches these helpers, and
 `EXTCODESIZE` of that address reports one byte so Solidity's code-size check
 passes. Forge itself leaves the address empty, so a symbolic address that may
 denote it sees an ordinary account, and a symbolic call that may reach a helper
-selector there reports incomplete.
+selector there reports incomplete. A call that names the helper address with any
+other selector also reports incomplete, unless the test put code there.
 
 `createCalldata` looks up the ABI of a project contract or interface by name, by
 source file and name, or by the deployed code at a concrete address. Like Halmos,

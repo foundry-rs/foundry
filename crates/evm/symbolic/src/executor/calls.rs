@@ -1344,9 +1344,10 @@ impl SymbolicExecutor {
         // runs the cheatcode account's one-byte code instead.
         let reaches_cheatcodes =
             self.equivalence.is_none() && matches!(kind, CallKind::Call | CallKind::StaticCall);
-        let compatibility_cheatcode = reaches_cheatcodes
+        let calls_compatibility_address = reaches_cheatcodes
             && to == SYMBOLIC_VM_COMPAT_ADDRESS
-            && in_size.parts(&mut self.cx).1 >= 4
+            && in_size.parts(&mut self.cx).1 >= 4;
+        let compatibility_cheatcode = calls_compatibility_address
             && match in_offset.as_const() {
                 Some(offset) => {
                     let offset = usize::try_from(offset).map_err(|_| {
@@ -2083,6 +2084,11 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::AssumeRejected);
         }
         if child_code.is_empty() {
+            // A program that names the compatibility address means its helpers. A call to one that
+            // does not exist would do nothing, and a test could pass without its symbolic values.
+            if calls_compatibility_address && target_word.is_some() {
+                return Err(SymbolicError::Unsupported("unknown svm.* helper"));
+            }
             self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
             let return_data = SymReturnData::empty(&mut self.cx);
             return self.finish_codeless_call(

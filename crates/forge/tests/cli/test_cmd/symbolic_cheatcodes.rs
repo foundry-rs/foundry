@@ -8412,6 +8412,63 @@ Suite result: FAILED. 4 passed; 12 failed; 0 skipped; [ELAPSED]
     }
 }
 
+// A call that names the helper address but no known helper must not silently do nothing.
+#[forgetest_init]
+fn symbolic_unknown_svm_helper_is_incomplete(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnknownSvmHelper.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    // The arguments are swapped.
+    function createUint(string calldata name, uint256 bits) external returns (uint256);
+    // The name is misspelled.
+    function enableSymbolicStorages(address target) external;
+}
+
+contract SymbolicUnknownSvmHelper is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 total;
+
+    function checkSwappedArguments() public {
+        uint256 value = svm.createUint("value", 8);
+        assert(value != 5);
+    }
+
+    function checkMisspelledName() public {
+        svm.enableSymbolicStorages(address(this));
+        assert(total == 0);
+    }
+
+    // Without a selector, or with code there, the address is an ordinary account as in Forge.
+    function checkPayment() public {
+        (bool ok,) = address(svm).call{value: 1}("");
+        assert(ok && address(svm).balance == 1);
+    }
+
+    function checkEtchedCode() public {
+        vm.etch(address(svm), hex"60075f5260205ff3");
+        assert(svm.createUint("value", 8) == 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--mc", "SymbolicUnknownSvmHelper"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicUnknownSvmHelper.t.sol:SymbolicUnknownSvmHelper
+[PASS] checkEtchedCode() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unknown svm.* helper] checkMisspelledName() ([METRICS])
+[PASS] checkPayment() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unknown svm.* helper] checkSwappedArguments() ([METRICS])
+Suite result: FAILED. 2 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Like Forge, a pending `vm.expectRevert` stays pending during the next call, so frames below it
 // cannot set another, while storage hook callbacks run with it set aside.
 #[forgetest_init]
