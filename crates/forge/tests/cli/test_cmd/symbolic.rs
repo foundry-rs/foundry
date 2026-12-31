@@ -16251,6 +16251,66 @@ contract SymbolicFixedBytesArguments {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// A left-aligned value compares with a constant like the value itself, without a query.
+#[forgetest_init]
+fn symbolic_shifted_words_compare_without_smt(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShiftedWords.t.sol",
+        r#"
+contract SymbolicShiftedWords {
+    function checkSelector(bytes4 id) public pure {
+        if (id == 0x01ffc9a7 || id == 0x80ac58cd) {
+            assert(id != 0xffffffff);
+        } else {
+            assert(id != 0x01ffc9a7);
+        }
+    }
+
+    function checkSelectorFails(bytes4 id) public pure {
+        assert(id != 0x01ffc9a7);
+    }
+
+    // The low bits of a shifted word are zero.
+    function checkLowBit(uint256 x) public pure {
+        assert(x << 224 != (0x01ffc9a7 << 224) + 1);
+    }
+
+    // The shift drops the high bits.
+    function checkHighBits(uint256 x) public pure {
+        if (x << 224 == 0x01ffc9a7 << 224) {
+            assert(uint32(x) == 0x01ffc9a7);
+        }
+    }
+
+    function checkHighBitsFails(uint256 x) public pure {
+        if (x << 224 == 0x01ffc9a7 << 224) {
+            assert(x == 0x01ffc9a7);
+        }
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicShiftedWords"))
+        .assert_with(&[
+            ("[SENDER]", r"(?:sender=|addr=(?:\[[^\]]+\])?)0x[0-9a-fA-F]{40}"),
+            ("[CALLDATA]", r"calldata=0x[0-9a-fA-F]+"),
+            ("[ARGS]", r"args=\[(?:[^\[\]]|\[[^\]]*\])*\]"),
+        ])
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicShiftedWords.t.sol:SymbolicShiftedWords
+[PASS] checkHighBits(uint256) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkHighBitsFails(uint256) ([..] smt: 0, [..])
+[PASS] checkLowBit(uint256) ([..] smt: 0, [..])
+[PASS] checkSelector(bytes4) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelectorFails(bytes4) ([..] smt: 0, [..])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Each config word packs a pinned address beside a field the quote reads. A local witness for a
 // checked product's branch must keep the pinned address while it varies the rest of the word, or
 // the branch goes to a solver that times out on 256-bit products. A zero

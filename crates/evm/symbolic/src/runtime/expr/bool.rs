@@ -162,6 +162,9 @@ impl SymBoolExpr {
                             // `known(a) == const => const`.
                             return Self::constant(cx, known == *value);
                         }
+                        if let Some(condition) = Self::shifted_word_eq_const(cx, word, *value) {
+                            return condition;
+                        }
                         Self::ordered_eq(cx, left, right)
                     }
                     (
@@ -314,6 +317,25 @@ impl SymBoolExpr {
         } else {
             Self::not_bool(cx, condition.clone())
         })
+    }
+
+    /// `a << n == c => a & (MAX >> n) == c >> n`, or false if `c` has one of the low `n` bits set.
+    ///
+    /// A comparison with zero keeps the shift, by which the solver rules know the guard of a
+    /// product with a power of two.
+    fn shifted_word_eq_const(cx: &mut SymCx, word: &SymExpr, value: U256) -> Option<Self> {
+        let SymExprKind::BinOp(SymBinOp::Shl, shifted, shift) = word.kind() else { return None };
+        let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?.to::<usize>();
+        if value.is_zero() {
+            return None;
+        }
+        if value.trailing_zeros() < shift {
+            return Some(Self::constant(cx, false));
+        }
+        let mask = SymExpr::constant(cx, U256::MAX >> shift);
+        let shifted = SymExpr::binop(cx, SymBinOp::And, shifted.clone(), mask);
+        let value = SymExpr::constant(cx, value >> shift);
+        Some(Self::eq(cx, shifted, value))
     }
 
     fn ite_eq_arm(cx: &mut SymCx, conditional: &SymExpr, expected: &SymExpr) -> Option<Self> {
