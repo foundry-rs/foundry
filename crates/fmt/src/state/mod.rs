@@ -1336,6 +1336,24 @@ impl<'sess> State<'sess, '_> {
         result
     }
 
+    /// Removes the indentation that the continuation lines of a wrapped comment behind code share,
+    /// and returns the offset to print them with.
+    ///
+    /// The comment can start to the left of these lines, and their indentation would then grow with
+    /// each run.
+    fn dedent_wrapped_comment(&self, cmnt: &mut Comment) -> isize {
+        if cmnt.is_doc || cmnt.kind == ast::CommentKind::Line {
+            return 0;
+        }
+        let indent = |line: &String| line.len() - line.trim_start_matches(' ').len();
+        let lines = cmnt.lines.iter().skip(1).filter(|line| !line.is_empty());
+        let shared = lines.map(indent).min().unwrap_or_default();
+        for line in cmnt.lines.iter_mut().skip(1).filter(|line| !line.is_empty()) {
+            line.drain(..shared);
+        }
+        self.ind
+    }
+
     fn print_comment(&mut self, mut cmnt: Comment, mut config: CommentConfig) {
         self.cursor.advance_to(cmnt.span.hi(), true);
 
@@ -1360,7 +1378,7 @@ impl<'sess> State<'sess, '_> {
 
         match cmnt.style {
             CommentStyle::Mixed => {
-                let Some(prefix) = cmnt.prefix() else { return };
+                let Some(mut prefix) = cmnt.prefix() else { return };
                 let never_break = self.last_token_is_neverbreak();
                 let starts_line = self.is_bol_or_only_ind() || self.last_token_is_break();
                 // The code before the comment may have left a space for what follows it, which a
@@ -1389,14 +1407,20 @@ impl<'sess> State<'sess, '_> {
                 }
                 if wrap_comments {
                     // Merge and wrap comments
-                    if starts_line {
+                    let offset = if starts_line {
                         self.ibox(config.offset);
-                    }
+                        0
+                    } else {
+                        self.dedent_wrapped_comment(&mut cmnt)
+                    };
                     let merged_lines = self.merge_comment_lines(&cmnt.lines, prefix);
                     for (pos, line) in merged_lines.into_iter().delimited() {
-                        self.print_wrapped_line(&line, prefix, 0, cmnt.is_doc);
+                        self.print_wrapped_line(&line, prefix, offset, cmnt.is_doc);
+                        if prefix == "/**" {
+                            prefix = " * ";
+                        }
                         if !pos.is_last {
-                            self.hardbreak();
+                            self.break_offset(SIZE_INFINITY as usize, offset);
                         }
                     }
                     if starts_line {
@@ -1542,11 +1566,7 @@ impl<'sess> State<'sess, '_> {
                 if !wrap_comments && cmnt.lines.len() == 1 {
                     self.word(cmnt.lines.pop().unwrap());
                 } else if wrap_comments {
-                    if cmnt.is_doc || matches!(cmnt.kind, ast::CommentKind::Line) {
-                        config.offset = 0;
-                    } else {
-                        config.offset = self.ind;
-                    }
+                    config.offset = self.dedent_wrapped_comment(&mut cmnt);
                     for (lpos, line) in cmnt.lines.into_iter().delimited() {
                         if !line.is_empty() {
                             self.print_wrapped_line(&line, prefix, config.offset, cmnt.is_doc);

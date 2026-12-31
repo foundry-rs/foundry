@@ -2224,3 +2224,54 @@ fn wrapped_comments_keep_empty_and_unbreakable_lines() {
         Arc::new(FormatterConfig { line_length: 80, wrap_comments: true, ..Default::default() });
     assert_eq!(format(source, Path::new("test.sol"), config), expected);
 }
+
+#[test]
+fn wrapped_block_comments_do_not_move() {
+    let source = r#"contract C {
+    function f() external {
+        g(a, /** This documentation of an argument is longer than a line of the file. */ b);
+        if (a) {
+            b = 1; /* some words that are long enough to exceed the line
+                      and more words */
+        } else /* if (noopBit == SuperAppDefinitions.AFTER_AGREEMENT_TERMINATED_NOOP) */ {
+            c = 1;
+        }
+        if (a) /* some words that are long enough to exceed the line of the condition
+                  and more words */ {
+            b = 1;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        g(
+            a,
+            /**
+             * This documentation of an argument is longer than a line of the
+             * file.
+             */
+            b
+        );
+        if (a) {
+            b = 1; /* some words that are long enough to exceed the line
+                and more words */
+        } /* if (noopBit == SuperAppDefinitions.AFTER_AGREEMENT_TERMINATED_NOOP)
+            */
+        else {
+            c = 1;
+        }
+        if (
+            a /* some words that are long enough to exceed the line of the
+                condition
+                and more words */
+        ) {
+            b = 1;
+        }
+    }
+}
+"#;
+    let config =
+        Arc::new(FormatterConfig { line_length: 80, wrap_comments: true, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
