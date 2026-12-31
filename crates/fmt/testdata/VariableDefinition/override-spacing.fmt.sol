@@ -60,3 +60,22 @@ contract Contract layout at 69 {
     uint256 constant example3 = /* comment 5 */
         3; // comment 6
 }
+
+contract CommentsBeforeSemicolon {
+    uint256 constant A = 2 /* one */
+        + 32 /* two */ + 8; /* three */
+    uint256 constant B = 8; // trailing
+    uint256 c; /* first */ // second
+    uint256 d;
+    // isolated
+
+    using A for B; /* mixed */
+    type C is uint256; /* mixed */
+    error D(); /* mixed */
+    event SomeEventThatFits(
+        uint256 first,
+        uint256 second,
+        uint256 third
+    ); /* mixed */
+    event SomeEvent(uint256 first); // trailing
+}

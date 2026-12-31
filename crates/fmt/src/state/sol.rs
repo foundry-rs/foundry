@@ -174,10 +174,19 @@ impl<'ast> State<'_, 'ast> {
         }
 
         self.cursor.advance_to(span.hi(), true);
-        self.print_comments(span.hi(), CommentConfig::default());
+        self.print_comments_before_semicolon(span.hi());
         self.print_trailing_comment(span.hi(), None);
         self.hardbreak_if_not_bol();
         self.cursor_next_line();
+    }
+
+    /// Prints the comments up to `pos` that stand before the semicolon of a declaration, which is
+    /// already printed.
+    fn print_comments_before_semicolon(&mut self, pos: BytePos) {
+        if self.peek_comment_before(pos).is_some() {
+            self.neverbreak(); // comments shouldn't account for linebreaks
+            self.print_comments(pos, CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());
+        }
     }
 
     fn print_pragma(&mut self, pragma: &'ast ast::PragmaDirective<'ast>) {
@@ -532,8 +541,12 @@ impl<'ast> State<'_, 'ast> {
         self.s.ibox(0);
         for var in fields.iter() {
             self.print_var_def(var);
+            let rest = Span::new(var.span.hi(), span.hi());
+            if let Some(semicolon) = self.find_uncommented_char(rest, ';') {
+                self.print_comments_before_semicolon(semicolon);
+            }
             if !self.print_trailing_comment(var.span.hi(), None) {
-                self.hardbreak();
+                self.hardbreak_if_not_bol();
             }
         }
         let cmnt_config =

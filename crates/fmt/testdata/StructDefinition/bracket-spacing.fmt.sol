@@ -19,3 +19,10 @@ struct MyStruct {
     // second
     uint256 field2;
 }
+
+struct CommentsBeforeSemicolon {
+    uint256 a; /* mixed */
+    uint256 b; // trailing
+    uint256 c; /* first */ // second
+    uint256 d;
+}
