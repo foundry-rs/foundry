@@ -102,8 +102,8 @@ const BEACON_ROOTS_HISTORY_BUFFER_LENGTH: u64 = 8191;
 ///
 /// The EIP-2935 call stores the parent hash in slot `(number - 1) % 8191`, the EIP-4788 call
 /// stores the timestamp and the root in slots `timestamp % 8191` and `timestamp % 8191 + 8191`,
-/// and the EIP-7002/7251 calls read their excess, count, queue head and queue tail (slots 0 to 3)
-/// after the transactions.
+/// and the EIP-7002/7251/8282 calls read their excess, count, queue head and queue tail (slots 0 to
+/// 3) after the transactions.
 pub(crate) fn system_call_prefetch_keys(
     transitions: &EthereumBlockTransitions,
     number: u64,
@@ -135,6 +135,12 @@ pub(crate) fn system_call_prefetch_keys(
         for address in [WITHDRAWAL_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS] {
             accounts.push(address);
             slots.extend((0..4u64).map(|slot| (address, U256::from(slot))));
+        }
+        if transitions.hardfork >= EthereumHardfork::Amsterdam {
+            for address in [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS] {
+                accounts.push(address);
+                slots.extend((0..4u64).map(|slot| (address, U256::from(slot))));
+            }
         }
     }
     (accounts, slots)
@@ -1259,6 +1265,37 @@ mod tests {
             (BEACON_ROOTS_ADDRESS, U256::from(5 + 8191)),
         ];
         for address in [WITHDRAWAL_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS] {
+            expected.extend((0..4u64).map(|slot| (address, U256::from(slot))));
+        }
+        assert_eq!(slots, expected);
+
+        let (accounts, slots) = system_call_prefetch_keys(
+            &transitions(EthereumHardfork::Amsterdam, BlockExecutionKind::Complete),
+            100,
+            8191 * 2 + 5,
+        );
+        assert_eq!(
+            accounts,
+            [
+                HISTORY_STORAGE_ADDRESS,
+                BEACON_ROOTS_ADDRESS,
+                WITHDRAWAL_REQUEST_ADDRESS,
+                CONSOLIDATION_REQUEST_ADDRESS,
+                BUILDER_DEPOSIT_REQUEST_ADDRESS,
+                BUILDER_EXIT_REQUEST_ADDRESS,
+            ]
+        );
+        let mut expected = vec![
+            (HISTORY_STORAGE_ADDRESS, U256::from(99)),
+            (BEACON_ROOTS_ADDRESS, U256::from(5)),
+            (BEACON_ROOTS_ADDRESS, U256::from(5 + 8191)),
+        ];
+        for address in [
+            WITHDRAWAL_REQUEST_ADDRESS,
+            CONSOLIDATION_REQUEST_ADDRESS,
+            BUILDER_DEPOSIT_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS,
+        ] {
             expected.extend((0..4u64).map(|slot| (address, U256::from(slot))));
         }
         assert_eq!(slots, expected);

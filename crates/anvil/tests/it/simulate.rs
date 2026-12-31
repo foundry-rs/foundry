@@ -14,6 +14,7 @@ use alloy_eips::{
         AccountChanges, BlockAccessIndex, NonceChange, SlotChanges, StorageChange,
         compute_block_access_list_hash,
     },
+    eip8282::{BUILDER_DEPOSIT_CONTRACT_CODE, BUILDER_EXIT_CONTRACT_CODE},
 };
 use alloy_genesis::Genesis;
 use alloy_network::AnyNetwork;
@@ -130,9 +131,69 @@ async fn test_simulate_block_access_list_hash_rpc() {
     expected.push(AccountChanges::new(beneficiary));
     expected.sort_by_key(|account| account.address());
     let expected_hash = compute_block_access_list_hash(&expected);
+    let sender = address!("0x1111111111111111111111111111111111111111");
+    // Empty calldata returns the current request fee. At genesis the excess is zero, so the fee is
+    // `MIN_REQUEST_FEE` (1 wei).
+    let min_fee = format!("0x{:064x}", 1);
 
     for hardfork in [EthereumHardfork::Osaka, EthereumHardfork::Amsterdam] {
         let (_api, handle) = spawn(zero_base_fee_config(hardfork)).await;
+        let provider = handle.http_provider();
+        // EIP-8282 builder predeploys are installed from Amsterdam and stay empty on Osaka.
+        for (address, expected_code) in [
+            (BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_DEPOSIT_CONTRACT_CODE.as_ref()),
+            (BUILDER_EXIT_REQUEST_ADDRESS, BUILDER_EXIT_CONTRACT_CODE.as_ref()),
+        ] {
+            let code = provider.get_code_at(address).await.unwrap();
+            if hardfork == EthereumHardfork::Amsterdam {
+                assert_eq!(code.as_ref(), expected_code);
+            } else {
+                assert!(code.is_empty());
+            }
+        }
+        if hardfork == EthereumHardfork::Amsterdam {
+            for address in [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS] {
+                let response = simulate_ok(
+                    &handle.http_endpoint(),
+                    json!([{
+                        "blockStateCalls": [{
+                            "stateOverrides": { sender.to_string(): {"balance": "0x56bc75e2d63100000"} },
+                            "calls": [{
+                                "from": sender,
+                                "to": address,
+                                "data": "0x",
+                                "gas": "0x186a0"
+                            }]
+                        }]
+                    }, "latest"]),
+                )
+                .await;
+                let call = &response["result"][0]["calls"][0];
+                assert_eq!(call["status"], "0x1");
+                assert_eq!(call["returnData"], min_fee);
+                assert_eq!(call["gasUsed"], "0x4c35");
+            }
+
+            // 184 `0x11` bytes with zero value is a deposit submission. The amount field is
+            // `0x1111111111111111` gwei, and EIP-8282 requires `msg.value >= amount * 1 gwei +
+            // fee`.
+            let response = simulate_ok(
+                &handle.http_endpoint(),
+                json!([{
+                    "blockStateCalls": [{
+                        "stateOverrides": { sender.to_string(): {"balance": "0x56bc75e2d63100000"} },
+                        "calls": [{
+                            "from": sender,
+                            "to": BUILDER_DEPOSIT_REQUEST_ADDRESS,
+                            "data": format!("0x{}", "11".repeat(184)),
+                            "gas": "0x186a0"
+                        }]
+                    }]
+                }, "latest"]),
+            )
+            .await;
+            assert_eq!(response["result"][0]["calls"][0]["status"], "0x0");
+        }
         for trace_transfers in [false, true] {
             let response = simulate_ok(
                 &handle.http_endpoint(),
