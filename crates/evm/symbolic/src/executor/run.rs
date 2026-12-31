@@ -36,6 +36,7 @@ impl SymbolicExecutor {
             cut_loops: Vec::new(),
             loop_fork_check_time: Duration::ZERO,
             unwritten_storage_counterexample: None,
+            unwritten_storage_sequence: None,
             unobserved_sender: None,
             lenient_fuzz_target: None,
             suite_used_length_keys: Vec::new(),
@@ -64,6 +65,7 @@ impl SymbolicExecutor {
         self.loop_fork_check_time = Duration::ZERO;
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
+        self.unwritten_storage_sequence = None;
         self.lenient_fuzz_target = None;
         self.suite_used_length_keys.clear();
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
@@ -553,13 +555,14 @@ impl SymbolicExecutor {
             }
             self.deferred_incomplete = None;
             self.cut_loops.clear();
+            self.unwritten_storage_sequence = None;
             self.nested_deferred_mode = mode;
             completed_paths = 0;
             explored_depth = 0;
             result = self.run_invariant_inner(&input, &mut completed_paths, &mut explored_depth);
         }
 
-        match result {
+        let result = match result {
             Ok(SymbolicInvariantRunResult::Safe(stats))
                 if input.senders.is_empty() && self.unobserved_sender.is_none() =>
             {
@@ -583,7 +586,8 @@ impl SymbolicExecutor {
                     stats: self.stats_with_paths(completed_paths),
                 }
             }
-        }
+        };
+        result.or_counterexample(self.unwritten_storage_sequence.take())
     }
 
     /// Explores bounded symbolic call sequences once and checks one or more invariant predicates
@@ -1128,7 +1132,11 @@ impl SymbolicExecutor {
 
     /// Returns whether `model` gives a nonzero value to unloaded storage in `state`'s constraints
     /// that replay does not set. Without a fork such storage is usually zero on replay.
-    fn model_needs_unwritten_storage(&self, state: &PathState, model: &SymbolicModel) -> bool {
+    pub(super) fn model_needs_unwritten_storage(
+        &self,
+        state: &PathState,
+        model: &SymbolicModel,
+    ) -> bool {
         if self.cx.unloaded_storage_symbols().is_empty() {
             return false;
         }
@@ -1846,7 +1854,13 @@ impl SymbolicExecutor {
                             }
                         }
                     };
-                    final_results[pred.idx] = Some(outcome);
+                    let unwritten_storage_sequence = pred
+                        .exec
+                        .unwritten_storage_sequence
+                        .clone()
+                        .or_else(|| self.unwritten_storage_sequence.clone());
+                    final_results[pred.idx] =
+                        Some(outcome.or_counterexample(unwritten_storage_sequence));
                 }
             }
         });
@@ -2100,25 +2114,23 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
             return Ok(InvariantStepAction::Continue { continued: false, next_states: Vec::new() });
         };
         let cut_loops = exec.cut_loops.len();
-        let checks = exec.execute_invariant_check(
+        let checks = match exec.execute_invariant_check(
             self.executor,
             state,
+            steps,
             self.invariant_address,
             check,
             after,
             completed_paths,
-        )?;
+        )? {
+            InvariantCheckOutcome::Failed(counterexample) => {
+                self.counterexample = Some(counterexample);
+                return Ok(InvariantStepAction::Stop);
+            }
+            InvariantCheckOutcome::Completed(checks) => checks,
+        };
         let continued = !checks.is_empty();
         self.unchecked |= !continued;
-        if let Some(failed) = checks.iter().find(|check| check.failed) {
-            self.counterexample = Some(exec.invariant_counterexample(
-                SymbolicInvariantCounterexampleKind::Predicate,
-                steps,
-                &failed.state,
-                *completed_paths,
-            )?);
-            return Ok(InvariantStepAction::Stop);
-        }
         let next_states = if carry_state {
             exec.states_after_check(self.executor, state, checks, cut_loops)
         } else {
@@ -2135,9 +2147,8 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
         state: &PathState,
         completed_paths: usize,
     ) -> Result<bool, SymbolicError> {
-        self.counterexample =
-            Some(exec.invariant_counterexample(kind, steps, state, completed_paths)?);
-        Ok(true)
+        self.counterexample = exec.invariant_counterexample(kind, steps, state, completed_paths)?;
+        Ok(self.counterexample.is_some())
     }
 
     fn on_depth_ready(
@@ -2469,6 +2480,7 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
                     if exec.cx.symbols_exhausted() {
                         return Ok(true);
                     }
+                    let Some(built) = built else { return Ok(false) };
                     ce.insert(built)
                 }
             };
@@ -2679,6 +2691,7 @@ fn evaluate_predicate_batch(
             &mut pred.exec,
             executor_view,
             &pred_state,
+            &item.steps,
             invariant_address,
             check_fn,
             after_fn,
@@ -2694,45 +2707,29 @@ fn evaluate_predicate_batch(
         }
 
         match res {
-            Ok(checks) => {
-                pred.unchecked |= checks.is_empty();
-                if let Some(failed) = checks.iter().find(|o| o.failed) {
-                    let total_paths = item.handler_paths + pred.predicate_paths;
-                    let ce_res = pred.exec.invariant_counterexample(
-                        SymbolicInvariantCounterexampleKind::Predicate,
-                        &item.steps,
-                        &failed.state,
-                        total_paths,
+            Ok(InvariantCheckOutcome::Failed(mut counterexample)) => {
+                if let SymbolicInvariantRunResult::Counterexample { stats, .. } =
+                    &mut counterexample
+                {
+                    *stats = combine_suite_stats(
+                        handler_stats,
+                        item.handler_paths,
+                        &pred.exec,
+                        pred.predicate_paths,
                     );
-                    if pred.exec.cx.symbols_exhausted() {
-                        pred.fallback_standalone = true;
-                        break;
-                    }
-                    match ce_res {
-                        Ok(mut ce) => {
-                            if let SymbolicInvariantRunResult::Counterexample { stats, .. } =
-                                &mut ce
-                            {
-                                *stats = combine_suite_stats(
-                                    handler_stats,
-                                    item.handler_paths,
-                                    &pred.exec,
-                                    pred.predicate_paths,
-                                );
-                            }
-                            pred.outcome = Some(ce);
-                        }
-                        Err(err) => finish_err(pred, &err, item.handler_paths),
-                    }
-                    break;
                 }
+                pred.outcome = Some(counterexample);
+                break;
+            }
+            Ok(InvariantCheckOutcome::Completed(checks)) => {
+                pred.unchecked |= checks.is_empty();
                 // Non-terminal predicate checks that mutate replay/alias/svm metadata couple
                 // predicate branch constraints to later handler depths. Re-run just this
                 // predicate standalone instead of folding branch-specific metadata across paths.
                 if item.carry_state
                     && checks
                         .iter()
-                        .any(|o| o.state.check_binds_later_steps(&pred_state, executor_view))
+                        .any(|check| check.check_binds_later_steps(&pred_state, executor_view))
                 {
                     pred.fallback_standalone = true;
                     break;
@@ -2771,15 +2768,17 @@ fn combine_suite_stats(
         .combine_with(exec.stats_with_paths(predicate_paths))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn execute_suite_predicate_check(
     exec: &mut SymbolicExecutor,
     executor_view: &ExecutorView<'_>,
     pred_state: &PathState,
+    steps: &[SequenceStepTemplate],
     invariant_address: Address,
     check_fn: &Function,
     after_fn: Option<&Function>,
     base_paths: usize,
-) -> (Result<Vec<InvariantCheckOutcome>, SymbolicError>, usize) {
+) -> (Result<InvariantCheckOutcome, SymbolicError>, usize) {
     let prev_deferred = exec.deferred_incomplete.take();
     let prev_cut_loops_len = exec.cut_loops.len();
     let prev_unobserved_sender = exec.unobserved_sender;
@@ -2789,6 +2788,7 @@ fn execute_suite_predicate_check(
     let mut res = exec.execute_invariant_check(
         executor_view,
         pred_state,
+        steps,
         invariant_address,
         check_fn,
         after_fn,
@@ -2797,7 +2797,7 @@ fn execute_suite_predicate_check(
     if !exec.cx.symbols_exhausted()
         && exec.stateless_retry_safe
         && exec.deferred_incomplete == Some(DeferredIncomplete::HardArithmetic)
-        && matches!(&res, Ok(checks) if !checks.iter().any(|o| o.failed))
+        && matches!(&res, Ok(InvariantCheckOutcome::Completed(_)))
     {
         for retry_mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
             exec.deferred_incomplete = None;
@@ -2809,6 +2809,7 @@ fn execute_suite_predicate_check(
             res = exec.execute_invariant_check(
                 executor_view,
                 pred_state,
+                steps,
                 invariant_address,
                 check_fn,
                 after_fn,
@@ -2817,7 +2818,7 @@ fn execute_suite_predicate_check(
             if exec.cx.symbols_exhausted()
                 || !exec.stateless_retry_safe
                 || exec.deferred_incomplete != Some(DeferredIncomplete::HardArithmetic)
-                || !matches!(&res, Ok(checks) if !checks.iter().any(|o| o.failed))
+                || !matches!(&res, Ok(InvariantCheckOutcome::Completed(_)))
             {
                 break;
             }

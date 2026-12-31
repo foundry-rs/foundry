@@ -463,6 +463,20 @@ pub enum SymbolicInvariantRunResult {
     },
 }
 
+impl SymbolicInvariantRunResult {
+    /// Returns `candidate` with the counters of this result instead of a result that is not a
+    /// counterexample.
+    fn or_counterexample(self, candidate: Option<Self>) -> Self {
+        match (self, candidate) {
+            (
+                Self::Safe(stats) | Self::Incomplete { stats, .. },
+                Some(Self::Counterexample { kind, sequence, storage, .. }),
+            ) => Self::Counterexample { kind, sequence, storage, stats },
+            (result, _) => result,
+        }
+    }
+}
+
 /// Part of a symbolic invariant run that produced a replayable counterexample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolicInvariantCounterexampleKind {
@@ -733,6 +747,8 @@ pub struct SymbolicExecutor {
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,
+    /// The same for the first such counterexample of an invariant run.
+    unwritten_storage_sequence: Option<SymbolicInvariantRunResult>,
     /// The default sender of an invariant run without target senders, until an explored call may
     /// tell it from another one. Forge draws a random sender for each handler call there, so
     /// calls from this one prove nothing about the others once a call:

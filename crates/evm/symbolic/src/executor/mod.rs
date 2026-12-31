@@ -130,9 +130,12 @@ struct SequenceStepTemplate {
 }
 
 #[derive(Debug)]
-struct InvariantCheckOutcome {
-    failed: bool,
-    state: PathState,
+enum InvariantCheckOutcome {
+    /// A path failed.
+    Failed(SymbolicInvariantRunResult),
+    /// No path failed, unless its counterexample was set aside because it needs unwritten storage.
+    /// Holds the states of the paths that passed.
+    Completed(Vec<PathState>),
 }
 
 impl SymbolicExecutor {

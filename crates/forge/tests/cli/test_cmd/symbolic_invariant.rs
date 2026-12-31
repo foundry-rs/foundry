@@ -5184,6 +5184,119 @@ contract SymbolicInvariantRecordedCheck is CutCheckLoop {
 "#]]);
 }
 
+// Replay reads an unwritten balance as zero, so a violation that needs another value of it does not
+// end the search for one that replays.
+#[forgetest_init]
+fn symbolic_invariant_searches_past_unwritten_storage(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantUnwritten.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Bank {
+    mapping(address => uint256) public balances;
+    uint256 public total;
+    address public last;
+
+    function deposit(address user, uint8 amount) external {
+        balances[user] += amount;
+        total += amount;
+        last = user;
+    }
+
+    // Does not lower the balance.
+    function withdraw(address user, uint8 amount) external {
+        require(amount <= balances[user]);
+        total -= amount;
+        last = user;
+    }
+}
+
+contract Minter {
+    mapping(address => uint256) public balances;
+    uint256 public calls;
+
+    function mint(address user, uint8 amount) external {
+        balances[user] += amount;
+        calls++;
+    }
+}
+
+contract SymbolicInvariantUnwrittenBalance is Test {
+    Bank bank;
+
+    function setUp() public {
+        bank = new Bank();
+        targetContract(address(bank));
+        targetSender(address(this));
+    }
+
+    function invariant_balanceWithinTotal() public view {
+        assertLe(bank.balances(bank.last()), bank.total());
+    }
+}
+
+/// forge-config: default.invariant.fail_on_revert = true
+contract SymbolicInvariantUnwrittenOverflow is Test {
+    Minter minter;
+
+    function setUp() public {
+        minter = new Minter();
+        targetContract(address(minter));
+        targetSender(address(this));
+    }
+
+    function invariant_atMostTwoCalls() public view {
+        assertLe(minter.calls(), 2);
+    }
+
+    function invariant_fewerThanTwoCalls() public view {
+        assertLt(minter.calls(), 2);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicInvariantUnwrittenBalance")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: assertion failed: 1 > 0]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=deposit(address,uint8) [ARGS]
+		[SENDER] [SENDER] calldata=withdraw(address,uint8) [ARGS]
+ invariant_balanceWithinTotal() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(
+        cmd.forge_fuse().args(symbolic_contract("SymbolicInvariantUnwrittenOverflow")),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[PASS] invariant_atMostTwoCalls() ([METRICS])
+[FAIL: assertion failed: 2 >= 2]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=mint(address,uint8) [ARGS]
+		[SENDER] [SENDER] calldata=mint(address,uint8) [ARGS]
+ invariant_fewerThanTwoCalls() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .stderr_eq(str![[r#"
+Warning: invariant_atMostTwoCalls() is not proven: symbolic invariant counterexample did not replay
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+
+"#]]);
+}
+
 // Verifies that compatible boolean symbolic invariants in a contract share one bounded handler
 // exploration across depths (1x handler solver queries instead of Nx) while keeping per-predicate
 // verdicts isolated (passing, incomplete `vm.assume`, and depth-2 counterexample replay).
