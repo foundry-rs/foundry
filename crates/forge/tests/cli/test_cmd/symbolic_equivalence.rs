@@ -6231,3 +6231,53 @@ Warning: the check covered some `bytes`, `string` or array arguments only at len
     prj.update_config(|config| config.symbolic.default_bytes_lengths = vec![2, 3]);
     not_equivalent(&mut cmd, code_a, code_b, &args);
 }
+
+// A salt of five creates the contract at `first`.
+#[forgetest]
+fn equivalence_fixed_address_sees_code_created_with_symbolic_salt(prj: _, cmd: _) {
+    prj.add_source(
+        "Deploy.sol",
+        r#"
+contract Child {
+    uint256 public x;
+}
+
+contract Deployer {
+    function predict(bytes32 salt) internal view returns (address) {
+        bytes32 codeHash = keccak256(type(Child).creationCode);
+        bytes32 hash = keccak256(abi.encodePacked(hex"ff", address(this), salt, codeHash));
+        return address(uint160(uint256(hash)));
+    }
+}
+
+contract LooksAfter is Deployer {
+    function deploy(bytes32 salt) external returns (bool) {
+        address first = predict(bytes32(uint256(5)));
+        new Child{salt: salt}();
+        return first.code.length != 0;
+    }
+}
+
+contract LooksBefore is Deployer {
+    function deploy(bytes32 salt) external returns (bool) {
+        address first = predict(bytes32(uint256(5)));
+        bool exists = first.code.length != 0;
+        new Child{salt: salt}();
+        return exists;
+    }
+}
+"#,
+    );
+    let [code_a, code_b] = deployed_bytecodes(&mut cmd, ["LooksAfter", "LooksBefore"]);
+    equivalence(&mut cmd, &code_a, &code_b, &["--sig", "deploy(bytes32)"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x2b85ba380000000000000000000000000000000000000000000000000000000000000005
+  args:   (0x0000000000000000000000000000000000000000000000000000000000000005)
+  sender [..], value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+}

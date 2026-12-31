@@ -8004,18 +8004,13 @@ impl SymbolicWorld {
         }
 
         let address_expr = address_expr.address_operand(cx);
+        // A fixed address without known code may name a contract that the run created at a symbolic
+        // address, so it goes through the accounts below like a symbolic one.
         if let Some(word) = address_expr.as_const() {
             let address = word_to_address(word);
-            if self.is_unknown_account(cx, executor, address)? {
-                return self.unknown_code_value(
-                    cx,
-                    executor,
-                    address_expr,
-                    address,
-                    unknown_raw_for,
-                );
+            if !self.is_unknown_account(cx, executor, address)? {
+                return known_for(self, cx, executor, address);
             }
-            return known_for(self, cx, executor, address);
         }
         if self.alias_has_code(&address_expr)
             && let Some(address) = self.resolve_address(&address_expr)
