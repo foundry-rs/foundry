@@ -903,7 +903,7 @@ impl SmtLibSubprocessSolver {
             && self.normalization_cache.is_normalized(&branch_complement(cx, condition, base))
             && self.complement_is_unsat(cx, condition, base)
         {
-            self.cache_sat_result(cache_key, true);
+            self.cache_derived_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
 
@@ -923,7 +923,7 @@ impl SmtLibSubprocessSolver {
             && let Some((condition, base)) = constraints.split_last()
             && self.complement_is_unsat(cx, condition, base)
         {
-            self.cache_sat_result(cache_key, true);
+            self.cache_derived_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
         feasibility
@@ -1237,7 +1237,7 @@ impl SmtLibSubprocessSolver {
             }
         }
         if matches!(feasibility, Ok(BranchFeasibility::Sat)) {
-            self.cache_sat_result(cache_key.to_vec(), true);
+            self.cache_derived_sat_result(cache_key.to_vec(), true);
         }
         feasibility
     }
@@ -1270,10 +1270,19 @@ impl SmtLibSubprocessSolver {
         self.cache_model_result(key, model);
     }
 
+    /// Caches the result that a witness, a refutation or a solver query gave for `key`. The cache
+    /// still takes these results after derived ones have filled it, because each later path would
+    /// have to decide them again.
     fn cache_sat_result(&mut self, key: Vec<SymBoolExpr>, result: bool) {
         if !result && self.sat_cache.get(&key) != Some(&false) {
             self.index_unsat_key(&key);
         }
+        cache_result(&mut self.sat_cache, key, result, SYMBOLIC_SOLVER_DECIDED_CACHE_MAX_ENTRIES);
+        self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
+    }
+
+    /// Caches a result for `key` that follows from the cached results of its parts.
+    fn cache_derived_sat_result(&mut self, key: Vec<SymBoolExpr>, result: bool) {
         cache_result(&mut self.sat_cache, key, result, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
         self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
     }
@@ -1281,8 +1290,7 @@ impl SmtLibSubprocessSolver {
     /// Caches an exact `sat_cache` entry for a conjunction already known to have an unsat subset,
     /// without re-indexing the redundant superset in `unsat_by_anchor`.
     fn cache_unsat_superset(&mut self, key: Vec<SymBoolExpr>) {
-        cache_result(&mut self.sat_cache, key, false, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
-        self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
+        self.cache_derived_sat_result(key, false);
     }
 
     fn index_unsat_key(&mut self, key: &[SymBoolExpr]) {
