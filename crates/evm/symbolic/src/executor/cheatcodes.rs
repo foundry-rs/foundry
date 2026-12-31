@@ -1084,6 +1084,7 @@ impl SymbolicExecutor {
             }
             let used_parts = match selector {
                 getNonce_0Call::SELECTOR
+                | getNonce_1Call::SELECTOR
                 | setNonceCall::SELECTOR
                 | setNonceUnsafeCall::SELECTOR
                 | resetNonceCall::SELECTOR => {
@@ -1184,8 +1185,13 @@ impl SymbolicExecutor {
             // These take their other arguments as symbolic words, so a guarded word there, such
             // as a storage slot hashed from it, needs no decision.
             if store
-                || [dealCall::SELECTOR, loadCall::SELECTOR, getNonce_0Call::SELECTOR]
-                    .contains(&selector)
+                || [
+                    dealCall::SELECTOR,
+                    loadCall::SELECTOR,
+                    getNonce_0Call::SELECTOR,
+                    getNonce_1Call::SELECTOR,
+                ]
+                .contains(&selector)
             {
                 return Ok(words);
             }
@@ -2161,11 +2167,19 @@ impl SymbolicExecutor {
                 let address = SymExpr::constant(&mut self.cx, address_word(address));
                 Ok(CheatcodeOutcome::Continue(vec![address]))
             }
-            sign_1Call::SELECTOR | signCompact_1Call::SELECTOR => {
-                let compact = selector == signCompact_1Call::SELECTOR;
+            sign_0Call::SELECTOR
+            | sign_1Call::SELECTOR
+            | signCompact_0Call::SELECTOR
+            | signCompact_1Call::SELECTOR => {
+                let compact =
+                    [signCompact_0Call::SELECTOR, signCompact_1Call::SELECTOR].contains(&selector);
                 let message = if compact { "symbolic vm.signCompact" } else { "symbolic vm.sign" };
-                let private_key = read_constrained_word(&mut self.cx, 0, message)?;
-                let digest = read_word(&mut self.cx, 1)?;
+                // The private key is the last of the four words of a `Wallet`.
+                let wallet =
+                    [sign_0Call::SELECTOR, signCompact_0Call::SELECTOR].contains(&selector);
+                let key_index = if wallet { 3 } else { 0 };
+                let private_key = read_constrained_word(&mut self.cx, key_index, message)?;
+                let digest = read_word(&mut self.cx, key_index + 1)?;
                 let words = if let Some(digest) = state.constrained_word(&mut self.cx, &digest) {
                     sign_hash_words(&mut self.cx, private_key, digest, compact)?
                 } else {
@@ -2327,7 +2341,8 @@ impl SymbolicExecutor {
                 }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
-            getNonce_0Call::SELECTOR => {
+            // A `Wallet` starts with its address.
+            getNonce_0Call::SELECTOR | getNonce_1Call::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let nonce = state.world.nonce_word(&mut self.cx, executor, target)?;
                 Ok(CheatcodeOutcome::Continue(vec![nonce]))

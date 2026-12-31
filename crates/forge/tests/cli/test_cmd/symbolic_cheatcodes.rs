@@ -14072,3 +14072,58 @@ Ran 4 tests for test/SymbolicFixedOperands.t.sol:SymbolicFixedOperands
 ...
 "#]]);
 }
+
+// `vm.sign`, `vm.signCompact`, and `vm.getNonce` take the key or the address from a `Wallet`.
+#[forgetest_init]
+fn symbolic_wallet_cheatcodes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicWallets.t.sol",
+        r#"
+import {Test, Vm} from "forge-std/Test.sol";
+
+contract SymbolicWallets is Test {
+    Vm.Wallet wallet;
+
+    function setUp() public {
+        wallet = vm.createWallet("signer");
+    }
+
+    function checkNonce(uint64 nonce) public {
+        vm.setNonce(wallet.addr, 5);
+        assertEq(vm.getNonce(wallet), 5);
+        assertTrue(vm.getNonce(wallet) != nonce || nonce == 5);
+    }
+
+    function checkSign(bytes32 digest) public {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(wallet, digest);
+        (uint8 keyV, bytes32 keyR, bytes32 keyS) = vm.sign(wallet.privateKey, digest);
+        assertTrue(v == keyV && r == keyR && s == keyS);
+        assertEq(ecrecover(digest, v, r, s), wallet.addr);
+    }
+
+    function checkSignCompact(bytes32 digest) public {
+        (bytes32 r, bytes32 vs) = vm.signCompact(wallet, digest);
+        (bytes32 keyR, bytes32 keyVs) = vm.signCompact(wallet.privateKey, digest);
+        assertTrue(r == keyR && vs == keyVs);
+    }
+
+    function checkWrongNonce(uint64 nonce) public {
+        vm.setNonce(wallet.addr, 5);
+        assertTrue(vm.getNonce(wallet) != nonce);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicWallets"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 4 tests for test/SymbolicWallets.t.sol:SymbolicWallets
+[PASS] checkNonce(uint64) ([METRICS])
+[PASS] checkSign(bytes32) ([METRICS])
+[PASS] checkSignCompact(bytes32) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrongNonce(uint64) ([METRICS])
+...
+"#]],
+    );
+}

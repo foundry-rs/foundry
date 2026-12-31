@@ -256,6 +256,7 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | bound_1Call::SELECTOR
         | registerMappingSstoreHookCall::SELECTOR => Some(abi_static_input_size(3)),
         expectEmit_0Call::SELECTOR
+        | getNonce_1Call::SELECTOR
         | deriveKey_3Call::SELECTOR
         | rememberKeys_1Call::SELECTOR
         | assertEqDecimal_1Call::SELECTOR
@@ -281,6 +282,8 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         expectEmitAnonymous_0Call::SELECTOR
         | expectEmit_1Call::SELECTOR
         | expectEmit_4Call::SELECTOR
+        | sign_0Call::SELECTOR
+        | signCompact_0Call::SELECTOR
         | assertApproxEqAbsDecimal_1Call::SELECTOR
         | assertApproxEqAbsDecimal_3Call::SELECTOR
         | assertApproxEqRelDecimal_1Call::SELECTOR

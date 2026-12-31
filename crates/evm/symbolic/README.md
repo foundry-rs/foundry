@@ -1462,6 +1462,7 @@ be modeled safely. The supported surface includes:
   handler, or `setUp` leaves active still applies, but a symbolic `tx.origin`
   that outlives a handler call reports incomplete
 - `addr`, `sign`, `signCompact`, `deriveKey`, `rememberKey`, `rememberKeys`, with a concrete key.
+  `sign` and `signCompact` also take it from a `Wallet`.
   The signature of a symbolic digest is opaque: `ecrecover` returns the signer for exactly that
   digest and signature, and any other digest or changed signature may recover to any address
 - `env*`, `envOr*`, `envExists`
