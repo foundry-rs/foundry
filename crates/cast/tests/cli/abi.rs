@@ -675,6 +675,42 @@ Transfer(address,address,uint256)
 "#]]);
 }
 
+// tests that `cast decode-error` decodes Solidity's built-in `Error(string)` and `Panic(uint256)`
+// without a signature lookup
+// `dirs::home_dir()` ignores `HOME` on Windows, so the signature cache cannot be isolated there.
+#[cfg(not(windows))]
+#[casttest]
+fn decode_error_builtin_without_lookup(prj: _, cmd: _) {
+    // An empty signature cache and an unreachable proxy leave only the built-in decoding.
+    let home = prj.root().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let proxy = "http://127.0.0.1:1";
+    for (data, expected) in [
+        (
+            "0x08c379a0000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000036162630000000000000000000000000000000000000000000000000000000000",
+            str![[r#"
+Error(string)
+"abc"
+
+"#]],
+        ),
+        (
+            "0x4e487b710000000000000000000000000000000000000000000000000000000000000011",
+            str![[r#"
+Panic(uint256)
+17
+
+"#]],
+        ),
+    ] {
+        cmd.cast_fuse();
+        cmd.env("HOME", &home);
+        cmd.env("HTTPS_PROXY", proxy);
+        cmd.env("https_proxy", proxy);
+        cmd.args(["decode-error", data]).assert_success().stdout_eq(expected);
+    }
+}
+
 #[casttest]
 async fn raw_calldata_rejects_trailing_args(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test().with_chain_id(Some(1u64))).await;
