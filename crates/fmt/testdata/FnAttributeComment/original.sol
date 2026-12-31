@@ -14,6 +14,83 @@ contract C {
     function blockCommentBeforeBody() internal returns (uint256 a) /* note */ {
         a = 1;
     }
+
+    function commentsBeforeBody() internal returns (uint256 a) // first
+    // second
+    {
+        a = 1;
+    }
+
+    function docCommentBeforeBody() internal returns (uint256 a)
+    /**
+     * note
+     */
+    {
+        a = 1;
+    }
+
+    function blockCommentsBeforeBody() internal returns (uint256 a) /* first */ /* second */ {
+        a = 1;
+    }
+
+    function blockCommentAfterBrokenHeader(uint256 a, uint256 b) internal returns (uint256 c) /* note */ {
+        c = a + b;
+    }
+
+    function blockCommentEndsLine() internal returns (uint256 a) /* note */
+    {
+        a = 1;
+    }
+
+    function trailingAttribute() public // note
+    {
+        a = 1;
+    }
+
+    function belowAttribute() public
+    // note
+    {
+        a = 1;
+    }
+
+    function betweenAttributes() public /* first */ view /* second */ /* third */ virtual /* fourth */ {
+        a = 1;
+    }
+
+    function afterAttributeOfEmptyBody() public // note
+    {}
+
+    function beforeReturns() /* note */ returns (uint256 a) {
+        a = 1;
+    }
+
+    function blankLines()
+
+    public
+
+    // note
+
+    {
+        a = 1;
+    }
+
+    function withoutBody() external /* note */ ;
+
+    constructor(uint256 someLongParameter, uint256 anotherParameter) /* note */ {
+        a = 1;
+    }
+
+    constructor() A() // note
+    B() // another note
+    {
+        a = 1;
+    }
+
+    constructor()
+
+    {
+        a = 1;
+    }
 }
 
 function freeFunctionBeforeBody() pure returns (uint256 a) // note

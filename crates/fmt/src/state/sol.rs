@@ -665,6 +665,15 @@ impl<'ast> State<'_, 'ast> {
             false
         };
 
+        // Without attributes to attach them to, comments after the parameters are still queued.
+        let has_cmnt_after_params = attributes.is_empty()
+            && self
+                .print_comments(
+                    returns.as_ref().map_or(body_span.lo(), |ret| ret.span.lo()),
+                    CommentConfig::skip_ws().mixed_no_break_post().mixed_prev_space(),
+                )
+                .is_some();
+
         let skip_attribs = returns.as_ref().is_some_and(|ret| {
             let attrib_span = Span::new(first_attrib_pos, ret.span.lo());
             handle_pre_cmnts(self, attrib_span);
@@ -731,40 +740,34 @@ impl<'ast> State<'_, 'ast> {
             if self.handle_span(self.cursor.span(body_span.lo()), false) {
                 // Print spacing if necessary. Updates cursor.
             } else {
-                if let Some(cmnt) = self.peek_comment_before(body_span.lo()) {
-                    if cmnt.style.is_mixed() {
-                        // These shouldn't update the cursor, as we've already dealt with it above
-                        self.space();
-                        self.s.offset(-self.ind);
-                        self.print_comments(body_span.lo(), CommentConfig::skip_ws());
-                    } else {
-                        // A trailing line comment moves to its own line, where it is isolated on
-                        // the next run, so break explicitly and let it be
-                        // printed as isolated.
-                        if cmnt.style.is_trailing()
-                            && matches!(cmnt.kind, ast::CommentKind::Line)
-                            && !cmnt.is_doc
-                        {
-                            self.hardbreak();
-                        } else {
-                            self.zerobreak();
-                        }
-                        self.s.offset(-self.ind);
-                        self.print_comments(body_span.lo(), CommentConfig::skip_ws());
-                        self.s.offset(-self.ind);
+                // Comments after the return values that don't fit beside them, or that end their
+                // line, go on lines of their own above the brace.
+                let breaks =
+                    self.has_comment_before_with(body_span.lo(), |cmnt| cmnt.style.ends_line());
+                let config = CommentConfig::skip_ws().mixed_no_break().offset(-self.ind);
+                while let Some(cmnt) = self.peek_comment_before(body_span.lo()) {
+                    let cmnt_hi = cmnt.span.hi();
+                    if breaks {
+                        self.break_offset_if_not_bol(SIZE_INFINITY as usize, -self.ind, false);
+                    } else if !self.last_token_is_break() {
+                        config.space(&mut self.s);
                     }
-                } else {
+                    self.print_comments(cmnt_hi, config);
+                }
+
+                if self.is_bol_or_only_ind() {
+                    // The last comment ended its line, maybe in the box of an attribute.
+                    self.break_offset_if_not_bol(SIZE_INFINITY as usize, -self.ind, true);
+                } else if !has_cmnt_after_params
+                    && header.modifiers.is_empty()
+                    && header.override_.is_none()
+                    && returns.as_ref().is_none_or(|r| r.is_empty())
+                    && (header.visibility().is_none() || body.is_empty())
+                {
                     // If there are no modifiers, overrides, nor returns never break
-                    if header.modifiers.is_empty()
-                        && header.override_.is_none()
-                        && returns.as_ref().is_none_or(|r| r.is_empty())
-                        && (header.visibility().is_none() || body.is_empty())
-                    {
-                        self.nbsp();
-                    } else {
-                        self.space();
-                        self.s.offset(-self.ind);
-                    }
+                    self.nbsp();
+                } else if !self.last_token_is_break() {
+                    config.space(&mut self.s);
                 }
                 self.cursor.advance_to(body_span.lo(), true);
             }
@@ -780,7 +783,10 @@ impl<'ast> State<'_, 'ast> {
                 self.cursor.advance_to(body_span.hi(), true);
             }
         } else {
-            self.print_comments(body_span.lo(), CommentConfig::skip_ws().mixed_prev_space());
+            self.print_comments(
+                body_span.lo(),
+                CommentConfig::skip_ws().mixed_no_break_post().mixed_prev_space(),
+            );
             self.end();
             if attrib_box {
                 self.end();
@@ -849,7 +855,10 @@ impl<'ast> State<'_, 'ast> {
                     let Some(cmnt) = self.handle_comment(cmnt, false) else {
                         continue;
                     };
-                    self.print_comment(cmnt, CommentConfig::default().mixed_prev_space());
+                    self.print_comment(
+                        cmnt,
+                        CommentConfig::default().mixed_no_break_post().mixed_prev_space(),
+                    );
                 }
                 if enabled {
                     self.end();
