@@ -7000,6 +7000,71 @@ Ran 1 test for test/SymbolicSaltedDeal.t.sol:SymbolicSaltedDeal
 "#]]);
 }
 
+// A symbolic address may name the beneficiary of its own `SELFDESTRUCT`.
+#[forgetest_init]
+fn symbolic_selfdestruct_to_itself_keeps_balance(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSelfdestructToItself.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Killable {
+    function die(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+contract SymbolicSelfdestructToItself is Test {
+    address constant LATE = address(0xBEEF);
+
+    // Fails: a contract that names itself as beneficiary keeps its balance.
+    function checkSelfdestructToItself(address who) public {
+        vm.assume(uint160(who) > 0x100 && who.code.length == 0);
+        vm.etch(who, type(Killable).runtimeCode);
+        vm.deal(who, 5);
+        Killable(who).die(payable(LATE));
+        uint256 balance = LATE.balance;
+        assert(who != LATE || balance != 5);
+    }
+}
+
+contract SymbolicSelfdestructToItselfLogs is Test {
+    address constant LATE = address(0xBEEF);
+
+    // Must not pass: a contract that names itself as beneficiary logs no transfer.
+    function checkSelfdestructToItselfLogs(address who) public {
+        vm.assume(uint160(who) > 0x100 && who.code.length == 0);
+        vm.etch(who, type(Killable).runtimeCode);
+        vm.deal(who, 5);
+        vm.recordLogs();
+        Killable(who).die(payable(LATE));
+        assert(vm.getRecordedLogs().length == 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicSelfdestructToItself$"))).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicSelfdestructToItself.t.sol:SymbolicSelfdestructToItself
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkSelfdestructToItself(address) ([METRICS])
+...
+"#]]);
+    // Transfers are logged from Amsterdam on.
+    assert_symbolic(
+        cmd.forge_fuse()
+            .args(symbolic_contract("SymbolicSelfdestructToItselfLogs"))
+            .args(["--hardfork", "amsterdam"]),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicSelfdestructToItself.t.sol:SymbolicSelfdestructToItselfLogs
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address with code fixed below the root frame] checkSelfdestructToItselfLogs(address) ([METRICS])
+...
+"#]]);
+}
+
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
 #[forgetest_init]
 fn symbolic_vm_call_and_emit_expectations(prj: _, cmd: _) {

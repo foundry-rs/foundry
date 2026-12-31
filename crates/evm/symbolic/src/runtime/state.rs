@@ -7278,14 +7278,10 @@ impl SymbolicWorld {
         address: Address,
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
-        let sent = self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
-        let zero = SymExpr::zero(cx);
-        let state = Arc::make_mut(&mut self.state);
         // A contract that is its own beneficiary burns its balance until Amsterdam (EIP-8246).
-        if sent || executor.spec_id < SpecId::AMSTERDAM {
-            state.balances.insert(address, zero);
-        }
-        state.pending_selfdestructs.insert(address);
+        let burns_own = executor.spec_id < SpecId::AMSTERDAM;
+        self.send_selfdestruct_balance(cx, executor, address, beneficiary, burns_own)?;
+        Arc::make_mut(&mut self.state).pending_selfdestructs.insert(address);
         Ok(())
     }
 
@@ -7297,32 +7293,36 @@ impl SymbolicWorld {
         address: Address,
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
-        if self.send_selfdestruct_balance(cx, executor, address, beneficiary)? {
-            let zero = SymExpr::zero(cx);
-            Arc::make_mut(&mut self.state).balances.insert(address, zero);
-        }
-        Ok(())
+        self.send_selfdestruct_balance(cx, executor, address, beneficiary, false)
     }
 
-    /// Adds the balance of a self-destructing `address` to `beneficiary`, returning whether it
-    /// may have sent any.
+    /// Moves the balance of a self-destructing `address` to `beneficiary`. Where the two are the
+    /// same account, as a symbolic address may make them, it stays, or is burned if `burns_own`.
     fn send_selfdestruct_balance(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
         beneficiary: Address,
-    ) -> Result<bool, SymbolicError> {
+        burns_own: bool,
+    ) -> Result<(), SymbolicError> {
         let balance = self.balance_word_for_address(cx, executor, address)?;
+        let zero = SymExpr::zero(cx);
+        let own = if burns_own { zero.clone() } else { balance.clone() };
         if beneficiary == address || balance.as_const().is_some_and(|value| value.is_zero()) {
-            return Ok(false);
+            self.set_balance_word(address, own);
+            return Ok(());
         }
+        let same = self.same_free_account(cx, address, beneficiary);
         let beneficiary_balance = self.balance_word_for_address(cx, executor, beneficiary)?;
         // Symbolic balances are treated as possibly non-zero, matching transfer's
         // account-existence approximation.
         let beneficiary_balance = SymMemory::saturating_add_word(cx, beneficiary_balance, balance);
+        let beneficiary_balance = SymExpr::ite(cx, same.clone(), own.clone(), beneficiary_balance);
         self.set_balance_word(beneficiary, beneficiary_balance);
-        Ok(true)
+        let balance = SymExpr::ite(cx, same, own, zero);
+        self.set_balance_word(address, balance);
+        Ok(())
     }
 
     pub(crate) fn extcode(

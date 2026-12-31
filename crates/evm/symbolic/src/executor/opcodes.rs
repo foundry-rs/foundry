@@ -1521,6 +1521,7 @@ impl SymbolicExecutor {
                 let address = state.address;
                 if beneficiary != address && state.observes_transfer_logs(executor) {
                     let balance = state.balance(&mut self.cx, executor, address)?;
+                    let balance = state.moved_value(&mut self.cx, address, beneficiary, balance);
                     if let Some(cond) = self.transfer_log_split(executor, state, &balance) {
                         self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
                         return Ok(StepOutcome::Forked);
