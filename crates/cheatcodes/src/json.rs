@@ -7,7 +7,7 @@ use alloy_sol_types::SolValue;
 use foundry_common::{fmt::StructDefinitions, fs};
 use foundry_config::fs_permissions::FsAccessKind;
 use serde_json::{Map, Value};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{borrow::Cow, cell::RefCell, collections::BTreeSet, rc::Rc};
 
 impl Cheatcode for keyExistsCall {
     fn apply_context_free(&self) -> Result {
@@ -461,9 +461,60 @@ pub(super) fn parse_json_array_length(json: &str, key: &str) -> Result {
     Ok(U256::from(array.len()).abi_encode())
 }
 
-fn parse_json_str(json: &str) -> Result<Value> {
-    let json = strip_json_comments(json)?;
-    serde_json::from_str(&json).map_err(|e| fmt_err!("failed parsing JSON: {e}"))
+fn parse_json_str(json: &str) -> Result<Rc<Value>> {
+    thread_local! {
+        static PARSED: ParsedDocuments<Value> = const { ParsedDocuments::new() };
+    }
+    PARSED.with(|parsed| {
+        parsed.get_or_parse(json, |json| {
+            let json = strip_json_comments(json)?;
+            serde_json::from_str(&json).map_err(|e| fmt_err!("failed parsing JSON: {e}"))
+        })
+    })
+}
+
+/// The documents that a thread parsed last, the latest one last.
+///
+/// The cheatcodes take the source of a document with each path they read, so a test that reads the
+/// values of a document one by one would otherwise parse it for each of them.
+pub(super) struct ParsedDocuments<T>(RefCell<Vec<(Box<str>, Rc<T>)>>);
+
+impl<T> ParsedDocuments<T> {
+    /// The number of documents to keep.
+    const CAPACITY: usize = 4;
+
+    /// The total length of the sources to keep. Parsed documents can be many times larger, and each
+    /// thread keeps its own.
+    const MAX_LEN: usize = 4 * 1024 * 1024;
+
+    pub(super) const fn new() -> Self {
+        Self(RefCell::new(Vec::new()))
+    }
+
+    /// Returns the document that `parse` returns for `source`. Errors are not kept.
+    pub(super) fn get_or_parse(
+        &self,
+        source: &str,
+        parse: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<Rc<T>> {
+        let mut documents = self.0.borrow_mut();
+        if let Some(index) = documents.iter().position(|(kept, _)| **kept == *source) {
+            documents[index..].rotate_left(1);
+        } else {
+            let document = Rc::new(parse(source)?);
+            if source.len() > Self::MAX_LEN {
+                return Ok(document);
+            }
+            while documents.len() == Self::CAPACITY
+                || documents.iter().map(|(kept, _)| kept.len()).sum::<usize>() + source.len()
+                    > Self::MAX_LEN
+            {
+                documents.remove(0);
+            }
+            documents.push((source.into(), document));
+        }
+        Ok(Rc::clone(&documents.last().expect("a document was kept").1))
+    }
 }
 
 fn strip_json_comments(json: &str) -> Result<Cow<'_, str>> {
@@ -1091,6 +1142,43 @@ mod tests {
 
         let error = parse_json_str(r#"{"value": 42} /* unterminated"#).unwrap_err();
         assert!(error.to_string().contains("unterminated block comment"));
+    }
+
+    #[test]
+    fn parsed_documents_are_reused() {
+        let parsed = ParsedDocuments::new();
+        let reparsed = |source: &str| {
+            let mut reparsed = false;
+            let document = parsed.get_or_parse(source, |source| {
+                reparsed = true;
+                Ok(source.len())
+            });
+            assert_eq!(*document.unwrap(), source.len());
+            reparsed
+        };
+
+        // The least recently used document makes room for a new one.
+        for source in ["", "1", "22", "333"] {
+            assert!(reparsed(source));
+        }
+        assert!(!reparsed(""));
+        assert!(reparsed("4444"));
+        assert!(!reparsed(""));
+        assert!(reparsed("1"));
+
+        // Errors and very long documents are not kept.
+        assert!(parsed.get_or_parse("bad", |_| bail!("bad")).is_err());
+        assert!(reparsed("bad"));
+        let long = "x".repeat(ParsedDocuments::<usize>::MAX_LEN + 1);
+        assert!(reparsed(&long) && reparsed(&long));
+        assert!(!reparsed("bad"));
+
+        // A long document only leaves room for the latest ones that fit next to it.
+        assert!(reparsed(&long[4..]));
+        assert!(!reparsed("bad") && !reparsed(&long[4..]));
+        assert!(reparsed(""));
+        assert!(reparsed("4444"));
+        assert!(!reparsed("") && reparsed(&long[4..]));
     }
 
     /// Returns `true` if `serialize_value_as_json` writes `s` as a JSON object, which does not

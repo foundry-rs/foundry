@@ -4,8 +4,9 @@ use crate::{
     Cheatcode, CheatcodesCore, Result,
     Vm::*,
     json::{
-        check_json_key_exists, parse_json, parse_json_coerce, parse_json_coerce_default,
-        parse_json_keys, parse_json_or_string, resolve_type, split_value_key,
+        ParsedDocuments, check_json_key_exists, parse_json, parse_json_coerce,
+        parse_json_coerce_default, parse_json_keys, parse_json_or_string, resolve_type,
+        split_value_key,
     },
 };
 use alloy_dyn_abi::DynSolType;
@@ -13,6 +14,7 @@ use alloy_sol_types::SolValue;
 use foundry_common::{fmt::StructDefinitions, fs};
 use foundry_config::fs_permissions::FsAccessKind;
 use serde_json::Value as JsonValue;
+use std::rc::Rc;
 use toml::Value as TomlValue;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
@@ -177,10 +179,17 @@ fn parse_toml_coerce_default<T: SolValue>(
 }
 
 /// Convert a TOML string to a JSON string.
-fn toml_to_json_string(toml: &str) -> Result<String> {
-    let toml = toml::from_str(toml).map_err(|e| fmt_err!("failed parsing TOML: {e}"))?;
-    let json = toml_to_json_value(toml);
-    serde_json::to_string(&json).map_err(|e| fmt_err!("failed to serialize JSON: {e}"))
+fn toml_to_json_string(toml: &str) -> Result<Rc<String>> {
+    thread_local! {
+        static PARSED: ParsedDocuments<String> = const { ParsedDocuments::new() };
+    }
+    PARSED.with(|parsed| {
+        parsed.get_or_parse(toml, |toml| {
+            let toml = toml::from_str(toml).map_err(|e| fmt_err!("failed parsing TOML: {e}"))?;
+            let json = toml_to_json_value(toml);
+            serde_json::to_string(&json).map_err(|e| fmt_err!("failed to serialize JSON: {e}"))
+        })
+    })
 }
 
 /// Format a JSON value to a TOML pretty string.
