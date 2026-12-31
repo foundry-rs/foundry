@@ -84,4 +84,39 @@ contract CommentsAroundInlineBlocks {
             { x() }
         }
     }
+
+    function last() public {
+        assembly {
+            function f() { x() } // function
+        }
+        assembly {
+            function f() {
+                x()
+                y()
+            } // function
+        }
+        assembly {
+            for {} a {} {} // loop
+        }
+        assembly {
+            for {
+                let i := 0
+                let j := 1
+            } a {
+                x()
+                y()
+            } {
+                x()
+                y()
+            } // loop
+        }
+        assembly {
+            {
+                for {} a {} {
+                    x()
+                    y()
+                }
+            } // block
+        }
+    }
 }

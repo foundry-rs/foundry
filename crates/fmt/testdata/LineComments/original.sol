@@ -67,6 +67,11 @@ contract OneLineBlocks {
             switch c // Yul selector.
             case 0 { a() } // First case.
             default { b() }
+            switch x case 0 { if y {} } default {} // Behind a nested statement.
+            switch x case 0 {} default { if y {} } // In the last case.
+            for {} lt(i, n) {} { for {} x {} {} } // In a nested loop.
+            for {} x {} { if y {} } // In the body.
+            for {} x { if y {} } {} // In the step.
         }
     }
 }

@@ -87,6 +87,7 @@ impl<'ast> State<'_, 'ast> {
                 if !copied {
                     self.print_word("for "); // 4 chars
                     self.print_yul_block(init, init.span, false, 4);
+                    self.print_trailing_comment(init.span.hi(), None);
 
                     // A comment that trails a part of the header ends its line.
                     self.space_if_not_bol();
@@ -94,6 +95,7 @@ impl<'ast> State<'_, 'ast> {
 
                     self.space_if_not_bol();
                     self.print_yul_block(step, step.span, false, 0);
+                    self.print_trailing_comment(step.span.hi(), None);
 
                     self.space_if_not_bol();
                 }
@@ -333,7 +335,6 @@ impl<'ast> State<'_, 'ast> {
             );
         }
         self.print_yul_brace(span.hi() - BytePos(1), "}");
-        self.print_trailing_comment(span.hi(), None);
     }
 
     /// Prints the brace at `pos`.
