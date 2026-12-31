@@ -862,32 +862,25 @@ impl Backend<FoundryNetwork> {
                     block_access_list.set_bal_index(BlockAccessIndex::new(req_idx as u64 + 1));
                     block_access_list.commit_pending(&state);
                     preserve_deleted_storage(&mut cache_db.cache.accounts, previously_deleted);
-                    #[cfg(any(feature = "base", feature = "optimism"))]
-                    let receipt = if tx.as_ref().is_deposit() {
-                        crate::eth::backend::executor::optimism::build_deposit_receipt(
-                            result.status,
-                            canonical_logs.clone(),
-                            Some(self.hardfork()),
-                            caller_nonce,
-                            cumulative_charged_gas,
-                        )
-                    } else {
-                        build_receipt(
+                    let receipt = match is_deposit(tx.as_ref()).then_some(caller_nonce) {
+                        #[cfg(any(feature = "base", feature = "optimism"))]
+                        Some(caller_nonce) => {
+                            crate::eth::backend::executor::optimism::build_deposit_receipt(
+                                result.status,
+                                canonical_logs.clone(),
+                                Some(self.hardfork()),
+                                caller_nonce,
+                                cumulative_charged_gas,
+                            )
+                        }
+                        _ => build_receipt(
                             tx.as_ref().tx_type(),
                             result.status,
                             canonical_logs.clone(),
                             cumulative_charged_gas,
                             result.ext.eip8130_committed_phases,
-                        )
+                        ),
                     };
-                    #[cfg(not(any(feature = "base", feature = "optimism")))]
-                    let receipt = build_receipt(
-                        tx.as_ref().tx_type(),
-                        result.status,
-                        canonical_logs.clone(),
-                        cumulative_charged_gas,
-                        result.ext.eip8130_committed_phases,
-                    );
                     receipts.push(receipt);
                     transaction_envelopes.push(tx.as_ref().clone());
                     let rpc_tx =
