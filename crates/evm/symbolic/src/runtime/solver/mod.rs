@@ -3256,7 +3256,8 @@ fn parse_model_values(
     Ok(())
 }
 
-/// A model S-expression: solvers print each value as `(define-fun <name> () <sort> <term>)`.
+/// A model S-expression: solvers print each value as `(define-fun <name> () <sort> <term>)`, and
+/// Yices before 2.7 as `(= <name> <term>)`.
 enum ModelSexp<'a> {
     Atom(&'a str),
     List(Vec<Self>),
@@ -3287,23 +3288,32 @@ impl<'a> ModelSexp<'a> {
         insert_value: &mut impl FnMut(&str, U256),
     ) -> Result<(), SymbolicError> {
         let Self::List(items) = self else { return Ok(()) };
-        if let [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), sort, term] =
-            items.as_slice()
-            && args.is_empty()
-        {
-            // The integer encoding bounds every word to `[0, 2^256)`, so word values are
-            // nonnegative decimals; other integers belong to helper definitions.
-            if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
-                if let Ok(value) = U256::from_str_radix(value, 10) {
+        match items.as_slice() {
+            [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), sort, term]
+                if args.is_empty() =>
+            {
+                // The integer encoding bounds every word to `[0, 2^256)`, so word values are
+                // nonnegative decimals; other integers belong to helper definitions.
+                if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
+                    if let Ok(value) = U256::from_str_radix(value, 10) {
+                        insert_value(name, value);
+                    }
+                } else if let Some(value) = term.value(&mut HashMap::default())? {
                     insert_value(name, value);
                 }
-            } else if let Some(value) = term.value(&mut HashMap::default())? {
-                insert_value(name, value);
             }
-            return Ok(());
-        }
-        for item in items {
-            item.visit_definitions(insert_value)?;
+            // The body of a helper with arguments compares terms, not a name with its value.
+            [Self::Atom("define-fun"), ..] => {}
+            [Self::Atom("="), Self::Atom(name), term] => {
+                if let Some(value) = term.value(&mut HashMap::default())? {
+                    insert_value(name, value);
+                }
+            }
+            _ => {
+                for item in items {
+                    item.visit_definitions(insert_value)?;
+                }
+            }
         }
         Ok(())
     }
