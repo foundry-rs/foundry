@@ -721,6 +721,15 @@ Explored [..]
 "#]]);
 }
 
+// `forge inspect` prints no code for an interface or an abstract contract.
+#[forgetest]
+fn equivalence_rejects_empty_code(cmd: _) {
+    equivalence(&mut cmd, "0x", "0x", &[]).assert_failure().stderr_eq(str![[r#"
+Error: --code-a is empty
+
+"#]]);
+}
+
 #[forgetest]
 fn equivalence_rejects_delegation_designators(cmd: _) {
     // Execution follows a designator, `0xef0100` and an address, to the delegate's code. evm2

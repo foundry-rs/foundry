@@ -484,6 +484,10 @@ fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Resu
     let text = text.split_whitespace().collect::<String>();
     let code =
         hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))?;
+    // `forge inspect` prints empty code for an interface or an abstract contract.
+    if code.is_empty() {
+        bail!("{flag} is empty");
+    }
     let bytecode = Bytecode::new_raw_checked(code.clone())
         .wrap_err_with(|| format!("{flag} is not valid runtime bytecode"))?;
     // Execution would follow the delegation, while the check compares the codes themselves.

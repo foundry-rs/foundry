@@ -960,8 +960,9 @@ forge equivalence --code-a "$(forge inspect A deployedBytecode)" \
 forge equivalence --code-a-file a.hex --code-b-file b.hex --sig "transfer(address,uint256)"
 ```
 
-Code that starts with `0xef01`, the prefix of an EIP-7702 delegation designator,
-is rejected.
+Empty code, which `forge inspect` prints for an interface or an abstract contract,
+is rejected, and so is code that starts with `0xef01`, the prefix of an EIP-7702
+delegation designator.
 
 The model matches hevm's:
 
