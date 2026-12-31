@@ -96,12 +96,16 @@ impl SymbolicExecutor {
             let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
             concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
         }
-        for input in
-            executor.setup_keccak_preimages().into_iter().flat_map(|hashes| hashes.values())
-        {
-            let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
-            let input = input.collect::<Vec<_>>();
-            keccak_word(&mut self.cx, input);
+        for (&hash, input) in executor.setup_keccak_preimages().into_iter().flatten() {
+            if is_create_address_input(input) {
+                let bytes = input
+                    .iter()
+                    .map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)))
+                    .collect();
+                self.cx.record_derived_address_preimage(hash.into(), bytes);
+            } else {
+                self.cx.record_concrete_keccak_preimage_bytes(hash.into(), input);
+            }
         }
         // Record also those of the contracts that setup created with CREATE, found by trying the
         // nonces of each account, and of the default caller, the hash of a name, which created the

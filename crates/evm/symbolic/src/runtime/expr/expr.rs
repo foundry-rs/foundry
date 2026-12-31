@@ -3101,6 +3101,14 @@ pub(crate) fn create_hash_address_word(cx: &mut SymCx, deployer: &SymExpr, nonce
     hash.address_operand(cx)
 }
 
+/// Returns whether `input` is the RLP list of an address and a nonce, which a CREATE hashes for the
+/// address of the new contract.
+pub(crate) fn is_create_address_input(input: &[u8]) -> bool {
+    matches!(input, [list, address, ..] if *address == 0x80 + 20
+        && (23..=31).contains(&input.len())
+        && usize::from(*list) == 0xc0 + input.len() - 1)
+}
+
 /// Identifies a deployer in a stable address symbol name.
 ///
 /// The prefixes keep a concrete address apart from the digest of a symbolic deployer.

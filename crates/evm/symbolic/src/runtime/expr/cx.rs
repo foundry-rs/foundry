@@ -461,11 +461,7 @@ impl SymCx {
 
     /// Like [`Self::record_concrete_keccak_preimage`] for an input without symbolic bytes, whose
     /// words are only built once a comparison reads them.
-    pub(in crate::runtime) fn record_concrete_keccak_preimage_bytes(
-        &mut self,
-        hash: U256,
-        bytes: &[u8],
-    ) {
+    pub(crate) fn record_concrete_keccak_preimage_bytes(&mut self, hash: U256, bytes: &[u8]) {
         self.concrete_keccak_preimages
             .entry(hash)
             .or_insert_with(|| KeccakPreimage::Bytes(bytes.into()));

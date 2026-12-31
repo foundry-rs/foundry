@@ -1378,3 +1378,97 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// A hash that `setUp` stored compares by its input, whatever its length. So does an address that a
+// cheatcode computed there.
+#[forgetest_init]
+fn symbolic_compares_with_hashes_from_setup(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSetupHashes.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSetupHashes is Test {
+    bytes32 constant PERMIT_TYPEHASH = keccak256("Permit(address owner,uint256 value)");
+    bytes32 constant DOMAIN = bytes32(uint256(5));
+    bytes32 constant CODE_HASH = bytes32(uint256(6));
+
+    bytes32 leaf;
+    bytes32 indexedLeaf;
+    bytes32 digest;
+    bytes32 initCodeHash;
+    mapping(string => uint256) limits;
+    address predicted;
+
+    function setUp() public {
+        leaf = keccak256(abi.encodePacked(address(0xA11CE), uint256(100)));
+        indexedLeaf = keccak256(abi.encodePacked(uint256(7), address(0xA11CE), uint256(100)));
+        digest = permitDigest(address(0xA11CE), 100);
+        initCodeHash = keccak256(initCode(address(0xA11CE)));
+        limits["daily"] = 5;
+        predicted = vm.computeCreate2Address(bytes32(uint256(2)), CODE_HASH, address(this));
+    }
+
+    function permitDigest(address owner, uint256 value) internal pure returns (bytes32) {
+        bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner, value));
+        return keccak256(abi.encodePacked("\x19\x01", DOMAIN, structHash));
+    }
+
+    function initCode(address owner) internal pure returns (bytes memory) {
+        return abi.encodePacked(new bytes(2000), abi.encode(owner));
+    }
+
+    function checkLeaf(address user, uint256 amount) public view {
+        require(keccak256(abi.encodePacked(user, amount)) == leaf);
+        assert(user == address(0xA11CE) && amount == 100);
+    }
+
+    function checkIndexedLeaf(uint256 index, address user, uint256 amount) public view {
+        require(keccak256(abi.encodePacked(index, user, amount)) == indexedLeaf);
+        assert(index == 7 && user == address(0xA11CE) && amount == 100);
+    }
+
+    function checkDigest(address owner, uint256 value) public view {
+        require(permitDigest(owner, value) == digest);
+        assert(owner == address(0xA11CE) && value == 100);
+    }
+
+    function checkInitCode(address owner) public view {
+        require(keccak256(initCode(owner)) == initCodeHash);
+        assert(owner == address(0xA11CE));
+    }
+
+    function checkLeafHasNoMatch(address user, uint256 amount) public view {
+        assert(keccak256(abi.encodePacked(user, amount)) != leaf);
+    }
+
+    function checkLimit(bytes5 name) public view {
+        string memory key = string(abi.encodePacked(name));
+        assert(limits[key] != 5);
+    }
+
+    function checkPredicted(bytes32 salt) public view {
+        bytes32 hash = keccak256(abi.encodePacked(hex"ff", address(this), salt, CODE_HASH));
+        require(address(uint160(uint256(hash))) == predicted);
+        assert(salt == bytes32(uint256(2)));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSetupHashes")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicSetupHashes.t.sol:SymbolicSetupHashes
+[PASS] checkDigest(address,uint256) ([METRICS])
+[PASS] checkIndexedLeaf(uint256,address,uint256) ([METRICS])
+[PASS] checkInitCode(address) ([METRICS])
+[PASS] checkLeaf(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLeafHasNoMatch(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLimit(bytes5) ([METRICS])
+[PASS] checkPredicted(bytes32) ([METRICS])
+Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

@@ -66,10 +66,12 @@ pub struct CheatcodesCore {
     /// Recorded CREATE2 deployments, which symbolic tests compare later CREATE2 addresses with.
     /// Shared, so cloning the state per call is cheap.
     pub create2_deployments: Arc<Create2Deployments>,
-    /// Inputs of the 32- and 64-byte `KECCAK256` operations recorded with `record_symbolic_setup`,
-    /// by their hash, such as the slots of the mapping entries and arrays a test contract's setup
-    /// wrote. Shared, so cloning the state per call is cheap.
+    /// Inputs of the hashes recorded with `record_symbolic_setup`, by hash: those of `KECCAK256`,
+    /// such as the slots of the mapping entries and arrays a test contract's setup wrote, and of
+    /// the address cheatcodes. Shared, so cloning the state per call is cheap.
     pub setup_keccak_preimages: Arc<B256HashMap<Bytes>>,
+    /// The total size of the inputs in `setup_keccak_preimages`.
+    pub setup_keccak_bytes: usize,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
@@ -114,6 +116,7 @@ impl CheatcodesCore {
             record_symbolic_setup: Default::default(),
             create2_deployments: Default::default(),
             setup_keccak_preimages: Default::default(),
+            setup_keccak_bytes: Default::default(),
             expected_calls: Default::default(),
             mapping_slots: Default::default(),
             recorded_logs: Default::default(),
@@ -128,6 +131,20 @@ impl CheatcodesCore {
     /// Enables cheatcode analysis capabilities by providing a solar compiler instance.
     pub fn set_analysis(&mut self, analysis: CheatcodeAnalysis) {
         self.analysis = Some(analysis);
+    }
+
+    /// Records `input` as the one that the setup of a test contract hashed to `hash`, if symbolic
+    /// tests may need it. A hash left out only leaves its input unknown, so the recording is
+    /// bounded.
+    pub(crate) fn record_setup_keccak(&mut self, hash: B256, input: &[u8]) {
+        if self.record_symbolic_setup
+            && self.setup_keccak_bytes + input.len() <= MAX_SETUP_KECCAK_BYTES
+            && !self.setup_keccak_preimages.contains_key(&hash)
+        {
+            self.setup_keccak_bytes += input.len();
+            Arc::make_mut(&mut self.setup_keccak_preimages)
+                .insert(hash, Bytes::copy_from_slice(input));
+        }
     }
 
     /// Gives this state its own copies of the maps that its clones share.
@@ -237,6 +254,7 @@ impl CheatcodesCore {
             record_symbolic_setup: _,
             create2_deployments: _,
             setup_keccak_preimages: _,
+            setup_keccak_bytes: _,
             mapping_slots: _,
             recorded_logs: _,
             recorded_logs_generation: _,
@@ -369,3 +387,6 @@ impl Create2Deployments {
         self.deployments.push((address, deployer, salt, initcode));
     }
 }
+
+/// Most bytes of Keccak inputs recorded for the setup of one test contract.
+const MAX_SETUP_KECCAK_BYTES: usize = 1 << 22;

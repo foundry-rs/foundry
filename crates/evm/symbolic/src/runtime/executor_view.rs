@@ -387,7 +387,7 @@ impl<'a> ExecutorView<'a> {
                 .is_some_and(|chain_id| !Chain::from_id(chain_id.saturating_to()).is_arbitrum())
     }
 
-    /// Returns the inputs of the 32- and 64-byte Keccak hashes setup computed, by hash.
+    /// Returns the inputs of the Keccak hashes that setup computed, by hash.
     pub(crate) fn setup_keccak_preimages(&self) -> Option<&B256HashMap<Bytes>> {
         self.cheatcodes.map(|cheats| &*cheats.setup_keccak_preimages)
     }

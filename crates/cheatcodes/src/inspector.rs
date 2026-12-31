@@ -804,7 +804,7 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     mapping_storage_store_hooks: AddressHashMap<HashMap<B256, StorageHook>>,
     /// Execution-local provenance used only by mapping storage hooks.
     storage_hook_mapping_slots: AddressHashMap<MappingSlots>,
-    /// A 64-byte Keccak operation awaiting successful completion.
+    /// A Keccak operation awaiting successful completion.
     pending_mapping_hash: Option<PendingMappingHash>,
     /// Whether any storage hook map contains a callback.
     storage_hooks_registered: bool,
@@ -2222,7 +2222,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if self.core.mapping_slots.is_some() {
             steps = steps.union(opcodes([op::SSTORE, op::KECCAK256]));
         }
-        // Symbolic setup recording reads the input of each 32- or 64-byte hash.
+        // Symbolic setup recording reads the input of each hash.
         if self.core.record_symbolic_setup {
             steps = steps.union(opcodes([op::KECCAK256]));
         }
@@ -2417,11 +2417,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             if mapping_hook_active {
                 mapping_step(&mut self.storage_hook_mapping_slots, interp);
             }
-            self.pending_mapping_hash = if self.core.mapping_slots.is_some()
-                || mapping_hook_active
-                || self.core.record_symbolic_setup
-            {
-                capture_mapping_hash(interp)
+            self.pending_mapping_hash = if self.core.record_symbolic_setup {
+                capture_mapping_hash(interp, MAX_SETUP_KECCAK_INPUT)
+            } else if self.core.mapping_slots.is_some() || mapping_hook_active {
+                capture_mapping_hash(interp, 0x40)
             } else {
                 None
             };
@@ -2523,15 +2522,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 record_mapping_hash(mapping_slots, interp, pending);
             }
             // Symbolic tests compare hashed storage slots and values with the hashes setup made.
-            // A hash left out only leaves its slot unrecognized, so the recording is bounded.
-            if self.core.record_symbolic_setup
-                && let Some(hash) = interp.stack().peek(0)
-                && self.core.setup_keccak_preimages.len() < MAX_SETUP_KECCAK_PREIMAGES
-                && !self.core.setup_keccak_preimages.contains_key(&B256::from(hash))
-            {
-                let input =
-                    Bytes::copy_from_slice(interp.memory().slice(pending.offset, pending.size));
-                Arc::make_mut(&mut self.core.setup_keccak_preimages).insert(hash.into(), input);
+            if let Some(hash) = interp.stack().peek(0) {
+                let input = interp.memory().slice(pending.offset, pending.size);
+                self.core.record_setup_keccak(hash.into(), input);
             }
             // Storage hooks resolve only mapping entries, whose slots are 64-byte hashes.
             if pending.size == 0x40
@@ -4067,8 +4060,9 @@ const MEMORY_OPCODES: OpcodeSet = opcodes([
     op::REVERT,
 ]);
 
-/// Most Keccak preimages recorded while a test contract that may run symbolically is set up.
-const MAX_SETUP_KECCAK_PREIMAGES: usize = 1 << 16;
+/// Longest Keccak input recorded while a test contract that may run symbolically is set up, the
+/// EIP-3860 limit of an init code that a CREATE2 address hashes.
+const MAX_SETUP_KECCAK_INPUT: usize = 0xc000;
 
 /// Returns true if the kind of account access is a call.
 const fn access_is_call(kind: crate::Vm::AccountAccessKind) -> bool {
