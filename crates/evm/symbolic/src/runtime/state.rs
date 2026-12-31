@@ -2320,19 +2320,20 @@ impl PathState {
         Ok(self.world.nonce(executor, account)?.saturating_add(written))
     }
 
-    /// Returns the condition under which a symbolic address names the account at `word`, whose
-    /// `parts` the current step uses, if the run wrote any of them through the address before it
-    /// came to know the account. Returns `None` once the path decides this for every address.
+    /// Returns the condition under which a symbolic address names a known account whose `parts` the
+    /// current step uses through `word`, if the step would miss those that the run wrote through
+    /// the address before it came to know the account, or those of the account itself. Returns
+    /// `None` once the path decides this for every address and account that matters.
     ///
     /// The balance of such an account depends on whether the address names it, which code, a nonce
     /// and storage cannot. So the step runs again on each side of the condition: on one,
     /// [`Self::settle_fixed_addresses`] has moved the state onto the account, and on the other, the
     /// address names another account.
     ///
-    /// A read of code or storage through a free `word` already compares it with the addresses they
-    /// were written through. A nonce is read from one account, so a free `word` decides the nonce
-    /// of each known one. The nonce that a call bumps shows only once a later step uses it, so the
-    /// bump needs no decision.
+    /// A free `word` may name each known account. One with an alias of its own reads only the state
+    /// written through it, so there each known account that has such a part itself matters. The
+    /// nonce that a call bumps shows only once a later step uses it, so the bump needs no
+    /// decision.
     pub(crate) fn late_state_condition(
         &self,
         cx: &mut SymCx,
@@ -2345,21 +2346,30 @@ impl PathState {
             return None;
         }
         let word = word.clone().address_operand(cx);
-        let fixed = self.constrained_word(cx, &word).map(word_to_address);
-        let (accounts, parts) = match fixed {
-            Some(account) => (vec![account], parts),
-            None if parts.contains(&AccountPart::Nonce) => {
-                (self.world.concrete_alias_candidates(executor), &[AccountPart::Nonce][..])
+        let (accounts, read) = match self.constrained_word(cx, &word) {
+            Some(account) => (vec![word_to_address(account)], None),
+            // An equivalence check compares an aliased word with each account that has code.
+            None if self.world.symbolic_accounts => {
+                (self.world.concrete_alias_candidates(executor), None)
             }
-            None => return None,
+            None => {
+                (self.world.concrete_alias_candidates(executor), self.world.resolve_address(&word))
+            }
         };
         for (word, representative) in aliases {
+            if read.is_some_and(|read| read != representative) {
+                continue;
+            }
             let address = word.address_operand(cx);
             for &account in &accounts {
                 let named = SymBoolExpr::eq_word_const(cx, &address, address_word(account));
                 if account != representative
-                    && parts.iter().any(|part| {
-                        self.world.has_unshown_part(representative, account, &named, *part)
+                    && parts.iter().any(|&part| {
+                        if read.is_some() {
+                            self.world.may_have_own_part(executor, account, part)
+                        } else {
+                            self.world.has_unshown_part(representative, account, &named, part)
+                        }
                     })
                     && self.constrained_bool(cx, &named).is_none()
                 {
@@ -5266,6 +5276,38 @@ impl SymbolicWorld {
                 };
                 self.arbitrary_storage_accounts.contains_key(&representative)
                     || writes(representative, None) != writes(account, Some(named))
+            }
+        }
+    }
+
+    /// Returns whether the account at `address`, which stands for no symbolic address, may have a
+    /// `part` of its state itself.
+    fn may_have_own_part(
+        &self,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        part: AccountPart,
+    ) -> bool {
+        // An account that fails to load may have anything.
+        let loaded = |has_part: fn(&AccountInfo) -> bool| {
+            executor
+                .backend
+                .basic(address)
+                .map_or(true, |account| account.is_some_and(|account| has_part(&account)))
+        };
+        match part {
+            AccountPart::Nonce => {
+                let nonce = self.nonces.get(&address);
+                nonce.map_or_else(|| loaded(|info| info.nonce != 0), |nonce| *nonce != 0)
+            }
+            AccountPart::Code => self.code_cache.get(&address).map_or_else(
+                || loaded(|info| info.code.as_ref().is_some_and(|code| !code.is_empty())),
+                |code| !code.is_empty(),
+            ),
+            AccountPart::Storage => {
+                self.may_have_own_part(executor, address, AccountPart::Code)
+                    || self.may_have_arbitrary_storage(address)
+                    || self.storage.iter().any(|write| write.address == address)
             }
         }
     }

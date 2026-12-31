@@ -6767,6 +6767,107 @@ Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A symbolic address that already has state of its own still shows the code and storage of an
+// account that the run comes to know only later where it names that account.
+#[forgetest_init]
+fn symbolic_free_address_with_state_reads_late_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLateRead.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Bank {
+    mapping(address => uint256) public balanceOf;
+}
+
+contract Runner {
+    uint256 public value = 7;
+}
+
+contract SymbolicLateRead is Test {
+    address constant LATE = address(0xBEEF);
+    Bank bank = new Bank();
+
+    // Fails: the user may be the contract deployed after the call.
+    function checkCodeOfUser(address user) public {
+        vm.deal(user, 5);
+        vm.prank(user);
+        bank.balanceOf(user);
+        address runner = address(new Runner());
+        uint256 size = user.code.length;
+        assert(user != runner || size == 0);
+    }
+
+    // Fails: `who` may be `LATE`.
+    function checkCodeSize(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.etch(LATE, hex"00");
+        uint256 size = who.code.length;
+        assert(who != LATE || size == 0);
+    }
+
+    // Fails: `who` may be `LATE`.
+    function checkCodeCopy(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.etch(LATE, hex"11");
+        bytes32 code;
+        assembly {
+            extcodecopy(who, 0, 0, 32)
+            code := mload(0)
+        }
+        assert(who != LATE || code == 0);
+    }
+
+    // Must not pass: both addresses may be `LATE`.
+    function checkCodeThroughOtherAddress(address who, address other) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"00");
+        vm.deal(LATE, 1);
+        uint256 size = other.code.length;
+        assert(who != LATE || other != LATE || size == 0);
+    }
+
+    // Fails: `who` may be `LATE`.
+    function checkLoad(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.store(LATE, 0, bytes32(uint256(7)));
+        bytes32 value = vm.load(who, 0);
+        assert(who != LATE || value == 0);
+    }
+
+    function checkLoadShowsOnlyTheNamedAccount(address who) public {
+        vm.assume(who.code.length == 0);
+        vm.setNonceUnsafe(who, 4);
+        vm.store(LATE, 0, bytes32(uint256(7)));
+        assert((vm.load(who, 0) == 0) == (who != LATE));
+    }
+
+    // Must not pass: both addresses may be `LATE`.
+    function checkLoadThroughOtherAddress(address who, address other) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.store(who, 0, bytes32(uint256(7)));
+        vm.deal(LATE, 1);
+        bytes32 value = vm.load(other, 0);
+        assert(who != LATE || other != LATE || value == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLateRead"))).failure().stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicLateRead.t.sol:SymbolicLateRead
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodeCopy(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x2e234DAe75C793f67A35089C9d99245E1C58470b]] checkCodeOfUser(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodeSize(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeThroughOtherAddress(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkLoad(address) ([METRICS])
+[PASS] checkLoadShowsOnlyTheNamedAccount(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkLoadThroughOtherAddress(address,address) ([METRICS])
+...
+"#]]);
+}
+
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
 #[forgetest_init]
 fn symbolic_vm_call_and_emit_expectations(prj: _, cmd: _) {
