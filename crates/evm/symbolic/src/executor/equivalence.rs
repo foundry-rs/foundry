@@ -286,6 +286,9 @@ impl SymbolicExecutor {
         let code_a = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_a.clone()));
         let code_b = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_b.clone()));
         let env = EquivalenceEnv::new(&mut self.cx, input);
+        if let Some(layout) = &input.storage_layout {
+            record_declared_array_slots(&mut self.cx, layout);
+        }
 
         let max = self.config.max_calldata_bytes as usize;
         let calldatas = match input.function {
@@ -561,6 +564,9 @@ impl SymbolicExecutor {
         // accounts and must not block alias settlement.
         root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
+        if let Some(layout) = &input.storage_layout {
+            root.world.set_declared_storage(input.address, layout.clone());
+        }
         root.world.clear_transaction_scoped_state(cx, &input.executor);
         if self.equivalence.is_some_and(|mode| mode.unknown_transaction) {
             root.world.enable_unknown_transient_storage();
@@ -644,6 +650,10 @@ impl SymbolicExecutor {
         diffs.push(logs_differ);
 
         diffs.push(self.world_mismatch(executor, &mut state_a.world, &mut state_b.world)?);
+        // The caller checks the mismatch under B's constraints, so the constraints on the values
+        // these reads drew for either side go there.
+        state_b.constraints.extend(state_a.world.take_slot_symbol_links());
+        state_b.link_slot_symbols();
         let left = state_a.world.unknown_world(&mut self.cx);
         let right = state_b.world.unknown_world(&mut self.cx);
         diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));

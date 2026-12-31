@@ -193,6 +193,143 @@ Explored [..]
     }
 }
 
+// Solidity keeps the bits of a slot that no variable occupies, where the assembly clears them.
+#[forgetest]
+fn equivalence_starts_unoccupied_storage_bits_at_zero(prj: _, cmd: _) {
+    prj.add_source(
+        "Layouts.sol",
+        r#"
+abstract contract Layout {
+    struct Entry { uint256 amount; address account; }
+
+    address owner;
+    mapping(address => mapping(uint256 => address)) approvals;
+    mapping(uint256 => Entry) entries;
+    address[] accounts;
+    address admin;
+    bool paused;
+    uint256 total;
+}
+
+contract Keeps is Layout {
+    function setOwner(address a) external { owner = a; }
+    function approve(uint256 id, address a) external { approvals[msg.sender][id] = a; }
+    function setEntry(uint256 id, address a) external { entries[id].account = a; }
+    function setAccount(uint256 i, address a) external { accounts[i] = a; }
+    function pause() external { paused = true; }
+    function clearTotal() external { total = uint128(total); }
+}
+
+contract Clears is Layout {
+    function store(bytes32 slot, address a) private {
+        assembly { sstore(slot, and(a, 0xffffffffffffffffffffffffffffffffffffffff)) }
+    }
+
+    function setOwner(address a) external { store(bytes32(uint256(0)), a); }
+    function approve(uint256 id, address a) external {
+        store(keccak256(abi.encode(id, keccak256(abi.encode(msg.sender, uint256(1))))), a);
+    }
+    function setEntry(uint256 id, address a) external {
+        // Like the slots that solc computes, these wrap around.
+        unchecked { store(bytes32(uint256(keccak256(abi.encode(id, uint256(2)))) + 1), a); }
+    }
+    function setAccount(uint256 i, address a) external {
+        accounts[i];
+        unchecked { store(bytes32(uint256(keccak256(abi.encode(uint256(3)))) + i), a); }
+    }
+    // Also clears `admin`, which shares the slot.
+    function pause() external { assembly { sstore(4, shl(160, 1)) } }
+    function clearTotal() external { total = 0; }
+}
+"#,
+    );
+    let layout = cmd
+        .forge_fuse()
+        .args(["inspect", "Keeps", "storageLayout", "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let path = prj.root().join("layout.json");
+    std::fs::write(&path, layout).unwrap();
+    let path = path.to_str().unwrap();
+
+    // The optimizer folds the hash that the array starts at into a constant.
+    for optimizer in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimizer));
+        let [keeps, clears] = deployed_bytecodes(&mut cmd, ["Keeps", "Clears"]);
+
+        for sig in [
+            "setOwner(address)",
+            "approve(uint256,address)",
+            "setEntry(uint256,address)",
+            "setAccount(uint256,address)",
+        ] {
+            not_equivalent(&mut cmd, &keeps, &clears, &["--sig", sig]);
+            assert_equivalent(&mut cmd, &keeps, &clears, &["--sig", sig, "--storage-layout", path]);
+        }
+
+        // Bits that a variable occupies stay arbitrary, also next to one that is written.
+        for sig in ["pause()", "clearTotal()"] {
+            not_equivalent(&mut cmd, &keeps, &clears, &["--sig", sig, "--storage-layout", path]);
+        }
+    }
+}
+
+// `forge inspect` adds the fields of annotated ERC-7201 structs to the layout.
+#[forgetest]
+fn equivalence_starts_unoccupied_namespaced_storage_bits_at_zero(prj: _, cmd: _) {
+    prj.add_source(
+        "Namespaces.sol",
+        r#"
+abstract contract Layout {
+    /// @custom:storage-location erc7201:example.main
+    struct Main { address owner; mapping(uint256 => address) approvals; }
+
+    // The slot of `example.main`.
+    bytes32 constant MAIN = 0x183a6125c38840424c4a85fa12bab2ab606c4b6d0e7cc73c0c06ba5300eab500;
+}
+
+contract Keeps is Layout {
+    function main() private pure returns (Main storage $) { assembly { $.slot := MAIN } }
+
+    function setOwner(address a) external { main().owner = a; }
+    function approve(uint256 id, address a) external { main().approvals[id] = a; }
+    function clearOwner() external { main().owner = main().owner; }
+}
+
+contract Clears is Layout {
+    function store(bytes32 slot, address a) private {
+        assembly { sstore(slot, and(a, 0xffffffffffffffffffffffffffffffffffffffff)) }
+    }
+
+    function setOwner(address a) external { store(MAIN, a); }
+    function approve(uint256 id, address a) external {
+        store(keccak256(abi.encode(id, uint256(MAIN) + 1)), a);
+    }
+    function clearOwner() external { store(MAIN, address(0)); }
+}
+"#,
+    );
+    let layout = cmd
+        .forge_fuse()
+        .args(["inspect", "Keeps", "storageLayout", "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let path = prj.root().join("layout.json");
+    std::fs::write(&path, layout).unwrap();
+    let path = path.to_str().unwrap();
+
+    let [keeps, clears] = deployed_bytecodes(&mut cmd, ["Keeps", "Clears"]);
+    for sig in ["setOwner(address)", "approve(uint256,address)"] {
+        not_equivalent(&mut cmd, &keeps, &clears, &["--sig", sig]);
+        assert_equivalent(&mut cmd, &keeps, &clears, &["--sig", sig, "--storage-layout", path]);
+    }
+    // The bits of `owner` stay arbitrary.
+    let sig = "clearOwner()";
+    not_equivalent(&mut cmd, &keeps, &clears, &["--sig", sig, "--storage-layout", path]);
+}
+
 // Checked against unchecked arithmetic, and reads of aliased mapping keys.
 #[forgetest]
 fn equivalence_compares_solidity_storage_accesses(prj: _, cmd: _) {
