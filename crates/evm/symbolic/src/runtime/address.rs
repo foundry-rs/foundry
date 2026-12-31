@@ -132,6 +132,8 @@ pub(crate) fn ensure_no_representative(address: Address) -> Result<(), SymbolicE
     Ok(())
 }
 
+/// Returns the symbol that `input` identifies among those with this `prefix`. It carries the whole
+/// digest, since two inputs with one symbol would always have the same value.
 pub(crate) fn stable_symbol(cx: &mut SymCx, prefix: &'static str, input: &[u8]) -> Symbol {
-    cx.intern(&format!("{prefix}_{}", alloy_primitives::hex::encode(&keccak256(input)[..8])))
+    cx.intern(&format!("{prefix}_{:x}", keccak256(input)))
 }

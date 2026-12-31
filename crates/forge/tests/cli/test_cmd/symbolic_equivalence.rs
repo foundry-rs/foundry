@@ -6173,3 +6173,11 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
         .assert_failure()
         .stderr_eq(reserved);
 }
+
+// The second code compares the values of two slots, which the check names after a hash of the slot.
+// These two hashes share their first 64 bits.
+#[forgetest]
+fn equivalence_tells_slots_with_similar_hashes_apart(cmd: _) {
+    let compare_slots = "0x673720926a0c2238a454676e91fb6a69d63e9354145f5260205ff3";
+    not_equivalent(&mut cmd, "0x60015f5260205ff3", compare_slots, &[]);
+}
