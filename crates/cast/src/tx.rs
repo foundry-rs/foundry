@@ -33,7 +33,7 @@ use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
 use foundry_evm::decode::RevertDecoder;
 use foundry_wallets::{BrowserWalletOpts, WalletOpts, WalletSigner};
 use itertools::Itertools;
-use std::{fmt::Write, marker::PhantomData, str::FromStr, sync::Mutex, time::Duration};
+use std::{fmt::Write, marker::PhantomData, sync::Mutex, time::Duration};
 use tempo_alloy::{accounts::TempoAccountsWallet, chainspec::hardfork::TempoHardfork};
 use tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY;
 
@@ -388,24 +388,21 @@ where
     /// On failure the error names the hash, so that the transaction can be looked up instead of
     /// sent again.
     pub async fn sent_tx_receipt(&self, tx_hash: B256, confs: u64, timeout: u64) -> Result<String> {
-        self.receipt(format!("{tx_hash:#x}"), None, confs, Some(timeout), false)
-            .await
-            .wrap_err_with(|| {
-                format!("transaction {tx_hash:#x} was sent, but waiting for its receipt failed")
-            })
+        self.receipt(tx_hash, None, confs, Some(timeout), false).await.wrap_err_with(|| {
+            format!("transaction {tx_hash:#x} was sent, but waiting for its receipt failed")
+        })
     }
 
     /// Fetches the receipt of `tx_hash`, polling for it unless `cast_async` is set, and formats
     /// it (or the requested `field`).
     pub async fn receipt(
         &self,
-        tx_hash: String,
+        tx_hash: TxHash,
         field: Option<String>,
         confs: u64,
         timeout: Option<u64>,
         cast_async: bool,
     ) -> Result<String> {
-        let tx_hash = TxHash::from_str(&tx_hash).wrap_err("invalid tx hash")?;
         let receipt = match self.provider.get_transaction_receipt(tx_hash).await? {
             Some(receipt) if cast_async || confs <= 1 => receipt,
             Some(_) => self.confirm_mined(tx_hash, confs, timeout).await?,
@@ -1225,7 +1222,7 @@ mod tests {
             let sender = CastTxSender::new(&provider);
 
             let block = sender
-                .receipt(format!("{tx_hash:#x}"), Some("blockNumber".into()), 3, Some(5), false)
+                .receipt(tx_hash, Some("blockNumber".into()), 3, Some(5), false)
                 .await
                 .unwrap();
 
@@ -1248,8 +1245,7 @@ mod tests {
         );
         let sender = CastTxSender::new(&provider);
 
-        let err =
-            sender.receipt(format!("{tx_hash:#x}"), None, 3, Some(1), false).await.unwrap_err();
+        let err = sender.receipt(tx_hash, None, 3, Some(1), false).await.unwrap_err();
 
         assert_eq!(err.to_string(), "transaction was not confirmed within the timeout");
     }
@@ -1279,8 +1275,7 @@ mod tests {
             );
             let sender = CastTxSender::new(&provider);
 
-            let err =
-                sender.receipt(format!("{tx_hash:#x}"), None, 3, Some(1), false).await.unwrap_err();
+            let err = sender.receipt(tx_hash, None, 3, Some(1), false).await.unwrap_err();
 
             assert_eq!(err.to_string(), "transaction was not confirmed within the timeout");
         }

@@ -20,7 +20,7 @@ use eyre::Result;
 use foundry_cli::{
     json::{JsonMessage, print_json_success, print_scalar},
     opts::RpcOpts,
-    utils::{LoadConfig, get_provider, load_config_from_provider, validate_tempo_network},
+    utils::{LoadConfig, get_provider, load_config_from_provider},
 };
 use foundry_common::{provider::RetryProvider, shell};
 use foundry_config::{Config, FoundryHardfork, figment::Figment};
