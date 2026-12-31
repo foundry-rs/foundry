@@ -9,8 +9,8 @@ use clap::{Parser, ValueHint};
 use evm2::{EvmFeatures, SpecId, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
-use foundry_common::{DEV_CHAIN_ID, sh_println, shell};
-use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
+use foundry_common::{DEV_CHAIN_ID, sh_println, sh_warn, shell};
+use foundry_config::{Config, FoundryHardfork, SymbolicConfig, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
     constants::{CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
@@ -205,6 +205,17 @@ impl EquivalenceArgs {
                 } else {
                     sh_println!("Equivalent: no explored input distinguishes the two contracts.")?;
                     print_stats(&stats)?;
+                }
+                let default_length = SymbolicConfig::default().default_dynamic_length;
+                if stats.used_default_length
+                    && config.symbolic.default_dynamic_length == default_length
+                {
+                    sh_warn!(
+                        "the check covered some `bytes`, `string` or array arguments only at \
+                         length {default_length}; to cover other lengths, set \
+                         `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, or \
+                         leave out `--sig`"
+                    )?;
                 }
                 return Ok(());
             }

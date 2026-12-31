@@ -6208,3 +6208,26 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
 
 "#]]);
 }
+
+// `--sig` gives an argument of dynamic length only the default length unless the configuration
+// names others.
+#[forgetest]
+fn equivalence_warns_about_default_lengths(prj: _, cmd: _) {
+    // Whether the length of `bytes` exceeds two, against `false`.
+    let (code_a, code_b) = ("0x6024356002105f5260205ff3", "0x5f5f5260205ff3");
+    let args = ["--sig", "f(bytes)"];
+    equivalence(&mut cmd, code_a, code_b, &args)
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: the check covered some `bytes`, `string` or array arguments only at length 2; to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, or leave out `--sig`
+
+"#]]);
+
+    prj.update_config(|config| config.symbolic.default_bytes_lengths = vec![2, 3]);
+    not_equivalent(&mut cmd, code_a, code_b, &args);
+}

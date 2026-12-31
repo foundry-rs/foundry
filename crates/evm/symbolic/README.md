@@ -966,7 +966,10 @@ The model matches hevm's:
 
 - Calldata has a symbolic length of at most `--max-calldata` bytes (default
   1024), and reads past its end are zero. `--sig` limits it to ABI-encoded calls
-  of one function, and `--calldata-lengths` to fixed lengths.
+  of one function, and `--calldata-lengths` to fixed lengths. The `symbolic`
+  settings give the lengths of `bytes`, `string` and array arguments of that
+  function, as for a test. `Equivalent` comes with a warning where such an
+  argument only had the default length of 2.
 - Storage starts arbitrary; `--empty-storage` starts it empty, as for a freshly
   deployed contract.
 - The sender, the origin, the call value (unless `--value` fixes it), the
