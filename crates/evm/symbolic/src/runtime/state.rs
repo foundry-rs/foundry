@@ -16,6 +16,7 @@ use foundry_evm::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::BuildHasher,
     ops::Range,
 };
 
@@ -74,6 +75,8 @@ fn min_bound(left: Option<usize>, right: Option<usize>) -> Option<usize> {
 struct SimplifyCache {
     words: HashMap<SymExpr, SymExpr>,
     bools: HashMap<SymBoolExpr, SymBoolExpr>,
+    /// The words that each selection compares, see [`compared_words`].
+    compared: HashMap<SymExpr, u64>,
 }
 
 impl ConstraintFacts {
@@ -580,7 +583,15 @@ fn simplify_expr_cached(
             } else {
                 let mut then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
                 if let Some((lhs, value)) = eq_expr_const(&condition) {
-                    then_expr = prune_ite_under_eq_const(cx, &then_expr, lhs, value, facts);
+                    then_expr = prune_ite_under_eq_const(
+                        cx,
+                        &then_expr,
+                        lhs,
+                        value,
+                        facts,
+                        &mut cache.compared,
+                        &mut HashMap::default(),
+                    );
                 }
                 let else_expr = simplify_expr_cached(cx, else_expr, model, facts, cache);
                 SymExpr::ite(cx, condition, then_expr, else_expr)
@@ -605,36 +616,92 @@ fn eq_expr_const(cond: &SymBoolExpr) -> Option<(&SymExpr, U256)> {
 
 /// Prunes nested `Ite` conditions of the form `other == const` along a spine under the local
 /// assumption `assumed_lhs == assumed_const` combined with `facts`.
+///
+/// Selections share their arms, as the bytes of a word that was copied several times do. So
+/// `compared` skips those that the assumption cannot decide, and `pruned` keeps the results of the
+/// others.
 fn prune_ite_under_eq_const(
     cx: &mut SymCx,
     expr: &SymExpr,
     assumed_lhs: &SymExpr,
     assumed_const: U256,
     facts: &ConstraintFacts,
+    compared: &mut HashMap<SymExpr, u64>,
+    pruned: &mut HashMap<SymExpr, SymExpr>,
 ) -> SymExpr {
     let SymExprKind::Ite(cond, inner_then, inner_else) = expr.kind() else {
         return expr.clone();
     };
+    if compared_words(expr, facts, compared) & word_bit(assumed_lhs, facts, compared) == 0 {
+        return expr.clone();
+    }
+    if let Some(result) = pruned.get(expr) {
+        return result.clone();
+    }
     let mut prune = |branch: &SymExpr| {
         ensure_sufficient_stack(|| {
-            prune_ite_under_eq_const(cx, branch, assumed_lhs, assumed_const, facts)
+            prune_ite_under_eq_const(
+                cx,
+                branch,
+                assumed_lhs,
+                assumed_const,
+                facts,
+                compared,
+                pruned,
+            )
         })
     };
-    if let Some((inner_lhs, inner_const)) = eq_expr_const(cond) {
+    let decided = eq_expr_const(cond).and_then(|(inner_lhs, inner_const)| {
         let relation = facts.class_eq(assumed_lhs, inner_lhs);
         if inner_lhs == assumed_lhs || relation == Some(true) {
-            return prune(if inner_const == assumed_const { inner_then } else { inner_else });
+            Some(if inner_const == assumed_const { inner_then } else { inner_else })
+        } else {
+            (inner_const == assumed_const && relation == Some(false)).then_some(inner_else)
         }
-        if inner_const == assumed_const && relation == Some(false) {
-            return prune(inner_else);
-        }
-    }
-    let pruned_then = prune(inner_then);
-    let pruned_else = prune(inner_else);
-    if pruned_then == *inner_then && pruned_else == *inner_else {
-        expr.clone()
+    });
+    let result = if let Some(branch) = decided {
+        prune(branch)
     } else {
-        SymExpr::ite(cx, cond.clone(), pruned_then, pruned_else)
+        let pruned_then = prune(inner_then);
+        let pruned_else = prune(inner_else);
+        if pruned_then == *inner_then && pruned_else == *inner_else {
+            expr.clone()
+        } else {
+            SymExpr::ite(cx, cond.clone(), pruned_then, pruned_else)
+        }
+    };
+    pruned.insert(expr.clone(), result.clone());
+    result
+}
+
+/// Returns the [`word_bit`] of each word that a condition along the spine of `expr` compares with
+/// a constant.
+fn compared_words(
+    expr: &SymExpr,
+    facts: &ConstraintFacts,
+    compared: &mut HashMap<SymExpr, u64>,
+) -> u64 {
+    let SymExprKind::Ite(cond, then_expr, else_expr) = expr.kind() else {
+        return 0;
+    };
+    if let Some(words) = compared.get(expr) {
+        return *words;
+    }
+    let mut words = eq_expr_const(cond).map_or(0, |(word, _)| word_bit(word, facts, compared));
+    for arm in [then_expr, else_expr] {
+        words |= ensure_sufficient_stack(|| compared_words(arm, facts, compared));
+    }
+    compared.insert(expr.clone(), words);
+    words
+}
+
+/// Returns the bit that stands for `word`. Words that [`ConstraintFacts::class_eq`] may relate
+/// share one, and other words may.
+fn word_bit(word: &SymExpr, facts: &ConstraintFacts, compared: &HashMap<SymExpr, u64>) -> u64 {
+    if facts.eq_classes.contains_key(word) {
+        1
+    } else {
+        2 << (compared.hasher().hash_one(word) % 63)
     }
 }
 

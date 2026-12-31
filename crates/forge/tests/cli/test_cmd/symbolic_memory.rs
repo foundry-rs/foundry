@@ -1557,6 +1557,57 @@ contract SymbolicMemoryRead {
 "#]]);
 }
 
+// Each copy from a symbolic offset selects among bytes that the copy before it selected, so the
+// selections share their arms. Checking which of them an outer selection decides must visit each
+// once; walking them as a tree took hours, outside the solver, where no timeout applies.
+#[forgetest_init]
+fn symbolic_nested_copies_stay_linear(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNestedCopies.t.sol",
+        r#"
+contract SymbolicNestedCopies {
+    // Copies a word `count` times, each time from up to 7 bytes behind the previous copy.
+    function firstByte(uint8[12] memory offsets, uint256 count) internal pure returns (uint256 value) {
+        for (uint256 i; i < count; ++i) {
+            require(offsets[i] < 8);
+        }
+        assembly {
+            let from := mload(0x40)
+            mstore(0x40, add(from, 0x400))
+            mstore(from, 0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f)
+            mstore(add(from, 32), 0x202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f)
+            for { let i := 0 } lt(i, count) { i := add(i, 1) } {
+                let to := add(from, 64)
+                mcopy(to, add(from, mload(add(offsets, mul(32, i)))), 32)
+                from := to
+            }
+            value := byte(0, mload(from))
+        }
+    }
+
+    function checkFirstByte(uint8[12] memory offsets) public pure {
+        assert(firstByte(offsets, 12) < 64);
+    }
+
+    function checkFirstByteIsNotNine(uint8[12] memory offsets) public pure {
+        assert(firstByte(offsets, 3) != 9);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicNestedCopies")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicNestedCopies.t.sol:SymbolicNestedCopies
+[PASS] checkFirstByte(uint8[12]) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFirstByteIsNotNine(uint8[12]) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Copies to and from a symbolic offset consider only the positions that the path allows. After an
 // allocation of symbolic size every new object is at a symbolic offset. When such a copy may have
 // changed the free memory pointer or a length before it, `checkConcat` takes minutes.
