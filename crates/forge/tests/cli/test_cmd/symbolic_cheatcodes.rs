@@ -8412,6 +8412,133 @@ Suite result: FAILED. 4 passed; 12 failed; 0 skipped; [ELAPSED]
     }
 }
 
+// Two ids of `svm.snapshotState` are equal exactly when the balance, code, and storage of every
+// account are. The calls of the test raise its nonce.
+#[forgetest_init]
+fn symbolic_state_snapshot_ids(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStateSnapshots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function snapshotStorage(address target) external returns (uint256);
+    function snapshotState() external returns (uint256);
+}
+
+contract Bank {
+    uint256 public total;
+
+    function deposit(uint256 amount) external payable {
+        // A deposit of whole tokens is not recorded.
+        if (amount % 1e18 == 0) return;
+        total += amount;
+    }
+
+    function setTotal(uint256 value) external {
+        total = value;
+    }
+
+    function preview(uint256 amount) external pure returns (uint256) {
+        return amount / 2;
+    }
+}
+
+contract SymbolicStateSnapshots is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    Bank bank;
+
+    function setUp() public {
+        bank = new Bank();
+    }
+
+    function checkDepositChangesState() public {
+        uint256 before = svm.snapshotState();
+        bank.deposit(5e18);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkPreviewKeepsState(uint256 amount) public {
+        uint256 before = svm.snapshotState();
+        bank.preview(amount);
+        assert(svm.snapshotState() == before);
+    }
+
+    function checkRestoredStateKeepsId() public {
+        uint256 first = svm.snapshotState();
+        bank.setTotal(5);
+        uint256 second = svm.snapshotState();
+        assert(second != first);
+        assert(svm.snapshotStorage(address(bank)) != second);
+        bank.setTotal(0);
+        assert(svm.snapshotState() == first);
+        bank.setTotal(5);
+        assert(svm.snapshotState() == second);
+    }
+
+    function checkPaymentChangesState() public {
+        uint256 before = svm.snapshotState();
+        bank.deposit{value: 1}(5e18);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkNewCodeChangesState() public {
+        uint256 before = svm.snapshotState();
+        vm.etch(address(0xBEEF), hex"00");
+        uint256 etched = svm.snapshotState();
+        assert(etched != before);
+        new Bank();
+        assert(svm.snapshotState() != etched);
+    }
+
+    // Holds for all values but the one that the bank already had.
+    function checkSetChangesState(uint256 value) public {
+        uint256 before = svm.snapshotState();
+        bank.setTotal(value);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkLargeTotalChangesState(uint256 value) public {
+        vm.assume(value > 5);
+        uint256 before = svm.snapshotState();
+        bank.setTotal(value);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkSameCodeKeepsState() public {
+        uint256 before = svm.snapshotState();
+        vm.etch(address(bank), address(bank).code);
+        assert(svm.snapshotState() == before);
+    }
+
+    function checkDealChangesState(address user) public {
+        uint256 before = svm.snapshotState();
+        vm.deal(user, 1);
+        assert(svm.snapshotState() != before);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--mc", "SymbolicStateSnapshots"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicStateSnapshots.t.sol:SymbolicStateSnapshots
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotState after a change that may keep the state] checkDealChangesState(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDepositChangesState() ([METRICS])
+[PASS] checkLargeTotalChangesState(uint256) ([METRICS])
+[PASS] checkNewCodeChangesState() ([METRICS])
+[PASS] checkPaymentChangesState() ([METRICS])
+[PASS] checkPreviewKeepsState(uint256) ([METRICS])
+[PASS] checkRestoredStateKeepsId() ([METRICS])
+[PASS] checkSameCodeKeepsState() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetChangesState(uint256) ([METRICS])
+Suite result: FAILED. 6 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // A call that names the helper address but no known helper must not silently do nothing.
 #[forgetest_init]
 fn symbolic_unknown_svm_helper_is_incomplete(prj: _, cmd: _) {

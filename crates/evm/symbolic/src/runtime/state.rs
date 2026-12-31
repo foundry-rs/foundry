@@ -2116,11 +2116,11 @@ impl PathState {
             .ok_or(SymbolicError::Unsupported("svm.snapshotStorage of a symbolic address"))?;
         self.world.record_state_read(address);
         let new_id = self.world.snapshot_state(&self.block, &self.gas_price);
-        let snapshots = self.world.storage_snapshots.clone();
-        self.world.storage_snapshots.push((address, new_id, Arc::clone(&self.world.state)));
+        let snapshots = self.world.svm_snapshots.clone();
+        self.world.svm_snapshots.push((Some(address), new_id, Arc::clone(&self.world.state)));
         let mut id = SymExpr::constant(cx, new_id);
         for (_, earlier_id, earlier) in
-            snapshots.iter().rev().filter(|(account, ..)| *account == address)
+            snapshots.iter().rev().filter(|(account, ..)| *account == Some(address))
         {
             let same = self.has_storage_of(cx, executor, address, earlier)?;
             let earlier_id = SymExpr::constant(cx, *earlier_id);
@@ -2189,6 +2189,92 @@ impl PathState {
             same.push(SymBoolExpr::eq(cx, now, then));
         }
         Ok(SymBoolExpr::and(cx, same))
+    }
+
+    /// Takes a snapshot of the state of all accounts and returns its id: that of the first such
+    /// snapshot with the same state, or a new one.
+    pub(crate) fn snapshot_accounts(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<SymExpr, SymbolicError> {
+        let new_id = self.world.snapshot_state(&self.block, &self.gas_price);
+        let snapshots = self.world.svm_snapshots.clone();
+        self.world.svm_snapshots.push((None, new_id, Arc::clone(&self.world.state)));
+        let mut matches = Vec::new();
+        for (_, earlier_id, earlier) in snapshots.iter().filter(|(account, ..)| account.is_none()) {
+            let same = self.has_accounts_of(cx, executor, earlier)?;
+            let decided = same.as_const();
+            matches.push((same, *earlier_id));
+            if decided == Some(true) {
+                break;
+            }
+        }
+        let mut id = SymExpr::constant(cx, new_id);
+        for (same, earlier_id) in matches.into_iter().rev() {
+            let earlier_id = SymExpr::constant(cx, earlier_id);
+            id = SymExpr::ite(cx, same, earlier_id, id);
+        }
+        Ok(id)
+    }
+
+    /// Returns the condition under which every account has the balance, code, and storage it had in
+    /// `earlier`, an earlier state of this path. Nonces do not count, as in Halmos, since every
+    /// isolated call raises one.
+    fn has_accounts_of(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        earlier: &Arc<SymbolicWorldState>,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        if Arc::ptr_eq(&self.world.state, earlier) {
+            return Ok(SymBoolExpr::constant(cx, true));
+        }
+        // Compare copies, since the comparison is no read of the program.
+        let mut now = self.clone();
+        let mut then = self.world.clone();
+        then.state = Arc::clone(earlier);
+        let mut accounts = now.world.reached_accounts();
+        accounts.extend(then.reached_accounts());
+        accounts.extend(now.world.arbitrary_storage_accounts.keys());
+        accounts.extend(now.world.arbitrary_storage_copies.keys());
+        let mut comparable = now.world.arbitrary_storage_all == then.arbitrary_storage_all
+            && !now.world.eip2935_history_unknown;
+        let mut conditions = Vec::new();
+        for account in accounts {
+            let code = now.world.extcode(cx, executor, account)?;
+            let earlier_code = then.extcode(cx, executor, account)?;
+            let same_code = code.is_same(&earlier_code).map(|same| SymBoolExpr::constant(cx, same));
+            let balance = now.world.balance_word_for_address(cx, executor, account)?;
+            let earlier_balance = then.balance_word_for_address(cx, executor, account)?;
+            let same_balance = SymBoolExpr::eq(cx, balance, earlier_balance);
+            let same_storage = match now.has_storage_of(cx, executor, account, earlier) {
+                Ok(same) => Some(same),
+                Err(SymbolicError::Unsupported(_)) => None,
+                Err(err) => return Err(err),
+            };
+            // A free address may name an account that already had what was written through it.
+            let is_free = now.world.stands_for_free_address(account);
+            for same in [same_code, Some(same_balance), same_storage] {
+                let Some(same) = same else {
+                    comparable = false;
+                    continue;
+                };
+                match now.constrained_bool(cx, &same) {
+                    Some(true) => {}
+                    _ if is_free => comparable = false,
+                    Some(false) => return Ok(SymBoolExpr::constant(cx, false)),
+                    None => conditions.push(same),
+                }
+            }
+        }
+        if comparable {
+            Ok(SymBoolExpr::and(cx, conditions))
+        } else {
+            Err(SymbolicError::Unsupported(
+                "svm.snapshotState after a change that may keep the state",
+            ))
+        }
     }
 
     pub(crate) fn balance(
@@ -4884,8 +4970,9 @@ pub(crate) struct SymbolicWorld {
     next_snapshot_id: u64,
     /// Snapshots the backend held when the run started, whose state the world cannot restore.
     backend_snapshots: HashSet<U256>,
-    /// `svm.snapshotStorage` entries in call order: the account, the id, and the state then.
-    storage_snapshots: Vec<(Address, U256, Arc<SymbolicWorldState>)>,
+    /// `svm.snapshotStorage` and `svm.snapshotState` entries in call order: the account, or `None`
+    /// for all of them, the id, and the state then.
+    svm_snapshots: Vec<(Option<Address>, U256, Arc<SymbolicWorldState>)>,
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
     /// its slot, for the path to add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
@@ -6084,7 +6171,7 @@ impl SymbolicWorld {
         self.snapshots = std::mem::take(&mut other.snapshots);
         self.next_snapshot_id = other.next_snapshot_id;
         self.backend_snapshots = std::mem::take(&mut other.backend_snapshots);
-        self.storage_snapshots = std::mem::take(&mut other.storage_snapshots);
+        self.svm_snapshots = std::mem::take(&mut other.svm_snapshots);
     }
 
     /// Returns whether a reverted top-level call that led from `before` to this world left
@@ -6095,7 +6182,7 @@ impl SymbolicWorld {
             snapshots,
             next_snapshot_id,
             backend_snapshots,
-            storage_snapshots,
+            svm_snapshots,
             // Numbers of transactions, which end with the call.
             transaction: _,
             caller_transaction: _,
@@ -6162,7 +6249,7 @@ impl SymbolicWorld {
         *next_snapshot_id != before.next_snapshot_id
             || snapshots.len() != before.snapshots.len()
             || *backend_snapshots != before.backend_snapshots
-            || storage_snapshots.len() != before.storage_snapshots.len()
+            || svm_snapshots.len() != before.svm_snapshots.len()
             || *storage != before.storage
             || *transient_storage != before.transient_storage
             || *created_accounts != before.created_accounts
@@ -8442,7 +8529,7 @@ impl SymbolicWorld {
                     }),
                 )
                 .chain(self.storage.iter().map(|write| &write.address))
-                .chain(self.storage_snapshots.iter().map(|(address, ..)| address))
+                .chain(self.svm_snapshots.iter().filter_map(|(address, ..)| address.as_ref()))
                 .copied()
                 .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))
                 .filter(|address| {

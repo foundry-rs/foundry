@@ -1052,6 +1052,14 @@ impl SymCode {
         &self.bytes
     }
 
+    /// Returns whether this is the same code as `other`, if it does not depend on symbolic bytes.
+    pub(crate) fn is_same(&self, other: &Self) -> Option<bool> {
+        if self.bytes == other.bytes && self.size_word == other.size_word {
+            return Some(true);
+        }
+        Some(self.bytes.as_concrete_slice()? == other.bytes.as_concrete_slice()?)
+    }
+
     /// Returns whether `dest` is a valid jump destination.
     ///
     /// Fails when a symbolic code byte at or before `dest` can change the jump table.

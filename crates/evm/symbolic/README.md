@@ -1312,6 +1312,11 @@ arbitrary storage was written between two snapshots or was marked with `overwrit
 if the account was created between them, and if a contract at a symbolic address is
 compared after a cheatcode write through another symbolic address.
 
+`snapshotState` returns an id that names the balances, code, and storage of all
+accounts in the same way. If the run cannot tell whether they are the same at two
+calls, for example after a write through a symbolic address, the result is
+incomplete.
+
 Concrete replay answers each helper call with the return data that the solver
 model gives it, in call order. As in the symbolic run, a helper call then counts as
 a cheatcode call, which leaves a pending `vm.prank` or expectation to the next

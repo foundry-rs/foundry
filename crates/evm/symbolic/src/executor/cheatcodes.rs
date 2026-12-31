@@ -3760,8 +3760,7 @@ impl SymbolicExecutor {
                 Ok(SymReturnData::from_words(&mut self.cx, vec![id]))
             }
             SymbolicVmCheatcode::SnapshotState => {
-                let id = state.world.snapshot_state(&state.block, &state.gas_price);
-                let id = SymExpr::constant(&mut self.cx, id);
+                let id = state.snapshot_accounts(&mut self.cx, executor)?;
                 Ok(SymReturnData::from_words(&mut self.cx, vec![id]))
             }
         }
