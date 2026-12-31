@@ -2452,6 +2452,9 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
             })
             .collect::<BTreeMap<_, _>>();
 
+        // Reuse the same base slot values for all bytes and string data slots in this access.
+        let mut current_values = None;
+
         // Record account state diffs.
         for storage_access in &account_access.storageAccesses {
             if storage_access.isWrite && !storage_access.reverted {
@@ -2483,18 +2486,13 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
                         let slot_info = layout.and_then(|layout| {
                             let decoder = SlotIdentifier::new(layout.clone());
                             decoder.identify(&storage_access.slot, mapping_slots).or_else(|| {
-                                // Create a map of new values for bytes/string
-                                // identification. These values are used to determine
-                                // the length of the data which helps determine how many
-                                // slots to search
-                                let current_base_slot_values = raw_changes_by_slot
-                                    .iter()
-                                    .map(|(slot, (_, new_val))| (*slot, *new_val))
-                                    .collect::<B256Map<_>>();
-                                decoder.identify_bytes_or_string(
-                                    &storage_access.slot,
-                                    &current_base_slot_values,
-                                )
+                                let values = current_values.get_or_insert_with(|| {
+                                    raw_changes_by_slot
+                                        .iter()
+                                        .map(|(slot, (_, new_val))| (*slot, *new_val))
+                                        .collect::<B256Map<_>>()
+                                });
+                                decoder.identify_bytes_or_string(&storage_access.slot, values)
                             })
                         });
                         // Proxies write the EIP-1967 slots from assembly constants, which no
