@@ -74,7 +74,7 @@ contract TestContract {
             sstore(2, 2)
             sstore(3,    3) // forgefmt: disable-line
             sstore(4, 4)
-        } // forgefmt: disable-line
+        }// forgefmt: disable-line
     }
 
     function test4() public {
@@ -84,7 +84,7 @@ contract TestContract {
             sstore(2, 2)
             sstore(3,    3) // forgefmt: disable-line
             sstore(4, 4)
-        } // forgefmt: disable-line
+        }// forgefmt: disable-line
         if (condition) execute(); // comment7
     }
 

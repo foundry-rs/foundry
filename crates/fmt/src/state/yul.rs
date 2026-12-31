@@ -23,7 +23,15 @@ impl<'ast> State<'_, 'ast> {
 
     pub(crate) fn print_yul_stmt(&mut self, stmt: &'ast yul::Stmt<'ast>) {
         let yul::Stmt { span, ref kind, .. } = *stmt;
-        if self.handle_span(span, false) {
+        self.print_comments(span.lo(), CommentConfig::default());
+        let is_copied = match kind {
+            yul::StmtKind::AssignSingle(..)
+            | yul::StmtKind::AssignMulti(..)
+            | yul::StmtKind::Expr(_)
+            | yul::StmtKind::VarDecl(..) => self.print_span_if_split(span),
+            _ => self.print_span_if_disabled(span),
+        };
+        if is_copied {
             return;
         }
 
@@ -229,9 +237,11 @@ impl<'ast> State<'_, 'ast> {
             yul::ExprKind::Path(path) => self.print_path(path, false),
             yul::ExprKind::Call(yul::ExprCall { name, arguments }) => {
                 self.print_ident(name);
+                let args = span.with_lo(name.span.hi());
+                let pos_lo = self.find_uncommented_char(args, '(').unwrap();
                 self.print_tuple(
                     arguments,
-                    span.lo(),
+                    pos_lo,
                     span.hi(),
                     |s, arg| s.print_yul_expr(arg),
                     get_span!(),
@@ -267,9 +277,6 @@ impl<'ast> State<'_, 'ast> {
             if comment_lo.is_some() {
                 // The cursor must not pass comments that are still to be printed.
                 self.word("{");
-            // A statement on the same line is copied from its own start, not from the cursor.
-            } else if self.has_code_after_on_its_line(Span::new(lo, lo + BytePos(1))) {
-                self.print_word("{");
             } else {
                 self.print_delimiter_at(lo, "{");
             }
@@ -324,7 +331,7 @@ impl<'ast> State<'_, 'ast> {
                     s.print_yul_stmt(stmt);
                     s.print_comments(stmt.span.hi(), CommentConfig::default());
                     if i == n_args {
-                        s.print_trailing_comment(stmt.span.hi(), Some(span.hi()));
+                        s.print_trailing_comment(stmt.span.hi(), None);
                     } else {
                         let next_span = block[i + 1].span;
                         s.print_trailing_comment(stmt.span.hi(), Some(next_span.lo()));

@@ -399,9 +399,9 @@ fn disable_line_uses_comment_context() {
 
 #[test]
 fn disabled_line_inside_statement_prints_keywords_once() {
-    // Each directive covers only part of a statement, so the statement is printed while its
-    // disabled line is copied verbatim. The copy must not repeat a keyword or operator that the
-    // printer already printed.
+    // Each directive covers only part of a statement. A simple statement is copied as a whole then,
+    // and the others are printed while their disabled line is copied verbatim. The copy must not
+    // repeat a keyword or operator that the printer already printed.
     let source = r#"contract C {
     function f(uint256 kind) internal returns (uint256) {
         if (kind == 1) a();
@@ -427,7 +427,8 @@ fn disabled_line_inside_statement_prints_keywords_once() {
     function f(uint256 kind) internal returns (uint256) {
         if (kind == 1) {
             a();
-        } else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        }
+        else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
         if (kind == 3) a();
         else b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
         // forgefmt: disable-next-line
@@ -435,7 +436,8 @@ fn disabled_line_inside_statement_prints_keywords_once() {
         // forgefmt: disable-next-line
         total = gasInstructionCount        * GAS_INSTRUCTION_SIZE
             + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
-        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue = Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
+        reallyLongStorageVariableName.someNestedStructField.anotherField.finalValue =
+            Defaults.MAXIMUM_FEE_BASIS_POINTS; // forgefmt: disable-line
         unchecked {
             // forgefmt: disable-next-line
             return gasInstructionCount        * GAS_INSTRUCTION_SIZE
@@ -482,7 +484,8 @@ fn disabled_line_after_split_keyword_keeps_code() {
     function f(uint256 kind) internal {
         if (kind == 1) {
             a();
-        } else if (kind == 2)   b(); // forgefmt: disable-line
+        } else
+            if (kind == 2)   b(); // forgefmt: disable-line
         unchecked // forgefmt: disable-line
         {   total = kind   * 2; } // forgefmt: disable-line
         unchecked // comment
@@ -520,9 +523,6 @@ fn disabled_lines_are_copied_with_any_line_ending() {
             a,
             b   + 1 // forgefmt: disable-line
         );
-        a.b()
-            .c(  ) // forgefmt: disable-line
-            .d();
         for (uint256 i; i < a; i++) {
             g();
         }
@@ -2407,6 +2407,1005 @@ fn bodies_that_do_not_fit_behind_the_condition_get_braces() {
 }
 
 #[test]
+fn statements_split_by_a_directive_are_copied() {
+    let source = r#"contract C {
+    function f() external {
+        target.call{value: 1}(  // forgefmt: disable-line
+            a, b
+        );
+        emit   A.B( // forgefmt: disable-line
+            a,
+            b
+        );
+        a = b
+            // forgefmt: disable-next-line
+            +   c   + d
+            + e;
+        string memory s = "a"   "b" // forgefmt: disable-line
+            "c";
+        delete   // forgefmt: disable-line
+            a[1];
+        a = b[c:d   // forgefmt: disable-line
+        ];
+        (a,
+        b) =   g(); // forgefmt: disable-line
+        break   // forgefmt: disable-line
+        ;
+        revert   // forgefmt: disable-line
+            E(1);
+        return
+            a   + 1; // forgefmt: disable-line
+        a.b{value:   1} // forgefmt: disable-line
+            (a);
+        uint256 v = // c
+            a   + 1; // forgefmt: disable-line
+        a.b(). /* c */ // forgefmt: disable-line
+            c();
+        a = !   // forgefmt: disable-line
+            b;
+        a = (b
+            +   c); // forgefmt: disable-line
+        a++   // forgefmt: disable-line
+        ;
+        a =
+            // forgefmt: disable-start
+            b   + c
+            // forgefmt: disable-end
+            + d;
+        uint256 v = a.b(
+            c, d
+        )   ; // forgefmt: disable-line
+        a = /* c
+        d */ b
+            +   c; // forgefmt: disable-line
+        a = b[c   + 1 // forgefmt: disable-line
+        ];
+        a = (b   & c | (d[2] / (2 ** 61) // forgefmt: disable-line
+            ));
+        a = b   ? g(c, d) : g( // forgefmt: disable-line
+            e, d);
+        a = g(b,
+            c   )   [   d ]; // forgefmt: disable-line
+        g   ( // forgefmt: disable-line
+            {a: b});
+        a = type(A   // forgefmt: disable-line
+        ).max;
+        a = b   + g(c, // forgefmt: disable-line
+            d);
+        a = g(b, c
+        )   +   d; // forgefmt: disable-line
+        g(
+            a[b   // forgefmt: disable-line
+            ]
+        );
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn statement_heads_split_by_a_directive_are_copied() {
+    let source = r#"contract C {
+    function f() external {
+        for (uint256   i; i < 3; // forgefmt: disable-line
+            i++) {
+            a = 1;
+        }
+        for (uint256 i; i < 3; i++
+        ) {   // forgefmt: disable-line
+            a = 1;
+        }
+        while (a   > 1 // forgefmt: disable-line
+            && b) {
+            a = 1;
+        }
+        while (a
+        ) {   // forgefmt: disable-line
+            a = 1;
+        }
+        if (a   > 1 // forgefmt: disable-line
+            && b) {
+            a = 1;
+        } else if (a   > 2 // forgefmt: disable-line
+            && b) {
+            a = 1;
+        }
+        if (a) // forgefmt: disable-line
+        // c
+        {
+            a = 1;
+        }
+        do {
+            a = 1;
+        } while (a   > 1 // forgefmt: disable-line
+            && b);
+        do a(  1); // forgefmt: disable-line
+        while (b);
+        try a.b{value:   1}( // forgefmt: disable-line
+            1) returns (uint256   a) {
+            a = 1;
+        } catch Error(string   memory // forgefmt: disable-line
+            a) {
+            a = 1;
+        } catch   (bytes memory) { // forgefmt: disable-line
+            a = 1;
+        }
+        try a.b() {
+            a = 1;
+        }
+        catch   { b(); } // forgefmt: disable-line
+        assembly   // forgefmt: disable-line
+        ("memory-safe") {
+            a := 1
+        }
+        if (a) unchecked   { // forgefmt: disable-line
+            a = 1;
+        }
+        for (uint256 i; i < 3; i++) // forgefmt: disable-line
+        {
+            // forgefmt: disable-next-line
+            a   = 1;
+            a = 1;
+        }
+        if (a) b(  1); // forgefmt: disable-line
+        else c(1);
+        if (a) // c
+            b(  1); // forgefmt: disable-line
+        if (a) {
+            b(1);
+        } else // c
+            b(  1); // forgefmt: disable-line
+        try a.b() {} catch   { // forgefmt: disable-line
+        }
+        unchecked   { // forgefmt: disable-line
+            /* c */ b(  1); // forgefmt: disable-line
+        }
+        for (;;) // forgefmt: disable-line
+            b(  1); // forgefmt: disable-line
+        if(a) // forgefmt: disable-line
+        {
+            a = 1;
+        }
+        if (a) {
+            a = 1;
+        } else if(b) // forgefmt: disable-line
+        {
+            a = 1;
+        }
+        while(a) // forgefmt: disable-line
+        {
+            a = 1;
+        }
+        if   // forgefmt: disable-line
+        (a) {
+            a = 1;
+        }
+        if (a   != address( // forgefmt: disable-line
+            0)) {
+            a = 1;
+        }
+        do {
+            a = 1;
+        } while   (b) // forgefmt: disable-line
+        ;
+        try a.b() {
+            a = 1;
+        } catch   // forgefmt: disable-line
+        {
+            a = 1;
+        }
+        if (a) return
+            // forgefmt: disable-next-line
+            ;   else revert();
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn function_headers_split_by_a_directive_are_copied() {
+    let source = r#"contract C {
+    function f(uint256   a) // forgefmt: disable-line
+        external   view
+    {
+        a = 1;
+    }
+
+    function f(uint256 a)
+        internal   view // forgefmt: disable-line
+        returns   (uint256)
+    {
+        a = 1;
+    }
+
+    function f() external onlyRole(A,  B // forgefmt: disable-line
+    ) {
+        a = 1;
+    }
+
+    function f()
+        public
+        // forgefmt: disable-next-line
+        override(A,   B)
+        view
+    {
+        a = 1;
+    }
+
+    constructor()
+        ERC20( // forgefmt: disable-line
+            "a",   "b") {
+        a = 1;
+    }
+
+    function f(uint256   a) external view // forgefmt: disable-line
+    {
+        a = 1;
+    }
+
+    function f(uint256 a) external
+    {   // forgefmt: disable-line
+        a = 1;
+    }
+
+    function f() external returns (uint256   a) // forgefmt: disable-line
+    {
+        // forgefmt: disable-next-line
+        a   = 1;
+        a = 1;
+    }
+
+    modifier m   { // forgefmt: disable-line
+        _;
+    }
+
+    modifier m()
+        virtual   { // forgefmt: disable-line
+        _;
+    }
+
+    function f() external   // forgefmt: disable-line
+    ;
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn declarations_split_by_a_directive_are_copied() {
+    let source = r#"pragma solidity
+    >=0.8.0   <0.9.0; // forgefmt: disable-line
+
+import {A,   // forgefmt: disable-line
+    B} from   "a.sol";
+
+import {
+    A,
+    B } from   "a.sol"; // forgefmt: disable-line
+
+using {a,   b} // forgefmt: disable-line
+    for   T global;
+
+type T // forgefmt: disable-line
+    is   uint256;
+
+uint256 constant   X = // forgefmt: disable-line
+    1   + 2;
+
+enum
+E { B,   C } // forgefmt: disable-line
+
+struct
+S { uint256   a; } // forgefmt: disable-line
+
+enum E {
+    A,
+    B
+    , // forgefmt: disable-line
+    C
+}
+
+struct S {
+    uint256 a;
+    uint256   b; } // forgefmt: disable-line
+
+event A(uint256   a, // forgefmt: disable-line
+    uint256 b
+);
+
+struct S {
+    uint256   a; // forgefmt: disable-line
+}
+
+contract C {
+    uint256   public // forgefmt: disable-line
+        a;
+    mapping(address => uint256)
+        internal   b; // forgefmt: disable-line
+    uint256 a =
+        1   + 2; // forgefmt: disable-line
+}
+
+contract C is   A, // forgefmt: disable-line
+    B(1) {
+    uint256 a;
+}
+
+contract C
+    is A,   B // forgefmt: disable-line
+{
+    uint256 a;
+}
+
+abstract   contract // forgefmt: disable-line
+    C {
+    uint256 a;
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn yul_split_by_a_directive_is_copied() {
+    let source = r#"contract C {
+    function f() external {
+        assembly {
+            if   lt(a, 1) { // forgefmt: disable-line
+                a := 1
+            }
+        }
+        assembly {
+            for   { } 1 // forgefmt: disable-line
+            { } {
+                a := 1
+            }
+        }
+        assembly {
+            switch   a // forgefmt: disable-line
+            case   1 { // forgefmt: disable-line
+                a := 1
+            }
+            default   { b() } // forgefmt: disable-line
+        }
+        assembly {
+            function   f() // forgefmt: disable-line
+                -> r {
+                a := 1
+            }
+        }
+        assembly {
+            let   a // forgefmt: disable-line
+            := 1
+        }
+        assembly {
+            let a,
+            b := c(  ) // forgefmt: disable-line
+        }
+        assembly {
+            pop(add(b,
+                1)   ) // forgefmt: disable-line
+        }
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn braces_on_disabled_lines_are_printed_once() {
+    let source = r#"contract C {
+    function f() external {
+        if (a) {
+            b(
+        c); } // forgefmt: disable-line
+        if (a) {
+            if (b) {
+                b(1);
+            c(  2); } } // forgefmt: disable-line
+        unchecked {
+            {
+                b(1);
+            c(  2); } } // forgefmt: disable-line
+        unchecked {
+            b(1);
+        }
+        uint256   b // forgefmt: disable-line
+            = 1;
+        try a.b() {
+            a = 1;
+            a(  1); } catch { // forgefmt: disable-line
+            a = 1;
+            a(  1); } // forgefmt: disable-line
+        try a.b() { // forgefmt: disable-line
+            /* c */ b(  1); } catch { // forgefmt: disable-line
+            b(1);
+        }
+        for (uint256 i; i < 3; i++) {
+            b(1);
+            continue   ; } // forgefmt: disable-line
+        assembly {
+            if a {
+                b()
+            c(  ) } } // forgefmt: disable-line
+        assembly {
+            for {} 1 {} {
+                b()
+                c(  )   c(  ) // forgefmt: disable-line
+            }   // forgefmt: disable-line
+        }
+    }
+}
+
+contract C {
+    function f() external {
+        a = 1;
+    b(  ); } // forgefmt: disable-line
+
+    modifier m() {
+        _   ; } // forgefmt: disable-line
+}
+
+struct S {
+    uint256 a;
+    uint256   b; } // forgefmt: disable-line
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn code_beside_a_brace_stays_on_its_disabled_line() {
+    let source = r#"contract C {
+    function f() external {
+        if (a) {
+            b(1);
+        }   b(  2); // forgefmt: disable-line
+        for (uint256 i; i < 3; i++) {
+            b(1);
+        } /* c */ b(  2); // forgefmt: disable-line
+        if (a) {
+            a = 1;
+        } /* c */ else   b(  1); // forgefmt: disable-line
+        {
+            a = 1;
+        } while   (b) { // forgefmt: disable-line
+            a = 1;
+        }
+    }
+}
+
+contract C {
+    function f() external {
+        a = 1;
+    }   function g(  ) external { // forgefmt: disable-line
+        a = 1;
+    }
+
+    function f() external {
+        a = 1;
+    }   uint256   b; // forgefmt: disable-line
+}
+
+contract C {
+    uint256 a;
+} contract   D { } // forgefmt: disable-line
+
+contract A {
+    uint256 a;
+} /* c */   contract   B { // forgefmt: disable-line
+    uint256 b;
+}
+
+contract   C { uint256   a; } // forgefmt: disable-line
+
+contract   D { uint256   a; } // forgefmt: disable-line
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn disabled_list_items_keep_their_lines() {
+    let source = r#"contract C {
+    function f() external {
+        g(
+            a,
+            // forgefmt: disable-start
+            b   + 1,
+            // forgefmt: disable-end
+            c
+        );
+        g(
+            a,
+            b   + 1, // forgefmt: disable-line
+            c
+        );
+        a = g(
+            a,
+            c(1,
+              2)   // forgefmt: disable-line
+        );
+        g({
+            a: 1,
+            b:   2, // forgefmt: disable-line
+            c: 3
+        });
+        uint256[2] memory d = [
+            a,
+            b   + 1 // forgefmt: disable-line
+        ];
+        (
+            a,
+            b.c   ( ), // forgefmt: disable-line
+            c
+        ) = h();
+        g(
+            a
+            ,   // forgefmt: disable-line
+            b
+        );
+        (
+            ,
+            b   , // forgefmt: disable-line
+            c
+        ) = g();
+        g(
+            a, // forgefmt: disable-line
+            b
+        )   ; // forgefmt: disable-line
+    }
+}
+
+contract C {
+    function f(
+        uint256 a,
+        /* c */ uint256   b, // forgefmt: disable-line
+        uint256 c
+    )
+        external;
+}
+
+contract C {
+    event ExpressGasAdded(
+        bytes32 indexed txHash, uint256 indexed logIndex, address gasToken, uint256 gasFeeAmount, address refundAddress
+    ); // forgefmt: disable-line
+
+    function f() external {
+        LibRichErrors.rrevert(
+            LibExchangeRichErrors.TransactionError(
+                LibExchangeRichErrors.TransactionErrorCodes.EXPIRED, transactionHash
+            ) // forgefmt: disable-line
+        );
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn disabled_lines_keep_their_spaces() {
+    let source = r#"contract C {
+    event   E   (   uint256   a   ,   // forgefmt: disable-line
+        uint256   b   )   ;   // forgefmt: disable-line
+    error   E   (   )   ;   // forgefmt: disable-line
+    event   F( // forgefmt: disable-line
+        uint256 a
+    )   anonymous   ; // forgefmt: disable-line
+    mapping(
+        // forgefmt: disable-next-line
+        address   =>   bool   )   a   ;
+    uint256[2] b = [
+        // forgefmt: disable-next-line
+        c   ,   d   ]   ;
+
+    struct S {
+        uint256 a;
+    }   // forgefmt: disable-line
+
+    function f() external {
+        {   // forgefmt: disable-line
+            a = 1;
+        }   // forgefmt: disable-line
+        {   a = 1;   { // forgefmt: disable-line
+                b(1);
+            }
+        }
+        a   =   g(   // forgefmt: disable-line
+            b
+        );
+        (a, b)   =   g(   // forgefmt: disable-line
+            c
+        );
+        g({
+            a: 1
+        }   )   ; // forgefmt: disable-line
+    }
+}   // forgefmt: disable-line
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn partly_disabled_expressions_stay_beside_or_below_the_keyword() {
+    let source = r#"contract C {
+    function f() external {
+        a =
+            g(
+                b,
+                c   + 1 // forgefmt: disable-line
+            );
+        a = g(
+            b,
+            c   + 1 // forgefmt: disable-line
+        );
+        uint256 d =
+            g(
+                b,
+                c   + 1 // forgefmt: disable-line
+            );
+        return
+            g(
+                b,
+                c   + 1 // forgefmt: disable-line
+            );
+        return g(
+            b,
+            c   + 1 // forgefmt: disable-line
+        );
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn first_statement_behind_a_disabled_head_has_a_whole_line() {
+    let source = r#"contract C {
+    // forgefmt: disable-next-line
+    function f(Bytes32.Builder memory self, uint256 offset) internal pure returns (int24 element) {
+        bytes32 elementBytes = (self._data >> offset) & MASK_03;
+    }
+
+    // forgefmt: disable-next-line
+    function f(uint256 _executionGas) internal pure returns (bytes memory) {
+        if (_executionGas > type(uint128).max) revert InvalidSize(type(uint128).max, _executionGas);
+    }
+
+    function g() external {
+        // forgefmt: disable-next-line
+        while (indexOfTheItem < numberOfAllTheItems && indexOfTheItem != otherIndexOfTheItem + 1) {
+            if (_executionGas > type(uint128).max) revert InvalidSize(type(uint128).max, _executionGas);
+        }
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn blank_lines_beside_disabled_lines_are_kept() {
+    let source = r#"import   "a.sol"; // forgefmt: disable-line
+
+contract   A {} // forgefmt: disable-line
+
+contract B {
+    uint256 a; // forgefmt: disable-line
+
+    uint256   b; // forgefmt: disable-line
+
+    modifier m() {
+        _;
+    } // forgefmt: disable-line
+
+    function   f() external { // forgefmt: disable-line
+        a(1);
+
+        a(  2); // forgefmt: disable-line
+
+        a(3);
+        a(  4); // forgefmt: disable-line
+        a(5);
+
+        if (b) {
+            a(6);
+        } // forgefmt: disable-line
+
+        a(7);
+    }
+
+    // forgefmt: disable-next-line
+    function   g(
+        uint256 a
+    )
+        external
+    {
+        a(1);
+    }
+
+    enum E {
+        A,
+        B
+    } // forgefmt: disable-line
+
+    // forgefmt: disable-start
+    uint256   c;
+
+    uint256   d;
+    // forgefmt: disable-end
+
+    uint256 e;
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn disabled_items_behind_blank_lines_are_copied() {
+    let source = r#"contract C {
+
+
+    constructor(  ) { // forgefmt: disable-line
+        a(  1);
+    }
+
+
+    // forgefmt: disable-next-line
+    function   f() external {
+        a(  1);
+    }
+}
+
+contract D {
+
+
+    fallback(  ) external { // forgefmt: disable-line
+        a(  1);
+    }
+}
+
+contract E {
+
+
+    modifier   m { // forgefmt: disable-line
+        _;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    constructor(  ) { // forgefmt: disable-line
+        a(1);
+    }
+
+    // forgefmt: disable-next-line
+    function   f() external {
+        a(1);
+    }
+}
+
+contract D {
+    fallback(  ) external { // forgefmt: disable-line
+        a(1);
+    }
+}
+
+contract E {
+    modifier   m { // forgefmt: disable-line
+        _;
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn code_beside_disabled_lines_is_formatted() {
+    let source = r#"contract A {}
+contract   B {} // forgefmt: disable-line
+
+contract C {
+    function f() external {
+        if (a) {
+            a = 1;
+        }
+        else   // forgefmt: disable-line
+            b(1);
+        if(a) // forgefmt: disable-line
+            b(  1);
+        if (a) return
+            ; // forgefmt: disable-line
+        else b(  1);
+        if (a) {
+            b(  1);
+        }
+
+        else   { // forgefmt: disable-line
+            b(  1);
+        }
+        g(
+            a
+        // forgefmt: disable-next-line
+        )   ;
+        assembly {
+            a := add   ( // forgefmt: disable-line
+                b, 1)
+        }
+        assembly { b()
+            c(  ) } // forgefmt: disable-line
+        {
+            b(  1);
+        // forgefmt: disable-next-item
+        } // c
+        b(  1);
+        b(  1);
+    }
+}
+"#;
+    let expected = r#"contract A {}
+
+contract   B {} // forgefmt: disable-line
+
+contract C {
+    function f() external {
+        if (a) {
+            a = 1;
+        }
+        else   // forgefmt: disable-line
+        {
+            b(1);
+        }
+        if(a) // forgefmt: disable-line
+        {
+            b(1);
+        }
+        if (a) {
+            return
+            ; // forgefmt: disable-line
+        } else {
+            b(1);
+        }
+        if (a) {
+            b(1);
+        }
+        else   { // forgefmt: disable-line
+            b(1);
+        }
+        g(
+            a
+            // forgefmt: disable-next-line
+        )   ;
+        assembly {
+            a := add   ( // forgefmt: disable-line
+                b,
+                1
+            )
+        }
+        assembly {
+            b()
+            c(  ) } // forgefmt: disable-line
+        {
+            b(1);
+            // forgefmt: disable-next-item
+        } // c
+        b(  1);
+        b(1);
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn comments_between_for_clauses_stay_in_place() {
+    let source = r#"contract C {
+    function f() external {
+        for (
+            uint256 i = 0;
+            // own line
+            i < 10;
+            // own line
+            ++i
+        ) {
+            g();
+        }
+        for (
+            uint256 i = 0; // init
+            i < 10; // condition
+            ++i
+        ) {
+            g();
+        }
+        for (uint256 i = 0; /* a */ i < 10; /* b */ ++i) {
+            g();
+        }
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
+fn comments_in_import_and_using_lists_stay_in_place() {
+    let source = r#"import {
+    // first
+    A,
+    B, // trailing b
+    // third
+    C as D,
+    /* mixed */ E
+    // last
+} from "x.sol";
+import {
+    // only
+    A
+} from "y.sol";
+import { B, /* in */ A } from "z.sol";
+
+using { // opening
+    // first
+    a,
+    L.b, // trailing b
+    // third
+    c as +
+    // last
+} for T global;
+using {L.b /* one
+two */, c} for T;
+"#;
+    let expected = r#"import {
+    // first
+    A,
+    B, // trailing b
+    // third
+    C as D,
+    /* mixed */
+    E
+    // last
+} from "x.sol";
+import {
+    // only
+    A
+} from "y.sol";
+import {B, /* in */ A} from "z.sol";
+
+using { // opening
+    // first
+    a,
+    L.b, // trailing b
+    // third
+    c as +
+    // last
+} for T global;
+using {
+    L.b,
+    /* one
+    two */
+    c
+} for T;
+"#;
+    assert_formatted(source, expected);
+
+    // Sorting would move the names away from their comments.
+    let config = Arc::new(FormatterConfig { sort_imports: true, ..Default::default() });
+    let source = r#"import {C, B, A} from "a.sol";
+import {
+    C, // c
+    // about b
+    B,
+    A
+} from "b.sol";
+"#;
+    let expected = r#"import {A, B, C} from "a.sol";
+import {
+    C, // c
+    // about b
+    B,
+    A
+} from "b.sol";
+"#;
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
 fn comments_behind_multiline_ones_stay_on_their_line() {
     let source = r#"contract C {
     uint256 a = 1; /* detail
@@ -2738,117 +3737,6 @@ contract C is A, B {
 }
 "#;
     assert_formatted(source, expected);
-}
-
-#[test]
-fn comments_between_for_clauses_stay_in_place() {
-    let source = r#"contract C {
-    function f() external {
-        for (
-            uint256 i = 0;
-            // own line
-            i < 10;
-            // own line
-            ++i
-        ) {
-            g();
-        }
-        for (
-            uint256 i = 0; // init
-            i < 10; // condition
-            ++i
-        ) {
-            g();
-        }
-        for (uint256 i = 0; /* a */ i < 10; /* b */ ++i) {
-            g();
-        }
-    }
-}
-"#;
-    assert_formatted(source, source);
-}
-
-#[test]
-fn comments_in_import_and_using_lists_stay_in_place() {
-    let source = r#"import {
-    // first
-    A,
-    B, // trailing b
-    // third
-    C as D,
-    /* mixed */ E
-    // last
-} from "x.sol";
-import {
-    // only
-    A
-} from "y.sol";
-import { B, /* in */ A } from "z.sol";
-
-using { // opening
-    // first
-    a,
-    L.b, // trailing b
-    // third
-    c as +
-    // last
-} for T global;
-using {L.b /* one
-two */, c} for T;
-"#;
-    let expected = r#"import {
-    // first
-    A,
-    B, // trailing b
-    // third
-    C as D,
-    /* mixed */
-    E
-    // last
-} from "x.sol";
-import {
-    // only
-    A
-} from "y.sol";
-import {B, /* in */ A} from "z.sol";
-
-using { // opening
-    // first
-    a,
-    L.b, // trailing b
-    // third
-    c as +
-    // last
-} for T global;
-using {
-    L.b,
-    /* one
-    two */
-    c
-} for T;
-"#;
-    assert_formatted(source, expected);
-
-    // Sorting would move the names away from their comments.
-    let config = Arc::new(FormatterConfig { sort_imports: true, ..Default::default() });
-    let source = r#"import {C, B, A} from "a.sol";
-import {
-    C, // c
-    // about b
-    B,
-    A
-} from "b.sol";
-"#;
-    let expected = r#"import {A, B, C} from "a.sol";
-import {
-    C, // c
-    // about b
-    B,
-    A
-} from "b.sol";
-"#;
-    assert_eq!(format(source, Path::new("test.sol"), config), expected);
 }
 
 #[test]

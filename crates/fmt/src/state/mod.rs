@@ -480,18 +480,35 @@ impl<'sess> State<'sess, '_> {
     }
 
     fn print_span(&mut self, span: Span) {
-        match self.snippet(span) {
+        let Some(snip) = self.snippet(span) else {
+            panic!("failed to print {span:?}: invalid source span")
+        };
+        let mut text = if matches!(self.config.style, IndentStyle::Tab) {
+            snippet_with_tabs(snip, self.config.tab_width)
+        } else {
+            snip.to_owned()
+        };
+        if let Some(line_break) = text.find('\n') {
+            // The length of the lines after the first one must not wrap what is printed before.
+            let rest = text.split_off(line_break);
+            if !text.is_empty() {
+                self.word(text);
+            }
+            self.neverbreak();
+            self.word(rest);
+        } else if !text.is_empty() {
             // An empty word would indent the line.
-            Some("") => {}
-            Some(s) => self.s.word(if matches!(self.config.style, IndentStyle::Tab) {
-                snippet_with_tabs(s, self.config.tab_width)
-            } else {
-                s.to_owned()
-            }),
-            None => panic!("failed to print {span:?}: invalid source span"),
+            self.word(text);
         }
         self.copied = Some(match self.copied {
-            Some(copied) if (copied.lo()..=copied.hi()).contains(&span.lo()) => copied.to(span),
+            Some(copied)
+                if (copied.lo()..=copied.hi()).contains(&span.lo())
+                    // The `\r` of a CRLF line break is not copied with the line after it.
+                    || copied.hi() + BytePos(1) == span.lo()
+                        && self.char_at(copied.hi()) == Some('\r') =>
+            {
+                copied.to(span)
+            }
             _ => span,
         });
         // Drop comments that are included in the span.
@@ -501,8 +518,12 @@ impl<'sess> State<'sess, '_> {
             }
             let _ = self.next_comment().unwrap();
         }
-        // Update cursor
-        self.cursor.advance_to(span.hi(), false);
+        // Update cursor. Nothing is left to copy behind a disabled line, except the `\r` of a CRLF
+        // line break.
+        let hi = span.hi();
+        let lf = if self.char_at(hi) == Some('\r') { hi + BytePos(1) } else { hi };
+        let is_rest_disabled = self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
+        self.cursor.advance_to(hi, !is_rest_disabled);
     }
 
     /// Returns `true` if the span is disabled and has been printed as-is.
@@ -524,16 +545,13 @@ impl<'sess> State<'sess, '_> {
         if self.inline_config.is_disabled(span) && self.copied.is_some_and(|c| c.contains(span)) {
             return true;
         }
-        let mut cursor_span = self.cursor.span(span.hi());
-        let after_cr = cursor_span.lo() + BytePos(1);
-        if self.is_at_crlf()
-            && after_cr < cursor_span.hi()
-            && !self.inline_config.is_disabled(cursor_span)
-        {
-            // A disabled line starts after the `\r` of the line break before it.
-            cursor_span = cursor_span.with_lo(after_cr);
-        }
-        if self.inline_config.is_disabled(cursor_span) {
+        let mut cursor_span = self.uncopied_span(span.hi());
+        // The start of the span is printed already if a copy ends inside. Otherwise, the cursor is
+        // past it because of code or comments that are printed before the source in front of them.
+        let is_exact = self.cursor.pos <= span.lo()
+            || self.cursor.pos <= span.hi()
+                && self.copied.is_some_and(|copied| copied.contains(span.with_hi(self.cursor.pos)));
+        if is_exact && self.inline_config.is_disabled(cursor_span) {
             // A hardbreak indents the line that the copy starts. Skip the source indent before the
             // span, or each run adds it to the printed one. A line break is not part of the indent:
             // it is a blank line of the source and stays.
@@ -595,24 +613,171 @@ impl<'sess> State<'sess, '_> {
         true
     }
 
+    /// Returns `true` if the span is disabled, or if a directive splits its code, and the whole
+    /// span has been printed as-is.
+    ///
+    /// Items of a list that are disabled on lines of their own leave the rest of it formatted.
+    #[must_use]
+    fn print_span_if_split(&mut self, span: Span) -> bool {
+        if self.is_split_by_directive(span) {
+            self.print_span_if_partially_disabled(span)
+        } else {
+            self.print_span_if_disabled(span)
+        }
+    }
+
+    /// Returns whether a disabled line starts or ends inside the span, other than at an item of a
+    /// list: before its first token or after its last one or its comma.
+    ///
+    /// Outside of that list, the disabled line must not have an operator or an index either, as it
+    /// can break there.
+    fn is_split_by_directive(&self, span: Span) -> bool {
+        if !self.inline_config.is_partially_disabled(span) {
+            return false;
+        }
+        let Some(snip) = self.snippet(span) else { return false };
+        let tokens = Cursor::new(snip)
+            .with_position()
+            .filter(|(_, token)| !token.kind.is_trivial())
+            .map(|(pos, token)| {
+                let lo = span.lo() + BytePos(pos as u32);
+                (token.kind, Span::new(lo, lo + BytePos(token.len)))
+            })
+            .collect::<Vec<_>>();
+        // Whether each open delimiter is the one of an index or a type, which is not a list.
+        let mut indexes = Vec::new();
+        // Whether the disabled line has an operator outside of the delimiters, and in the current
+        // item of each open one.
+        let mut operators = vec![false];
+        // The number of open delimiters at the start of the disabled line.
+        let mut line_depth = 0;
+        for (i, &(kind, token_span)) in tokens.iter().enumerate() {
+            let is_disabled = self.inline_config.is_disabled(token_span);
+            let prev = i.checked_sub(1).map(|i| tokens[i]);
+            if let Some((prev_kind, prev_span)) = prev
+                && !self.inline_config.is_disabled(prev_span.to(token_span))
+                && (is_disabled || self.inline_config.is_disabled(prev_span))
+            {
+                if !is_beside_item(prev_kind, kind)
+                    || indexes.contains(&true)
+                    || operators[..indexes.len()].contains(&true)
+                {
+                    return true;
+                }
+                operators.fill(false);
+                line_depth = indexes.len();
+            }
+            let is_index = prev.is_some_and(|(prev_kind, prev_span)| match kind {
+                RawTokenKind::OpenDelim(token::Delimiter::Bracket) => match prev_kind {
+                    RawTokenKind::Ident => self.snippet(prev_span) != Some("return"),
+                    _ => matches!(prev_kind, RawTokenKind::CloseDelim(_)),
+                },
+                RawTokenKind::OpenDelim(_) => self.snippet(prev_span) == Some("type"),
+                _ => false,
+            });
+            // The name of an argument, which has a colon behind it, starts an item.
+            let is_operator = is_operator(kind)
+                && !(kind == RawTokenKind::Colon && i > 1 && starts_item(tokens[i - 2].0));
+            if is_disabled && (is_index || is_operator) && indexes.len() < line_depth {
+                return true;
+            }
+            match kind {
+                RawTokenKind::OpenDelim(_) => {
+                    indexes.push(is_index);
+                    operators.push(false);
+                }
+                RawTokenKind::CloseDelim(_) => {
+                    indexes.pop();
+                    operators.pop();
+                }
+                RawTokenKind::Comma => operators[indexes.len()] = false,
+                _ => operators[indexes.len()] |= is_disabled && is_operator,
+            }
+        }
+        false
+    }
+
     /// Copies the whitespace before the code at `hi`, which follows the code that ends at `lo`, as
     /// far as it is disabled. For a disabled line, that starts with the line break before it.
     ///
     /// Returns `false` if there is nothing to copy.
     fn print_disabled_gap(&mut self, lo: BytePos, hi: BytePos) -> bool {
+        let Some(gap) = self.disabled_gap(lo, hi) else { return false };
+        self.cursor.advance_to(gap.lo(), true);
+        self.print_span_if_disabled(self.cursor.span(hi))
+    }
+
+    /// Returns the whitespace that [`Self::print_disabled_gap`] copies.
+    fn disabled_gap(&self, lo: BytePos, hi: BytePos) -> Option<Span> {
         let lo = lo.max(self.cursor.pos).min(hi);
         let line_break = self
             .snippet(Span::new(lo, hi))
             .and_then(|snip| snip.rfind('\n'))
             .map_or(hi, |pos| lo + BytePos(pos as u32));
-        let Some(lo) = [lo, line_break]
-            .into_iter()
-            .find(|&lo| lo < hi && self.inline_config.is_disabled(Span::new(lo, hi)))
-        else {
+        [lo, line_break].into_iter().map(|lo| Span::new(lo, hi)).find(|&gap| {
+            gap.lo() < hi
+                && self.inline_config.is_disabled(gap)
+                && self.snippet(gap).is_some_and(|snip| snip.trim().is_empty())
+                && self.peek_comment_before(gap.lo()).is_none()
+        })
+    }
+
+    /// Copies the space between the code that ends at `pos` and other code on the same disabled
+    /// line, so that the line stays as it is.
+    fn print_gap_on_disabled_line(&mut self, pos: BytePos) -> bool {
+        let src = &self.file.src[(pos.0 - self.file.start_pos.0) as usize..];
+        let next = src.trim_start_matches([' ', '\t']);
+        if next.is_empty()
+            || next.starts_with(['\r', '\n'])
+            || next.starts_with('/') && self.peek_comment().is_none_or(|c| !c.style.is_mixed())
+        {
             return false;
-        };
-        self.cursor.advance_to(lo, true);
-        self.print_span_if_disabled(self.cursor.span(hi))
+        }
+        self.print_disabled_gap(pos, pos + BytePos((src.len() - next.len()) as u32))
+    }
+
+    /// Copies the spaces between the previous code on a disabled line and the token at `pos`, so
+    /// that the line stays as it is.
+    fn print_disabled_spaces(&mut self, pos: BytePos) -> bool {
+        let before = &self.file.src[..(pos.0 - self.file.start_pos.0) as usize];
+        let code = before.trim_end_matches([' ', '\t']);
+        let lo = pos - BytePos((before.len() - code.len()) as u32);
+        self.cursor.pos <= lo
+            && !code.ends_with('\n')
+            && !self.is_after_space()
+            && self.print_disabled_gap(lo, pos)
+    }
+
+    /// Returns `true` if the last verbatim copy ends with its source line and the next code is at
+    /// `pos`, and so must not join that line.
+    fn is_behind_copied_line(&self, pos: BytePos) -> bool {
+        let cursor = self.cursor.pos;
+        self.copied.is_some_and(|copied| copied.hi() == cursor)
+            && cursor < pos
+            && self.inline_config.is_disabled(Span::new(cursor - BytePos(1), cursor))
+            && self
+                .snippet(self.cursor.span(pos))
+                .is_some_and(|gap| gap.contains('\n') && gap.trim().is_empty())
+    }
+
+    /// Returns `true` if the source between a verbatim copy and `hi` is disabled, too, and so is
+    /// still to be copied.
+    fn continues_disabled_region(&self, hi: BytePos) -> bool {
+        !self.cursor.enabled
+            && self.cursor.pos <= hi
+            && self.inline_config.is_disabled(self.uncopied_span(hi))
+    }
+
+    /// Returns the source between the cursor and `hi`. If it starts with the line break before a
+    /// disabled line, that is without the `\r`, which belongs to the line before.
+    fn uncopied_span(&self, hi: BytePos) -> Span {
+        let span = self.cursor.span(hi);
+        let after_cr = span.lo() + BytePos(1);
+        if self.is_at_crlf() && after_cr < span.hi() && !self.inline_config.is_disabled(span) {
+            span.with_lo(after_cr)
+        } else {
+            span
+        }
     }
 
     #[cold]
@@ -628,16 +793,7 @@ impl<'sess> State<'sess, '_> {
 
     fn print_word(&mut self, w: impl Into<Cow<'static, str>>) {
         let cow = w.into();
-        // A list moves the cursor past its closing delimiter before that is printed.
-        let is_past = self.cursor.enabled
-            && self
-                .file
-                .src
-                .get(..(self.cursor.pos.0 - self.file.start_pos.0) as usize)
-                .is_some_and(|src| src.ends_with(&*cow));
-        if !is_past {
-            self.cursor.advance(cow.len() as u32);
-        }
+        self.cursor.advance(cow.len() as u32);
         self.word(cow);
     }
 
@@ -653,7 +809,7 @@ impl<'sess> State<'sess, '_> {
     /// copy already printed is skipped.
     fn print_word_at(&mut self, pos: BytePos, mut w: &'static str) {
         let token = Span::new(pos, pos + BytePos(w.trim().len() as u32));
-        if !self.cursor.enabled && self.copied.is_some_and(|c| c.contains(token)) {
+        if self.copied.is_some_and(|copied| copied.contains(token)) {
             return;
         }
         // A disabled cursor is at source that is still to be copied, such as a blank line.
@@ -661,6 +817,7 @@ impl<'sess> State<'sess, '_> {
             && (self.is_bol_after_verbatim_break()
                 || !self.cursor.enabled && self.is_bol_or_only_ind())
             && self.print_span_if_disabled(self.cursor.span(pos))
+            || self.print_disabled_spaces(pos)
         {
             w = w.trim_start();
         }
@@ -674,7 +831,17 @@ impl<'sess> State<'sess, '_> {
         // so that the line break is copied with the disabled line instead of being consumed by
         // the separator that follows.
         if before_disabled_line && !self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi)) {
-            self.word(w);
+            self.cursor.advance_to(lf, false);
+            self.word(w.trim_end());
+            return;
+        }
+        // The rest of a disabled line is copied from the cursor.
+        if matches!(w, "{" | "}")
+            && self.char_at(lf) != Some('\n')
+            && self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi + BytePos(1)))
+        {
+            self.cursor.advance_to(hi, false);
+            self.word(w.trim_end());
             return;
         }
         self.cursor.advance_to(hi, true);
@@ -698,11 +865,14 @@ impl<'sess> State<'sess, '_> {
     }
 
     fn print_sep(&mut self, sep: Separator) {
-        if self.handle_span(
-            self.cursor.span(self.cursor.pos + if self.is_at_crlf() { 2 } else { 1 }),
-            true,
-        ) {
-            return;
+        // Code at the cursor is not copied in place of a separator that the source does not have.
+        let src = self.src_from_cursor();
+        if src.starts_with(char::is_whitespace) {
+            let spaces = src.len() - src.trim_start_matches([' ', '\t']).len();
+            let len = if self.is_at_crlf() { 2 } else { spaces.max(1) };
+            if self.handle_span(self.cursor.span(self.cursor.pos + len as u32), true) {
+                return;
+            }
         }
 
         self.print_sep_unhandled(sep);
@@ -722,8 +892,8 @@ impl<'sess> State<'sess, '_> {
         self.word(ident.to_string());
     }
 
-    /// Prints a pair of parentheses, whose list starts at `pos_lo`, around what `f` prints.
-    fn print_inside_parens<F>(&mut self, pos_lo: BytePos, f: F)
+    /// Prints a pair of parentheses, whose list spans `pos_lo` to `pos_hi`, around what `f` prints.
+    fn print_inside_parens<F>(&mut self, pos_lo: BytePos, pos_hi: BytePos, f: F)
     where
         F: FnOnce(&mut Self),
     {
@@ -733,15 +903,46 @@ impl<'sess> State<'sess, '_> {
             self.print_word("(");
         }
         f(self);
-        self.print_word(")");
+        self.print_closing_delimiter(pos_hi, ")");
     }
 
-    /// Prints the opening delimiter at `pos`, or copies it if it is disabled.
+    /// Prints the delimiter at `pos`, or copies it if it is disabled.
     ///
     /// The rest of a disabled line is copied from the cursor, which only a copy leaves exact.
     fn print_delimiter_at(&mut self, pos: BytePos, delimiter: &'static str) {
-        if !self.print_span_if_disabled(Span::new(pos, pos + BytePos(1))) {
+        if self.print_span_if_disabled(Span::new(pos, pos + BytePos(1))) {
+            return;
+        }
+        if self.cursor.pos > pos {
+            self.word(delimiter);
+        } else {
             self.print_word(delimiter);
+        }
+    }
+
+    /// Prints the closing delimiter of a list that ends at `pos_hi`.
+    fn print_closing_delimiter(&mut self, pos_hi: BytePos, delimiter: &'static str) {
+        let pos = pos_hi - BytePos(1);
+        let span = Span::new(pos, pos_hi);
+        if self.copied.is_some_and(|copied| copied.contains(span)) {
+            return;
+        }
+        if self.cursor.pos < pos_hi {
+            if !self.print_disabled_spaces(pos) {
+                self.cursor.advance_to(pos, self.cursor.enabled);
+            }
+            self.print_delimiter_at(pos, delimiter);
+            return;
+        }
+        // The list moved the cursor past it. The source after a disabled one is still to be copied.
+        self.word(delimiter);
+        if self.inline_config.is_disabled(span)
+            && self
+                .snippet(Span::new(pos_hi, self.cursor.pos))
+                .is_some_and(|snip| snip.trim().is_empty())
+        {
+            self.cursor.pos = pos_hi;
+            self.cursor.enabled = false;
         }
     }
 
@@ -959,6 +1160,13 @@ impl<'sess> State<'sess, '_> {
     fn same_source_line(&self, a: BytePos, b: BytePos) -> bool {
         self.source_line(a) == self.source_line(b)
     }
+
+    /// Checks if the code at `pos` is the first on its source line.
+    fn starts_source_line(&self, pos: BytePos) -> bool {
+        let before = &self.file.src[..(pos.0 - self.file.start_pos.0) as usize];
+        let before = before.trim_end_matches([' ', '\t']);
+        before.is_empty() || before.ends_with('\n')
+    }
 }
 
 /// Comment-related methods.
@@ -973,9 +1181,7 @@ impl<'sess> State<'sess, '_> {
     ) -> Option<Comment> {
         // A disabled comment that does not continue the previous disabled region (e.g. a
         // `disable-next-line` right after a `disable-line`) must be laid out like the enabled case.
-        let continues_disabled_region = !self.cursor.enabled
-            && self.inline_config.is_disabled(self.cursor.span(cmnt.span.hi()));
-        if !continues_disabled_region {
+        if !self.continues_disabled_region(cmnt.span.hi()) {
             if self.inline_config.is_disabled(cmnt.span) {
                 if cmnt.style.is_blank() {
                     // The code after a blank line is copied with the line break that ends it.
@@ -1001,7 +1207,10 @@ impl<'sess> State<'sess, '_> {
                     CommentConfig::default()
                         .offset(offset)
                         .hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);
-                } else if cmnt.style.is_trailing() && !self.is_after_space() {
+                } else if cmnt.style.is_trailing()
+                    && !self.is_after_space()
+                    && !self.print_disabled_spaces(cmnt.pos())
+                {
                     self.nbsp();
                 }
                 self.print_span_cold(cmnt.span);
@@ -1702,8 +1911,7 @@ impl<'sess> State<'sess, '_> {
     /// Finds the comment that trails the code ending at `span_pos`, with its index in the buffer.
     ///
     /// The comment must start before `next_pos`. Without it, a comment that follows other code on
-    /// the same line is skipped, as it trails that code instead. Disabled code is not, as it is
-    /// copied together with the comment.
+    /// the same line is skipped, as it trails that code instead.
     fn find_trailing_comment<'b>(
         &'b self,
         span_pos: BytePos,
@@ -1714,7 +1922,7 @@ impl<'sess> State<'sess, '_> {
     {
         self.comments.peek_trailing_in_file(self.file, span_pos, next_pos).filter(|(cmnt, _)| {
             let gap = Span::new(span_pos, cmnt.pos());
-            next_pos.is_some() || self.has_no_code(gap) || self.inline_config.is_disabled(gap)
+            next_pos.is_some() || self.has_no_code(gap)
         })
     }
 
@@ -1999,4 +2207,42 @@ fn style_doc_comment(style: DocCommentStyle, mut cmnt: Comment) -> Comment {
         // Otherwise, no conversion needed.
         _ => cmnt,
     }
+}
+
+/// Returns whether an item of a list follows the token.
+const fn starts_item(token: RawTokenKind) -> bool {
+    matches!(token, RawTokenKind::Comma | RawTokenKind::OpenDelim(_))
+}
+
+/// Returns whether an item of a list starts or ends between the tokens.
+const fn is_beside_item(prev: RawTokenKind, next: RawTokenKind) -> bool {
+    match (prev, next) {
+        // Named arguments have two delimiters on both ends.
+        (
+            RawTokenKind::OpenDelim(token::Delimiter::Parenthesis),
+            RawTokenKind::OpenDelim(token::Delimiter::Brace),
+        )
+        | (
+            RawTokenKind::CloseDelim(token::Delimiter::Brace),
+            RawTokenKind::CloseDelim(token::Delimiter::Parenthesis),
+        ) => false,
+        (_, RawTokenKind::CloseDelim(_)) => !starts_item(prev),
+        _ => starts_item(prev) && !matches!(next, RawTokenKind::Comma),
+    }
+}
+
+/// Returns whether the token is an operator, other than an assignment without any.
+const fn is_operator(token: RawTokenKind) -> bool {
+    !matches!(
+        token,
+        RawTokenKind::Ident
+            | RawTokenKind::Literal { .. }
+            | RawTokenKind::Eq
+            | RawTokenKind::Walrus
+            | RawTokenKind::Dot
+            | RawTokenKind::Comma
+            | RawTokenKind::Semi
+            | RawTokenKind::OpenDelim(_)
+            | RawTokenKind::CloseDelim(_)
+    )
 }

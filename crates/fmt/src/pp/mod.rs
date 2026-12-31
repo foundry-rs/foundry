@@ -323,14 +323,15 @@ impl Printer {
     #[track_caller]
     pub(crate) fn offset(&mut self, offset: isize) {
         // Verbatim-printed source can leave a string (or a flushed buffer) where a break is
-        // normally expected; there is no break to adjust in that case.
-        if self.buf.is_empty() {
+        // normally expected; there is no break to adjust in that case. It can also end several
+        // boxes behind the same break.
+        for i in self.buf.index_range().rev() {
+            match &mut self.buf[i].token {
+                Token::Break(token) => token.offset += offset,
+                Token::Begin(_) | Token::String(_) => {}
+                Token::End => continue,
+            }
             return;
-        }
-        match &mut self.buf.last_mut().token {
-            Token::Break(token) => token.offset += offset,
-            Token::Begin(_) | Token::String(_) => {}
-            Token::End => unreachable!(),
         }
     }
 
@@ -496,7 +497,10 @@ impl Printer {
         }
         self.print_indent();
         self.out.push_str(string);
-        self.space -= string.len() as isize;
+        match string.rsplit_once('\n') {
+            Some((_, last_line)) => self.space = self.margin - last_line.len() as isize,
+            None => self.space -= string.len() as isize,
+        }
     }
 
     fn print_indent(&mut self) {

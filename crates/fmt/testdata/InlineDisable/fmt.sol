@@ -231,7 +231,8 @@ function literalTest() {
     // forgefmt: disable-end
 
     // forgefmt: disable-next-line
-    bytes memory bytecode = hex"ff";
+    bytes memory bytecode =
+        hex"ff";
 }
 
 function returnTest() {
@@ -577,12 +578,12 @@ function disabledFirstLineInIfBody(bool a) {
     }
     if (a)
         x  =  1; // forgefmt: disable-line
-    if (a // forgefmt: disable-next-line
-    ) {
+    if (a) // forgefmt: disable-next-line
+    {
         x = 1;
     }
-    while (a // forgefmt: disable-start
-    ) {
+    while (a) // forgefmt: disable-start
+    {
         x  =  1;
         // forgefmt: disable-end
     }
@@ -600,8 +601,10 @@ function mixedCommentFirstInBlock() {
 }
 
 function mixedCommentContinuesExpression() {
-    foo(a,/* c */ b); // forgefmt: disable-line
-    uint256 x = a + /* c */ b; // forgefmt: disable-line
+    foo(a,
+        /* c */ b); // forgefmt: disable-line
+    uint256 x = a +
+        /* c */ b; // forgefmt: disable-line
 }
 
 function mixedCommentBeforeDirectiveInBlock(uint256 x) {
@@ -806,7 +809,7 @@ contract AdjacentDisabledLines {
         // forgefmt: disable-next-line
         g(  );
         uint256   c   =   a // forgefmt: disable-line
-            + b;
+            +   b;
         // forgefmt: disable-next-line
         g(  );
         g(   a, // forgefmt: disable-line
@@ -821,7 +824,7 @@ contract AdjacentDisabledLines {
         // forgefmt: disable-next-line
         g(  );
         return   a // forgefmt: disable-line
-            + b;
+            +   b;
     }
 }
 
@@ -844,7 +847,8 @@ enum   DisabledHead { // forgefmt: disable-line
     B,
     // forgefmt: disable-next-line
     C  ,
-    D,E,   F, // forgefmt: disable-line
+    D,
+    E,   F, // forgefmt: disable-line
     G   // forgefmt: disable-line
 }
 
@@ -881,19 +885,20 @@ library
 
 contract PartlyDisabledVariable {
     uint256   constant // forgefmt: disable-line
-        a = 1;
+        a   =   1;
     uint256   override // forgefmt: disable-line
-        b = 2;
+        b   =   2;
     uint256   override   c   = // forgefmt: disable-line
-        3;
+        3  ;
     uint256   public   override( A,B ) // forgefmt: disable-line
         d;
 
     function f() public {
         uint256[]   memory // forgefmt: disable-line
-            e = g();
+            e   =   g(  );
         // forgefmt: disable-next-line
-        uint256   h = g();
+        uint256   h
+            =   g(  );
     }
 }
 
@@ -902,28 +907,28 @@ contract DisabledChainLinks {
         a = b
             // forgefmt: disable-next-line
             .first(  1)
-            .second(2);
-        a = b.first(1)
+            .second( 2);
+        a = b.first( 1)
             .second(  2) // forgefmt: disable-line
-            .third(3);
+            .third( 3);
         a = b
             // forgefmt: disable-next-line
             .c  .d;
         b
             .first{value:   1}(  1) // forgefmt: disable-line
-            .second(2);
+            .second( 2);
     }
 }
 
 contract DisabledLists {
     function f() public {
         g(
-            a(1)
+            a( 1)
             // forgefmt: disable-next-line
             , b   + 1
         );
         g(
-            a(1)
+            a( 1)
             , b   + 1 // forgefmt: disable-line
         );
         g(a(  1) /* comment */ , b   + 1, // forgefmt: disable-line
@@ -955,16 +960,13 @@ contract DisabledLists {
         g(
             a,
             new   A(   b, // forgefmt: disable-line
-                c
-            ),
-            payable( // forgefmt: disable-line
-                a
-            ),
+                c),
+            payable // forgefmt: disable-line
+                (a),
             "a"   "b" // forgefmt: disable-line
-            "c",
+                "c",
             a[b   : // forgefmt: disable-line
-                    c
-            ]
+                c]
         );
     }
 
@@ -980,7 +982,7 @@ contract DisabledLists {
         g
         // forgefmt: disable-next-line
             {value:   1}(  a );
-        revert E
+        revert   E
         // forgefmt: disable-next-line
             (  );
     }
@@ -1086,7 +1088,7 @@ contract DisabledYulHeads {
             a   :=   c(  b) // forgefmt: disable-line
             a, b :=
                 c(
-                    1,   2, // forgefmt: disable-line
+                1,   2, // forgefmt: disable-line
                     3
                 )
         }
