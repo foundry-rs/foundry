@@ -3,10 +3,10 @@ use super::symbolic_helpers::{
     symbolic_contract_json,
 };
 use alloy_chains::NamedChain;
-use alloy_primitives::{Address, U256, bytes};
+use alloy_primitives::{Address, B256, U256, bytes};
 use anvil::{NodeConfig, spawn};
-use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
-use serde_json::Value;
+use foundry_test_utils::{forgetest_init, rpc, snapbox::IntoData, str, util::OutputExt};
+use serde_json::{Value, json};
 
 #[forgetest_init]
 fn symbolic_false_pass_prevention(prj: _, cmd: _) {
@@ -1269,6 +1269,79 @@ Ran 7 tests for test/SymbolicArbSys.t.sol:SymbolicArbSys
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoAnswer(uint64) (block: 3) ([METRICS])
 [PASS] checkOtherChain(uint64) ([METRICS])
 Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The endpoint of a HyperEVM fork answers the read precompiles, which have no code.
+#[forgetest_init]
+async fn symbolic_hyperevm_read_precompile_is_incomplete(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let price = json!(B256::from(U256::from(1234)));
+    let (endpoint, _calls) =
+        rpc::spawn_rpc_proxy_canned_method(handle.http_endpoint(), "eth_call", price).await;
+    prj.add_test(
+        "SymbolicHyperEvm.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Oracle {
+    function price(uint32) external pure returns (uint256) {
+        return 5;
+    }
+}
+
+contract SymbolicHyperEvm is Test {
+    address constant ORACLE_PX = 0x0000000000000000000000000000000000000807;
+
+    function price(uint32 index) internal view returns (uint256) {
+        (bool success, bytes memory result) = ORACLE_PX.staticcall(abi.encode(index));
+        return success && result.length == 32 ? abi.decode(result, (uint256)) : 0;
+    }
+
+    function checkNoPrice(uint32 index) public view {
+        assert(price(index) == 0);
+    }
+
+    function testNoPrice() public view {
+        checkNoPrice(1);
+    }
+
+    function checkMockedPrice(uint32 index) public {
+        vm.mockCall(ORACLE_PX, bytes(""), abi.encode(7));
+        assert(price(index) == 7);
+    }
+
+    function checkOtherMock(uint32 index) public {
+        vm.assume(index != 1);
+        vm.mockCall(ORACLE_PX, abi.encode(1), abi.encode(7));
+        assert(price(index) == 0);
+    }
+
+    function checkRedirectedPrice(uint32 index) public {
+        address oracle = address(new Oracle());
+        bytes memory data = abi.encodeCall(Oracle.price, (index));
+        vm.mockFunction(oracle, ORACLE_PX, data);
+        (, bytes memory result) = oracle.staticcall(data);
+        assert(result.length == 0);
+    }
+}
+"#,
+    );
+
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicHyperEvm")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicHyperEvm.t.sol:SymbolicHyperEvm
+[PASS] checkMockedPrice(uint32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkNoPrice(uint32) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkOtherMock(uint32) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkRedirectedPrice(uint32) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testNoPrice() (block: 0) ([GAS])
+Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

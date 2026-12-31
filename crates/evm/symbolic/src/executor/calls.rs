@@ -2,8 +2,9 @@ use super::{cheatcodes::MAX_FREE_ADDRESS_ALIAS_CANDIDATES, *};
 use alloy_sol_types::{SolType, sol_data};
 use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall};
 use foundry_common::ErrorExt;
-use foundry_evm_networks::arbitrum::{
-    ARB_BLOCK_NUMBER_SELECTOR, ARB_SYS_ADDRESS, is_arbitrum_chain,
+use foundry_evm_networks::{
+    arbitrum::{ARB_BLOCK_NUMBER_SELECTOR, ARB_SYS_ADDRESS, is_arbitrum_chain},
+    hyperevm::{is_hyperevm_chain, is_read_precompile},
 };
 use std::collections::BTreeSet;
 
@@ -2060,6 +2061,16 @@ impl SymbolicExecutor {
         }
 
         let child_code = state.world.extcode(&mut self.cx, executor, code_address)?;
+        // Forge asks the endpoint of a HyperEVM fork for the result of a read precompile, unless a
+        // test puts code there. The `STOP` of `vm.mockCall` does not count.
+        if executor.active_fork_id.is_some()
+            && is_read_precompile(function_mock.unwrap_or(to))
+            && matches!(child_code.bytes().as_concrete_slice(), Some([] | [0]))
+            && chain_id.is_none_or(|chain_id| is_hyperevm_chain(chain_id.saturating_to()))
+        {
+            self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+            return Ok(StepOutcome::AssumeRejected);
+        }
         if child_code.is_empty() {
             self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
             let return_data = SymReturnData::empty(&mut self.cx);
