@@ -6103,14 +6103,6 @@ contract BalancesB is Payments {
         not_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
 
-    // The address that stands for the symbolic sender inside the check is no exception.
-    not_equivalent(
-        &mut cmd,
-        "0x73fe6db7c0fa6a7a9ad0290cee096cb3ccb25a3c75315f5260205ff3",
-        "0x33315f5260205ff3",
-        &["--calldata-lengths", "0", "--value", "0"],
-    );
-
     // Neither the order of reads and payments nor how the addresses overlap matters.
     for sig in [
         "reads(address,address)",
@@ -6146,4 +6138,38 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
+}
+
+// The check stands for the account at an unknown address by an address of its own. A code that
+// names such an address means another account.
+#[forgetest]
+fn equivalence_rejects_addresses_of_symbolic_accounts(cmd: _) {
+    let reserved = str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts
+
+"#]];
+
+    // `BALANCE` of the address that stands for the sender, against that of the sender.
+    let sender = "0xfe8d3ac56db7c0fa6a7a9ad0290cee096cb3ccb2";
+    let args = ["--calldata-lengths", "0", "--value", "0"];
+    let balance = format!("0x73{}315f5260205ff3", &sender[2..]);
+    equivalence(&mut cmd, &balance, "0x33315f5260205ff3", &args)
+        .assert_failure()
+        .stderr_eq(reserved.clone());
+
+    // `EXTCODESIZE` of the address in the calldata, against a code that returns the one of the
+    // address that stands for it when both start with the same four bytes. Zeros give both codes
+    // the same size, as the address may be their own.
+    let account = "a9061eb335a66ecd3f0fb06d33eff28c";
+    let size = format!(
+        "0x73ffffffffffffffffffffffffffffffffffffffff5f35163b5f5260205ff3{}",
+        "00".repeat(43)
+    );
+    let stand_in_size = format!(
+        "0x73ffffffffffffffffffffffffffffffffffffffff5f35168060801c63fe8d3ac514602c573b5f5260205ff3\
+         5b5073fe8d3ac5{account}3b5f5260205ff3"
+    );
+    equivalence(&mut cmd, &size, &stand_in_size, &["--calldata-lengths", "32"])
+        .assert_failure()
+        .stderr_eq(reserved);
 }

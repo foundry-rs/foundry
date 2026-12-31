@@ -1422,6 +1422,10 @@ impl SymbolicExecutor {
                     return Ok(self.exceptional_halt(state));
                 }
                 let beneficiary_peek = state.stack.peek(0)?.clone();
+                let beneficiary_word = beneficiary_peek.clone().address_operand(&mut self.cx);
+                if let Some(word) = state.constrained_word(&mut self.cx, &beneficiary_word) {
+                    ensure_no_representative(word_to_address(word))?;
+                }
                 let mut free_targets = self.known_guarded_words(
                     executor,
                     state,

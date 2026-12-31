@@ -2188,6 +2188,7 @@ impl PathState {
                 self.world.settle_symbolic_address(&word, representative, Some(representative));
                 continue;
             }
+            ensure_no_representative(account)?;
             let persistent = self.persistent_accounts.contains(&representative);
             // Whether the account's own persistent writes lack those through the word.
             let mut late = false;
