@@ -10,8 +10,10 @@ use foundry_common::{
 };
 use foundry_config::fmt::{DocCommentStyle, IndentStyle, IntTypes};
 use solar::parse::{
+    Cursor,
     ast::{self, Span, Visit},
     interface::{BytePos, data_structures::Never, source_map::SourceFile},
+    lexer::token::RawTokenKind,
     token,
 };
 use std::{
@@ -409,6 +411,22 @@ impl<'sess> State<'sess, '_> {
         let after = &self.file.src[hi as usize..];
         let after = after[..after.find('\n').unwrap_or(after.len())].trim();
         !after.is_empty() && !after.starts_with("//")
+    }
+
+    /// Returns whether the span holds nothing but whitespace, comments and separators.
+    fn has_no_code(&self, span: Span) -> bool {
+        self.snippet(span).is_some_and(|snip| {
+            Cursor::new(snip).all(|token| {
+                matches!(
+                    token.kind,
+                    RawTokenKind::Whitespace
+                        | RawTokenKind::LineComment { .. }
+                        | RawTokenKind::BlockComment { .. }
+                        | RawTokenKind::Semi
+                        | RawTokenKind::Comma
+                )
+            })
+        })
     }
 
     /// Returns the position of the first `{` within the span, ignoring the ones inside comments.
@@ -1491,7 +1509,26 @@ impl<'sess> State<'sess, '_> {
     where
         'sess: 'b,
     {
-        self.comments.peek_trailing_in_file(self.file, span_pos, next_pos).map(|(cmnt, _)| cmnt)
+        self.find_trailing_comment(span_pos, next_pos).map(|(cmnt, _)| cmnt)
+    }
+
+    /// Finds the comment that trails the code ending at `span_pos`, with its index in the buffer.
+    ///
+    /// The comment must start before `next_pos`. Without it, a comment that follows other code on
+    /// the same line is skipped, as it trails that code instead. Disabled code is not, as it is
+    /// copied together with the comment.
+    fn find_trailing_comment<'b>(
+        &'b self,
+        span_pos: BytePos,
+        next_pos: Option<BytePos>,
+    ) -> Option<(&'b Comment, usize)>
+    where
+        'sess: 'b,
+    {
+        self.comments.peek_trailing_in_file(self.file, span_pos, next_pos).filter(|(cmnt, _)| {
+            let gap = Span::new(span_pos, cmnt.pos());
+            next_pos.is_some() || self.has_no_code(gap) || self.inline_config.is_disabled(gap)
+        })
     }
 
     fn print_trailing_comment_inner(
@@ -1501,7 +1538,7 @@ impl<'sess> State<'sess, '_> {
         config: Option<CommentConfig>,
     ) -> bool {
         let mut printed = 0;
-        if let Some((_, n)) = self.comments.peek_trailing_in_file(self.file, span_pos, next_pos) {
+        if let Some((_, n)) = self.find_trailing_comment(span_pos, next_pos) {
             let config =
                 config.unwrap_or(CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());
             while printed <= n {

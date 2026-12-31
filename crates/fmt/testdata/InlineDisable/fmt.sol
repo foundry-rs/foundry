@@ -531,14 +531,14 @@ contract  DisabledSuffix {}
 // forgefmt: disable-end
 
 contract InlineTrailingDisableStart {
-    uint256 y; // forgefmt: disable-start
-}
+    uint256 y;
+} // forgefmt: disable-start
 contract  DisabledSuffix2 {}
 // forgefmt: disable-end
 
 struct StructTrailingDisableStart {
-    uint256 a; // forgefmt: disable-start
-}
+    uint256 a;
+} // forgefmt: disable-start
 contract  DisabledSuffix3 {}
 // forgefmt: disable-end
 

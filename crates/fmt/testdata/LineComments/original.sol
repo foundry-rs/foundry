@@ -28,3 +28,45 @@ contract LineComments {
         (/* Block omission. */, x) = (1, 2);
     }
 }
+
+interface OneLineInterface { function a() external; function b() external; } // Interface.
+struct OneLineStruct { uint256 slot0; uint256 slot1; } // Struct.
+enum OneLineEnum { A, B } // Enum.
+
+contract OneLineBlocks {
+    uint256 a; uint256 b; // Second variable.
+
+    modifier m() { _; } // Modifier.
+
+    function statements() public {
+        a(); b(); // Second statement.
+        a(); /* First statement. */ b(); // Second statement.
+        { a(); b(); } // Block.
+        unchecked { a(); } // Unchecked.
+        if (c) { a(); b(); } // If.
+        if (c) { a(); b(); } else { b(); a(); } // Else.
+        for (;;) { a(); b(); } // For.
+        while (c) { a(); b(); } // While.
+        do { a(); } while (c); // Do while.
+        try this.f() { a(); } catch { b(); } // Try.
+        try this.f() { // Success.
+            a();
+        } catch { // Failure.
+            b();
+        }
+    } // Function.
+
+    function yul() public {
+        assembly {
+            a() b() // Second Yul statement.
+            { a() b() } // Yul block.
+            if c { a() } // Yul if.
+            for {} c {} { a() } // Yul for.
+            for {} byte(n, s) { n := add(n, 1) } {} // Empty Yul for.
+            switch c case 0 { a() } default { b() } // Yul switch.
+            switch c // Yul selector.
+            case 0 { a() } // First case.
+            default { b() }
+        }
+    }
+}
