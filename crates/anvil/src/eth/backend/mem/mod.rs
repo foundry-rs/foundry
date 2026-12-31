@@ -86,8 +86,7 @@ use alloy_network::{
     UnknownTypedTransaction,
 };
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
-    address, hex, keccak256,
+    Address, B256, Bloom, Bytes, FixedBytes, Signature, TxKind, U64, U256, address, hex, keccak256,
     map::{AddressMap, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{Decodable, Encodable};

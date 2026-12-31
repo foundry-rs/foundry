@@ -9,7 +9,7 @@ use alloy_consensus::BlockBody;
 use alloy_eips::{eip4895::Withdrawals, eip7691::BLOB_GASPRICE_UPDATE_FRACTION_PECTRA};
 use alloy_network::Network;
 use alloy_primitives::{
-    Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256,
+    Address, B256, Bytes, KECCAK256_EMPTY, U256,
     map::{AddressMap, B256Map, U256Map},
 };
 use alloy_rpc_types::{
@@ -985,8 +985,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
             info.code_hash = KECCAK256_EMPTY;
             info.code = None;
         } else {
-            info.code_hash = keccak256(&code);
-            info.code = Some(Bytecode::from_stored(code));
+            info.set_code(Bytecode::from_stored(code));
         }
         self.insert_account(address, info);
         Ok(())
@@ -1709,6 +1708,7 @@ mod test {
     use alloy_consensus::Header;
     use alloy_eips::eip4895::Withdrawal;
     use alloy_network::AnyNetwork;
+    use alloy_primitives::keccak256;
     use alloy_provider::ProviderBuilder;
     use alloy_transport::mock::Asserter;
     use std::fs;

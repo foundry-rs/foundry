@@ -583,17 +583,11 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
         }
         // VM halts are execution failures, not JSON-RPC server faults. REVERT has a dedicated
         // code/data path above; other halts, such as invalid opcode, do not.
-        err @ BlockchainError::EvmError(_) => RpcError {
-            code: ErrorCode::TransactionRejected,
-            message: err.to_string().into(),
-            data: None,
-        },
+        err @ BlockchainError::EvmError(_) => RpcError::transaction_rejected(err.to_string()),
         #[cfg(feature = "base")]
-        err @ BlockchainError::Eip8130TransactionRejected(_) => RpcError {
-            code: ErrorCode::TransactionRejected,
-            message: err.to_string().into(),
-            data: None,
-        },
+        err @ BlockchainError::Eip8130TransactionRejected(_) => {
+            RpcError::transaction_rejected(err.to_string())
+        }
         BlockchainError::Internal(err) => RpcError::internal_error_with(err),
         // <https://eips.ethereum.org/EIPS/eip-1898>
         err @ (BlockchainError::BlockNotFound | BlockchainError::TransactionNotFound) => RpcError {

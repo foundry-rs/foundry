@@ -837,9 +837,7 @@ impl<T: Transaction> ReadyTransactions<T> {
                 // (addr + nonce) then we check for gas price
                 if to_remove.provides() == tx.provides {
                     // check if underpriced
-                    if tx.pending_transaction.transaction.max_fee_per_gas()
-                        <= to_remove.max_fee_per_gas()
-                    {
+                    if tx.max_fee_per_gas() <= to_remove.max_fee_per_gas() {
                         warn!(target: "txpool", "ready replacement transaction underpriced [{:?}]", tx.hash());
                         return Err(PoolError::ReplacementUnderpriced(tx.hash()));
                     }
