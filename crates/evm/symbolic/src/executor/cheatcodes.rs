@@ -947,6 +947,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         kind: CallKind,
+        is_cheatcode_call: bool,
         prank_writes: Option<(bool, bool)>,
     ) -> Result<Vec<(SymExpr, Vec<Address>)>, SymbolicError> {
         let Ok(target) = state.stack.peek(1).cloned() else { return Ok(Vec::new()) };
@@ -955,7 +956,7 @@ impl SymbolicExecutor {
             (
                 CallKind::Call | CallKind::StaticCall,
                 Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS),
-            ) if self.equivalence.is_none() => {
+            ) if is_cheatcode_call => {
                 if matches!(kind, CallKind::Call) {
                     3
                 } else {
@@ -1151,8 +1152,14 @@ impl SymbolicExecutor {
                 for word in leading_words {
                     let word = state.link_known_symbolic_address_alias(&mut self.cx, &word);
                     if state.decided_address(&mut self.cx, &word).is_none() {
-                        let candidates =
+                        let mut candidates =
                             state.world.concrete_alias_candidates_with_precompiles(executor);
+                        let address = word.clone().address_operand(&mut self.cx);
+                        if selector == etchCall::SELECTOR && address.address_keccak().is_none() {
+                            // Each call to a free address names this account too, and no hash is
+                            // assumed to name it.
+                            candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
+                        }
                         words.push((word, candidates));
                     }
                 }
@@ -1197,6 +1204,16 @@ impl SymbolicExecutor {
             let parts = [AccountPart::Code, AccountPart::Storage];
             self.record_late_state_split(executor, state, &word, &parts);
             words = self.known_pranked_words(executor, state, std::slice::from_ref(&word), words);
+            let enabled = state.link_known_symbolic_address_alias(&mut self.cx, &word);
+            if SymbolicVmCheatcode::from_selector(selector)
+                == Some(SymbolicVmCheatcode::EnableSymbolicStorage)
+                && !words.iter().any(|(word, _)| *word == enabled)
+                && state.decided_address(&mut self.cx, &enabled).is_none()
+            {
+                // Later reads of the account that has the storage have to see the known account
+                // that the address may name.
+                words.push((enabled, state.world.concrete_alias_candidates(executor)));
+            }
         }
         if !state.world.has_guarded_addresses() {
             return Ok(words);

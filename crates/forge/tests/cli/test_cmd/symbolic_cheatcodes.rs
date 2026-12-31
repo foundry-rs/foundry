@@ -6912,6 +6912,90 @@ Ran 2 tests for test/SymbolicArbitraryLateStorage.t.sol:SymbolicArbitraryLateSto
 "#]]);
 }
 
+// The `svm` helper for symbolic storage takes a symbolic address for each account that it may name,
+// so what the account already has stays visible through it.
+#[forgetest_init]
+fn symbolic_storage_helper_keeps_known_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageOfKnownAccount.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function enableSymbolicStorage(address) external;
+}
+
+contract Item {}
+
+contract SymbolicStorageOfKnownAccount is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    address constant USER = address(0xBEEF01);
+
+    function setUp() public {
+        vm.deal(USER, 5);
+    }
+
+    // Both fail for `USER`: symbolic storage says nothing about the rest of the account.
+    function checkBalanceWithSymbolicStorage(address who) public {
+        vm.assume(uint160(who) > 0xffff);
+        svm.enableSymbolicStorage(who);
+        assert(who.balance != 5);
+    }
+
+    function checkCodeHashWithSymbolicStorage(address who) public {
+        vm.assume(uint160(who) > 0xffff);
+        svm.enableSymbolicStorage(who);
+        bytes32 hash = who.codehash;
+        assert(who != USER || hash == 0);
+    }
+
+    // Holds: no call changes the code, also where an address names the `svm` helper.
+    function checkCodeAfterCalls(address who, address other) public {
+        vm.assume(uint160(who) > 0xffff && uint160(other) > 0xffff);
+        vm.assume(other != address(vm) && other != address(this));
+        vm.etch(other, hex"00");
+        (bool success,) = who.call("");
+        (success,) = other.call("");
+        assert(other.code.length == 1);
+    }
+
+    // Fails for the label whose hash is the address of the helper.
+    function checkCallAfterCodeAtHash(bytes14 label) public {
+        vm.etch(address(uint160(uint256(keccak256(abi.encodePacked(label))))), hex"fe");
+        (bool success,) = address(uint160(uint256(keccak256("svm cheat code")))).call("");
+        assert(success);
+    }
+
+    // Holds: a contract is only at the address of its own salt.
+    function checkCreationBesideCode(bytes32 salt, bytes32 other) public {
+        vm.assume(salt != other);
+        bytes memory code = type(Item).creationCode;
+        vm.etch(vm.computeCreate2Address(other, keccak256(code), address(this)), hex"00");
+        address item;
+        assembly {
+            item := create2(0, add(code, 32), mload(code), salt)
+        }
+        assert(item != address(0));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicStorageOfKnownAccount")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicStorageOfKnownAccount.t.sol:SymbolicStorageOfKnownAccount
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000Beef01]] checkBalanceWithSymbolicStorage(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x73766d20636865617420636f6465]] checkCallAfterCodeAtHash(bytes14) ([METRICS])
+[PASS] checkCodeAfterCalls(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000Beef01]] checkCodeHashWithSymbolicStorage(address) ([METRICS])
+[PASS] checkCreationBesideCode(bytes32,bytes32) ([METRICS])
+Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // A delegation or a mock runs the code of another account, which a symbolic address may hold.
 #[forgetest_init]
 fn symbolic_code_of_late_account_for_other_target_is_incomplete(prj: _, cmd: _) {

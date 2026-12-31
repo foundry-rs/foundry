@@ -13,17 +13,25 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
+        let target = state.stack.peek(1).ok().and_then(|word| {
+            let target = word.clone().address_operand(&mut self.cx);
+            state.constrained_word(&mut self.cx, &target).map(word_to_address)
+        });
         let is_cheatcode_call = self.equivalence.is_none()
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
-            && state
-                .stack
-                .peek(1)
-                .ok()
-                .and_then(|word| {
-                    let target = word.clone().address_operand(&mut self.cx);
-                    state.constrained_word(&mut self.cx, &target).map(word_to_address)
-                })
-                .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS);
+            && match target {
+                Some(CHEATCODE_ADDRESS) => true,
+                Some(SYMBOLIC_VM_COMPAT_ADDRESS) => {
+                    let input = if matches!(kind, CallKind::Call) { 3 } else { 2 };
+                    let offset = state.stack.peek(input)?.clone();
+                    let size = state.stack.peek(input + 1)?.clone();
+                    let max_size = state.constrained_usize(&mut self.cx, &size);
+                    // A selector that is not known stops the call below.
+                    self.is_symbolic_vm_input(state, &offset, max_size.unwrap_or(usize::MAX))
+                        .unwrap_or(false)
+                }
+                _ => false,
+            };
         let delegates = matches!(kind, CallKind::DelegateCall);
         // Whether the frame's own caller set the prank decides who calls the delegate.
         if delegates && let Some(pranked) = state.next_call_prank_condition(&mut self.cx, delegates)
@@ -51,7 +59,7 @@ impl SymbolicExecutor {
         });
         let free_write_targets = if is_cheatcode_call {
             self.cx.start_recording_concrete_ite_split();
-            let result = self.free_address_write_targets(executor, state, kind, prank_writes);
+            let result = self.free_address_write_targets(executor, state, kind, true, prank_writes);
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
             if let Some(cond) = recorded_split
                 && state.constrained_bool(&mut self.cx, &cond).is_none()
@@ -61,7 +69,7 @@ impl SymbolicExecutor {
             }
             result?
         } else {
-            self.free_address_write_targets(executor, state, kind, prank_writes)?
+            self.free_address_write_targets(executor, state, kind, false, prank_writes)?
         };
         self.guard_free_address_words(state, &free_write_targets);
         let pre_call_state = (!state.function_mocks.is_empty()
@@ -1290,6 +1298,30 @@ impl SymbolicExecutor {
         self.classify_revert(executor, state)
     }
 
+    /// Returns whether a CALL or STATICCALL of [`SYMBOLIC_VM_COMPAT_ADDRESS`] with this input runs
+    /// a symbolic-VM operation. Any other input runs the code there, as Forge treats the address as
+    /// an ordinary account.
+    fn is_symbolic_vm_input(
+        &mut self,
+        state: &PathState,
+        offset: &SymExpr,
+        max_size: usize,
+    ) -> Result<bool, SymbolicError> {
+        if max_size < 4 {
+            return Ok(false);
+        }
+        // The existing symbolic-offset path checks whether the selector is pinned.
+        let Some(offset) = offset.as_const() else { return Ok(true) };
+        let offset = usize::try_from(offset)
+            .map_err(|_| SymbolicError::Unsupported("symbolic compatibility CALL input offset"))?;
+        let selector: [u8; 4] = state
+            .memory
+            .read_concrete(&mut self.cx, offset, 4)?
+            .try_into()
+            .map_err(|_| SymbolicError::Unsupported("symbolic compatibility selector"))?;
+        Ok(SymbolicVmCheatcode::from_selector(selector).is_some())
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn call_concrete_target(
         &mut self,
@@ -1312,23 +1344,10 @@ impl SymbolicExecutor {
         // runs the cheatcode account's one-byte code instead.
         let reaches_cheatcodes =
             self.equivalence.is_none() && matches!(kind, CallKind::Call | CallKind::StaticCall);
-        let compatibility_cheatcode = reaches_cheatcodes
-            && to == SYMBOLIC_VM_COMPAT_ADDRESS
-            && in_size.parts(&mut self.cx).1 >= 4
-            && match in_offset.as_const() {
-                Some(offset) => {
-                    let offset = usize::try_from(offset).map_err(|_| {
-                        SymbolicError::Unsupported("symbolic compatibility CALL input offset")
-                    })?;
-                    let selector: [u8; 4] =
-                        state.memory.read_concrete(&mut self.cx, offset, 4)?.try_into().map_err(
-                            |_| SymbolicError::Unsupported("symbolic compatibility selector"),
-                        )?;
-                    SymbolicVmCheatcode::from_selector(selector).is_some()
-                }
-                // The existing symbolic-offset path checks whether the selector is pinned.
-                None => true,
-            };
+        let compatibility_cheatcode = reaches_cheatcodes && to == SYMBOLIC_VM_COMPAT_ADDRESS && {
+            let max_in_size = in_size.parts(&mut self.cx).1;
+            self.is_symbolic_vm_input(state, &in_offset, max_in_size)?
+        };
         if (reaches_cheatcodes && to == CHEATCODE_ADDRESS) || compatibility_cheatcode {
             let prev_deferred = self.deferred_incomplete;
             let prev_deadline = self.deadline;
