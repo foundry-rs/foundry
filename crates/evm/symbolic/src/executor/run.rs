@@ -2406,7 +2406,7 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
             handler_paths: *completed_paths,
         });
         let reached_path_limit = self.min_active_predicate_paths().is_some_and(|min_pred_paths| {
-            completed_paths.saturating_add(min_pred_paths) >= exec.config.max_paths as usize
+            completed_paths.saturating_add(min_pred_paths) >= exec.config.path_width() as usize
         });
         if (self.pending_items.len() >= SUITE_CHECK_BATCH_SIZE || reached_path_limit)
             && self.flush_checks(exec, *completed_paths)
@@ -2432,7 +2432,7 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
         if self.flush_checks(exec, completed_paths) || self.should_stop() {
             return Ok(true);
         }
-        let path_limit = exec.config.max_paths as usize;
+        let path_limit = exec.config.path_width() as usize;
         let handler_stats = exec.stats_with_paths(completed_paths);
         let mut ce = None;
         for &slot_idx in self.active_slot_indices {
@@ -2619,7 +2619,7 @@ fn evaluate_predicate_batch(
         pred.exec.solver.merge_sat_cache(sat_cache);
     }
     pred.exec.solver.set_shared_queries(handler_stats.solver_queries);
-    let path_limit = pred.exec.config.max_paths as usize;
+    let path_limit = pred.exec.config.path_width() as usize;
 
     let finish_err =
         |pred: &mut SuitePredicateState<'_>, err: &SymbolicError, handler_paths: usize| {

@@ -5582,7 +5582,7 @@ contract SymbolicSuiteHandlerAssert is Test {
 
 // Verifies that predicates mutating check-carried metadata (symbolic address aliasing or arbitrary
 // storage reads) at non-terminal depths fall back standalone instead of folding branch-specific
-// metadata across paths (no false `Safe`), and that `max_paths` stays bounded per predicate.
+// metadata across paths (no false `Safe`), and that `max_paths` or `width` bounds each predicate.
 #[forgetest_init]
 fn symbolic_invariant_suite_metadata_fallback_and_path_limit(prj: _, cmd: _) {
     prj.update_config(|config| {
@@ -5689,6 +5689,28 @@ contract SymbolicSuitePathLimit is Test {
         assertTrue(target.step() < 200);
     }
 }
+
+contract SymbolicSuiteWidth is Test {
+    PathLimitTarget target;
+
+    function setUp() public {
+        target = new PathLimitTarget();
+        targetContract(address(target));
+        targetSender(address(0x1234));
+    }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.width = 100
+    function invariant_widthA() public view {
+        assertTrue(target.step() < 100);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.width = 100
+    function invariant_widthB() public view {
+        assertTrue(target.step() < 200);
+    }
+}
 "#,
     );
 
@@ -5729,6 +5751,19 @@ contract SymbolicSuitePathLimit is Test {
         );
         let paths = res["symbolic"]["solver"]["stats"]["paths"].as_u64().unwrap();
         assert!(paths <= 3, "{sig}: expected stats.paths <= 3, got {paths} ({res})");
+    }
+
+    // `symbolic.width` replaces `max_paths`, as in a run of one invariant.
+    let width_out = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuiteWidth"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    for sig in ["invariant_widthA()", "invariant_widthB()"] {
+        let res = json_test_result(&width_out, sig);
+        assert_eq!(res["symbolic"]["status"], "pass", "{sig}: {res}");
     }
 }
 
