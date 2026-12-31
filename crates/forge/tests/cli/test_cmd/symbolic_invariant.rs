@@ -1,7 +1,7 @@
 use super::symbolic_helpers::{
-    assert_symbolic_engine, assert_symbolic_engine_witness, assert_symbolic_witness,
-    json_test_result, read_artifact_ref, symbolic_contract, symbolic_contract_json, symbolic_test,
-    symbolic_test_json,
+    assert_symbolic, assert_symbolic_engine, assert_symbolic_engine_witness,
+    assert_symbolic_witness, json_test_result, read_artifact_ref, symbolic_contract,
+    symbolic_contract_json, symbolic_test, symbolic_test_json,
 };
 use alloy_primitives::address;
 use foundry_config::InvariantDepthMode;
@@ -5549,6 +5549,146 @@ contract SymbolicSuiteTimeout is Test {
     }
     let slow_queries = std::fs::read_to_string(&query_log).unwrap().lines().count();
     assert!(slow_queries >= 4, "expected at least 4 slow predicate queries, got {slow_queries}");
+}
+
+// The handler exploration of a suite can use up the solver queries or the time after it reached a
+// state that breaks an invariant. The check of that state still has what was left when the
+// exploration reached it, as in a run of this invariant alone.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_invariant_suite_checks_states_before_handler_limit(prj: _, cmd: _) {
+    let slow_solver = prj.root().join("slow-product.sh");
+    std::fs::write(
+        &slow_solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    exit 0
+fi
+query=$(cat)
+case "$query" in
+    *bvmul*) sleep 3 ;;
+esac
+printf '%s\n' "$query" | z3 -in -smt2
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.max_solver_queries = 20;
+    });
+
+    prj.add_test(
+        "SymbolicSuiteHandlerLimit.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+abstract contract Setter {
+    uint256 public value;
+    uint256 public steps;
+
+    function set(uint256 value_) external {
+        value = value_;
+    }
+}
+
+contract Walker is Setter {
+    // Runs out of solver queries.
+    function walk(uint256 path) external {
+        for (uint256 i; i < 30; ++i) {
+            if (uint8(path >> (8 * i)) == 7) steps++;
+        }
+    }
+}
+
+contract Multiplier is Setter {
+    // Runs out of time.
+    function walk(uint128 a, uint128 b) external {
+        unchecked {
+            if (a > 1 && b > 1 && uint256(a) * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601) {
+                steps++;
+            }
+        }
+    }
+}
+
+abstract contract SymbolicSuiteHandlerLimit is Test {
+    Setter handler;
+
+    function target() internal virtual returns (Setter);
+
+    function setUp() public {
+        handler = target();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_fewSteps() public view {
+        assertLe(handler.steps(), 30);
+    }
+
+    function invariant_notFive() public view {
+        assertTrue(handler.value() != 5);
+    }
+}
+
+contract SymbolicSuiteQueryLimit is SymbolicSuiteHandlerLimit {
+    function target() internal override returns (Setter) {
+        return new Walker();
+    }
+}
+
+contract SymbolicSuiteTimeLimit is SymbolicSuiteHandlerLimit {
+    function target() internal override returns (Setter) {
+        return new Multiplier();
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSuiteQueryLimit")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_fewSteps() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) args=[5]
+ invariant_notFive() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+        .stderr_eq(str![[r#"
+Warning: invariant_fewSteps() is not proven: symbolic solver query limit exceeded (20)
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+
+"#]]);
+
+    prj.update_config(|config| {
+        config.symbolic.timeout = Some(2);
+        config.symbolic.solver_command = Some(slow_solver.display().to_string());
+    });
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicSuiteTimeLimit")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_fewSteps() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) args=[5]
+ invariant_notFive() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+        .stderr_eq(str![[r#"
+Warning: invariant_fewSteps() is not proven: [..]
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+
+"#]]);
 }
 
 // Covers concrete fallback (`runs > 0` with `afterInvariant`), persisted failure replay on rerun,

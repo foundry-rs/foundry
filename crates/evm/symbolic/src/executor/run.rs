@@ -1287,7 +1287,7 @@ impl SymbolicExecutor {
                 )?,
                 InvariantStepAction::Stop
             )
-            || sink.flush_checks(self, *completed_paths)
+            || sink.flush_checks(self)
         {
             return Ok(InvariantExplorationSummary::stopped());
         }
@@ -1328,7 +1328,7 @@ impl SymbolicExecutor {
                             return Ok(InvariantExplorationSummary::stopped());
                         }
                     }
-                    if sink.flush_checks(self, *completed_paths) {
+                    if sink.flush_checks(self) {
                         return Ok(InvariantExplorationSummary::stopped());
                     }
                 }
@@ -1338,7 +1338,7 @@ impl SymbolicExecutor {
                 && !sequence_unchecked
                 && !reaches_new_target
                 && self.deferred_incomplete().is_none();
-            if sink.on_depth_ready(self, depth, handler_complete, *completed_paths) {
+            if sink.on_depth_ready(self, depth, handler_complete) {
                 return Ok(InvariantExplorationSummary::stopped());
             }
 
@@ -1532,7 +1532,7 @@ impl SymbolicExecutor {
                 }
             }
 
-            if sink.flush_checks(self, *completed_paths) {
+            if sink.flush_checks(self) {
                 return Ok(InvariantExplorationSummary::stopped());
             }
             if next_frontier.is_empty() {
@@ -1541,7 +1541,7 @@ impl SymbolicExecutor {
             frontier = next_frontier;
         }
 
-        if sink.flush_checks(self, *completed_paths) {
+        if sink.flush_checks(self) {
             return Ok(InvariantExplorationSummary::stopped());
         }
         Ok(InvariantExplorationSummary { reaches_new_target, sequence_unchecked })
@@ -1606,7 +1606,7 @@ impl SymbolicExecutor {
                     idx,
                     predicate: input.invariants[idx],
                     exec,
-                    remaining_budget: self.timeout(),
+                    check_time: Duration::ZERO,
                     predicate_paths: 0,
                     explored_depth: 0,
                     unchecked: false,
@@ -1673,7 +1673,7 @@ impl SymbolicExecutor {
                         !pred.fallback_standalone
                             && pred.exec.stateless_retry_safe
                             && !pred.hit_wall_timeout
-                            && pred.remaining_budget.is_none_or(|rem| !rem.is_zero())
+                            && handler_budget.is_none_or(|budget| budget > pred.check_time)
                             && pred.retry_hard_arithmetic
                     });
                     if active_slot_indices.is_empty() {
@@ -1726,7 +1726,7 @@ impl SymbolicExecutor {
                 let mut handler_paths = 0usize;
                 let res = self.explore_invariant_sequences(&params, &mut sink, &mut handler_paths);
                 if res.is_err() && !sink.should_stop() && !self.cx.symbols_exhausted() {
-                    let _ = sink.flush_checks(self, handler_paths);
+                    let _ = sink.flush_checks(self);
                 }
                 sink.charge_handler_time(self);
                 handler_budget = sink.handler_budget;
@@ -2080,10 +2080,9 @@ trait InvariantCheckSink<'a> {
         exec: &mut SymbolicExecutor,
         depth: usize,
         handler_complete: bool,
-        completed_paths: usize,
     ) -> bool;
 
-    fn flush_checks(&mut self, exec: &mut SymbolicExecutor, completed_paths: usize) -> bool;
+    fn flush_checks(&mut self, exec: &mut SymbolicExecutor) -> bool;
 }
 
 struct SinglePredicateSink<'b, 'a, 'c> {
@@ -2156,7 +2155,6 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
         _exec: &mut SymbolicExecutor,
         depth: usize,
         handler_complete: bool,
-        _completed_paths: usize,
     ) -> bool {
         if handler_complete && !self.unchecked {
             *self.explored_depth = depth;
@@ -2164,7 +2162,7 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
         false
     }
 
-    fn flush_checks(&mut self, _exec: &mut SymbolicExecutor, _completed_paths: usize) -> bool {
+    fn flush_checks(&mut self, _exec: &mut SymbolicExecutor) -> bool {
         false
     }
 }
@@ -2175,14 +2173,18 @@ struct HandlerCheckItem<'a> {
     check_predicates: bool,
     after_invariant: Option<&'a Function>,
     carry_state: bool,
-    handler_paths: usize,
+    /// The counters when the handler exploration reached the state.
+    handler_stats: SymbolicStats,
+    /// What was left of the timeout then, if there is one.
+    handler_budget: Option<Duration>,
 }
 
 struct SuitePredicateState<'a> {
     idx: usize,
     predicate: &'a Function,
     exec: SymbolicExecutor,
-    remaining_budget: Option<Duration>,
+    /// The time that the checks of this predicate took.
+    check_time: Duration,
     predicate_paths: usize,
     explored_depth: usize,
     unchecked: bool,
@@ -2208,7 +2210,6 @@ struct SuiteBatchPayload<'a> {
     cx_meta: SymCxMetaSnapshot,
     sat_cache: Option<SolverCacheSnapshot>,
     folded_slots: FoldedSlots,
-    handler_stats: SymbolicStats,
     items: Vec<HandlerCheckItem<'a>>,
 }
 
@@ -2323,7 +2324,6 @@ fn run_suite_batch_worker<'a>(
             batch.should_stop,
             &batch.cx_meta,
             batch.sat_cache.as_ref(),
-            batch.handler_stats,
             &batch.items,
         );
         *sessions = pred.exec.solver.take_sessions();
@@ -2354,15 +2354,6 @@ impl<'a> ParallelSuiteSink<'_, 'a> {
         self.handler_work_start = Instant::now();
         if let Some(budget) = &mut self.handler_budget {
             *budget = budget.saturating_sub(elapsed);
-        }
-        for &slot_idx in self.active_slot_indices {
-            let mut pred =
-                self.predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
-            if pred.is_active()
-                && let Some(budget) = &mut pred.remaining_budget
-            {
-                *budget = budget.saturating_sub(elapsed);
-            }
         }
         exec.deadline = self.handler_budget.map(|rem| Instant::now() + rem);
         exec.cx.set_deadline(exec.deadline);
@@ -2408,19 +2399,21 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
             self.pending_items.clear();
             return Ok(InvariantStepAction::Stop);
         }
+        self.charge_handler_time(exec);
         self.pending_items.push(HandlerCheckItem {
             state: state.clone(),
             steps: steps.to_vec(),
             check_predicates,
             after_invariant,
             carry_state,
-            handler_paths: *completed_paths,
+            handler_stats: exec.stats_with_paths(*completed_paths),
+            handler_budget: self.handler_budget,
         });
         let reached_path_limit = self.min_active_predicate_paths().is_some_and(|min_pred_paths| {
             completed_paths.saturating_add(min_pred_paths) >= exec.config.path_width() as usize
         });
         if (self.pending_items.len() >= SUITE_CHECK_BATCH_SIZE || reached_path_limit)
-            && self.flush_checks(exec, *completed_paths)
+            && self.flush_checks(exec)
         {
             return Ok(InvariantStepAction::Stop);
         }
@@ -2440,7 +2433,7 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
             self.pending_items.clear();
             return Ok(true);
         }
-        if self.flush_checks(exec, completed_paths) || self.should_stop() {
+        if self.flush_checks(exec) || self.should_stop() {
             return Ok(true);
         }
         let path_limit = exec.config.path_width() as usize;
@@ -2461,12 +2454,8 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
                         pred.explored_depth
                     );
                 }
-                let mut stats = combine_suite_stats(
-                    handler_stats,
-                    completed_paths,
-                    &pred.exec,
-                    pred.predicate_paths,
-                );
+                let mut stats =
+                    handler_stats.combine_with(pred.exec.stats_with_paths(pred.predicate_paths));
                 stats.paths = stats.paths.min(path_limit);
                 pred.outcome =
                     Some(SymbolicInvariantRunResult::Incomplete { kind: stop_kind, reason, stats });
@@ -2498,13 +2487,12 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
         exec: &mut SymbolicExecutor,
         depth: usize,
         handler_complete: bool,
-        completed_paths: usize,
     ) -> bool {
         if exec.cx.symbols_exhausted() {
             self.pending_items.clear();
             return true;
         }
-        if self.flush_checks(exec, completed_paths) || self.should_stop() {
+        if self.flush_checks(exec) || self.should_stop() {
             return true;
         }
         if handler_complete {
@@ -2520,7 +2508,7 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
         self.all_done()
     }
 
-    fn flush_checks(&mut self, exec: &mut SymbolicExecutor, completed_paths: usize) -> bool {
+    fn flush_checks(&mut self, exec: &mut SymbolicExecutor) -> bool {
         if self.should_stop() || exec.cx.symbols_exhausted() {
             self.pending_items.clear();
             return true;
@@ -2552,7 +2540,6 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
             self.last_sat_gen = current_gen;
             exec.solver.sat_cache_snapshot()
         });
-        let handler_stats = exec.stats_with_paths(completed_paths);
         let batch = Arc::new(SuiteBatchPayload {
             invariant_address: self.invariant_address,
             default_unobserved_sender: self.default_unobserved_sender,
@@ -2562,7 +2549,6 @@ impl<'a> InvariantCheckSink<'a> for ParallelSuiteSink<'_, 'a> {
             cx_meta,
             sat_cache,
             folded_slots: exec.folded_slots.clone(),
-            handler_stats,
             items,
         });
 
@@ -2616,7 +2602,6 @@ fn evaluate_predicate_batch(
     should_stop: Option<&(dyn Fn() -> bool + Sync)>,
     cx_meta: &SymCxMetaSnapshot,
     sat_cache: Option<&SolverCacheSnapshot>,
-    handler_stats: SymbolicStats,
     items: &[HandlerCheckItem<'_>],
 ) {
     if pred.exec.cx.symbols_exhausted() {
@@ -2630,14 +2615,13 @@ fn evaluate_predicate_batch(
     if let Some(sat_cache) = sat_cache {
         pred.exec.solver.merge_sat_cache(sat_cache);
     }
-    pred.exec.solver.set_shared_queries(handler_stats.solver_queries);
     let path_limit = pred.exec.config.path_width() as usize;
 
     let finish_err =
-        |pred: &mut SuitePredicateState<'_>, err: &SymbolicError, handler_paths: usize| {
+        |pred: &mut SuitePredicateState<'_>, err: &SymbolicError, handler_stats: SymbolicStats| {
             let (kind, mut reason) = pred.exec.incomplete_reason(err);
             let mut stats =
-                combine_suite_stats(handler_stats, handler_paths, &pred.exec, pred.predicate_paths);
+                handler_stats.combine_with(pred.exec.stats_with_paths(pred.predicate_paths));
             if let SymbolicError::PathLimit(limit) = *err {
                 stats.paths = stats.paths.min(limit);
                 if pred.explored_depth > 0 {
@@ -2651,23 +2635,18 @@ fn evaluate_predicate_batch(
             pred.outcome = Some(SymbolicInvariantRunResult::Incomplete { kind, reason, stats });
         };
 
-    if pred.remaining_budget.is_some_and(|rem| rem.is_zero()) {
-        let err = SymbolicError::Timeout(pred.exec.config.timeout.unwrap_or_default());
-        let handler_paths = items.first().map_or(handler_stats.paths, |item| item.handler_paths);
-        finish_err(pred, &err, handler_paths);
-        return;
-    }
-
-    let pred_start = Instant::now();
-    pred.exec.deadline = pred.remaining_budget.map(|rem| pred_start + rem);
-    pred.exec.cx.set_deadline(pred.exec.deadline);
-
     for item in items {
         if should_stop.is_some_and(|stop| stop()) {
             break;
         }
+        // The predicate gets what a run of its own would have left at this state.
+        let check_start = Instant::now();
+        pred.exec.deadline =
+            item.handler_budget.map(|budget| check_start + budget.saturating_sub(pred.check_time));
+        pred.exec.cx.set_deadline(pred.exec.deadline);
+        pred.exec.solver.set_shared_queries(item.handler_stats.solver_queries);
         if let Err(err) = pred.exec.check_timeout() {
-            finish_err(pred, &err, item.handler_paths);
+            finish_err(pred, &err, item.handler_stats);
             break;
         }
         let (check_fn, after_fn) = if item.check_predicates {
@@ -2678,9 +2657,9 @@ fn evaluate_predicate_batch(
             continue;
         };
 
-        let base_paths = item.handler_paths.saturating_add(pred.predicate_paths);
+        let base_paths = item.handler_stats.paths.saturating_add(pred.predicate_paths);
         if base_paths >= path_limit {
-            finish_err(pred, &SymbolicError::PathLimit(path_limit), item.handler_paths);
+            finish_err(pred, &SymbolicError::PathLimit(path_limit), item.handler_stats);
             break;
         }
 
@@ -2697,6 +2676,7 @@ fn evaluate_predicate_batch(
             after_fn,
             base_paths,
         );
+        pred.check_time += check_start.elapsed();
         if pred.exec.cx.symbols_exhausted() {
             pred.fallback_standalone = true;
             break;
@@ -2711,12 +2691,9 @@ fn evaluate_predicate_batch(
                 if let SymbolicInvariantRunResult::Counterexample { stats, .. } =
                     &mut counterexample
                 {
-                    *stats = combine_suite_stats(
-                        handler_stats,
-                        item.handler_paths,
-                        &pred.exec,
-                        pred.predicate_paths,
-                    );
+                    *stats = item
+                        .handler_stats
+                        .combine_with(pred.exec.stats_with_paths(pred.predicate_paths));
                 }
                 pred.outcome = Some(counterexample);
                 break;
@@ -2736,14 +2713,10 @@ fn evaluate_predicate_batch(
                 }
             }
             Err(err) => {
-                finish_err(pred, &err, item.handler_paths);
+                finish_err(pred, &err, item.handler_stats);
                 break;
             }
         }
-    }
-
-    if let Some(budget) = &mut pred.remaining_budget {
-        *budget = budget.saturating_sub(pred_start.elapsed());
     }
 }
 
@@ -2756,16 +2729,6 @@ const fn merge_deferred_incomplete(
         (Some(DeferredIncomplete::HardArithmetic), Some(other)) => Some(other),
         (Some(first), _) => Some(first),
     }
-}
-
-fn combine_suite_stats(
-    handler_stats: SymbolicStats,
-    handler_paths: usize,
-    exec: &SymbolicExecutor,
-    predicate_paths: usize,
-) -> SymbolicStats {
-    SymbolicStats { paths: handler_paths, ..handler_stats }
-        .combine_with(exec.stats_with_paths(predicate_paths))
 }
 
 #[expect(clippy::too_many_arguments)]
