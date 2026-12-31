@@ -6912,6 +6912,53 @@ Ran 2 tests for test/SymbolicArbitraryLateStorage.t.sol:SymbolicArbitraryLateSto
 "#]]);
 }
 
+// A delegation or a mock runs the code of another account, which a symbolic address may hold.
+#[forgetest_init]
+fn symbolic_code_of_late_account_for_other_target_is_incomplete(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLateDelegate.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Bank {
+    mapping(address => uint256) public balanceOf;
+}
+
+contract SymbolicLateDelegate is Test {
+    address constant LATE = address(0xBEEF);
+    address constant OTHER = address(0xCAFE);
+    Bank bank = new Bank();
+
+    // Must not pass: `OTHER` delegates to `LATE`, which has the code where `who` is `LATE`.
+    function checkDelegatedCode(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"60206000f3");
+        vm.etch(OTHER, abi.encodePacked(hex"ef0100", LATE));
+        (, bytes memory data) = OTHER.call("");
+        assert(data.length == 0);
+    }
+
+    // Must not pass: the mock runs the code of `LATE`, which `who` may name.
+    function checkMockedCode(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"60206000f3");
+        vm.mockFunction(address(bank), LATE, abi.encodeCall(bank.balanceOf, (who)));
+        (, bytes memory data) = address(bank).call(abi.encodeCall(bank.balanceOf, (who)));
+        assert(data.length == 0 || who != LATE);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLateDelegate"))).failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLateDelegate.t.sol:SymbolicLateDelegate
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: EIP-7702 delegation to an account whose code a symbolic address may hold] checkDelegatedCode(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: vm.mockFunction target whose code a symbolic address may hold] checkMockedCode(address) ([METRICS])
+...
+"#]]);
+}
+
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
 #[forgetest_init]
 fn symbolic_vm_call_and_emit_expectations(prj: _, cmd: _) {

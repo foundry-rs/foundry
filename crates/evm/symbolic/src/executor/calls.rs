@@ -197,7 +197,7 @@ impl SymbolicExecutor {
                 )? {
                     return Ok(StepOutcome::Forked);
                 }
-                self.function_mock_target(state, callee, &call_input)?.unwrap_or(to)
+                self.function_mock_target(executor, state, callee, &call_input)?.unwrap_or(to)
             } else {
                 to
             };
@@ -488,6 +488,7 @@ impl SymbolicExecutor {
 
     fn function_mock_target(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         callee: Address,
         calldata: &SymCalldata,
@@ -505,7 +506,14 @@ impl SymbolicExecutor {
                 if state.world.stands_for_free_address(callee) {
                     self.defer_incomplete("symbolic vm.mockFunction callee");
                 }
-                return Ok(Some(state.function_mocks[idx].target()));
+                let target = state.function_mocks[idx].target();
+                self.ensure_own_code(
+                    executor,
+                    state,
+                    target,
+                    "vm.mockFunction target whose code a symbolic address may hold",
+                )?;
+                return Ok(Some(target));
             }
         }
         Ok(None)
@@ -523,7 +531,7 @@ impl SymbolicExecutor {
             return Ok(None);
         }
         let callee = self.call_code_account(executor, state, to)?;
-        self.function_mock_target(state, callee, calldata)
+        self.function_mock_target(executor, state, callee, calldata)
     }
 
     /// Whether a function mock can match a call to `to` with `calldata` on this path, so its key,
@@ -565,9 +573,33 @@ impl SymbolicExecutor {
             && let Some(delegate) =
                 state.world.extcode(&mut self.cx, executor, to)?.eip7702_delegate(&mut self.cx)?
         {
-            return Ok(delegate.right_aligned_word(&mut self.cx, 0, 20));
+            let delegate = delegate.right_aligned_word(&mut self.cx, 0, 20);
+            if let Some(address) = delegate.as_const() {
+                self.ensure_own_code(
+                    executor,
+                    state,
+                    word_to_address(address),
+                    "EIP-7702 delegation to an account whose code a symbolic address may hold",
+                )?;
+            }
+            return Ok(delegate);
         }
         Ok(SymExpr::constant(&mut self.cx, address_word(to)))
+    }
+
+    /// Fails with `reason` where the run may have written code through a symbolic address that
+    /// names `account` before it came to know the account. A call that runs the code of another
+    /// account than its target finds out too late to fork on it.
+    fn ensure_own_code(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        account: Address,
+        reason: &'static str,
+    ) -> Result<(), SymbolicError> {
+        let word = state.world.word_for_address(&mut self.cx, account);
+        let named = state.late_state_condition(&mut self.cx, executor, &word, &[AccountPart::Code]);
+        if named.is_some() { Err(SymbolicError::Unsupported(reason)) } else { Ok(()) }
     }
 
     /// Returns the code address of a call to `to`, whose code runs unless a mock redirects it.
@@ -2970,9 +3002,9 @@ impl SymbolicExecutor {
         let mut out = Vec::new();
         for mut branch in branches {
             let code_address = match callee {
-                Some(callee) => {
-                    self.function_mock_target(&mut branch, callee, call_input)?.unwrap_or(to)
-                }
+                Some(callee) => self
+                    .function_mock_target(executor, &mut branch, callee, call_input)?
+                    .unwrap_or(to),
                 None => to,
             };
 
