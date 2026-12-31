@@ -5027,3 +5027,38 @@ contract SymbolicMappingMoves {
 "#]
     ]);
 }
+
+// z3 reports an error for the model request after `unsat`, which leaves its answer valid however
+// the configuration names z3.
+#[forgetest_init]
+fn symbolic_named_z3_proves_aliasing_reads(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicAliasingReads.t.sol",
+        r#"
+contract SymbolicAliasingReads {
+    mapping(uint256 => uint256) values;
+
+    function checkEqualKeys(uint256 left, uint256 right) public view {
+        uint256 a = values[left];
+        uint256 b = values[right];
+        // Only the solver sees that this makes the keys equal.
+        if (left & right == left | right) assert(a & 0xff == b & 0xff);
+    }
+}
+"#,
+    );
+
+    let z3 = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("z3").with_extension(std::env::consts::EXE_EXTENSION))
+        .find(|path| path.is_file())
+        .expect("z3 is installed");
+    let z3 = z3.to_str().unwrap();
+    for solver in [["--symbolic-solver", z3], ["--symbolic-solver-command", "z3 -in -smt2 -v:0"]] {
+        cmd.forge_fuse().args(symbolic_contract("SymbolicAliasingReads"));
+        assert_symbolic(cmd.args(solver)).success().stdout_eq(str![[r#"
+...
+[PASS] checkEqualKeys(uint256,uint256) ([METRICS])
+...
+"#]]);
+    }
+}

@@ -5,6 +5,7 @@ use std::{
     collections::BTreeSet,
     io::Read,
     ops::ControlFlow,
+    path::Path,
     process::{Child, ChildStdin},
     sync::{
         OnceLock, PoisonError,
@@ -152,6 +153,11 @@ impl SolverCommand {
     /// Returns whether this is z3 itself with its default arguments.
     fn is_plain_z3(&self) -> bool {
         self.program == "z3" && self.args == ["-in", "-smt2"]
+    }
+
+    /// Returns whether this runs an executable named z3, from any directory and with any arguments.
+    fn is_z3(&self) -> bool {
+        Path::new(&self.program).file_stem().is_some_and(|name| name == "z3")
     }
 
     /// Returns whether this is bitwuzla with standard model-producing arguments.
@@ -2918,7 +2924,7 @@ fn is_z3_model_unavailable(
     stderr: &str,
 ) -> bool {
     let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
-    command.is_plain_z3()
+    command.is_z3()
         && smt.contains("(get-model)")
         && status.code() == Some(1)
         && stderr.trim().is_empty()
