@@ -122,6 +122,7 @@ impl<'ast> State<'_, 'ast> {
                         if !copied {
                             if let Some(constant) = constant {
                                 self.print_word("case ");
+                                self.skip_blank_lines(constant.span.lo());
                                 self.print_lit_yul(constant);
                                 self.nbsp();
                             } else {
@@ -219,6 +220,7 @@ impl<'ast> State<'_, 'ast> {
 
     fn print_yul_expr(&mut self, expr: &'ast yul::Expr<'ast>) {
         let yul::Expr { span, ref kind } = *expr;
+        self.skip_blank_lines(span.lo());
         if self.handle_span(span, false) {
             return;
         }
@@ -253,6 +255,7 @@ impl<'ast> State<'_, 'ast> {
         skip_opening_brace: bool,
         prefix_len: usize,
     ) {
+        self.skip_blank_lines(block.span.lo());
         if self.handle_span(span, false) {
             return;
         }

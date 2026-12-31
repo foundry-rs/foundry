@@ -2493,3 +2493,61 @@ fn multiline_comments_break_the_line_they_are_on() {
 "#;
     assert_formatted(source, expected);
 }
+
+#[test]
+fn blank_lines_inside_yul_statements_are_dropped() {
+    let source = r#"contract C {
+    function f() external {
+        assembly {
+            switch
+
+            a
+            case
+
+            0
+
+            { b() }
+            default
+
+            { b() }
+            if
+
+            a
+
+            {
+
+                b()
+            }
+            let c :=
+
+                b(a)
+            for
+
+            {}
+
+            a
+
+            {}
+
+            { b() }
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        assembly {
+            switch a
+            case 0 { b() }
+            default { b() }
+            if a {
+                b()
+            }
+            let c := b(a)
+            for {} a {} { b() }
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}

@@ -1621,6 +1621,13 @@ impl<'sess> State<'sess, '_> {
         self.comments.iter().take_while(|c| c.pos() < pos).find(|c| !c.style.is_blank())
     }
 
+    /// Drops the blank lines up to the given position or the next comment.
+    fn skip_blank_lines(&mut self, pos: BytePos) {
+        while self.peek_comment().is_some_and(|cmnt| cmnt.style.is_blank() && cmnt.pos() < pos) {
+            let _ = self.next_comment();
+        }
+    }
+
     /// Returns `true` if the next comment is a mixed comment that starts before the given
     /// position.
     fn peek_mixed_comment_before(&self, pos: Option<BytePos>) -> bool {
