@@ -8,9 +8,9 @@
 //! over their signed values instead, where bounds show that it cannot wrap, so the solver never
 //! reads a sign back from a word. The integer query is therefore satisfiable exactly when the
 //! bit-vector query is, and a model of one is a model of the other.
-//! Bitwise operators are encoded only when one operand is a constant mask or a `0`/`1` word;
-//! any other bitwise operator, and shifts by a symbolic amount, make the query unsupported, and
-//! it stays bit-vector only.
+//! Bitwise operators are encoded only when one operand is a constant mask or a `0`/`1` word, or
+//! when the operands share no bit; any other bitwise operator, and shifts by a symbolic amount,
+//! make the query unsupported, and it stays bit-vector only.
 
 use super::*;
 use crate::runtime::solver::normalize::SignedInterval;
@@ -272,6 +272,8 @@ impl IntBounds {
             SymExprKind::Not(inner) => stack.push((inner, false)),
             SymExprKind::BinOp(
                 SymBinOp::And
+                | SymBinOp::Or
+                | SymBinOp::Xor
                 | SymBinOp::UDiv
                 | SymBinOp::URem
                 | SymBinOp::Add
@@ -333,6 +335,12 @@ impl IntBounds {
                 let (_, l_max) = self.cached_interval(left);
                 let (_, r_max) = self.cached_interval(right);
                 (U256::ZERO, l_max.min(r_max))
+            }
+            SymExprKind::BinOp(op @ (SymBinOp::Or | SymBinOp::Xor), left, right) => {
+                let (l_min, l_max) = self.cached_interval(left);
+                let (r_min, r_max) = self.cached_interval(right);
+                let min = if *op == SymBinOp::Or { l_min.max(r_min) } else { U256::ZERO };
+                (min, mask_bits(U256::MAX, l_max.max(r_max).bit_len()))
             }
             SymExprKind::BinOp(SymBinOp::Shr, left, right) => {
                 if let Some(shift) = right.as_const() {
@@ -758,6 +766,15 @@ impl IntWriter<'_> {
                         SymBinOp::Or => format!("(ite (= {a} 1) (+ {y} (- 1 (mod {y} 2))) {y})"),
                         _ => format!("(ite (= {a} 1) (+ {y} (- 1 (* 2 (mod {y} 2)))) {y})"),
                     })
+                });
+            }
+        }
+        // Without a common bit there is no carry, as in a word that shifts and `|` put together.
+        for (high, low) in [(left, right), (right, left)] {
+            if self.bounds.interval(low).1.bit_len() <= high.known_trailing_zeros() {
+                return Ok(match op {
+                    SymBinOp::And => "0".to_string(),
+                    _ => format!("(+ {} {})", self.expr(left)?, self.expr(right)?),
                 });
             }
         }

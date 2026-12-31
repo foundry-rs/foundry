@@ -1131,9 +1131,10 @@ preserve the old `symbolic.solver = "/path/to/z3"` behavior. Use
 wrapping operators reduce modulo `2^256`, division and remainder by zero keep
 the bit-vector results, and signed operators reinterpret words. The encoding is
 exact, so both queries have the same answer and models, but it covers bitwise
-operators only against a constant mask or a `0`/`1` word and shifts only by a
-constant; other queries stay bit-vector. Integer solvers decide many products
-and quotients that bit-blasting times out on, and lose on most other queries.
+operators only against a constant mask or a `0`/`1` word or between words that
+share no bit, and shifts only by a constant; other queries stay bit-vector.
+Integer solvers decide many products and quotients that bit-blasting times out
+on, and lose on most other queries.
 So for a query that multiplies, divides, or takes a remainder between symbolic
 words, divides or takes a remainder by a constant that is no power of two, or
 uses `addmod` or `mulmod`, the integer query starts first and the

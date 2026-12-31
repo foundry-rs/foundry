@@ -17131,6 +17131,39 @@ contract SymbolicIntegerEncoding {
     }
 }
 
+// Shifted halves that `|` puts together share no bit, so the integer encoding adds them and proves
+// a property of products that bit-vectors time out on.
+#[forgetest_init]
+fn symbolic_integer_encoding_adds_disjoint_parts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSplitReserves.t.sol",
+        r#"
+contract SymbolicSplitReserves {
+    function checkSwap(uint56 xHigh, uint56 xLow, uint56 yHigh, uint56 yLow, uint112 dx)
+        public
+        pure
+    {
+        uint256 x = (uint256(xHigh) << 56) | xLow;
+        uint256 y = (uint256(yHigh) << 56) | yLow;
+        require(x != 0 && y != 0 && dx != 0);
+        uint256 dy = (y * dx) / (x + dx);
+        assert((x + dx) * (y - dy) >= x * y);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSplitReserves"))).success().stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicSplitReserves.t.sol:SymbolicSplitReserves
+[PASS] checkSwap(uint56,uint56,uint56,uint56,uint112) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
 // The race skips queries the integer encoding cannot express, such as a product masked by a
 // symbolic word, a linear query z3 decides quickly on bit-vectors, a configured portfolio, which
 // explicitly chooses the solvers to run, and `integer_encoding = "off"`.

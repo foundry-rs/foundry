@@ -2324,6 +2324,13 @@ impl SymExpr {
         bit_widths.get(self).copied()
     }
 
+    /// Returns how many of the lowest bits of this word are zero under every assignment.
+    pub(crate) fn known_trailing_zeros(&self) -> usize {
+        let mut remaining = MAX_KNOWN_LOW_BITS_VISITS;
+        let (bits, low) = self.known_low_bits(&mut remaining);
+        if low.is_zero() { bits } else { low.trailing_zeros() }
+    }
+
     /// Returns `(bits, low)` such that this word equals `low` modulo `2^bits` under every
     /// assignment, as `(i << 5) + 36` equals 4 modulo 32.
     ///
