@@ -277,7 +277,7 @@ impl<'ast> State<'_, 'ast> {
             && !self.is_multiline_yul_block(block)
             && !self.yul_block_breaks(block)
             && !block.first().is_some_and(|stmt| {
-                self.has_comment_before_with(stmt.span.lo(), |cmnt| cmnt.style.ends_line())
+                self.has_comment_before_with(stmt.span.lo(), |cmnt| self.breaks_line(cmnt))
             }) {
             let size = self.estimate_size(block.span.with_lo(inline_lo));
             if self.max_space_left(prefix_len) == 0 {

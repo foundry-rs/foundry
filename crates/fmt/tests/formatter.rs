@@ -32,6 +32,17 @@ fn assert_eof(content: &str) {
     assert!(!content.ends_with("\n\n"), "extra trailing newline");
 }
 
+/// Asserts that formatting the source, with any line ending, gives the expected output.
+#[track_caller]
+fn assert_formatted(source: &str, expected: &str) {
+    let config = Arc::new(FormatterConfig::default());
+    for line_break in ["\n", "\r\n"] {
+        let source = source.replace('\n', line_break);
+        let formatted = format(&source, Path::new("test.sol"), config.clone());
+        assert_eq!(formatted.replace("\r\n", "\n"), expected);
+    }
+}
+
 #[test]
 fn binary_assignment_layout_ignores_operator_spacing() {
     for (line_length, source, expected) in [
@@ -2397,4 +2408,88 @@ fn bodies_that_do_not_fit_behind_the_condition_get_braces() {
 "#;
     let config = Arc::new(FormatterConfig { bracket_spacing: true, ..Default::default() });
     assert_eq!(format(source, path, config), expected);
+}
+
+#[test]
+fn comments_behind_multiline_ones_stay_on_their_line() {
+    let source = r#"contract C {
+    uint256 a = 1; /* detail
+    more */
+    uint256 b = 1; /* detail
+    more */ // after b
+    uint256 c = 1 /* detail
+    more */; // after c
+
+    function f() external {
+        uint256 a = 1; /* detail
+        more */
+        uint256 b = 1; /* detail
+        more */ // after b
+        c = 1 /* detail
+        more */; // after c
+    }
+}
+"#;
+    let expected = r#"contract C {
+    uint256 a = 1; /* detail
+                   more */
+    uint256 b = 1; /* detail
+                   more */ // after b
+    uint256 c = 1; /* detail
+                   more */ // after c
+
+    function f() external {
+        uint256 a = 1; /* detail
+                       more */
+        uint256 b = 1; /* detail
+                       more */ // after b
+        c = 1; /* detail
+               more */ // after c
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn multiline_comments_break_the_line_they_are_on() {
+    let source = r#"contract C {
+    function f() external {
+        first = second.third /* detail
+        more */ .fourth;
+        first = second.third() /* detail
+        more */ .fourth();
+        (first, second) = (third, /* detail
+        more */ fourth);
+        assembly {
+            if a { /* detail
+            more */ b() }
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        first = second.third /* detail
+                             more */
+            .fourth;
+        first = second.third() /* detail
+                               more */
+            .fourth();
+        (first, second) = (
+            third, /* detail
+                   more */
+            fourth
+        );
+        assembly {
+            if a {
+                /* detail
+                more */
+                b()
+            }
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
 }

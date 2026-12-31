@@ -99,11 +99,10 @@ impl Comments {
         line_at: impl Fn(BytePos) -> Option<usize>,
     ) -> Option<(&Comment, usize)> {
         self.comments.front()?;
-        let span_line = line_at(span_pos);
+        let mut line = line_at(span_pos);
         for (i, cmnt) in self.iter().enumerate() {
             // If we have moved to the next line, we can stop.
-            let comment_line = line_at(cmnt.pos());
-            if comment_line != span_line {
+            if line_at(cmnt.pos()) != line {
                 break;
             }
 
@@ -119,6 +118,9 @@ impl Comments {
 
             // Stop when we find a trailing or a non-mixed comment
             match cmnt.style {
+                // The next comment can follow on the last line of this one. The lines of a doc
+                // comment may be printed as line comments, which nothing can follow.
+                CommentStyle::Mixed if !cmnt.is_doc => line = line_at(cmnt.span.hi()),
                 CommentStyle::Mixed => {}
                 CommentStyle::Trailing => return Some((cmnt, i)),
                 _ => break,

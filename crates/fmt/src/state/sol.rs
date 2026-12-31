@@ -1151,7 +1151,7 @@ impl<'ast> State<'_, 'ast> {
                 let breaks_inside = match &rhs.kind {
                     // A comment that ends its line breaks the chain it is in.
                     ast::ExprKind::Member(..) => {
-                        self.has_comment_before_with(rhs.span.hi(), |cmnt| cmnt.style.ends_line())
+                        self.has_comment_before_with(rhs.span.hi(), |cmnt| self.breaks_line(cmnt))
                     }
                     ast::ExprKind::Tuple(items) => self.has_comment_breaking_tuple(items, rhs.span),
                     kind => has_complex_successor(kind, true),
@@ -1206,9 +1206,10 @@ impl<'ast> State<'_, 'ast> {
             let is_first = items.clone().all(|item| cmnt.pos() < item.lo());
             let is_last = items.clone().all(|item| item.hi() <= cmnt.pos());
             // Another break moves the first item off the line of a block comment before it.
-            let is_moved =
-                is_first && cmnt.style.is_trailing() && cmnt.kind == ast::CommentKind::Block;
-            is_last || cmnt.style.ends_line() && !is_moved
+            let is_moved = is_first
+                && !cmnt.style.is_isolated()
+                && matches!(cmnt.kind, ast::CommentKind::Block);
+            is_last || self.breaks_line(cmnt) && !is_moved
         })
     }
 
@@ -1686,7 +1687,7 @@ impl<'ast> State<'_, 'ast> {
             ast::ExprKind::Member(member_expr, ident) => {
                 // A comment that ends its line puts the member on a line of its own.
                 let breaks = self.has_comment_before_with(ident.span.lo(), |cmnt| {
-                    cmnt.pos() >= member_expr.span.hi() && cmnt.style.ends_line()
+                    cmnt.pos() >= member_expr.span.hi() && self.breaks_line(cmnt)
                 });
                 self.print_member_or_call_chain(
                     member_expr,

@@ -1636,6 +1636,11 @@ impl<'sess> State<'sess, '_> {
         self.comments.iter().take_while(|c| c.pos() < pos).any(f)
     }
 
+    /// Returns whether the line breaks at the comment, as it ends its line or has several lines.
+    fn breaks_line(&self, cmnt: &Comment) -> bool {
+        cmnt.style.ends_line() || !self.same_source_line(cmnt.span.lo(), cmnt.span.hi())
+    }
+
     fn peek_comment_between<'b>(&'b self, pos_lo: BytePos, pos_hi: BytePos) -> Option<&'b Comment>
     where
         'sess: 'b,
@@ -1700,6 +1705,9 @@ impl<'sess> State<'sess, '_> {
     ) -> bool {
         let mut printed = 0;
         if let Some((_, n)) = self.find_trailing_comment(span_pos, next_pos) {
+            if self.peek_comment().is_some_and(|cmnt| self.breaks_line(cmnt)) {
+                self.neverbreak(); // the line breaks inside the comment, not before it
+            }
             let config =
                 config.unwrap_or(CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());
             while printed <= n {
