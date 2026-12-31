@@ -1,7 +1,7 @@
 use super::symbolic_helpers::{
-    assert_symbolic_engine, assert_symbolic_engine_witness, assert_symbolic_witness,
-    json_test_result, read_artifact_ref, symbolic_contract, symbolic_contract_json, symbolic_test,
-    symbolic_test_json,
+    assert_symbolic, assert_symbolic_engine, assert_symbolic_engine_witness,
+    assert_symbolic_witness, json_test_result, read_artifact_ref, symbolic_contract,
+    symbolic_contract_json, symbolic_test, symbolic_test_json,
 };
 use alloy_primitives::address;
 use foundry_config::InvariantDepthMode;
@@ -6197,5 +6197,76 @@ contract SymbolicSvmInvariant is Test {
 ...
 [FAIL: svm.* symbolic helpers do not work in the invariant campaign, which runs concretely; use vm.random* instead] invariant_holder() ([METRICS])
 ...
+"#]]);
+}
+
+// A JUnit report has no other place for the warnings that the text output prints on stderr.
+#[forgetest_init]
+fn symbolic_junit_reports_unproven_tests(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 1;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicJunit.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract JunitTarget {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        if (newValue % 2 == 0) value = 1;
+    }
+}
+
+contract SymbolicJunit is Test {
+    JunitTarget target;
+
+    function setUp() public {
+        target = new JunitTarget();
+        targetContract(address(target));
+    }
+
+    function checkDefaultLength(bytes calldata data) public pure {
+        assertLe(data.length, 1024);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 1
+    function invariant_limited() public view {
+        assertLe(target.value(), 1);
+    }
+
+    function invariant_proven() public view {
+        assertLe(target.value(), 1);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--symbolic", "--junit", "--match-contract", "^SymbolicJunit$"]);
+    assert_symbolic(&mut cmd).success().stdout_eq(str![[r#"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="Test run" tests="3" skipped="0" failures="0" errors="0" timestamp="[..]" time="[..]">
+    <testsuite name="test/SymbolicJunit.t.sol:SymbolicJunit" tests="3" skipped="0" errors="0" failures="0" time="[..]">
+        <testcase name="checkDefaultLength(bytes)" time="[..]">
+            <system-out>[PASS] checkDefaultLength(bytes) ([METRICS])</system-out>
+        </testcase>
+        <testcase name="invariant_limited()" time="[..]">
+            <system-out>[PASS] invariant_limited() ([METRICS])
+Warning: invariant_limited() is not proven: symbolic path limit exceeded (1)</system-out>
+        </testcase>
+        <testcase name="invariant_proven()" time="[..]">
+            <system-out>[PASS] invariant_proven() ([METRICS])</system-out>
+        </testcase>
+        <system-out>Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  checkDefaultLength(bytes)</system-out>
+    </testsuite>
+</testsuites>
+
+
 "#]]);
 }

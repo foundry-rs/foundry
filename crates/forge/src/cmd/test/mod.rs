@@ -2853,13 +2853,8 @@ impl TestArgs {
                     for artifact in &result.counterexample_artifacts {
                         sh_warn!("Counterexample artifact: {}", artifact.path.display())?;
                     }
-                    // The fuzz campaign decides the status of an invariant whose symbolic run is
-                    // incomplete, so its pass would look like a proof.
-                    if result.status.is_success()
-                        && let Some(symbolic) = &result.symbolic
-                        && let Some(incomplete) = &symbolic.incomplete
-                    {
-                        sh_warn!("{name} is not proven: {}", incomplete.reason)?;
+                    if let Some(warning) = result.unproven_warning(name) {
+                        sh_warn!("{warning}")?;
                     }
 
                     if let TestKind::Invariant { metrics, .. } = &result.kind
@@ -3693,7 +3688,11 @@ fn junit_xml_report(results: &BTreeMap<String, SuiteResult>, verbosity: u8) -> R
         let mut test_suite = TestSuite::new(suite_name);
         total_duration += suite_result.duration;
         test_suite.set_time(suite_result.duration);
-        test_suite.set_system_out(suite_result.summary());
+        let mut suite_out = suite_result.summary();
+        for warning in &suite_result.warnings {
+            write!(suite_out, "\nWarning: {warning}").unwrap();
+        }
+        test_suite.set_system_out(suite_out);
         for (test_name, test_result) in &suite_result.test_results {
             add_junit_test_cases(&mut test_suite, test_name, test_result, verbosity);
         }
@@ -3820,6 +3819,9 @@ impl JunitOutput {
     /// Renders the suite-level `system-out` payload.
     fn system_out(&self, test_result: &TestResult, test_name: &str) -> String {
         let mut sys_out = format!("{test_result} {test_name} {}", self.result_report);
+        if let Some(warning) = test_result.unproven_warning(test_name) {
+            write!(sys_out, "\nWarning: {warning}").unwrap();
+        }
         self.append_logs(&mut sys_out);
         sys_out
     }

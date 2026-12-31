@@ -1974,6 +1974,13 @@ impl TestResult {
         format!("{status} {name}{block} {}", self.kind.report())
     }
 
+    /// Returns a warning if the test passed although its symbolic run is incomplete. The fuzz
+    /// campaign decides the status of such an invariant, so its pass would look like a proof.
+    pub(crate) fn unproven_warning(&self, name: &str) -> Option<String> {
+        let incomplete = self.symbolic.as_ref()?.incomplete.as_ref()?;
+        self.status.is_success().then(|| format!("{name} is not proven: {}", incomplete.reason))
+    }
+
     /// The number of logical tests this result stands for: skipped predicates of a campaign are
     /// counted individually.
     fn logical_count(&self) -> usize {
