@@ -3667,7 +3667,7 @@ impl ExpectedCall {
     }
 
     fn gas_matches(&self, gas: &SymExpr, value: Option<U256>) -> Result<bool, SymbolicError> {
-        if self.gas.is_none() && self.min_gas.is_none() {
+        if !self.has_gas_filter() {
             return Ok(true);
         }
         let mut gas = gas.as_const_or("symbolic expected call gas")?;
@@ -3676,6 +3676,11 @@ impl ExpectedCall {
         }
         Ok(self.gas.is_none_or(|expected| gas == U256::from(expected))
             && self.min_gas.is_none_or(|expected| gas >= U256::from(expected)))
+    }
+
+    /// Returns whether the expectation only matches calls with a certain gas limit.
+    pub(crate) const fn has_gas_filter(&self) -> bool {
+        self.gas.is_some() || self.min_gas.is_some()
     }
 
     /// Counts a matching call and returns whether an exact count still allows it.

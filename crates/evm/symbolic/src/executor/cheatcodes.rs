@@ -458,6 +458,7 @@ impl SymbolicExecutor {
         used_paths: usize,
         is_static: bool,
         selector: [u8; 4],
+        gas: &SymExpr,
         in_offset: usize,
         input_size: &SymExpr,
         in_size: usize,
@@ -474,6 +475,8 @@ impl SymbolicExecutor {
             deployCode_3Call::SELECTOR => (true, true),
             _ => return Ok(None),
         };
+        // The constructor runs with the gas of the call.
+        self.ensure_no_gas_limit(gas)?;
         // Forge's decoder rejects an input that ends before an argument, so every feasible input
         // size must hold the artifact and the constructor args. Check that before reading them.
         let mut required = 4 + 32 * (1 + usize::from(has_args) + usize::from(has_value));

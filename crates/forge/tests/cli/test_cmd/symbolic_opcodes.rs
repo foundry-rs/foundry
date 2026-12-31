@@ -315,10 +315,11 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 // The engine does not model gas consumption, so `GAS` / `gasleft()` must fail closed instead of
 // returning a concrete max value or a symbolic approximation that can produce non-replaying
-// counterexamples, as must an explicit CALL gas limit. Only the bytes that reach a callee matter,
-// so copying the provably zero high bytes of a word whose low byte depends on `gasleft()` stays
-// supported. A Keccak modeling assumption must not pass as a proof, and solc folds `keccak256` of a
-// string literal into a constant whose preimage comes from the source literals.
+// counterexamples, as must an explicit gas limit of a call that runs code. Only the bytes that
+// reach a callee matter, so copying the provably zero high bytes of a word whose low byte depends
+// on `gasleft()` stays supported. A Keccak modeling assumption must not pass as a proof, and solc
+// folds `keccak256` of a string literal into a constant whose preimage comes from the source
+// literals.
 #[forgetest_init]
 fn symbolic_gas_and_keccak_report_unsupported(prj: _, cmd: _) {
     prj.add_test(
