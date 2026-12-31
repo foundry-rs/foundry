@@ -117,6 +117,21 @@ contract C {
 
     function withoutBody() external /* note */;
 
+    function threeCommentsBeforeBody(uint256 a, uint256 b)
+        private
+        returns (bool)
+    /* first */
+    /* second */
+    /* third */
+    {
+        a = 1;
+    }
+
+    function onlyComments( /* one
+                           */ /* two */ )
+        external
+        returns (uint256 value);
+
     constructor(uint256 someLongParameter, uint256 anotherParameter)
         /* note */
     {

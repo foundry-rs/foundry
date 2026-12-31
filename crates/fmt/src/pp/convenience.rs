@@ -63,7 +63,7 @@ impl Printer {
     }
 
     pub fn last_token_is_space(&self) -> bool {
-        self.last_token().is_some_and(Token::is_space) || self.out.ends_with(' ')
+        self.last_token().is_some_and(Token::is_space) || self.ends_with(' ')
     }
 
     pub fn is_beginning_of_line(&self) -> bool {
