@@ -1113,6 +1113,7 @@ impl<'ast> State<'_, 'ast> {
                     ast::ExprKind::Member(..) => {
                         self.has_comment_before_with(rhs.span.hi(), |cmnt| cmnt.style.ends_line())
                     }
+                    ast::ExprKind::Tuple(items) => self.has_comment_breaking_tuple(items, rhs.span),
                     kind => has_complex_successor(kind, true),
                 };
                 if breaks_inside {
@@ -1148,6 +1149,27 @@ impl<'ast> State<'_, 'ast> {
         }
 
         self.var_init = cache;
+    }
+
+    /// Whether a comment beside the items of a tuple breaks its parentheses, as every comment does
+    /// that ends its line or follows the last item.
+    fn has_comment_breaking_tuple(
+        &self,
+        items: &[SpannedOption<ast::Box<'ast, ast::Expr<'ast>>>],
+        span: Span,
+    ) -> bool {
+        let items = items.iter().filter_map(|item| item.as_deref().unspan()).map(|expr| expr.span);
+        self.has_comment_before_with(span.hi(), |cmnt| {
+            if items.clone().any(|item| item.contains(cmnt.span)) {
+                return false;
+            }
+            let is_first = items.clone().all(|item| cmnt.pos() < item.lo());
+            let is_last = items.clone().all(|item| item.hi() <= cmnt.pos());
+            // Another break moves the first item off the line of a block comment before it.
+            let is_moved =
+                is_first && cmnt.style.is_trailing() && cmnt.kind == ast::CommentKind::Block;
+            is_last || cmnt.style.ends_line() && !is_moved
+        })
     }
 
     fn print_var(&mut self, var: &'ast ast::VariableDefinition<'ast>, is_var_def: bool) {

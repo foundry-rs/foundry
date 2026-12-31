@@ -113,4 +113,23 @@ contract CommentsAfterEquals {
         (uint256 a, uint256 b) = /* mixed */ foo(c);
         (uint256 a, uint256 b /* inside */) = /* wide call */ someFunctionWithALongName(firstArgument, second);
     }
+
+    function commentsInParentheses() public {
+        uint256 a = (
+            b * c // trailing
+        );
+        a = (
+            // leading
+            (b * c) / d
+        );
+        (gcd, remainder) = (
+            // first
+            remainder,
+            // second
+            gcd - remainder * quotient
+        );
+        a = (b * c /* mixed */);
+        (a, b) = ( /* mixed */ c. // inside of an item
+            d, e);
+    }
 }
