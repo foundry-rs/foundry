@@ -2436,6 +2436,35 @@ mod tests {
         actual.sort();
         assert_eq!(actual, expected);
 
+        // The call schema must list exactly the serialized `SymbolicCounterexampleCall` fields.
+        let call = serde_json::to_value(SymbolicCounterexampleCall {
+            warp: None,
+            roll: None,
+            sender: Address::ZERO,
+            target: Address::ZERO,
+            calldata: Bytes::new(),
+            value: None,
+            gas_price: Some(1),
+            gas_starvation: Some(GasStarvation { call: 0, gas: 0, random: false }),
+            contract_name: None,
+            function_name: None,
+            signature: None,
+            args: None,
+            raw_args: None,
+            svm_returns: vec![Bytes::new()],
+            random_returns: vec![Bytes::new()],
+        })
+        .unwrap();
+        let mut expected = call.as_object().unwrap().keys().collect::<Vec<_>>();
+        let mut actual = counterexample_defs["call"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
+
         // A failing invariant has a call sequence instead of a counterexample here, so the schema
         // of a failure must not require one.
         let config = SymbolicConfig::default();
