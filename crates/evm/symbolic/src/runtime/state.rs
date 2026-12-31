@@ -2193,6 +2193,10 @@ impl PathState {
             {
                 late = true;
                 (!self.world.has_balance(account)).then_some(account)
+            } else if !persistent
+                && self.world.arbitrary_storage_can_move(cx, representative, account)
+            {
+                Some(account)
             } else if self.world.knows_account(executor, account, representative)
                 || self.persistent_accounts.contains(&account)
             {
@@ -5306,10 +5310,33 @@ impl SymbolicWorld {
             ),
             AccountPart::Storage => {
                 self.may_have_own_part(executor, address, AccountPart::Code)
-                    || self.may_have_arbitrary_storage(address)
-                    || self.storage.iter().any(|write| write.address == address)
+                    || self.holds_storage(address)
             }
         }
+    }
+
+    /// Returns whether all that `representative` holds is arbitrary storage and the run did not use
+    /// the storage of `account` yet, so this one may as well become arbitrary only now.
+    fn arbitrary_storage_can_move(
+        &self,
+        cx: &SymCx,
+        representative: Address,
+        account: Address,
+    ) -> bool {
+        self.arbitrary_storage_accounts.contains_key(&representative)
+            && !self.has_balance(representative)
+            && !self.has_nonce(representative)
+            && !self.has_written_code(representative)
+            && !self.storage.iter().any(|write| [representative, account].contains(&write.address))
+            && !self.state_reads.contains(&account)
+            && !cx.has_storage_reads_of(account)
+    }
+
+    /// Returns whether the run wrote storage of `address` or made it arbitrary.
+    fn holds_storage(&self, address: Address) -> bool {
+        self.arbitrary_storage_accounts.contains_key(&address)
+            || self.arbitrary_storage_copies.contains_key(&address)
+            || self.storage.iter().any(|write| write.address == address)
     }
 
     /// Returns every aliased address word with its representative account.
@@ -7981,7 +8008,7 @@ impl SymbolicWorld {
             cx,
             executor,
             address_expr,
-            |world, address| world.storage.iter().any(|write| write.address == address),
+            Self::holds_storage,
             |world, cx, address| {
                 world.read_storage(cx, executor, address, key.clone(), concrete_key, true)
             },
@@ -8133,6 +8160,8 @@ impl SymbolicWorld {
                     }),
                 )
                 .chain(self.storage.iter().map(|write| &write.address))
+                .chain(self.arbitrary_storage_accounts.keys())
+                .chain(self.arbitrary_storage_copies.keys())
                 .chain(self.storage_snapshots.iter().map(|(address, ..)| address))
                 .copied()
                 .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))

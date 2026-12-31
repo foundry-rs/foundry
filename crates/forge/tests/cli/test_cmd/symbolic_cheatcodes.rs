@@ -6868,6 +6868,50 @@ Ran 7 tests for test/SymbolicLateRead.t.sol:SymbolicLateRead
 "#]]);
 }
 
+// A symbolic address reads storage that became arbitrary after it got state of its own.
+#[forgetest_init]
+fn symbolic_free_address_reads_arbitrary_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArbitraryLateStorage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function enableSymbolicStorage(address) external;
+}
+
+contract SymbolicArbitraryLateStorage is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    address constant LATE = address(0xBEEF);
+
+    // Fails: `who` may be `LATE`, whose storage is arbitrary.
+    function checkArbitraryStorage(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.setArbitraryStorage(LATE);
+        bytes32 value = vm.load(who, 0);
+        assert(who != LATE || value == 0);
+    }
+
+    // Fails: both addresses may be the same.
+    function checkArbitraryStorageThroughOtherAddress(address who, address other) public {
+        vm.assume(uint160(who) > 0xffff);
+        svm.enableSymbolicStorage(who);
+        bytes32 value = vm.load(other, 0);
+        assert(who != other || value == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicArbitraryLateStorage"))).failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicArbitraryLateStorage.t.sol:SymbolicArbitraryLateStorage
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkArbitraryStorage(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000F90827F1C53a10cb7A02335B175320002935, 0x0000F90827F1C53a10cb7A02335B175320002935]] checkArbitraryStorageThroughOtherAddress(address,address) ([METRICS])
+...
+"#]]);
+}
+
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
 #[forgetest_init]
 fn symbolic_vm_call_and_emit_expectations(prj: _, cmd: _) {
