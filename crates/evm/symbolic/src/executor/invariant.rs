@@ -29,42 +29,77 @@ impl SymbolicExecutor {
         let mut call =
             self.prepare_invariant_call(executor, state.clone(), invariant_address, invariant)?;
 
-        let mut checked = Vec::new();
-        while let Some(mut outcome) =
+        let cut_loops = self.cut_loops.len();
+        let mut checks = Vec::new();
+        while let Some(outcome) =
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
-            if outcome.failed() {
-                return Ok(vec![InvariantCheckOutcome { failed: true, state: outcome.state }]);
+            let failed = outcome.failed();
+            let check = InvariantCheckOutcome { failed, state: outcome.state };
+            if failed {
+                return Ok(vec![check]);
             }
+            checks.push(check);
+        }
+        let Some(after_invariant) = after_invariant.filter(|_| !checks.is_empty()) else {
+            return Ok(checks);
+        };
 
-            let Some(after_invariant) = after_invariant else {
-                checked.push(InvariantCheckOutcome { failed: false, state: outcome.state });
-                continue;
-            };
-
-            // Concrete invariant checks do not commit predicate state before invoking
-            // `afterInvariant`. Retain the predicate's path state while restoring the unchanged
-            // post-handler world.
-            let mut after_state = state.clone();
-            after_state.take_noncommitting_check_state(&mut outcome.state);
+        let mut after_checks = Vec::new();
+        for after_state in self.states_after_check(executor, state, checks, cut_loops) {
             let mut after_call = self.prepare_invariant_call(
                 executor,
                 after_state,
                 invariant_address,
                 after_invariant,
             )?;
-            while let Some(after_outcome) =
+            while let Some(outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
-                let failed = after_outcome.failed();
-                let checked_outcome = InvariantCheckOutcome { failed, state: after_outcome.state };
+                let failed = outcome.failed();
+                let check = InvariantCheckOutcome { failed, state: outcome.state };
                 if failed {
-                    return Ok(vec![checked_outcome]);
+                    return Ok(vec![check]);
                 }
-                checked.push(checked_outcome);
+                after_checks.push(check);
             }
         }
-        Ok(checked)
+        Ok(after_checks)
+    }
+
+    /// Returns the states from which a run goes on after a check of `state` whose paths passed with
+    /// the outcomes `checks`. The check started when `cut_loops` loops had been cut.
+    ///
+    /// Concrete invariant checks do not commit what they change, so the run goes on from `state`
+    /// itself. If a path of the check recorded something that the replay needs, it goes on from
+    /// each of these paths instead. They miss the part of `state` in which `symbolic.loop` dropped
+    /// a path of the check, so the run then goes on from `state` as well.
+    pub(super) fn states_after_check(
+        &self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        mut checks: Vec<InvariantCheckOutcome>,
+        cut_loops: usize,
+    ) -> Vec<PathState> {
+        if !checks.iter().any(|check| check.state.check_binds_later_steps(state, executor)) {
+            return vec![state.clone()];
+        }
+        let rest = (self.cut_loops.len() > cut_loops).then(|| {
+            let mut rest = state.clone();
+            // The replay of a sequence whose checks use these values is not supported.
+            for check in &checks {
+                if check.state.svm_returns.len() > rest.svm_returns.len() {
+                    rest.svm_returns.clone_from(&check.state.svm_returns);
+                }
+            }
+            rest
+        });
+        let bound = checks.iter_mut().map(|check| {
+            let mut next = state.clone();
+            next.take_noncommitting_check_state(&mut check.state);
+            next
+        });
+        bound.chain(rest).collect()
     }
 
     fn prepare_invariant_call(

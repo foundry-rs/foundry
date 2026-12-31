@@ -2099,6 +2099,7 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
         } else {
             return Ok(InvariantStepAction::Continue { continued: false, next_states: Vec::new() });
         };
+        let cut_loops = exec.cut_loops.len();
         let checks = exec.execute_invariant_check(
             self.executor,
             state,
@@ -2109,24 +2110,21 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
         )?;
         let continued = !checks.is_empty();
         self.unchecked |= !continued;
-        let mut next = Vec::with_capacity(if carry_state { checks.len() } else { 0 });
-        for mut outcome in checks {
-            if outcome.failed {
-                self.counterexample = Some(exec.invariant_counterexample(
-                    SymbolicInvariantCounterexampleKind::Predicate,
-                    steps,
-                    &outcome.state,
-                    *completed_paths,
-                )?);
-                return Ok(InvariantStepAction::Stop);
-            }
-            if carry_state {
-                let mut carried = state.clone();
-                carried.take_noncommitting_check_state(&mut outcome.state);
-                next.push(carried);
-            }
+        if let Some(failed) = checks.iter().find(|check| check.failed) {
+            self.counterexample = Some(exec.invariant_counterexample(
+                SymbolicInvariantCounterexampleKind::Predicate,
+                steps,
+                &failed.state,
+                *completed_paths,
+            )?);
+            return Ok(InvariantStepAction::Stop);
         }
-        Ok(InvariantStepAction::Continue { continued, next_states: next })
+        let next_states = if carry_state {
+            exec.states_after_check(self.executor, state, checks, cut_loops)
+        } else {
+            Vec::new()
+        };
+        Ok(InvariantStepAction::Continue { continued, next_states })
     }
 
     fn on_handler_failure(
@@ -2732,15 +2730,9 @@ fn evaluate_predicate_batch(
                 // predicate branch constraints to later handler depths. Re-run just this
                 // predicate standalone instead of folding branch-specific metadata across paths.
                 if item.carry_state
-                    && checks.iter().any(|o| {
-                        o.state.svm_returns.len() > pred_state.svm_returns.len()
-                            || o.state.random_returns.len() > pred_state.random_returns.len()
-                            || o.state.witness_preferences.len()
-                                > pred_state.witness_preferences.len()
-                            || o.state
-                                .world
-                                .check_metadata_changed_from(&pred_state.world, executor_view)
-                    })
+                    && checks
+                        .iter()
+                        .any(|o| o.state.check_binds_later_steps(&pred_state, executor_view))
                 {
                     pred.fallback_standalone = true;
                     break;

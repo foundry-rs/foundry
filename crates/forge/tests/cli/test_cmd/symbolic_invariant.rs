@@ -5075,6 +5075,115 @@ contract SymbolicInvariantLoopBound is Test {
     );
 }
 
+// A check does not change the state that the run goes on from, so the paths of the check that
+// `symbolic.loop` drops do not hide this state from later handler calls and `afterInvariant`. The
+// run is incomplete if the later calls depend on what the paths of the check recorded.
+#[forgetest_init]
+fn symbolic_invariant_continues_after_cut_check_loop(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+        config.symbolic.loop_bound = Some(3);
+    });
+
+    prj.add_test(
+        "SymbolicInvariantCutCheckLoop.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract CountHandler {
+    uint256 public count;
+    bool public tripped;
+
+    function set(uint256 count_) external {
+        count = count_;
+    }
+
+    function trip() external {
+        if (count == 10) tripped = true;
+    }
+}
+
+abstract contract CutCheckLoop is Test {
+    CountHandler handler;
+
+    function setUp() public {
+        handler = new CountHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function visitAll() internal view returns (uint256 sum) {
+        for (uint256 i; i < handler.count(); ++i) sum += i;
+    }
+}
+
+contract SymbolicInvariantLaterCall is CutCheckLoop {
+    function invariant_laterCall() public view {
+        visitAll();
+        assertFalse(handler.tripped());
+    }
+}
+
+contract SymbolicInvariantAfterInvariant is CutCheckLoop {
+    function invariant_afterInvariant() public view {
+        visitAll();
+    }
+
+    function afterInvariant() public view {
+        assertTrue(handler.count() != 10);
+    }
+}
+
+// The replay needs what the first check records, so it does not share the handler states of the
+// second one.
+contract SymbolicInvariantRecordedCheck is CutCheckLoop {
+    function invariant_recordedCheck() public {
+        vm.randomUint();
+        visitAll();
+        assertFalse(handler.tripped());
+    }
+
+    function invariant_recordedCheckSibling() public pure {}
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_laterCall"))).failure().stdout_eq(
+        str![[r#"
+...
+[FAIL: assertion failed]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+		[SENDER] [SENDER] calldata=trip() [ARGS]
+ invariant_laterCall() ([METRICS])
+...
+"#]],
+    );
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("invariant_afterInvariant")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: assertion failed]
+	[Sequence] (original: 2, shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+ invariant_afterInvariant() ([METRICS])
+...
+"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("invariant_recordedCheck")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: assertion failed]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+		[SENDER] [SENDER] calldata=trip() [ARGS]
+ invariant_recordedCheck() ([METRICS])
+[PASS] invariant_recordedCheckSibling() ([METRICS])
+...
+"#]]);
+}
+
 // Verifies that compatible boolean symbolic invariants in a contract share one bounded handler
 // exploration across depths (1x handler solver queries instead of Nx) while keeping per-predicate
 // verdicts isolated (passing, incomplete `vm.assume`, and depth-2 counterexample replay).

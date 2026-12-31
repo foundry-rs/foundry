@@ -812,6 +812,10 @@ reports incomplete instead of restricting the property to the accepted states.
 Assumptions in target handler calls continue to discard inputs normally, while a
 `vm.skip(true)` there reverts the call, as in Forge's invariant campaign.
 
+Forge drops what a check of the invariant changes, so later handler calls and
+`afterInvariant` start from the state that was checked, also where
+`symbolic.loop` dropped paths of the check.
+
 A run is incomplete instead of passing when assumptions or `symbolic.loop` drop
 every path of the first handler call, or every path of a check on a reached
 state. It is also incomplete when they drop every path of all handler calls after

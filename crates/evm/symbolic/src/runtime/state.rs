@@ -1387,6 +1387,15 @@ impl PathState {
         self.world.merge_check_metadata_from(&check.world);
     }
 
+    /// Returns whether this path of a check that started from `base` recorded something that the
+    /// replay needs. The steps after the check then have to keep it, with the path's constraints.
+    pub(crate) fn check_binds_later_steps(&self, base: &Self, executor: &ExecutorView<'_>) -> bool {
+        self.svm_returns.len() > base.svm_returns.len()
+            || self.random_returns.len() > base.random_returns.len()
+            || self.witness_preferences.len() > base.witness_preferences.len()
+            || self.world.check_metadata_changed_from(&base.world, executor)
+    }
+
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
         self.constraints = std::mem::take(&mut child.constraints);
         self.witness = child.witness.take();
