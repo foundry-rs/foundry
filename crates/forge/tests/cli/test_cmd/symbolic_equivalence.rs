@@ -753,7 +753,7 @@ Not equivalent: the contracts differ on calldata 0x
   sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
   code-a: returned no data
   code-b: returned no data
-  storage slot 0x0 of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: code-a 0x4, code-b 0xb
+  storage slot 0x0 of 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f: code-a 0x4, code-b 0xb
 Explored [..]
 
 "#]]);
@@ -1060,7 +1060,7 @@ Not equivalent: the contracts differ on calldata 0x
   code-a: returned no data
   code-b: returned no data
   storage slot 0x0: code-a 0x0, code-b 0x2a
-  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xac200f16708c3b5c9c2ebffbb1bc40de8df337d6389e49f6425292e9ae777d7e
+  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 1 code 0xac200f16708c3b5c9c2ebffbb1bc40de8df337d6389e49f6425292e9ae777d7e
 Explored [..]
 
 "#]],
@@ -1073,7 +1073,7 @@ Not equivalent: the contracts differ on calldata 0x
   sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
   code-a: returned no data
   code-b: returned no data
-  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a
+  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 1 code 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a
 Explored [..]
 
 "#
@@ -1129,12 +1129,12 @@ Not equivalent: the contracts differ on calldata 0x
   code-a: returned no data
   code-b: returned no data
   code-a logs:
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496] data 0x0000000000000000000000000000000000000000000000000000000000000001
     0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
   code-b logs:
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
 Explored [..]
 
 "#]]);
@@ -2863,7 +2863,7 @@ fn equivalence_lets_creations_collide_with_existing_accounts(cmd: _) {
     equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x
   sender [..], value 0, block 0, timestamp 0
-  pre-state [..] of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: [..]
+  pre-state [..] of 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f: [..]
   code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
   code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
 Explored [..]
@@ -2911,7 +2911,7 @@ Explored [..]
 
     // A failed creation uses up the nonce, so after `require(extcodehash(next) == 0)`, the second
     // of two always succeeds.
-    let next = "735615deb798bb3e4dfa0139dfa1b3d433cc23b72f";
+    let next = "732e234dae75c793f67a35089c9d99245e1c58470b";
     let creates = format!("{next}3f15601d575f5ffd5b{create}50{create}");
     let [code_a, code_b] = failed(&creates, "5f");
     assert_equivalent(&mut cmd, &code_a, &code_b, &args);
@@ -6184,4 +6184,15 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
     let send = |gas: &str| format!("0x5f5f5f5f3433{gas}f15f5260205ff3");
     let args = ["--promise-no-reent"];
     assert_equivalent(&mut cmd, &send("6108fc"), &send("61012c6107d001"), &args);
+}
+
+// The nonce of a contract starts at one, so its first creation is not the one for nonce zero.
+#[forgetest]
+fn equivalence_starts_with_contract_nonce(cmd: _) {
+    // `return create(0, 0, 0)` against the address for `nonce`, or zero if the creation fails.
+    let created = "0x5f5f5ff05f5260205ff3";
+    let predicted = |address: &str| format!("0x73{address}5f5f5ff01515025f5260205ff3");
+
+    let nonce_one = predicted("5615deb798bb3e4dfa0139dfa1b3d433cc23b72f");
+    assert_equivalent(&mut cmd, created, &nonce_one, &[]);
 }

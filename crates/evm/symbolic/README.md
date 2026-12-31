@@ -986,7 +986,8 @@ The model matches hevm's:
   unknown accounts rather than intercepted, and top-frame reverts carrying
   Foundry's `assume`/`skip` magic bytes are compared as ordinary reverts. The
   contracts run at one fixed address, so an address read from calldata can be
-  their own, where each sees its own code.
+  their own, where each sees its own code. Their nonce starts at 1, as after a
+  deployment since Spurious Dragon, and at 0 before.
 - The slot number, which `SLOTNUM` reads from Amsterdam on, is symbolic too.
 - Each code reads its own unconstrained `GAS`.
 - `BLOCKHASH` reads an unknown hash for each of the 256 most recent complete

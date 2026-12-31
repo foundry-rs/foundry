@@ -166,6 +166,10 @@ impl EquivalenceArgs {
         // replay treats that address as an ordinary external account.
         executor.set_code(CHEATCODE_ADDRESS, Bytecode::default())?;
         executor.set_code(TEST_CONTRACT_ADDRESS, Bytecode::new_raw(code_a.clone()))?;
+        // The nonce of a contract starts at one since EIP-161.
+        if executor.spec_id() >= SpecId::SPURIOUS_DRAGON {
+            executor.set_account_nonce(TEST_CONTRACT_ADDRESS, 1)?;
+        }
 
         let result = SymbolicExecutor::new(symbolic).run_equivalence(SymbolicEquivalenceInput {
             executor: ExecutorView::new(&executor),
