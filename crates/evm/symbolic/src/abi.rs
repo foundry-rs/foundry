@@ -46,20 +46,32 @@ impl SymbolicCalldata {
 
     /// Builds `len` bytes of unconstrained raw calldata that is not tied to any ABI.
     pub(super) fn raw(cx: &mut SymCx, len: usize, prefix: &str) -> Self {
-        let words = (0..len.div_ceil(32))
-            .map(|idx| {
-                let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_{idx}"));
-                SymBytes::word(cx, word)
-            })
-            .collect::<Vec<_>>();
-        let bytes = SymBytes::concat(cx, words).slice_concrete(cx, 0, len);
+        let bytes = Self::raw_bytes(cx, len, prefix, len % 32 == 4);
         Self::unstructured(bytes, Vec::new(), None)
+    }
+
+    /// Builds `len` unconstrained bytes from one symbol per word, so that loading a word gives its
+    /// symbol. The words start after the four bytes of a selector if there is a `selector`.
+    fn raw_bytes(cx: &mut SymCx, len: usize, prefix: &str, selector: bool) -> SymBytes {
+        let mut parts = Vec::new();
+        let words_len = if selector {
+            let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_selector"));
+            parts.push(SymBytes::word(cx, word).slice_concrete(cx, 28, 4));
+            len.saturating_sub(4)
+        } else {
+            len
+        };
+        parts.extend((0..words_len.div_ceil(32)).map(|idx| {
+            let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_{idx}"));
+            SymBytes::word(cx, word)
+        }));
+        SymBytes::concat(cx, parts).slice_concrete(cx, 0, len)
     }
 
     /// Builds unconstrained raw calldata of a symbolic length of at most `max` bytes, whose
     /// bytes past its end read as zero.
     pub(super) fn symbolic_size(cx: &mut SymCx, max: usize, prefix: &str) -> Self {
-        let Self { bytes, .. } = Self::raw(cx, max, prefix);
+        let bytes = Self::raw_bytes(cx, max, prefix, true);
         let size = SymExpr::var(cx, &format!("{prefix}_size"));
         let fits = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &size, U256::from(max));
         let bytes = SymBytes::sized(cx, bytes, size.clone(), max);

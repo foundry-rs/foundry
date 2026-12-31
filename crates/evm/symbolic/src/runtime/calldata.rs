@@ -37,6 +37,11 @@ impl SymCalldata {
         offset.select_value(cx, offsets, |cx, offset| self.bytes.word_at(cx, offset))
     }
 
+    /// Loads the word at `offset`, which the symbolic size of this calldata covers on the path.
+    pub(crate) fn load_covered_word(&self, cx: &mut SymCx, offset: usize) -> SymExpr {
+        self.bytes.without_size().word_at(cx, offset)
+    }
+
     pub(crate) fn read_bytes_offset(
         &self,
         cx: &mut SymCx,

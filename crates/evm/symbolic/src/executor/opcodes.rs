@@ -854,7 +854,11 @@ impl SymbolicExecutor {
             }
             opcode::CALLDATALOAD => {
                 let offset = state.stack.pop()?;
-                let value = state.calldata.load_word(&mut self.cx, offset);
+                let covered = self.covered_calldata_offset(state, &offset);
+                let value = match covered {
+                    Some(offset) => state.calldata.load_covered_word(&mut self.cx, offset),
+                    None => state.calldata.load_word(&mut self.cx, offset),
+                };
                 state.stack.push(value)?;
             }
             opcode::CALLDATASIZE => {
@@ -2063,6 +2067,18 @@ impl SymbolicExecutor {
         let len = len(cx);
         let past_end = SymBoolExpr::cmp(cx, SymCmpOp::Uge, offset.clone(), len);
         state.constrained_bool(cx, &past_end) == Some(true)
+    }
+
+    /// Returns the constant `offset` of a word that calldata of a symbolic size covers on this
+    /// path, as solc checks before it loads an argument.
+    fn covered_calldata_offset(&mut self, state: &PathState, offset: &SymExpr) -> Option<usize> {
+        let size = state.calldata.size_word();
+        if size.as_const().is_some() {
+            return None;
+        }
+        let offset = usize::try_from(offset.as_const()?).ok()?;
+        let end = offset.checked_add(32).filter(|end| *end <= state.calldata.max_len())?;
+        self.proves_expr_at_least(state, &size, end).unwrap_or(false).then_some(offset)
     }
 
     /// Bounds the symbolic `size` of a copy from `offset` of a source of at most `max_len` bytes

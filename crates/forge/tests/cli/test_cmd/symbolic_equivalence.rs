@@ -6151,6 +6151,48 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
 }
 
+// An argument follows the four bytes of the selector, so loading it gives one symbol. Put together
+// from two symbols, it kept the overflow check of a product from being decided.
+#[forgetest]
+fn equivalence_decides_checked_products_of_arguments(prj: _, cmd: _) {
+    prj.add_source(
+        "Products.sol",
+        r#"
+contract Product {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+}
+
+contract SwappedProduct {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return b * a;
+    }
+}
+
+contract SkippedProduct {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return a == 77 ? 0 : a * b;
+    }
+}
+"#,
+    );
+    let contracts = ["Product", "SwappedProduct", "SkippedProduct"];
+    let [product, swapped, skipped] = deployed_bytecodes(&mut cmd, contracts);
+    for args in [&["--timeout", "10"][..], &["--timeout", "10", "--calldata-lengths", "68"]] {
+        assert_equivalent(&mut cmd, &product, &swapped, args);
+        not_equivalent(&mut cmd, &product, &skipped, args);
+    }
+
+    // `f(calldataload(0), calldataload(32))` without a selector.
+    assert_equivalent(
+        &mut cmd,
+        "0x5f3560203590818102918183041490151715601b575f5260205ff35b5f80fd",
+        "0x6020355f35808202918183041490151715601c5760405260206040f35b5f80fd",
+        &["--timeout", "10", "--calldata-lengths", "64"],
+    );
+}
+
 // Each code stores a length at `0x80` and writes to the free memory pointer behind its data. The
 // ranges of the length and of the rounded pointer show that the write keeps the length, so the
 // check needs no answer from the solver.
