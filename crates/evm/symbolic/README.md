@@ -960,6 +960,11 @@ forge equivalence --code-a "$(forge inspect A deployedBytecode)" \
 forge equivalence --code-a-file a.hex --code-b-file b.hex --sig "transfer(address,uint256)"
 ```
 
+`deployedBytecode` has zero in the place of every immutable, so these commands
+compare the contracts for that one deployment. To compare them with other
+immutables, pass code that has their values, such as `cast code` prints for a
+deployed contract.
+
 Empty code, which `forge inspect` prints for an interface or an abstract contract,
 is rejected, and so is code that starts with `0xef01`, the prefix of an EIP-7702
 delegation designator.
@@ -979,10 +984,11 @@ The model matches hevm's:
   coinbase, the gas price, the balances of all accounts, and the code sizes and
   code hashes of accounts without known code are symbolic. Every account starts
   below 2^128 wei, so a larger `--value` is rejected, and one that a code creates
-  may already hold ether, since anyone can pay an address in advance. Unknown
-  external account code sizes are bounded by the active fork's contract-size
-  limit from Spurious Dragon onward (unbounded before Spurious Dragon). The sender
-  and origin exclude the
+  may already hold ether, since anyone can pay an address in advance. The block
+  number, timestamp, gas limit, base fee and chain ID are below 2^64, and the gas
+  price is below 2^128. Unknown external account code sizes are bounded by the
+  active fork's contract-size limit from Spurious Dragon onward (unbounded before
+  Spurious Dragon). The sender and origin exclude the
   contracts' own account and precompiles: those of the hardfork and the
   configured network, and `0x100`, which is `P256VERIFY` on BSC before Osaka, as
   the chain ID is symbolic. `tx.origin` also excludes accounts with invalid
@@ -1040,9 +1046,10 @@ equivalent. Addresses that may be equal, such as two arguments, share one
 balance where they are. Running out of memory gas is modeled, so a code that
 runs out of gas where the other doesn't is not equivalent;
 `--ignore-out-of-gas` leaves those inputs out, which compares the codes modulo
-gas as hevm and the Solidity optimizer do. The check admits more memory than
-the gas of the replay below can pay for, so with the flag a counterexample that
-runs out of gas there reports incomplete.
+gas as hevm and the Solidity optimizer do. It also leaves out inputs on which
+only a call or creation inside a code runs out of memory gas. The check admits
+more memory than the gas of the replay below can pay for, so with the flag a
+counterexample that runs out of gas there reports incomplete.
 
 With that flag, inputs on which an opcode halts for another reason before memory
 expands, such as a `RETURNDATACOPY` beyond the return data or a `CALL` that

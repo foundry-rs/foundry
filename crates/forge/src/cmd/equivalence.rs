@@ -32,6 +32,8 @@ use std::{
 #[derive(Clone, Debug, Parser)]
 pub struct EquivalenceArgs {
     /// Runtime bytecode of the first contract, as hex.
+    ///
+    /// The `deployedBytecode` of `forge inspect` has zero in the place of every immutable.
     #[arg(long, value_name = "HEX", required_unless_present = "code_a_file")]
     pub code_a: Option<String>,
 
