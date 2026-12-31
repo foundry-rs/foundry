@@ -2,7 +2,8 @@ use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract,
     symbolic_contract_json,
 };
-use alloy_primitives::{Address, bytes};
+use alloy_chains::NamedChain;
+use alloy_primitives::{Address, U256, bytes};
 use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 use serde_json::Value;
@@ -1153,6 +1154,121 @@ Ran 2 tests for test/SymbolicForkRoll.t.sol:SymbolicFailedForkRoll
 [PASS] checkPersists() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkPersistsNot() ([METRICS])
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Forge answers ArbSys itself on Arbitrum chains, on a fork with the number of its L2 block.
+#[forgetest_init]
+async fn symbolic_arb_sys_answers_block_number(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArbSys.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface ArbSys {
+    function arbBlockNumber() external view returns (uint256);
+}
+
+contract Seven {
+    function arbBlockNumber() external pure returns (uint256) {
+        return 7;
+    }
+}
+
+contract SymbolicArbSys is Test {
+    address constant ARB_SYS = address(100);
+
+    function answer(bytes memory data) internal view returns (uint256) {
+        (bool success, bytes memory result) = ARB_SYS.staticcall(data);
+        return success && result.length == 32 ? abi.decode(result, (uint256)) : 0;
+    }
+
+    function blockNumber() internal view returns (uint256) {
+        return answer(abi.encodeCall(ArbSys.arbBlockNumber, ()));
+    }
+
+    function checkNoAnswer(uint64 number) public {
+        vm.roll(number);
+        assert(blockNumber() == 0);
+    }
+
+    function checkAnswerIsBlockNumber(uint64 number) public {
+        vm.roll(number);
+        assert(blockNumber() == number);
+    }
+
+    function checkOtherChain(uint64 number) public {
+        vm.roll(number);
+        vm.chainId(1);
+        assert(blockNumber() == 0);
+    }
+
+    function checkMock(uint64 number) public {
+        vm.roll(number);
+        vm.mockCall(ARB_SYS, abi.encodeCall(ArbSys.arbBlockNumber, ()), abi.encode(7));
+        assert(blockNumber() == 7);
+    }
+
+    function checkDelegation(uint64 number) public {
+        vm.roll(number);
+        vm.etch(ARB_SYS, abi.encodePacked(hex"ef0100", address(new Seven())));
+        assert(blockNumber() == 7);
+    }
+
+    function checkAnyFunction(bytes4 selector) public view {
+        assert(answer(abi.encodePacked(selector)) == 0);
+    }
+
+    function checkCallerKeepsNonceAndEther(uint256 value) public {
+        vm.deal(address(this), 1);
+        uint64 nonce = vm.getNonce(address(this));
+        (bool success,) = ARB_SYS.call{value: value}(abi.encodeCall(ArbSys.arbBlockNumber, ()));
+        assert(success);
+        assert(vm.getNonce(address(this)) == nonce);
+        assert(address(this).balance == 1);
+    }
+}
+"#,
+    );
+
+    // Without a fork, the block number of the test counts.
+    let arbitrum = NamedChain::Arbitrum as u64;
+    let chain_id = arbitrum.to_string();
+    let args = ["--chain-id", &chain_id, "--block-number", "5"];
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicArbSys")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicArbSys.t.sol:SymbolicArbSys
+[PASS] checkAnswerIsBlockNumber(uint64) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkAnyFunction(bytes4) ([METRICS])
+[PASS] checkCallerKeepsNonceAndEther(uint256) ([METRICS])
+[PASS] checkDelegation(uint64) ([METRICS])
+[PASS] checkMock(uint64) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoAnswer(uint64) ([METRICS])
+[PASS] checkOtherChain(uint64) ([METRICS])
+Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // The contract on the chain has one invalid opcode as code.
+    let (api, handle) = spawn(NodeConfig::test().with_chain_id(Some(arbitrum))).await;
+    api.anvil_set_code(Address::with_last_byte(100), bytes!("fe")).await.unwrap();
+    api.anvil_mine(Some(U256::from(3)), None).await.unwrap();
+    let endpoint = handle.http_endpoint();
+    cmd.forge_fuse().args(symbolic_contract("SymbolicArbSys")).args(["--fork-url", &endpoint]);
+    assert_symbolic_witness(&mut cmd).failure().stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicArbSys.t.sol:SymbolicArbSys
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAnswerIsBlockNumber(uint64) (block: 3) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkAnyFunction(bytes4) (block: 3) ([METRICS])
+[PASS] checkCallerKeepsNonceAndEther(uint256) ([METRICS])
+[PASS] checkDelegation(uint64) ([METRICS])
+[PASS] checkMock(uint64) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoAnswer(uint64) (block: 3) ([METRICS])
+[PASS] checkOtherChain(uint64) ([METRICS])
+Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

@@ -131,6 +131,8 @@ pub struct ExecutorView<'a> {
     /// Whether calls to EIP-7702 delegated accounts run the delegate's code.
     pub(crate) eip7702_delegations: bool,
     pub(crate) active_fork_id: Option<U256>,
+    /// The block of the active fork, which ArbSys returns there.
+    pub(crate) fork_block_number: Option<u64>,
     /// Addresses cached by the active context, including committed-session reads.
     pub(crate) account_addresses: Vec<Address>,
     pub(crate) block: ExecutorBlock,
@@ -263,6 +265,7 @@ impl<'a> ExecutorView<'a> {
             },
             eip7702_delegations: evm_env.version.feature(EvmFeatures::EIP7702),
             active_fork_id: backend.active_fork_id(),
+            fork_block_number: backend.active_fork_block_number(),
             account_addresses,
             block: ExecutorBlock {
                 coinbase: block.beneficiary,

@@ -6894,6 +6894,7 @@ dependencies = [
  "foundry-compilers",
  "foundry-config",
  "foundry-evm",
+ "foundry-evm-networks",
  "hashbrown 0.17.1",
  "inturn",
  "rustix",

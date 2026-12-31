@@ -2,6 +2,9 @@ use super::{cheatcodes::MAX_FREE_ADDRESS_ALIAS_CANDIDATES, *};
 use alloy_sol_types::{SolType, sol_data};
 use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall};
 use foundry_common::ErrorExt;
+use foundry_evm_networks::arbitrum::{
+    ARB_BLOCK_NUMBER_SELECTOR, ARB_SYS_ADDRESS, is_arbitrum_chain,
+};
 use std::collections::BTreeSet;
 
 impl SymbolicExecutor {
@@ -1757,6 +1760,52 @@ impl SymbolicExecutor {
         } else {
             to
         };
+        // Forge itself answers `ArbSys.arbBlockNumber()` on Arbitrum chains, even if a test puts
+        // code there, unless that code delegates to another account. It neither isolates such a
+        // call nor moves its value.
+        let chain_id = state.block.chain_id.as_const();
+        if self.equivalence.is_none()
+            && transfer_to == ARB_SYS_ADDRESS
+            && code_address == ARB_SYS_ADDRESS
+            && chain_id.is_none_or(|chain_id| is_arbitrum_chain(chain_id.saturating_to()))
+            && (function_mock.is_some()
+                || self.call_code_account(executor, state, to)? == ARB_SYS_ADDRESS)
+            && !self.has_call_mock(state, code_address, &value, &calldata)?
+        {
+            let selector = SymBytes::concrete(&mut self.cx, ARB_BLOCK_NUMBER_SELECTOR.to_vec());
+            if let Some(answered) = calldata.prefix_condition(&mut self.cx, &selector) {
+                if chain_id.is_none() || answered.as_const() != Some(true) {
+                    self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+                    return Ok(StepOutcome::AssumeRejected);
+                }
+                // On a fork, `NUMBER` reads the L1 block instead. Forge answers with 64 bits.
+                let max = SymExpr::constant(&mut self.cx, U256::from(u64::MAX));
+                let number = match executor.fork_block_number {
+                    Some(number) => SymExpr::constant(&mut self.cx, U256::from(number)),
+                    None => {
+                        let number = state.block.number.clone();
+                        let fits = SymBoolExpr::cmp(
+                            &mut self.cx,
+                            SymCmpOp::Ule,
+                            number.clone(),
+                            max.clone(),
+                        );
+                        SymExpr::ite(&mut self.cx, fits, number, max)
+                    }
+                };
+                let return_data = SymReturnData::from_words(&mut self.cx, vec![number]);
+                return self.finish_codeless_call(
+                    executor,
+                    state,
+                    kind,
+                    CallStatus::Success,
+                    return_data,
+                    transfer_to,
+                    out_offset,
+                    &out_size,
+                );
+            }
+        }
         if matches!(kind, CallKind::Call | CallKind::CallCode) {
             if isolated && !self.has_call_mock(state, code_address, &value, &calldata)? {
                 state.world.increment_nonce(executor, call_caller)?;
