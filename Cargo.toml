@@ -532,7 +532,6 @@ parking_lot = "0.12"
 proptest = "~1.11.0"
 rand = "0.9"
 rand_08 = { package = "rand", version = "0.8" }
-ratatui = { version = "0.30", default-features = false }
 rayon = "1"
 regex = { version = "1", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
