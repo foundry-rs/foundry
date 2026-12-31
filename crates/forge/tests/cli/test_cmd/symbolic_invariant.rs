@@ -5290,7 +5290,7 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
     .stderr_eq(str![[r#"
-Warning: invariant_atMostTwoCalls() is not proven: symbolic invariant counterexample did not replay
+Warning: invariant_atMostTwoCalls() is not proven: symbolic invariant counterexample did not replay: it needs a nonzero value in storage that was never written, which `symbolic.storage_layout = "zero_init"` reads as zero
 Warning: Counterexample artifact: [..]
 Warning: Counterexample artifact: [..]
 

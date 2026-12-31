@@ -390,13 +390,15 @@ impl SymbolicExecutor {
     ) -> Result<Option<SymbolicInvariantRunResult>, SymbolicError> {
         let model = self.witness_model(state, true)?;
         let (sequence, storage) = self.materialize_sequence(steps, state, &model)?;
+        let needs_unwritten_storage = self.model_needs_unwritten_storage(state, &model);
         let counterexample = SymbolicInvariantRunResult::Counterexample {
             kind,
             sequence,
             storage,
+            needs_unwritten_storage,
             stats: self.stats_with_paths(completed_paths),
         };
-        if self.model_needs_unwritten_storage(state, &model) {
+        if needs_unwritten_storage {
             self.unwritten_storage_sequence.get_or_insert(counterexample);
             return Ok(None);
         }

@@ -2129,7 +2129,7 @@ contract SymbolicSLoadUnwrittenMapping {
 Failing tests:
 Encountered 3 failing tests in test/SymbolicSLoadUnwrittenMapping.t.sol:SymbolicSLoadUnwrittenMapping
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: rejected by `vm.assume`] checkAssumedAdminIsUnreachable(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkNoUserIsAdmin(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: it needs a nonzero value in storage that was never written, which `symbolic.storage_layout = "zero_init"` reads as zero] checkNoUserIsAdmin(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetUpHolderKeepsBalance(address,uint256) ([METRICS])
 
 Encountered a total of 3 failing tests, 1 tests succeeded
@@ -4650,7 +4650,7 @@ Ran 8 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRealFailureBesideUnwritten(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: it needs a nonzero value in storage that was never written, which `symbolic.storage_layout = "zero_init"` reads as zero] checkValueIsNotSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
 ...

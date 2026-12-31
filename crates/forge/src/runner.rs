@@ -2941,6 +2941,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             memory_halt_pc,
             mut storage,
             test_frame_failure,
+            needs_unwritten_storage,
             stats,
             ..
         } = counterexample
@@ -3077,6 +3078,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 "symbolic counterexample did not replay: ran out of gas"
             } else if pruned_revert {
                 "symbolic counterexample did not replay: reverted outside the modeled failure"
+            } else if needs_unwritten_storage {
+                "symbolic counterexample did not replay: it needs a nonzero value in storage that \
+                 was never written, which `symbolic.storage_layout = \"zero_init\"` reads as zero"
             } else {
                 "symbolic counterexample did not replay"
             }
@@ -5173,6 +5177,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     kind,
                     sequence,
                     storage,
+                    needs_unwritten_storage,
                     stats,
                 } => 'counterexample: {
                     let is_handler = matches!(kind, SymbolicInvariantCounterexampleKind::Handler);
@@ -5193,7 +5198,13 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     };
                     let replayed = self
                         .symbolic_sequence_failure(check, &symbolic_calls)
-                        .ok_or("symbolic invariant counterexample did not replay")
+                        .ok_or(if needs_unwritten_storage {
+                            "symbolic invariant counterexample did not replay: it needs a nonzero \
+                             value in storage that was never written, which \
+                             `symbolic.storage_layout = \"zero_init\"` reads as zero"
+                        } else {
+                            "symbolic invariant counterexample did not replay"
+                        })
                         .and_then(|failure| {
                             let handler_site = match failure.failure_site {
                                 Some(CheckSequenceFailureSite::SequenceCall {

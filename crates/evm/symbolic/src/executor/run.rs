@@ -955,6 +955,7 @@ impl SymbolicExecutor {
                                         | opcode::CREATE2
                                 )
                             ) && !state.expectation_failed(),
+                            needs_unwritten_storage,
                             stats: self.stats_with_paths(*completed_paths + 1),
                             fallback: None,
                         };

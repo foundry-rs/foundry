@@ -231,10 +231,13 @@ pub enum SymbolicRunResult {
         /// path with no failed `vm.expectEmit` pending, so a replay that reverts must revert with
         /// data that [`is_symbolic_failure_revert`] recognizes.
         test_frame_failure: bool,
+        /// Whether the model gives a nonzero value to storage that nothing wrote in this run,
+        /// which replay usually reads as zero. Unset if the run may have missed a write to it.
+        needs_unwritten_storage: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
-        /// An earlier counterexample whose model needs nonzero unwritten storage, which replay
-        /// usually reads as zero, for callers to replay when this one does not replay.
+        /// An earlier counterexample that needs unwritten storage, for callers to replay when this
+        /// one does not replay.
         fallback: Option<Box<Self>>,
     },
     /// Execution was intentionally stopped because V1 semantics were insufficient.
@@ -449,6 +452,9 @@ pub enum SymbolicInvariantRunResult {
         sequence: Vec<SymbolicInvariantStep>,
         /// Concrete setup-storage values needed for replay.
         storage: Vec<SymbolicStorageAssignment>,
+        /// Whether the model gives a nonzero value to storage that nothing wrote in this run,
+        /// which replay usually reads as zero. Unset if the run may have missed a write to it.
+        needs_unwritten_storage: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
     },
@@ -470,8 +476,10 @@ impl SymbolicInvariantRunResult {
         match (self, candidate) {
             (
                 Self::Safe(stats) | Self::Incomplete { stats, .. },
-                Some(Self::Counterexample { kind, sequence, storage, .. }),
-            ) => Self::Counterexample { kind, sequence, storage, stats },
+                Some(Self::Counterexample {
+                    kind, sequence, storage, needs_unwritten_storage, ..
+                }),
+            ) => Self::Counterexample { kind, sequence, storage, needs_unwritten_storage, stats },
             (result, _) => result,
         }
     }
