@@ -5383,6 +5383,11 @@ impl SymbolicWorld {
             let other = if opaque(expr) {
                 Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
             } else if word.as_ref().is_some_and(opaque) {
+                // The creation forked on whether the word of an account that the run did not
+                // create names a concrete address.
+                if expr.as_const().is_some() && !self.created_accounts.contains(&account) {
+                    continue;
+                }
                 Some(expr.as_const())
             } else {
                 None
