@@ -2445,7 +2445,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
     ) -> SymbolicRunInput<'f> {
         SymbolicRunInput {
             executor: ExecutorView::new(self.executor.as_ref())
-                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.fuzz_literals)
+                .with_project(
+                    &self.cr.mcr.known_contracts,
+                    &self.cr.mcr.fuzz_literals,
+                    &self.cr.mcr.source_constants,
+                )
                 .with_legacy_failed_target(
                     self.executor.legacy_assertions().then_some(self.address),
                 ),
@@ -3812,8 +3816,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             .collect::<Vec<_>>();
         let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
         let result = symbolic.search_invariant_candidates(SymbolicInvariantCandidateInput {
-            executor: ExecutorView::new(prefix_executor)
-                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
+            executor: ExecutorView::new(prefix_executor).with_project(
+                &self.cr.mcr.known_contracts,
+                &self.cr.mcr.invariant_literals,
+                &self.cr.mcr.source_constants,
+            ),
             invariant_address: invariant_contract.address,
             invariants: &invariants,
             after_invariant,
@@ -4055,8 +4062,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
             let target = frontier.target();
             let search = symbolic.search_branch_target(SymbolicRunInput {
-                executor: ExecutorView::new(&prefix_executor)
-                    .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
+                executor: ExecutorView::new(&prefix_executor).with_project(
+                    &self.cr.mcr.known_contracts,
+                    &self.cr.mcr.invariant_literals,
+                    &self.cr.mcr.source_constants,
+                ),
                 target: call.call_details.target,
                 sender: call.sender,
                 function,
@@ -4517,8 +4527,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
             let executor = &evm.executor;
             let make_executor = || {
-                ExecutorView::new(executor)
-                    .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals)
+                ExecutorView::new(executor).with_project(
+                    &self.cr.mcr.known_contracts,
+                    &self.cr.mcr.invariant_literals,
+                    &self.cr.mcr.source_constants,
+                )
             };
             let should_stop = || self.cr.tcfg.early_exit.should_stop();
             let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
@@ -5119,6 +5132,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         executor: ExecutorView::new(&evm.executor).with_project(
                             &self.cr.mcr.known_contracts,
                             &self.cr.mcr.invariant_literals,
+                            &self.cr.mcr.source_constants,
                         ),
                         invariant_address: self.address,
                         sender: self.sender,

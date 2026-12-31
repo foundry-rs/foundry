@@ -300,6 +300,9 @@ impl SymbolicExecutor {
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
         let code_a = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_a.clone()));
         let code_b = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_b.clone()));
+        // The key of a mapping entry whose slot the optimizer folded may be in neither code.
+        self.folded_slots = FoldedSlots::for_equivalence(&mut self.cx, [&code_a, &code_b]);
+        self.cx.unknown_slots_may_alias = true;
         let env = EquivalenceEnv::new(&mut self.cx, input);
 
         let max = self.config.max_calldata_bytes as usize;

@@ -174,6 +174,9 @@ pub(crate) struct SymCx {
     /// Slots of ERC-7201 namespace members. Their roots derive from a hash, so no folded mapping
     /// entry lands on one.
     namespace_slots: HashSet<U256>,
+    /// Whether a constant slot that no recorded hash explains may still be a mapping entry,
+    /// because the candidate keys of the folded entries are not known.
+    pub(crate) unknown_slots_may_alias: bool,
     /// Storage-read `(address, key)` recorded for each initial symbolic storage symbol.
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
     /// Initial storage symbols of slots the backend has not loaded where, without a fork, it holds
@@ -304,6 +307,7 @@ impl SymCx {
             word_eq_depth: 0,
             word_eq_budget: 0,
             namespace_slots: HashSet::default(),
+            unknown_slots_may_alias: false,
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
@@ -367,6 +371,7 @@ impl SymCx {
             word_eq_depth: 0,
             word_eq_budget: 0,
             namespace_slots: self.namespace_slots.clone(),
+            unknown_slots_may_alias: self.unknown_slots_may_alias,
             storage_read_keys: self.storage_read_keys.clone(),
             unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
             cache: self.cache.clone(),
@@ -767,6 +772,18 @@ impl SymCx {
     ) -> Option<U256> {
         let (&hash, _) = self.concrete_keccak_preimages.range(..=value).next_back()?;
         (value - hash < U256::ONE << offset_bits).then_some(hash)
+    }
+
+    /// Returns whether a recorded concrete hash lies less than `2^offset_bits` below or above
+    /// `value`.
+    pub(in crate::runtime) fn is_near_concrete_keccak(
+        &self,
+        value: U256,
+        offset_bits: usize,
+    ) -> bool {
+        let above = self.concrete_keccak_preimages.range(value..).next();
+        above.is_some_and(|(&hash, _)| hash - value < U256::ONE << offset_bits)
+            || self.concrete_keccak_base(value, offset_bits).is_some()
     }
 
     pub(in crate::runtime) fn record_namespace_slots(

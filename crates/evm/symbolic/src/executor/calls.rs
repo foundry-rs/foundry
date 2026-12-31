@@ -2073,6 +2073,7 @@ impl SymbolicExecutor {
         );
         frame.address_word = address_word;
         frame.caller_word = caller_word;
+        frame.code_address = code_address;
 
         let original_world = state.world.clone();
         let mut child = state.child(frame);
@@ -3262,6 +3263,7 @@ impl SymbolicExecutor {
                 self.observe_account_storage(executor, &mut state, account)?;
                 // Like the concrete inspector, a mock target's own delegation is not resolved.
                 state.mocked_code = Some(state.world.extcode(&mut self.cx, executor, mock)?);
+                state.code_address = mock;
             }
             paths.push(state);
         }

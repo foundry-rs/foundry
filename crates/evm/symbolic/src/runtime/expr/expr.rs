@@ -7,6 +7,8 @@ use std::{ops::Range, sync::OnceLock};
 const MAX_BITWISE_BOOL_WORD_VISITS: usize = 256;
 const MAX_CONSTANT_DIFFERENCE_VISITS: usize = 256;
 const MAX_KNOWN_LOW_BITS_VISITS: usize = 256;
+/// Maximum number of storage keys that the conditions in one key select.
+const MAX_SELECTED_STORAGE_KEYS: usize = 64;
 // Storage layout keys `keccak(..) + offset` are assumed not to alias fixed slots or other hash
 // bases only while the offset stays below `2^64`, the bound Solidity's `push` enforces on
 // dynamic array lengths.
@@ -33,9 +35,10 @@ impl SymExpr {
 
     /// Like [`Self::select_storage_write`] for a slot the backend cached, but a slot that may be
     /// a mapping entry folded from a key the run did not recognize stays a possible alias, as
-    /// zero-init storage needs to keep the entries `setUp` wrote. For a key built on a symbolic
-    /// hash, adds to `unaliased` the condition that the key does not name the slot, which a
-    /// counterexample that replays usually meets, while a raw key naming the slot is a real alias.
+    /// zero-init storage needs to keep the entries `setUp` wrote. So does an entry of a mapping
+    /// whose own slot `is_folded` from such a key. For a key built on a symbolic hash, adds to
+    /// `unaliased` the condition that the key does not name the slot, which a counterexample that
+    /// replays usually meets, while a raw key naming the slot is a real alias.
     pub(crate) fn select_cached_storage_slot(
         self,
         cx: &mut SymCx,
@@ -43,10 +46,17 @@ impl SymExpr {
         value: Self,
         base: Self,
         unaliased: &mut Vec<SymBoolExpr>,
+        is_folded: impl Fn(&SymCx, U256) -> bool,
     ) -> Self {
-        if value != base && is_unresolved_slot(cx, &slot, &self) {
+        let is_unresolved = value != base
+            && (is_unresolved_slot(cx, &slot, &self)
+                || slot.storage_mapping_root_slot(cx).is_some_and(|root| {
+                    let word = Self::constant(cx, root);
+                    is_unresolved_slot(cx, &word, &self) && is_folded(cx, root)
+                }));
+        if is_unresolved {
             let hashed = self.contains_keccak();
-            let condition = SymBoolExpr::eq(cx, self, slot);
+            let condition = self.storage_base_eq(cx, &slot);
             if hashed {
                 unaliased.push(condition.clone().not(cx));
             }
@@ -62,6 +72,8 @@ impl SymExpr {
         if let (Some(read_root), Some(write_root)) =
             (self.storage_mapping_root_slot(cx), write_key.storage_mapping_root_slot(cx))
             && read_root != write_root
+            && !(cx.unknown_slots_may_alias
+                && [read_root, write_root].iter().any(|&root| is_unknown_slot(cx, root)))
         {
             return SymBoolExpr::constant(cx, false);
         }
@@ -95,10 +107,14 @@ impl SymExpr {
                 SymBoolExpr::or(cx, vec![same_layout_slot, aliased])
             }
             // A constant that is not a hash base or near one is a fixed slot, which a symbolic
-            // hash base only reaches through a large offset.
+            // hash base only reaches through a large offset, unless it may be a folded entry whose
+            // key no candidate gave.
             (Some((base, offset)), None) | (None, Some((base, offset)))
                 if base.as_const().is_none()
-                    && (self.as_const().is_some() || write_key.as_const().is_some()) =>
+                    && (self.as_const().is_some() || write_key.as_const().is_some())
+                    && !(cx.unknown_slots_may_alias
+                        && (is_unresolved_slot(cx, self, write_key)
+                            || is_unresolved_slot(cx, write_key, self))) =>
             {
                 let large_offset = storage_offset_is_large(cx, &offset);
                 if large_offset.as_const() == Some(false) {
@@ -215,7 +231,8 @@ impl SymExpr {
         }
     }
 
-    fn storage_layout_key(&self, cx: &mut SymCx) -> Option<(Self, Self)> {
+    /// Returns the hash base and offset of a storage layout key `keccak(..) + offset`.
+    pub(crate) fn storage_layout_key(&self, cx: &mut SymCx) -> Option<(Self, Self)> {
         match self.kind() {
             SymExprKind::Keccak { .. } => Some((self.clone(), Self::zero(cx))),
             // Constant folding turns `keccak(7, s) + 1` into an unrecorded constant.
@@ -235,6 +252,101 @@ impl SymExpr {
             }
             _ => None,
         }
+    }
+
+    /// Returns the constant term of a sum such as `C + index`, or the constant itself.
+    pub(crate) fn constant_term(&self) -> Option<U256> {
+        match self.kind() {
+            SymExprKind::Const(value) => Some(*value),
+            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                let right = if left == right { None } else { Some(right) };
+                [Some(left), right]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|term| ensure_sufficient_stack(|| term.constant_term()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the keys that conditions select in a storage key, such as `C + 1` and `b + 1` for
+    /// `(flip ? C : b) + 1`, also where they select the slot of the mapping that holds the entry.
+    /// Only conditions that may select a constant without a recorded hash count. Returns `None` if
+    /// there are too many keys.
+    pub(crate) fn selected_storage_keys(&self, cx: &mut SymCx) -> Option<Vec<Self>> {
+        let mut keys = Vec::new();
+        let mut pending = vec![self.clone()];
+        while let Some(key) = pending.pop() {
+            if let Some(selected) = key.select_storage_key(cx) {
+                if keys.len() + pending.len() + selected.len() > MAX_SELECTED_STORAGE_KEYS {
+                    return None;
+                }
+                pending.extend(selected);
+            } else {
+                keys.push(key);
+            }
+        }
+        Some(keys)
+    }
+
+    /// Returns the storage key for both values of the first condition that counts for
+    /// [`Self::selected_storage_keys`].
+    fn select_storage_key(&self, cx: &mut SymCx) -> Option<[Self; 2]> {
+        if !self.selects_unknown_slot(cx) {
+            return None;
+        }
+        match self.kind() {
+            SymExprKind::Ite(_, then_key, else_key) => Some([then_key.clone(), else_key.clone()]),
+            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                [(left, right), (right, left)].into_iter().find_map(|(key, term)| {
+                    let keys = ensure_sufficient_stack(|| key.select_storage_key(cx))?;
+                    Some(keys.map(|key| Self::binop(cx, SymBinOp::Add, key, term.clone())))
+                })
+            }
+            _ => {
+                let bytes = self.keccak_preimage(cx, 64)?;
+                let slot = Self::from_bytes(cx, bytes[32..64].iter().cloned());
+                let slots = ensure_sufficient_stack(|| slot.select_storage_key(cx))?;
+                Some(slots.map(|slot| {
+                    let mut bytes = bytes[..32].to_vec();
+                    bytes.extend(slot.into_byte_exprs(cx));
+                    keccak_word(cx, bytes)
+                }))
+            }
+        }
+    }
+
+    /// Returns whether a condition in a storage key may select a constant without a recorded hash.
+    fn selects_unknown_slot(&self, cx: &mut SymCx) -> bool {
+        let mut seen = HashSet::<_>::default();
+        let mut pending = vec![(self.clone(), false)];
+        while let Some((key, is_selected)) = pending.pop() {
+            if !(is_selected || key.contains_ite()) || !seen.insert((key.clone(), is_selected)) {
+                continue;
+            }
+            match key.kind() {
+                SymExprKind::Const(slot) => {
+                    let root = key.storage_mapping_root(cx).map_or(*slot, |(root, _)| root);
+                    if is_unknown_slot(cx, root) {
+                        return true;
+                    }
+                }
+                SymExprKind::Ite(_, then_key, else_key) => {
+                    pending.extend([(then_key.clone(), true), (else_key.clone(), true)]);
+                }
+                SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                    pending.extend([(left.clone(), is_selected), (right.clone(), is_selected)]);
+                }
+                SymExprKind::Keccak { .. } => {
+                    if let Some(bytes) = key.keccak_preimage(cx, 64) {
+                        let slot = Self::from_bytes(cx, bytes[32..64].iter().cloned());
+                        pending.push((slot, is_selected));
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Returns the constant root slot of the mapping chain of a storage key and the chain's number
@@ -282,7 +394,7 @@ fn storage_mapping_key_eq(
 }
 
 /// Returns the slot word of every level of the mapping chain of `key`, outermost first.
-fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
+pub(crate) fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
     let mut words = Vec::new();
     let Some((mut current, _)) = key.storage_layout_key(cx) else { return words };
     while let Some(bytes) = current.keccak_preimage(cx, 64) {
@@ -300,11 +412,17 @@ fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
 /// that chain lands.
 fn is_unresolved_slot(cx: &mut SymCx, slot: &SymExpr, entry: &SymExpr) -> bool {
     let Some(slot) = slot.as_const() else { return false };
-    !is_fixed_slot(cx, slot)
-        && cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_none()
+    is_unknown_slot(cx, slot)
         && !entry
             .storage_mapping_root(cx)
             .is_some_and(|(root, _)| slot.abs_diff(root) < U256::ONE << STORAGE_LAYOUT_OFFSET_BITS)
+}
+
+/// Returns whether the constant `slot` may be a folded mapping entry `keccak(..) + offset` with no
+/// recorded hash base. A slot just below a recorded hash, such as that of an ERC-1967 label which
+/// the run hashed, is no such entry, whose hash would nearly collide with the recorded one.
+pub(crate) fn is_unknown_slot(cx: &SymCx, slot: U256) -> bool {
+    !is_fixed_slot(cx, slot) && !cx.is_near_concrete_keccak(slot, STORAGE_LAYOUT_OFFSET_BITS)
 }
 
 /// Returns the condition under which a storage layout offset is too large to assume no aliasing.

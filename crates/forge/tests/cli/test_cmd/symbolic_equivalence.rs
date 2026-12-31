@@ -6140,6 +6140,42 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
 }
 
+// The optimizer folds the slot of a mapping entry at a constant key into one `PUSH32`. A write
+// through the calldata reaches that entry too when it names the key, whether or not the code still
+// pushes the key.
+#[forgetest]
+fn equivalence_folded_mapping_entry_aliases_symbolic_key(cmd: _) {
+    // `keccak256(key . 0)` for a key on the stack.
+    const HASH: &str = "5f525f60205260405f20";
+    const ENTRY_7: &str = "870253054e3d98b71abec8fff9ebf8a15d167f15909091a800d4acaab9266d2b";
+    const ENTRY_DEADBEEF: &str = "49361c85d50c86f43fdb7ff3f85f3cac00c47bda054279b6563a02b9b214ccf4";
+    // Writes one to `values[calldataload(0)]` and returns the entry as it was after or before.
+    let write_then_read = |entry: &str| format!("0x60015f35{HASH}557f{entry}545f5260205ff3");
+    let read_then_write = |entry: &str| format!("0x7f{entry}5460015f35{HASH}555f5260205ff3");
+    let args = ["--calldata-lengths", "32"];
+
+    let (code_a, code_b) = (write_then_read(ENTRY_7), read_then_write(ENTRY_7));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000007
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // Neither code tells which key gives this constant, so it stays a possible entry of any.
+    let (code_a, code_b) = (write_then_read(ENTRY_DEADBEEF), read_then_write(ENTRY_DEADBEEF));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): solver model does not satisfy path constraints involving symbolic Keccak heuristic
+
+"#]]);
+
+    // The same entry hashed at runtime by one of the codes.
+    let hashed = format!("0x60015f35{HASH}5563deadbeef{HASH}545f5260205ff3");
+    assert_equivalent(&mut cmd, &write_then_read(ENTRY_DEADBEEF), &hashed, &args);
+}
+
 // The check stands for the account at an unknown address by an address of its own. A code that
 // names such an address means another account.
 #[forgetest]
@@ -6172,6 +6208,22 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
     equivalence(&mut cmd, &size, &stand_in_size, &["--calldata-lengths", "32"])
         .assert_failure()
         .stderr_eq(reserved);
+}
+
+// Some compiler versions fold the data slot of a dynamic array, so no code hashes the array's slot.
+// An array element still differs from every mapping entry.
+#[forgetest]
+fn equivalence_folded_array_slot_is_no_mapping_entry(cmd: _) {
+    // `list[calldataload(0) & 0xff] = calldataload(32)` for the array at slot zero.
+    const WRITE_ELEMENT: &str =
+        "60203560ff5f35167f290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e5630155";
+    // The slot of `balances[calldataload(32)]` for the mapping at slot one.
+    const BALANCE_SLOT: &str = "6020355f52600160205260405f20";
+    let args = ["--calldata-lengths", "64"];
+
+    let write_then_read = format!("0x{WRITE_ELEMENT}{BALANCE_SLOT}545f5260205ff3");
+    let read_then_write = format!("0x{BALANCE_SLOT}54608052{WRITE_ELEMENT}6080515f5260205ff3");
+    assert_equivalent(&mut cmd, &write_then_read, &read_then_write, &args);
 }
 
 // The second code compares the values of two slots, which the check names after a hash of the slot.

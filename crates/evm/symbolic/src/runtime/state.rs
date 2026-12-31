@@ -4328,6 +4328,9 @@ pub(crate) struct CallFrame {
     pub(crate) address: Address,
     pub(crate) address_word: SymExpr,
     pub(crate) storage_address: Address,
+    /// The account whose code runs, which a DELEGATECALL, a mock or an EIP-7702 delegation
+    /// chooses.
+    pub(crate) code_address: Address,
     pub(crate) caller: Address,
     pub(crate) caller_word: SymExpr,
     pub(crate) callvalue: SymExpr,
@@ -4364,6 +4367,7 @@ impl CallFrame {
             address,
             address_word: SymExpr::constant(cx, address_word(address)),
             storage_address,
+            code_address: address,
             caller,
             caller_word: SymExpr::constant(cx, address_word(caller)),
             callvalue,
@@ -6757,8 +6761,14 @@ impl SymbolicWorld {
             let slot = SymExpr::constant(cx, slot);
             let slot_value = SymExpr::constant(cx, slot_value);
             value = if self.zero_init_symbolic_storage {
-                let preferences = &mut self.unaliased_slot_preferences;
-                key.clone().select_cached_storage_slot(cx, slot, slot_value, value, preferences)
+                key.clone().select_cached_storage_slot(
+                    cx,
+                    slot,
+                    slot_value,
+                    value,
+                    &mut self.unaliased_slot_preferences,
+                    |cx, slot| is_folded_slot(cx, executor, slot),
+                )
             } else {
                 key.clone().select_storage_write(cx, slot, slot_value, value)
             };
@@ -6938,6 +6948,15 @@ impl SymbolicWorld {
         self.arbitrary_storage_all
             || self.arbitrary_storage_accounts.contains_key(&address)
             || self.arbitrary_storage_copies.contains_key(&address)
+    }
+
+    /// Returns whether no other account shares the storage of `address`. A symbolic address may
+    /// turn out to be that of another account, and Forge saves the value that it draws for a copy
+    /// of arbitrary storage in the source too.
+    pub(crate) fn has_own_storage(&self, address: Address) -> bool {
+        let mut copies = self.arbitrary_storage_copies.iter();
+        !is_representative(address)
+            && !copies.any(|(copy, source)| *copy == address || *source == address)
     }
 
     /// Returns whether any storage read may draw an arbitrary value.

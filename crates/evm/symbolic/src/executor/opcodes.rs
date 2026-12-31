@@ -1059,7 +1059,7 @@ impl SymbolicExecutor {
                 self.reject_hooked_placeholder(state, state.storage_load_hooks.keys())?;
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
-                self.resolve_folded_slot(state, Some(state.storage_address), &key);
+                self.resolve_folded_slot(executor, state, code, Some(state.storage_address), &key);
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
                 let value = state.world.sload(
                     &mut self.cx,
@@ -1099,7 +1099,7 @@ impl SymbolicExecutor {
                 self.reject_hooked_placeholder(state, hooked)?;
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
-                self.resolve_folded_slot(state, Some(state.storage_address), &key);
+                self.resolve_folded_slot(executor, state, code, Some(state.storage_address), &key);
                 let hook = (!state.storage_hook_active)
                     .then(|| state.storage_store_hooks.get(&state.storage_address).copied())
                     .flatten();
@@ -1177,6 +1177,9 @@ impl SymbolicExecutor {
                     mode.uses_transient_storage = true;
                 }
                 let key = state.stack.pop()?;
+                let storage = AccountStorage::Transient(state.storage_address);
+                self.record_folded_access(executor, state, code, Some(storage), &key);
+                self.defer_missed_alias();
                 let value = state.world.tload(&mut self.cx, state.storage_address, key);
                 state.stack.push(value)?;
             }
@@ -1189,6 +1192,9 @@ impl SymbolicExecutor {
                 }
                 let key = state.stack.pop()?;
                 let value = state.stack.pop()?;
+                let storage = AccountStorage::Transient(state.storage_address);
+                self.record_folded_access(executor, state, code, Some(storage), &key);
+                self.defer_missed_alias();
                 state.world.tstore(state.storage_address, key, value);
             }
             opcode::JUMP => {
@@ -2009,25 +2015,67 @@ impl SymbolicExecutor {
         Ok(StepOutcome::Revert)
     }
 
-    /// Registers the folded nested mapping preimages needed to compare `key` with the storage
-    /// written in `state`, only with writes to `address` when given: those of the constant slots
-    /// that `key` or a later key may name, and that of a constant chain root two mapping levels
-    /// shallower than a chain it is compared with, such as the folded `C = values[7][9]` of
-    /// `values[7][9][id] = keccak(id . C)` against a write to `values[k1][k2][id]`.
+    /// Registers the folded mapping preimages needed to compare `key`, which a frame with `code`
+    /// accesses, with the storage written in `state`, only with writes to the storage of `account`
+    /// when it is given: those of the constant slots that `key` or a later key may name, and that
+    /// of a constant chain root two mapping levels shallower than a chain it is compared with, such
+    /// as the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)` against a write to
+    /// `values[k1][k2][id]`.
     pub(super) fn resolve_folded_slot(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &PathState,
-        address: Option<Address>,
+        code: &SymCode,
+        account: Option<Address>,
         key: &SymExpr,
     ) {
+        for key in self.selected_storage_keys(key) {
+            self.resolve_selected_slot(executor, state, code, account, &key);
+        }
+    }
+
+    /// Returns the keys that conditions select in `key`, as each may be a folded slot, such as
+    /// that of `roles[ADMIN]` in `(flip ? roles[ADMIN] : roles[id]).member`.
+    fn selected_storage_keys(&mut self, key: &SymExpr) -> Vec<SymExpr> {
+        key.selected_storage_keys(&mut self.cx).unwrap_or_else(|| {
+            self.defer_incomplete("folded mapping slot search incomplete");
+            vec![key.clone()]
+        })
+    }
+
+    fn resolve_selected_slot(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        code: &SymCode,
+        account: Option<Address>,
+        key: &SymExpr,
+    ) {
+        let storage = account.map(AccountStorage::Persistent);
+        self.record_folded_access(executor, state, code, storage, key);
+        if key.as_const().is_none() {
+            let accounts = account.as_slice();
+            let accounts = if accounts.is_empty() { &executor.account_addresses } else { accounts };
+            for &account in accounts {
+                self.folded_slots.record_stored_entries(
+                    &mut self.cx,
+                    executor,
+                    code,
+                    account,
+                    self.deadline,
+                );
+            }
+        }
         // The storage cached from `setUp` treats a constant without a preimage as a possible alias
         // of every symbolic key, and a hook needs the mapping of the constant slot itself.
         let eager = self.config.storage_layout == SymbolicStorageLayout::ZeroInit
-            || !state.mapping_storage_store_hooks.is_empty();
+            || !state.mapping_storage_store_hooks.is_empty()
+            || self.folded_slots.may_miss_alias(&self.cx);
         if !self.folded_slots.resolve_accessed(&mut self.cx, key, eager, self.deadline) {
             self.defer_incomplete("folded mapping slot search incomplete");
             return;
         }
+        self.defer_missed_alias();
         if !self.folded_slots.has_three_level_mapping() {
             return;
         }
@@ -2035,7 +2083,7 @@ impl SymbolicExecutor {
         // The search only finds roots folded from two mapping levels, as level-one roots are
         // registered up front, so only chains two levels apart can alias through one.
         let mut roots = Vec::new();
-        for write in state.world.written_storage_keys(address) {
+        for write in state.world.written_storage_keys(account) {
             if let Some((write_root, write_depth)) = write.storage_mapping_root(&mut self.cx)
                 && write_root != root
                 && write_depth.abs_diff(depth) == 2
@@ -2051,6 +2099,38 @@ impl SymbolicExecutor {
                 self.defer_incomplete("folded mapping slot search incomplete");
                 return;
             }
+        }
+    }
+
+    /// Registers the preimages of the constant slots that the access of `code` to `key` in
+    /// `storage` explains, see [`FoldedSlots::record_access`].
+    fn record_folded_access(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        code: &SymCode,
+        storage: Option<AccountStorage>,
+        key: &SymExpr,
+    ) {
+        // The storage of a symbolic address may turn out to be that of another account.
+        let storage = storage.filter(|_| state.world.has_own_storage(state.storage_address));
+        for key in self.selected_storage_keys(key) {
+            self.folded_slots.record_access(
+                &mut self.cx,
+                executor,
+                code,
+                &state.memory,
+                storage,
+                &key,
+                self.deadline,
+            );
+        }
+    }
+
+    /// Defers an incomplete result when a symbolic key may name a folded slot with an unknown key.
+    fn defer_missed_alias(&mut self) {
+        if self.folded_slots.misses_alias(&mut self.cx, self.deadline) {
+            self.defer_incomplete("folded mapping slot with an unknown key");
         }
     }
 

@@ -170,6 +170,9 @@ pub struct ExecutorView<'a> {
     pub(crate) known_contracts: Option<&'a ContractsByArtifact>,
     /// Source literals, used as candidate keys of constant-folded mapping slots.
     pub(crate) literals: Option<&'a LiteralsDictionary>,
+    /// Constants that the sources and the dependencies spell, used to tell constant-folded slots
+    /// and their keys apart from the others.
+    pub(crate) source_constants: Option<&'a SourceConstants>,
     pub(crate) expects_safe_memory: bool,
     /// Accounts the backend marks persistent across fork switches, which `vm.isPersistent` sees.
     pub(crate) persistent_accounts: Vec<Address>,
@@ -330,6 +333,7 @@ impl<'a> ExecutorView<'a> {
             recording_accesses: cheats.is_some_and(|cheats| cheats.recording_accesses),
             known_contracts: None,
             literals: None,
+            source_constants: None,
             expects_safe_memory: cheats.is_some_and(|cheats| !cheats.allowed_mem_writes.is_empty()),
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
             legacy_failed_target: None,
@@ -343,14 +347,16 @@ impl<'a> ExecutorView<'a> {
     }
 
     /// Attaches the project artifacts and source literals that register the constant-folded
-    /// mapping slots of deployed contracts before a run.
+    /// mapping slots of deployed contracts before a run, and the constants of all sources.
     pub const fn with_project(
         mut self,
         known_contracts: &'a ContractsByArtifact,
         literals: &'a LiteralsDictionary,
+        source_constants: &'a SourceConstants,
     ) -> Self {
         self.known_contracts = Some(known_contracts);
         self.literals = Some(literals);
+        self.source_constants = Some(source_constants);
         self
     }
 
