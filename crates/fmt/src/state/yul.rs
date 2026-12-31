@@ -4,6 +4,7 @@ use super::{
     CommentConfig, Separator, State,
     common::{BlockFormat, ListFormat},
 };
+use foundry_common::iter::IterDelimited;
 use solar::{
     interface::BytePos,
     parse::ast::{self, Span, yul},
@@ -56,13 +57,10 @@ impl<'ast> State<'_, 'ast> {
                 let copied = self.print_span_if_partially_disabled(span.until(expr_call.span));
                 self.s.ibox(if copied { 0 } else { self.ind });
                 if !copied {
-                    self.commasep(
+                    self.print_yul_vars(
                         paths,
-                        stmt.span.lo(),
-                        paths.last().map_or(stmt.span.lo(), |path| path.span().hi()),
-                        |this, path| this.print_path(path, false),
+                        |state, path| state.print_path(path, false),
                         get_span!(()),
-                        ListFormat::consistent(),
                     );
                     self.word(" :=");
                     self.space();
@@ -199,14 +197,7 @@ impl<'ast> State<'_, 'ast> {
                 self.s.ibox(if copied { 0 } else { self.ind });
                 if !copied {
                     self.print_word("let ");
-                    self.commasep(
-                        idents,
-                        stmt.span.lo(),
-                        idents.last().map_or(stmt.span.lo(), |i| i.span.hi()),
-                        Self::print_ident,
-                        get_span!(),
-                        ListFormat::consistent(),
-                    );
+                    self.print_yul_vars(idents, Self::print_ident, get_span!());
                     if expr.is_some() {
                         self.print_word(" :=");
                         self.space();
@@ -218,6 +209,30 @@ impl<'ast> State<'_, 'ast> {
                 self.end();
             }
         }
+    }
+
+    /// Prints the variables of a declaration or an assignment. The first one stays on the line, the
+    /// other ones get lines of their own if they do not fit or if a comment breaks the line.
+    fn print_yul_vars<T>(
+        &mut self,
+        vars: &'ast [T],
+        mut print: impl FnMut(&mut Self, &'ast T),
+        mut get_span: impl FnMut(&T) -> Span,
+    ) {
+        self.s.cbox(0);
+        for (pos, var) in vars.iter().delimited() {
+            let mut config = CommentConfig::skip_ws().mixed_prev_space();
+            if !pos.is_first {
+                self.word(",");
+                config = config.mixed_no_break();
+            }
+            self.print_comments(get_span(var).lo(), config);
+            if !pos.is_first && !self.is_bol_or_only_ind() {
+                self.space();
+            }
+            print(self, var);
+        }
+        self.end();
     }
 
     /// Prints the head of a statement, including the opening brace of its `body`, as-is if a part

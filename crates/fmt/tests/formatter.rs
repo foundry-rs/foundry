@@ -2343,6 +2343,58 @@ fn yul_blocks_that_exceed_the_line_are_broken() {
 }
 
 #[test]
+fn yul_variable_lists_that_exceed_the_line_are_broken() {
+    let source = r#"contract C {
+    function f() external {
+        assembly {
+            let firstVariableName, secondVariableName, thirdVariableName, last := g(1)
+            firstVariableName, secondVariableName, thirdVariableName, lastVariable := g(1)
+            let firstVariableName, secondVariableName, thirdVariableName, lastVariable
+            let a, // after a
+            b := g(1)
+            let a /* after a */, b,
+            // before c
+            c := g(1)
+            a, // after a
+            b := g(1)
+            let a, /* before b */ b := g(1)
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        assembly {
+            let firstVariableName,
+                secondVariableName,
+                thirdVariableName,
+                last := g(1)
+            firstVariableName,
+                secondVariableName,
+                thirdVariableName,
+                lastVariable := g(1)
+            let firstVariableName,
+                secondVariableName,
+                thirdVariableName,
+                lastVariable
+            let a, // after a
+                b := g(1)
+            let a, /* after a */
+                b,
+                // before c
+                c := g(1)
+            a, // after a
+                b := g(1)
+            let a, /* before b */ b := g(1)
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
 fn bodies_that_do_not_fit_behind_the_condition_get_braces() {
     // The line of the brace before the first statement has less space left than its own line.
     let header = |name: &str| {
