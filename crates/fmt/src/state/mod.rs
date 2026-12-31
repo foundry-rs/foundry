@@ -735,6 +735,14 @@ impl<'sess> State<'sess, '_> {
             && self.print_disabled_gap(lo, pos)
     }
 
+    /// Returns `true` if there is no space between the source at `pos` and the code before it on
+    /// the same disabled line.
+    fn is_glued_on_disabled_line(&self, pos: BytePos) -> bool {
+        let before = &self.file.src[..(pos.0 - self.file.start_pos.0) as usize];
+        before.ends_with(|c: char| !c.is_whitespace())
+            && self.inline_config.is_disabled(Span::new(pos - BytePos(1), pos))
+    }
+
     /// Returns `true` if the last verbatim copy ends with its source line and the next code is at
     /// `pos`, and so must not join that line.
     fn is_behind_copied_line(&self, pos: BytePos) -> bool {
@@ -860,6 +868,8 @@ impl<'sess> State<'sess, '_> {
             if self.handle_span(self.cursor.span(self.cursor.pos + len as u32), true) {
                 return;
             }
+        } else if src.starts_with("//") && self.is_glued_on_disabled_line(self.cursor.pos) {
+            return;
         }
 
         self.print_sep_unhandled(sep);
@@ -1194,11 +1204,12 @@ impl<'sess> State<'sess, '_> {
                     CommentConfig::default()
                         .offset(offset)
                         .hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);
-                } else if cmnt.style.is_trailing()
-                    && !self.is_after_space()
-                    && !self.print_disabled_spaces(cmnt.pos())
-                {
-                    self.nbsp();
+                } else if cmnt.style.is_trailing() {
+                    if self.is_glued_on_disabled_line(cmnt.pos()) {
+                        self.s.trim_trailing_space();
+                    } else if !self.is_after_space() && !self.print_disabled_spaces(cmnt.pos()) {
+                        self.nbsp();
+                    }
                 }
                 self.print_span_cold(cmnt.span);
                 if !skip_break && (cmnt.style.is_isolated() || cmnt.style.is_trailing()) {

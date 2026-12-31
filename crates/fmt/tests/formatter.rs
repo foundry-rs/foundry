@@ -3033,6 +3033,30 @@ fn disabled_lines_keep_their_spaces() {
 }
 
 #[test]
+fn comments_beside_disabled_code_stay_there() {
+    let source = r#"contract   C {// forgefmt: disable-line
+    struct   S {// forgefmt: disable-line
+        uint256   a;// forgefmt: disable-line
+        uint256 b;
+    }
+
+    function   f() external {// forgefmt: disable-line
+        a(  1);// forgefmt: disable-line
+        if (a   ) {// forgefmt: disable-line
+            b(1);
+        } else   {// forgefmt: disable-line
+            c(1);
+        }
+        g(   a,// forgefmt: disable-line
+            b
+        );
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
 fn partly_disabled_expressions_stay_beside_or_below_the_keyword() {
     let source = r#"contract C {
     function f() external {
