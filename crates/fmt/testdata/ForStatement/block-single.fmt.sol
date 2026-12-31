@@ -71,7 +71,7 @@ contract ForStatement {
     }
 
     function commentAfterHeaderNoCondNoNext() external {
-        for (uint256 i = 0;;)  // after header
+        for (uint256 i = 0;;) // after header
         {}
     }
 

@@ -1220,12 +1220,20 @@ impl<'sess> State<'sess, '_> {
                 let Some(prefix) = cmnt.prefix() else { return };
                 let never_break = self.last_token_is_neverbreak();
                 let starts_line = self.is_bol_or_only_ind() || self.last_token_is_break();
+                // The code before the comment may have left a space for what follows it, which a
+                // line break would leave behind. So keep a single line on the line of the code.
+                let mut after_nbsp = self.is_after_nbsp();
+                if after_nbsp && cmnt.lines.len() > 1 && !config.mixed_no_break_prev {
+                    self.s.trim_trailing_space();
+                    config = config.mixed_prev_space();
+                    after_nbsp = false;
+                }
                 if cmnt.kind == ast::CommentKind::Line && !self.is_bol_or_only_ind() {
                     // A block doc comment converted to `///` after code starts its own line, or it
                     // would be trailing and move on the next run.
                     self.s.trim_trailing_space();
                     config.hardbreak(&mut self.s);
-                } else if !self.is_bol_or_only_ind() {
+                } else if !self.is_bol_or_only_ind() && !after_nbsp {
                     match (
                         never_break || config.mixed_no_break_prev || glue,
                         config.mixed_prev_space,
@@ -1284,7 +1292,11 @@ impl<'sess> State<'sess, '_> {
                     }
                     self.cursor.advance(1);
                 } else if !config.mixed_no_break_post {
-                    config.space(&mut self.s);
+                    if after_nbsp {
+                        self.nbsp();
+                    } else {
+                        config.space(&mut self.s);
+                    }
                     self.cursor.advance(1);
                 }
             }
@@ -1371,8 +1383,16 @@ impl<'sess> State<'sess, '_> {
             }
             CommentStyle::Trailing => {
                 let Some(prefix) = cmnt.prefix() else { return };
+                // Stay on the line of the code before the comment.
+                if let Some(&Token::Break(token)) = self.last_token_still_buffered()
+                    && !Token::Break(token).is_hardbreak()
+                {
+                    let token = BreakToken { never_break: true, ..token };
+                    self.replace_last_token_still_buffered(Token::Break(token));
+                }
+                let after_space = self.is_after_space();
                 self.neverbreak();
-                if !self.is_bol_or_only_ind() {
+                if !self.is_bol_or_only_ind() && !after_space {
                     self.nbsp();
                 }
 

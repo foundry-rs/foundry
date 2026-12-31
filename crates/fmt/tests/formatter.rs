@@ -506,7 +506,7 @@ fn narrow_multiline_comment_is_idempotent() {
     }
 }
 "#;
-    let expected = "contract C {\n    function f() external {\n        for (uint256 i = 0; i < 10; ++i) \n        /* detail.\n        more text. */\n        {}\n    }\n}\n";
+    let expected = "contract C {\n    function f() external {\n        for (uint256 i = 0; i < 10; ++i)\n        /* detail.\n        more text. */\n        {}\n    }\n}\n";
     let config = Arc::new(FormatterConfig { line_length: 40, ..Default::default() });
 
     let first = format(source, Path::new("test.sol"), config.clone());

@@ -84,3 +84,48 @@ contract MixedBlockComments {
         }
     }
 }
+
+enum /* note */ AfterEnum {
+    A
+}
+
+struct // note
+    AfterStruct {
+    uint256 a;
+}
+
+library AfterKeywords {
+    using /* note */ A for /* note */ B;
+    using A for // note
+    B;
+
+    event /* note */ E(uint256 a);
+    error /* note */ F(uint256 a);
+
+    function /* note */ f(
+        uint256 someLongParameterName,
+        uint256 anotherLongParameterName
+    ) external;
+
+    function g() external {
+        assembly /* note */ {
+            let a := 1
+        }
+        delete /* note */ a;
+        delete // note
+        a;
+        for (;;) /* note */ {
+            a++;
+        }
+        for (;;) // note
+        {
+            a++;
+        }
+        for (;;)
+        /* first line
+        second line */
+        {
+            a++;
+        }
+    }
+}

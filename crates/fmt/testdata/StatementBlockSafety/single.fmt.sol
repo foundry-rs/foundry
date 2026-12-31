@@ -55,7 +55,7 @@ contract C {
 
         for (;;) x(); // after
 
-        for (;;)  /* header ) */
+        for (;;) /* header ) */
         {
             x();
         }

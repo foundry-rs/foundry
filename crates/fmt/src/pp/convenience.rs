@@ -134,21 +134,50 @@ impl Printer {
         self.out.ends_with('\n') && self.pending_indentation == 0
     }
 
-    /// Removes a trailing space from the last word, skipping box boundaries, so that a line
-    /// break printed next does not leave trailing whitespace.
-    pub fn trim_trailing_space(&mut self) {
-        for i in self.buf.index_range().rev() {
-            match &self.buf[i].token {
-                Token::Begin(_) | Token::End => continue,
-                Token::String(s) if s.ends_with(' ') => {
-                    self.buf[i].token = Token::String(s.trim_end_matches(' ').to_string().into());
-                }
-                _ => {}
-            }
-            return;
+    /// Returns whether the last word ends with a space. Unlike a break, that space stays if a line
+    /// break follows.
+    pub fn is_after_nbsp(&self) -> bool {
+        match self.last_token_with_width() {
+            Some(i) => matches!(&self.buf[i].token, Token::String(s) if s.ends_with(' ')),
+            None => self.pending_indentation == 0 && self.out.ends_with(' '),
         }
-        let len = self.out.trim_end_matches(' ').len();
-        self.out.truncate(len);
+    }
+
+    /// Returns whether a space, breakable or not, comes last.
+    pub fn is_after_space(&self) -> bool {
+        match self.last_token_with_width() {
+            Some(i) => match &self.buf[i].token {
+                Token::Break(token) => token.blank_space > 0,
+                token => token.is_space(),
+            },
+            None => self.pending_indentation > 0 || self.out.ends_with(' '),
+        }
+    }
+
+    /// Removes the space that the last word ends with, so that a line break printed next does not
+    /// leave trailing whitespace.
+    pub fn trim_trailing_space(&mut self) {
+        if let Some(i) = self.last_token_with_width() {
+            if let Token::String(s) = &self.buf[i].token
+                && s.ends_with(' ')
+            {
+                self.buf[i].token = Token::String(s.trim_end_matches(' ').to_string().into());
+            }
+        } else {
+            let len = self.out.trim_end_matches(' ').len();
+            self.space += (self.out.len() - len) as isize;
+            self.out.truncate(len);
+        }
+    }
+
+    /// Returns the index of the last buffered word or break that takes up space, skipping box
+    /// boundaries.
+    fn last_token_with_width(&self) -> Option<usize> {
+        self.buf.index_range().rev().find(|&i| match &self.buf[i].token {
+            Token::Begin(_) | Token::End => false,
+            Token::Break(token) => !token.never_break || token.blank_space > 0,
+            Token::String(_) => true,
+        })
     }
 
     fn token_has_non_whitespace_content(token: &Token) -> bool {

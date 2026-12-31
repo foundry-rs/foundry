@@ -43,6 +43,34 @@ contract ArrayExpressions {
                 someVeryVeryVeryLongVariableNameThatDenotesTheEndOfTheMessageDataSlice
         ];
 
+        /* ARRAY INDEX */
+        array[ // comment14
+            i
+        ];
+        array[
+            // comment15
+            i
+        ];
+        array[
+            i // comment16
+        ];
+        array[/* comment17 */ i /* comment18 */];
+        array[
+            i
+            // comment19
+        ] = array[ // comment20
+            i
+        ][
+            j // comment21
+        ];
+        array[
+            /* comment22 */ someVeryVeryVeryLongVariableNameThatDenotesTheIndexOfTheElement /* comment23 */
+        ];
+        msg.data[
+            4:msg.data.length
+                // comment24
+        ];
+
         /* ARRAY LITERAL */
         [1, 2, 3];
 

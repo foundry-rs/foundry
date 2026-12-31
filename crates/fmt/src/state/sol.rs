@@ -1825,84 +1825,71 @@ impl<'ast> State<'_, 'ast> {
         self.print_word_at(open_pos.unwrap(), "[");
         self.s.cbox(self.ind);
 
-        let mut skip_break = false;
-        let mut zerobreak = |this: &mut Self| {
-            if this.skip_index_break {
-                skip_break = true;
-            } else {
+        let skip_breaks = self.skip_index_break;
+        let zerobreak = |this: &mut Self| {
+            if !skip_breaks {
                 this.zerobreak();
             }
         };
-        match kind {
-            ast::IndexKind::Index(Some(inner_expr)) => {
-                zerobreak(self);
-                self.print_expr(inner_expr);
+        let print_first = |this: &mut Self, expr: &'ast ast::Expr<'ast>| {
+            // A comment that ends its line also breaks the line.
+            if this.peek_comment_before(expr.span.lo()).is_none_or(|cmnt| cmnt.style.is_mixed()) {
+                zerobreak(this);
             }
+            this.print_comments(
+                expr.span.lo(),
+                CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
+            );
+            this.print_expr(expr);
+        };
+        let mut boxes = 1;
+        match kind {
+            ast::IndexKind::Index(Some(index)) => print_first(self, index),
             ast::IndexKind::Index(None) => {}
             ast::IndexKind::Range(start, end) => {
-                if let Some(start_expr) = start {
-                    if self
-                        .print_comments(start_expr.span.lo(), CommentConfig::skip_ws())
-                        .is_none_or(|s| s.is_mixed())
-                    {
-                        zerobreak(self);
-                    }
-                    self.print_expr(start_expr);
+                if let Some(start) = start {
+                    print_first(self, start);
                 } else {
                     zerobreak(self);
                 }
 
                 self.word(":");
 
-                if let Some(end_expr) = end {
+                if let Some(end) = end {
                     self.s.ibox(self.ind);
+                    boxes += 1;
                     if start.is_some() {
                         zerobreak(self);
                     }
                     self.print_comments(
-                        end_expr.span.lo(),
+                        end.span.lo(),
                         CommentConfig::skip_ws()
                             .mixed_prev_space()
                             .mixed_no_break()
                             .mixed_post_nbsp(),
                     );
-                    self.print_expr(end_expr);
-                }
-
-                // Trailing comment handling.
-                let is_trailing = if let Some(style) = self.print_comments(
-                    span.hi(),
-                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
-                ) {
-                    skip_break = true;
-                    style.is_trailing()
-                } else {
-                    false
-                };
-
-                // Adjust indentation and line breaks.
-                match (skip_break, end.is_some()) {
-                    (true, true) => {
-                        self.break_offset_if_not_bol(0, -2 * self.ind, false);
-                        self.end();
-                        if !is_trailing {
-                            self.break_offset_if_not_bol(0, -self.ind, false);
-                        }
-                    }
-                    (true, false) => {
-                        self.break_offset_if_not_bol(0, -self.ind, false);
-                    }
-                    (false, true) => {
-                        self.end();
-                    }
-                    _ => {}
+                    self.print_expr(end);
                 }
             }
         }
 
-        if !skip_break {
-            self.zerobreak();
-            self.s.offset(-self.ind);
+        self.print_comments(
+            span.hi(),
+            CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+        );
+        if self.is_bol_or_only_ind() {
+            // The last comment ended its line, so the bracket follows that break.
+            self.break_offset_if_not_bol(SIZE_INFINITY as usize, -boxes * self.ind, false);
+        }
+        if boxes > 1 {
+            self.end();
+        }
+        let breaks = match kind {
+            ast::IndexKind::Index(index) => index.is_some() && !skip_breaks,
+            ast::IndexKind::Range(..) => true,
+        };
+        if breaks && !self.is_bol_or_only_ind() {
+            self.s.break_offset(0, -self.ind);
         }
 
         self.end();

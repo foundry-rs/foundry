@@ -178,7 +178,7 @@ contract HelloWorld {
         c = 1; /**
          * trailing
          */
-        for (uint256 i; i < a; i++) 
+        for (uint256 i; i < a; i++)
         /**
          * loop
          */
