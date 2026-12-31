@@ -1294,6 +1294,21 @@ contract SymbolicSharedOperands {
         }
     }
 
+    // Solady's branch-free `LibBit.or`.
+    function or(bool x, bool y) internal pure returns (bool z) {
+        assembly {
+            z := or(iszero(iszero(x)), iszero(iszero(y)))
+        }
+    }
+
+    function checkFlags(uint256[40] calldata values, uint256 cap) external pure {
+        bool exceeded;
+        for (uint256 i; i < 40; ++i) {
+            exceeded = or(exceeded, values[i] > cap);
+        }
+        if (!exceeded) assert(values[39] <= cap);
+    }
+
     function checkMappingKey(uint256 x, uint256 y, uint256 z) external {
         uint256 key = x;
         for (uint256 i; i < 40; ++i) {
@@ -1340,14 +1355,15 @@ contract SymbolicSharedOperands {
     assert_symbolic(cmd.args(symbolic_contract("SymbolicSharedOperands"))).success().stdout_eq(
         str![[r#"
 ...
-Ran 6 tests for test/SymbolicSharedOperands.t.sol:SymbolicSharedOperands
+Ran 7 tests for test/SymbolicSharedOperands.t.sol:SymbolicSharedOperands
+[PASS] checkFlags(uint256[40],uint256) ([METRICS])
 [PASS] checkMappingKey(uint256,uint256,uint256) ([METRICS])
 [PASS] checkMaskedOr(uint256,uint256) ([METRICS])
 [PASS] checkMax(uint256,uint256) ([METRICS])
 [PASS] checkShiftedOr(uint256,uint256) ([METRICS])
 [PASS] checkSlices(uint256) ([METRICS])
 [PASS] checkZeroOr(uint256,uint256) ([METRICS])
-Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]],
     );

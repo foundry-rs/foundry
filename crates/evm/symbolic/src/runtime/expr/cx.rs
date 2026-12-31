@@ -165,6 +165,10 @@ pub(crate) struct SymCx {
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
     solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    /// Solver normalization results of conditions, keyed by the input condition.
+    ///
+    /// Bounded like `solver_normalized_words`.
+    solver_normalized_bools: HashMap<SymBoolExpr, SymBoolExpr>,
     /// Zero checks of `ite` words that the solver normalization distributed over the arms, or
     /// `None` where it cannot. The flag is set for `!= 0`.
     ///
@@ -275,6 +279,7 @@ impl SymCx {
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
+            solver_normalized_bools: HashMap::default(),
             solver_zero_checks: HashMap::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
@@ -333,6 +338,7 @@ impl SymCx {
             unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
             cache: self.cache.clone(),
             solver_normalized_words: HashMap::default(),
+            solver_normalized_bools: HashMap::default(),
             solver_zero_checks: HashMap::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
@@ -609,6 +615,30 @@ impl SymCx {
             self.solver_normalized_words.clear();
         }
         self.solver_normalized_words.insert(expr, normalized);
+    }
+
+    /// Returns the memoized solver normalization of the condition `expr`.
+    pub(in crate::runtime) fn solver_normalized_bool(
+        &self,
+        expr: &SymBoolExpr,
+    ) -> Option<SymBoolExpr> {
+        self.solver_normalized_bools.get(expr).cloned()
+    }
+
+    /// Memoizes the solver normalization of the condition `expr`, like
+    /// [`Self::record_solver_normalized_word`].
+    pub(in crate::runtime) fn record_solver_normalized_bool(
+        &mut self,
+        expr: SymBoolExpr,
+        normalized: SymBoolExpr,
+    ) {
+        if self.timed_out() {
+            return;
+        }
+        if self.solver_normalized_bools.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.solver_normalized_bools.clear();
+        }
+        self.solver_normalized_bools.insert(expr, normalized);
     }
 
     /// Returns the memoized distribution of a zero check over the arms of `expr`.

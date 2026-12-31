@@ -22,7 +22,6 @@ pub(super) use mul_div::{shift_power, shifted_operands};
 /// cache.
 #[derive(Default)]
 pub(super) struct NormalizationCache {
-    normalized: HashMap<SymBoolExpr, SymBoolExpr>,
     requires_independent_context: HashMap<SymBoolExpr, bool>,
     /// Independent groups of conjuncts, simplified. The queries of a path differ in few groups.
     groups: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
@@ -35,7 +34,6 @@ pub(super) struct NormalizationCache {
 
 impl NormalizationCache {
     pub(super) fn clear(&mut self) {
-        self.normalized.clear();
         self.requires_independent_context.clear();
         self.groups.clear();
         self.sets.clear();
@@ -106,15 +104,7 @@ fn normalize_constraints_for_solver_uncached(
     let mut changed_conjuncts = HashSet::default();
     let normalized = normalize_constraint_batch(
         constraints.iter().map(|constraint| {
-            let normalized = if let Some(normalized) = cache.normalized.get(constraint) {
-                normalized.clone()
-            } else {
-                let normalized = normalize_bool_for_solver(cx, constraint.clone());
-                if !cx.timed_out() {
-                    insert_bounded(&mut cache.normalized, constraint.clone(), normalized.clone());
-                }
-                normalized
-            };
+            let normalized = normalize_bool_for_solver(cx, constraint.clone());
             if normalized != *constraint {
                 mark_conjuncts(&normalized, &mut changed_conjuncts);
             }
@@ -520,12 +510,19 @@ pub(super) fn sorted_bool_exprs_are_subset(
 
 /// Normalizes one boolean expression into an equivalent, solver-friendlier form.
 ///
-/// Every rewrite is optional, so once the run has timed out, the rest stays as it is.
+/// Every rewrite is optional, so once the run has timed out, the rest stays as it is. The rewrites
+/// of a flag normalize the conditions that it combines, several times each, so the results are
+/// memoized: otherwise the work doubles with each flag that a loop adds.
 pub(crate) fn normalize_bool_for_solver(cx: &mut SymCx, expr: SymBoolExpr) -> SymBoolExpr {
-    if cx.timed_out() {
+    if expr.as_const().is_some() || cx.timed_out() {
         return expr;
     }
-    expr.fold(cx, &mut normalize_bool_node_for_solver)
+    if let Some(normalized) = cx.solver_normalized_bool(&expr) {
+        return normalized;
+    }
+    let normalized = expr.fold(cx, &mut normalize_bool_node_for_solver);
+    cx.record_solver_normalized_bool(expr, normalized.clone());
+    normalized
 }
 
 impl SymBoolExpr {
