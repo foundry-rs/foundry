@@ -162,9 +162,9 @@ contract NamedCallArgsInChain {
                 firstExtremelyLongArgumentName: firstExtremelyLongValueName,
                 secondExtremelyLongArgumentName: secondExtremelyLongValueName
             });
-        Root.first({a: a}).
+        Root.first({a: a})
             /* preserve */
-            second({
+            .second({
                 firstExtremelyLongArgumentName: firstExtremelyLongValueName,
                 secondExtremelyLongArgumentName: secondExtremelyLongValueName
             });

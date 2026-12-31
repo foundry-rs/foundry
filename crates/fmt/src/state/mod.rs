@@ -148,6 +148,8 @@ pub(super) struct State<'sess, 'ast> {
     chained_named_call: Option<ChainedNamedCall>,
     // Whether to skip the index soft breaks because the callee fits inline.
     skip_index_break: bool,
+    // The start of the member or call chain whose links are already indented.
+    indented_chain: Option<BytePos>,
     // Whether inside an `emit` or `revert` call with a qualified path, or not.
     emit_or_revert: bool,
     // Whether inside a variable initialization expression, or not.
@@ -270,6 +272,7 @@ impl<'sess> State<'sess, '_> {
             call_with_opts_and_args: false,
             chained_named_call: None,
             skip_index_break: false,
+            indented_chain: None,
             binary_expr: None,
             return_bin_expr: false,
             emit_or_revert: false,

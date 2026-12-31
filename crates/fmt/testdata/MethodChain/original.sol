@@ -18,4 +18,23 @@ factory()
 // preserve
 .first().second();
 }
+
+function commentsBetweenLinks() external {
+result = value
+// first
+.first()
+// second
+.second();
+result = value
+// field
+.field;
+result = value // trailing
+.first();
+result = value. // after the dot
+first();
+value
+// first
+.first().second();
+result = value /* mixed */ .first();
+}
 }

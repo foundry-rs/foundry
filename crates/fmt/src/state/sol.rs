@@ -1108,9 +1108,14 @@ impl<'ast> State<'_, 'ast> {
                     self.s.ibox(0);
                 };
 
-                if has_complex_successor(&rhs.kind, true)
-                    && !matches!(&rhs.kind, ast::ExprKind::Member(..))
-                {
+                let breaks_inside = match &rhs.kind {
+                    // A comment that ends its line breaks the chain it is in.
+                    ast::ExprKind::Member(..) => {
+                        self.has_comment_before_with(rhs.span.hi(), |cmnt| cmnt.style.ends_line())
+                    }
+                    kind => has_complex_successor(kind, true),
+                };
+                if breaks_inside {
                     // delegate breakpoints to `self.commasep(..)` for complex successors
                     if !self.is_bol_or_only_ind() {
                         let needs_offset = !callee_doesnt_fit
@@ -1602,24 +1607,27 @@ impl<'ast> State<'_, 'ast> {
                 }
             }
             ast::ExprKind::Member(member_expr, ident) => {
+                // A comment that ends its line puts the member on a line of its own.
+                let breaks = self.has_comment_before_with(ident.span.lo(), |cmnt| {
+                    cmnt.pos() >= member_expr.span.hi() && cmnt.style.ends_line()
+                });
                 self.print_member_or_call_chain(
                     member_expr,
-                    MemberOrCallArgs::Member(self.estimate_size(ident.span)),
+                    MemberOrCallArgs::Member(self.estimate_size(ident.span), breaks),
                     |s| {
-                        let has_mixed_comment = s
+                        s.cursor.advance_to(member_expr.span.hi(), true);
+                        // Comments on either side of the dot go before it.
+                        let break_before_suffix = if s
                             .peek_comment_between(member_expr.span.hi(), ident.span.lo())
-                            .is_some_and(|comment| comment.style.is_mixed());
-                        let break_before_suffix = if has_mixed_comment {
+                            .is_some()
+                        {
                             s.print_comments(
                                 ident.span.lo(),
                                 CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
-                            );
-                            true
+                            )
+                            .is_some_and(|cmnt| cmnt.is_mixed())
                         } else {
-                            !s.print_trailing_comment(member_expr.span.hi(), Some(ident.span.lo()))
-                                && s.peek_comment_between(member_expr.span.hi(), ident.span.lo())
-                                    .is_none()
-                                && s.member_suffix_emits_break(expr, member_expr)
+                            s.member_suffix_emits_break(expr, member_expr)
                         };
                         if break_before_suffix {
                             s.zerobreak();
@@ -2019,6 +2027,7 @@ impl<'ast> State<'_, 'ast> {
         }
 
         let (mut extra_box, skip_cache) = (false, self.skip_index_break);
+        let indented_chain = self.indented_chain;
         let parent_is_chain = self.call_stack.last().copied().is_some_and(|call| call.is_chained());
         if !parent_is_chain {
             // Estimate sizes of callee and optional member
@@ -2040,13 +2049,15 @@ impl<'ast> State<'_, 'ast> {
             let keep_chain_inline = self
                 .chained_named_call
                 .is_some_and(|call| call.keep_inline && call.callee.contains(child_expr.span));
-            let chain_has_indent = !keep_chain_inline
-                && (is_call_chain(&child_expr.kind, true)
-                    || !(no_cmnt_or_mixed
-                        || matches!(&child_expr.kind, ast::ExprKind::CallOptions(..)))
-                    || !callee_fits_line
-                    || (member_depth(0, child_expr) >= 2
-                        && (!total_fits_line || member_or_args.has_comments())));
+            let chain_lo = child_expr.span.lo();
+            let chain_has_indent = member_or_args.breaks() && indented_chain != Some(chain_lo)
+                || !keep_chain_inline
+                    && (is_call_chain(&child_expr.kind, true)
+                        || !(no_cmnt_or_mixed
+                            || matches!(&child_expr.kind, ast::ExprKind::CallOptions(..)))
+                        || !callee_fits_line
+                        || (member_depth(0, child_expr) >= 2
+                            && (!total_fits_line || member_or_args.has_comments())));
 
             // Start a new chain if needed
             if is_call_chain(&child_expr.kind, false) {
@@ -2054,6 +2065,7 @@ impl<'ast> State<'_, 'ast> {
             }
 
             if chain_has_indent {
+                self.indented_chain = Some(chain_lo);
                 self.s.cbox(self.ind);
             } else {
                 self.skip_index_break = true;
@@ -2063,6 +2075,7 @@ impl<'ast> State<'_, 'ast> {
 
         // Recursively print the child/prefix expression.
         self.print_expr(child_expr);
+        self.indented_chain = indented_chain;
 
         // If an extra box was opened, close it
         if extra_box {
@@ -3429,26 +3442,31 @@ impl<'ast> State<'_, 'ast> {
 
 #[derive(Debug)]
 enum MemberOrCallArgs {
-    Member(usize),
+    Member(usize, bool),
     CallArgs(usize, bool),
 }
 
 impl MemberOrCallArgs {
     const fn size(&self) -> usize {
         match self {
-            Self::CallArgs(size, ..) | Self::Member(size) => *size,
+            Self::CallArgs(size, ..) | Self::Member(size, ..) => *size,
         }
     }
 
     const fn member_size(&self) -> usize {
         match self {
             Self::CallArgs(..) => 0,
-            Self::Member(size) => *size,
+            Self::Member(size, ..) => *size,
         }
     }
 
     const fn has_comments(&self) -> bool {
         matches!(self, Self::CallArgs(.., true))
+    }
+
+    /// Whether a comment puts the member on a line of its own.
+    const fn breaks(&self) -> bool {
+        matches!(self, Self::Member(.., true))
     }
 }
 
