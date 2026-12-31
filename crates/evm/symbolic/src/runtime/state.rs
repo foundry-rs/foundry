@@ -1561,12 +1561,12 @@ impl PathState {
         self.expected_emits = reverted.expected_emits;
     }
 
-    /// Returns whether a reverted top-level call that led from `before` to this state left
-    /// anything behind that a later call or check can observe.
+    /// Returns whether the top-level call that led from `before` to this state left anything
+    /// behind that a later call or check can observe.
     ///
     /// If not, a concrete sequence reaches the same state without the call, so whatever can follow
     /// here can also follow `before`. All fields are listed, so that a new one has to be sorted in.
-    pub(crate) fn reverted_call_changed_state(&self, before: &Self) -> bool {
+    pub(crate) fn call_changed_state(&self, before: &Self) -> bool {
         let Self {
             block,
             gas_price,
@@ -1590,6 +1590,11 @@ impl PathState {
             storage_load_hooks,
             storage_store_hooks,
             mapping_storage_store_hooks,
+            // Only a successful call hands these on.
+            expected_revert_failed,
+            storage_hook_active,
+            pending_storage_hook_revert,
+            persistent_writes,
             // Only matter to an expectation that is pending, which counts as a change below.
             first_failed_callee: _,
             first_reverted_callee: _,
@@ -1601,8 +1606,7 @@ impl PathState {
             svm_returns: _,
             random_returns: _,
             recorded_logs_generation: _,
-            // A reverted call does not hand these on, or the next call starts without them.
-            expected_revert_failed: _,
+            // The next call starts without them, or keeps them for the whole run.
             depth: _,
             call_depth: _,
             call_depth_base: _,
@@ -1621,9 +1625,6 @@ impl PathState {
             skip_payloads: _,
             memory_halt_pc: _,
             mapping_hook_keccak_preimages: _,
-            storage_hook_active: _,
-            pending_storage_hook_revert: _,
-            persistent_writes: _,
             // Only fuzz tests and equivalence checks use these.
             reverter: _,
             unknown_calls: _,
@@ -1652,7 +1653,11 @@ impl PathState {
             || *storage_load_hooks != before.storage_load_hooks
             || *storage_store_hooks != before.storage_store_hooks
             || *mapping_storage_store_hooks != before.mapping_storage_store_hooks
-            || world.reverted_call_changed_state(&before.world)
+            || *expected_revert_failed != before.expected_revert_failed
+            || *storage_hook_active != before.storage_hook_active
+            || *pending_storage_hook_revert != before.pending_storage_hook_revert
+            || persistent_writes.len() != before.persistent_writes.len()
+            || world.call_changed_state(&before.world)
     }
 
     /// Returns `true` if the path can be materialized into a replayable corpus seed.
@@ -5851,9 +5856,9 @@ impl SymbolicWorld {
         self.storage_snapshots = std::mem::take(&mut other.storage_snapshots);
     }
 
-    /// Returns whether a reverted top-level call that led from `before` to this world left
-    /// anything behind, like [`PathState::reverted_call_changed_state`].
-    fn reverted_call_changed_state(&self, before: &Self) -> bool {
+    /// Returns whether the top-level call that led from `before` to this world left anything
+    /// behind, like [`PathState::call_changed_state`].
+    fn call_changed_state(&self, before: &Self) -> bool {
         let Self {
             state,
             snapshots,
