@@ -2129,3 +2129,50 @@ fn whitespace_after_block_comments_does_not_move_them() {
         assert_eq!(format(&source, path, config.clone()), expected);
     }
 }
+
+#[test]
+fn wrapped_comment_does_not_change_the_next_statement() {
+    let source = r#"contract C {
+    function f() external {
+        if (a) {
+            // replace facet address with last facet address and delete last facet address
+            uint256 lastFacetAddressPosition = ds.facetAddresses.length - 1;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (a) {
+            // replace facet address with last facet address and delete last
+            // facet address
+            uint256 lastFacetAddressPosition = ds.facetAddresses.length - 1;
+        }
+    }
+}
+"#;
+    let config =
+        Arc::new(FormatterConfig { line_length: 80, wrap_comments: true, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
+fn blank_line_before_the_first_statement_does_not_change_it() {
+    let source = |blank_line: &str| {
+        format!(
+            r#"contract C {{
+    function _castVote(uint256 proposalId, address account, uint8 support, string memory reason)
+        internal
+        returns (uint256)
+    {{{blank_line}
+        uint256 deltaWeight = super._castVote(proposalId, account, support, reason);
+        return deltaWeight;
+    }}
+}}
+"#
+        )
+    };
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(&source("\n"), path, config.clone()), format(&source(""), path, config));
+}

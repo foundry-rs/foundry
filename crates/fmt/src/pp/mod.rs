@@ -162,8 +162,8 @@ impl Printer {
                 return self.margin as usize;
             }
 
-            // Stop at first non-end token.
-            if !matches!(token, Token::End) {
+            // Stop at the first token that is printed on the new line.
+            if !matches!(token, Token::Begin(_) | Token::End) {
                 break;
             }
         }

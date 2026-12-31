@@ -692,8 +692,7 @@ impl<'ast> State<'_, 'ast> {
                     !self.inline_config.is_disabled(Span::new(block_lo, block_lo + BytePos(1)))
                         && !self.handle_span(self.cursor.span(block_lo), true);
                 // Blank lines before the first statement are dropped.
-                while !enabled
-                    && self.cursor.enabled
+                while (enabled || self.cursor.enabled)
                     && self
                         .peek_comment()
                         .is_some_and(|cmnt| cmnt.style.is_blank() && cmnt.span.hi() < block_lo)
