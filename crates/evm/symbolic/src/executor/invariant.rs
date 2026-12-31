@@ -381,6 +381,11 @@ impl SymbolicExecutor {
     }
 
     /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    ///
+    /// Returns `None` if the model of `state` breaks a constraint with real hashes, which leaves
+    /// the run incomplete, or if it needs unwritten storage, which the replay reads as zero. The
+    /// run then looks for another one, and reports the first that needs unwritten storage only if
+    /// it finds none.
     pub(super) fn invariant_counterexample(
         &mut self,
         kind: SymbolicInvariantCounterexampleKind,
@@ -388,7 +393,15 @@ impl SymbolicExecutor {
         state: &PathState,
         completed_paths: usize,
     ) -> Result<Option<SymbolicInvariantRunResult>, SymbolicError> {
-        let model = self.witness_model(state, true)?;
+        let model = match self.witness_model(state, true) {
+            Ok(model) => model,
+            // Other sequences may still fail with a model that validates.
+            Err(SymbolicError::InvalidKeccakModel) => {
+                self.defer_over_hard_arithmetic(DeferredIncomplete::InvalidKeccakModel);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         let (sequence, storage) = self.materialize_sequence(steps, state, &model)?;
         let needs_unwritten_storage = self.model_needs_unwritten_storage(state, &model);
         let counterexample = SymbolicInvariantRunResult::Counterexample {

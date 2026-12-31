@@ -155,7 +155,7 @@ impl SymbolicExecutor {
     }
 
     /// Defers `reason` unless a reason other than hard arithmetic is already deferred.
-    fn defer_over_hard_arithmetic(&mut self, reason: DeferredIncomplete) {
+    pub(super) fn defer_over_hard_arithmetic(&mut self, reason: DeferredIncomplete) {
         if self
             .deferred_incomplete
             .is_none_or(|reason| reason == DeferredIncomplete::HardArithmetic)

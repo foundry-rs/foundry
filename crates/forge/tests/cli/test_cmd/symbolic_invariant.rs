@@ -4,7 +4,7 @@ use super::symbolic_helpers::{
     symbolic_contract_json, symbolic_test, symbolic_test_json,
 };
 use alloy_primitives::address;
-use foundry_config::InvariantDepthMode;
+use foundry_config::{InvariantDepthMode, SymbolicStorageLayout};
 use foundry_test_utils::{TestCommand, forgetest_init, str, util::OutputExt};
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -5294,6 +5294,110 @@ Warning: invariant_atMostTwoCalls() is not proven: symbolic invariant counterexa
 Warning: Counterexample artifact: [..]
 Warning: Counterexample artifact: [..]
 
+"#]]);
+}
+
+// The slot is cut from the hash of a symbolic key, and the solver cannot name a key with the hash
+// that its model needs. Such a failing path does not end the search for a failing sequence.
+#[forgetest_init]
+fn symbolic_invariant_searches_past_unvalidated_hashes(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.storage_layout = SymbolicStorageLayout::ZeroInit;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantRows.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Rows {
+    mapping(uint256 => uint256) rows;
+    bool public flipped;
+
+    function set(uint256 key, uint256 value) public {
+        assembly {
+            mstore(0, key)
+            mstore(32, rows.slot)
+            sstore(and(keccak256(0, 64), 0xffffffffffffffff), value)
+        }
+    }
+
+    function setChecked(uint256 key, uint256 value) external {
+        bool before = flipped;
+        set(key, value);
+        assert(flipped == before);
+    }
+
+    function flip() external {
+        flipped = true;
+    }
+}
+
+abstract contract SymbolicRowsTest is Test {
+    Rows rows = new Rows();
+
+    function target(bytes4 first) internal {
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = first;
+        selectors[1] = Rows.flip.selector;
+        targetContract(address(rows));
+        targetSelector(FuzzSelector({addr: address(rows), selectors: selectors}));
+        targetSender(address(this));
+    }
+
+    function invariant_notFlipped() public view {
+        assertFalse(rows.flipped());
+    }
+}
+
+contract SymbolicRows is SymbolicRowsTest {
+    function setUp() public {
+        target(Rows.set.selector);
+    }
+}
+
+contract SymbolicRowsSuite is SymbolicRowsTest {
+    function setUp() public {
+        target(Rows.set.selector);
+    }
+
+    function invariant_holds() public pure {}
+}
+
+contract SymbolicRowsHandler is SymbolicRowsTest {
+    function setUp() public {
+        target(Rows.setChecked.selector);
+    }
+}
+"#,
+    );
+
+    for contract in ["^SymbolicRows$", "SymbolicRowsHandler"] {
+        assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract(contract)))
+            .failure()
+            .stdout_eq(str![[r#"
+...
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=flip() [ARGS]
+ invariant_notFlipped() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicRowsSuite")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_holds() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=flip() [ARGS]
+ invariant_notFlipped() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
 "#]]);
 }
 

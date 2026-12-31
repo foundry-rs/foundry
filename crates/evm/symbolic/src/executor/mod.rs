@@ -133,8 +133,8 @@ struct SequenceStepTemplate {
 enum InvariantCheckOutcome {
     /// A path failed.
     Failed(SymbolicInvariantRunResult),
-    /// No path failed, unless its counterexample was set aside because it needs unwritten storage.
-    /// Holds the states of the paths that passed.
+    /// No path failed, unless its counterexample was set aside because it needs unwritten storage
+    /// or because real hashes refute its model. Holds the states of the paths that passed.
     Completed(Vec<PathState>),
 }
 
