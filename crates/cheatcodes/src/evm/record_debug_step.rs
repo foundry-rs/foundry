@@ -113,24 +113,17 @@ fn get_stack_inputs_for_opcode(opcode: u8, stack: Option<&[U256]>) -> Vec<U256> 
 }
 
 fn get_slice_from_memory(memory: &Bytes, start_index: usize, size: usize) -> Bytes {
-    let memory_len = memory.len();
-
     let end_bound = start_index + size;
 
     // Return the bytes if data is within the range.
-    if start_index < memory_len && end_bound <= memory_len {
+    if end_bound <= memory.len() {
         return memory.slice(start_index..end_bound);
     }
 
-    // Pad zero bytes if attempting to load memory partially out of range.
-    if start_index < memory_len && end_bound > memory_len {
-        let mut result = memory.slice(start_index..memory_len).to_vec();
-        result.resize(size, 0u8);
-        return Bytes::from(result);
-    }
-
-    // Return empty bytes with the size if not in range at all.
-    Bytes::from(vec![0u8; size])
+    // Pad zero bytes if attempting to load memory partially or fully out of range.
+    let mut result = memory.get(start_index..).unwrap_or_default().to_vec();
+    result.resize(size, 0u8);
+    Bytes::from(result)
 }
 
 #[cfg(test)]
