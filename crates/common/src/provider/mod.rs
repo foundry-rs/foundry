@@ -413,6 +413,11 @@ impl<N: Network> ProviderBuilder<N> {
         self.url.as_ref().ok()
     }
 
+    /// Returns whether the provider connects to the endpoint over HTTP.
+    pub fn is_http(&self) -> bool {
+        self.url().is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+    }
+
     /// Constructs the `RetryProvider` taking all configs into account.
     pub fn build(self) -> Result<RetryProvider<N>> {
         Ok(RootProvider::new(self.build_client()?))
@@ -769,6 +774,18 @@ mod tests {
         for url in ["", " "] {
             let builder = ProviderBuilder::<AnyNetwork>::new(url);
             assert_eq!(builder.url.unwrap_err().to_string(), "the RPC URL is empty");
+        }
+    }
+
+    #[test]
+    fn http_providers_are_detected_after_normalization() {
+        let is_http = |url| ProviderBuilder::<AnyNetwork>::new(url).is_http();
+        for url in ["https://example.com", "http://localhost:8545", "localhost:8545", "127.0.0.1:1"]
+        {
+            assert!(is_http(url), "{url}");
+        }
+        for url in ["wss://example.com", "ws://localhost:8546", "file:///tmp/geth.ipc", ""] {
+            assert!(!is_http(url), "{url}");
         }
     }
 
