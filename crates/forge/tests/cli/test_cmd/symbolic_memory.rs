@@ -1608,6 +1608,57 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// An element of a memory array is one word. Put together from 32 selected bytes, symbolic elements
+// are too large for the integer encoding, without which the solver does not decide an index such as
+// `i % 3`.
+#[forgetest_init]
+fn symbolic_memory_array_elements_are_selected_as_words(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMemoryArray.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract SymbolicMemoryArray is Test {
+    function checkActor(uint256 i) public pure {
+        address[3] memory actors = [address(0x1001), address(0x1002), address(0x1003)];
+        assert(actors[i % 3] != address(0));
+    }
+
+    function checkBoundIndex(uint256 i) public pure {
+        address[3] memory actors = [address(0x1001), address(0x1002), address(0x1003)];
+        assert(actors[bound(i, 0, 2)] != address(0));
+    }
+
+    function checkSymbolicElements(uint256 i, address x, address y, address z) public pure {
+        address[] memory actors = new address[](3);
+        (actors[0], actors[1], actors[2]) = (x, y, z);
+        address actor = actors[i % actors.length];
+        assert(actor == x || actor == y || actor == z);
+    }
+
+    // `i % 3 == 1`.
+    function checkSecondActorIsUnused(uint256 i) public pure {
+        address[3] memory actors = [address(0x1001), address(0x1002), address(0x1003)];
+        assert(actors[i % 3] != address(0x1002));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMemoryArray")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicMemoryArray.t.sol:SymbolicMemoryArray
+[PASS] checkActor(uint256) ([METRICS])
+[PASS] checkBoundIndex(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSecondActorIsUnused(uint256) ([METRICS])
+[PASS] checkSymbolicElements(uint256,address,address,address) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // The path conditions bound a size or an offset without queries, also where the bound is that of a
 // difference, or is only one of several checks that assembly joins with `or`. The query limits are
 // far below the 13 queries that the search for one bound takes.

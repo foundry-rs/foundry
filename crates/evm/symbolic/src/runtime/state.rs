@@ -1197,8 +1197,8 @@ impl PathState {
         self.function_mocks = state.function_mocks.clone();
     }
 
-    /// Loads a 32-byte word from memory, peeling top-level byte `Ite` guards already decided by
-    /// the path constraints before reassembling the word.
+    /// Loads a 32-byte word from memory. For a symbolic offset, the top-level `Ite` guards of the
+    /// word or of its bytes that the path constraints already decide are peeled.
     ///
     /// This only simplifies the returned word without writing back to memory. Running before a
     /// deferred feasibility check is sound because `self.constraints` and
@@ -1206,27 +1206,29 @@ impl PathState {
     pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
         let minimum_offset = self.lower_bound_usize(&offset);
         let maximum_offset = self.upper_bound_usize(cx, &offset);
+        let selected = offset.as_const().is_none();
         let bytes =
             self.frame.memory.load_word_bytes_offset(cx, offset, minimum_offset, maximum_offset);
-        if let Some(word) = bytes.try_word_at(cx, 0) {
-            return word;
-        }
-        let mut raw = (0..32).map(|idx| bytes.byte(cx, idx)).collect::<Vec<_>>();
+        let mut parts = match bytes.try_word_at(cx, 0) {
+            Some(word) if !selected => return word,
+            Some(word) => vec![word],
+            None => (0..32).map(|idx| bytes.byte(cx, idx)).collect(),
+        };
         if !self.constraints.is_empty()
-            && raw.iter().any(|byte| matches!(byte.kind(), SymExprKind::Ite(..)))
+            && parts.iter().any(|part| matches!(part.kind(), SymExprKind::Ite(..)))
         {
             let facts = ConstraintFacts::cached(cx, &self.constraints);
-            for byte in &mut raw {
-                while let SymExprKind::Ite(cond, then_expr, else_expr) = byte.kind() {
+            for part in &mut parts {
+                while let SymExprKind::Ite(cond, then_expr, else_expr) = part.kind() {
                     match facts.eval_known_bool(cond) {
-                        Some(true) => *byte = then_expr.clone(),
-                        Some(false) => *byte = else_expr.clone(),
+                        Some(true) => *part = then_expr.clone(),
+                        Some(false) => *part = else_expr.clone(),
                         None => break,
                     }
                 }
             }
         }
-        SymExpr::from_bytes(cx, raw)
+        if let [word] = &parts[..] { word.clone() } else { SymExpr::from_bytes(cx, parts) }
     }
 
     pub(crate) fn copy_call_output_offset(
