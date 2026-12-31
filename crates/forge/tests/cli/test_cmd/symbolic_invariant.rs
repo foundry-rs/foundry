@@ -1643,7 +1643,7 @@ contract GuardedVault {
 contract NoisyHandler is Test {
     event Ping();
 
-    // The next call starts without the block hash and the met expectation.
+    // The next call starts without the met expectation, and a revert leaves the block hash.
     function succeed() external {
         vm.setBlockhash(0, keccak256("hash"));
         vm.expectEmit();

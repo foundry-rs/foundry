@@ -4696,6 +4696,163 @@ contract SymbolicEip2935 is Test {
     );
 }
 
+// Like in Forge, a hash that `vm.setBlockhash` set outlives reverts and handler calls, but not the
+// isolated call that set it.
+#[forgetest_init]
+fn symbolic_set_blockhash_lifetime(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 3;
+    });
+
+    prj.add_test(
+        "SymbolicSetBlockhash.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSetBlockhash is Test {
+    bytes32 constant HASH = bytes32(uint256(7));
+    uint256 snapshot;
+
+    function setHash() external {
+        vm.setBlockhash(99, HASH);
+    }
+
+    function setHashAndRestore() external {
+        vm.setBlockhash(99, HASH);
+        vm.revertToState(vm.snapshotState());
+    }
+
+    function restoreAndRevert() external {
+        vm.revertToState(snapshot);
+        revert();
+    }
+
+    function checkIsolatedCall(uint256) public {
+        vm.roll(100);
+        this.setHash();
+        assertEq(blockhash(99), HASH);
+    }
+
+    function checkDelegatecall(uint256) public {
+        vm.roll(100);
+        (bool success,) = address(this).delegatecall(abi.encodeCall(this.setHash, ()));
+        assertTrue(success);
+        assertEq(blockhash(99), HASH);
+    }
+
+    function checkIsolatedRestore(uint256) public {
+        vm.roll(100);
+        this.setHashAndRestore();
+        assertEq(blockhash(99), HASH);
+    }
+
+    function checkRevertedRestore(uint256) public {
+        vm.roll(100);
+        snapshot = vm.snapshotState();
+        vm.setBlockhash(99, HASH);
+        try this.restoreAndRevert() {} catch {}
+        assertEq(blockhash(99), HASH);
+        (bool success,) = address(this).delegatecall(abi.encodeCall(this.restoreAndRevert, ()));
+        assertFalse(success);
+        assertEq(blockhash(99), HASH);
+    }
+}
+
+contract BlockhashHandler is Test {
+    bytes32 constant HASH = bytes32(uint256(7));
+    uint256 snapshot;
+    bool public seen;
+    bool public seenAfterRestore;
+
+    function setHash() external {
+        vm.setBlockhash(99, HASH);
+    }
+
+    function look() external {
+        seen = blockhash(99) == HASH;
+    }
+
+    // Takes one step per block, since a revert undoes the storage but not `vm.roll`.
+    function step() external {
+        if (block.number == 100) {
+            snapshot = vm.snapshotState();
+            vm.setBlockhash(99, HASH);
+            vm.roll(101);
+        } else if (block.number == 101) {
+            vm.revertToState(snapshot);
+            vm.roll(102);
+            revert();
+        } else {
+            seenAfterRestore = blockhash(99) == HASH;
+        }
+    }
+}
+
+contract SymbolicSetBlockhashInvariant is Test {
+    BlockhashHandler handler;
+
+    function setUp() public {
+        vm.roll(100);
+        handler = new BlockhashHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_unseen() public view {
+        assertFalse(handler.seen());
+    }
+
+    function invariant_unseenAfterRestore() public view {
+        assertFalse(handler.seenAfterRestore());
+    }
+
+    function invariant_unset() public view {
+        assertTrue(blockhash(99) != bytes32(uint256(7)));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSetBlockhash$"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 4 tests for test/SymbolicSetBlockhash.t.sol:SymbolicSetBlockhash
+[PASS] checkDelegatecall(uint256) ([METRICS])
+[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [..]] checkIsolatedCall(uint256) ([METRICS])
+[PASS] checkIsolatedRestore(uint256) ([METRICS])
+[PASS] checkRevertedRestore(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+
+    cmd.forge_fuse();
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSetBlockhashInvariant")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicSetBlockhash.t.sol:SymbolicSetBlockhashInvariant
+[FAIL: assertion failed]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=setHash() args=[]
+		[SENDER] [SENDER] calldata=look() args=[]
+ invariant_unseen() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 3, shrunk: 3)
+		[SENDER] [SENDER] calldata=step() args=[]
+		[SENDER] [SENDER] calldata=step() args=[]
+		[SENDER] [SENDER] calldata=step() args=[]
+ invariant_unseenAfterRestore() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=setHash() args=[]
+ invariant_unset() ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Block environment cheatcodes and the prepared executor environment.
 
 #[forgetest_init]

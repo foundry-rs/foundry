@@ -244,6 +244,7 @@ impl SymbolicExecutor {
         for mut outcome in outcomes {
             let mut parent = state.clone();
             parent.take_call_outcome_state(&mut outcome.state);
+            parent.settle_block_hashes(state, outcome.status == CallStatus::Success, false);
             parent.restore_storage_hook_state(state);
 
             if outcome.status == CallStatus::Success {

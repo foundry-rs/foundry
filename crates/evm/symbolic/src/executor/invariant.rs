@@ -341,8 +341,6 @@ impl SymbolicExecutor {
         state.state_snapshot_failure = false;
         // Like Forge, a `vm.assumeNoRevert` ends with the root call.
         state.assume_no_revert_next_call = None;
-        // Each sequence call runs with a fresh block hash overlay.
-        state.block.block_hashes.clear();
         // Forge drops an origin that equals the one of the transaction that ran, so whether a
         // symbolic one still replaces the origin of this call stays open.
         if state.pranks.origin_override.as_ref().is_some_and(|origin| origin.as_const().is_none()) {

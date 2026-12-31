@@ -2684,14 +2684,15 @@ impl SymbolicExecutor {
                         }
                     }
                     block.p256_changed |= state.block.p256_changed;
-                    state.block = block;
+                    let block_hashes = std::mem::replace(&mut state.block, block).block_hashes;
                     state.gas_price = gas_price;
                     let forgotten = aliases
                         .into_iter()
                         .filter(|(word, _)| !state.world.has_alias(word))
                         .map(|(_, account)| account)
                         .collect();
-                    state.persistent_writes.push(PersistentWrite::Restore { forgotten });
+                    let restore = PersistentWrite::Restore { forgotten, block_hashes };
+                    state.persistent_writes.push(restore);
                 }
                 if success
                     && (selector == revertToAndDeleteCall::SELECTOR

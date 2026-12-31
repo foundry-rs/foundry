@@ -329,10 +329,13 @@ Current modeling notes:
 - With call isolation (`isolate`, on by default), a `CALL`, `CREATE` (not
   `CREATE2`), or `vm.deployCode` made by the test, a handler, or an invariant
   predicate runs as its own transaction, as in concrete Forge: it starts with
-  empty transient storage, the caller's transient storage is restored after
-  it, and a `CALL` increments the nonce of the caller (the pranked sender under
-  a prank) even when it fails. Cheatcode, console, and `vm.mockCall` calls are
+  empty transient storage, the caller's transient storage and block hashes are
+  restored after it (the hashes unless the call restored a snapshot), and a
+  `CALL` increments the nonce of the caller (the
+  pranked sender under a prank) even when it fails. Cheatcode, console, and `vm.mockCall` calls are
   not isolated.
+  A hash that `vm.setBlockhash` sets anywhere else outlives handler calls, and
+  reverts of calls that restored no snapshot.
 - As in concrete Forge, a new contract starts with empty storage, except for
   slots that the transaction creating it wrote before. With isolation, a value
   the test sets with `vm.store` is therefore gone once a `CREATE`,

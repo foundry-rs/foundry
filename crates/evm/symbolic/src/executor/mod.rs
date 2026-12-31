@@ -204,10 +204,13 @@ impl SymbolicExecutor {
         parent.first_reverted_callee =
             parent.first_reverted_callee.or_else(|| outcome.state.first_reverted_callee.clone());
         parent.take_call_outcome_state(&mut outcome.state);
+        let isolated =
+            state.starts_isolated_transaction(executor) && outcome.state.call_depth_base > 0;
         // An isolated call is its own transaction, so the origin it left ends with it.
-        if state.starts_isolated_transaction(executor) && outcome.state.call_depth_base > 0 {
+        if isolated {
             parent.pranks.origin_override = state.pranks.origin_override.clone();
         }
+        parent.settle_block_hashes(state, outcome.status == CallStatus::Success, isolated);
         parent.end_call_prank();
         // Like Forge's `call_end`, a frame that ends with its own `vm.expectRevert` still pending
         // reverts. If a deeper revert already matched a counted expectation, Forge's depth check

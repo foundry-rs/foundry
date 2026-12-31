@@ -1439,6 +1439,27 @@ impl PathState {
         self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
+    /// Sets the block hashes that the caller sees after a call it made from `outer` ended.
+    ///
+    /// Forge keeps the hashes of `vm.setBlockhash` in the running state, outside the journal, so a
+    /// failed call leaves the ones it set. If it restored a snapshot, it leaves the ones set before
+    /// the first restore. An `isolated` call runs as its own transaction, whose hashes end with it,
+    /// unless a snapshot it restored replaced the running state.
+    pub(crate) fn settle_block_hashes(&mut self, outer: &Self, succeeded: bool, isolated: bool) {
+        let writes = &self.persistent_writes[outer.persistent_writes.len()..];
+        let replaced = writes.iter().find_map(|write| match write {
+            PersistentWrite::Restore { block_hashes, .. } => Some(block_hashes),
+            _ => None,
+        });
+        let block_hashes = match replaced {
+            Some(_) if succeeded => return,
+            _ if isolated => &outer.block.block_hashes,
+            Some(block_hashes) => block_hashes,
+            None => return,
+        };
+        self.block.block_hashes = block_hashes.clone();
+    }
+
     /// Drops logs recorded by a failed call that started with `len` logs in `generation`.
     ///
     /// If the buffer was replaced during the call, every log it holds was recorded by the call.
@@ -1469,6 +1490,7 @@ impl PathState {
         let recorded_logs_generation = self.recorded_logs_generation;
         self.take_noncommitting_check_state(&mut reverted);
         self.world.keep_cached_slots_from(&reverted.world);
+        reverted.settle_block_hashes(self, false, false);
         self.take_inspector_state(&mut reverted);
         self.world.take_snapshots_from(&mut reverted.world);
         self.recorded_logs = reverted.recorded_logs;
@@ -1554,7 +1576,7 @@ impl PathState {
             || assume_no_revert_next_call.is_some()
             || before.expected_revert.is_some()
             || before.assume_no_revert_next_call.is_some()
-            || block.changed_for_next_call(&before.block)
+            || *block != before.block
             || *gas_price != before.gas_price
             || *pranks != before.pranks
             || *recorded_logs != before.recorded_logs
@@ -3237,7 +3259,7 @@ impl PathState {
         };
         let aliases = self.world.non_created_symbolic_address_aliases();
         let forgotten = writes.iter().flat_map(|write| match write {
-            PersistentWrite::Restore { forgotten } => forgotten.as_slice(),
+            PersistentWrite::Restore { forgotten, .. } => forgotten.as_slice(),
             _ => &[],
         });
         for &account in forgotten {
@@ -8248,12 +8270,6 @@ pub(crate) struct SymbolicBlock {
 }
 
 impl SymbolicBlock {
-    /// Returns whether a call that starts here runs in another environment than one that starts in
-    /// `before`. Each call starts without the block hashes set in an earlier one.
-    fn changed_for_next_call(&self, before: &Self) -> bool {
-        Self { block_hashes: before.block_hashes.clone(), ..self.clone() } != *before
-    }
-
     pub(crate) fn new(cx: &mut SymCx) -> Self {
         Self {
             chain_id: SymExpr::one(cx),
@@ -8430,6 +8446,8 @@ pub(crate) enum PersistentWrite {
     Restore {
         /// Representative accounts of the address words that the snapshot does not know.
         forgotten: Vec<Address>,
+        /// The block hashes that were set before the restore.
+        block_hashes: HashMap<U256, SymExpr>,
     },
     /// Stands in for a write that [`PathState::settle_fixed_addresses`] dropped.
     Dropped,
