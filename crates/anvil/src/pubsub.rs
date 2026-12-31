@@ -99,11 +99,7 @@ where
                         }
                     }
                     ChainNotification::RemovedLogs(logs) => {
-                        let mut removed = filter_removed_logs(&logs, &self.filter);
-                        removed.retain(|log| {
-                            !log.block_hash.is_some_and(|hash| self.skipped.contains(&hash))
-                        });
-                        removed
+                        filter_removed_logs(&logs, &self.filter, &self.skipped)
                     }
                 };
                 if logs.is_empty() {
@@ -227,16 +223,9 @@ where
                 Poll::Ready(res)
             }
             Self::TempoConsensus(events, id) => {
-                let res = ready!(events.poll_next_unpin(cx)).map(|event| {
-                    let params = EthSubscriptionParams {
-                        subscription: id.clone(),
-                        result: to_rpc_result(&*event),
-                    };
-                    EthSubscriptionResponse {
-                        jsonrpc: Version::V2,
-                        method: "consensus_event",
-                        params,
-                    }
+                let res = ready!(events.poll_next_unpin(cx)).map(|event| EthSubscriptionResponse {
+                    method: "consensus_event",
+                    ..subscription_response(id, to_rpc_result(&*event))
                 });
                 Poll::Ready(res)
             }
@@ -314,16 +303,18 @@ where
 /// Returns all logs of reorged out blocks that match the given filter.
 ///
 /// The logs are expected to already be marked as `removed` and carry the metadata of the block
-/// they were originally included in, so the filter is applied against that metadata.
-pub fn filter_removed_logs(logs: &[Log], filter: &FilteredParams) -> Vec<Log> {
+/// they were originally included in, so the filter is applied against that metadata. Logs of
+/// `skipped` blocks are dropped because their logs were never delivered.
+pub fn filter_removed_logs(logs: &[Log], filter: &FilteredParams, skipped: &B256Set) -> Vec<Log> {
     logs.iter()
         .filter(|log| {
-            log_matches(
-                filter,
-                log.block_number.unwrap_or_default(),
-                log.block_hash.unwrap_or_default(),
-                &log.inner,
-            )
+            !log.block_hash.is_some_and(|hash| skipped.contains(&hash))
+                && log_matches(
+                    filter,
+                    log.block_number.unwrap_or_default(),
+                    log.block_hash.unwrap_or_default(),
+                    &log.inner,
+                )
         })
         .cloned()
         .collect()
