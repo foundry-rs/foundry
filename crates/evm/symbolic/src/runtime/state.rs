@@ -2135,6 +2135,17 @@ impl PathState {
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
     ) -> Result<(), SymbolicError> {
+        self.settle_fixed_addresses_if(cx, executor, |_, _| true)
+    }
+
+    /// Like [`Self::settle_fixed_addresses`], but only settles the words for whose representative
+    /// account and fixed account `settles` holds.
+    fn settle_fixed_addresses_if(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        settles: impl Fn(Address, Address) -> bool,
+    ) -> Result<(), SymbolicError> {
         for (word, representative) in self.world.symbolic_address_aliases() {
             let address = word.clone().address_operand(cx);
             let secondary_addresses = self
@@ -2149,7 +2160,9 @@ impl PathState {
             let Some(value) = value else { continue };
             // A contract created at the representative account, as with a symbolic CREATE2
             // salt, stays there, since its constructor may still run at that address.
-            if self.world.created_accounts.contains(&representative) {
+            if self.world.created_accounts.contains(&representative)
+                || !settles(representative, word_to_address(value))
+            {
                 continue;
             }
             // Code on the representative account may run in a caller frame, which keeps its
@@ -3081,6 +3094,14 @@ impl PathState {
         let mut nonce_writes = HashMap::<Address, (Option<u64>, i128)>::default();
         let mut restored = false;
         let writes = self.persistent_writes.split_off(start);
+        // The failed frame may have fixed a symbolic address to an account and then changed the
+        // nonce written through the address, so that address settles first. One that the frame had
+        // not settled when it failed still has its writes on the representative account, so it
+        // settles after this replay, as does one that no write concerns.
+        let written = writes.iter().filter_map(PersistentWrite::address).collect::<Vec<_>>();
+        self.settle_fixed_addresses_if(cx, executor, |representative, account| {
+            written.contains(&account) && !written.contains(&representative)
+        })?;
         self.ensure_replayable_deals(cx, &writes)?;
         for write in writes {
             match write {
@@ -8474,5 +8495,13 @@ impl PersistentWrite {
     /// Returns whether this is a balance write to `account`.
     fn sets_balance(&self, account: Address) -> bool {
         matches!(self, Self::Balance { address, .. } if *address == account)
+    }
+
+    /// Returns the account whose balance or nonce this changes.
+    const fn address(&self) -> Option<Address> {
+        match self {
+            Self::Balance { address, .. } | Self::Nonce { address, .. } => Some(*address),
+            Self::Restore { .. } | Self::Dropped => None,
+        }
     }
 }

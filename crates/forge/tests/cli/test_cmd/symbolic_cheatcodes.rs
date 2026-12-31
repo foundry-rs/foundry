@@ -7065,6 +7065,72 @@ Ran 1 test for test/SymbolicSelfdestructToItself.t.sol:SymbolicSelfdestructToIts
 "#]]);
 }
 
+// A balance and a nonce that a failed call sets through a symbolic address survive the revert.
+#[forgetest_init]
+fn symbolic_failed_call_keeps_writes_through_free_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicWritesInFailedCall.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicWritesInFailedCall is Test {
+    address constant LATE = address(0xBEEF);
+
+    function lowerNonceAndRevert(address who) external {
+        LATE.call("");
+        vm.setNonceUnsafe(who, 5);
+        revert();
+    }
+
+    // Fails: the nonce that the failed call sets once it fixed the address survives the revert.
+    function checkNonceInFixingCall(address who) public {
+        vm.setNonceUnsafe(who, 10);
+        try this.lowerNonceAndRevert(who) {} catch {}
+        assert(who != LATE || vm.getNonce(who) == 10);
+    }
+
+    function writeAndFail(address who) external {
+        vm.deal(who, 7);
+        vm.setNonceUnsafe(who, 4);
+        require(who != LATE);
+    }
+
+    // Fails: what the failed call wrote through the address survives the revert, also where only
+    // its last comparison fixes the address.
+    function checkWritesInFailedCall(address who) public {
+        try this.writeAndFail(who) {} catch {}
+        assert(vm.getNonce(LATE) != 4 || LATE.balance != 7);
+    }
+
+    function requireOther(address who) external pure {
+        require(who != LATE);
+    }
+
+    function catchLate(address who) external {
+        try this.requireOther(who) {} catch {}
+    }
+
+    // Holds: a failed call that only compares the address writes nothing.
+    function checkComparedInFailedCall(address who) public {
+        vm.deal(who, 5);
+        vm.deal(LATE, 9);
+        this.catchLate(who);
+        assert(LATE.balance == 9);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicWritesInFailedCall"))).failure().stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicWritesInFailedCall.t.sol:SymbolicWritesInFailedCall
+[PASS] checkComparedInFailedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkNonceInFixingCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkWritesInFailedCall(address) ([METRICS])
+...
+"#]]);
+}
+
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
 #[forgetest_init]
 fn symbolic_vm_call_and_emit_expectations(prj: _, cmd: _) {
