@@ -158,6 +158,39 @@ contract SimpleComments {
             // uint80 answeredInRound
         ) = dataFeedContract.latestRoundData();
     }
+
+    // Comments that share a line keep sharing it.
+    /* one */ /* two */
+    uint256 e;
+    /* one */ /* two */ /* three */
+    uint256 f;
+    /* one */ // two
+    uint256 g;
+
+    function test7(
+        uint256 a,
+        /* one */ /* two */
+        uint256 b
+    )
+        public
+    {
+        /* one */ /* two */ /* three */
+        h(
+            a,
+            /* one */ /* two */ /* three */
+            b
+        );
+        (
+            uint256 c,
+            /* one */, /* two */ /* three */,
+            uint256 d
+        ) = h(a, b);
+        (
+            c, /* one */ /* two */
+            ,
+            d
+        ) = h(a, b);
+    }
 }
 
 /*

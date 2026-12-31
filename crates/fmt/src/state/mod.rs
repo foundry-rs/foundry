@@ -1108,9 +1108,9 @@ impl<'sess> State<'sess, '_> {
             }
 
             // A comment that follows another one on its source line is not on a line of its own,
-            // even without code before it, so it trails the previous comment.
-            if self.config.docs_style == DocCommentStyle::Line
-                && cmnt.style.is_isolated()
+            // even without code before it, so it trails the previous comment. Splitting them would
+            // take a run per comment, as it changes the style of the one before.
+            if cmnt.style.is_isolated()
                 && !self.is_bol_or_only_ind()
                 && previous_hi
                     .is_some_and(|hi| self.source_line(hi) == self.source_line(cmnt.span.lo()))
@@ -1181,7 +1181,9 @@ impl<'sess> State<'sess, '_> {
 
             last_style = Some(cmnt.style);
             previous_mixed_at_bol = cmnt.style.is_mixed() && self.is_bol_or_only_ind();
-            previous_hi = Some(cmnt.span.hi());
+            // Block doc comments are printed on lines of their own.
+            previous_hi = (!cmnt.is_doc || self.config.docs_style == DocCommentStyle::Line)
+                .then_some(cmnt.span.hi());
             self.print_comment(cmnt, config);
             config = config_cache;
         }

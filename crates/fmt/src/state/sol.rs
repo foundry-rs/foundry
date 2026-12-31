@@ -1736,12 +1736,7 @@ impl<'ast> State<'_, 'ast> {
                 span.hi(),
                 |this, expr| match expr.as_ref() {
                     SpannedOption::Some(expr) => this.print_expr(expr),
-                    SpannedOption::None(span) => {
-                        this.print_comments(
-                            span.hi(),
-                            CommentConfig::skip_ws().mixed_no_break_post(),
-                        );
-                    }
+                    SpannedOption::None(span) => this.print_omitted_item(span),
                 },
                 |expr| match expr.as_ref() {
                     SpannedOption::Some(expr) => expr.span,
@@ -2475,9 +2470,7 @@ impl<'ast> State<'_, 'ast> {
             tuple_hi,
             |this, var| match var {
                 SpannedOption::Some(var) => this.print_var(var, true),
-                SpannedOption::None(span) => {
-                    this.print_comments(span.hi(), CommentConfig::skip_ws().mixed_no_break_post());
-                }
+                SpannedOption::None(span) => this.print_omitted_item(*span),
             },
             |var| match var {
                 SpannedOption::Some(var) => var.span,
@@ -2508,6 +2501,16 @@ impl<'ast> State<'_, 'ast> {
         self.print_expr(init_expr);
         self.end();
         self.end();
+    }
+
+    /// Prints the comments of an omitted item of a tuple.
+    fn print_omitted_item(&mut self, span: Span) {
+        let mut config = CommentConfig::skip_ws().mixed_no_break_post();
+        if !self.ends_with('(') {
+            // Separate them from the comma before the item.
+            config = config.mixed_prev_space();
+        }
+        self.print_comments(span.hi(), config);
     }
 
     /// Prints a `for` loop statement, including its initializer, condition,
