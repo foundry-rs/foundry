@@ -4009,6 +4009,9 @@ impl EthApi<FoundryNetwork> {
                     Some(block_request),
                     |state, block_env, monad_context| {
                         let mut cache_db = CacheDB::new(&*state);
+                        let precompile_overrides = this
+                            .backend
+                            .call_precompile_overrides(state_override.as_ref(), &block_env)?;
                         if let Some(state_override) = state_override {
                             apply_state_overrides(state_override, &mut cache_db)?;
                         }
@@ -4020,6 +4023,7 @@ impl EthApi<FoundryNetwork> {
                                 block_env,
                                 monad_context,
                                 deadline,
+                                &precompile_overrides,
                             )?;
 
                         Ok(AccessListResult {
@@ -7113,6 +7117,7 @@ mod tests {
                         block,
                         context,
                         Instant::now(),
+                        &PrecompileOverrides::default(),
                     )
                 })
                 .await
