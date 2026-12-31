@@ -1854,7 +1854,7 @@ pub struct Config {
     /// - `paths` (required): a glob matched against source paths, absolute or relative to the
     ///   project root, such as `src/Counter.sol`, `src/{Counter,Factory}.sol` or `src/v1/**`.
     /// - `version`: a solc version requirement with an explicit operator, such as `=0.8.11`,
-    ///   `>=0.8.11` or `>=0.8.11 <0.9.0`; bare versions such as `0.8.11` are rejected.
+    ///   `>=0.8.11` or `>=0.8.11, <0.9.0`; bare versions such as `0.8.11` are rejected.
     /// - `compiler`: the compiler that builds the matched paths instead of the one set by `solc`
     ///   or `--use`: `solc` for a solc release selected by version, or any value `solc` takes,
     ///   such as `solar`, `solar:<version>` or a path. Unlike the other keys, it doesn't extend to

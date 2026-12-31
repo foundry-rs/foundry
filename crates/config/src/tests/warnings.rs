@@ -286,6 +286,24 @@ fn accepts_explicit_version_requirements() {
     });
 }
 
+// The error for an invalid requirement must only recommend requirements that parse.
+#[test]
+fn recommends_valid_version_requirements() {
+    let parse = |version: &str| {
+        serde_json::from_value::<CompilationRestrictions>(
+            serde_json::json!({ "paths": "src/*.sol", "version": version }),
+        )
+    };
+
+    let err = parse(">=0.8.11 <0.9.0").unwrap_err().to_string();
+    let (_, examples) = err.split_once("Examples: ").unwrap();
+    let examples = examples.split('\'').skip(1).step_by(2).collect::<Vec<_>>();
+    assert_eq!(examples.len(), 3);
+    for example in examples {
+        parse(example).unwrap();
+    }
+}
+
 // `compiler` takes `solc` or any value `solc` takes, and round-trips.
 #[test]
 fn parses_compiler_in_compilation_restrictions() {

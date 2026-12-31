@@ -110,7 +110,7 @@ where
     let req = VersionReq::parse(&opt_string).map_err(|e| {
         serde::de::Error::custom(format!(
             "Invalid version requirement '{opt_string}': {e}. \
-             Examples: '=0.8.11' (exact), '>=0.8.11' (minimum), '>=0.8.11 <0.9.0' (range)."
+             Examples: '=0.8.11' (exact), '>=0.8.11' (minimum), '>=0.8.11, <0.9.0' (range)."
         ))
     })?;
 
