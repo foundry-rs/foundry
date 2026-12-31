@@ -266,7 +266,7 @@ impl<'sess> State<'sess, '_> {
             directive_doc_groups,
             copied: None,
             expr_int_types: Vec::new(),
-            has_crlf: false,
+            has_crlf: file.src.contains('\r'),
             contract: None,
             single_line_stmt: None,
             call_with_opts_and_args: false,
@@ -280,19 +280,6 @@ impl<'sess> State<'sess, '_> {
             inline_assignments: false,
             block_depth: 0,
             call_stack: CallStack::default(),
-        }
-    }
-
-    /// Checks a span of the source for a carriage return (`\r`) to determine if the file
-    /// uses CRLF line endings.
-    ///
-    /// If a `\r` is found, `self.has_crlf` is set to `true`. This is intended to be
-    /// called once at the beginning of the formatting process for efficiency.
-    fn check_crlf(&mut self, span: Span) {
-        if let Some(snip) = self.snippet(span)
-            && snip.contains('\r')
-        {
-            self.has_crlf = true;
         }
     }
 

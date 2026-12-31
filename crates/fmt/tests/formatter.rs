@@ -553,6 +553,13 @@ fn disabled_lines_are_copied_with_any_line_ending() {
 }
 
 #[test]
+fn crlf_before_the_first_item_is_detected() {
+    let source = "// forgefmt: disable-next-line\r\nerror E(uint256   a,\n    uint256   b);\n";
+    let expected = "// forgefmt: disable-next-line\r\nerror E(uint256   a,\n    uint256 b\n);\n";
+    assert_eq!(format(source, Path::new("test.sol"), Default::default()), expected);
+}
+
+#[test]
 fn narrow_multiline_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external {
