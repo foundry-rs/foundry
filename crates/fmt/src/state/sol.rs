@@ -127,7 +127,11 @@ impl<'ast> State<'_, 'ast> {
             if advance {
                 if self.peek_comment_before(span.lo()).is_some() {
                     self.print_comments(span.lo(), CommentConfig::default());
-                } else if self.inline_config.is_disabled(span.shrink_to_lo()) {
+                } else if self
+                    .peek_comment()
+                    .is_some_and(|blank| self.inline_config.is_disabled(blank.span))
+                {
+                    // The blank line belongs to the disabled line of the item.
                     self.hardbreak();
                     self.cursor.advance_to(span.lo(), true);
                 }
@@ -148,7 +152,15 @@ impl<'ast> State<'_, 'ast> {
             if skip_ws { CommentConfig::skip_leading_ws(false) } else { CommentConfig::default() },
         );
 
-        if self.print_span_if_disabled(span) {
+        let is_copied = match kind {
+            // These are copied as a whole, even if only a part of them is disabled.
+            ast::ItemKind::Pragma(_)
+            | ast::ItemKind::Import(_)
+            | ast::ItemKind::Using(_)
+            | ast::ItemKind::Udvt(_) => self.print_span_if_partially_disabled(span),
+            _ => self.print_span_if_disabled(span),
+        };
+        if is_copied {
             if !self.print_trailing_comment(span.hi(), None) && !self.is_bol_or_only_ind() {
                 self.print_sep(Separator::Hardbreak);
             }
@@ -169,8 +181,8 @@ impl<'ast> State<'_, 'ast> {
             ast::ItemKind::Struct(strukt) => self.print_struct(strukt, span),
             ast::ItemKind::Enum(enm) => self.print_enum(enm, span),
             ast::ItemKind::Udvt(udvt) => self.print_udvt(udvt),
-            ast::ItemKind::Error(err) => self.print_error(err),
-            ast::ItemKind::Event(event) => self.print_event(event),
+            ast::ItemKind::Error(err) => self.print_error(err, span),
+            ast::ItemKind::Event(event) => self.print_event(event, span),
         }
 
         self.cursor.advance_to(span.hi(), true);
@@ -363,9 +375,8 @@ impl<'ast> State<'_, 'ast> {
     }
 
     fn print_contract(&mut self, c: &'ast ast::ItemContract<'ast>, span: Span) {
-        let ast::ItemContract { kind, name, layout, bases, body } = c;
+        let ast::ItemContract { name, layout, bases, body, .. } = c;
         self.contract = Some(c);
-        self.cursor.advance_to(span.lo(), true);
 
         // Position of the body's opening brace, needed to identify the comments that belong to
         // the contract header. The `is` and `layout` clauses can appear in either order, so the
@@ -379,6 +390,94 @@ impl<'ast> State<'_, 'ast> {
         let brace = self.find_opening_brace(Span::new(header_hi, body_lo));
 
         self.s.cbox(self.ind);
+        if brace.is_none_or(|brace| {
+            !self.print_span_if_partially_disabled(span.with_hi(brace + BytePos(1)))
+        }) {
+            self.cursor.advance_to(span.lo(), true);
+            self.print_contract_head(c, brace);
+        }
+        if body.is_empty() {
+            match self.print_comments(span.hi(), CommentConfig::empty_block()) {
+                // Adjust the offset of the trailing break from comment printing
+                // so the closing brace is not indented
+                Some(_) if self.last_token_is_break() => self.s.offset(-self.ind),
+                Some(_) => {}
+                None if self.config.bracket_spacing => self.nbsp(),
+                None => {}
+            }
+            self.end();
+        } else {
+            // update block depth
+            self.block_depth += 1;
+
+            self.print_sep(Separator::Hardbreak);
+            if self.config.contract_new_lines {
+                self.hardbreak();
+            }
+            let body_lo = body[0].span.lo();
+            if self.peek_comment_before(body_lo).is_some() {
+                self.print_comments(body_lo, CommentConfig::skip_leading_ws(true));
+            }
+
+            let mut is_first = true;
+            let mut items = body.iter().peekable();
+            while let Some(item) = items.next() {
+                self.print_item(item, is_first);
+                is_first = false;
+                if let Some(next_item) = items.peek() {
+                    if self.inline_config.is_disabled(next_item.span) {
+                        _ = self.handle_span(next_item.span, false);
+                    } else {
+                        self.separate_items(next_item, true);
+                    }
+                }
+            }
+
+            let cmnt = self.print_comments(span.hi(), CommentConfig::skip_trailing_ws());
+            let mut glued = false;
+            if self.last_token_is_break() {
+                if self.config.contract_new_lines && cmnt.is_some_and(|cmnt| !cmnt.is_blank()) {
+                    self.print_sep(Separator::Hardbreak);
+                }
+                self.s.offset(-self.ind);
+            } else {
+                glued = self.glue_brace_to_trailing_comments(cmnt.is_some());
+            }
+            self.end();
+            if self.config.contract_new_lines && !glued {
+                self.hardbreak_if_nonempty();
+            }
+
+            // restore block depth
+            self.block_depth -= 1;
+        }
+        self.print_word_at(span.hi() - BytePos(1), "}");
+        self.contract = None;
+    }
+
+    /// Glues the closing brace of an item body to a trailing run of mixed comments.
+    ///
+    /// A trailing run of mixed comments ends in a string token; a break in between would
+    /// reclassify the last comment on the next run, so the brace is glued with a hard space.
+    /// Bodies that end with a pending break (the caller adjusts its offset instead), an existing
+    /// space, or verbatim source that already broke the line are left unchanged.
+    ///
+    /// Returns `true` if the brace was glued.
+    fn glue_brace_to_trailing_comments(&mut self, printed: bool) -> bool {
+        if printed
+            && !self.last_token_is_break()
+            && !self.last_token_is_space()
+            && !self.is_beginning_of_line()
+        {
+            self.nbsp();
+            return true;
+        }
+        false
+    }
+
+    /// Prints a contract up to its opening brace.
+    fn print_contract_head(&mut self, c: &'ast ast::ItemContract<'ast>, brace: Option<BytePos>) {
+        let ast::ItemContract { kind, name, layout, bases, .. } = c;
         self.ibox(0);
         self.cbox(0);
         self.word_nbsp(kind.to_str());
@@ -444,109 +543,38 @@ impl<'ast> State<'_, 'ast> {
 
         self.print_word("{");
         self.end();
-        if body.is_empty() {
-            match self.print_comments(span.hi(), CommentConfig::empty_block()) {
-                // Adjust the offset of the trailing break from comment printing
-                // so the closing brace is not indented
-                Some(_) if self.last_token_is_break() => self.s.offset(-self.ind),
-                Some(_) => {}
-                None if self.config.bracket_spacing => self.nbsp(),
-                None => {}
-            }
-            self.end();
-        } else {
-            // update block depth
-            self.block_depth += 1;
-
-            self.print_sep(Separator::Hardbreak);
-            if self.config.contract_new_lines {
-                self.hardbreak();
-            }
-            let body_lo = body[0].span.lo();
-            if self.peek_comment_before(body_lo).is_some() {
-                self.print_comments(body_lo, CommentConfig::skip_leading_ws(true));
-            }
-
-            let mut is_first = true;
-            let mut items = body.iter().peekable();
-            while let Some(item) = items.next() {
-                self.print_item(item, is_first);
-                is_first = false;
-                if let Some(next_item) = items.peek() {
-                    if self.inline_config.is_disabled(next_item.span) {
-                        _ = self.handle_span(next_item.span, false);
-                    } else {
-                        self.separate_items(next_item, true);
-                    }
-                }
-            }
-
-            let cmnt = self.print_comments(span.hi(), CommentConfig::skip_trailing_ws());
-            let mut glued = false;
-            if self.last_token_is_break() {
-                if self.config.contract_new_lines && cmnt.is_some_and(|cmnt| !cmnt.is_blank()) {
-                    self.print_sep(Separator::Hardbreak);
-                }
-                self.s.offset(-self.ind);
-            } else {
-                glued = self.glue_brace_to_trailing_comments(cmnt.is_some());
-            }
-            self.end();
-            if self.config.contract_new_lines && !glued {
-                self.hardbreak_if_nonempty();
-            }
-
-            // restore block depth
-            self.block_depth -= 1;
-        }
-        // The cursor is updated with the actual span; a disabled trailing comment of the last item
-        // may have already consumed source beyond the closing brace.
-        self.word("}");
-
-        self.cursor.advance_to(span.hi(), true);
-        self.contract = None;
-    }
-
-    /// Glues the closing brace of an item body to a trailing run of mixed comments.
-    ///
-    /// A trailing run of mixed comments ends in a string token; a break in between would
-    /// reclassify the last comment on the next run, so the brace is glued with a hard space.
-    /// Bodies that end with a pending break (the caller adjusts its offset instead), an existing
-    /// space, or verbatim source that already broke the line are left unchanged.
-    ///
-    /// Returns `true` if the brace was glued.
-    fn glue_brace_to_trailing_comments(&mut self, printed: bool) -> bool {
-        if printed
-            && !self.last_token_is_break()
-            && !self.last_token_is_space()
-            && !self.is_beginning_of_line()
-        {
-            self.nbsp();
-            return true;
-        }
-        false
     }
 
     fn print_struct(&mut self, strukt: &'ast ast::ItemStruct<'ast>, span: Span) {
         let ast::ItemStruct { name, fields } = strukt;
         let ind = if self.estimate_size(name.span) + 8 >= self.space_left() { self.ind } else { 0 };
+        let brace = self.find_opening_brace(span.with_lo(name.span.hi())).unwrap();
+        let head = span.with_hi(brace + BytePos(1));
         self.s.ibox(self.ind);
-        self.word("struct");
-        self.space();
-        self.print_ident(name);
-        self.word(" {");
+        if !self.print_span_if_partially_disabled(head) {
+            self.word("struct");
+            self.space();
+            self.print_ident(name);
+            self.word(" {");
+            self.cursor.advance_to(head.hi(), true);
+        }
         if !fields.is_empty() {
-            self.break_offset(SIZE_INFINITY as usize, ind);
+            // The line break may be copied, which must not break the head.
+            self.neverbreak();
+            self.print_sep(Separator::Hardbreak);
+            self.s.offset(ind);
         }
         self.s.ibox(0);
         for var in fields.iter() {
-            self.print_var_def(var);
-            let rest = Span::new(var.span.hi(), span.hi());
-            if let Some(semicolon) = self.find_uncommented_char(rest, ';') {
+            let semicolon = self.find_uncommented_char(span.with_lo(var.span.hi()), ';').unwrap();
+            let field = var.span.with_hi(semicolon + BytePos(1));
+            self.print_comments(field.lo(), CommentConfig::default());
+            if !self.print_span_if_partially_disabled(field) {
+                self.print_var_def(var);
                 self.print_comments_before_semicolon(semicolon);
             }
-            if !self.print_trailing_comment(var.span.hi(), None) {
-                self.hardbreak_if_not_bol();
+            if !self.print_trailing_comment(field.hi(), None) && !self.is_beginning_of_line() {
+                self.print_sep(Separator::Hardbreak);
             }
         }
         let cmnt_config =
@@ -561,26 +589,41 @@ impl<'ast> State<'_, 'ast> {
         }
         self.end();
         self.end();
-        self.word("}");
+        self.print_word_at(span.hi() - BytePos(1), "}");
     }
 
     fn print_enum(&mut self, enm: &'ast ast::ItemEnum<'ast>, span: Span) {
         let ast::ItemEnum { name, variants } = enm;
+        let brace = self.find_opening_brace(span.with_lo(name.span.hi())).unwrap();
+        let head = span.with_hi(brace + BytePos(1));
         self.s.cbox(self.ind);
-        self.word("enum ");
-        self.print_ident(name);
-        self.word(" {");
-        self.hardbreak_if_nonempty();
+        if !self.print_span_if_partially_disabled(head) {
+            self.word("enum ");
+            self.print_ident(name);
+            self.word(" {");
+            self.cursor.advance_to(head.hi(), true);
+        }
+        if !variants.is_empty() {
+            self.print_sep(Separator::Hardbreak);
+        }
         let mut printed = false;
         for (pos, ast::EnumVariant { name: ident, .. }) in variants.iter().delimited() {
             self.print_comments(ident.span.lo(), CommentConfig::default());
-            self.print_ident(ident);
-            if !pos.is_last {
-                self.word(",");
+            let variant = if pos.is_last {
+                ident.span
+            } else {
+                let comma = self.find_uncommented_char(span.with_lo(ident.span.hi()), ',').unwrap();
+                ident.span.with_hi(comma + BytePos(1))
+            };
+            if !self.print_span_if_partially_disabled(variant) {
+                self.print_ident(ident);
+                if !pos.is_last {
+                    self.word(",");
+                }
             }
             printed = self.print_trailing_comment(ident.span.hi(), None);
             if !printed {
-                self.hardbreak();
+                self.print_sep(Separator::Hardbreak);
             }
         }
         if self.print_comments(span.hi(), CommentConfig::skip_ws()).is_some() {
@@ -592,7 +635,7 @@ impl<'ast> State<'_, 'ast> {
             self.glue_brace_to_trailing_comments(printed);
         }
         self.end();
-        self.word("}");
+        self.print_word_at(span.hi() - BytePos(1), "}");
     }
 
     fn print_udvt(&mut self, udvt: &'ast ast::ItemUdvt<'ast>) {
@@ -792,10 +835,7 @@ impl<'ast> State<'_, 'ast> {
             }
 
             self.print_block_without_braces(body, body_span.hi(), Some(self.ind));
-            if self.cursor.enabled || self.cursor.pos < body_span.hi() {
-                self.print_word("}");
-                self.cursor.advance_to(body_span.hi(), true);
-            }
+            self.print_word_at(body_span.hi() - BytePos(1), "}");
         } else {
             self.print_comments(
                 body_span.lo(),
@@ -918,9 +958,9 @@ impl<'ast> State<'_, 'ast> {
                 && modifier.name.first().name.as_str().starts_with(char::is_uppercase))
     }
 
-    fn print_error(&mut self, err: &'ast ast::ItemError<'ast>) {
+    fn print_error(&mut self, err: &'ast ast::ItemError<'ast>, span: Span) {
         let ast::ItemError { name, parameters } = err;
-        self.word("error ");
+        self.print_word_at(span.lo(), "error ");
         self.print_ident(name);
         self.print_parameter_list(
             parameters,
@@ -934,9 +974,9 @@ impl<'ast> State<'_, 'ast> {
         self.word(";");
     }
 
-    fn print_event(&mut self, event: &'ast ast::ItemEvent<'ast>) {
+    fn print_event(&mut self, event: &'ast ast::ItemEvent<'ast>, span: Span) {
         let ast::ItemEvent { name, parameters, anonymous } = event;
-        self.word("event ");
+        self.print_word_at(span.lo(), "event ");
         self.print_ident(name);
         self.print_parameter_list(
             parameters,
@@ -1203,43 +1243,58 @@ impl<'ast> State<'_, 'ast> {
         } else {
             self.s.ibox(self.ind);
         }
-        self.print_ty(ty);
-
-        self.print_attribute(visibility.map(|v| v.to_str()), is_var_def, &mut pre_init_size);
-        self.print_attribute(mutability.map(|m| m.to_str()), is_var_def, &mut pre_init_size);
-        self.print_attribute(data_location.map(|d| d.to_str()), is_var_def, &mut pre_init_size);
-
-        if let Some(override_) = override_ {
-            if self
-                .print_comments(override_.span.lo(), CommentConfig::skip_ws().mixed_prev_space())
-                .is_none()
-            {
-                self.print_sep(Separator::SpaceOrNbsp(is_var_def));
+        let head = span.with_hi(name.map_or(span.hi(), |name| name.span.hi()));
+        if self.print_span_if_partially_disabled(head) {
+            pre_init_size = self.estimate_size(head);
+            if override_.is_some() {
+                // Closed below, like the box of a printed `override`.
+                self.ibox(0);
             }
-            self.ibox(0);
-            self.print_override(override_);
-            pre_init_size += self.estimate_size(override_.span) + 1;
-        }
+        } else {
+            self.print_ty(ty);
 
-        if *indexed {
-            self.print_attribute(indexed.then_some("indexed"), is_var_def, &mut pre_init_size);
-        }
+            self.print_attribute(visibility.map(|v| v.to_str()), is_var_def, &mut pre_init_size);
+            self.print_attribute(mutability.map(|m| m.to_str()), is_var_def, &mut pre_init_size);
+            self.print_attribute(data_location.map(|d| d.to_str()), is_var_def, &mut pre_init_size);
 
-        if let Some(ident) = name {
-            self.print_sep(Separator::SpaceOrNbsp(is_var_def && override_.is_none()));
-            self.print_comments(
-                ident.span.lo(),
-                CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
-            );
-            self.print_ident(ident);
-            pre_init_size += self.estimate_size(ident.span) + 1;
+            if let Some(override_) = override_ {
+                if self
+                    .print_comments(
+                        override_.span.lo(),
+                        CommentConfig::skip_ws().mixed_prev_space(),
+                    )
+                    .is_none()
+                {
+                    self.print_sep(Separator::SpaceOrNbsp(is_var_def));
+                }
+                self.ibox(0);
+                self.print_override(override_);
+                pre_init_size += self.estimate_size(override_.span) + 1;
+            }
+
+            if *indexed {
+                self.print_attribute(indexed.then_some("indexed"), is_var_def, &mut pre_init_size);
+            }
+
+            if let Some(ident) = name {
+                self.print_sep(Separator::SpaceOrNbsp(is_var_def && override_.is_none()));
+                self.print_comments(
+                    ident.span.lo(),
+                    CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
+                );
+                self.print_ident(ident);
+                pre_init_size += self.estimate_size(ident.span) + 1;
+            }
         }
         if let Some(init) = initializer {
             let cache = self.var_init;
             self.var_init = true;
 
             pre_init_size += 2;
-            self.print_word(" =");
+            let eq = self.find_uncommented_char(span.with_lo(head.hi()), '=').unwrap();
+            if !self.print_span_if_disabled(Span::new(eq, eq + BytePos(1))) {
+                self.print_word(" =");
+            }
             if override_.is_some() {
                 self.end();
             }
@@ -1610,7 +1665,7 @@ impl<'ast> State<'_, 'ast> {
                 self.call_with_opts_and_args = false;
 
                 self.print_expr(expr);
-                self.print_named_args(named_args, span.hi(), false);
+                self.print_named_args(named_args, expr.span.hi(), span.hi(), false);
 
                 // restore cached value
                 self.call_with_opts_and_args = cache;
@@ -1651,6 +1706,13 @@ impl<'ast> State<'_, 'ast> {
                         } else {
                             s.member_suffix_emits_break(expr, member_expr)
                         };
+                        // The copy of a disabled line starts with the line break before it.
+                        let dot = member_expr.span.between(ident.span);
+                        if s.find_uncommented_char(dot, '.').is_some_and(|dot| s.cursor.pos <= dot)
+                            && s.print_span_if_disabled(s.cursor.span(ident.span.hi()))
+                        {
+                            return;
+                        }
                         if break_before_suffix {
                             s.zerobreak();
                         }
@@ -1664,7 +1726,7 @@ impl<'ast> State<'_, 'ast> {
                 self.print_ty(ty);
             }
             ast::ExprKind::Payable(args) => {
-                self.word("payable");
+                self.print_word_at(span.lo(), "payable");
                 self.print_call_args(args, ListFormat::compact().break_cmnts(), 7, false);
             }
             ast::ExprKind::Ternary(cond, then, els) => self.print_ternary_expr(cond, then, els),
@@ -1689,7 +1751,7 @@ impl<'ast> State<'_, 'ast> {
                 ListFormat::compact().break_single(is_binary_expr(&expr.kind)),
             ),
             ast::ExprKind::TypeCall(ty) => {
-                self.word("type");
+                self.print_word_at(span.lo(), "type");
                 self.print_tuple(
                     std::slice::from_ref(ty),
                     span.lo(),
@@ -1870,8 +1932,9 @@ impl<'ast> State<'_, 'ast> {
         kind: &'ast ast::IndexKind<'ast>,
     ) {
         self.print_expr(expr);
-        let open_pos = self.find_uncommented_char(expr.span.between(span.shrink_to_hi()), '[');
-        self.print_word_at(open_pos.unwrap(), "[");
+        let open_pos =
+            self.find_uncommented_char(expr.span.between(span.shrink_to_hi()), '[').unwrap();
+        self.print_word_at(open_pos, "[");
         self.s.cbox(self.ind);
 
         let skip_breaks = self.skip_index_break;
@@ -1902,7 +1965,12 @@ impl<'ast> State<'_, 'ast> {
                     zerobreak(self);
                 }
 
-                self.word(":");
+                let lo = start.as_ref().map_or(open_pos + BytePos(1), |start| start.span.hi());
+                let hi = end.as_ref().map_or(span.hi(), |end| end.span.lo());
+                let colon = self.find_uncommented_char(Span::new(lo, hi), ':').unwrap();
+                if !self.print_span_if_disabled(Span::new(colon, colon + BytePos(1))) {
+                    self.word(":");
+                }
 
                 if let Some(end) = end {
                     self.s.ibox(self.ind);
@@ -2152,8 +2220,8 @@ impl<'ast> State<'_, 'ast> {
             ast::CallArgsKind::Named(named_args) => {
                 let without_ind =
                     self.call_stack.has_indented_parent_chain() && !callee_suffix_can_break;
-                self.print_inside_parens(|state| {
-                    state.print_named_args(named_args, span.hi(), without_ind)
+                self.print_inside_parens(span.lo(), |state| {
+                    state.print_named_args(named_args, span.lo(), span.hi(), without_ind)
                 });
             }
         }
@@ -2166,6 +2234,7 @@ impl<'ast> State<'_, 'ast> {
     fn print_named_args(
         &mut self,
         args: &'ast [ast::NamedArg<'ast>],
+        pos_lo: BytePos,
         pos_hi: BytePos,
         without_ind: bool,
     ) {
@@ -2176,7 +2245,8 @@ impl<'ast> State<'_, 'ast> {
             (true, false) => ListFormat::consistent().with_space(),
         };
 
-        self.word("{");
+        let brace = self.find_opening_brace(Span::new(pos_lo, pos_hi)).unwrap();
+        self.print_delimiter_at(brace, "{");
         // Use the start position of the first argument's name for comment processing.
         if let Some(first_arg) = args.first() {
             let list_lo = first_arg.name.span.lo();
@@ -2186,19 +2256,28 @@ impl<'ast> State<'_, 'ast> {
                 pos_hi,
                 // Closure to print a single named argument (`name: value`)
                 |s, arg| {
-                    s.cbox(0);
-                    s.print_ident(&arg.name);
-                    s.word(":");
-                    if s.same_source_line(arg.name.span.hi(), arg.value.span.hi())
-                        || !s.print_trailing_comment(arg.name.span.hi(), Some(arg.value.span.lo()))
-                    {
-                        s.nbsp();
+                    if s.print_span_if_disabled(arg.name.span.to(arg.value.span)) {
+                        return;
                     }
-                    s.print_comments(
-                        arg.value.span.lo(),
-                        CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
-                    );
+                    s.cbox(0);
+                    if !s.print_span_if_partially_disabled(arg.name.span.until(arg.value.span)) {
+                        s.print_ident(&arg.name);
+                        s.word(":");
+                        if s.same_source_line(arg.name.span.hi(), arg.value.span.hi())
+                            || !s.print_trailing_comment(
+                                arg.name.span.hi(),
+                                Some(arg.value.span.lo()),
+                            )
+                        {
+                            s.nbsp();
+                        }
+                        s.print_comments(
+                            arg.value.span.lo(),
+                            CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
+                        );
+                    }
                     s.print_expr(arg.value);
+                    s.cursor.advance_to(arg.value.span.hi(), s.cursor.enabled);
                     s.end();
                 },
                 |arg| arg.name.span.until(arg.value.span),
@@ -2280,10 +2359,9 @@ impl<'ast> State<'_, 'ast> {
                     self.print_word_at(span.lo(), "unchecked ");
                 }
                 // Copy a disabled block as a whole, or its braces are printed twice.
-                if !self.print_span_if_disabled(span.with_lo(brace_pos)) {
-                    // The block prints its brace from the cursor.
-                    self.print_word_at(brace_pos, "");
-                    self.print_block(block, stmt.span);
+                let block_span = span.with_lo(brace_pos);
+                if !self.print_span_if_disabled(block_span) {
+                    self.print_block(block, block_span);
                 }
             }
             ast::StmtKind::While(cond, body) => {
@@ -2350,11 +2428,15 @@ impl<'ast> State<'_, 'ast> {
                 self.print_ast_str_lit(dialect);
                 self.print_sep(Separator::Nbsp);
             }
-            if !flags.is_empty() {
+            if let Some(first) = flags.first()
+                && let Some(last) = flags.last()
+            {
+                let open = self.find_uncommented_char(span.until(first.span), '(').unwrap();
+                let close = self.find_uncommented_char(last.span.between(block.span), ')').unwrap();
                 self.print_tuple(
                     flags,
-                    span.lo(),
-                    block.span.lo(),
+                    open,
+                    close + BytePos(1),
                     Self::print_ast_str_lit,
                     get_span!(),
                     ListFormat::consistent(),
@@ -2732,10 +2814,7 @@ impl<'ast> State<'_, 'ast> {
                 self.neverbreak();
                 self.print_trailing_comment_no_break(block.span.lo() + BytePos(1), None);
                 self.print_block_without_braces(block, try_span.hi(), Some(self.ind));
-                if self.cursor.enabled || self.cursor.pos < try_span.hi() {
-                    self.print_word("}");
-                    self.cursor.advance_to(try_span.hi(), true);
-                }
+                self.print_word_at(try_span.hi() - BytePos(1), "}");
             }
 
             let mut skip_ind = false;
@@ -2793,10 +2872,7 @@ impl<'ast> State<'_, 'ast> {
                     self.print_trailing_comment_no_break(block.span.lo() + BytePos(1), None);
                 }
                 self.print_block_without_braces(block, catch_span.hi(), Some(self.ind));
-                if self.cursor.enabled || self.cursor.pos < try_span.hi() {
-                    self.print_word("}");
-                    self.cursor.advance_to(catch_span.hi(), true);
-                }
+                self.print_word_at(catch_span.hi() - BytePos(1), "}");
 
                 prev_block_multiline = current_block_multiline;
             }
@@ -2905,7 +2981,10 @@ impl<'ast> State<'_, 'ast> {
         self.end();
     }
 
+    /// Prints a block with its braces, where `span` starts at the opening one.
     fn print_block(&mut self, block: &'ast [ast::Stmt<'ast>], span: Span) {
+        // The brace is printed from the cursor.
+        self.print_word_at(span.lo(), "");
         self.print_block_inner(
             block,
             BlockFormat::Regular,
@@ -2954,9 +3033,19 @@ impl<'ast> State<'_, 'ast> {
             // Reset cache for nested (child) stmts within this (parent) block.
             let inline_parent = self.single_line_stmt.take();
 
-            self.print_word("{");
+            // Added braces are not in the source, so the cursor must not pass them.
+            let has_braces = matches!(stmt.kind, ast::StmtKind::Block(_));
+            if has_braces {
+                self.print_word("{");
+            } else {
+                self.word("{");
+            }
             self.print_block_without_braces(stmts, pos_hi, Some(self.ind));
-            self.print_word("}");
+            if has_braces {
+                self.print_word_at(stmt.span.hi() - BytePos(1), "}");
+            } else {
+                self.word("}");
+            }
 
             // Restore cache for the rest of stmts within the same height.
             self.single_line_stmt = inline_parent;

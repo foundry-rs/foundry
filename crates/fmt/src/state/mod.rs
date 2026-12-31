@@ -308,8 +308,32 @@ impl<'sess> State<'sess, '_> {
     /// only advance if it actually sits at a line break; otherwise the separator does not consume
     /// any source (e.g. it was already printed verbatim by a disabled trailing comment).
     fn cursor_next_line(&mut self) {
+        if self.cursor.enabled {
+            // Whitespace at the end of the line is not printed.
+            let src = self.src_from_cursor();
+            let line_break = src.trim_start_matches([' ', '\t']);
+            if line_break.starts_with(['\n', '\r']) {
+                self.cursor.advance((src.len() - line_break.len()) as u32);
+            }
+        }
         if self.cursor.enabled || matches!(self.char_at(self.cursor.pos), Some('\n' | '\r')) {
             self.cursor.next_line(self.is_at_crlf());
+        }
+    }
+
+    /// Returns the source from the cursor on, which may already be past the end of the file.
+    fn src_from_cursor(&self) -> &str {
+        self.file
+            .src
+            .get((self.cursor.pos.0 - self.file.start_pos.0) as usize..)
+            .unwrap_or_default()
+    }
+
+    /// Advances the cursor past the blank lines it is at, as a single printed one stands for all.
+    fn cursor_skip_blank_lines(&mut self) {
+        let src = self.src_from_cursor();
+        if let Some(line_break) = src[..src.len() - src.trim_start().len()].rfind('\n') {
+            self.cursor.advance(line_break as u32 + 1);
         }
     }
 
@@ -459,6 +483,8 @@ impl<'sess> State<'sess, '_> {
 
     fn print_span(&mut self, span: Span) {
         match self.snippet(span) {
+            // An empty word would indent the line.
+            Some("") => {}
             Some(s) => self.s.word(if matches!(self.config.style, IndentStyle::Tab) {
                 snippet_with_tabs(s, self.config.tab_width)
             } else {
@@ -501,6 +527,14 @@ impl<'sess> State<'sess, '_> {
             return true;
         }
         let mut cursor_span = self.cursor.span(span.hi());
+        let after_cr = cursor_span.lo() + BytePos(1);
+        if self.is_at_crlf()
+            && after_cr < cursor_span.hi()
+            && !self.inline_config.is_disabled(cursor_span)
+        {
+            // A disabled line starts after the `\r` of the line break before it.
+            cursor_span = cursor_span.with_lo(after_cr);
+        }
         if self.inline_config.is_disabled(cursor_span) {
             // A hardbreak indents the line that the copy starts. Skip the source indent before the
             // span, or each run adds it to the printed one. A line break is not part of the indent:
@@ -515,10 +549,72 @@ impl<'sess> State<'sess, '_> {
             return true;
         }
         if self.inline_config.is_disabled(span) {
+            // The copy skips the comments before it, such as the directive that disables it.
+            if self.peek_comment_before(span.lo()).is_some() {
+                self.print_comments(
+                    span.lo(),
+                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+                );
+                return self.print_span_if_disabled(span);
+            }
             self.print_span_cold(span);
             return true;
         }
         false
+    }
+
+    /// Prints the span as-is, although only a part of it may be disabled.
+    fn copy_span(&mut self, mut span: Span) {
+        if self.copied.is_some_and(|copied| copied.contains(span.with_hi(span.lo() + BytePos(1)))) {
+            span = span.with_lo(self.cursor.pos);
+        } else if self.cursor.pos < span.lo() && self.is_bol_after_verbatim_break() {
+            // A line started by a copy gets no indent, so copy the disabled one.
+            let _ = self.print_span_if_disabled(self.cursor.span(span.lo()));
+        }
+        // The length of the copied source must not wrap what is printed before it.
+        self.neverbreak();
+        self.print_span_cold(span);
+        self.cursor.pos = span.hi();
+    }
+
+    /// Returns `true` if any part of the span is disabled and the whole span has been printed
+    /// as-is.
+    ///
+    /// Formatting the other part would move comments and line breaks, and with them the lines that
+    /// a directive disables.
+    #[must_use]
+    fn print_span_if_partially_disabled(&mut self, span: Span) -> bool {
+        if !self.inline_config.is_partially_disabled(span) {
+            return false;
+        }
+        if !self.print_span_if_disabled(span) {
+            // An exact cursor means that the source before the span is still to be copied.
+            if !self.cursor.enabled && self.cursor.pos < span.lo() {
+                let _ = self.print_span_if_disabled(self.cursor.span(span.lo()));
+            }
+            self.copy_span(span);
+        }
+        true
+    }
+
+    /// Copies the whitespace before the code at `hi`, which follows the code that ends at `lo`, as
+    /// far as it is disabled. For a disabled line, that starts with the line break before it.
+    ///
+    /// Returns `false` if there is nothing to copy.
+    fn print_disabled_gap(&mut self, lo: BytePos, hi: BytePos) -> bool {
+        let lo = lo.max(self.cursor.pos).min(hi);
+        let line_break = self
+            .snippet(Span::new(lo, hi))
+            .and_then(|snip| snip.rfind('\n'))
+            .map_or(hi, |pos| lo + BytePos(pos as u32));
+        let Some(lo) = [lo, line_break]
+            .into_iter()
+            .find(|&lo| lo < hi && self.inline_config.is_disabled(Span::new(lo, hi)))
+        else {
+            return false;
+        };
+        self.cursor.advance_to(lo, true);
+        self.print_span_if_disabled(self.cursor.span(hi))
     }
 
     #[cold]
@@ -534,7 +630,16 @@ impl<'sess> State<'sess, '_> {
 
     fn print_word(&mut self, w: impl Into<Cow<'static, str>>) {
         let cow = w.into();
-        self.cursor.advance(cow.len() as u32);
+        // A list moves the cursor past its closing delimiter before that is printed.
+        let is_past = self.cursor.enabled
+            && self
+                .file
+                .src
+                .get(..(self.cursor.pos.0 - self.file.start_pos.0) as usize)
+                .is_some_and(|src| src.ends_with(&*cow));
+        if !is_past {
+            self.cursor.advance(cow.len() as u32);
+        }
         self.word(cow);
     }
 
@@ -553,8 +658,10 @@ impl<'sess> State<'sess, '_> {
         if !self.cursor.enabled && self.copied.is_some_and(|c| c.contains(token)) {
             return;
         }
+        // A disabled cursor is at source that is still to be copied, such as a blank line.
         if self.cursor.pos < pos
-            && self.is_bol_after_verbatim_break()
+            && (self.is_bol_after_verbatim_break()
+                || !self.cursor.enabled && self.is_bol_or_only_ind())
             && self.print_span_if_disabled(self.cursor.span(pos))
         {
             w = w.trim_start();
@@ -617,13 +724,27 @@ impl<'sess> State<'sess, '_> {
         self.word(ident.to_string());
     }
 
-    fn print_inside_parens<F>(&mut self, f: F)
+    /// Prints a pair of parentheses, whose list starts at `pos_lo`, around what `f` prints.
+    fn print_inside_parens<F>(&mut self, pos_lo: BytePos, f: F)
     where
         F: FnOnce(&mut Self),
     {
-        self.print_word("(");
+        if self.char_at(pos_lo) == Some('(') {
+            self.print_delimiter_at(pos_lo, "(");
+        } else {
+            self.print_word("(");
+        }
         f(self);
         self.print_word(")");
+    }
+
+    /// Prints the opening delimiter at `pos`, or copies it if it is disabled.
+    ///
+    /// The rest of a disabled line is copied from the cursor, which only a copy leaves exact.
+    fn print_delimiter_at(&mut self, pos: BytePos, delimiter: &'static str) {
+        if !self.print_span_if_disabled(Span::new(pos, pos + BytePos(1))) {
+            self.print_word(delimiter);
+        }
     }
 
     /// Account for brace spacing, ignoring literal and comment text.
@@ -853,6 +974,17 @@ impl<'sess> State<'sess, '_> {
             && self.inline_config.is_disabled(self.cursor.span(cmnt.span.hi()));
         if !continues_disabled_region {
             if self.inline_config.is_disabled(cmnt.span) {
+                if cmnt.style.is_blank() {
+                    // The code after a blank line is copied with the line break that ends it.
+                    self.cursor.advance_to(cmnt.span.hi(), false);
+                    let is_bol = self.is_bol_or_only_ind();
+                    if is_bol && skip_break {
+                        self.cursor_next_line();
+                    } else if !is_bol && !skip_break {
+                        self.hardbreak();
+                    }
+                    return None;
+                }
                 // The comment is copied verbatim below, which appends it to whatever was printed
                 // last. An isolated comment had a line of its own in the source, so give it that
                 // line back rather than gluing it to the previous statement. Anything printed after
@@ -864,12 +996,18 @@ impl<'sess> State<'sess, '_> {
                         self.s.trim_trailing_space();
                     }
                     self.hardbreak_if_not_bol();
-                } else if cmnt.style.is_trailing() && !self.last_token_is_space() {
+                } else if cmnt.style.is_trailing() && !self.is_after_space() {
                     self.nbsp();
                 }
                 self.print_span_cold(cmnt.span);
                 if !skip_break && (cmnt.style.is_isolated() || cmnt.style.is_trailing()) {
-                    self.print_sep(Separator::Hardbreak);
+                    // The line break is not next in the source if code behind the comment was
+                    // printed before it.
+                    if self.cursor.pos == cmnt.span.hi() {
+                        self.print_sep(Separator::Hardbreak);
+                    } else {
+                        self.hardbreak();
+                    }
                 }
                 return None;
             }
@@ -926,13 +1064,20 @@ impl<'sess> State<'sess, '_> {
                 config.trailing_no_break = false;
             }
 
+            let skip_blank = match config.skip_blanks {
+                Some(Skip::All | Skip::Trailing) => true,
+                Some(Skip::Leading { resettable: true }) => is_leading,
+                Some(Skip::Leading { resettable: false }) => last_style.is_none(),
+                None => false,
+            };
+
             // Handle disabled comments
             let Some(mut cmnt) = self.handle_comment(
                 cmnt,
-                if style_cache.is_isolated() {
-                    config.iso_no_break
-                } else {
-                    config.trailing_no_break
+                match style_cache {
+                    CommentStyle::Isolated => config.iso_no_break,
+                    CommentStyle::BlankLine => skip_blank,
+                    CommentStyle::Trailing | CommentStyle::Mixed => config.trailing_no_break,
                 },
             ) else {
                 last_style = Some(style_cache);
@@ -940,15 +1085,11 @@ impl<'sess> State<'sess, '_> {
             };
 
             if cmnt.style.is_blank() {
-                match config.skip_blanks {
-                    Some(Skip::All) => continue,
-                    Some(Skip::Leading { resettable: true }) if is_leading => continue,
-                    Some(Skip::Leading { resettable: false }) if last_style.is_none() => continue,
-                    Some(Skip::Trailing) => {
+                if skip_blank {
+                    if matches!(config.skip_blanks, Some(Skip::Trailing)) {
                         buffered_blank = Some(cmnt);
-                        continue;
                     }
-                    _ => (),
+                    continue;
                 }
             // Never print blank lines after docs comments
             } else if !cmnt.is_doc {
@@ -1320,7 +1461,7 @@ impl<'sess> State<'sess, '_> {
                         let hb = |this: &mut Self| {
                             this.hardbreak();
                             if pos.is_last {
-                                this.cursor.next_line(this.is_at_crlf());
+                                this.cursor_next_line();
                             }
                         };
                         if line.is_empty() {
@@ -1354,7 +1495,7 @@ impl<'sess> State<'sess, '_> {
                         let hb = |this: &mut Self| {
                             this.hardbreak();
                             if pos.is_last {
-                                this.cursor.next_line(this.is_at_crlf());
+                                this.cursor_next_line();
                             }
                         };
                         if line.is_empty() {
@@ -1437,11 +1578,12 @@ impl<'sess> State<'sess, '_> {
                 // Pre-requisite: ensure that blank links are printed at the beginning of new line.
                 if !self.last_token_is_break() && !self.is_bol_or_only_ind() {
                     config.hardbreak(&mut self.s);
-                    self.cursor.next_line(self.is_at_crlf());
+                    self.cursor_next_line();
                 }
 
                 config.hardbreak(&mut self.s);
-                self.cursor.next_line(self.is_at_crlf());
+                self.cursor_next_line();
+                self.cursor_skip_blank_lines();
             }
         }
     }

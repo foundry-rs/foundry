@@ -288,6 +288,7 @@ impl Printer {
     fn scan_string(&mut self, string: Cow<'static, str>) {
         if self.scan_stack.is_empty() {
             self.print_string(&string);
+            self.last_printed = Some(Token::String(string));
         } else {
             let len = string.len() as isize;
             self.buf.push(BufEntry { token: Token::String(string), size: len });
@@ -466,6 +467,10 @@ impl Printer {
     }
 
     fn print_string(&mut self, string: &str) {
+        // Source that is copied as-is can start with a line break, which ends the current line.
+        if string.starts_with(['\n', '\r']) {
+            self.pending_indentation = 0;
+        }
         self.print_indent();
         self.out.push_str(string);
         self.space -= string.len() as isize;

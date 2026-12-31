@@ -650,3 +650,388 @@ contract LeadInForDisabledLineAfterBlankLine {
 }
 
 contract DisabledLineAfterBlankLine {} // forgefmt: disable-line
+
+contract BlankLineBeforeDisabledLine {
+    uint256   a;
+
+    uint256   b; // forgefmt: disable-line
+
+    function   f(  ) public {
+
+        g(  ); // forgefmt: disable-line
+        g(  );
+
+
+        g(  ); // forgefmt: disable-line
+        // comment
+
+        g(  ); // forgefmt: disable-line
+        assembly {
+            g(  )
+
+            g(  ) // forgefmt: disable-line
+        }
+    }
+
+    function   h(  ) public {} // forgefmt: disable-line
+
+
+    function   i(  ) public { // forgefmt: disable-line
+        g(  );
+
+
+        { // forgefmt: disable-line
+            g(  );
+        }
+
+
+
+        g(  ); // forgefmt: disable-line
+        { // forgefmt: disable-line
+            g(  );
+        }
+
+
+        // forgefmt: disable-next-line
+        {   g(  );
+            g(  );
+        }
+    }
+
+
+    struct   S { // forgefmt: disable-line
+        uint256   a;
+
+
+        uint256   b; // forgefmt: disable-line
+    }
+}
+
+contract DisabledLineAfterBlock {
+    function f() public returns (uint256) {
+        for (uint256 i; i < 1; i++) {
+            g(  );
+        }
+        g(  ); // forgefmt: disable-line
+        if (a) {
+            g(  );
+        } else {
+            g(  );
+        }
+        // forgefmt: disable-next-line
+        g(  );
+        assembly {
+            if a {
+                g(  )
+            }
+            g(  ) // forgefmt: disable-line
+        }
+        return   1; // forgefmt: disable-line
+    }
+}
+
+contract DisabledClosingLines {
+    function f() public {
+        if (a) {
+            g(  );
+            // forgefmt: disable-next-line
+        } else if (b   == c) {
+            g(  );
+        }
+        for (uint256 i; i < 1; i++) {
+            g(  );
+            // forgefmt: disable-next-line
+          } // note
+        {
+            // forgefmt: disable-next-line
+          } // note
+        assembly {
+            if a {
+                g(  )
+                // forgefmt: disable-next-line
+              } // note
+            g(  )
+            // forgefmt: disable-next-line
+          } // note
+        g(  );
+        // forgefmt: disable-next-line
+      } // note
+
+    struct S {
+        uint256   a;
+        // forgefmt: disable-next-line
+      } // note
+
+    enum E {
+        A
+        // forgefmt: disable-next-line
+      } // note
+
+    uint256   a;
+    // forgefmt: disable-next-line
+  } // note
+
+contract AdjacentDisabledLines {
+    function f() public {
+        // forgefmt: disable-next-line
+        g(  );
+        (   uint256   a, // forgefmt: disable-line
+            uint256   b)   =   g(  );
+        // forgefmt: disable-next-line
+        g(  );
+        uint256   c   =   a // forgefmt: disable-line
+            +   b;
+        // forgefmt: disable-next-line
+        g(  );
+        g(   a, // forgefmt: disable-line
+            b);
+        if (a)
+            g(  );
+        g(   a, // forgefmt: disable-line
+            b);
+        // forgefmt: disable-next-line
+        g(  );
+        return   a // forgefmt: disable-line
+            +   b;
+    }
+}
+
+struct   DisabledHead { // forgefmt: disable-line
+    uint256   a;
+    address   maker; // forgefmt: disable-line
+    // forgefmt: disable-next-line
+    uint256   b;
+    uint256   c;
+    mapping(address =>   bool) d; uint256   e;   // forgefmt: disable-line
+}
+
+struct PartlyDisabledHead // forgefmt: disable-line
+{
+    uint256   a; }
+
+enum   DisabledHead { // forgefmt: disable-line
+    A  , // forgefmt: disable-line
+    B  ,
+    // forgefmt: disable-next-line
+    C  ,
+    D,E,   F, // forgefmt: disable-line
+    G   // forgefmt: disable-line
+}
+
+contract   DisabledHead   is A,B { // forgefmt: disable-line
+    uint256   a;
+
+    function f() public {
+        S({
+            a:   a, // forgefmt: disable-line
+            b:   b,
+            // forgefmt: disable-next-line
+            c:   c,
+            d:   g( // forgefmt: disable-line
+                1,2),
+            e:   e // forgefmt: disable-line
+        });
+    }
+}
+
+contract PartlyDisabledHead is
+    A,
+    B,C // forgefmt: disable-line
+{   uint256   a;
+}
+
+library
+// forgefmt: disable-next-line
+  PartlyDisabledHead   {
+    uint256   constant a = 1;
+}
+
+contract PartlyDisabledVariable {
+    uint256   constant // forgefmt: disable-line
+        a   =   1;
+    uint256   override // forgefmt: disable-line
+        b   =   2;
+    uint256   override   c   = // forgefmt: disable-line
+        3  ;
+    uint256   public   override( A,B ) // forgefmt: disable-line
+        d;
+
+    function f() public {
+        uint256[]   memory // forgefmt: disable-line
+            e   =   g(  );
+        // forgefmt: disable-next-line
+        uint256   h
+            =   g(  );
+    }
+}
+
+contract DisabledChainLinks {
+    function f() public {
+        a = b
+            // forgefmt: disable-next-line
+            .first(  1)
+            .second( 2);
+        a = b.first( 1)
+            .second(  2) // forgefmt: disable-line
+            .third( 3);
+        a = b
+            // forgefmt: disable-next-line
+            .c  .d;
+        b
+            .first{value:   1}(  1) // forgefmt: disable-line
+            .second( 2);
+    }
+}
+
+contract DisabledLists {
+    function f() public {
+        g(
+            a( 1)
+            // forgefmt: disable-next-line
+            , b   + 1
+        );
+        g(
+            a( 1)
+            , b   + 1 // forgefmt: disable-line
+        );
+        g(a(  1) /* comment */ , b   + 1, // forgefmt: disable-line
+            c   + 1);
+        g({a: h(1,  2, 3), // forgefmt: disable-line
+            b:   c});
+        g({ // forgefmt: disable-line
+            a:   1});
+        g(   a,   b, // forgefmt: disable-line
+            c   + 1);
+        g(
+            a   + 1,
+            b,   c   ); // forgefmt: disable-line
+        return   abi.encode(a,   b, // forgefmt: disable-line
+            c   + 1);
+        uint256[3]   memory   d = [a,   b, // forgefmt: disable-line
+            c   + 1];
+        (   uint256   e, // forgefmt: disable-line
+            uint256   f)   =   g(  );
+        (   // forgefmt: disable-line
+            e,   f)   =   g(  );
+        g(
+            a,
+            new   A(   b, // forgefmt: disable-line
+                c),
+            payable // forgefmt: disable-line
+                (a),
+            "a"   "b" // forgefmt: disable-line
+                "c",
+            a[b   : // forgefmt: disable-line
+                c]
+        );
+    }
+
+    function   g(uint256   a,   uint256   b, // forgefmt: disable-line
+        uint256   c) public;
+
+    function h() public {
+        g
+        // forgefmt: disable-next-line
+            (a,   b,   c);
+        g
+        // forgefmt: disable-next-line
+            {value:   1}(  a );
+        revert   E
+        // forgefmt: disable-next-line
+            (  );
+    }
+}
+
+event   DisabledLine( // forgefmt: disable-line
+    uint256   a);
+
+error   DisabledLine( // forgefmt: disable-line
+    uint256   a);
+
+contract DisabledParameters {
+    function f(
+        uint256   a,
+        uint256   b, // forgefmt: disable-line
+        uint256   c,
+
+        uint256   d // forgefmt: disable-line
+    ) public {
+        (
+            uint256   e,
+            uint256   f, // forgefmt: disable-line
+            uint256   g
+        )   =   h(  );
+    }
+
+    event E(
+        uint256   a,
+        uint256   b // forgefmt: disable-line
+    );
+}
+
+type   DisabledLine // forgefmt: disable-line
+    is   uint256;
+
+pragma   abicoder
+    v2   ; // forgefmt: disable-line
+
+import {
+    A,
+    B   , // forgefmt: disable-line
+    C
+}   from   'File2.sol';
+import   *   as   D // forgefmt: disable-line
+    from   'File2.sol';
+
+using {
+    a,
+    // forgefmt: disable-next-line
+    b   as   +
+}   for   DisabledLine   global;
+using   a // forgefmt: disable-line
+    for   DisabledLine;
+
+contract DisabledYulHeads {
+    function f() public {
+        assembly {
+            if   lt(a,b)   { // forgefmt: disable-line
+                c(  ) }
+            // forgefmt: disable-next-line
+            if   lt(a,b)   {
+                c(  ) }
+            for   { let i := 0 }   lt(i,10)   { i := add(i,1) }   { // forgefmt: disable-line
+                c(  ) }
+            for   {
+                let i := add(0,1) // forgefmt: disable-line
+            }   lt(i,10)   { i := add(i,1) }   {
+                c(  ) }
+            switch   x // forgefmt: disable-line
+            case   0   { // forgefmt: disable-line
+                c(  ) }
+            case   1   { c(  ) } // forgefmt: disable-line
+            case   2   { c(  ) }
+            // forgefmt: disable-next-line
+            default   {
+                c(  ) }
+            function   d(a,b)   ->   e   { // forgefmt: disable-line
+                c(  ) }
+            let   x   :=   c( // forgefmt: disable-line
+                1,2)
+            x   :=   c( // forgefmt: disable-line
+                1,2)
+            // forgefmt: disable-next-line
+            {
+                c(  ) }
+        }
+        assembly   ("memory-safe")   {
+            a   :=   c(  b) // forgefmt: disable-line
+            a,   b   :=   c(
+                1,   2, // forgefmt: disable-line
+                3)
+        }
+
+        assembly   { // forgefmt: disable-line
+            a   :=   b
+        }
+    }
+}

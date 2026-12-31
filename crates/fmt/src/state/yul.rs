@@ -1,10 +1,13 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::{
-    CommentConfig, State,
+    CommentConfig, Separator, State,
     common::{BlockFormat, ListFormat},
 };
-use solar::parse::ast::{self, Span, yul};
+use solar::{
+    interface::BytePos,
+    parse::ast::{self, Span, yul},
+};
 
 #[rustfmt::skip]
 macro_rules! get_span {
@@ -27,77 +30,106 @@ impl<'ast> State<'_, 'ast> {
         match kind {
             yul::StmtKind::Block(stmts) => self.print_yul_block(stmts, span, false, 0),
             yul::StmtKind::AssignSingle(path, expr) => {
-                self.print_path(path, false);
-                self.word(" :=");
-                self.neverbreak();
-                if self
-                    .print_comments(expr.span.lo(), CommentConfig::skip_ws().mixed_prev_space())
-                    .is_none()
-                {
-                    self.nbsp();
+                if !self.print_span_if_partially_disabled(span.until(expr.span)) {
+                    self.print_path(path, false);
+                    self.word(" :=");
+                    self.neverbreak();
+                    if self
+                        .print_comments(expr.span.lo(), CommentConfig::skip_ws().mixed_prev_space())
+                        .is_none()
+                    {
+                        self.nbsp();
+                    }
+                    self.cursor.advance_to(expr.span.lo(), self.cursor.enabled);
                 }
-                self.cursor.advance_to(expr.span.lo(), self.cursor.enabled);
                 self.print_yul_expr(expr);
             }
             yul::StmtKind::AssignMulti(paths, expr_call) => {
-                self.s.ibox(self.ind);
-                self.commasep(
-                    paths,
-                    stmt.span.lo(),
-                    paths.last().map_or(stmt.span.lo(), |path| path.span().hi()),
-                    |this, path| this.print_path(path, false),
-                    get_span!(()),
-                    ListFormat::consistent(),
-                );
-                self.word(" :=");
-                self.space();
+                let copied = self.print_span_if_partially_disabled(span.until(expr_call.span));
+                self.s.ibox(if copied { 0 } else { self.ind });
+                if !copied {
+                    self.commasep(
+                        paths,
+                        stmt.span.lo(),
+                        paths.last().map_or(stmt.span.lo(), |path| path.span().hi()),
+                        |this, path| this.print_path(path, false),
+                        get_span!(()),
+                        ListFormat::consistent(),
+                    );
+                    self.word(" :=");
+                    self.space();
+                }
                 self.print_yul_expr(expr_call);
                 self.end();
             }
             yul::StmtKind::Expr(expr_call) => self.print_yul_expr(expr_call),
             yul::StmtKind::If(expr, stmts) => {
-                self.print_word("if "); // 3 chars
-                self.print_yul_expr(expr);
-                self.nbsp(); // 1 char
-                self.print_yul_block(stmts, span, false, 4 + self.estimate_size(expr.span));
+                let copied = self.print_yul_head_if_disabled(span, stmts);
+                if !copied {
+                    self.print_word("if "); // 3 chars
+                    self.print_yul_expr(expr);
+                    self.nbsp(); // 1 char
+                }
+                self.print_yul_block(stmts, span, copied, 4 + self.estimate_size(expr.span));
             }
             yul::StmtKind::For(yul::StmtFor { init, cond, step, body }) => {
                 self.ibox(0);
 
-                self.print_word("for "); // 4 chars
-                self.print_yul_block(init, init.span, false, 4);
+                // The statements of `init` and `step` are disabled on their own.
+                let copied = [
+                    span.with_hi(init.span.lo() + BytePos(1)),
+                    Span::new(init.span.hi() - BytePos(1), step.span.lo() + BytePos(1)),
+                    Span::new(step.span.hi() - BytePos(1), body.span.lo() + BytePos(1)),
+                ]
+                .into_iter()
+                .any(|part| self.inline_config.is_partially_disabled(part))
+                    && self.print_yul_head_if_disabled(span, body);
+                if !copied {
+                    self.print_word("for "); // 4 chars
+                    self.print_yul_block(init, init.span, false, 4);
 
-                // A comment that trails a part of the header ends its line.
-                self.space_if_not_bol();
-                self.print_yul_expr(cond);
+                    // A comment that trails a part of the header ends its line.
+                    self.space_if_not_bol();
+                    self.print_yul_expr(cond);
 
-                self.space_if_not_bol();
-                self.print_yul_block(step, step.span, false, 0);
+                    self.space_if_not_bol();
+                    self.print_yul_block(step, step.span, false, 0);
 
-                self.space_if_not_bol();
-                self.print_yul_block(body, body.span, false, 0);
+                    self.space_if_not_bol();
+                }
+                self.print_yul_block(body, body.span, copied, 0);
 
                 self.end();
             }
             yul::StmtKind::Switch(yul::StmtSwitch { selector, cases }) => {
-                self.print_word("switch ");
-                self.print_yul_expr(selector);
-
-                self.print_trailing_comment(selector.span.hi(), None);
+                if !self.print_span_if_partially_disabled(span.with_hi(selector.span.hi())) {
+                    self.print_word("switch ");
+                    self.print_yul_expr(selector);
+                }
+                let mut hi = selector.span.hi();
+                self.print_trailing_comment(hi, None);
 
                 for yul::StmtSwitchCase { constant, body, span } in cases.iter() {
-                    self.hardbreak_if_not_bol();
-                    self.print_comments(span.lo(), CommentConfig::default().mixed_prev_space());
-                    if let Some(constant) = constant {
-                        self.print_word("case ");
-                        self.print_lit_yul(constant);
-                        self.nbsp();
-                    } else {
-                        self.print_word("default ");
+                    if !self.is_bol_or_only_ind() {
+                        self.cursor.advance_to(hi, true);
+                        self.print_sep(Separator::Hardbreak);
                     }
-                    self.print_yul_block(body, *span, false, 0);
-
-                    self.print_trailing_comment(selector.span.hi(), None);
+                    self.print_comments(span.lo(), CommentConfig::default().mixed_prev_space());
+                    if !self.print_span_if_disabled(*span) {
+                        let copied = self.print_yul_head_if_disabled(*span, body);
+                        if !copied {
+                            if let Some(constant) = constant {
+                                self.print_word("case ");
+                                self.print_lit_yul(constant);
+                                self.nbsp();
+                            } else {
+                                self.print_word("default ");
+                            }
+                        }
+                        self.print_yul_block(body, *span, copied, 0);
+                    }
+                    hi = span.hi();
+                    self.print_trailing_comment(hi, None);
                 }
             }
             yul::StmtKind::Leave => self.print_word("leave"),
@@ -112,6 +144,11 @@ impl<'ast> State<'_, 'ast> {
                     });
 
                 self.cbox(0);
+                if self.print_yul_head_if_disabled(span, body) {
+                    self.print_yul_block(body, span, true, 0);
+                    self.end();
+                    return;
+                }
                 self.s.ibox(0);
                 self.print_word("function ");
                 self.print_ident(name);
@@ -144,24 +181,36 @@ impl<'ast> State<'_, 'ast> {
                 self.end();
             }
             yul::StmtKind::VarDecl(idents, expr) => {
-                self.s.ibox(self.ind);
-                self.print_word("let ");
-                self.commasep(
-                    idents,
-                    stmt.span.lo(),
-                    idents.last().map_or(stmt.span.lo(), |i| i.span.hi()),
-                    Self::print_ident,
-                    get_span!(),
-                    ListFormat::consistent(),
-                );
+                let head = expr.as_ref().map_or(span, |expr| span.until(expr.span));
+                let copied = self.print_span_if_partially_disabled(head);
+                self.s.ibox(if copied { 0 } else { self.ind });
+                if !copied {
+                    self.print_word("let ");
+                    self.commasep(
+                        idents,
+                        stmt.span.lo(),
+                        idents.last().map_or(stmt.span.lo(), |i| i.span.hi()),
+                        Self::print_ident,
+                        get_span!(),
+                        ListFormat::consistent(),
+                    );
+                    if expr.is_some() {
+                        self.print_word(" :=");
+                        self.space();
+                    }
+                }
                 if let Some(expr) = expr {
-                    self.print_word(" :=");
-                    self.space();
                     self.print_yul_expr(expr);
                 }
                 self.end();
             }
         }
+    }
+
+    /// Prints the head of a statement, including the opening brace of its `body`, as-is if a part
+    /// of it is disabled.
+    fn print_yul_head_if_disabled(&mut self, stmt: Span, body: &yul::Block<'_>) -> bool {
+        self.print_span_if_partially_disabled(stmt.with_hi(body.span.lo() + BytePos(1)))
     }
 
     fn print_yul_expr(&mut self, expr: &'ast yul::Expr<'ast>) {
@@ -204,13 +253,22 @@ impl<'ast> State<'_, 'ast> {
             return;
         }
 
+        // Comments before the brace are printed after it.
+        let comment_lo = self.peek_comment_before(block.span.lo()).map(|cmnt| cmnt.pos());
         if !skip_opening_brace {
-            self.print_word("{");
+            let lo = block.span.lo();
+            if comment_lo.is_some() {
+                // The cursor must not pass comments that are still to be printed.
+                self.word("{");
+            // A statement on the same line is copied from its own start, not from the cursor.
+            } else if self.has_code_after_on_its_line(Span::new(lo, lo + BytePos(1))) {
+                self.print_word("{");
+            } else {
+                self.print_delimiter_at(lo, "{");
+            }
         }
 
-        // Comments before the brace are printed after it.
-        let inline_lo =
-            self.peek_comment_before(block.span.lo()).map_or(block.span.lo(), |cmnt| cmnt.pos());
+        let inline_lo = comment_lo.unwrap_or(block.span.lo());
         let can_inline_block = if block.len() <= 1
             && !self.is_multiline_yul_block(block)
             && !self.yul_block_breaks(block)
@@ -264,17 +322,8 @@ impl<'ast> State<'_, 'ast> {
                         let next_span = block[i + 1].span;
                         s.print_trailing_comment(stmt.span.hi(), Some(next_span.lo()));
                         if !s.is_bol_or_only_ind() && !s.inline_config.is_disabled(stmt.span) {
-                            // when disabling a single line, manually add a nonbreaking line jump so
-                            // that the indentation of the disabled line is maintained.
-                            if s.inline_config.is_disabled(next_span)
-                                && s.peek_comment_before(next_span.lo())
-                                    .is_none_or(|cmnt| !cmnt.style.is_isolated())
-                            {
-                                s.word("\n");
-                            // otherwise, use a regular hardbreak
-                            } else {
-                                s.hardbreak_if_not_bol();
-                            }
+                            s.cursor.advance_to(stmt.span.hi(), true);
+                            s.print_sep(Separator::Hardbreak);
                         }
                         i += 1;
                     }
@@ -283,8 +332,19 @@ impl<'ast> State<'_, 'ast> {
                 span.hi(),
             );
         }
-        self.print_word("}");
+        self.print_yul_brace(span.hi() - BytePos(1), "}");
         self.print_trailing_comment(span.hi(), None);
+    }
+
+    /// Prints the brace at `pos`.
+    ///
+    /// The source after a disabled brace is copied from the cursor, so the cursor must be exact.
+    fn print_yul_brace(&mut self, pos: BytePos, brace: &'static str) {
+        if self.inline_config.is_disabled(Span::new(pos, pos + BytePos(1))) {
+            self.print_word_at(pos, brace);
+        } else {
+            self.print_word(brace);
+        }
     }
 
     /// Checks if a block statement `{ ... }` contains more than one line of actual code.

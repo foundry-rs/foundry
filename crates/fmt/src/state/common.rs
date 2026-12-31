@@ -39,7 +39,13 @@ impl<'ast> State<'_, 'ast> {
                         self.print_str_lit(kind, quote_pos, symbol.as_str());
                     }
                     if let Some((next_span, _)) = literals.peek() {
-                        if !self.print_trailing_comment(span.hi(), Some(next_span.lo())) {
+                        // The copy of a disabled literal starts with the space before it.
+                        if !self.print_trailing_comment(span.hi(), Some(next_span.lo()))
+                            && (self.cursor.enabled
+                                || !self
+                                    .inline_config
+                                    .is_disabled(self.cursor.span(next_span.lo())))
+                        {
                             self.space_if_not_bol();
                         }
                     } else {
@@ -200,7 +206,7 @@ impl<'ast> State<'_, 'ast> {
             return;
         }
 
-        self.print_inside_parens(|state| {
+        self.print_inside_parens(pos_lo, |state| {
             state.s.cbox(state.ind);
             if let Some(cmnt) =
                 state.print_comments(pos_hi, CommentConfig::skip_ws().mixed_prev_space())
@@ -251,14 +257,14 @@ impl<'ast> State<'_, 'ast> {
 
         if !(values.len() == 1 && format.is_inline()) {
             // Use commasep
-            self.print_inside_parens(|state| {
+            self.print_inside_parens(pos_lo, |state| {
                 state.commasep(values, pos_lo, pos_hi, print, get_span, format)
             });
             return;
         }
 
         // Format single-item inline lists directly without boxes
-        self.print_inside_parens(|state| {
+        self.print_inside_parens(pos_lo, |state| {
             let span = get_span(&values[0]);
             state.s.cbox(state.ind);
             let skip_break = if state.peek_comment_before(span.hi()).is_some() {
@@ -321,6 +327,11 @@ impl<'ast> State<'_, 'ast> {
             && let Some(next_pos) = values.get(1).map(|v| get_span(v).lo())
             && self.peek_comment_before(next_pos).is_some()
         {
+            return true;
+        }
+
+        // The first item stays on the disabled line of the opening delimiter.
+        if !self.cursor.enabled && self.print_span_if_disabled(self.cursor.span(span.lo())) {
             return true;
         }
 
@@ -495,10 +506,31 @@ impl<'ast> State<'_, 'ast> {
 
             let next_span = if is_last { None } else { Some(get_span(&values[i + 1])) };
             let next_pos = next_span.map(Span::lo).unwrap_or(pos_hi);
+            let value_hi = self.cursor.pos.max(get_span(value).hi());
+            let disabled_comma = next_span
+                .filter(|next_span| next_span.lo() > value_hi)
+                .and_then(|next_span| {
+                    self.find_uncommented_char(Span::new(value_hi, next_span.lo()), ',')
+                })
+                .filter(|&comma| {
+                    self.inline_config.is_disabled(Span::new(comma, comma + BytePos(1)))
+                });
+            if let Some(comma) = disabled_comma {
+                // The comma is copied, with the line break before it if it starts its line.
+                self.cursor.advance_to(value_hi, self.cursor.enabled);
+                self.print_comments(
+                    comma,
+                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+                );
+                if !self.print_span_if_disabled(self.cursor.span(comma + BytePos(1))) {
+                    self.print_word(",");
+                }
+            }
+
             let cmnt_before_next =
                 self.peek_comment_before(next_pos).map(|cmnt| (cmnt.span, cmnt.style));
 
-            if !is_last {
+            if !is_last && disabled_comma.is_none() {
                 // Handle disabled lines with comments after the value, but before the comma.
                 if cmnt_before_next.is_some_and(|(cmnt_span, _)| {
                     let span = self.cursor.span(cmnt_span.lo());
@@ -532,7 +564,20 @@ impl<'ast> State<'_, 'ast> {
             };
             let with_trailing = self.print_comments(next_pos, comment_config).is_some();
 
-            if is_last && with_trailing {
+            if is_last
+                && !self.cursor.enabled
+                && self.inline_config.is_disabled(self.cursor.span(pos_hi))
+            {
+                // The closing delimiter stays on the disabled line of the last item.
+                let delimiter = self
+                    .snippet(self.cursor.span(pos_hi))
+                    .map_or(0, |snip| snip.len() - snip.trim_start().len());
+                let _ = self.print_span_if_disabled(
+                    self.cursor.span(self.cursor.pos + BytePos(delimiter as u32)),
+                );
+                skip_last_break = true;
+                last_delimiter_break = false;
+            } else if is_last && with_trailing {
                 if self.is_bol_or_only_ind() {
                     // if a trailing comment is printed at the very end, we have to manually adjust
                     // the offset to avoid having a double break.
@@ -547,9 +592,13 @@ impl<'ast> State<'_, 'ast> {
             // Final break if needed before the next value.
             if let Some(next_span) = next_span
                 && !self.is_bol_or_only_ind()
-                && !self.inline_config.is_disabled(next_span)
                 && !next_span.is_dummy()
             {
+                if self.print_disabled_gap(value_hi, next_span.lo())
+                    || self.inline_config.is_disabled(next_span)
+                {
+                    continue;
+                }
                 format.print_break(false, values.len(), &mut self.s);
                 if manual_offset {
                     self.s.offset(self.ind);
@@ -637,6 +686,15 @@ impl<'ast> State<'_, 'ast> {
                 let enabled =
                     !self.inline_config.is_disabled(Span::new(block_lo, block_lo + BytePos(1)))
                         && !self.handle_span(self.cursor.span(block_lo), true);
+                // Blank lines before the first statement are dropped.
+                while !enabled
+                    && self.cursor.enabled
+                    && self
+                        .peek_comment()
+                        .is_some_and(|cmnt| cmnt.style.is_blank() && cmnt.span.hi() < block_lo)
+                {
+                    let _ = self.next_comment();
+                }
                 match self
                     .peek_comment()
                     .and_then(|cmnt| (cmnt.span.hi() < block_lo).then_some((cmnt.span, cmnt.style)))
@@ -742,7 +800,11 @@ impl<'ast> State<'_, 'ast> {
                 && (!is_last
                     || self.peek_comment_before(pos_hi).is_some_and(|cmnt| cmnt.style.is_mixed()))
             {
-                self.hardbreak_if_not_bol();
+                // A part of the next one may still be disabled, starting with this line break.
+                if !self.is_bol_or_only_ind() {
+                    self.cursor.advance_to(get_block_span(stmt).hi(), true);
+                    self.print_sep(Separator::Hardbreak);
+                }
                 continue;
             }
             // A disabled mixed comment is copied without the line break before it, so break here
@@ -758,6 +820,15 @@ impl<'ast> State<'_, 'ast> {
             {
                 self.hardbreak_if_not_bol();
             }
+            // A disabled statement is copied with the line break before it.
+            if !is_disabled
+                && !next_enabled
+                && let Some(next_lo) = next_lo
+                && self.peek_comment().is_none_or(|blank| blank.pos() >= next_lo)
+                && !self.is_bol_or_only_ind()
+            {
+                self.print_disabled_gap(get_block_span(stmt).hi(), next_lo);
+            }
             // when this stmt is disabled and the next one is enabled, break if there is no
             // enabled preceding comment. Otherwise the breakpoint is handled by the comment.
             if is_disabled
@@ -766,8 +837,9 @@ impl<'ast> State<'_, 'ast> {
                 && self
                     .peek_comment_before(next_lo)
                     .is_none_or(|cmnt| self.inline_config.is_disabled(cmnt.span))
+                && !self.is_bol_or_only_ind()
             {
-                self.hardbreak_if_not_bol()
+                self.print_sep(Separator::Hardbreak);
             }
         }
 
@@ -783,7 +855,7 @@ impl<'ast> State<'_, 'ast> {
         }
         self.end();
         if block_format.with_braces() {
-            self.print_word("}");
+            self.print_word_at(pos_hi - BytePos(1), "}");
         }
 
         // restore block depth
@@ -826,7 +898,7 @@ impl<'ast> State<'_, 'ast> {
             CommentConfig::default().mixed_no_break().mixed_prev_space().mixed_post_glued(),
         );
         if has_braces {
-            self.word("}");
+            self.print_word_at(pos_hi - BytePos(1), "}");
         }
     }
 }

@@ -377,6 +377,7 @@ fn disable_line_uses_comment_context() {
         assembly { sstore(   0, 0)
             sstore(1,    1)
         }
+
         assembly { sstore(   2, 2) } // forgefmt: disable-line
     }
 }
@@ -495,6 +496,52 @@ fn disabled_line_after_split_keyword_keeps_code() {
     assert_eq!(format(expected, path, config.clone()), expected);
     let formatted = format(&source.replace('\n', "\r\n"), path, config);
     assert_eq!(formatted.replace("\r\n", "\n"), expected);
+}
+
+#[test]
+fn disabled_lines_are_copied_with_any_line_ending() {
+    let expected = r#"contract C {
+    uint256 a;
+    uint256   b; // forgefmt: disable-line
+
+    function   f(  ) public { // forgefmt: disable-line
+        g();
+        g(  ); // forgefmt: disable-line
+        g(  ); // forgefmt: disable-line
+        g(
+            a,
+            b   + 1 // forgefmt: disable-line
+        );
+        a.b()
+            .c(  ) // forgefmt: disable-line
+            .d();
+        for (uint256 i; i < a; i++) {
+            g();
+        }
+        g(  ); // forgefmt: disable-line
+        {
+            g();
+        }
+
+        return   a; // forgefmt: disable-line
+    }
+} // end
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    for (line_break, after_directive) in
+        [("\n", "\n"), ("  \n", "\n"), ("\r\n", "\r\n"), ("\t\r\n", "\r\n")]
+    {
+        // Whitespace behind a directive belongs to the copied line.
+        let source = expected.replace('\n', line_break).replace(
+            &format!("disable-line{line_break}"),
+            &format!("disable-line{after_directive}"),
+        );
+        for source in [&source, source.trim_end()] {
+            let formatted = format(source, path, config.clone());
+            assert_eq!(formatted.replace("\r\n", "\n"), expected);
+        }
+    }
 }
 
 #[test]
