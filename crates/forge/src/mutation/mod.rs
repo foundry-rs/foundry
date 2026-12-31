@@ -51,6 +51,7 @@ pub mod runner;
 mod type_analysis;
 mod visitor;
 
+#[derive(Default)]
 pub struct MutationsSummary {
     dead: Vec<Mutant>,
     survived: Vec<Mutant>,
@@ -59,12 +60,6 @@ pub struct MutationsSummary {
     /// Mutants whose compile-and-test work exceeded the configured timeout.
     /// Tracked separately so they are not counted toward survived/killed.
     timed_out: Vec<Mutant>,
-}
-
-impl Default for MutationsSummary {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl MutationsSummary {

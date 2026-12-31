@@ -991,7 +991,7 @@ impl EvmVersion {
                 // compilers.
                 Some(Self::Byzantium)
             }
-            Self::Cancun if *version == Version::new(0, 8, 24) => {
+            Self::Cancun if *version < Version::new(0, 8, 25) => {
                 // While Cancun is introduced at the time of releasing 0.8.24, it has not been
                 // supported by the mainnet. So, the default EVM version of Solc 0.8.24 remains as
                 // Shanghai.
@@ -2120,6 +2120,8 @@ mod tests {
             ("0.8.20", Some(EvmVersion::Shanghai)),
             // Cancun
             ("0.8.24", Some(EvmVersion::Shanghai)),
+            // Block explorers report versions with build metadata
+            ("0.8.24+commit.e11b9ed9", Some(EvmVersion::Shanghai)),
             ("0.8.25", Some(EvmVersion::Cancun)),
             // Prague
             ("0.8.27", Some(EvmVersion::Cancun)),

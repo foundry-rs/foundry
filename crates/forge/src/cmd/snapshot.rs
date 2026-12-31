@@ -135,7 +135,7 @@ impl GasSnapshotArgs {
                 self.snap.display()
             )?;
         }
-        outcome.ensure_ok(false)?;
+        outcome.ensure_ok(self.test.junit || shell::is_json())?;
         let baseline = if let Some(path) = self.diff.as_ref().or(self.check.as_ref()) {
             read_gas_snapshot(path.as_ref().unwrap_or(&self.snap))?
         } else {

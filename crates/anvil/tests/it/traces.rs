@@ -26,11 +26,12 @@ use alloy_rpc_types::{
     BlockNumberOrTag, Bundle, Index, StateContext, TransactionIndex, TransactionRequest,
     state::StateOverride,
     trace::{
+        common::TraceResult,
         filter::{TraceFilter, TraceFilterMode},
         geth::{
             AccountState, CallConfig, GethDebugBuiltInTracerType, GethDebugTracerType,
             GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
-            GethTrace, PreStateConfig, PreStateFrame, TraceResult,
+            GethTrace, PreStateConfig, PreStateFrame,
         },
         opcode::{BlockOpcodeGas, TransactionOpcodeGas},
         parity::{
@@ -118,6 +119,11 @@ const SET_VALUE_JS_STEPS: [&str; 11] = [
     "    Result: 0",
     "765: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:546584486846459126461364135121053344201067465379 <- 0",
 ];
+
+/// Returns the JSON that the RPC server sends for `value`.
+fn json(value: impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(value).unwrap()
+}
 
 /// Returns the strings of a JS tracer result that is an array, or nothing for any other result.
 #[cfg(feature = "js-tracer")]
@@ -1444,11 +1450,16 @@ async fn test_call_tracer_debug_trace_call() {
         let mut expected = Vec::new();
         for hash in &hashes {
             let result = api.backend.debug_trace_transaction(*hash, options.clone()).await.unwrap();
-            expected.push(TraceResult::Success { result, tx_hash: Some(*hash) });
+            expected.push(TraceResult::<_, String>::Success { result, tx_hash: Some(*hash) });
         }
         assert_eq!(
-            api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap(),
-            expected,
+            json(
+                api.backend
+                    .debug_trace_block_by_number(block_number.into(), options)
+                    .await
+                    .unwrap()
+            ),
+            json(expected),
         );
     }
 }
@@ -1574,7 +1585,7 @@ async fn test_debug_trace_transaction_reports_transaction_gas() {
     let second_receipt = second.get_receipt().await.unwrap();
     assert_eq!(first_receipt.block_hash, second_receipt.block_hash);
 
-    let default_trace = api
+    let default_trace = provider
         .debug_trace_transaction(
             second_receipt.transaction_hash,
             GethDebugTracingOptions::default(),
@@ -1586,8 +1597,10 @@ async fn test_debug_trace_transaction_reports_transaction_gas() {
     };
     assert_eq!(default_frame.gas, second_receipt.gas_used);
 
-    let call_trace =
-        api.debug_trace_transaction(second_receipt.transaction_hash, call_tracer()).await.unwrap();
+    let call_trace = provider
+        .debug_trace_transaction(second_receipt.transaction_hash, call_tracer())
+        .await
+        .unwrap();
     let GethTrace::CallTracer(call_frame) = call_trace else { unreachable!("expected call trace") };
     assert_eq!(call_frame.gas_used, U256::from(second_receipt.gas_used));
 }
@@ -3264,7 +3277,7 @@ fault: function(log) {}
 }
 "#;
 
-    let result = api
+    let result = provider
         .debug_trace_transaction(
             receipt.transaction_hash,
             GethDebugTracingOptions::js_tracer(js_tracer_code),
@@ -3281,7 +3294,7 @@ fault: function(log) {}
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_transaction_js_tracer_matches_struct_logs() {
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(node_config).await;
     let provider = deployer_provider(&handle);
 
     let multicall_contract = Multicall::deploy(&provider).await.unwrap();
@@ -3311,7 +3324,7 @@ async fn test_debug_trace_transaction_js_tracer_matches_struct_logs() {
     result: function() { return this.steps; }
 }
 "#;
-    let js_trace = api
+    let js_trace = provider
         .debug_trace_transaction(hash, GethDebugTracingOptions::js_tracer(js_tracer_code))
         .await
         .unwrap()
@@ -3319,7 +3332,7 @@ async fn test_debug_trace_transaction_js_tracer_matches_struct_logs() {
         .unwrap();
     let js_steps = serde_json::from_value::<Vec<(u64, String, u64, u64, u64)>>(js_trace).unwrap();
 
-    let trace = api.debug_trace_transaction(hash, Default::default()).await.unwrap();
+    let trace = provider.debug_trace_transaction(hash, Default::default()).await.unwrap();
     let GethTrace::Default(frame) = trace else { unreachable!("expected default trace") };
     let struct_logs = frame
         .struct_logs
@@ -3373,7 +3386,7 @@ async fn test_debug_trace_transaction_pre_state_tracer() {
 
     let receipt = send(&provider, internal_call_tx).await;
 
-    let result = api
+    let result = provider
         .debug_trace_transaction(
             receipt.transaction_hash,
             GethDebugTracingOptions::prestate_tracer(PreStateConfig::default()),
@@ -3698,22 +3711,27 @@ async fn test_trace_replay_transaction_preserves_prefix_state() {
                 },
             );
         }
+        let expected = json(expected);
         assert_eq!(
-            api.backend
-                .debug_trace_block_by_number(block_number.into(), options.clone())
-                .await
-                .unwrap(),
+            json(
+                api.backend
+                    .debug_trace_block_by_number(block_number.into(), options.clone())
+                    .await
+                    .unwrap()
+            ),
             expected,
         );
         assert_eq!(
-            api.backend
-                .debug_trace_block_by_hash(block.header.hash_slow(), options.clone())
-                .await
-                .unwrap(),
+            json(
+                api.backend
+                    .debug_trace_block_by_hash(block.header.hash_slow(), options.clone())
+                    .await
+                    .unwrap()
+            ),
             expected,
         );
         assert_eq!(
-            api.backend.debug_trace_block(rlp_block.clone().into(), options).await.unwrap(),
+            json(api.backend.debug_trace_block(rlp_block.clone().into(), options).await.unwrap()),
             expected,
         );
     }
@@ -3779,18 +3797,23 @@ async fn test_debug_trace_block_without_history() {
             );
             expected.push(trace);
         }
+        let expected = json(expected);
         assert_eq!(
-            api.backend
-                .debug_trace_block_by_hash(receipt.block_hash.unwrap(), options.clone())
-                .await
-                .unwrap(),
-            expected.clone(),
+            json(
+                api.backend
+                    .debug_trace_block_by_hash(receipt.block_hash.unwrap(), options.clone())
+                    .await
+                    .unwrap()
+            ),
+            expected,
         );
         assert_eq!(
-            api.backend
-                .debug_trace_block_by_number(receipt.block_number.unwrap().into(), options)
-                .await
-                .unwrap(),
+            json(
+                api.backend
+                    .debug_trace_block_by_number(receipt.block_number.unwrap().into(), options)
+                    .await
+                    .unwrap()
+            ),
             expected,
         );
     }
@@ -3956,8 +3979,7 @@ async fn test_debug_trace_block_by_number_hash_and_rlp() {
             send(&provider, TransactionRequest::default().to(to).value(amount).from(from)).await;
         let block_hash = receipt.block_hash.unwrap();
         let traces = match case {
-            "by number" => api
-                .backend
+            "by number" => provider
                 .debug_trace_block_by_number(
                     BlockNumberOrTag::Number(receipt.block_number.unwrap()),
                     call_tracer(),
@@ -3965,7 +3987,7 @@ async fn test_debug_trace_block_by_number_hash_and_rlp() {
                 .await
                 .unwrap(),
             "by hash" => {
-                api.backend.debug_trace_block_by_hash(block_hash, call_tracer()).await.unwrap()
+                provider.debug_trace_block_by_hash(block_hash, call_tracer()).await.unwrap()
             }
             _ => {
                 let block = api.backend.get_block(BlockId::hash(block_hash)).unwrap();

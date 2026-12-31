@@ -271,10 +271,6 @@ impl FeeManager {
         self.state.read().rules.base_fee.extra_data()
     }
 
-    pub fn elasticity(&self) -> f64 {
-        1f64 / self.state.read().rules.base_fee.params().elasticity_multiplier as f64
-    }
-
     /// Returns true for post London
     pub fn is_eip1559(&self) -> bool {
         self.state.read().rules.spec_id.enables(SpecId::LONDON)
@@ -460,8 +456,6 @@ where
     new_blocks: ChainNotifications,
     /// contains all fee history related entries
     cache: FeeHistoryCache,
-    /// number of items to consider
-    fee_history_limit: u64,
     /// a type that can fetch ethereum-storage data
     storage_info: StorageInfo<N>,
 }
@@ -476,18 +470,7 @@ where
         cache: FeeHistoryCache,
         storage_info: StorageInfo<N>,
     ) -> Self {
-        Self {
-            fees,
-            new_blocks,
-            cache,
-            fee_history_limit: MAX_FEE_HISTORY_CACHE_SIZE,
-            storage_info,
-        }
-    }
-
-    /// Returns the configured history limit
-    pub const fn fee_history_limit(&self) -> u64 {
-        self.fee_history_limit
+        Self { fees, new_blocks, cache, storage_info }
     }
 
     /// Inserts a new cache entry for the given block
@@ -498,11 +481,11 @@ where
             &self.storage_info,
             self.fees.blob_params(),
         );
-        insert_fee_history_cache_item(&self.cache, item, block_number, self.fee_history_limit);
+        insert_fee_history_cache_item(&self.cache, item, block_number);
     }
 }
 
-/// Inserts an entry into the fee history cache and trims it back to `fee_history_limit`.
+/// Inserts an entry into the fee history cache and trims it back to [`MAX_FEE_HISTORY_CACHE_SIZE`].
 ///
 /// Used by the async [`FeeHistoryService`]. The `eth_feeHistory` fallback applies the same bounded
 /// insertion policy to a batch under one lock.
@@ -510,7 +493,6 @@ pub(crate) fn insert_fee_history_cache_item(
     cache: &FeeHistoryCache,
     item: FeeHistoryCacheItem,
     block_number: Option<u64>,
-    fee_history_limit: u64,
 ) {
     if let Some(block_number) = block_number {
         trace!(target: "fees", "insert new history item={:?} for {}", item, block_number);
@@ -521,7 +503,7 @@ pub(crate) fn insert_fee_history_cache_item(
         // `pop_first` is saturating and correct regardless of insertion order, unlike the
         // previous index math which could underflow when the `eth_feeHistory` fallback inserts
         // entries out of order.
-        while cache.len() as u64 > fee_history_limit {
+        while cache.len() as u64 > MAX_FEE_HISTORY_CACHE_SIZE {
             cache.pop_first();
         }
     }

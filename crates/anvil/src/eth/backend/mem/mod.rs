@@ -5,7 +5,7 @@ use self::{
     tempo::{SealedAccounts, TempoChain},
 };
 use crate::{
-    ForkChoice, NodeConfig, PrecompileFactory,
+    DEFAULT_GAS_LIMIT, ForkChoice, NodeConfig, PrecompileFactory,
     config::{ForkTransactionReplay, PruneStateHistoryConfig, source_hardfork},
     eth::{
         backend::{
@@ -86,8 +86,7 @@ use alloy_network::{
     UnknownTypedTransaction,
 };
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
-    address, hex, keccak256,
+    Address, B256, Bloom, Bytes, FixedBytes, Signature, TxKind, U64, U256, address, hex, keccak256,
     map::{AddressMap, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{Decodable, Encodable};
@@ -106,11 +105,12 @@ use alloy_rpc_types::{
     },
     state::{EvmOverrides, StateOverride},
     trace::{
+        common::TraceResult,
         filter::{TraceFilter, TraceFilterBlockOption},
         geth::{
             CallConfig, FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig,
             GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
-            NoopFrame, TraceResult,
+            NoopFrame,
         },
         opcode::{BlockOpcodeGas, TransactionOpcodeGas},
         parity::{
@@ -151,7 +151,10 @@ use evm2::{
 use evm2_inspectors::{
     access_list::AccessListInspector,
     opcode::OpcodeGasInspector,
-    tracing::{FourByteInspector, TracingInspector, TracingInspectorConfig, types::CallTraceNode},
+    tracing::{
+        DebugTrace, FourByteInspector, RawDefaultFrame, RawStructLogInspector, TracingInspector,
+        TracingInspectorConfig, types::CallTraceNode,
+    },
 };
 use eyre::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -1491,6 +1494,20 @@ impl<N: Network> Backend<N> {
         self.fork.read().is_some()
     }
 
+    /// Whether mining can block its thread for long: fork reads and trace printing block on more
+    /// than EVM work, and a block gas limit above the default lets one block's EVM work delay
+    /// other requests on the runtime.
+    ///
+    /// Only a reset installs a fork, and it holds the mining lock, so the answer holds while the
+    /// caller holds that lock.
+    pub(crate) fn mining_may_block(&self) -> bool {
+        let env = self.evm_env.read();
+        self.is_fork()
+            || self.print_traces
+            || env.cfg_env.disable_block_gas_limit
+            || env.block_env.gas_limit > DEFAULT_GAS_LIMIT
+    }
+
     /// Writes the CREATE2 deployer code directly to the database at the address provided.
     pub async fn set_create2_deployer(&self, address: Address) -> DatabaseResult<()> {
         self.set_code(address, Bytes::from_static(DEFAULT_CREATE2_DEPLOYER_RUNTIME_CODE)).await?;
@@ -2280,10 +2297,6 @@ impl<N: Network> Backend<N> {
         self.fees.set_gas_price(price)
     }
 
-    pub fn elasticity(&self) -> f64 {
-        self.fees.elasticity()
-    }
-
     /// Returns the total difficulty of the chain until this block
     ///
     /// Note: this will always be `0` in memory mode
@@ -2513,7 +2526,7 @@ impl<N: Network> Backend<N> {
             inspector = inspector.with_log_collector();
         }
         if self.print_traces {
-            inspector = inspector.with_trace_printer();
+            inspector = inspector.with_trace_printer_for(&self.call_trace_decoder());
         }
 
         inspector
@@ -2854,17 +2867,29 @@ impl<N: Network> Backend<N> {
             parent_beacon_block_root,
             execution_kind,
         );
-        if self.is_fork()
+        let ahead = if self.is_fork()
             && let Some(transitions) = &transitions
         {
-            let (accounts, slots) = system_call_prefetch_keys(
+            let (accounts, slots, ahead) = system_call_prefetch_keys(
                 transitions,
                 evm_env.block_env.number.saturating_to(),
                 evm_env.block_env.timestamp.saturating_to(),
             );
             db.prefetch(&accounts, &slots);
-        }
+            ahead
+        } else {
+            Vec::new()
+        };
         let opts = self.evm_options_at(evm_env, hardfork);
+        if self.is_fork() {
+            prefetch_transactions(
+                db,
+                pool_transactions.iter().map(|pool_tx| {
+                    let pending = &pool_tx.pending_transaction;
+                    (*pending.sender(), &*pending.transaction)
+                }),
+            );
+        }
         #[cfg(feature = "monad")]
         let mut monad_context =
             self.is_monad().then(|| self.monad_context_for_child_of(parent_hash)).transpose()?;
@@ -2916,6 +2941,8 @@ impl<N: Network> Backend<N> {
             );
             let output = executor.inspector.take_deferred_output();
             let (result, state, bal) = executor.finish()?;
+            // After the block's reads, so that these requests never compete with them.
+            db.prefetch_ahead(&ahead);
             Ok(ExecutedBlock { pool, result, state, bal, output })
         })
     }
@@ -3681,6 +3708,17 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
     let proof =
         builder.take_proof_nodes().into_nodes_sorted().into_iter().map(|(_, v)| v).collect();
 
+    account_proof(db, address, keys, proof, |account| prove_storage(&account.storage, keys))
+}
+
+/// Builds the proof response of `address` and its storage `keys` from the account's trie proof.
+fn account_proof(
+    db: &AddressMap<DbAccount>,
+    address: Address,
+    keys: &[B256],
+    proof: Vec<Bytes>,
+    prove_storage: impl FnOnce(&DbAccount) -> (B256, Vec<Vec<Bytes>>),
+) -> AccountProof {
     // An account that is not in the state trie has zero code and storage hashes, and its storage
     // entries have empty proofs.
     let Some(account) =
@@ -3697,7 +3735,7 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
         };
     };
 
-    let (storage_hash, storage_proofs) = prove_storage(&account.storage, keys);
+    let (storage_hash, storage_proofs) = prove_storage(account);
 
     AccountProof {
         address,
@@ -4020,6 +4058,23 @@ fn rpc_account_info(account: &AccountInfo, code: Bytes) -> RpcAccountInfo {
 fn trie_account(account: &AccountInfo, storage_root: B256) -> TrieAccount {
     TrieAccount::new(account.nonce, account.balance, storage_root, account.code_hash)
         .with_extension(AccountExtension::copy_from_slice(&account.extension))
+}
+
+/// Starts upstream reads for the state that `transactions`, sent by the paired senders, are likely
+/// to access, see [`DatabaseRef::prefetch_call`].
+fn prefetch_transactions<'a>(
+    db: &dyn DatabaseRef,
+    transactions: impl IntoIterator<Item = (Address, &'a FoundryTxEnvelope)>,
+) {
+    for (sender, tx) in transactions {
+        db.prefetch_call(&TransactionRequest {
+            from: Some(sender),
+            to: Some(tx.kind()),
+            value: Some(tx.value()),
+            input: tx.input().clone().into(),
+            ..Default::default()
+        });
+    }
 }
 
 #[cfg(test)]

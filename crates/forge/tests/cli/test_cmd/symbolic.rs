@@ -16978,3 +16978,155 @@ Ran 1 test for test/SymbolicRerun.t.sol:SymbolicRerun
 ...
 "#]]);
 }
+
+// A value transfer saturates the recipient's balance on `~held < value`, or `~value < held`, which
+// state the same overflow. An assumption that rules the overflow out, however it is written,
+// decides that guard without a solver query, which plain z3 times out on. Without one, the balance
+// saturates at the maximum and the accounting fails, and moving the bound by one gives another
+// comparison.
+#[forgetest_init]
+fn symbolic_canonicalizes_add_overflow_checks(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicAddOverflow.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Recipient {
+    receive() external payable {}
+}
+
+abstract contract ForwardAccounting is Test {
+    uint256 constant MAX = type(uint256).max;
+    Recipient recipient;
+
+    function setUp() public {
+        recipient = new Recipient();
+    }
+
+    function forward(uint256 held, uint256 value) internal {
+        vm.deal(address(this), value);
+        vm.deal(address(recipient), held);
+        uint256 balBefore = address(recipient).balance;
+        (bool ok,) = address(recipient).call{value: value}("");
+        uint256 balAfter = address(recipient).balance;
+        assert(ok);
+        assert(balAfter >= balBefore);
+        assert(balAfter - balBefore == value);
+    }
+}
+
+contract SymbolicAddOverflow is ForwardAccounting {
+    function checkHeldFits(uint256 held, uint256 budget, uint256 spent) public {
+        vm.assume(spent < budget);
+        vm.assume(held <= MAX - (budget - spent));
+        forward(held, budget - spent);
+    }
+
+    function checkValueFits(uint256 held, uint256 budget, uint256 spent) public {
+        vm.assume(spent < budget);
+        vm.assume(budget - spent <= MAX - held);
+        forward(held, budget - spent);
+    }
+
+    function checkRoomFits(uint256 held, uint256 budget, uint256 spent) public {
+        vm.assume(spent < budget);
+        vm.assume(MAX - held >= budget - spent);
+        forward(held, budget - spent);
+    }
+
+    function checkSumAboveValue(uint256 held, uint256 budget, uint256 spent) public {
+        vm.assume(spent < budget);
+        unchecked {
+            vm.assume(budget - spent + held >= budget - spent);
+        }
+        forward(held, budget - spent);
+    }
+
+    function checkSumAboveHeld(uint256 held, uint256 budget, uint256 spent) public {
+        vm.assume(spent < budget);
+        unchecked {
+            vm.assume(budget - spent + held >= held);
+        }
+        forward(held, budget - spent);
+    }
+
+    function checkSymmetry(uint256 a, uint256 b) public pure {
+        assert((~a < b) == (~b < a));
+        assert((b <= ~a) == (a <= ~b));
+        assert((b <= MAX - a) == !(~b < a));
+        unchecked {
+            assert((a + b < a) == (a + b < b));
+            assert((a + b >= a) == (b <= ~a));
+            assert((a + b < b) == (MAX - a < b));
+        }
+    }
+
+    function checkConstantOperand(uint256 a) public pure {
+        assert((7 <= ~a) == (a <= MAX - 7));
+        assert((MAX - a < 7) == (a > MAX - 7));
+        unchecked {
+            assert((a + 7 < 7) == (a > MAX - 7));
+        }
+    }
+
+    function checkComplementOperand(uint256 a, uint256 b) public pure {
+        uint256 c = ~a;
+        assert((~c < b) == (a < b));
+        assert((b <= ~c) == (b <= a));
+        unchecked {
+            assert((c + b < b) == (a < b));
+            assert((c + b < c) == (a < b));
+        }
+    }
+}
+
+contract SymbolicAddOverflowControls is ForwardAccounting {
+    function checkUnguarded(uint256 held, uint256 budget, uint256 spent) public {
+        vm.assume(spent < budget);
+        forward(held, budget - spent);
+    }
+
+    function checkWrapsInclusive(uint256 a, uint256 b) public pure {
+        assert((~a < b) == (~b <= a));
+    }
+
+    function checkFitsStrict(uint256 a, uint256 b) public pure {
+        assert((b <= ~a) == (a < ~b));
+    }
+}
+"#,
+    );
+    for (optimized, via_ir) in [(false, false), (true, false), (false, true), (true, true)] {
+        prj.update_config(|config| {
+            config.optimizer = Some(optimized);
+            config.via_ir = via_ir;
+            config.symbolic.solver_portfolio = vec!["z3".to_string()];
+            // Plain z3 times out on a guard that stays undecided, so a regression fails fast.
+            config.symbolic.timeout = Some(5);
+        });
+        let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicAddOverflow$"), true);
+        for signature in [
+            "checkHeldFits(uint256,uint256,uint256)",
+            "checkValueFits(uint256,uint256,uint256)",
+            "checkRoomFits(uint256,uint256,uint256)",
+            "checkSumAboveValue(uint256,uint256,uint256)",
+            "checkSumAboveHeld(uint256,uint256,uint256)",
+            "checkSymmetry(uint256,uint256)",
+            "checkConstantOperand(uint256)",
+            "checkComplementOperand(uint256,uint256)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+
+        prj.update_config(|config| config.symbolic.solver_portfolio.clear());
+        let output =
+            failing_contract_output(&prj, &mut cmd, "SymbolicAddOverflowControls", optimized);
+        for signature in [
+            "checkUnguarded(uint256,uint256,uint256)",
+            "checkWrapsInclusive(uint256,uint256)",
+            "checkFitsStrict(uint256,uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}

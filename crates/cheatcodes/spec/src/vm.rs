@@ -751,6 +751,15 @@ interface Vm {
     #[cheatcode(group = Evm, safety = Unsafe)]
     function executeTransaction(bytes calldata rawTx) external returns (bytes memory);
 
+    /// Executes an RLP-encoded signed transaction like `executeTransaction`, but returns its result
+    /// like a low-level call instead of reverting when the transaction reverts.
+    /// Returns whether the transaction succeeded and its exact output or revert data.
+    /// Malformed transactions, validation failures, and halts still revert with a cheatcode error.
+    ///
+    /// This cheatcode is not allowed in `forge script` contexts.
+    #[cheatcode(group = Evm, safety = Unsafe)]
+    function tryExecuteTransaction(bytes calldata rawTx) external returns (bool success, bytes memory output);
+
     // -------- Account State --------
 
     /// Sets an address' balance.

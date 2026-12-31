@@ -416,7 +416,7 @@ impl CallArgs {
     ) -> Result<()> {
         config.networks = evm_opts.networks;
         let mut state_overrides = self.overrides.get_state_overrides()?;
-        let block_overrides = self.overrides.get_block_overrides()?;
+        let block_overrides = self.overrides.get_block_overrides();
         config.tracing = self.resolve_tracing(&config.tracing, shell::verbosity());
         let tracing = config.tracing.clone();
 
@@ -901,7 +901,7 @@ impl CallArgs {
         let (method, params) = if self.debug_trace_call {
             let call_options = GethDebugTracingCallOptions {
                 state_overrides: self.overrides.get_state_overrides()?,
-                block_overrides: self.overrides.get_block_overrides()?,
+                block_overrides: self.overrides.get_block_overrides(),
                 ..call_tracer_options()
             };
             ("debug_traceCall", serde_json::json!([call_request, block, call_options]))
@@ -910,7 +910,7 @@ impl CallArgs {
             let params = EthCallParams::<Ethereum>::new(call_request)
                 .with_block(block)
                 .with_overrides_opt(self.overrides.get_state_overrides()?)
-                .with_block_overrides_opt(self.overrides.get_block_overrides()?);
+                .with_block_overrides_opt(self.overrides.get_block_overrides());
             ("eth_call", serde_json::to_value(params)?)
         };
 

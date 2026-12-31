@@ -154,8 +154,8 @@ impl SafeCall {
             .await?;
         ensure!(receipt.status(), "Safe transaction reverted");
         let tx_hash = receipt.transaction_hash();
-        let receipt = serde_json::to_value(receipt)?;
-        let logs = serde_json::from_value(receipt["logs"].clone())
+        let mut receipt = serde_json::to_value(receipt)?;
+        let logs = serde_json::from_value(receipt["logs"].take())
             .wrap_err("invalid logs in transaction receipt")?;
         Ok(SafeSendResult { tx_hash, logs })
     }

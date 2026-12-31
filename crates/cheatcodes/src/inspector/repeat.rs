@@ -1,18 +1,18 @@
 //! Whether a call that ran before would run the same way again.
 
-use super::{Cheatcodes, GasMetering};
+use super::{Cheatcodes, DispatchInfo, GasMetering};
 use crate::{
     Vm::VmCalls,
-    spec::{Cheatcode, Group, Mutability},
+    spec::{Group, Mutability},
 };
 use foundry_evm_core::evm::FoundryEvmNetwork;
 
 /// Returns whether `cheatcode`, called as `call`, depends only on its arguments, the block and the
 /// accounts and storage the EVM loads for it, and has no effect that outlives the call.
-pub(super) const fn is_repeatable(call: &VmCalls, cheatcode: &Cheatcode<'_>) -> bool {
+pub(super) const fn is_repeatable(call: &VmCalls, cheatcode: &DispatchInfo) -> bool {
     // Assertions and string helpers. Pure cheatcodes of other groups can read files, such as
     // `deriveKey` and `eip712HashType`.
-    matches!(cheatcode.func.mutability, Mutability::Pure)
+    matches!(cheatcode.mutability, Mutability::Pure)
         && matches!(cheatcode.group, Group::Testing | Group::String)
         || matches!(
             call,

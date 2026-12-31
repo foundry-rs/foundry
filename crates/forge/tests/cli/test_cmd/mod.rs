@@ -5333,21 +5333,36 @@ async fn fork_setup_error_containing_skipped_fails(prj: _, cmd: _) {
             let upstream = upstream.clone();
             let client = client.clone();
             async move {
-                let error = match request["method"].as_str() {
-                    // Force the separate account requests even when Anvil supports account info.
-                    Some("eth_getAccountInfo") => Some((-32601, "method not found")),
-                    Some("eth_getBalance") => Some((-32603, "account lookup skipped by provider")),
-                    _ => None,
+                let answer = async |request: serde_json::Value| {
+                    let error = match request["method"].as_str() {
+                        // Force the separate account requests even when Anvil supports account
+                        // info.
+                        Some("eth_getAccountInfo") => Some((-32601, "method not found")),
+                        Some("eth_getBalance") => {
+                            Some((-32603, "account lookup skipped by provider"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((code, message)) = error {
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": code, "message": message },
+                        });
+                    }
+                    let response = client.post(&upstream).json(&request).send().await.unwrap();
+                    response.json::<serde_json::Value>().await.unwrap()
                 };
-                if let Some((code, message)) = error {
-                    return axum::Json(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": request["id"],
-                        "error": { "code": code, "message": message },
-                    }));
-                }
-                let response = client.post(upstream).json(&request).send().await.unwrap();
-                axum::Json(response.json::<serde_json::Value>().await.unwrap())
+                axum::Json(match request {
+                    serde_json::Value::Array(calls) => {
+                        let mut responses = Vec::with_capacity(calls.len());
+                        for call in calls {
+                            responses.push(answer(call).await);
+                        }
+                        serde_json::Value::Array(responses)
+                    }
+                    request => answer(request).await,
+                })
             }
         }),
     );

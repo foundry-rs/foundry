@@ -2,6 +2,9 @@
 
 use super::*;
 use alloy_primitives::bytes;
+use axum::{Json, Router, routing::get};
+use foundry_compilers::artifacts::EvmVersion;
+use foundry_test_utils::util::SOLC_VERSION;
 
 // <https://github.com/foundry-rs/foundry/issues/3473>
 #[casttest]
@@ -663,4 +666,102 @@ Traces:
 ...
 
 "#]]);
+}
+
+// Contracts verified on a block explorer are compiled in a temporary directory, which must stay on
+// disk until their sources are loaded.
+#[forgetest]
+async fn cast_run_decodes_internal_calls_with_explorer_sources(prj: _, cmd: _) {
+    let source = format!(
+        r#"pragma solidity ={SOLC_VERSION};
+
+contract ExplorerTarget {{
+    uint256 public number;
+
+    function increment() external {{
+        _add(1);
+    }}
+
+    function _add(uint256 amount) internal {{
+        number += amount;
+    }}
+}}
+"#
+    );
+    prj.add_raw_source("ExplorerTarget", &source);
+    prj.update_config(|config| config.evm_version = EvmVersion::Cancun);
+    let code = cmd
+        .args(["inspect", "ExplorerTarget", "deployedBytecode"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+
+    let response = json!({
+        "status": "1", "message": "OK", "result": [{
+            "SourceCode": source, "ABI": "[]", "ContractName": "ExplorerTarget",
+            "CompilerVersion": format!("v{SOLC_VERSION}"), "OptimizationUsed": "0",
+            "Runs": "200", "EVMVersion": "cancun", "Proxy": "0"
+        }]
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api",
+        get(move || {
+            let response = response.clone();
+            async move { Json(response) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::write(
+        prj.root().join("foundry.toml"),
+        format!(
+            r#"[profile.default]
+eth_rpc_no_proxy = true
+
+[etherscan]
+local = {{ key = "test", chain = 31337, url = "{url}/api" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    // A random address keeps the shared Etherscan source cache from leaking between runs.
+    let target = Address::random();
+    api.anvil_set_code(target, code.trim().parse().unwrap()).await.unwrap();
+    let provider = handle.http_provider();
+    let sender = handle.dev_wallets().next().unwrap().address();
+    let tx = TransactionRequest::default()
+        .from(sender)
+        .to(target)
+        .with_input(Bytes::copy_from_slice(&keccak256(b"increment()")[..4]));
+    let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
+
+    cmd.cast_fuse()
+        .current_dir(prj.root())
+        .args([
+            "run",
+            &receipt.transaction_hash().to_string(),
+            "--rpc-url",
+            &rpc,
+            "--decode-internal",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Compiling: ExplorerTarget [..]
+Traces:
+  [..] ExplorerTarget::increment()
+    ├─ [..] ExplorerTarget::_add(uint256)(1)
+    │   └─ ←[..]
+    └─ ← [Stop]
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    server.abort();
 }

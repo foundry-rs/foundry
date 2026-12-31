@@ -306,7 +306,7 @@ fn write_bool_structural_key(out: &mut String, expr: &SymBoolExpr) {
             }
         }
         SymBoolExprKind::Cmp(op, left, right) => {
-            let _ = write!(out, "3:{}:", cmp_op_key(*op));
+            let _ = write!(out, "3:{}:", *op as u8);
             write_expr_structural_key(out, left);
             out.push(':');
             write_expr_structural_key(out, right);
@@ -339,13 +339,13 @@ fn write_expr_structural_key(out: &mut String, expr: &SymExpr) {
             write_expr_structural_key(out, value);
         }
         SymExprKind::BinOp(op, left, right) => {
-            let _ = write!(out, "6:{}:", expr_binop_key(*op));
+            let _ = write!(out, "6:{}:", *op as u8);
             write_expr_structural_key(out, left);
             out.push(':');
             write_expr_structural_key(out, right);
         }
         SymExprKind::TernOp(op, left, right, modulus) => {
-            let _ = write!(out, "7:{}:", expr_ternop_key(*op));
+            let _ = write!(out, "7:{}:", *op as u8);
             write_expr_structural_key(out, left);
             out.push(':');
             write_expr_structural_key(out, right);
@@ -368,45 +368,6 @@ fn write_exprs_structural_key(out: &mut String, exprs: &[SymExpr]) {
     for expr in exprs {
         write_expr_structural_key(out, expr);
         out.push(';');
-    }
-}
-
-const fn cmp_op_key(op: SymCmpOp) -> u8 {
-    match op {
-        SymCmpOp::Eq => 0,
-        SymCmpOp::Ult => 1,
-        SymCmpOp::Ugt => 2,
-        SymCmpOp::Ule => 3,
-        SymCmpOp::Uge => 4,
-        SymCmpOp::Slt => 5,
-        SymCmpOp::Sgt => 6,
-    }
-}
-
-const fn expr_binop_key(op: SymBinOp) -> u8 {
-    match op {
-        SymBinOp::Add => 0,
-        SymBinOp::Sub => 1,
-        SymBinOp::Mul => 2,
-        SymBinOp::UDiv => 3,
-        SymBinOp::URem => 4,
-        SymBinOp::SDiv => 5,
-        SymBinOp::SRem => 6,
-        SymBinOp::And => 7,
-        SymBinOp::Or => 8,
-        SymBinOp::Xor => 9,
-        SymBinOp::Shl => 10,
-        SymBinOp::Shr => 11,
-        SymBinOp::Sar => 12,
-        SymBinOp::MulHigh => 13,
-    }
-}
-
-const fn expr_ternop_key(op: SymTernOp) -> u8 {
-    match op {
-        SymTernOp::AddMod => 0,
-        SymTernOp::MulMod => 1,
-        SymTernOp::MulDiv => 2,
     }
 }
 
@@ -723,6 +684,14 @@ fn normalize_cmp_for_solver(
         } else {
             (left, right)
         };
+    // `~a < b` states that `a + b` wraps and `b <= ~a` that it does not, just like an overflow
+    // check on the sum.
+    if let Some((small, large, wraps)) = op.unsigned_order(&left, &right)
+        && let (limit, addend) = if wraps { (small, large) } else { (large, small) }
+        && let Some(base) = limit.complement_operand()
+    {
+        return SymBoolExpr::add_overflow(cx, base, addend, wraps);
+    }
 
     match op {
         // `a > b => b < a`.
@@ -1374,10 +1343,12 @@ impl ConstraintContext {
         if let SymExprKind::Ite(condition, then_value, else_value) = expr.kind() {
             if let Some(value) = self.bounded_bool_value(condition).or_else(|| {
                 if self.facts.contains(condition) {
-                    Some(true)
-                } else {
-                    self.facts.contains(&condition.clone().not(cx)).then_some(false)
+                    return Some(true);
                 }
+                // The context asserts the canonical negation, such as `b <= ~a` for `~a < b`.
+                let negated = condition.clone().not(cx);
+                let negated = normalize_bool_node_for_solver(cx, negated);
+                self.facts.contains(&negated).then_some(false)
             }) {
                 return if value { then_value.clone() } else { else_value.clone() };
             }
@@ -2825,17 +2796,29 @@ impl SymBoolExpr {
             return Some(Self::constant(cx, !overflow));
         }
 
-        let limit = match base.kind() {
-            SymExprKind::BinOp(SymBinOp::Sub, max, value) if max.as_const() == Some(U256::MAX) => {
-                value.clone()
-            }
-            _ => SymExpr::not(cx, base.clone()),
-        };
-        Some(if overflow {
-            Self::cmp(cx, SymCmpOp::Ult, limit, increment.clone())
+        Some(Self::add_overflow(cx, base, increment, overflow))
+    }
+
+    /// Builds `~base < addend`, which holds iff `a + b` wraps, or its negation `addend <= ~base`
+    /// when `wraps` is unset.
+    ///
+    /// Either addend can be the base, so the canonical operand order picks it: all checks of one
+    /// sum then become the same comparison or its negation. A complement is the preferred base,
+    /// where it cancels, and a constant is always the addend, so that both comparisons with it
+    /// reach their canonical bound on the other addend.
+    fn add_overflow(cx: &mut SymCx, a: &SymExpr, b: &SymExpr, wraps: bool) -> Self {
+        let [a, b] = [a, b].map(|addend| match addend.complement_operand() {
+            Some(value) => SymExpr::not(cx, value.clone()),
+            None => addend.clone(),
+        });
+        let (a, b) = SymExpr::ordered_commutative_operands(a, b);
+        let (base, addend) = if b.as_const().is_some() { (a, b) } else { (b, a) };
+        let limit = SymExpr::not(cx, base);
+        if wraps {
+            Self::cmp(cx, SymCmpOp::Ult, limit, addend)
         } else {
-            Self::cmp_word_expr(cx, SymCmpOp::Ule, increment, limit)
-        })
+            Self::cmp(cx, SymCmpOp::Ule, addend, limit)
+        }
     }
 
     fn normalize_sub_underflow_cmp(
@@ -2961,6 +2944,17 @@ impl SymExpr {
             return None;
         }
         [(left, right), (right, left)].into_iter().find_map(|(x, y)| (x == operand).then_some(y))
+    }
+
+    /// Returns `x` when `self` is its complement, written as `~x` or `MAX - x`.
+    pub(super) fn complement_operand(&self) -> Option<&Self> {
+        match self.kind() {
+            SymExprKind::Not(value) => Some(value),
+            SymExprKind::BinOp(SymBinOp::Sub, max, value) if max.as_const() == Some(U256::MAX) => {
+                Some(value)
+            }
+            _ => None,
+        }
     }
 
     /// Distributes `self == 0`, or `self != 0` when `nonzero`, over a division or an `ite`.

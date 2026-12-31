@@ -10,7 +10,7 @@ impl<N: Network> Backend<N> {
     ) -> Result<Bytes, BlockchainError> {
         trace!(target: "backend", "get code for {:?}", address);
         let account = state.basic_ref(address)?.unwrap_or_default();
-        if account.code_hash == KECCAK256_EMPTY {
+        if account.is_empty_code_hash() {
             // if the code hash is `KECCAK_EMPTY`, we check no further
             return Ok(Default::default());
         }
@@ -523,6 +523,9 @@ where
         let proof = self
             .with_account_at(address, block_request, |block_db, _| {
                 trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
+                if let Some(proof) = block_db.maybe_account_proof(address, &keys) {
+                    return Ok(proof);
+                }
                 let db = full_accounts(block_db, pending)?;
                 Ok(prove_account(&db, address, &keys))
             })

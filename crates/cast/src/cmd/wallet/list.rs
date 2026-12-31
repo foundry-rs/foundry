@@ -12,7 +12,7 @@ use foundry_common::{
 use foundry_config::Config;
 use foundry_wallets::wallet_multi::MultiWalletOptsBuilder;
 use serde::Serialize;
-use std::{borrow::Cow, env};
+use std::borrow::Cow;
 
 /// CLI arguments for `cast wallet list`.
 #[derive(Clone, Debug, Parser)]
@@ -94,7 +94,7 @@ impl ListArgs {
             .mnemonic_indexes(Some(vec![0]))
             .trezor(self.trezor || self.all)
             .aws(self.aws || self.all)
-            .gcp(self.gcp || (self.all && gcp_env_vars_set()))
+            .gcp(self.gcp || self.all)
             .turnkey(self.turnkey || self.all)
             .azure(self.azure || self.all)
             .interactives(0)
@@ -203,11 +203,4 @@ fn local_account_name(name: &str) -> Cow<'_, str> {
 struct WalletAccount {
     address: String,
     source: &'static str,
-}
-
-fn gcp_env_vars_set() -> bool {
-    let required_vars =
-        ["GCP_PROJECT_ID", "GCP_LOCATION", "GCP_KEY_RING", "GCP_KEY_NAME", "GCP_KEY_VERSION"];
-
-    required_vars.iter().all(|&var| env::var(var).is_ok())
 }

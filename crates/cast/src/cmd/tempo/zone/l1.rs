@@ -37,8 +37,7 @@ impl L1Args {
         zone_id: u32,
     ) -> Result<RootProvider<TempoNetwork>> {
         let portal = self.portal()?;
-        let url = self.parent_rpc_url(zone_chain_id, zone_id).await?;
-        let provider = RootProvider::<TempoNetwork>::new_http(url.parse()?);
+        let (_, provider) = self.parent_rpc(zone_chain_id, zone_id).await?;
         ensure!(
             ZonePortal::new(portal, &provider).zoneId().call().await? == zone_id,
             "--portal does not belong to --zone-id"
@@ -48,6 +47,16 @@ impl L1Args {
 
     /// Returns the RPC URL of the zone's parent chain, after checking that it serves that chain.
     pub(super) async fn parent_rpc_url(&self, zone_chain_id: u64, zone_id: u32) -> Result<String> {
+        Ok(self.parent_rpc(zone_chain_id, zone_id).await?.0)
+    }
+
+    /// Returns the RPC URL of the zone's parent chain and a provider for it, after checking that
+    /// it serves that chain.
+    async fn parent_rpc(
+        &self,
+        zone_chain_id: u64,
+        zone_id: u32,
+    ) -> Result<(String, RootProvider<TempoNetwork>)> {
         let parent = parent_chain(zone_chain_id, zone_id)?;
         let url = match &self.l1_rpc_url {
             Some(url) => url.clone(),
@@ -58,7 +67,7 @@ impl L1Args {
             provider.get_chain_id().await? == parent,
             "L1 RPC chain ID does not match the zone's parent chain"
         );
-        Ok(url)
+        Ok((url, provider))
     }
 }
 

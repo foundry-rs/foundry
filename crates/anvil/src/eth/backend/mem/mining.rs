@@ -309,6 +309,14 @@ where
         if let Some(block_number) = arbitrum_rpc_block_number {
             opts.arbitrum_block_number = Some(block_number);
         }
+        if self.is_fork() {
+            prefetch_transactions(
+                db,
+                transactions
+                    .iter()
+                    .map(|replay| (replay.transaction.signer(), replay.transaction.inner())),
+            );
+        }
         with_evm_network!(self.networks.execution_network(), E => {
             // Historical replay has no local blob budget.
             let mut executor = self.block_executor::<E>(

@@ -9,17 +9,19 @@ use crate::{
         StateSnapshot, StateSnapshots, cache_block_hash,
     },
     mem::state::{
-        DirtyAccount, StateRootCache, record_dirty_changes, record_dirty_diff, state_root,
+        DirtyAccount, StateRootCache, merge_dirty, record_dirty_changes, record_dirty_diff,
+        state_root,
     },
 };
 use alloy_primitives::{
     Address, B256, Bytes, U256,
     map::{AddressMap, B256Map},
 };
+use alloy_rpc_types::EIP1186AccountProofResponse;
 use evm2::evm::BlockStateAccumulator;
 use imbl::HashMap as PersistentMap;
 use parking_lot::Mutex;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// In-memory local state with numbered snapshots.
 #[derive(Clone, Debug, Default)]
@@ -139,12 +141,13 @@ impl HistoricalStateCache {
         }
     }
 
-    /// Records everything in `cache` that differs from `previous`, which it replaces.
-    pub(crate) fn record_revert(&mut self, cache: &Cache, previous: &Cache) {
+    /// Records a revert to `cache`, whose accounts differ from the replaced ones as marked in
+    /// `dirty`.
+    pub(crate) fn record_revert(&mut self, cache: &Cache, dirty: &AddressMap<DirtyAccount>) {
         let Some(state) = &mut self.state else { return };
         state.block_hashes =
             cache.block_hashes.iter().map(|(number, hash)| (*number, *hash)).collect();
-        record_dirty_diff(&mut self.dirty, &cache.accounts, &previous.accounts);
+        merge_dirty(&mut self.dirty, dirty.clone());
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -194,7 +197,11 @@ impl HistoricalStateCache {
             }
             state.accounts.insert(
                 address,
-                PersistentAccount { info, account_state: account.account_state.clone(), storage },
+                Arc::new(PersistentAccount {
+                    info,
+                    account_state: account.account_state.clone(),
+                    storage,
+                }),
             );
         }
 
@@ -213,7 +220,8 @@ struct PersistentAccount {
 /// A read-only historical state whose maps are cheap structural-sharing clones.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PersistentStateDb {
-    accounts: PersistentMap<Address, PersistentAccount>,
+    /// Accounts behind pointers, so each map node that a change copies is small.
+    accounts: PersistentMap<Address, Arc<PersistentAccount>>,
     contracts: PersistentMap<B256, Bytecode>,
     block_hashes: PersistentMap<U256, B256>,
     #[allow(clippy::type_complexity)]
@@ -234,7 +242,7 @@ impl PersistentStateDb {
             .map(|(address, account)| {
                 (
                     *address,
-                    PersistentAccount {
+                    Arc::new(PersistentAccount {
                         info: account_info_with_code(&account.info, &cache.contracts),
                         account_state: account.account_state.clone(),
                         storage: account
@@ -242,7 +250,7 @@ impl PersistentStateDb {
                             .iter()
                             .map(|(slot, value)| (*slot, *value))
                             .collect(),
-                    },
+                    }),
                 )
             })
             .collect();
@@ -397,7 +405,9 @@ impl MaybeFullDatabase for PersistentStateDb {
                     .unwrap_or_default()
                     .into_iter()
                     .collect::<PersistentMap<_, _>>();
-                (address, PersistentAccount { info, account_state: AccountState::None, storage })
+                let account =
+                    PersistentAccount { info, account_state: AccountState::None, storage };
+                (address, Arc::new(account))
             })
             .collect();
         let block_hashes = block_hashes.into_iter().collect();
@@ -489,8 +499,10 @@ impl Db for StateRootDb {
         }
         // Comparing the states is much cheaper than hashing and copying the reverted one again.
         let cache = &self.inner.inner.cache;
-        self.state_root.get_mut().record_diff(&cache.accounts, &previous.cache.accounts);
-        self.history.get_mut().record_revert(cache, &previous.cache);
+        let mut dirty = AddressMap::default();
+        record_dirty_diff(&mut dirty, &cache.accounts, &previous.cache.accounts);
+        self.history.get_mut().record_revert(cache, &dirty);
+        self.state_root.get_mut().record_dirty(dirty);
         self.block_hash_head = cache.block_hashes.keys().copied().max();
         true
     }
@@ -511,6 +523,14 @@ impl Db for StateRootDb {
 impl MaybeFullDatabase for StateRootDb {
     fn maybe_as_full_db(&self) -> Option<&AddressMap<DbAccount>> {
         MaybeFullDatabase::maybe_as_full_db(&self.inner)
+    }
+
+    fn maybe_account_proof(
+        &self,
+        address: Address,
+        keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        self.state_root.lock().prove(&self.inner.inner.cache.accounts, address, keys)
     }
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
