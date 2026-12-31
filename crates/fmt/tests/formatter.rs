@@ -2275,3 +2275,55 @@ fn wrapped_block_comments_do_not_move() {
         Arc::new(FormatterConfig { line_length: 80, wrap_comments: true, ..Default::default() });
     assert_eq!(format(source, Path::new("test.sol"), config), expected);
 }
+
+#[test]
+fn yul_blocks_that_exceed_the_line_are_broken() {
+    let source = r#"contract C {
+    function f() external {
+        assembly {
+            for { let i } xor(i, l) { i := add(i, 0x20) } { c := add(czb(mload(add(s, i))), c) }
+            for { let end := add(srcPtr, dataLength) } lt(srcPtr, end) { srcPtr := add(srcPtr, 32) } {
+                x := 1
+            }
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } { x := add(x, i) }
+            switch x
+            case 1 { result := mul(uUNIT, 47) }
+            case 1000000000000000000000000000000000000 { result := mul(uUNIT, 47) }
+            case 10000000000000000000000000000000000000000000000000000000000000 { result := 2 }
+            case 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef { result := 1 }
+            default { result := mul(uUNIT, 47) }
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        assembly {
+            for { let i } xor(i, l) { i := add(i, 0x20) } {
+                c := add(czb(mload(add(s, i))), c)
+            }
+            for { let end := add(srcPtr, dataLength) } lt(srcPtr, end) {
+                srcPtr := add(srcPtr, 32)
+            } {
+                x := 1
+            }
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } { x := add(x, i) }
+            switch x
+            case 1 { result := mul(uUNIT, 47) }
+            case 1000000000000000000000000000000000000 {
+                result := mul(uUNIT, 47)
+            }
+            case 10000000000000000000000000000000000000000000000000000000000000 {
+                result := 2
+            }
+            case 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef {
+                result := 1
+            }
+            default { result := mul(uUNIT, 47) }
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}

@@ -173,6 +173,29 @@ impl Printer {
         (if self.space < 0 { self.margin } else { self.space }) as usize
     }
 
+    /// Returns the space left behind the text that is still buffered, as if printed on one line.
+    ///
+    /// The line starts at the last break of a box around the innermost open one, if there is any,
+    /// and then has `line_space` left.
+    pub(crate) fn space_left_behind(&self, line_space: usize) -> usize {
+        let (mut width, mut closed, mut is_outer) = (0, 0, false);
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                Token::Begin(_) if closed == 0 => is_outer = true,
+                Token::Begin(_) => closed -= 1,
+                Token::End => closed += 1,
+                Token::String(text) => width += text.len(),
+                Token::Break(token)
+                    if token.blank_space == SIZE_INFINITY as usize || is_outer && closed == 0 =>
+                {
+                    return line_space.saturating_sub(width);
+                }
+                Token::Break(token) => width += token.blank_space,
+            }
+        }
+        (self.space.max(0) as usize).saturating_sub(width)
+    }
+
     pub(crate) fn last_token(&self) -> Option<&Token> {
         self.last_token_still_buffered().or(self.last_printed.as_ref())
     }

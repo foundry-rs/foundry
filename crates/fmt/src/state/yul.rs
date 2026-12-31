@@ -94,12 +94,12 @@ impl<'ast> State<'_, 'ast> {
                     self.print_yul_expr(cond);
 
                     self.space_if_not_bol();
-                    self.print_yul_block(step, step.span, false, 0);
+                    self.print_yul_block(step, step.span, false, self.yul_prefix_len());
                     self.print_trailing_comment(step.span.hi(), None);
 
                     self.space_if_not_bol();
                 }
-                self.print_yul_block(body, body.span, copied, 0);
+                self.print_yul_block(body, body.span, copied, self.yul_prefix_len());
 
                 self.end();
             }
@@ -128,7 +128,9 @@ impl<'ast> State<'_, 'ast> {
                                 self.print_word("default ");
                             }
                         }
-                        self.print_yul_block(body, *span, copied, 0);
+                        // The constant does not wrap, so a line that it fills has no space left.
+                        let prefix_len = self.yul_prefix_len().min(self.max_space_left(1));
+                        self.print_yul_block(body, *span, copied, prefix_len);
                     }
                     hi = span.hi();
                     self.print_trailing_comment(hi, None);
@@ -335,6 +337,15 @@ impl<'ast> State<'_, 'ast> {
             );
         }
         self.print_yul_brace(span.hi() - BytePos(1), "}");
+    }
+
+    /// Returns how much of [`Self::space_left`] the text before a block takes.
+    fn yul_prefix_len(&self) -> usize {
+        match self.s.space_left_behind(self.max_space_left(0)) {
+            // The text already fills the line.
+            0 => self.config.line_length,
+            space_left => self.space_left().saturating_sub(space_left),
+        }
     }
 
     /// Prints the brace at `pos`.
