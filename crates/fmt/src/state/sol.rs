@@ -969,21 +969,29 @@ impl<'ast> State<'_, 'ast> {
             self.neverbreak();
         }
 
+        // A comment that ends its line puts the RHS on a line of its own.
+        if self.has_comment_before_with(rhs.span.lo(), |cmnt| cmnt.style.ends_line()) {
+            self.s.ibox(self.ind);
+            self.print_comments(
+                rhs.span.lo(),
+                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_glued(),
+            );
+            self.print_expr(rhs);
+            self.end();
+            self.var_init = cache;
+            return;
+        }
+
         // Handle comments before the RHS expression
         if let Some(cmnt) = self.peek_comment_before(rhs.span.lo())
             && self.inline_config.is_disabled(cmnt.span)
         {
             self.print_sep(Separator::Nbsp);
         }
-        if self
-            .print_comments(
-                rhs.span.lo(),
-                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
-            )
-            .is_some_and(|cmnt| cmnt.is_trailing())
-        {
-            self.break_offset_if_not_bol(SIZE_INFINITY as usize, self.ind, false);
-        }
+        self.print_comments(
+            rhs.span.lo(),
+            CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+        );
 
         // A certified inline body must not acquire source-dependent assignment hard breaks.
         let Some((rhs_size, fits_alone, fits_alone_no_cmnts, force_break)) = rhs_layout else {
@@ -1786,7 +1794,7 @@ impl<'ast> State<'_, 'ast> {
             if self.inline_config.is_disabled(cmnt.span) {
                 return false;
             }
-            if cmnt.style.is_isolated() || cmnt.style.is_trailing() {
+            if cmnt.style.ends_line() {
                 end = Some(cmnt.span.hi());
             }
         }
@@ -2317,12 +2325,22 @@ impl<'ast> State<'_, 'ast> {
     ) {
         let space_left = self.space_left();
 
+        let vars_hi = match vars.last() {
+            Some(SpannedOption::Some(var)) => var.span.hi(),
+            Some(SpannedOption::None(span)) => span.hi(),
+            None => span.lo(),
+        };
+        // Comments behind the tuple belong to the initializer.
+        let tuple_hi = self
+            .find_uncommented_char(Span::new(vars_hi, init_expr.span.lo()), ')')
+            .map_or(init_expr.span.lo(), |pos| pos + BytePos(1));
+
         self.s.ibox(self.ind);
         self.s.ibox(-self.ind);
         self.print_tuple(
             vars,
             span.lo(),
-            init_expr.span.lo(),
+            tuple_hi,
             |this, var| match var {
                 SpannedOption::Some(var) => this.print_var(var, true),
                 SpannedOption::None(span) => {
@@ -2337,15 +2355,15 @@ impl<'ast> State<'_, 'ast> {
             ListFormat::consistent(),
         );
         self.end();
-        let vars_hi = match vars.last() {
-            Some(SpannedOption::Some(var)) => var.span.hi(),
-            Some(SpannedOption::None(span)) => span.hi(),
-            None => span.lo(),
-        };
         let eq_pos = self.find_uncommented_char(Span::new(vars_hi, init_expr.span.lo()), '=');
         self.print_word_at(eq_pos.unwrap(), " =");
 
-        if self.estimate_size(init_expr.span) + self.config.tab_width
+        if let Some(cmnt) = self.print_comments(
+            init_expr.span.lo(),
+            CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_glued(),
+        ) {
+            self.s.ibox(if cmnt.is_mixed() { -self.ind } else { 0 });
+        } else if self.estimate_size(init_expr.span) + self.config.tab_width
             <= std::cmp::max(space_left, self.space_left())
         {
             self.print_sep(Separator::Space);

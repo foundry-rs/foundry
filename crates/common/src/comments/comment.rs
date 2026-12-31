@@ -31,6 +31,11 @@ impl CommentStyle {
     pub const fn is_blank(&self) -> bool {
         matches!(self, Self::BlankLine)
     }
+
+    /// Returns whether the comment is the last thing on its line.
+    pub const fn ends_line(&self) -> bool {
+        matches!(self, Self::Isolated | Self::Trailing)
+    }
 }
 
 #[derive(Clone, Debug)]

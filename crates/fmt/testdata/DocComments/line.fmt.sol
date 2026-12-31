@@ -114,8 +114,8 @@ contract HelloWorld {
             b
         );
         uint256 c = // c
-        /// after break
-        a;
+            /// after break
+            a;
         c = 1; /** trailing */
         for (uint256 i; i < a; i++) /** loop */ {
             a--;

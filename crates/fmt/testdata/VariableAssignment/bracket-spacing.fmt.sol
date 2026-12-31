@@ -70,3 +70,70 @@ contract TestContract {
             .previousOngoingDebtScaled();
     }
 }
+
+contract CommentsAfterEquals {
+    uint256 constant A =
+        // isolated
+        1;
+    bytes32 constant B = // trailing
+        keccak256("foo") & ~bytes32(uint256(0xff));
+
+    function assignments() public {
+        a =
+            // isolated
+            b;
+        a =
+            // isolated
+            b + c;
+        a = // trailing
+            b + c;
+        a = // trailing
+            // isolated
+            foo(b);
+        a =
+            // isolated
+            /* mixed */ foo(b);
+        a = /* mixed */ foo(b);
+        a =
+            // forgefmt: disable-next-line
+            b   +   c;
+        a =
+            // wide sum
+            (someFirstOperand & 0x00FF00FF00FF00FF00FF00FF)
+                | (someSecondOperand << 8);
+        a = // wide call
+            someFunctionWithALongName(
+                firstArgument, secondArgument, thirdArgument
+            );
+        a =
+            // strings
+            "foo" "bar";
+        a =
+            // ternary
+            b ? c : d;
+        (a, b) =
+            // tuple
+            foo(b, c);
+    }
+
+    function declarations() public {
+        uint256 a =
+            // isolated
+            b;
+        uint256 a = // trailing
+            b + c;
+        S memory a =
+            // isolated
+            S({ a: 1, b: 2 });
+        (uint256 a, uint256 b) =
+            // isolated
+            foo(c);
+        (uint256 a, uint256 b) = // trailing
+            foo(c);
+        (uint256 a, uint256 b) = /* mixed */ foo(c);
+        (
+            uint256 a,
+            uint256 b /* inside */
+        ) = /* wide call */ someFunctionWithALongName(firstArgument, second);
+    }
+}

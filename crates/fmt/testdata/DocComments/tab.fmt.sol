@@ -150,9 +150,9 @@ contract HelloWorld {
 			b
 		);
 		uint256 c = // c
-		/**
-		 *	after break
-		 */ a;
+			/**
+			 *	after break
+			 */ a;
 		c = 1; /**
 			    *	trailing
 			    */

@@ -1031,9 +1031,7 @@ impl<'sess> State<'sess, '_> {
             }
 
             // The previous comment ended its line without the offset, as code may follow it.
-            if last_style.is_some_and(|s| s.is_isolated() || s.is_trailing())
-                && self.is_beginning_of_line()
-            {
+            if last_style.is_some_and(|s| s.ends_line()) && self.is_beginning_of_line() {
                 self.break_offset_if_not_bol(SIZE_INFINITY as usize, config.offset, false);
             }
 
