@@ -1147,6 +1147,23 @@ impl<'ast> State<'_, 'ast> {
             return;
         }
 
+        // Like the head of a statement, the type, attributes, and name are copied if a part of them
+        // is disabled.
+        if is_var_def
+            && let Some(name) = name
+            && let head = span.with_hi(name.span.hi())
+            && self.inline_config.is_partially_disabled(head)
+            && !self.inline_config.is_disabled(head)
+        {
+            self.copy_span(head);
+            if let Some(init) = initializer {
+                let eq_pos = self.find_uncommented_char(Span::new(head.hi(), init.span.lo()), '=');
+                self.print_word_at(eq_pos.unwrap(), " = ");
+                self.print_expr(init);
+            }
+            return;
+        }
+
         // NOTE(rusowsky): this is hacky but necessary to properly estimate if we figure out if we
         // have double breaks (which should have double indentation) or not.
         // Alternatively, we could achieve the same behavior with a new box group that supports

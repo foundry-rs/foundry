@@ -919,6 +919,8 @@ fn disabled_line_in_statement_keeps_all_code() {
         "unchecked // z\n{ x(  1);\nx(  2); }",
         "(uint256 p,\nuint256   q) =\ntwo(  1);",
         "try c.d() {\nx(  1);\n} catch {\nif (b) {\nx(  1);\n}\n}",
+        "uint256 p = 1;\nuint256\nq\n= x(  1);",
+        "assembly {\nif a {\nlet p := 1 // z\n}\n}",
     ];
     let path = Path::new("test.sol");
     let code_and_comments = |s: &str| {
@@ -981,6 +983,30 @@ fn disabled_brace_and_statement_keep_closing_brace() {
 "#;
     let config = Arc::new(FormatterConfig { line_length: 32, ..Default::default() });
     assert_eq!(format(source, Path::new("test.sol"), config), source);
+}
+
+#[test]
+fn disabled_constant_and_assembly_braces_are_printed_once() {
+    let source = r#"contract C {
+    uint256 internal constant A = 1;
+    uint256 internal
+        constant B =   A; // forgefmt: disable-line
+
+    function f() public {
+        assembly {
+            if a { // forgefmt: disable-line
+                mstore(0x40, 1)
+            }
+            mstore(0x40, 1) // z
+        } // forgefmt: disable-line
+    }
+}
+"#;
+    for newline in ["\n", "\r\n"] {
+        let config = Arc::new(FormatterConfig::default());
+        let formatted = format(&source.replace('\n', newline), Path::new("test.sol"), config);
+        assert_eq!(formatted.replace('\r', ""), source);
+    }
 }
 
 #[test]

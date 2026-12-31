@@ -4,7 +4,10 @@ use super::{
     CommentConfig, State,
     common::{BlockFormat, ListFormat},
 };
-use solar::parse::ast::{self, Span, yul};
+use solar::{
+    interface::BytePos,
+    parse::ast::{self, Span, yul},
+};
 
 #[rustfmt::skip]
 macro_rules! get_span {
@@ -214,7 +217,13 @@ impl<'ast> State<'_, 'ast> {
         }
 
         if !skip_opening_brace {
-            self.print_word("{");
+            let lo = block.span.lo();
+            // A statement on the same line is copied from its own start, not from the cursor.
+            if self.has_code_after_on_its_line(Span::new(lo, lo + BytePos(1))) {
+                self.print_word("{");
+            } else {
+                self.print_yul_brace(lo, "{");
+            }
         }
 
         let can_inline_block = if block.len() <= 1
@@ -286,8 +295,19 @@ impl<'ast> State<'_, 'ast> {
                 span.hi(),
             );
         }
-        self.print_word("}");
+        self.print_yul_brace(span.hi() - BytePos(1), "}");
         self.print_trailing_comment(span.hi(), None);
+    }
+
+    /// Prints the brace at `pos`.
+    ///
+    /// The source after a disabled brace is copied from the cursor, so the cursor must be exact.
+    fn print_yul_brace(&mut self, pos: BytePos, brace: &'static str) {
+        if self.inline_config.is_disabled(Span::new(pos, pos + BytePos(1))) {
+            self.print_word_at(pos, brace);
+        } else {
+            self.print_word(brace);
+        }
     }
 
     /// Checks if a block statement `{ ... }` contains more than one line of actual code.
