@@ -1796,14 +1796,13 @@ fn own_line_comment_in_call_options_args_is_idempotent() {
             "contract C { function f() external { target{value: v}(\n // first\n a, b); } }\n",
             "contract C {\n    function f() external {\n        target{value: v}(\n            // first\n            a, b\n        );\n    }\n}\n",
         ),
-        // Runs of comments keep their existing handling.
         (
             "contract C { function f() external { target{value: v}({\n // first\n /* second */ x: a, y: b }); } }\n",
-            "contract C {\n    function f() external {\n        target{value: v}({\n            // first\n        /* second */ x: a, y: b\n        });\n    }\n}\n",
+            "contract C {\n    function f() external {\n        target{value: v}({\n            // first\n            /* second */ x: a, y: b\n        });\n    }\n}\n",
         ),
         (
             "contract C { function f() external { target{value: v}(\n // first\n /* second */ a, b); } }\n",
-            "contract C {\n    function f() external {\n        target{value: v}(\n            // first\n        /* second */ a, b\n        );\n    }\n}\n",
+            "contract C {\n    function f() external {\n        target{value: v}(\n            // first\n            /* second */ a, b\n        );\n    }\n}\n",
         ),
     ];
     for (source, expected) in cases {

@@ -857,6 +857,9 @@ impl<'sess> State<'sess, '_> {
                 let after_line_comment = matches!(self.last_token(), Some(Token::String(s))
                     if s.lines().last().is_some_and(|l| l.trim_start().starts_with("//")));
                 if cmnt.style.is_isolated() || after_line_comment {
+                    if !self.is_bol_or_only_ind() {
+                        self.s.trim_trailing_space();
+                    }
                     self.hardbreak_if_not_bol();
                 } else if cmnt.style.is_trailing() && !self.last_token_is_space() {
                     self.nbsp();
@@ -886,7 +889,6 @@ impl<'sess> State<'sess, '_> {
         let config_cache = config;
         let mut buffered_blank = None;
         let mut previous_mixed_at_bol = false;
-        let mut previous_line_doc = false;
         let mut previous_hi = None;
         while self.peek_comment().is_some_and(|c| c.pos() < pos) {
             let mut cmnt = self.next_comment().unwrap();
@@ -1026,26 +1028,18 @@ impl<'sess> State<'sess, '_> {
                     config.mixed_no_break_post = true;
                     config.mixed_prev_space = false;
                 }
-                // With line doc style, a mixed comment that starts a line after a `///` comment
-                // gets the same offset as an isolated one, which it may be on the next run.
-                if config.offset != 0 && previous_line_doc && self.is_bol_or_only_ind() {
-                    self.offset(config.offset);
-                }
-            } else if config.offset != 0
-                && cmnt.style.is_isolated()
-                && last_style.is_some_and(|s| s.is_isolated())
+            }
+
+            // The previous comment ended its line without the offset, as code may follow it.
+            if last_style.is_some_and(|s| s.is_isolated() || s.is_trailing())
+                && self.is_beginning_of_line()
             {
-                self.offset(config.offset);
+                self.break_offset_if_not_bol(SIZE_INFINITY as usize, config.offset, false);
             }
 
             last_style = Some(cmnt.style);
             previous_mixed_at_bol = cmnt.style.is_mixed() && self.is_bol_or_only_ind();
             previous_hi = Some(cmnt.span.hi());
-            // Line style prints every non-empty isolated doc comment as `///`.
-            previous_line_doc = self.config.docs_style == DocCommentStyle::Line
-                && cmnt.is_doc
-                && cmnt.style.is_isolated()
-                && (cmnt.kind == ast::CommentKind::Line || cmnt.lines.len() > 2);
             self.print_comment(cmnt, config);
             config = config_cache;
         }
@@ -1299,12 +1293,8 @@ impl<'sess> State<'sess, '_> {
             CommentStyle::Isolated => {
                 let Some(mut prefix) = cmnt.prefix() else { return };
                 if !config.iso_no_break {
-                    // With line doc style, a line comment here may be a `///` converted from a
-                    // block doc comment after code, so drop the space left before it.
-                    if self.config.docs_style == DocCommentStyle::Line
-                        && cmnt.kind == ast::CommentKind::Line
-                        && !self.is_bol_or_only_ind()
-                    {
+                    // The code before the comment may have left a space for what follows it.
+                    if !self.is_bol_or_only_ind() {
                         self.s.trim_trailing_space();
                     }
                     config.hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);

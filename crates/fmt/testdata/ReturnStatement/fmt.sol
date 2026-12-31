@@ -80,4 +80,37 @@ contract ReturnStatement {
         return x + /* first quantity */ 1 + /* next increment */ 2
             + /* final quantity */ 3;
     }
+
+    function commentsAfterReturn(uint256 x) external pure returns (uint256) {
+        return
+            // simple
+            x;
+        return
+            // call
+            foo(x);
+        return // trailing
+            // isolated
+            foo(x);
+        return
+            // isolated
+            /* mixed */ foo(x);
+        return
+            /* first
+               second */
+            x * 2;
+        return
+            // first
+            x
+            // second
+            + 1;
+        return
+            // wide call
+            someFunctionWithALongName(
+                firstArgument, secondArgument, thirdArgument
+            );
+        return
+            // wide sum
+            someFirstOperandWithALongName + someSecondOperandWithALongName
+            + theThirdOperand;
+    }
 }

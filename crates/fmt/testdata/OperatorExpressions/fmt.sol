@@ -104,4 +104,47 @@ contract Repro {
         callsGas += (3 * FixedPointMathLib.divUp(paramsLength, 32))
             + FixedPointMathLib.mulDivUp(paramsLength, paramsLength, 524_288);
     }
+
+    function commentsAfterOperators() {
+        a = b
+            // isolated
+            + c;
+        a = b // trailing
+            // isolated
+            + c;
+        a = b
+            /* block */
+            + c;
+        a = b
+            // isolated
+            + /* mixed */ c;
+        a = b // before
+            // after
+            + c;
+        a = b
+            // before
+            // after
+            + c;
+        a = b
+            // isolated
+            ** c;
+        a +=
+            // isolated
+            c;
+        a // trailing
+            +=
+            // isolated
+            c;
+        return a.length > 36 // trailing
+            // isolated
+            && b.verify(c)
+            // last
+            && d;
+    }
+
+    function disabledCommentAfterOperator() {
+        a = b +
+            // forgefmt: disable-next-line
+            c   *   d;
+    }
 }

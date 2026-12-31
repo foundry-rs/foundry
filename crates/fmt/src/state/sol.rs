@@ -1714,15 +1714,13 @@ impl<'ast> State<'_, 'ast> {
             self.print_word_at(bin_op.span.lo(), op);
             self.print_word_at(bin_op.span.lo() + BytePos(op.len() as u32), "= ");
         } else {
-            if no_trailing_comment
-                && self
-                    .print_comments(
-                        bin_op.span.lo(),
-                        CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
-                    )
-                    .is_none_or(|cmnt| cmnt.is_mixed())
-                && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo())
-            {
+            let needs_space = self
+                .print_comments(
+                    bin_op.span.lo(),
+                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+                )
+                .map_or(no_trailing_comment, |cmnt| cmnt.is_mixed());
+            if !self.print_op_comments(bin_op.span, rhs.span.lo()) && needs_space {
                 if !self.config.pow_no_space || !matches!(bin_op.kind, ast::BinOpKind::Pow) {
                     self.space_if_not_bol();
                 } else if !self.is_bol_or_only_ind() && !self.last_token_is_break() {
@@ -1771,6 +1769,31 @@ impl<'ast> State<'_, 'ast> {
         self.peek_comment_between(op.hi(), rhs_lo).is_some_and(|cmnt| {
             cmnt.style.is_trailing() && !self.inline_config.is_disabled(cmnt.span)
         }) && self.print_trailing_comment(op.hi(), Some(rhs_lo))
+    }
+
+    /// Prints the comments that end a line between a binary operator and its right operand in front
+    /// of the operator, as the operator starts the line of the operand.
+    ///
+    /// Comments after a mixed one stay behind it, and disabled ones are copied with their code.
+    ///
+    /// Returns whether it printed any comment.
+    fn print_op_comments(&mut self, op: Span, rhs_lo: BytePos) -> bool {
+        if self.peek_comment_between(op.hi(), rhs_lo).is_none_or(|cmnt| cmnt.style.is_mixed()) {
+            return false;
+        }
+        let mut end = None;
+        for cmnt in self.comments.iter().take_while(|cmnt| cmnt.pos() < rhs_lo) {
+            if self.inline_config.is_disabled(cmnt.span) {
+                return false;
+            }
+            if cmnt.style.is_isolated() || cmnt.style.is_trailing() {
+                end = Some(cmnt.span.hi());
+            }
+        }
+        end.is_some_and(|end| {
+            self.print_comments(end, CommentConfig::skip_ws().mixed_no_break().mixed_prev_space())
+                .is_some()
+        })
     }
 
     /// Prints an indexing expression.
@@ -2557,15 +2580,22 @@ impl<'ast> State<'_, 'ast> {
                 && fits_alone
                 && !(self.return_bin_expr
                     && self.peek_comment_between(expr.span.lo(), expr.span.hi()).is_some());
-            self.s.ibox(if is_simple || allow_break { self.ind } else { 0 });
+            let indent = if is_simple || allow_break { self.ind } else { 0 };
+            self.s.ibox(indent);
 
             self.print_word_at(pos, "return");
 
+            // Lines after `return` are indented, by the box or else by their breaks.
+            let offset = self.ind - indent;
             match self.print_comments(
                 expr.span.lo(),
-                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_nbsp(),
+                CommentConfig::skip_ws()
+                    .offset(offset)
+                    .mixed_no_break()
+                    .mixed_prev_space()
+                    .mixed_post_nbsp(),
             ) {
-                Some(_) if !is_simple => self.s.offset(self.ind),
+                Some(cmnt) if !cmnt.is_mixed() => self.s.offset(offset),
                 None => self.print_sep(Separator::SpaceOrNbsp(allow_break)),
                 _ => {}
             }
