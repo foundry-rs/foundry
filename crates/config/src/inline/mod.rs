@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::Config;
+use crate::{Config, Warning, providers::SYMBOLIC_KEYS};
 use alloy_primitives::map::HashMap;
 use figment::{
     Figment, Profile, Provider,
@@ -52,6 +52,8 @@ pub struct InlineConfig {
     contract_level: HashMap<String, DataMap>,
     /// Function-level configuration.
     fn_level: HashMap<(String, String), DataMap>,
+    /// Warnings about configuration that has no effect.
+    warnings: Vec<Warning>,
 }
 
 impl InlineConfig {
@@ -85,9 +87,23 @@ impl InlineConfig {
             extend_data_map(map, &data);
         }
         if let Some(data) = parse_config_values(natspec, natspec.config_values())? {
+            for symbolic in data.values().filter_map(|dict| dict.get("symbolic")?.as_dict()) {
+                for key in symbolic.keys().filter(|key| !SYMBOLIC_KEYS.contains(&key.as_str())) {
+                    self.warnings.push(Warning::UnknownSectionKey {
+                        key: key.clone(),
+                        section: "symbolic".to_string(),
+                        source: natspec.location_string(),
+                    });
+                }
+            }
             extend_data_map(map, &data);
         }
         Ok(())
+    }
+
+    /// Returns warnings about unknown keys below `symbolic`, which have no effect.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
     }
 
     /// Returns a [`figment::Provider`] for this [`InlineConfig`] at the given contract and function
@@ -326,7 +342,7 @@ mod tests {
         let mut inline = InlineConfig::new();
         inline
             .insert(&natspec(
-                "@custom:halmos --array-lengths values={2,4},data=8 --default-array-lengths 0,1 --default-bytes-lengths 0,65",
+                "@custom:halmos --array-lengths values={2,4},data=8,data[1]=3 --default-array-lengths 0,1 --default-bytes-lengths 0,65",
             ))
             .unwrap();
 
@@ -338,6 +354,7 @@ mod tests {
             config.symbolic.dynamic_lengths,
             std::collections::BTreeMap::from([
                 ("data".to_string(), vec![8]),
+                ("data[1]".to_string(), vec![3]),
                 ("values".to_string(), vec![2, 4]),
             ])
         );

@@ -40,8 +40,8 @@ contract Mail {
 
     /// @notice Send mail directly (sender = msg.sender).
     function sendMail(address to, string memory message, Attachment memory attachment) external {
-        token.transferFromWithMemo(msg.sender, to, attachment.amount, attachment.memo);
         emit MailSent(msg.sender, to, message, attachment);
+        require(token.transferFromWithMemo(msg.sender, to, attachment.amount, attachment.memo), "transfer failed");
     }
 
     /// @notice Send mail on behalf of `from` using their off-chain Tempo signature (requires T3).
@@ -62,8 +62,8 @@ contract Mail {
         require(StdPrecompiles.SIGNATURE_VERIFIER.recover(hash, signature) == from, "invalid signature");
 
         nonces[from]++;
-        token.transferFromWithMemo(from, to, attachment.amount, attachment.memo);
         emit MailSent(from, to, message, attachment);
+        require(token.transferFromWithMemo(from, to, attachment.amount, attachment.memo), "transfer failed");
     }
 
     /// @notice Compute the digest a sender must sign to authorize a relayed mail.

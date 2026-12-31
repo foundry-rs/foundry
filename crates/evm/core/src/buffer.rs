@@ -1,32 +1,12 @@
 use alloy_primitives::U256;
 use evm2::interpreter::opcode::op as opcode;
 
-/// Used to keep track of which buffer is currently active to be drawn by the debugger.
+/// The buffer an opcode reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferKind {
     Memory,
     Calldata,
     Returndata,
-}
-
-impl BufferKind {
-    /// Helper to cycle through the active buffers.
-    pub const fn next(&self) -> Self {
-        match self {
-            Self::Memory => Self::Calldata,
-            Self::Calldata => Self::Returndata,
-            Self::Returndata => Self::Memory,
-        }
-    }
-
-    /// Helper to format the title of the active buffer pane
-    pub fn title(&self, size: usize) -> String {
-        match self {
-            Self::Memory => format!("Memory (max expansion: {size} bytes)"),
-            Self::Calldata => format!("Calldata (size: {size} bytes)"),
-            Self::Returndata => format!("Returndata (size: {size} bytes)"),
-        }
-    }
 }
 
 /// Container for buffer access information.

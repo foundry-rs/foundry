@@ -1,10 +1,18 @@
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{Address, U256, map::HashMap};
-use alloy_provider::{Network, Provider, RootProvider, network::AnyNetwork};
+use alloy_primitives::{Address, U256, init_keccak_cache, map::HashMap};
+use alloy_provider::{
+    Network, Provider, RootProvider, network::AnyNetwork, transport::TransportError,
+};
 use eyre::{ContextCompat, Result, WrapErr};
-use foundry_common::{provider::ProviderBuilder, shell, tempo::active_tempo_hardfork};
+use foundry_common::{
+    FoundryTransactionBuilder,
+    provider::ProviderBuilder,
+    shell,
+    tempo::{active_tempo_hardfork, estimate_sponsored_gas},
+};
 use foundry_config::{Chain, Config};
 use foundry_evm::hardforks::{FoundryHardfork, TempoHardfork};
+use foundry_evm_networks::NetworkVariant;
 use itertools::Itertools;
 use path_slash::PathExt;
 use regex::Regex;
@@ -47,6 +55,11 @@ pub const STATIC_FUZZ_SEED: [u8; 32] = [
     0x5d, 0x64, 0x0b, 0x19, 0xad, 0xf0, 0xe3, 0x57, 0xb8, 0xd4, 0xbe, 0x7d, 0x49, 0xee, 0x70, 0xe6,
 ];
 
+/// Number of entries of the process-wide keccak256 cache, which take 128 bytes each.
+///
+/// Test suites run slower with a larger cache, such as the default of 16 MiB.
+const KECCAK_CACHE_ENTRIES: usize = 1 << 14;
+
 /// Applies an optional percentage multiplier to a gas estimate for a transaction on `chain_id`.
 ///
 /// The margin never raises the gas limit above the chain's per-transaction cap, such as
@@ -87,8 +100,6 @@ fn apply_capped_gas_estimate_multiplier(
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
 /// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
-///
-/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,
@@ -105,6 +116,36 @@ pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
         return Some(resolved.into());
     }
     active_tempo_hardfork(provider).await.ok().map(Into::into)
+}
+
+/// Estimates the gas of `request` and returns it with the hardfork that caps its margin, see
+/// [`gas_cap_hardfork`], for [`apply_gas_estimate_multiplier`].
+///
+/// A transaction a Tempo fee payer signs afterwards, when `sponsored`, is estimated for the fee
+/// token `sponsor` pays with, when known, see [`estimate_sponsored_gas`]. Otherwise the estimate
+/// and the hardfork are read concurrently, and a failed estimate returns without the hardfork.
+pub async fn estimate_gas_and_cap_hardfork<N: Network, P: Provider<N>>(
+    provider: &P,
+    request: N::TransactionRequest,
+    chain_id: Option<u64>,
+    multiplier: Option<u64>,
+    sponsored: bool,
+    sponsor: Option<Address>,
+) -> Result<(u64, Option<FoundryHardfork>), TransportError>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    if sponsored {
+        // The sponsored estimate reads the hardfork, which the cap reuses.
+        let (estimated, resolved) =
+            estimate_sponsored_gas(provider, request, sponsor, None).await?;
+        Ok((estimated, gas_cap_hardfork(provider, chain_id, multiplier, resolved).await))
+    } else {
+        let estimate = async { provider.estimate_gas(request).await };
+        let cap_hardfork =
+            async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
+        tokio::try_join!(estimate, cap_hardfork)
+    }
 }
 
 fn unix_timestamp() -> u64 {
@@ -208,6 +249,43 @@ where
     }
 }
 
+/// Validates a Tempo transaction requirement against an explicit execution family.
+pub fn validate_tempo_network(config: &Config, requires_tempo: bool) -> Result<()> {
+    if requires_tempo && config.networks.has_network_selection() {
+        let network = config.networks.execution_network();
+        eyre::ensure!(
+            network.is_tempo(),
+            "Tempo transaction options conflict with configured network `{}`",
+            config.networks.execution_profile_name()
+        );
+    }
+    Ok(())
+}
+
+/// Resolves the RPC request family before typed transaction construction, with the chain when it
+/// is configured or was read from the RPC to select the family.
+pub async fn resolve_transaction_network_and_chain(
+    config: &Config,
+    requires_tempo: bool,
+) -> Result<(NetworkVariant, Option<Chain>)> {
+    validate_tempo_network(config, requires_tempo)?;
+    if requires_tempo {
+        return Ok((NetworkVariant::Tempo, config.chain));
+    }
+    if config.networks.has_network_selection() {
+        return Ok((config.networks.execution_network(), config.chain));
+    }
+    if let Some(chain) = config.chain {
+        return Ok((chain.id().into(), Some(chain)));
+    }
+    if config.eth_rpc_curl {
+        return Ok((NetworkVariant::Ethereum, None));
+    }
+
+    let chain = Chain::from_id(get_provider(config)?.get_chain_id().await?);
+    Ok((chain.id().into(), Some(chain)))
+}
+
 /// Parses an ether value from a string.
 ///
 /// The amount can be tagged with a unit, e.g. "1ether".
@@ -264,26 +342,30 @@ pub fn now() -> Duration {
 }
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
-pub fn common_setup() -> Vec<String> {
+pub fn common_setup() -> Result<Vec<String>> {
+    // This only has an effect before the first hash is computed.
+    let _ = init_keccak_cache(KECCAK_CACHE_ENTRIES);
     install_crypto_provider();
     crate::handler::install();
-    let warnings = load_dotenv();
+    let warnings = load_dotenv()?;
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         unsafe {
             std::env::set_var("RUST_MIN_STACK", "8388608");
         }
     }
     enable_paint();
-    warnings
+    Ok(warnings)
 }
 
-/// Loads dotenv files from the cwd and project root, deferring diagnostics until shell setup.
-pub fn load_dotenv() -> Vec<String> {
-    // we only want the .env file of the cwd and project root
-    // `find_project_root` calls `current_dir` internally so both paths are either both `Ok` or
-    // both `Err`
+/// Loads the file selected by `FOUNDRY_ENV_FILE`, or the project and working directory
+/// `.env` files. Relative paths resolve from the working directory. Errors are fatal for
+/// explicitly selected files and returned as warnings for discovered files.
+pub fn load_dotenv() -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
+    let selected = std::env::var_os("FOUNDRY_ENV_FILE").filter(|path| !path.is_empty());
+    if let Some(path) = &selected {
+        paths.push(PathBuf::from(path));
+    } else if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
         let project_env = project_root.join(".env");
         if project_env.is_file() {
             paths.push(project_env);
@@ -307,10 +389,13 @@ pub fn load_dotenv() -> Vec<String> {
                 }
                 _ => err.to_string(),
             };
+            if selected.is_some() {
+                eyre::bail!("Failed to load FOUNDRY_ENV_FILE {}: {reason}", path.display());
+            }
             warnings.push(format!("Failed to load {}: {}", path.display(), reason));
         }
     }
-    warnings
+    Ok(warnings)
 }
 
 /// Sets the default [`yansi`] color output condition.
@@ -806,7 +891,7 @@ ignore them in the `.gitignore` file."
         if !gitmodules.is_file() {
             // Removing .gitmodules does not remove gitlinks from the index. Let Git handle
             // any remaining submodules, including those without a .gitmodules mapping.
-            return Ok(false);
+            return Ok(!self.has_gitlinks(paths)?);
         }
 
         let output = Command::new("git")
@@ -834,6 +919,21 @@ ignore them in the `.gitignore` file."
             }
         }
         Ok(true)
+    }
+
+    /// Returns true if the index contains submodules in `paths`, or anywhere if `paths` is empty.
+    ///
+    /// Unlike `git submodule status`, a shell script that starts many processes, this only reads
+    /// the index.
+    fn has_gitlinks(self, paths: &[OsString]) -> Result<bool> {
+        let mut cmd = self.cmd();
+        cmd.args(["ls-files", "--stage", "-z", "--"]);
+        if paths.is_empty() {
+            // Without a path, Git only lists files below the current directory.
+            cmd.arg(":/");
+        }
+        let files = cmd.args(paths).get_stdout_lossy()?;
+        Ok(files.split_terminator('\0').any(|file| file.starts_with("160000 ")))
     }
 
     /// Returns true if the given path has submodules by checking `git submodule status`
@@ -883,6 +983,9 @@ ignore them in the `.gitignore` file."
             .arg("--literal-pathspecs")
             .stderr(self.stderr())
             .args(["submodule", "update", "--progress", "--init"])
+            // Clone new submodules in parallel since cloning waits on the network;
+            // `git config --global submodule.fetchJobs 1` keeps git's own behavior.
+            .args((!self.has_fetch_jobs_config()).then_some("--jobs=8"))
             .args(self.shallow.then_some("--depth=1"))
             .args(force.then_some("--force"))
             .args(remote.then_some("--remote"))
@@ -892,6 +995,11 @@ ignore them in the `.gitignore` file."
             .args(paths)
             .exec()
             .map(drop)
+    }
+
+    /// Returns whether the user configured `submodule.fetchJobs`, which `--jobs` would override.
+    fn has_fetch_jobs_config(self) -> bool {
+        self.cmd().args(["config", "--get", "submodule.fetchJobs"]).exec().is_ok()
     }
 
     pub fn submodule_foreach(self, recursive: bool, cmd: impl AsRef<OsStr>) -> Result<()> {
@@ -1639,14 +1747,21 @@ mod tests {
         prj_file.sync_all().unwrap();
 
         let browser = env::var_os("BROWSER");
-        unsafe { env::remove_var("BROWSER") };
+        let selected = env::var_os("FOUNDRY_ENV_FILE");
+        unsafe {
+            env::remove_var("BROWSER");
+            env::remove_var("FOUNDRY_ENV_FILE");
+        }
         let cwd = env::current_dir().unwrap();
         env::set_current_dir(&nested).unwrap();
-        load_dotenv();
+        let result = load_dotenv();
         env::set_current_dir(cwd).unwrap();
 
         let loaded_browser = env::var_os("BROWSER");
         unsafe {
+            if let Some(selected) = selected {
+                env::set_var("FOUNDRY_ENV_FILE", selected);
+            }
             if let Some(browser) = browser {
                 env::set_var("BROWSER", browser);
             } else {
@@ -1654,6 +1769,7 @@ mod tests {
             }
         }
 
+        assert!(result.unwrap().is_empty());
         assert_eq!(env::var("TESTCWDKEY").unwrap(), "cwd_val");
         assert_eq!(env::var("TESTPRJKEY").unwrap(), "prj_val");
         assert_eq!(loaded_browser.as_deref(), Some(OsStr::new("./project-browser")));
@@ -1780,21 +1896,21 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_without_gitmodules() {
+    fn skips_submodule_status_without_submodules() {
         let tmp = tempdir().unwrap();
         let git = Git::new(tmp.path());
         git.init().unwrap();
         fs::write(tmp.path().join("tracked"), "tracked file").unwrap();
         git.add(["tracked"]).unwrap();
 
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
 
         let nested = tmp.path().join("packages/contracts");
         fs::create_dir_all(&nested).unwrap();
         let git = git.root(&nested);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]
@@ -1832,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_in_worktree_without_gitmodules() {
+    fn skips_submodule_status_in_worktree_without_submodules() {
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("main");
         fs::create_dir(&root).unwrap();
@@ -1857,8 +1973,8 @@ mod tests {
 
         assert!(worktree.join(".git").is_file());
         let git = git.root(&worktree);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]

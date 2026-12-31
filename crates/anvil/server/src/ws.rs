@@ -20,10 +20,7 @@ impl Stream for SocketConn {
     type Item = Result<Option<Request>, RequestError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match ready!(self.project().0.poll_next(cx)) {
-            Some(msg) => Poll::Ready(Some(on_message(msg))),
-            _ => Poll::Ready(None),
-        }
+        Poll::Ready(ready!(self.project().0.poll_next(cx)).map(on_message))
     }
 }
 

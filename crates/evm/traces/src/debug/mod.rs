@@ -16,7 +16,9 @@ use internal_calls::{ResolvedEntry, SourceMapFunction, TrackerContext, track_int
 pub use recording::{
     DebugRecording, DebugStepSink, RecordedFrame, StepConverter, StepStorage, quantity, step_record,
 };
-pub use sources::{ArtifactData, ContractSources, SourceData, function_id, lower_sources};
+pub use sources::{
+    ArtifactData, ContractSources, SourceData, function_id, lower_sources, warn_removed_sources,
+};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]

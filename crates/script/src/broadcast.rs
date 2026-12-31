@@ -5,11 +5,10 @@ use crate::{
     build::LinkedBuildData,
     owner_approvals::{self, OfflineOwners},
     progress::ScriptProgress,
-    receipts::is_mined_receipt_for,
+    receipts::{format_fees_paid, is_mined_receipt_for},
     recovery::{AttemptKind, DelegatedStatus},
     sequence::{
-        DelegatedResolution, ScriptSequenceKind, blocked_pending, completed_transaction_prefix,
-        operation_ordinal,
+        DelegatedResolution, ScriptSequenceKind, completed_transaction_prefix, operation_ordinal,
     },
     session::{
         SignerScope, insert_session_access_key_for_remaining_transactions,
@@ -17,7 +16,7 @@ use crate::{
     },
     verify::BroadcastedState,
 };
-use alloy_chains::{Chain, NamedChain};
+use alloy_chains::Chain;
 use alloy_consensus::{SignableTransaction, Signed, transaction::SignerRecoverable};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{
@@ -51,9 +50,10 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        TempoSponsor, active_tempo_hardfork,
+        TempoAccountSigner, TempoSponsor, active_tempo_hardfork,
         configurable_account::{
-            ConfigurableAccountSigner, detect_configurable_account, select_owners,
+            ConfigurableAccountSigner, detect_configurable_account, largest_quorum_spec,
+            select_owners,
         },
         estimate_sponsored_gas, explain_fee_allowance_error, inferred_fee_token, is_lane_nonce_key,
         lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
@@ -87,7 +87,7 @@ pub enum SendTransactionKind<'a, N: Network> {
     Browser(N::TransactionRequest, &'a BrowserSigner<N>),
     Signed(N::TxEnvelope),
     AccessKey(N::TransactionRequest, Box<TempoAccountsWallet>),
-    ConfigurableAccount(N::TransactionRequest, &'a ConfigurableAccountSigner),
+    ConfigurableAccount(N::TransactionRequest, &'a TempoAccountSigner),
     /// A configurable account transaction that is saved for its owners to approve, not sent.
     OfflineOwners(N::TransactionRequest, &'a OfflineOwners),
     PreparedRaw(Bytes, TxHash),
@@ -160,7 +160,7 @@ where
                         warn!(
                             "Expected nonce ({tx_nonce}) is ahead of provider nonce ({nonce}). Retrying in 1 second..."
                         );
-                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                        tokio::time::sleep(retry_delay(1)).await;
                     }
                     Ordering::Equal => {
                         // Nonces are equal, we can proceed.
@@ -258,7 +258,7 @@ where
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
             Self::ConfigurableAccount(tx, account) => {
-                let payload = Bytes::from(tx.sign_with_configurable_account(account).await?);
+                let payload = Bytes::from(tx.sign_with_tempo_account(account).await?);
                 let envelope = N::TxEnvelope::decode_2718_exact(&payload)?;
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
@@ -647,10 +647,7 @@ where
             TransactionMaybeSigned::Signed { tx, .. } => Some(tx.trie_hash()),
             TransactionMaybeSigned::Unsigned(_) => None,
         });
-    hash.is_some_and(|hash| {
-        deployment.reverted.contains(&hash)
-            || deployment.receipts.iter().any(|receipt| receipt.transaction_hash() == hash)
-    })
+    hash.is_some_and(|hash| deployment.is_completed(hash))
 }
 
 /// Returns true if the operation was already submitted, or may have been: it has a recorded hash or
@@ -745,7 +742,7 @@ pub enum SendTransactionsKind<N: Network> {
         eth_wallets: AddressHashMap<EthereumWallet>,
         browser: Option<BrowserSigner<N>>,
         access_keys: HashMap<SignerScope, TempoAccountsWallet>,
-        configurable_accounts: HashMap<SignerScope, ConfigurableAccountSigner>,
+        configurable_accounts: HashMap<SignerScope, TempoAccountSigner>,
         offline_owners: HashMap<SignerScope, OfflineOwners>,
     },
 }
@@ -811,45 +808,18 @@ pub struct BundledState<FEN: FoundryEvmNetwork> {
 
 impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
     pub async fn wait_for_pending(mut self) -> Result<Self> {
-        let progress = ScriptProgress::default();
-        let progress_ref = &progress;
         let config = &self.script_config.config;
-        let submission_hashes = (0..self.sequence.sequences().len())
-            .map(|sequence| {
-                (
-                    self.sequence.submission_hashes(sequence),
-                    blocked_pending(self.sequence.sequences(), sequence),
-                )
-            })
+        let progress = &ScriptProgress::new(config.transaction_timeout, self.args.confirmations);
+        let pending = (0..self.sequence.sequences().len())
+            .map(|i| (self.sequence.rpc_url(i).to_owned(), self.sequence.pending_hashes(i)))
             .collect::<Vec<_>>();
-        let rpc_urls = (0..self.sequence.sequences().len())
-            .map(|sequence| self.sequence.rpc_url(sequence).to_owned())
-            .collect::<Vec<_>>();
-        let rpc_urls = &rpc_urls;
-        let futs = self
-            .sequence
-            .sequences_mut()
-            .iter_mut()
-            .zip(submission_hashes)
-            .enumerate()
-            .map(|(sequence_idx, (sequence, ((durable_hashes, replayable_hashes), blocked)))| async move {
-                let rpc_url = &rpc_urls[sequence_idx];
-                let provider =
-                    Arc::new(ProviderBuilder::from_config_with_url(config, rpc_url)?.build()?);
-                set_chain_poll_interval(&*provider, sequence.chain);
-                progress_ref
-                    .wait_for_pending(
-                        sequence_idx,
-                        sequence,
-                        &provider,
-                        self.script_config.config.transaction_timeout,
-                        self.args.confirmations,
-                        (&durable_hashes, &replayable_hashes),
-                        &blocked,
-                    )
-                    .await
-            })
-            .collect::<Vec<_>>();
+        let futs = self.sequence.sequences_mut().iter_mut().zip(pending).enumerate().map(
+            |(i, (sequence, (rpc, hashes)))| async move {
+                let provider = ProviderBuilder::from_config_with_url(config, &rpc)?.build()?;
+                set_chain_poll_interval(&provider, sequence.chain);
+                progress.wait_for_pending(i, sequence, &provider, hashes).await
+            },
+        );
 
         let errors = join_all(futs)
             .await
@@ -966,7 +936,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 .evm_opts
                 .networks
                 .is_tempo()
-                .then(TempoAccountsWallet::try_from_default_store)
+                .then(foundry_common::tempo::try_tempo_accounts_wallet)
                 .transpose()?
                 .flatten();
 
@@ -1047,7 +1017,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                 )
                                 .await?
                                 .is_some();
-                            if explicit || own_key_is_account {
+                            let account = if explicit || own_key_is_account {
                                 let tempo = if explicit { tempo } else { &own_key_tempo };
                                 tempo
                                     .configurable_account_owners(
@@ -1060,13 +1030,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     .await?
                             } else {
                                 None
-                            }
+                            };
+                            account.map(|account| (provider, account))
                         }
                         _ => None,
                     };
                     // Owners that are not local approve the account's transactions elsewhere.
                     match account {
-                        Some((account, config, keys)) => {
+                        Some((provider, (account, config, mut keys))) => {
                             if select_owners(&config, |owner| {
                                 keys.iter().any(|key| key.address() == *owner)
                             })
@@ -1074,11 +1045,15 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             {
                                 configurable_accounts.insert(
                                     scope,
-                                    ConfigurableAccountSigner::new(account, config, keys, "")?,
+                                    ConfigurableAccountSigner::new(account, config, keys, "")?
+                                        .into(),
                                 );
                             } else {
+                                let quorum = largest_quorum_spec(&provider, account, &config).await;
+                                // Each of these keys approves the saved transactions.
+                                keys.retain(|key| config.owner_weight(key.address()).is_some());
                                 offline_owners
-                                    .insert(scope, OfflineOwners { account, config, keys });
+                                    .insert(scope, OfflineOwners { account, config, quorum, keys });
                             }
                         }
                         None if missing => missing_scopes.push(scope),
@@ -1198,7 +1173,10 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             );
         }
 
-        let progress = ScriptProgress::default();
+        let progress = ScriptProgress::new(
+            self.script_config.config.transaction_timeout,
+            self.args.confirmations,
+        );
 
         for i in 0..self.sequence.sequences().len() {
             // In multichain runs, errors from a sequence are prefixed with its chain.
@@ -1482,7 +1460,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     let ordered = self.script_config.evm_opts.networks.is_tempo();
 
                     for (batch_number, batch) in transactions.chunks(batch_size).enumerate() {
-                        seq_progress.inner.write().set_status(&format!(
+                        seq_progress.lock().set_status(&format!(
                             "Sending transactions [{} - {}]",
                             batch_number * batch_size,
                             batch_number * batch_size + std::cmp::min(batch_size, batch.len()) - 1
@@ -1609,14 +1587,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             {
                                 // Try to resubmit the transaction
                                 let provider = provider.clone();
-                                let progress = seq_progress.inner.clone();
+                                let progress = seq_progress.clone();
                                 buffer.push(Box::pin(async move {
                                     debug!(err=?res, ?attempt, "retrying transaction ");
                                     let attempt = attempt + 1;
-                                    progress.write().set_status(&format!(
+                                    progress.lock().set_status(&format!(
                                         "retrying transaction {res:?} (attempt {attempt})"
                                     ));
-                                    tokio::time::sleep(Duration::from_millis(1000 * attempt)).await;
+                                    tokio::time::sleep(retry_delay(attempt)).await;
                                     let r = kind.clone().send(provider).await;
                                     (r, kind, attempt, original_res.or(Some(res)), index)
                                 }));
@@ -1666,27 +1644,16 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             // Checkpoint save
                             self.sequence.save(true, false)?;
 
-                            seq_progress.inner.write().tx_sent(tx_hash);
+                            seq_progress.lock().tx_sent(tx_hash);
                         }
 
                         // Checkpoint save
                         self.sequence.save(true, false)?;
-                        let (durable_hashes, replayable_hashes) =
-                            self.sequence.submission_hashes(i);
-                        let blocked = blocked_pending(self.sequence.sequences(), i);
+                        let hashes = self.sequence.pending_hashes(i);
                         sequence = self.sequence.sequences_mut().get_mut(i).unwrap();
 
-                        let result = progress
-                            .wait_for_pending(
-                                i,
-                                sequence,
-                                &provider,
-                                self.script_config.config.transaction_timeout,
-                                self.args.confirmations,
-                                (&durable_hashes, &replayable_hashes),
-                                &blocked,
-                            )
-                            .await;
+                        let result =
+                            progress.wait_for_pending(i, sequence, &provider, hashes).await;
                         // Checkpoint save, including reverts recorded before a failure.
                         self.sequence.save(true, false)?;
                         result?;
@@ -1695,40 +1662,39 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     }
 
                     if !awaiting_owners.is_empty() {
-                        seq_progress.inner.write().set_status("Awaiting owner approvals");
-                        seq_progress.inner.write().finish();
+                        seq_progress.lock().set_status("Awaiting owner approvals");
+                        seq_progress.lock().finish();
                         owner_approvals::export(&mut self.sequence, i, &provider, awaiting_owners)
                             .await?;
                         return Ok(true);
                     }
                 }
 
-                let (total_gas, avg_gas_price, total_paid) = fee_totals(
+                let (total_gas, avg_gas_price) = fee_totals(
                     sequence.receipts.iter().map(|r| (r.gas_used(), r.effective_gas_price())),
                 );
-                let paid = format_units(total_paid, 18).unwrap_or_else(|_| "N/A".to_string());
-                let avg_gas_price = avg_gas_price
-                    .and_then(|avg| format_units(avg, 9).ok())
-                    .unwrap_or_else(|| "N/A".to_string());
+                let (paid, tempo) = format_fees_paid(sequence.chain.into(), &sequence.receipts);
+                // Tempo fees round per transaction, so a gas price multiplier would mislead.
+                let gas = if tempo {
+                    format!("{total_gas} gas")
+                } else {
+                    let avg_gas_price = avg_gas_price
+                        .and_then(|avg| format_units(avg, 9).ok())
+                        .unwrap_or_else(|| "N/A".to_string());
+                    format!(
+                        "{total_gas} gas * avg {} gwei",
+                        avg_gas_price.trim_end_matches('0').trim_end_matches('.')
+                    )
+                };
 
-                let token_symbol = NamedChain::try_from(sequence.chain)
-                    .unwrap_or_default()
-                    .native_currency_symbol()
-                    .unwrap_or("ETH");
                 // Reverted transactions have no stored receipt, so their fees are not included.
                 let excluded = match sequence.reverted.len() {
                     0 => String::new(),
                     1 => ", excluding 1 reverted transaction".to_string(),
                     n => format!(", excluding {n} reverted transactions"),
                 };
-                seq_progress.inner.write().set_status(&format!(
-                    "Total Paid: {} {} ({} gas * avg {} gwei{excluded})\n",
-                    paid.trim_end_matches('0'),
-                    token_symbol,
-                    total_gas,
-                    avg_gas_price.trim_end_matches('0').trim_end_matches('.')
-                ));
-                seq_progress.inner.write().finish();
+                seq_progress.lock().set_status(&format!("Total Paid: {paid} ({gas}{excluded})\n"));
+                seq_progress.lock().finish();
                 Ok::<_, eyre::Report>(false)
             };
             // Later operations wait for the transactions saved for their owners.
@@ -2116,7 +2082,7 @@ impl BundledState<TempoEvmNetwork> {
             } else {
                 // Try the Tempo Accounts store only for Tempo broadcasts.
                 if self.script_config.evm_opts.networks.is_tempo()
-                    && let Some(wallet) = TempoAccountsWallet::try_from_default_store()?
+                    && let Some(wallet) = foundry_common::tempo::try_tempo_accounts_wallet()?
                     && wallet.has_account(sender)?
                 {
                     BatchSigner::TempoKeychain(Box::new(wallet.with_chain_id(chain_id)))
@@ -2388,23 +2354,11 @@ impl BundledState<TempoEvmNetwork> {
         sequences.save(true, false)?;
 
         let total_gas = receipt.gas_used();
-        let gas_price = receipt.effective_gas_price();
-        let total_paid = u128::from(total_gas).saturating_mul(gas_price);
-        let paid = format_units(total_paid, 18).unwrap_or_else(|_| "N/A".to_string());
-        let gas_price_gwei = format_units(gas_price, 9).unwrap_or_else(|_| "N/A".to_string());
-
-        let token_symbol = NamedChain::try_from(chain)
-            .unwrap_or_default()
-            .native_currency_symbol()
-            .unwrap_or("ETH");
+        let (paid, _) = format_fees_paid(chain.into(), [&receipt]);
         let resumed =
             resumed.then(|| format!("\n(resumed from previous run, {remaining_len} tx(s))"));
         sh_println!(
-            "\nTotal Paid: {} {} ({} gas * {} gwei){}",
-            paid.trim_end_matches('0'),
-            token_symbol,
-            total_gas,
-            gas_price_gwei.trim_end_matches('0').trim_end_matches('.'),
+            "\nTotal Paid: {paid} ({total_gas} gas){}",
             resumed.as_deref().unwrap_or_default(),
         )?;
 
@@ -2586,24 +2540,30 @@ where
     Ok(())
 }
 
-/// Returns the total gas used, the average gas price and the total fee paid in wei for the given
+/// Returns the total gas used and the average gas price for the given
 /// `(gas_used, effective_gas_price)` receipt pairs.
-fn fee_totals(receipts: impl IntoIterator<Item = (u64, u128)>) -> (u64, Option<u128>, u128) {
-    let (count, total_gas, total_gas_price, total_paid) =
-        receipts.into_iter().fold((0u128, 0u64, 0u128, 0u128), |acc, (gas_used, gas_price)| {
-            (
-                acc.0 + 1,
-                acc.1 + gas_used,
-                acc.2.saturating_add(gas_price),
-                acc.3.saturating_add(u128::from(gas_used).saturating_mul(gas_price)),
-            )
+fn fee_totals(receipts: impl IntoIterator<Item = (u64, u128)>) -> (u64, Option<u128>) {
+    let (count, total_gas, total_gas_price) =
+        receipts.into_iter().fold((0u128, 0u64, 0u128), |acc, (gas_used, gas_price)| {
+            (acc.0 + 1, acc.1 + gas_used, acc.2.saturating_add(gas_price))
         });
-    (total_gas, total_gas_price.checked_div(count), total_paid)
+    (total_gas, total_gas_price.checked_div(count))
 }
 
 /// Describes the failed script run that `--resume` performed to collect missing signers.
 fn resume_script_failure(error: &str) -> String {
     format!("Resume re-ran the script to collect signers, but it failed: {error}")
+}
+
+/// Returns how long to wait before the given retry while broadcasting: one second per attempt.
+///
+/// Tests that exhaust the retries shorten that second with `FOUNDRY_SCRIPT_RETRY_DELAY_MS`.
+fn retry_delay(attempt: u64) -> Duration {
+    let base = std::env::var("FOUNDRY_SCRIPT_RETRY_DELAY_MS")
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+        .unwrap_or(1000);
+    Duration::from_millis(base * attempt)
 }
 
 impl<FEN: FoundryEvmNetwork> BroadcastedState<FEN> {
@@ -3209,10 +3169,7 @@ mod tests {
         let gwei = 1_000_000_000;
         let receipts = [(30_000_000, 1_000 * gwei), (30_000_000, 2_000 * gwei)];
 
-        assert_eq!(
-            fee_totals(receipts),
-            (60_000_000, Some(1_500 * gwei), 90_000_000_000_000_000_000)
-        );
+        assert_eq!(fee_totals(receipts), (60_000_000, Some(1_500 * gwei)));
     }
 
     #[tokio::test]

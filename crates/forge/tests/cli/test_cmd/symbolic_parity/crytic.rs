@@ -1,4 +1,4 @@
-use super::json_test_result;
+use super::{json_test_result, symbolic_test_json};
 use foundry_test_utils::forgetest_init;
 
 // ---------------------------------------------------------------------------
@@ -67,7 +67,7 @@ contract CryticPropertiesErc20Parity is Test {
     );
 
     let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_sumOfBalances"])
+        .args(symbolic_test_json("invariant_sumOfBalances"))
         .assert_failure()
         .get_output()
         .stdout

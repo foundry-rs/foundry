@@ -78,7 +78,7 @@ impl CallOverrideOpts {
         if let Some(state_overrides) = self.get_state_overrides()? {
             call = call.overrides(state_overrides);
         }
-        if let Some(block_overrides) = self.get_block_overrides()? {
+        if let Some(block_overrides) = self.get_block_overrides() {
             call = call.with_block_overrides(block_overrides);
         }
         Ok(call)
@@ -111,7 +111,7 @@ impl CallOverrideOpts {
     }
 
     /// Parses block overrides from command line arguments.
-    pub fn get_block_overrides(&self) -> Result<Option<BlockOverrides>> {
+    pub fn get_block_overrides(&self) -> Option<BlockOverrides> {
         let mut overrides = BlockOverrides::default();
         if let Some(number) = self.block_number {
             overrides = overrides.with_number(U256::from(number));
@@ -119,7 +119,7 @@ impl CallOverrideOpts {
         if let Some(time) = self.block_time {
             overrides = overrides.with_time(time);
         }
-        Ok((!overrides.is_empty()).then_some(overrides))
+        (!overrides.is_empty()).then_some(overrides)
     }
 }
 
@@ -229,11 +229,11 @@ mod tests {
     fn test_get_block_overrides() {
         let args =
             TestArgs::parse_from(["foundry-cli", "--block.number", "1", "--block.time", "2"]);
-        let overrides = args.overrides.get_block_overrides().unwrap().unwrap();
+        let overrides = args.overrides.get_block_overrides().unwrap();
         assert_eq!(overrides.number, Some(U256::ONE));
         assert_eq!(overrides.time, Some(2));
 
         let args = TestArgs::parse_from([""]);
-        assert_eq!(args.overrides.get_block_overrides().unwrap(), None);
+        assert_eq!(args.overrides.get_block_overrides(), None);
     }
 }

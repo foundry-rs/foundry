@@ -12,7 +12,7 @@ use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256,
     map::{AddressMap, B256Map, U256Map},
 };
-use alloy_rpc_types::{BlockOverrides, state::AccountOverride};
+use alloy_rpc_types::{BlockOverrides, TransactionRequest, state::AccountOverride};
 use anvil_core::eth::{
     block::Block,
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
@@ -20,13 +20,13 @@ use anvil_core::eth::{
 use evm2::evm::{
     AccountChangeRef, BlockStateAccumulator, DbResult, DynDatabase, StateChangeSink, StorageChange,
 };
-use foundry_common::errors::FsPathError;
+use foundry_common::{errors::FsPathError, provider::RetryProvider};
 use foundry_evm_core::evm::{FoundryDatabase, existing_account};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error as DeError, MapAccess, Visitor},
+    de::{Error as DeError, IntoDeserializer, MapAccess, Visitor},
     ser::SerializeStruct,
 };
 use serde_json::Value;
@@ -34,14 +34,12 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     fmt::{self, Debug},
-    fs::File,
-    io::BufReader,
     path::Path,
     sync::Arc,
 };
 
 pub use super::env::{BlobExcessGasAndPrice, BlockEnv, SpecId};
-pub use evm2::{AccountInfo, bytecode::Bytecode};
+pub use evm2::{AccountInfo, bytecode::Bytecode, constants::BLOCK_HASH_HISTORY};
 pub use foundry_evm_core::{backend::RevertStateSnapshotAction, state_snapshot::StateSnapshots};
 pub use foundry_fork_db::{DatabaseError, DatabaseResult};
 
@@ -53,9 +51,6 @@ pub type BlockchainDbMeta = foundry_fork_db::cache::BlockchainDbMeta<BlockEnv>;
 
 /// The RPC-backed fork cache handle.
 pub type SharedBackend<N> = foundry_fork_db::SharedBackend<N, BlockEnv>;
-
-/// Number of preceding block hashes available to the EVM's `BLOCKHASH` opcode.
-pub(crate) const BLOCKHASH_HISTORY: u64 = 256;
 
 /// Execution inputs needed to replay a locally stored Monad block faithfully.
 #[cfg(feature = "monad")]
@@ -96,7 +91,7 @@ impl<'de> Deserialize<'de> for ForkReplayedBlock {
 /// Inserts a block hash, discards entries outside the EVM-visible cache, and returns its head.
 pub(crate) fn cache_block_hash(block_hashes: &mut U256Map<B256>, number: U256, hash: B256) -> U256 {
     let head = block_hashes.keys().copied().max().map_or(number, |head| head.max(number));
-    let min_number = head.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+    let min_number = head.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
     block_hashes.retain(|cached, _| *cached >= min_number && *cached <= head);
     if number >= min_number {
         block_hashes.insert(number, hash);
@@ -243,7 +238,7 @@ impl From<&AccountInfo> for SnapshotAccount {
 
 impl From<SnapshotAccount> for AccountInfo {
     fn from(account: SnapshotAccount) -> Self {
-        let code = account.code.filter(|code| !code.is_empty()).map(Bytecode::new_raw);
+        let code = account.code.filter(|code| !code.is_empty()).map(Bytecode::from_stored);
         Self {
             extension: account.extension.into(),
             ..Self::new(account.balance, account.nonce, account.code_hash, code)
@@ -306,6 +301,9 @@ fn deserialize_snapshot_code<'de, D: Deserializer<'de>>(
 pub trait DatabaseRef: Debug {
     /// Starts independent upstream reads for state a block is about to access.
     fn prefetch(&self, _accounts: &[Address], _slots: &[(Address, U256)]) {}
+
+    /// Starts independent upstream reads for the state a call is likely to access.
+    fn prefetch_call(&self, _request: &TransactionRequest) {}
 
     /// Returns the account at `address`, with its bytecode when available.
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>>;
@@ -690,6 +688,16 @@ impl<ExtDB: DatabaseRef> DatabaseRef for CacheDB<ExtDB> {
         self.db.prefetch(&accounts, &slots);
     }
 
+    fn prefetch_call(&self, request: &TransactionRequest) {
+        // An upstream simulation runs the remote state of the target, so a target changed or
+        // created locally would predict the wrong reads.
+        if let Some(target) = request.to.and_then(|to| to.into_to())
+            && !self.cache.accounts.contains_key(&target)
+        {
+            self.db.prefetch_call(request);
+        }
+    }
+
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
         match self.cache.accounts.get(&address) {
             Some(account) => Ok(account.info().map(|mut info| {
@@ -909,6 +917,16 @@ pub trait MaybeForkedDatabase {
     fn maybe_flush_cache(&self) -> Result<(), String>;
 
     fn maybe_inner(&self) -> Result<&BlockchainDb, String>;
+
+    /// Reads missing fork state from `provider` from now on, and labels the fork cache with its
+    /// `source_id` so it is not reused for the previous endpoint.
+    fn maybe_set_fork_source(
+        &self,
+        _provider: RetryProvider,
+        _source_id: B256,
+    ) -> Result<(), String> {
+        Err("not supported".to_string())
+    }
 }
 
 /// Anvil's mutable state database.
@@ -940,7 +958,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
             info.code = None;
         } else {
             info.code_hash = keccak256(&code);
-            info.code = Some(Bytecode::new_raw(code));
+            info.code = Some(Bytecode::from_stored(code));
         }
         self.insert_account(address, info);
         Ok(())
@@ -985,7 +1003,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
                         nonce,
                         // set automatically from the code.
                         KECCAK256_EMPTY,
-                        (!account.code.is_empty()).then(|| Bytecode::new_raw(account.code)),
+                        (!account.code.is_empty()).then(|| Bytecode::from_stored(account.code)),
                     )
                 },
             );
@@ -1106,10 +1124,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
                 continue;
             }
 
-            let mut account = accounts.remove(address).unwrap_or_default();
-            account.info = overlay.info.clone();
-            account.account_state = overlay.account_state.clone();
-            account.storage.extend(overlay.storage.clone());
+            let account = merge_overlay(accounts.remove(address).unwrap_or_default(), overlay);
             accounts.insert(*address, account);
         }
         Some(accounts)
@@ -1127,11 +1142,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
             return Some(overlay.clone());
         }
 
-        let mut account = self.db.maybe_full_account(address)?;
-        account.info = overlay.info.clone();
-        account.account_state = overlay.account_state.clone();
-        account.storage.extend(overlay.storage.clone());
-        Some(account)
+        Some(merge_overlay(self.db.maybe_full_account(address)?, overlay))
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -1147,8 +1158,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
 
         for (addr, acc) in &self.cache.accounts {
             account_storage.insert(*addr, acc.storage.clone());
-            if matches!(acc.account_state, AccountState::NotExisting | AccountState::StorageCleared)
-            {
+            if acc.account_state.is_storage_cleared() {
                 account_states.insert(*addr, acc.account_state.clone());
             }
             let mut info = acc.info.clone();
@@ -1188,6 +1198,14 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
         }
         self.cache.block_hashes = block_hashes;
     }
+}
+
+/// Applies a cached account that keeps the underlying storage over `account`.
+fn merge_overlay(mut account: DbAccount, overlay: &DbAccount) -> DbAccount {
+    account.info = overlay.info.clone();
+    account.account_state = overlay.account_state.clone();
+    account.storage.extend(overlay.storage.clone());
+    account
 }
 
 impl MaybeFullDatabase for EmptyDb {
@@ -1241,6 +1259,10 @@ impl StateDb {
 impl DatabaseRef for StateDb {
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         self.0.prefetch(accounts, slots);
+    }
+
+    fn prefetch_call(&self, request: &TransactionRequest) {
+        self.0.prefetch_call(request);
     }
 
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
@@ -1448,14 +1470,7 @@ impl SerializableState {
             path = path.join("state.json");
         }
 
-        let file = File::open(&path).map_err(|err| FsPathError::read(err, &path))?;
-        serde_json::from_reader(BufReader::new(file)).map_err(|err| {
-            if err.is_io() {
-                FsPathError::read(err.into(), &path)
-            } else {
-                FsPathError::ReadJson { source: err, path }
-            }
-        })
+        foundry_common::fs::read_json_file(&path)
     }
 
     /// This is used as the clap `value_parser` implementation
@@ -1497,8 +1512,8 @@ where
             M: MapAccess<'de>,
         {
             let mut btree = BTreeMap::new();
-            while let Some((key, value)) = mapping.next_entry::<U256, U256>()? {
-                btree.insert(B256::from(key), B256::from(value));
+            while let Some((StorageWord(key), StorageWord(value))) = mapping.next_entry()? {
+                btree.insert(key, value);
             }
 
             Ok(btree)
@@ -1506,6 +1521,47 @@ where
     }
 
     deserializer.deserialize_map(BTreeVisitor)
+}
+
+/// A storage slot or value, which deserializes like a [`U256`].
+struct StorageWord(B256);
+
+impl<'de> Deserialize<'de> for StorageWord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return U256::deserialize(deserializer).map(|word| Self(word.into()));
+        }
+        deserializer.deserialize_any(StorageWordVisitor)
+    }
+}
+
+/// Decodes 64-digit hex words as [`B256`] and hands every other input to [`U256`].
+struct StorageWordVisitor;
+
+impl Visitor<'_> for StorageWordVisitor {
+    type Value = StorageWord;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a 32 byte hex string")
+    }
+
+    fn visit_u64<E: DeError>(self, value: u64) -> Result<Self::Value, E> {
+        U256::deserialize(value.into_deserializer()).map(|word| StorageWord(word.into()))
+    }
+
+    fn visit_u128<E: DeError>(self, value: u128) -> Result<Self::Value, E> {
+        U256::deserialize(value.into_deserializer()).map(|word| StorageWord(word.into()))
+    }
+
+    fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+        if value.len() == 66
+            && value.starts_with("0x")
+            && let Ok(word) = value.parse()
+        {
+            return Ok(StorageWord(word));
+        }
+        U256::deserialize(value.into_deserializer()).map(|word| StorageWord(word.into()))
+    }
 }
 
 /// Defines a backwards-compatible enum for transactions.
@@ -1742,6 +1798,44 @@ mod test {
     }
 
     #[test]
+    fn storage_words_deserialize_like_u256() {
+        let full = format!("0x{}", "0123456789abcdefABCDEF".repeat(3).split_at(64).0);
+        for json in [
+            format!("\"{full}\""),
+            format!("\"{}\"", full.to_uppercase().replacen('X', "x", 1)),
+            "\"0x1\"".into(),
+            "\"0x\"".into(),
+            "\"0\"".into(),
+            "\"1234\"".into(),
+            "1234".into(),
+            "-1".into(),
+            "\"0X01\"".into(),
+            format!("\"0x{}\"", "f".repeat(65)),
+            format!("\"0x{}g\"", "f".repeat(63)),
+            "null".into(),
+        ] {
+            let expected = serde_json::from_str::<U256>(&json).map(B256::from);
+            let actual = serde_json::from_str::<StorageWord>(&json).map(|word| word.0);
+            assert_eq!(
+                actual.map_err(|err| err.to_string()),
+                expected.map_err(|err| err.to_string()),
+                "{json}"
+            );
+        }
+
+        let storage = serde_json::from_str::<SerializableAccountRecord>(&format!(
+            r#"{{"nonce":0,"balance":"0x0","code":"0x","storage":{{"{full}":"0x2","0x1":"{full}"}}}}"#
+        ))
+        .unwrap()
+        .storage;
+        let full = B256::from(full.parse::<U256>().unwrap());
+        assert_eq!(
+            storage,
+            BTreeMap::from([(full, B256::with_last_byte(2)), (B256::with_last_byte(1), full)])
+        );
+    }
+
+    #[test]
     fn test_deser_block() {
         let block = r#"{
             "header": {
@@ -1896,6 +1990,24 @@ mod test {
         };
         assert_eq!(code(1), Bytecode::new_eip7702(delegate).original_bytes());
         assert_eq!(code(2), Bytecode::new_eip7702(delegate).original_bytes());
+    }
+
+    #[test]
+    fn deserializes_malformed_delegation_snapshot_code() {
+        let code = Bytes::from_static(&[0xef, 0x01, 0x00, 0x01]);
+        let snapshot = serde_json::from_value::<StateSnapshot>(serde_json::json!({
+            "accounts": {
+                "0x0000000000000000000000000000000000000001": {
+                    "balance": "0x0", "nonce": 0, "code_hash": keccak256(&code), "code": code
+                }
+            },
+            "storage": {},
+            "block_hashes": {}
+        }))
+        .unwrap();
+
+        let account = &snapshot.accounts[&Address::with_last_byte(1)];
+        assert_eq!(account.code.as_ref().unwrap().original_bytes(), code);
     }
 
     #[test]

@@ -99,175 +99,79 @@ macro_rules! impl_walk {
 }
 
 impl_walk!(SourceUnit, visit_source_unit, |source_unit, visitor| {
-    source_unit.nodes.iter().for_each(|part| {
-        part.walk(visitor);
-    });
+    source_unit.nodes.iter().for_each(|part| part.walk(visitor));
 });
 
 impl_walk!(SourceUnitPart, |part, visitor| {
     match part {
-        SourceUnitPart::ContractDefinition(contract) => {
-            contract.walk(visitor);
-        }
-        SourceUnitPart::UsingForDirective(directive) => {
-            directive.walk(visitor);
-        }
-        SourceUnitPart::ErrorDefinition(error) => {
-            error.walk(visitor);
-        }
-        SourceUnitPart::EventDefinition(event) => {
-            event.walk(visitor);
-        }
-        SourceUnitPart::StructDefinition(struct_) => {
-            struct_.walk(visitor);
-        }
-        SourceUnitPart::VariableDeclaration(declaration) => {
-            declaration.walk(visitor);
-        }
-        SourceUnitPart::FunctionDefinition(function) => {
-            function.walk(visitor);
-        }
-        SourceUnitPart::UserDefinedValueTypeDefinition(value_type) => {
-            value_type.walk(visitor);
-        }
-        SourceUnitPart::ImportDirective(directive) => {
-            directive.walk(visitor);
-        }
-        SourceUnitPart::EnumDefinition(enum_) => {
-            enum_.walk(visitor);
-        }
-        SourceUnitPart::PragmaDirective(directive) => {
-            directive.walk(visitor);
-        }
+        SourceUnitPart::ContractDefinition(contract) => contract.walk(visitor),
+        SourceUnitPart::UsingForDirective(directive) => directive.walk(visitor),
+        SourceUnitPart::ErrorDefinition(error) => error.walk(visitor),
+        SourceUnitPart::EventDefinition(event) => event.walk(visitor),
+        SourceUnitPart::StructDefinition(struct_) => struct_.walk(visitor),
+        SourceUnitPart::VariableDeclaration(declaration) => declaration.walk(visitor),
+        SourceUnitPart::FunctionDefinition(function) => function.walk(visitor),
+        SourceUnitPart::UserDefinedValueTypeDefinition(value_type) => value_type.walk(visitor),
+        SourceUnitPart::ImportDirective(directive) => directive.walk(visitor),
+        SourceUnitPart::EnumDefinition(enum_) => enum_.walk(visitor),
+        SourceUnitPart::PragmaDirective(directive) => directive.walk(visitor),
     }
 });
 
 impl_walk!(ContractDefinition, visit_contract_definition, |contract, visitor| {
-    contract.base_contracts.iter().for_each(|base_contract| {
-        base_contract.walk(visitor);
-    });
+    contract.base_contracts.iter().for_each(|base_contract| base_contract.walk(visitor));
 
     for part in &contract.nodes {
         match part {
-            ContractDefinitionPart::FunctionDefinition(function) => {
-                function.walk(visitor);
-            }
-            ContractDefinitionPart::ErrorDefinition(error) => {
-                error.walk(visitor);
-            }
-            ContractDefinitionPart::EventDefinition(event) => {
-                event.walk(visitor);
-            }
-            ContractDefinitionPart::StructDefinition(struct_) => {
-                struct_.walk(visitor);
-            }
-            ContractDefinitionPart::VariableDeclaration(declaration) => {
-                declaration.walk(visitor);
-            }
-            ContractDefinitionPart::ModifierDefinition(modifier) => {
-                modifier.walk(visitor);
-            }
+            ContractDefinitionPart::FunctionDefinition(function) => function.walk(visitor),
+            ContractDefinitionPart::ErrorDefinition(error) => error.walk(visitor),
+            ContractDefinitionPart::EventDefinition(event) => event.walk(visitor),
+            ContractDefinitionPart::StructDefinition(struct_) => struct_.walk(visitor),
+            ContractDefinitionPart::VariableDeclaration(declaration) => declaration.walk(visitor),
+            ContractDefinitionPart::ModifierDefinition(modifier) => modifier.walk(visitor),
             ContractDefinitionPart::UserDefinedValueTypeDefinition(definition) => {
-                definition.walk(visitor);
+                definition.walk(visitor)
             }
-            ContractDefinitionPart::UsingForDirective(directive) => {
-                directive.walk(visitor);
-            }
-            ContractDefinitionPart::EnumDefinition(enum_) => {
-                enum_.walk(visitor);
-            }
+            ContractDefinitionPart::UsingForDirective(directive) => directive.walk(visitor),
+            ContractDefinitionPart::EnumDefinition(enum_) => enum_.walk(visitor),
         }
     }
 });
 
 impl_walk!(Expression, visit_expression, |expr, visitor| {
     match expr {
-        Expression::FunctionCall(expression) => {
-            expression.walk(visitor);
-        }
-        Expression::MemberAccess(member_access) => {
-            member_access.walk(visitor);
-        }
-        Expression::IndexAccess(index_access) => {
-            index_access.walk(visitor);
-        }
-        Expression::UnaryOperation(unary_op) => {
-            unary_op.walk(visitor);
-        }
-        Expression::BinaryOperation(expression) => {
-            expression.walk(visitor);
-        }
-        Expression::Conditional(expression) => {
-            expression.walk(visitor);
-        }
-        Expression::TupleExpression(tuple) => {
-            tuple.walk(visitor);
-        }
-        Expression::NewExpression(expression) => {
-            expression.walk(visitor);
-        }
-        Expression::Assignment(expression) => {
-            expression.walk(visitor);
-        }
-        Expression::Identifier(identifier) => {
-            identifier.walk(visitor);
-        }
-        Expression::FunctionCallOptions(function_call) => {
-            function_call.walk(visitor);
-        }
-        Expression::IndexRangeAccess(range_access) => {
-            range_access.walk(visitor);
-        }
-        Expression::Literal(literal) => {
-            literal.walk(visitor);
-        }
-        Expression::ElementaryTypeNameExpression(type_name) => {
-            type_name.walk(visitor);
-        }
+        Expression::FunctionCall(expression) => expression.walk(visitor),
+        Expression::MemberAccess(member_access) => member_access.walk(visitor),
+        Expression::IndexAccess(index_access) => index_access.walk(visitor),
+        Expression::UnaryOperation(unary_op) => unary_op.walk(visitor),
+        Expression::BinaryOperation(expression) => expression.walk(visitor),
+        Expression::Conditional(expression) => expression.walk(visitor),
+        Expression::TupleExpression(tuple) => tuple.walk(visitor),
+        Expression::NewExpression(expression) => expression.walk(visitor),
+        Expression::Assignment(expression) => expression.walk(visitor),
+        Expression::Identifier(identifier) => identifier.walk(visitor),
+        Expression::FunctionCallOptions(function_call) => function_call.walk(visitor),
+        Expression::IndexRangeAccess(range_access) => range_access.walk(visitor),
+        Expression::Literal(literal) => literal.walk(visitor),
+        Expression::ElementaryTypeNameExpression(type_name) => type_name.walk(visitor),
     }
 });
 
 impl_walk!(Statement, visit_statement, |statement, visitor| {
     match statement {
-        Statement::Block(block) => {
-            block.walk(visitor);
-        }
-        Statement::WhileStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::ForStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::IfStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::DoWhileStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::EmitStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::VariableDeclarationStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::ExpressionStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::UncheckedBlock(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::TryStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::RevertStatement(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::Return(statement) => {
-            statement.walk(visitor);
-        }
-        Statement::InlineAssembly(assembly) => {
-            assembly.walk(visitor);
-        }
+        Statement::Block(block) => block.walk(visitor),
+        Statement::WhileStatement(statement) => statement.walk(visitor),
+        Statement::ForStatement(statement) => statement.walk(visitor),
+        Statement::IfStatement(statement) => statement.walk(visitor),
+        Statement::DoWhileStatement(statement) => statement.walk(visitor),
+        Statement::EmitStatement(statement) => statement.walk(visitor),
+        Statement::VariableDeclarationStatement(statement) => statement.walk(visitor),
+        Statement::ExpressionStatement(statement) => statement.walk(visitor),
+        Statement::UncheckedBlock(statement) => statement.walk(visitor),
+        Statement::TryStatement(statement) => statement.walk(visitor),
+        Statement::RevertStatement(statement) => statement.walk(visitor),
+        Statement::Return(statement) => statement.walk(visitor),
+        Statement::InlineAssembly(assembly) => assembly.walk(visitor),
         Statement::Break(_) | Statement::Continue(_) | Statement::PlaceholderStatement(_) => {}
     }
 });
@@ -320,9 +224,7 @@ impl_walk!(VariableDeclaration, visit_variable_declaration, |declaration, visito
 });
 
 impl_walk!(OverrideSpecifier, visit_overrides, |override_, visitor| {
-    override_.overrides.iter().for_each(|type_name| {
-        type_name.walk(visitor);
-    });
+    override_.overrides.iter().for_each(|type_name| type_name.walk(visitor));
 });
 
 impl_walk!(UserDefinedValueTypeDefinition, visit_user_defined_value_type, |value_type, visitor| {
@@ -331,9 +233,7 @@ impl_walk!(UserDefinedValueTypeDefinition, visit_user_defined_value_type, |value
 
 impl_walk!(FunctionCallOptions, visit_function_call_options, |function_call, visitor| {
     function_call.expression.walk(visitor);
-    function_call.options.iter().for_each(|option| {
-        option.walk(visitor);
-    });
+    function_call.options.iter().for_each(|option| option.walk(visitor));
 });
 
 impl_walk!(Return, visit_return, |return_, visitor| {
@@ -441,18 +341,17 @@ impl_walk!(EmitStatement, visit_emit_statement, |emit_statement, visitor| {
 });
 
 impl_walk!(VariableDeclarationStatement, |stmt, visitor| {
-    stmt.declarations.iter().filter_map(|d| d.as_ref()).for_each(|declaration| {
-        declaration.walk(visitor);
-    });
+    stmt.declarations
+        .iter()
+        .filter_map(|d| d.as_ref())
+        .for_each(|declaration| declaration.walk(visitor));
     if let Some(initial_value) = &stmt.initial_value {
         initial_value.walk(visitor);
     }
 });
 
 impl_walk!(UncheckedBlock, visit_unchecked_block, |unchecked_block, visitor| {
-    unchecked_block.statements.iter().for_each(|statement| {
-        statement.walk(visitor);
-    });
+    unchecked_block.statements.iter().for_each(|statement| statement.walk(visitor));
 });
 
 impl_walk!(TryStatement, visit_try_statement, |try_statement, visitor| {
@@ -477,15 +376,11 @@ impl_walk!(MemberAccess, visit_member_access, |member_access, visitor| {
 
 impl_walk!(FunctionCall, visit_function_call, |function_call, visitor| {
     function_call.expression.walk(visitor);
-    function_call.arguments.iter().for_each(|argument| {
-        argument.walk(visitor);
-    });
+    function_call.arguments.iter().for_each(|argument| argument.walk(visitor));
 });
 
 impl_walk!(Block, visit_block, |block, visitor| {
-    block.statements.iter().for_each(|statement| {
-        statement.walk(visitor);
-    });
+    block.statements.iter().for_each(|statement| statement.walk(visitor));
 });
 
 impl_walk!(UserDefinedTypeName, visit_user_defined_type_name, |type_name, visitor| {
@@ -496,21 +391,11 @@ impl_walk!(UserDefinedTypeName, visit_user_defined_type_name, |type_name, visito
 
 impl_walk!(TypeName, visit_type_name, |type_name, visitor| {
     match type_name {
-        TypeName::ElementaryTypeName(type_name) => {
-            type_name.walk(visitor);
-        }
-        TypeName::UserDefinedTypeName(type_name) => {
-            type_name.walk(visitor);
-        }
-        TypeName::Mapping(mapping) => {
-            mapping.walk(visitor);
-        }
-        TypeName::ArrayTypeName(array) => {
-            array.walk(visitor);
-        }
-        TypeName::FunctionTypeName(function) => {
-            function.walk(visitor);
-        }
+        TypeName::ElementaryTypeName(type_name) => type_name.walk(visitor),
+        TypeName::UserDefinedTypeName(type_name) => type_name.walk(visitor),
+        TypeName::Mapping(mapping) => mapping.walk(visitor),
+        TypeName::ArrayTypeName(array) => array.walk(visitor),
+        TypeName::FunctionTypeName(function) => function.walk(visitor),
     }
 });
 
@@ -520,9 +405,7 @@ impl_walk!(FunctionTypeName, visit_function_type_name, |function, visitor| {
 });
 
 impl_walk!(ParameterList, visit_parameter_list, |parameter_list, visitor| {
-    parameter_list.parameters.iter().for_each(|parameter| {
-        parameter.walk(visitor);
-    });
+    parameter_list.parameters.iter().for_each(|parameter| parameter.walk(visitor));
 });
 
 impl_walk!(Mapping, visit_mapping, |mapping, visitor| {
@@ -539,9 +422,7 @@ impl_walk!(ArrayTypeName, visit_array_type_name, |array, visitor| {
 
 impl_walk!(InheritanceSpecifier, visit_inheritance_specifier, |specifier, visitor| {
     specifier.base_name.walk(visitor);
-    specifier.arguments.iter().for_each(|arg| {
-        arg.walk(visitor);
-    });
+    specifier.arguments.iter().for_each(|arg| arg.walk(visitor));
 });
 
 impl_walk!(ModifierInvocation, visit_modifier_invocation, |invocation, visitor| {
@@ -553,9 +434,7 @@ impl_walk!(InlineAssembly, visit_inline_assembly, |assembly, visitor| {
     if let Some(ast) = &assembly.ast {
         ast.walk(visitor);
     }
-    assembly.external_references.iter().for_each(|reference| {
-        reference.walk(visitor);
-    });
+    assembly.external_references.iter().for_each(|reference| reference.walk(visitor));
 });
 
 impl_walk!(ExternalInlineAssemblyReference, visit_external_assembly_reference);
@@ -571,44 +450,36 @@ impl_walk!(Identifier, visit_identifier);
 impl_walk!(UserDefinedTypeNameOrIdentifierPath, |type_name, visitor| {
     match type_name {
         UserDefinedTypeNameOrIdentifierPath::UserDefinedTypeName(type_name) => {
-            type_name.walk(visitor);
+            type_name.walk(visitor)
         }
         UserDefinedTypeNameOrIdentifierPath::IdentifierPath(identifier_path) => {
-            identifier_path.walk(visitor);
+            identifier_path.walk(visitor)
         }
     }
 });
 
 impl_walk!(BlockOrStatement, |block_or_statement, visitor| {
     match block_or_statement {
-        BlockOrStatement::Block(block) => {
-            block.walk(visitor);
-        }
-        BlockOrStatement::Statement(statement) => {
-            statement.walk(visitor);
-        }
+        BlockOrStatement::Block(block) => block.walk(visitor),
+        BlockOrStatement::Statement(statement) => statement.walk(visitor),
     }
 });
 
 impl_walk!(ExpressionOrVariableDeclarationStatement, |val, visitor| {
     match val {
         ExpressionOrVariableDeclarationStatement::ExpressionStatement(expression) => {
-            expression.walk(visitor);
+            expression.walk(visitor)
         }
         ExpressionOrVariableDeclarationStatement::VariableDeclarationStatement(stmt) => {
-            stmt.walk(visitor);
+            stmt.walk(visitor)
         }
     }
 });
 
 impl_walk!(IdentifierOrIdentifierPath, |val, visitor| {
     match val {
-        IdentifierOrIdentifierPath::Identifier(ident) => {
-            ident.walk(visitor);
-        }
-        IdentifierOrIdentifierPath::IdentifierPath(path) => {
-            path.walk(visitor);
-        }
+        IdentifierOrIdentifierPath::Identifier(ident) => ident.walk(visitor),
+        IdentifierOrIdentifierPath::IdentifierPath(path) => path.walk(visitor),
     }
 });
 
@@ -622,21 +493,15 @@ impl_walk!(ElementaryTypeNameExpression, |type_name, visitor| {
 
 impl_walk!(ElementaryOrRawTypeName, |type_name, visitor| {
     match type_name {
-        ElementaryOrRawTypeName::ElementaryTypeName(type_name) => {
-            type_name.walk(visitor);
-        }
+        ElementaryOrRawTypeName::ElementaryTypeName(type_name) => type_name.walk(visitor),
         ElementaryOrRawTypeName::Raw(_) => {}
     }
 });
 
 impl_walk!(UsingForFunctionItem, |item, visitor| {
     match item {
-        UsingForFunctionItem::Function(func) => {
-            func.function.walk(visitor);
-        }
-        UsingForFunctionItem::OverloadedOperator(operator) => {
-            operator.walk(visitor);
-        }
+        UsingForFunctionItem::Function(func) => func.function.walk(visitor),
+        UsingForFunctionItem::OverloadedOperator(operator) => operator.walk(visitor),
     }
 });
 

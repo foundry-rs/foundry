@@ -1,6 +1,15 @@
+use alloy_network::ReceiptResponse;
+use alloy_primitives::keccak256;
 use foundry_compilers::artifacts::EvmVersion;
-use foundry_evm::hardforks::{FoundryHardfork, TempoHardfork};
+use foundry_evm::{
+    core::tempo::PATH_USD_ADDRESS,
+    hardforks::{FoundryHardfork, TempoHardfork},
+};
 use foundry_test_utils::{rpc, util::OTHER_SOLC_VERSION};
+use tempo_contracts::precompiles::{
+    INITIAL_FACTORY_OWNER, IZoneFactory, ZONE_FACTORY_ADDRESS, t14_zone_factory_state,
+    t15_zone_factory_state,
+};
 
 #[cfg(feature = "monad")]
 use alloy_primitives::{Address, B256};
@@ -2484,6 +2493,702 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A pathUSD transfer from an empty account reverts with the precompile's custom error:
+// `vm.tryExecuteTransaction` returns its exact bytes, `vm.executeTransaction` names it in the
+// failure, and validation errors stay cheatcode errors.
+#[forgetest_init]
+fn test_tempo_execute_transaction_revert_data(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test(
+        "TempoExecuteTransaction.t.sol",
+        r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface ITIP20 {
+    error InsufficientBalance(uint256 available, uint256 required, address token);
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+// Not yet declared in forge-std's `Vm`.
+interface ITryExecuteTransaction {
+    function tryExecuteTransaction(bytes calldata rawTx) external returns (bool success, bytes memory output);
+}
+
+contract TempoExecuteTransactionTest is Test {
+    address constant PATH_USD = 0x20C0000000000000000000000000000000000000;
+
+    function test_try_returns_exact_revert_data() public {
+        (bool success, bytes memory output) = ITryExecuteTransaction(address(vm)).tryExecuteTransaction(transfer(hex"0f4240"));
+        assertFalse(success);
+        assertEq(output, abi.encodeWithSelector(ITIP20.InsufficientBalance.selector, 0, 1000000, PATH_USD));
+    }
+
+    function test_try_validation_error_reverts() public {
+        try ITryExecuteTransaction(address(vm)).tryExecuteTransaction(transfer(hex"030d40")) {
+            revert("expected a cheatcode error");
+        } catch (bytes memory reason) {
+            assertEq(
+                reason,
+                abi.encodeWithSignature(
+                    "CheatcodeError(string)",
+                    "vm.tryExecuteTransaction: transaction execution failed: transaction validation error: call gas cost (271380) exceeds the gas limit (200000)"
+                )
+            );
+        }
+    }
+
+    function test_execute_names_custom_error() public {
+        vm.executeTransaction(transfer(hex"0f4240"));
+    }
+
+    // A payment in a reverted transaction is rolled back, so it does not fail the test under
+    // `--tempo.deny-native-value`.
+    function test_try_reverted_payment() public {
+        // A call to a contract pays its fee in pathUSD.
+        deal(PATH_USD, vm.addr(0xA11CE), 1e18);
+        vm.deal(address(this), 1);
+        bytes memory raw = signed(address(this), abi.encodeCall(this.payThenRevert, ()), hex"0f4240");
+        (bool success, bytes memory output) = ITryExecuteTransaction(address(vm)).tryExecuteTransaction(raw);
+        assertFalse(success);
+        assertEq(output, abi.encodeWithSignature("Error(string)", "rollback"));
+    }
+
+    function payThenRevert() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+        revert("rollback");
+    }
+
+    function transfer(bytes memory gasLimit) internal returns (bytes memory) {
+        return signed(PATH_USD, abi.encodeCall(ITIP20.transfer, (address(0xB0B), 1000000)), gasLimit);
+    }
+
+    function signed(address to, bytes memory data, bytes memory gasLimit) internal returns (bytes memory) {
+        uint256 pk = 0xA11CE;
+        bytes[] memory u = new bytes[](9);
+        u[0] = trim(bytes32(uint256(vm.getNonce(vm.addr(pk)))));
+        u[1] = hex"01";
+        u[2] = gasLimit;
+        u[3] = abi.encodePacked(to);
+        u[5] = data;
+        u[6] = trim(bytes32(block.chainid));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, keccak256(vm.toRlp(u)));
+        u[6] = trim(bytes32(uint256(v) - 27 + 35 + 2 * block.chainid));
+        u[7] = trim(r);
+        u[8] = trim(s);
+        return vm.toRlp(u);
+    }
+
+    function trim(bytes32 x) internal pure returns (bytes memory out) {
+        uint256 o;
+        while (o < 32 && x[o] == 0) o++;
+        out = new bytes(32 - o);
+        for (uint256 i; i < out.length; i++) out[i] = x[o + i];
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--network", "tempo", "--mc", "TempoExecuteTransactionTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/TempoExecuteTransaction.t.sol:TempoExecuteTransactionTest
+[FAIL: vm.executeTransaction: transaction reverted: 0x832f98b5000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000f424000000000000000000000000020c0000000000000000000000000000000000000 (InsufficientBalance(0, 1000000 [1e6], 0x20C0000000000000000000000000000000000000))] test_execute_names_custom_error() ([GAS])
+[PASS] test_try_returns_exact_revert_data() ([GAS])
+[PASS] test_try_reverted_payment() ([GAS])
+[PASS] test_try_validation_error_reverts() ([GAS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--tempo.deny-native-value", "--no-isolate"])
+        .args(["--mt", "test_try_reverted_payment"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] test_try_reverted_payment() ([GAS])
+...
+"#]]);
+}
+
+// An account that a test or `setUp` upgrades to a configurable account keeps its configuration
+// commitment.
+#[forgetest_init]
+fn test_tempo_configurable_account_upgrade(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test(
+        "TempoConfigurableAccount.t.sol",
+        r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface IConfigurableAccount {
+    struct ConfigurableAccountOwner {
+        address owner;
+        uint8 weight;
+    }
+
+    function upgradeAccount(uint8 threshold, ConfigurableAccountOwner[] calldata owners)
+        external
+        returns (bytes32 commitment);
+    function getConfigCommitment(address account) external view returns (bytes32);
+}
+
+/// forge-config: default.hardfork = "tempo:T14"
+contract TempoConfigurableAccountTest is Test {
+    IConfigurableAccount constant ACCOUNTS =
+        IConfigurableAccount(0xAACC000000000000000000000000000000000000);
+
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+    bytes32 aliceCommitment;
+
+    function setUp() public {
+        aliceCommitment = upgrade(alice);
+    }
+
+    function upgrade(address account) internal returns (bytes32) {
+        IConfigurableAccount.ConfigurableAccountOwner[] memory owners =
+            new IConfigurableAccount.ConfigurableAccountOwner[](1);
+        owners[0] = IConfigurableAccount.ConfigurableAccountOwner(address(0x1234), 1);
+        vm.prank(account, account);
+        return ACCOUNTS.upgradeAccount(1, owners);
+    }
+
+    function check(address account, bytes32 commitment) internal view {
+        assertNotEq(commitment, bytes32(0));
+        assertEq(ACCOUNTS.getConfigCommitment(account), commitment);
+        assertEq(account.code, hex"ef");
+    }
+
+    function test_upgrade_in_set_up() public view {
+        check(alice, aliceCommitment);
+    }
+
+    function test_upgrade_in_test() public {
+        assertEq(ACCOUNTS.getConfigCommitment(bob), bytes32(0));
+        check(bob, upgrade(bob));
+    }
+
+    function test_upgrade_reverts_to_snapshot() public {
+        uint256 snapshot = vm.snapshotState();
+        check(bob, upgrade(bob));
+        vm.revertToState(snapshot);
+        assertEq(ACCOUNTS.getConfigCommitment(bob), bytes32(0));
+        check(alice, aliceCommitment);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--network", "tempo", "--mc", "TempoConfigurableAccountTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/TempoConfigurableAccount.t.sol:TempoConfigurableAccountTest
+[PASS] test_upgrade_in_set_up() ([GAS])
+[PASS] test_upgrade_in_test() ([GAS])
+[PASS] test_upgrade_reverts_to_snapshot() ([GAS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The local Tempo genesis has the zone contracts of the suite's hardfork, and the test contract
+// owns the ZoneFactory.
+#[forgetest_init]
+fn test_tempo_zone_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test(
+        "TempoZone.t.sol",
+        r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface IZoneFactory {
+    struct CreateZoneParams {
+        address initialToken;
+        bool accessMode;
+        bool gatewayMode;
+        address[] allowedAccounts;
+        address[] zoneGateways;
+        address admin;
+        address[] sequencers;
+        uint8 threshold;
+        string rpcUrl;
+    }
+
+    function createZone(CreateZoneParams calldata params) external returns (uint32 zoneId, address portal);
+}
+
+interface IZonePortal {
+    function zoneId() external view returns (uint32);
+    function paused() external view returns (bool);
+    function isTokenEnabled(address token) external view returns (bool);
+    function depositCount() external view returns (uint64);
+}
+
+interface ITIP20 {
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+abstract contract TempoZoneBase is Test {
+    IZoneFactory constant FACTORY = IZoneFactory(0x5aF2000000000000000000000000000000000000);
+    address constant PORTAL_IMPL = 0x5AD1000000000000000000000000000000000000;
+    ITIP20 constant PATH_USD = ITIP20(0x20C0000000000000000000000000000000000000);
+}
+
+/// forge-config: default.hardfork = "tempo:T15"
+contract TempoZoneTest is TempoZoneBase {
+    function test_create_zone_and_deposit() public {
+        IZoneFactory.CreateZoneParams memory params;
+        params.initialToken = address(PATH_USD);
+        params.admin = address(this);
+        params.sequencers = new address[](1);
+        params.sequencers[0] = address(this);
+        params.threshold = 1;
+        (uint32 zoneId, address portal) = FACTORY.createZone(params);
+
+        assertEq(zoneId, 1);
+        assertEq(IZonePortal(portal).zoneId(), zoneId);
+        assertFalse(IZonePortal(portal).paused());
+        assertTrue(IZonePortal(portal).isTokenEnabled(address(PATH_USD)));
+
+        // A TIP-1094 deposit address of zone 1.
+        PATH_USD.transfer(0x00000001fCFCFCfcFCFcFcfCfC01000000000000, 1e6);
+        assertEq(IZonePortal(portal).depositCount(), 1);
+        assertEq(PATH_USD.balanceOf(portal), 1e6);
+    }
+}
+
+/// forge-config: default.hardfork = "tempo:T9"
+contract TempoBeforeZonesTest is TempoZoneBase {
+    function test_no_zone_contracts() public view {
+        assertEq(address(FACTORY).code.length, 0);
+        assertEq(PORTAL_IMPL.code.length, 0);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "-j1", "--network", "tempo", "--mc", "TempoZoneTest|TempoBeforeZonesTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/TempoZone.t.sol:TempoBeforeZonesTest
+[PASS] test_no_zone_contracts() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/TempoZone.t.sol:TempoZoneTest
+[PASS] test_create_zone_and_deposit() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A fork that runs at a later hardfork than its chain has the zone contracts of that hardfork, as
+// if its next block activated it, and keeps the chain's zones and factory owner.
+#[forgetest_init]
+async fn test_tempo_fork_zone_contracts(prj: _, cmd: _) {
+    let (_api, origin) = anvil::spawn(
+        anvil::NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into())),
+    )
+    .await;
+    let (_api, before_zones) =
+        anvil::spawn(anvil::NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T9.into())))
+            .await;
+    let owner = origin.dev_accounts().next().unwrap();
+    let factory = IZoneFactory::new(ZONE_FACTORY_ADDRESS, origin.http_provider());
+    let receipt = factory
+        .createZone(IZoneFactory::CreateZoneParams {
+            initialToken: PATH_USD_ADDRESS,
+            accessMode: false,
+            gatewayMode: false,
+            allowedAccounts: vec![],
+            zoneGateways: vec![],
+            admin: owner,
+            sequencers: vec![owner],
+            threshold: 1,
+            rpcUrl: String::new(),
+        })
+        .from(owner)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+    let zone = factory.zones(1).call().await.unwrap().portal;
+    let [t14_portal, t15_portal] = [t14_zone_factory_state(owner), t15_zone_factory_state(owner)]
+        .map(|[_factory, portal, ..]| keccak256(portal.code));
+
+    let origin = origin.http_endpoint();
+    let source = r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface IZoneFactory {
+    function owner() external view returns (address);
+    function nextZoneId() external view returns (uint32);
+}
+
+interface IZonePortal {
+    function zoneId() external view returns (uint32);
+    // Added by the T15 portal.
+    function isIdentityEnforced() external view returns (bool);
+}
+
+abstract contract TempoZoneForkBase is Test {
+    IZoneFactory constant FACTORY = IZoneFactory(0x5aF2000000000000000000000000000000000000);
+    address constant PORTAL_IMPL = 0x5AD1000000000000000000000000000000000000;
+    bytes32 constant T14_PORTAL = T14_PORTAL_HASH;
+    bytes32 constant T15_PORTAL = T15_PORTAL_HASH;
+    IZonePortal constant ZONE = IZonePortal(ZONE_ADDRESS);
+
+    function assertFork(bytes32 portal, uint32 nextZoneId) internal view {
+        assertEq(PORTAL_IMPL.codehash, portal);
+        assertEq(FACTORY.owner(), OWNER_ADDRESS);
+        assertEq(FACTORY.nextZoneId(), nextZoneId);
+    }
+}
+
+contract TempoZoneActiveForkTest is TempoZoneForkBase {
+    function setUp() public view {
+        assertFork(T14_PORTAL, 2);
+    }
+
+    function test_active_hardfork() public {
+        assertFork(T14_PORTAL, 2);
+        assertEq(ZONE.zoneId(), 1);
+        vm.expectRevert();
+        ZONE.isIdentityEnforced();
+    }
+
+    /// forge-config: default.hardfork = "tempo:T15"
+    function test_later_function_hardfork() public view {
+        assertFork(T15_PORTAL, 2);
+        assertEq(ZONE.zoneId(), 1);
+        assertFalse(ZONE.isIdentityEnforced());
+    }
+}
+
+contract TempoZoneLaterForkTest is TempoZoneForkBase {
+    function test_active_fork() public view {
+        assertFork(T15_PORTAL, 2);
+        assertEq(ZONE.zoneId(), 1);
+        assertFalse(ZONE.isIdentityEnforced());
+    }
+
+    function test_cheatcode_forks() public {
+        vm.selectFork(vm.createFork("ORIGIN_URL"));
+        assertFork(T15_PORTAL, 2);
+        assertFalse(ZONE.isIdentityEnforced());
+
+        vm.rollFork(uint256(0));
+        assertFork(T15_PORTAL, 1);
+
+        vm.createSelectFork("ORIGIN_URL", 1);
+        assertFork(T15_PORTAL, 2);
+    }
+
+    function test_cheatcode_transaction_forks() public {
+        vm.createSelectFork("ORIGIN_URL", CREATE_ZONE_TX);
+        assertFork(T15_PORTAL, 1);
+        vm.transact(CREATE_ZONE_TX);
+        assertFork(T15_PORTAL, 2);
+        assertFalse(ZONE.isIdentityEnforced());
+
+        // The first use of this fork is a transaction that runs while it is inactive.
+        uint256 inactive = vm.createFork("ORIGIN_URL", CREATE_ZONE_TX);
+        vm.transact(inactive, CREATE_ZONE_TX);
+        vm.selectFork(inactive);
+        assertFork(T15_PORTAL, 2);
+        assertFalse(ZONE.isIdentityEnforced());
+
+        vm.selectFork(vm.createFork("ORIGIN_URL"));
+        vm.rollFork(CREATE_ZONE_TX);
+        assertFork(T15_PORTAL, 1);
+    }
+
+    function test_fork_from_before_zones() public {
+        vm.createSelectFork("BEFORE_ZONES_URL");
+        assertEq(PORTAL_IMPL.codehash, T15_PORTAL);
+        assertEq(FACTORY.owner(), INITIAL_OWNER_ADDRESS);
+        assertEq(FACTORY.nextZoneId(), 1);
+    }
+}
+   "#;
+    let source = [
+        ("T14_PORTAL_HASH", t14_portal.to_string()),
+        ("T15_PORTAL_HASH", t15_portal.to_string()),
+        ("ZONE_ADDRESS", zone.to_string()),
+        ("INITIAL_OWNER_ADDRESS", INITIAL_FACTORY_OWNER.to_string()),
+        ("OWNER_ADDRESS", owner.to_string()),
+        ("CREATE_ZONE_TX", format!("bytes32({})", receipt.transaction_hash)),
+        ("ORIGIN_URL", origin.clone()),
+        ("BEFORE_ZONES_URL", before_zones.http_endpoint()),
+    ]
+    .into_iter()
+    .fold(source.to_string(), |source, (name, value)| source.replace(name, &value));
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test("TempoZoneFork.t.sol", &source);
+
+    cmd.args(["test", "--fork-url", &origin, "--mc", "TempoZoneActiveForkTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/TempoZoneFork.t.sol:TempoZoneActiveForkTest
+[PASS] test_active_hardfork() ([GAS])
+[PASS] test_later_function_hardfork() ([GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    prj.update_config(|config| {
+        config.hardfork = Some(TempoHardfork::T15.into());
+    });
+    cmd.forge_fuse()
+        .args(["test", "--fork-url", &origin, "--mc", "TempoZoneLaterForkTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/TempoZoneFork.t.sol:TempoZoneLaterForkTest
+[PASS] test_active_fork() ([GAS])
+[PASS] test_cheatcode_forks() ([GAS])
+[PASS] test_cheatcode_transaction_forks() ([GAS])
+[PASS] test_fork_from_before_zones() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", "[profile.default]"); // Remove the template's explicit balance.
+    prj.add_test(
+        "NativeValue.t.sol",
+        r#"import {TestBase} from "forge-std/Base.sol";
+
+contract Jar is TestBase {
+    constructor() payable {}
+    function restore(uint256 id) external payable { require(vm.revertToState(id)); }
+    function destroy(address payable to) external { selfdestruct(to); }
+    function pay() external returns (bool, bytes memory) {
+        return address(0xABCD).call{value: 1}("");
+    }
+}
+
+contract NativeValueTest is TestBase {
+    function test_tempo() external {
+        vm.assertEq(address(this).balance, 0);
+        vm.assertEq(msg.sender.balance, 0);
+        (bool ok, bytes memory data) = address(0xABCD).call{value: 1}("");
+        vm.assertFalse(ok);
+        vm.assertEq(data.length, 0);
+
+        Jar jar = new Jar();
+        (ok, data) = jar.pay();
+        vm.assertFalse(ok);
+        vm.assertEq(data.length, 0);
+
+        // Manual state overrides still work and can make a nested payment succeed.
+        vm.deal(address(jar), 5);
+        (ok,) = jar.pay();
+        vm.assertTrue(ok);
+        vm.assertEq(address(jar).balance, 4);
+        vm.deal(address(jar), 1);
+    }
+
+    function deploy() external payable { new Jar{value: 1}(); }
+    function test_deal() public { vm.deal(address(this), 1); vm.assertEq(address(this).balance, 1); }
+    function test_create() public { test_deal(); this.deploy(); }
+    function test_direct() public { this.deploy{value: 1}(); }
+    function test_revert_after_expect() external { vm.expectRevert(); test_direct(); revert(); }
+
+    function payThenRevert() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+        revert("rollback");
+    }
+    function test_rollback() public {
+        test_deal();
+        vm.expectRevert("rollback");
+        this.payThenRevert();
+    }
+    function payAndRestore(Jar jar, uint256 id) external { jar.restore{value: 1}(id); }
+    function test_snapshot() external {
+        Jar jar = new Jar();
+        test_deal();
+        uint256 id = vm.snapshotState();
+        this.deploy();
+        require(vm.revertToState(id));
+        this.payAndRestore(jar, id);
+        require(address(jar).balance == 0);
+    }
+    function destroyFunded(address to) internal {
+        Jar jar = new Jar();
+        vm.deal(address(jar), 1);
+        jar.destroy(payable(to == address(0) ? address(jar) : to));
+    }
+    function test_selfdestruct() external { destroyFunded(address(0xABCD)); }
+    function test_selfdestruct_self() external { destroyFunded(address(0)); }
+    function test_sibling() external { test_create(); test_rollback(); }
+    function test_callcode() external {
+        test_deal();
+        bool ok;
+        assembly { ok := callcode(gas(), 0xabcd, 1, 0, 0, 0, 0) }
+        require(ok);
+    }
+    function test_handled() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(!ok);
+        revert();
+    }
+    function testFuzz_create(uint256) external { test_create(); }
+    function prove_payment() external { test_create(); }
+
+    /// forge-config: default.networks.network = "ethereum"
+    function test_ethereum() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.deal(address(this), 1);
+        test_direct();
+    }
+
+    function test_override() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.assertEq(msg.sender.balance, type(uint96).max);
+        vm.deal(address(this), 0);
+    }
+}
+"#,
+    );
+
+    let (_api, handle) = anvil::spawn(anvil::NodeConfig::test_tempo()).await;
+    for args in [
+        ["--network", "tempo", "--no-isolate"],
+        ["--fork-url", &handle.http_endpoint(), "--isolate"],
+    ] {
+        cmd.forge_fuse().args(["test", "--mt", "test_tempo"]).args(args).env("RUST_LOG", "error");
+        cmd.assert_success().stderr_eq(str![[r#"
+Warning: vm.deal set a native balance. Tempo has no native token, so payments from this balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.
+
+"#]]);
+
+        let strict = [
+            "test",
+            "--tempo.deny-native-value",
+            "--nmt",
+            "test_(ethereum|override)|testFuzz|prove_",
+        ];
+        cmd.forge_fuse().args(strict).args(args).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: nonzero native value is not allowed in this test] test_callcode()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_create()[..] ([GAS])
+[PASS] test_deal()[..] ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: [..])] test_direct()[..] ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: [..])] test_handled()[..] ([GAS])
+[FAIL: EvmError: Revert] test_revert_after_expect()[..] ([GAS])
+[PASS] test_rollback()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_selfdestruct()[..] ([GAS])
+[PASS] test_selfdestruct_self()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_sibling()[..] ([GAS])
+[PASS] test_snapshot()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_tempo()[..] ([GAS])
+...
+"#]]);
+    }
+
+    prj.create_file("foundry.toml", "[profile.default]\ndeny_tempo_native_value = true");
+    let fuzz = ["fuzz", "run", "--network", "tempo", "--mt", "testFuzz_create", "--runs", "1"];
+    cmd.forge_fuse().args(fuzz).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: nonzero native value is not allowed in this test; counterexample: [..]] testFuzz_create(uint256) [..]
+...
+"#]]);
+    cmd.forge_fuse().args(fuzz).arg("--tempo.deny-native-value=false").assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--symbolic", "--mt", "prove_payment"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: deny_tempo_native_value (--tempo.deny-native-value) is not supported with symbolic execution] prove_payment()[..]
+...
+"#]]);
+
+    // The Ethereum pass keeps its own default and does not warn on a nonzero deal.
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--mt", "test_ethereum"])
+        .arg("--tempo.deny-native-value")
+        .assert_success()
+        .stderr_eq(str![""]);
+    // Supplying the Ethereum default explicitly must override the Tempo default.
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--network",
+            "tempo",
+            "--mt",
+            "test_override",
+            "--initial-balance",
+            "0xffffffffffffffffffffffff",
+        ])
+        .assert_success()
+        .stderr_eq(str![""]);
+}
+
+// Inline config cannot change the native value check, so it fails instead of having no effect.
+#[forgetest_init]
+fn tempo_native_value_rejects_inline_config(prj: _, cmd: _) {
+    prj.add_test(
+        "InlineNativeValue.t.sol",
+        r#"
+contract InlineFunctionTest {
+    /// forge-config: default.deny_tempo_native_value = true
+    function test_inline() external {}
+    function test_plain() external {}
+}
+
+/// forge-config: default.deny_tempo_native_value = true
+contract InlineSuiteTest {
+    function test_suite() external {}
+}
+"#,
+    );
+
+    cmd.args(["test", "-j1", "--network", "tempo"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/InlineNativeValue.t.sol:InlineFunctionTest
+[FAIL: deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or pass --tempo.deny-native-value] test_inline() ([GAS])
+[PASS] test_plain() ([GAS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/InlineNativeValue.t.sol:InlineSuiteTest
+[FAIL: deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or pass --tempo.deny-native-value] setUp() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--tempo.deny-native-value"])
+        .assert_success();
+}
+
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it
 // still settles on the selected fork.
 #[forgetest_init]
@@ -3011,6 +3716,41 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 Ran 1 test for test/TxTotalGasCap.t.sol:TxTotalGasCapTest
 [FAIL: EVM error; transaction validation error: transaction [GAS_LIMIT] is greater than the cap (4294967295)] setUp() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Test transactions enforce EIP-7825's gas cap with `enable_tx_gas_limit` on a network whose
+// default spec has no cap.
+#[forgetest]
+fn test_optimism_karst_tx_gas_limit_cap(prj: _, cmd: _) {
+    prj.add_test(
+        "TxGasLimitCap.t.sol",
+        r#"
+contract TxGasLimitCapTest {
+    function test_pass() public pure {}
+}
+"#,
+    );
+
+    prj.update_config(|config| {
+        config.hardfork = Some("optimism:karst".parse().unwrap());
+        config.gas_limit = 26_000_000.into();
+    });
+    cmd.args(["test", "--mc", "TxGasLimitCapTest"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for test/TxGasLimitCap.t.sol:TxGasLimitCapTest
+[PASS] test_pass() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    prj.update_config(|config| config.enable_tx_gas_limit = true);
+    cmd.forge_fuse().args(["test", "--mc", "TxGasLimitCapTest"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/TxGasLimitCap.t.sol:TxGasLimitCapTest
+[FAIL: EVM error; transaction validation error: transaction [GAS_LIMIT] is greater than the cap (16777216)] setUp() ([GAS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);

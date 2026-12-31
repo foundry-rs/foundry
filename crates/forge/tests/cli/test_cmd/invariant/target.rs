@@ -1,4 +1,5 @@
 use super::*;
+use foundry_test_utils::util::OTHER_SOLC_VERSION;
 
 #[forgetest]
 fn filters(prj: _, cmd: _) {
@@ -171,6 +172,10 @@ contract TargetContracts is Test {
     );
 
     prj.add_test(
+        "TargetInterfacesAbi.t.sol",
+        "interface IChangeWorld { function changeWorld() external; }",
+    );
+    prj.add_test(
         "TargetInterfaces.t.sol",
         r#"
 import { DSTest as Test } from "src/test.sol";
@@ -190,7 +195,6 @@ contract Hello {
 
 interface IHello {
     function world() external view returns (bool);
-    function changeWorld() external;
 }
 
 contract HelloProxy {
@@ -230,8 +234,9 @@ contract TargetWorldInterfaces is Test {
     function targetInterfaces() public view returns (FuzzInterface[] memory) {
         FuzzInterface[] memory targets = new FuzzInterface[](1);
 
-        string[] memory artifacts = new string[](1);
+        string[] memory artifacts = new string[](2);
         artifacts[0] = "IHello";
+        artifacts[1] = "test/TargetInterfacesAbi.t.sol:IChangeWorld";
 
         targets[0] = FuzzInterface(address(proxy), artifacts);
 
@@ -368,6 +373,19 @@ contract ExcludeArtifacts is Test {
         require(excluded.world() == true, "false world");
     }
 }
+
+contract TargetExcludedArtifact is ExcludeArtifacts {
+    function targetArtifacts() public returns (string[] memory) {
+        return excludeArtifacts();
+    }
+}
+
+contract TargetReadOnlyArtifact is ExcludeArtifacts {
+    function targetArtifacts() public pure returns (string[] memory targets) {
+        targets = new string[](1);
+        targets[0] = "NoMutFunctions";
+    }
+}
 "#,
     );
 
@@ -473,6 +491,16 @@ contract TargetArtifactSelectors is Test {
 
     function setUp() public {
         hello = new Hi();
+    }
+
+    // The explicit selector must still win when Hi is both targeted and excluded.
+    function targetArtifacts() public pure returns (string[] memory targets) {
+        targets = new string[](1);
+        targets[0] = "Hi";
+    }
+
+    function excludeArtifacts() public pure returns (string[] memory) {
+        return targetArtifacts();
     }
 
     function targetArtifactSelectors() public returns (FuzzArtifactSelector[] memory) {
@@ -602,8 +630,18 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
 
-    // Test TargetInterfaces (should fail)
-    assert_invariant(cmd.forge_fuse().args(["test", "--mc", "TargetWorldInterfaces"]))
+    // The narrow filter and --rerun omit IChangeWorld even though IHello still resolves.
+    let missing = str![[r#"
+...
+[FAIL: failed to set up invariant testing environment: Target interface `test/TargetInterfacesAbi.t.sol:IChangeWorld` for 0x[..] not found in the compiled artifacts. Import the interface directly in the invariant test.] invariantTrueWorld() (runs: 0, calls: 0, reverts: 0)
+...
+"#]];
+    cmd.forge_fuse()
+        .args(["test", "--match-path", "test/TargetInterfaces.t.sol"])
+        .assert_failure()
+        .stdout_eq(missing.clone());
+
+    assert_invariant(cmd.forge_fuse().args(["test", "--match-path", "test/TargetInterfaces*"]))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -631,6 +669,8 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 [SEED] (use `--fuzz-seed` to reproduce)
 
 "#]]);
+
+    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stdout_eq(missing);
 
     // Test TargetSelectors
     assert_invariant(cmd.forge_fuse().args(["test", "--mc", "TargetSelectors"]))
@@ -693,6 +733,15 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
+
+    // Filtering out the only targeted artifact must not cause Forge to fuzz Hello.
+    for name in ["TargetExcludedArtifact", "TargetReadOnlyArtifact"] {
+        cmd.forge_fuse().args(["test", "--mc", name]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: failed to set up invariant testing environment: No contracts to fuzz.] invariantShouldPass() (runs: 0, calls: 0, reverts: 0)
+...
+"#]]);
+    }
 
     // Test TargetArtifactSelectors2 (should fail)
     assert_invariant(cmd.forge_fuse().args(["test", "--mc", "TargetArtifactSelectors2"]))
@@ -842,26 +891,185 @@ contract DynamicTargetContract is Test {
     Handler handler;
 
     function setUp() public {
-        Target target = new Target();
-        bytes memory targetCode = address(target).code;
-        vm.etch(address(0x6B175474E89094C44Da98b954EedeAC495271d0F), targetCode);
+        // Deployed here, `Target` would be a target without the call of the handler.
+        vm.etch(address(0x6B175474E89094C44Da98b954EedeAC495271d0F), type(Target).runtimeCode);
 
         handler = new Handler();
     }
 
+    function excludeContracts() public view returns (address[] memory addrs) {
+        if (vm.envOr("EXCLUDE_TARGET", false)) {
+            addrs = new address[](1);
+            addrs[0] = address(0x6B175474E89094C44Da98b954EedeAC495271d0F);
+        }
+    }
+
     function invariant_dynamic_targets() public {}
+}
+
+contract ExcludedTargetContract is Test {
+    Vm constant vm = Vm(HEVM_ADDRESS);
+    Handler handler;
+
+    function setUp() public {
+        vm.etch(address(0x6B175474E89094C44Da98b954EedeAC495271d0F), type(Target).runtimeCode);
+
+        handler = new Handler();
+    }
+
+    function excludeContracts() public pure returns (address[] memory) {
+        address[] memory addrs = new address[](1);
+        addrs[0] = address(0x6B175474E89094C44Da98b954EedeAC495271d0F);
+        return addrs;
+    }
+
+    function invariant_excluded_target() public {}
 }
 "#,
     );
 
     assert_invariant(cmd.args(["test", "-j1"])).failure().stdout_eq(str![[r#"
 ...
-[PASS] invariant_explicit_target() ([RUNS])
-...
 [FAIL: wrong target selector called]
 	[SEQUENCE]
  invariant_dynamic_targets() ([RUNS])
 ...
+[PASS] invariant_excluded_target() ([RUNS])
+...
+[PASS] invariant_explicit_target() ([RUNS])
+...
 
 "#]]);
+
+    // The persisted failure calls `Target`. It is not replayed when the contract is excluded.
+    cmd.forge_fuse().args(["test", "--mt", "invariant_dynamic_targets"]);
+    cmd.env("EXCLUDE_TARGET", "true");
+    cmd.assert_with(&[
+        ("[RUNS]", r"runs: \d+, calls: \d+, reverts: \d+"),
+        (
+            "[FAILURE_PATH]",
+            r#""[^"]*/cache/invariant/failures/DynamicTargetContract/invariants/invariant_dynamic_targets""#,
+        ),
+    ])
+    .success()
+    .stderr_eq(str![[r#"
+Warning: Failure from [FAILURE_PATH] file was ignored because invariant test settings have changed: excluded contracts changed
+
+"#]])
+    .stdout_eq(str![[r#"
+...
+[PASS] invariant_dynamic_targets() ([RUNS])
+...
+"#]]);
+}
+
+#[forgetest]
+fn target_interfaces_multi_solc(prj: _, cmd: _) {
+    // With AST output, this file also produces an artifact, but IWrite.errors isn't IWrite.
+    prj.update_config(|config| config.ast = true);
+    prj.add_source("IWrite.errors.sol", "error Oops();");
+
+    // Two pinned importers give both interfaces versioned artifact names.
+    prj.add_source(
+        "Interfaces.sol",
+        r#"
+pragma solidity ^0.8.0;
+interface IRead { function called() external view returns (bool); }
+interface IWrite { function ping() external; }
+"#,
+    );
+    prj.add_test(
+        "Other.t.sol",
+        &format!("pragma solidity ={OTHER_SOLC_VERSION}; import \"src/Interfaces.sol\";"),
+    );
+    prj.add_test(
+        "Target.t.sol",
+        r#"
+import "src/Interfaces.sol";
+
+contract Target is IRead, IWrite {
+    struct FuzzInterface { address target; string[] artifacts; }
+    bool public called;
+
+    function ping() external { called = true; }
+
+    function targetInterfaces() public view returns (FuzzInterface[] memory targets) {
+        string[] memory artifacts = new string[](2);
+        artifacts[0] = "src/Interfaces.sol:IRead";
+        artifacts[1] = "IWrite";
+        targets = new FuzzInterface[](1);
+        targets[0] = FuzzInterface(address(this), artifacts);
+    }
+
+    function invariant_notCalled() public view {
+        require(!called, "ping called");
+    }
+}
+"#,
+    );
+
+    assert_invariant(cmd.arg("test")).failure().stdout_eq(str![[r#"
+...
+[FAIL: ping called]
+	[SEQUENCE]
+ invariant_notCalled() ([RUNS])
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn replay_respects_dynamic_target_filters(prj: _, cmd: _) {
+    prj.add_test(
+        "DynamicTargets.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract Child {
+    function failCall() external { revert("unexpected child call"); }
+}
+
+contract Factory {
+    function create() external { new Child(); }
+}
+
+contract DynamicTargets is Test {
+    function setUp() public {
+        Factory factory = new Factory();
+        if (vm.envOr("TARGET_FACTORY", false)) targetContract(address(factory));
+        if (vm.envOr("TARGET_ARTIFACT", false)) targetArtifact("Factory");
+        if (vm.envOr("EXCLUDE_CHILD", false)) excludeArtifact("Child");
+    }
+
+    /// forge-config: default.invariant.runs = 8
+    /// forge-config: default.invariant.depth = 20
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_dynamic_targets() public {}
+}
+"#,
+    );
+
+    let args = ["test", "-j1", "--fuzz-seed", "1"];
+    cmd.args(args).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: unexpected child call]
+...
+"#]]);
+
+    cmd.assert_failure().stderr_eq(str![[r#"
+Warning: Replayed invariant failure from persisted file.[..]
+...
+"#]]);
+
+    // Only the factory exists at setup. Each filter rules out the persisted call to the child.
+    for filter in ["TARGET_FACTORY", "TARGET_ARTIFACT", "EXCLUDE_CHILD"] {
+        cmd.forge_fuse().args(args).env(filter, "true");
+        cmd.assert_success().stderr_eq(str![[r#"
+Warning: Failure from [..] file was ignored because invariant test settings have changed: dynamic targets changed
+
+"#]]).stdout_eq(str![[r#"
+...
+[PASS] invariant_dynamic_targets() (runs: 8, calls: 160, reverts: 0)
+...
+"#]]);
+    }
 }

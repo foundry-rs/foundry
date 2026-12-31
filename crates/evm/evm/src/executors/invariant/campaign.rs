@@ -5,6 +5,7 @@ use super::{
 use crate::executors::{EarlyExit, EvmExecutionCancellation};
 use alloy_primitives::{Address, I256, Selector};
 use eyre::{Result, ensure};
+use foundry_evm_core::cancellation::Cancellation;
 use foundry_evm_coverage::HitMaps;
 use foundry_evm_fuzz::BasicTxDetails;
 use std::{
@@ -149,7 +150,7 @@ impl InvariantCampaignState {
     }
 
     pub fn should_stop(&self) -> bool {
-        self.cancellation.should_stop(true)
+        self.cancellation.should_stop()
     }
 
     pub fn request_terminal_stop(&self) {
@@ -811,7 +812,8 @@ mod tests {
         assert_eq!(approve_metrics, &InvariantMetrics { calls: 2, reverts: 1, discards: 1 });
 
         let coverage = result.line_coverage.unwrap();
-        assert_eq!(coverage.get(&B256::ZERO).unwrap().get(7).unwrap().get(), 6);
+        let hits = coverage.get(&B256::ZERO).unwrap().instruction_hits();
+        assert_eq!(hits.get(7).unwrap().get(), 6);
         assert_eq!(result.failed_corpus_replays, 4);
     }
 

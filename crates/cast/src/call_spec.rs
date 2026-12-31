@@ -12,6 +12,7 @@
 //! - `0x1234567890123456789012345678901234567890::0x123def` - Contract call with raw calldata
 //! - `0x1234567890123456789012345678901234567890:1ether:deposit()` - Value + function call
 
+use alloy_json_abi::Function;
 use alloy_network::Network;
 use alloy_primitives::{Address, Bytes, U256, hex};
 use alloy_provider::Provider;
@@ -113,8 +114,24 @@ impl CallSpec {
         etherscan_api_key: Option<&str>,
         etherscan_api_url: Option<&str>,
     ) -> Result<Call> {
-        let input = if let Some(data) = &self.data {
-            data.clone()
+        let (input, _) =
+            self.encode(i, chain, provider, etherscan_api_key, etherscan_api_url).await?;
+        Ok(Call { to: self.to.into(), value: self.value, input })
+    }
+
+    /// Encodes this spec's calldata, returning the called function when the spec has a signature,
+    /// so callers can decode its return data.
+    /// `i` is the 0-based index of this call; displayed as `i + 1` in error messages.
+    pub async fn encode<N: Network, P: Provider<N>>(
+        &self,
+        i: usize,
+        chain: Chain,
+        provider: &P,
+        etherscan_api_key: Option<&str>,
+        etherscan_api_url: Option<&str>,
+    ) -> Result<(Bytes, Option<Function>)> {
+        if let Some(data) = &self.data {
+            Ok((data.clone(), None))
         } else if let Some(sig) = &self.sig {
             let mut result = None;
             for args in self.legacy_args.iter().chain(std::iter::once(&self.args)) {
@@ -134,14 +151,13 @@ impl CallSpec {
                     break;
                 }
             }
-            let (encoded, _) = result
+            let (encoded, func) = result
                 .expect("argument candidates are never empty")
                 .map_err(|e| eyre!("Failed to encode call {}: {e}", i + 1))?;
-            Bytes::from(encoded)
+            Ok((Bytes::from(encoded), func))
         } else {
-            Bytes::new()
-        };
-        Ok(Call { to: self.to.into(), value: self.value, input })
+            Ok((Bytes::new(), None))
+        }
     }
 }
 

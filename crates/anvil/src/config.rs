@@ -12,6 +12,7 @@ use crate::{
             },
             genesis::GenesisConfig,
             mem::fork_db::ForkedDatabase,
+            tempo::TempoFunding,
             tempo_consensus::TempoConsensus,
             time::{ClockSource, SystemClock},
         },
@@ -46,8 +47,7 @@ use foundry_common::{
 };
 use foundry_config::Config;
 use foundry_evm_core::{
-    backend::account_fetch_policy_for_source, constants::DEFAULT_CREATE2_DEPLOYER,
-    utils::get_blob_params_by_hardfork,
+    backend::account_fetch_policy_for_source, utils::get_blob_params_by_hardfork,
 };
 use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant, arbitrum};
@@ -64,6 +64,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tempo_contracts::precompiles::DECIMALS as TIP20_DECIMALS;
 use tempo_hardfork::{
     TempoHardfork,
     constants::gas::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
@@ -236,6 +237,8 @@ pub struct NodeConfig {
     pub chain_id: Option<u64>,
     /// Default gas limit for all txs
     pub gas_limit: Option<u64>,
+    /// Reject transactions from senders with deployed code under EIP-3607.
+    pub enable_eip3607: bool,
     /// If set to `true`, disables the block gas limit
     pub disable_block_gas_limit: bool,
     /// If set to `true`, enables the tx gas limit as imposed by Osaka (EIP-7825). From Amsterdam,
@@ -294,6 +297,8 @@ pub struct NodeConfig {
     pub no_fork_node_info: bool,
     /// Disables opportunistic BAL post-state prefill of the remote fork cache.
     pub no_bal: bool,
+    /// Prefetches the state of calls and transactions with an upstream `eth_createAccessList`.
+    pub fork_prefetch: bool,
     /// Address fork state reads by block number instead of by block hash.
     pub fork_state_by_number: bool,
     /// Chain ID discovered from the active fork source.
@@ -390,7 +395,7 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    fn as_string(&self, fork: Option<&ClientFork>) -> String {
+    fn as_string(&self, fork: Option<&ClientFork>, tempo: Option<&TempoFunding>) -> String {
         let mut s: String = String::new();
         let _ = write!(s, "\n{}", BANNER.green());
         let _ = write!(s, "\n    {VERSION_MESSAGE}");
@@ -404,9 +409,13 @@ Available Accounts
 ==================
 "#
         );
-        let balance = alloy_primitives::utils::format_ether(self.genesis_balance);
-        for (idx, wallet) in self.genesis_accounts.iter().enumerate() {
-            write!(s, "\n({idx}) {} ({balance} ETH)", wallet.address()).unwrap();
+        if self.networks.is_tempo() {
+            write_tempo_accounts(&mut s, &self.genesis_accounts, tempo);
+        } else {
+            let balance = alloy_primitives::utils::format_ether(self.genesis_balance);
+            for (idx, wallet) in self.genesis_accounts.iter().enumerate() {
+                write!(s, "\n({idx}) {} ({balance} ETH)", wallet.address()).unwrap();
+            }
         }
 
         let _ = write!(
@@ -495,75 +504,28 @@ Chain ID
             );
         }
 
+        let mut section = |title: &str, value: String| {
+            let _ = write!(s, "\n{title}\n==================\n\n{}\n", value.green());
+        };
         if SpecId::from(self.get_hardfork()).enables(SpecId::LONDON) {
-            let _ = write!(
-                s,
-                r#"
-Base Fee
-==================
-
-{}
-"#,
-                self.get_base_fee().green()
-            );
+            section("Base Fee", self.get_base_fee().to_string());
         } else {
-            let _ = write!(
-                s,
-                r#"
-Gas Price
-==================
-
-{}
-"#,
-                self.get_gas_price().green()
-            );
+            section("Gas Price", self.get_gas_price().to_string());
         }
-
-        let _ = write!(
-            s,
-            r#"
-Gas Limit
-==================
-
-{}
-"#,
-            {
-                if self.disable_block_gas_limit {
-                    "Disabled".to_string()
+        let gas_limit = if self.disable_block_gas_limit {
+            "Disabled".to_string()
+        } else {
+            self.gas_limit.map(|l| l.to_string()).unwrap_or_else(|| {
+                if self.fork_choice.is_some() {
+                    "Forked".to_string()
                 } else {
-                    self.gas_limit.map(|l| l.to_string()).unwrap_or_else(|| {
-                        if self.fork_choice.is_some() {
-                            "Forked".to_string()
-                        } else {
-                            self.gas_limit().to_string()
-                        }
-                    })
+                    self.gas_limit().to_string()
                 }
-            }
-            .green()
-        );
-
-        let _ = write!(
-            s,
-            r#"
-Genesis Timestamp
-==================
-
-{}
-"#,
-            self.get_genesis_timestamp().green()
-        );
-
-        let _ = write!(
-            s,
-            r#"
-Genesis Number
-==================
-
-{}
-"#,
-            self.get_genesis_number().green()
-        );
+            })
+        };
+        section("Gas Limit", gas_limit);
+        section("Genesis Timestamp", self.get_genesis_timestamp().to_string());
+        section("Genesis Number", self.get_genesis_number().to_string());
 
         s
     }
@@ -586,12 +548,9 @@ Genesis Number
             wallet_description.insert("mnemonic".to_string(), phrase);
         };
 
-        let gas_limit = match self.gas_limit {
-            // if we have a disabled flag we should max out the limit
-            Some(_) | None if self.disable_block_gas_limit => Some(u64::MAX.to_string()),
-            Some(limit) => Some(limit.to_string()),
-            _ => None,
-        };
+        // If we have a disabled flag we should max out the limit.
+        let gas_limit = if self.disable_block_gas_limit { Some(u64::MAX) } else { self.gas_limit }
+            .map(|limit| limit.to_string());
 
         if let Some(fork) = fork {
             json!({
@@ -672,6 +631,7 @@ impl Default for NodeConfig {
         Self {
             chain_id: None,
             gas_limit: None,
+            enable_eip3607: false,
             disable_block_gas_limit: false,
             enable_tx_gas_limit: false,
             gas_price: None,
@@ -714,6 +674,7 @@ impl Default for NodeConfig {
             fork_chain_id: None,
             no_fork_node_info: false,
             no_bal: false,
+            fork_prefetch: false,
             fork_state_by_number: false,
             fork_source_chain_id: None,
             fork_execution_chain_id: None,
@@ -983,18 +944,22 @@ impl NodeConfig {
     }
 
     pub(crate) fn update_wallet_chain_id(&mut self, chain_id: u64) {
-        self.genesis_accounts.iter_mut().for_each(|wallet| {
+        for wallet in self.genesis_accounts.iter_mut().chain(&mut self.signer_accounts) {
             *wallet = wallet.clone().with_chain_id(Some(chain_id));
-        });
-        self.signer_accounts.iter_mut().for_each(|wallet| {
-            *wallet = wallet.clone().with_chain_id(Some(chain_id));
-        })
+        }
     }
 
     /// Sets the gas limit
     #[must_use]
     pub const fn with_gas_limit(mut self, gas_limit: Option<u64>) -> Self {
         self.gas_limit = gas_limit;
+        self
+    }
+
+    /// Enables EIP-3607 sender validation. Explicit impersonation disables it node-wide.
+    #[must_use]
+    pub const fn with_eip3607(mut self, enabled: bool) -> Self {
+        self.enable_eip3607 = enabled;
         self
     }
 
@@ -1235,16 +1200,11 @@ impl NodeConfig {
 
     /// Sets the `eth_rpc_url` to use when forking (single endpoint convenience).
     #[must_use]
-    pub fn with_eth_rpc_url<U: Into<String>>(mut self, eth_rpc_url: Option<U>) -> Self {
-        if let Some(url) = eth_rpc_url {
-            let fork_urls = vec![url.into()];
-            if self.fork_urls != fork_urls {
-                self.fork_endpoint_is_anvil = false;
-            }
-            self.trusted_fork_urls = fork_urls.clone();
-            self.fork_urls = fork_urls;
+    pub fn with_eth_rpc_url<U: Into<String>>(self, eth_rpc_url: Option<U>) -> Self {
+        match eth_rpc_url {
+            Some(url) => self.with_fork_urls(vec![url.into()]),
+            None => self,
         }
-        self
     }
 
     /// Sets the fork URLs for load-balanced multi-endpoint forking.
@@ -1291,6 +1251,14 @@ impl NodeConfig {
     #[must_use]
     pub const fn with_no_bal(mut self, no_bal: bool) -> Self {
         self.no_bal = no_bal;
+        self
+    }
+
+    /// Sets whether calls and transactions prefetch their fork state with an upstream
+    /// `eth_createAccessList`.
+    #[must_use]
+    pub const fn with_fork_prefetch(mut self, fork_prefetch: bool) -> Self {
+        self.fork_prefetch = fork_prefetch;
         self
     }
 
@@ -1414,13 +1382,22 @@ impl NodeConfig {
 
     /// Prints the config info
     pub fn print(&self, fork: Option<&ClientFork>) -> Result<()> {
+        self.print_with_tempo(fork, None)
+    }
+
+    /// Prints the config info, with what Tempo initialization funded, if known.
+    pub(crate) fn print_with_tempo(
+        &self,
+        fork: Option<&ClientFork>,
+        tempo: Option<&TempoFunding>,
+    ) -> Result<()> {
         if let Some(path) = &self.config_out {
             let value = self.as_json(fork);
             foundry_common::fs::write_sensitive_json_file(path, &value)
                 .wrap_err("failed writing JSON")?;
         }
         if !self.silent {
-            sh_println!("{}", self.as_string(fork))?;
+            sh_println!("{}", self.as_string(fork, tempo))?;
             if self.networks.is_celo() {
                 foundry_common::sh_warn!(
                     "CIP-64 uses native fee accounting; feeCurrency is preserved but token fees are not charged"
@@ -1486,11 +1463,8 @@ impl NodeConfig {
 
     /// Enable Tempo network features.
     #[must_use]
-    pub fn with_tempo(mut self) -> Self {
-        self.networks = NetworkConfigs::with_tempo();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_tempo(self) -> Self {
+        self.with_networks(NetworkConfigs::with_tempo())
     }
 
     /// Sets the account used to sponsor Tempo fee-payer requests.
@@ -1547,21 +1521,15 @@ impl NodeConfig {
     /// Enable Monad network features.
     #[cfg(feature = "monad")]
     #[must_use]
-    pub fn with_monad(mut self) -> Self {
-        self.networks = NetworkConfigs::with_monad();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_monad(self) -> Self {
+        self.with_networks(NetworkConfigs::with_monad())
     }
 
     /// Enable Base network features.
     #[cfg(feature = "base")]
     #[must_use]
-    pub fn with_base(mut self) -> Self {
-        self.networks = NetworkConfigs::with_base();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_base(self) -> Self {
+        self.with_networks(NetworkConfigs::with_base())
     }
 
     /// Sets the Base activation-registry administrator override.
@@ -1575,11 +1543,8 @@ impl NodeConfig {
     /// Enable Optimism network features.
     #[cfg(feature = "optimism")]
     #[must_use]
-    pub fn with_optimism(mut self) -> Self {
-        self.networks = NetworkConfigs::with_optimism();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_optimism(self) -> Self {
+        self.with_networks(NetworkConfigs::with_optimism())
     }
 
     /// Makes the node silent to not emit anything on stdout
@@ -1643,7 +1608,7 @@ impl NodeConfig {
         // EIP-3607 rejects transactions from senders with deployed code.
         // If EIP-3607 is enabled it can cause issues during fuzz/invariant tests if the
         // caller is a contract. So we disable the check by default.
-        cfg.disable_eip3607 = true;
+        cfg.disable_eip3607 = !self.enable_eip3607;
         cfg.disable_block_gas_limit = self.disable_block_gas_limit;
 
         if let Some(value) = self.memory_limit {
@@ -1686,7 +1651,15 @@ impl NodeConfig {
 
         let (db, fork, fork_transaction_replay) =
             if let Some(eth_rpc_url) = self.fork_urls.first().cloned() {
-                self.setup_fork_db_with_replay(eth_rpc_url, &mut evm_env, &fees).await?
+                let (db, config, replay) = self
+                    .setup_fork_db_config_with_replay(eth_rpc_url, &mut evm_env, &fees, None)
+                    .await?;
+                if !self.no_bal && !self.no_fork_node_info {
+                    config.prefill_cache(db.inner()).await;
+                }
+                let db: Arc<TokioRwLock<Box<dyn Db>>> = Arc::new(TokioRwLock::new(Box::new(db)));
+                let fork = ClientFork::new(config, Arc::clone(&db));
+                (db, Some(fork), replay)
             } else {
                 let track_history = self.prune_history.is_state_history_supported();
                 let db: Arc<TokioRwLock<Box<dyn Db>>> =
@@ -1767,15 +1740,6 @@ impl NodeConfig {
         )
         .await?;
 
-        // Writes the default create2 deployer to the backend,
-        // if the option is not disabled and we are not forking.
-        if !self.disable_default_create2_deployer && self.fork_urls.is_empty() {
-            backend
-                .set_create2_deployer(DEFAULT_CREATE2_DEPLOYER)
-                .await
-                .wrap_err("failed to create default create2 deployer")?;
-        }
-
         if let Some(fork) = backend.get_fork() {
             let config = fork.config.read().clone();
             if !self
@@ -1793,41 +1757,7 @@ impl NodeConfig {
         Ok((backend, fork_transaction_replay))
     }
 
-    /// Configures everything related to forking based on the passed `eth_rpc_url`:
-    ///  - returning a tuple of a [ForkedDatabase] wrapped in an [Arc] [RwLock](TokioRwLock) and
-    ///    [ClientFork] wrapped in an [Option] which can be used in a [Backend](mem::Backend) to
-    ///    fork from.
-    ///  - modifying some parameters of the passed `env`
-    ///  - mutating some members of `self`
-    pub async fn setup_fork_db(
-        &mut self,
-        eth_rpc_url: String,
-        evm_env: &mut EvmEnv,
-        fees: &FeeManager,
-    ) -> Result<(Arc<TokioRwLock<Box<dyn Db>>>, Option<ClientFork>)> {
-        let (db, fork, replay) = self.setup_fork_db_with_replay(eth_rpc_url, evm_env, fees).await?;
-        eyre::ensure!(replay.is_none(), "transaction-hash fork replay requires full node startup");
-        Ok((db, fork))
-    }
-
-    async fn setup_fork_db_with_replay(
-        &mut self,
-        eth_rpc_url: String,
-        evm_env: &mut EvmEnv,
-        fees: &FeeManager,
-    ) -> Result<(Arc<TokioRwLock<Box<dyn Db>>>, Option<ClientFork>, Option<ForkTransactionReplay>)>
-    {
-        let (db, config, replay) =
-            self.setup_fork_db_config_with_replay(eth_rpc_url, evm_env, fees, None).await?;
-        if !self.no_bal && !self.no_fork_node_info {
-            config.prefill_cache(db.inner()).await;
-        }
-        let db: Arc<TokioRwLock<Box<dyn Db>>> = Arc::new(TokioRwLock::new(Box::new(db)));
-        let fork = ClientFork::new(config, Arc::clone(&db));
-        Ok((db, Some(fork), replay))
-    }
-
-    fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
+    pub(crate) fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
         self.fork_provider_builder(eth_rpc_url)
             .build()
             .wrap_err("failed to establish provider to fork url")
@@ -1871,7 +1801,7 @@ impl NodeConfig {
 
     /// Identifies the source of a fork cache by its URLs and the credentials sent to them, so
     /// caches filled with different credentials are not shared.
-    fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
+    pub(crate) fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
         let trusted = self.is_trusted_fork_url(eth_rpc_url);
         let headers = if trusted { self.fork_headers.as_slice() } else { &[] };
         let mut encoded = Vec::new();
@@ -2118,15 +2048,21 @@ impl NodeConfig {
                     None,
                 )
             };
-            let block = provider
-                .get_block(BlockId::number(block_number))
-                .await
-                .wrap_err("failed to get fork block")?;
-            let gas_price = if let Some(gas_price) = fork_overrides.gas_price {
-                gas_price
-            } else {
-                provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE)
-            };
+            // The gas price falls back to a default, so only a block error stops the pair early.
+            let (block, gas_price) = tokio::try_join!(
+                async {
+                    provider
+                        .get_block(BlockId::number(block_number))
+                        .await
+                        .wrap_err("failed to get fork block")
+                },
+                async {
+                    Ok(match fork_overrides.gas_price {
+                        Some(gas_price) => gas_price,
+                        None => provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE),
+                    })
+                },
+            )?;
             let tempo_epoch_length = self.fork_tempo_epoch_length(provider, before).await?;
             let after =
                 self.resolved_fork_endpoint_identity(provider, &mut node_info_probe).await?;
@@ -2218,26 +2154,6 @@ impl NodeConfig {
         endpoint_identity: ForkEndpointIdentity,
     ) -> bool {
         endpoint_identity.is_authoritative() || self.fork_urls.len() > 1
-    }
-
-    /// Configures everything related to forking based on the passed `eth_rpc_url`:
-    ///  - returning a tuple of a [ForkedDatabase] and [ClientForkConfig] which can be used to build
-    ///    a [ClientFork] to fork from.
-    ///  - modifying some parameters of the passed `env`
-    ///  - mutating some members of `self`
-    pub async fn setup_fork_db_config(
-        &mut self,
-        eth_rpc_url: String,
-        evm_env: &mut EvmEnv,
-        fees: &FeeManager,
-    ) -> Result<(ForkedDatabase<AnyNetwork>, ClientForkConfig)> {
-        let (db, config, replay) =
-            self.setup_fork_db_config_with_replay(eth_rpc_url, evm_env, fees, None).await?;
-        eyre::ensure!(replay.is_none(), "transaction-hash fork replay requires full node startup");
-        if !self.no_bal && !self.no_fork_node_info {
-            config.prefill_cache(db.inner()).await;
-        }
-        Ok((db, config))
     }
 
     /// Configures a replacement fork while preserving the already-instantiated execution profile.
@@ -2642,7 +2558,8 @@ latest block number: {latest_block}"
             backend,
             block_chain_db,
             self.prune_history.is_state_history_supported(),
-        );
+        )
+        .with_call_prefetch(self.fork_prefetch);
 
         // need to insert the forked block's hash
         db.insert_block_hash(U256::from(config.block_number), config.block_hash);
@@ -2658,15 +2575,12 @@ latest block number: {latest_block}"
         block: &B,
         gas_limit: Option<u64>,
     ) -> u64 {
-        if !self.disable_block_gas_limit {
-            if let Some(gas_limit) = gas_limit {
-                return gas_limit;
-            } else if block.header().gas_limit() > 0 {
-                return block.header().gas_limit();
-            }
+        if self.disable_block_gas_limit {
+            return u64::MAX;
         }
-
-        u64::MAX
+        gas_limit
+            .or_else(|| Some(block.header().gas_limit()).filter(|&limit| limit > 0))
+            .unwrap_or(u64::MAX)
     }
 
     /// Restores user-provided gas settings after leaving fork mode.
@@ -2758,6 +2672,8 @@ async fn derive_block_and_replay(
             let replay = validate_fork_transaction_replay(
                 *transaction_hash,
                 &transaction,
+                transaction_block_hash,
+                transaction_block_number,
                 transaction_block,
             )?;
             Ok((transaction_block_number.saturating_sub(1), Some(replay)))
@@ -2768,16 +2684,12 @@ async fn derive_block_and_replay(
 fn validate_fork_transaction_replay(
     transaction_hash: TxHash,
     transaction: &alloy_network::AnyRpcTransaction,
+    transaction_block_hash: B256,
+    transaction_block_number: BlockNumber,
     source_block: AnyRpcBlock,
 ) -> eyre::Result<ForkTransactionReplay> {
     let source_hash = source_block.header.hash;
     let source_number = source_block.header.number;
-    let transaction_block_hash = transaction.block_hash().ok_or_else(|| {
-        eyre::eyre!("fork transaction {transaction_hash} is not mined (no block hash)")
-    })?;
-    let transaction_block_number = transaction.block_number().ok_or_else(|| {
-        eyre::eyre!("fork transaction {transaction_hash} is not mined (no block number)")
-    })?;
 
     eyre::ensure!(
         source_hash == transaction_block_hash,
@@ -2873,14 +2785,7 @@ pub struct PruneStateHistoryConfig {
 impl PruneStateHistoryConfig {
     /// Returns `true` if writing state history is supported
     pub const fn is_state_history_supported(&self) -> bool {
-        if !self.enabled {
-            return true;
-        }
-
-        match self.max_memory_history {
-            Some(limit) => limit > 0,
-            None => false,
-        }
+        !self.enabled || matches!(self.max_memory_history, Some(limit) if limit > 0)
     }
 
     /// Returns true if this setting was enabled.
@@ -2951,20 +2856,26 @@ impl AccountGenerator {
 
 impl AccountGenerator {
     pub fn generate(&self) -> eyre::Result<Vec<PrivateKeySigner>> {
-        let builder = MnemonicBuilder::<English>::default().phrase(self.phrase.as_str());
+        let path = foundry_common::wallet::derive_key_path_checked(self.get_derivation_path(), 0)
+            .map_err(|e| eyre::eyre!(e))?;
+        if self.amount == 0 {
+            return Ok(Vec::new());
+        }
 
-        // use the derivation path
-        let derivation_path = self.get_derivation_path();
-        foundry_common::wallet::validate_bip32_path(derivation_path).map_err(|e| eyre::eyre!(e))?;
+        // Alloy drops the final index to derive the shared parent.
+        let parent = MnemonicBuilder::<English>::default()
+            .phrase(self.phrase.as_str())
+            .derivation_path(path)?
+            .build_parent_key()?;
 
+        let limit = foundry_common::wallet::BIP32_HARDEN;
+        eyre::ensure!(
+            self.amount <= limit as usize,
+            "BIP32 index {limit} already sets harden bit (must be < {limit})"
+        );
         let mut wallets = Vec::with_capacity(self.amount);
-        for idx in 0..self.amount {
-            let idx = u32::try_from(idx).map_err(|_| eyre::eyre!("account index overflows u32"))?;
-            let full_path = foundry_common::wallet::derive_key_path_checked(derivation_path, idx)
-                .map_err(|e| eyre::eyre!(e))?;
-            let builder = builder.clone().derivation_path(full_path)?;
-            let wallet = builder.build()?.with_chain_id(Some(self.chain_id));
-            wallets.push(wallet)
+        for wallet in parent.into_iter().take(self.amount) {
+            wallets.push(wallet?.with_chain_id(Some(self.chain_id)));
         }
         Ok(wallets)
     }
@@ -3004,10 +2915,64 @@ async fn find_latest_fork_block<P: Provider<AnyNetwork>>(
     Ok(num)
 }
 
+/// Writes the Tempo dev accounts with what initialization funded: each stored fee token
+/// preference and the TIP-20 amounts minted. Facts initialization did not record are omitted.
+fn write_tempo_accounts(
+    s: &mut String,
+    accounts: &[PrivateKeySigner],
+    funding: Option<&TempoFunding>,
+) {
+    let records = funding.map(|funding| funding.accounts.as_slice()).unwrap_or_default();
+    let label = |token: &Address| {
+        funding
+            .and_then(|funding| funding.symbols.iter().find(|(address, _)| address == token))
+            .map_or_else(|| token.to_string(), |(address, symbol)| format!("{symbol} ({address})"))
+    };
+    for (idx, wallet) in accounts.iter().enumerate() {
+        let _ = write!(s, "\n({idx}) {}", wallet.address());
+        if let Some((Some(token), _)) = records.get(idx) {
+            let _ = write!(s, " (fee token preference: {})", label(token));
+        }
+    }
+
+    let minted = |minted: &[(Address, U256)]| {
+        minted
+            .iter()
+            .map(|(token, amount)| {
+                let amount = alloy_primitives::utils::format_units(*amount, TIP20_DECIMALS)
+                    .unwrap_or_else(|_| amount.to_string());
+                format!("{amount} {}", label(token))
+            })
+            .collect::<Vec<_>>()
+    };
+    if records.iter().all(|(_, tokens)| tokens.is_empty()) {
+        return;
+    }
+    let _ = write!(s, "\n\nTIP-20 Minted At Startup\n==================\n");
+    if let Some((_, first)) = records.first()
+        && records.len() == accounts.len()
+        && records.iter().all(|(_, tokens)| tokens == first)
+    {
+        let _ = write!(s, "\nEach account:");
+        for line in minted(first) {
+            let _ = write!(s, "\n  {line}");
+        }
+    } else {
+        for (idx, (_, tokens)) in records.iter().enumerate() {
+            if !tokens.is_empty() {
+                let _ = write!(s, "\n({idx}) {}", minted(tokens).join(", "));
+            }
+        }
+    }
+    let _ = write!(s, "\n\nFund other accounts with `tempo_fundAddress` or `anvil_dealTIP20`.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use foundry_evm_hardforks::latest_active_tempo_hardfork;
+    use foundry_test_utils::{assert_data_eq, str};
+    use tempo_precompiles::{tip_fee_manager::TipFeeManager, tip20::TIP20Token};
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -3062,7 +3027,7 @@ mod tests {
 
         let fork = api.backend.get_fork().unwrap();
         let node_info = api.anvil_node_info().await.unwrap();
-        let output = config.as_string(Some(&fork));
+        let output = config.as_string(Some(&fork), None);
         let temp = tempfile::tempdir().unwrap();
         let config_out = temp.path().join("config.json");
         config.config_out = Some(config_out.clone());
@@ -3349,6 +3314,28 @@ mod tests {
     }
 
     #[test]
+    fn account_generator_matches_individual_derivations() {
+        let path = "m/44'/60'/1'/1";
+        let generator =
+            AccountGenerator::new(2).phrase(DEFAULT_MNEMONIC).derivation_path(path).chain_id(1u64);
+        let expected = [0, 1].map(|idx| {
+            MnemonicBuilder::<English>::default()
+                .phrase(DEFAULT_MNEMONIC)
+                .derivation_path(format!("{path}/{idx}"))
+                .unwrap()
+                .build()
+                .unwrap()
+                .with_chain_id(Some(1))
+        });
+        assert_eq!(generator.generate().unwrap(), expected);
+    }
+
+    #[test]
+    fn account_generator_skips_mnemonic_for_zero_accounts() {
+        assert!(AccountGenerator::new(0).phrase("invalid").generate().unwrap().is_empty());
+    }
+
+    #[test]
     fn account_generator_rejects_harden_bit_overflow_path() {
         let err = AccountGenerator::new(1)
             .phrase("test test test test test test test test test test test junk")
@@ -3400,5 +3387,72 @@ mod tests {
             .with_tempo_consensus_seed(Some(seed));
         assert_eq!(config.effective_tempo_epoch_length(NonZeroU64::new(3)), NonZeroU64::MIN);
         assert_eq!(config.tempo_consensus_seed(), seed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tempo_banner_reports_startup_funding_from_state() {
+        let config = NodeConfig::test_tempo();
+        let (api, _handle) = crate::spawn(config.clone()).await;
+        let funding = api.backend.tempo_startup_funding().unwrap();
+        assert_eq!(funding.accounts.len(), config.genesis_accounts.len());
+
+        // The record matches the state initialization wrote.
+        let db = api.backend.get_db().read().await;
+        for (wallet, (preference, minted)) in config.genesis_accounts.iter().zip(&funding.accounts)
+        {
+            let account = wallet.address();
+            let slot = TipFeeManager::new().user_tokens[account].slot();
+            let stored =
+                Address::from_word(db.storage_ref(TIP_FEE_MANAGER_ADDRESS, slot).unwrap().into());
+            assert_eq!(*preference, Some(stored));
+            assert!(!minted.is_empty());
+            for (token, amount) in minted {
+                let slot = TIP20Token::from_address_unchecked(*token).balances[account].slot();
+                assert_eq!(db.storage_ref(*token, slot).unwrap(), *amount);
+            }
+        }
+        drop(db);
+
+        // The banner shows the record; four accounts cover every default preference.
+        let accounts = &config.genesis_accounts[..4];
+        let funding = TempoFunding { accounts: funding.accounts[..4].to_vec(), ..funding.clone() };
+        let mut output = String::new();
+        write_tempo_accounts(&mut output, accounts, Some(&funding));
+        assert_data_eq!(
+            output,
+            str![[r#"
+
+(0) 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 (fee token preference: AlphaUSD (0x20C0000000000000000000000000000000000001))
+(1) 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 (fee token preference: BetaUSD (0x20C0000000000000000000000000000000000002))
+(2) 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC (fee token preference: ThetaUSD (0x20C0000000000000000000000000000000000003))
+(3) 0x90F79bf6EB2c4f870365E785982E1f101E93b906 (fee token preference: PathUSD (0x20C0000000000000000000000000000000000000))
+
+TIP-20 Minted At Startup
+==================
+
+Each account:
+  18446744073709.551615 PathUSD (0x20C0000000000000000000000000000000000000)
+  18446744073709.551615 AlphaUSD (0x20C0000000000000000000000000000000000001)
+  18446744073709.551615 BetaUSD (0x20C0000000000000000000000000000000000002)
+  18446744073709.551615 ThetaUSD (0x20C0000000000000000000000000000000000003)
+  18446744073709.551615 OUSD (0x20c0000000000000000000006a37DA5C996874BE)
+
+Fund other accounts with `tempo_fundAddress` or `anvil_dealTIP20`.
+"#]]
+        );
+
+        // Without a record, as after loading state, accounts are listed without funding facts.
+        let mut output = String::new();
+        write_tempo_accounts(&mut output, accounts, None);
+        assert_data_eq!(
+            output,
+            str![[r#"
+
+(0) 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+(1) 0x70997970C51812dc3A010C7d01b50e0d17dc79C8
+(2) 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
+(3) 0x90F79bf6EB2c4f870365E785982E1f101E93b906
+"#]]
+        );
     }
 }

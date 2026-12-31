@@ -49,8 +49,27 @@ contract ForkCacheTest {
     cmd.current_dir(&subdir).env("FORK_CACHE_RPC_URL", anvil.http_endpoint());
     cmd.arg("test").root_arg().assert_success().stderr_eq(str![""]);
 
-    // The cache of a block is a file named after it.
-    assert!(prj.root().join("fork-cache").join(chain_id.to_string()).join("1").is_file());
+    // The cache of a block is a folder named after it, with one file per endpoint.
+    let block_dir = prj.root().join("fork-cache").join(chain_id.to_string()).join("1");
+    let cache_files = || {
+        let mut files = std::fs::read_dir(&block_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    let first = cache_files();
+    assert_eq!(first.len(), 1);
     assert!(!subdir.join("fork-cache").exists());
     assert!(!Config::foundry_block_cache_dir(chain_id, 1).unwrap().exists());
+
+    // Another URL of the same node keeps its own file, and leaves the first one intact.
+    let cached = std::fs::read(&first[0]).unwrap();
+    let other_url = format!("{}/", anvil.http_endpoint());
+    cmd.forge_fuse().current_dir(&subdir).env("FORK_CACHE_RPC_URL", other_url);
+    cmd.arg("test").root_arg().assert_success().stderr_eq(str![""]);
+    assert_eq!(cache_files().len(), 2);
+    assert!(cache_files().contains(&first[0]));
+    assert_eq!(std::fs::read(&first[0]).unwrap(), cached);
 }

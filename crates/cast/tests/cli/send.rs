@@ -138,27 +138,7 @@ to                   0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 
 #[casttest]
 fn send_eip7702_auth_disclosure_declined(cmd: _) {
-    cmd.args([
-        "send",
-        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-        "--auth",
-        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--chain",
-        "31337",
-        "--rpc-url",
-        "http://127.0.0.1:1",
-    ])
-    .stdin("n\n")
-    .assert_success()
-    .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    assert_eip7702_auth_declined(&mut cmd, "send");
 }
 
 #[casttest]
@@ -227,13 +207,9 @@ async fn batch_send_eip7702_auth_disclosure(cmd: _) {
         .stdin("n\n")
         .assert_success()
         .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
-Building batch transaction with 1 call(s)...
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+        .stderr_eq(format!(
+            "Building batch transaction with 1 call(s)...\n{EIP7702_PROMPT}Aborted.\n"
+        ));
 
     let (_api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     cmd.cast_fuse()
@@ -813,17 +789,7 @@ async fn cast_send_with_data(prj: _, cmd: _) {
 
     prj.initialize_default_contracts();
 
-    // Deploy counter contract
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     // setNumber(111) encoded: selector 0x3fb5c1cb + uint256(111)
     let calldata = "0x3fb5c1cb000000000000000000000000000000000000000000000000000000000000006f";
@@ -843,12 +809,7 @@ async fn cast_send_with_data(prj: _, cmd: _) {
         .assert_success();
 
     // Verify via trace that setNumber(111) was called
-    let tx_hash = api
-        .transaction_by_block_number_and_index(BlockNumberOrTag::Latest, Index::from(0))
-        .await
-        .unwrap()
-        .unwrap()
-        .tx_hash();
+    let tx_hash = latest_tx_hash(&api).await;
 
     cmd.cast_fuse()
         .args([
@@ -955,8 +916,8 @@ async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
     );
 }
 
-// A browser wallet cannot carry a sponsor's signature, and a permit is signed before its
-// transaction is built, so these fail before the wallet is asked to sign anything.
+// A browser wallet drops Tempo transaction fields and cannot carry a sponsor's signature, so these
+// fail before the wallet starts, even with a zero nonce key or `--legacy`.
 #[casttest]
 fn browser_rejects_tempo_options_before_signing(cmd: _) {
     let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
@@ -967,8 +928,17 @@ fn browser_rejects_tempo_options_before_signing(cmd: _) {
                          standard EVM transactions, which a sponsor cannot pay for";
     let tempo_error = "Tempo transaction options cannot be combined with --browser: browser \
                        wallets sign standard EVM transactions";
+    let send = ["send", to, "0x"];
+    let legacy = ["--legacy", "--tempo.valid-before", "99999999999"];
     for (args, error) in [
-        ([&["send", to, "0x"][..], &sponsor].concat(), sponsor_error),
+        ([&send[..], &sponsor].concat(), sponsor_error),
+        ([&send[..], &["--tempo.fee-token", to]].concat(), tempo_error),
+        ([&send[..], &["--tempo.nonce-key", "0"]].concat(), tempo_error),
+        ([&send[..], &["--tempo.expires", "60"]].concat(), tempo_error),
+        ([&send[..], &["--tempo.valid-after", "1"]].concat(), tempo_error),
+        ([&send[..], &["--tempo.key-id", to]].concat(), tempo_error),
+        ([&send[..], &legacy].concat(), tempo_error),
+        (vec!["keychain", "revoke", to, "--tempo.nonce-key", "2"], tempo_error),
         ([&permit[..], &sponsor].concat(), tempo_error),
         ([&permit[..], &["--tempo.fee-token", to]].concat(), tempo_error),
         ([&permit[..], &["--tempo.nonce-key", "0"]].concat(), tempo_error),
@@ -978,34 +948,6 @@ fn browser_rejects_tempo_options_before_signing(cmd: _) {
             .args(["--browser", "--browser-disable-open", "--rpc-url", "http://127.0.0.1:1"])
             .assert_failure()
             .stderr_eq(format!("Error: {error}\n"));
-    }
-}
-
-// A browser wallet drops Tempo transaction fields, so a send or keychain change that would be a
-// Tempo transaction fails before the wallet sees it, even with a zero nonce key or `--legacy`.
-#[casttest]
-async fn browser_rejects_tempo_transactions(prj: _) {
-    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
-    let rpc = handle.http_endpoint();
-    let from = handle.dev_accounts().next().unwrap();
-    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
-    let legacy = ["--legacy", "--tempo.valid-before", "99999999999", "--gas-limit", "100000"];
-    for (command, args) in [
-        (&["send", to, "0x"][..], &["--tempo.nonce-key", "0"][..]),
-        (&["send", to, "0x"], &legacy),
-        (&["keychain", "revoke", to], &["--tempo.nonce-key", "2", "--gas-limit", "100000"]),
-    ] {
-        let error = browser_wallet_request(&prj, &rpc, from, command, args).await.unwrap_err();
-        assert_data_eq!(
-            error,
-            str![[r#"
-Waiting for wallet connection...
-Wallet connected: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-Chain ID: 31337
-Error: Tempo transaction options cannot be combined with --browser: browser wallets sign standard EVM transactions
-
-"#]]
-        );
     }
 }
 

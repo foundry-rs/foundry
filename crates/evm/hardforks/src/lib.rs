@@ -77,7 +77,7 @@ impl FromStr for FoundryHardfork {
         let Some((ns, fork_raw)) = raw.split_once(':') else {
             return EthereumHardfork::from_str(raw)
                 .map(Self::Ethereum)
-                .map_err(|_| format!("unknown ethereum hardfork '{raw}'"));
+                .map_err(|_| unknown_ethereum_hardfork(raw));
         };
 
         let ns = ns.trim().to_ascii_lowercase();
@@ -86,7 +86,7 @@ impl FromStr for FoundryHardfork {
         match ns.as_str() {
             "eth" | "ethereum" => EthereumHardfork::from_str(&fork)
                 .map(Self::Ethereum)
-                .map_err(|_| format!("unknown ethereum hardfork '{fork_raw}'")),
+                .map_err(|_| unknown_ethereum_hardfork(fork_raw)),
 
             #[cfg(feature = "optimism")]
             "op" | "optimism" => OpHardfork::from_str(&fork)
@@ -117,6 +117,26 @@ impl FromStr for FoundryHardfork {
 
             _ => Err(format!("unknown hardfork namespace '{ns}'")),
         }
+    }
+}
+
+/// Formats an unknown Ethereum hardfork error, suggesting the namespaced form when `name` is a
+/// hardfork of another network.
+fn unknown_ethereum_hardfork(name: &str) -> String {
+    let name = name.trim();
+    let fork = name.to_ascii_lowercase().replace(['-', ' '], "_");
+    let namespaces = [
+        ("tempo", TempoHardfork::from_str(&fork).is_ok()),
+        #[cfg(feature = "optimism")]
+        ("optimism", OpHardfork::from_str(&fork).is_ok()),
+        #[cfg(feature = "base")]
+        ("base", BaseUpgrade::from_str(&fork).is_ok()),
+        #[cfg(feature = "monad")]
+        ("monad", MonadHardfork::from_str(&fork).is_ok()),
+    ];
+    match namespaces.iter().find(|(_, matches)| *matches) {
+        Some((ns, _)) => format!("unknown ethereum hardfork '{name}'; did you mean '{ns}:{name}'?"),
+        None => format!("unknown ethereum hardfork '{name}'"),
     }
 }
 
@@ -965,11 +985,30 @@ mod tests {
     fn test_tempo_hardfork_from_chain_and_timestamp() {
         assert_eq!(
             FoundryHardfork::from_chain_and_timestamp(4217, u64::MAX),
-            Some(FoundryHardfork::Tempo(TempoHardfork::T14))
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
         );
         assert_eq!(
             FoundryHardfork::from_chain_and_timestamp(42431, u64::MAX),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(MAINNET_CHAIN_ID, MAINNET_T15_TIMESTAMP - 1),
             Some(FoundryHardfork::Tempo(TempoHardfork::T14))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(MAINNET_CHAIN_ID, MAINNET_T15_TIMESTAMP),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(
+                MODERATO_CHAIN_ID,
+                MODERATO_T15_TIMESTAMP - 1
+            ),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T14))
+        );
+        assert_eq!(
+            FoundryHardfork::from_chain_and_timestamp(MODERATO_CHAIN_ID, MODERATO_T15_TIMESTAMP),
+            Some(FoundryHardfork::Tempo(TempoHardfork::T15))
         );
         assert_eq!(
             FoundryHardfork::from_chain_and_timestamp(MAINNET_CHAIN_ID, MAINNET_T14_TIMESTAMP - 1),
@@ -1456,5 +1495,25 @@ mod tests {
                 Some(FoundryHardfork::Ethereum(EthereumHardfork::Osaka))
             );
         }
+    }
+
+    #[test]
+    fn unprefixed_hardfork_suggests_namespace() {
+        assert_eq!(
+            FoundryHardfork::from_str("T13").unwrap_err(),
+            "unknown ethereum hardfork 'T13'; did you mean 'tempo:T13'?"
+        );
+        assert_eq!(
+            FoundryHardfork::from_str("NotAFork").unwrap_err(),
+            "unknown ethereum hardfork 'NotAFork'"
+        );
+        assert_eq!(
+            FoundryHardfork::from_str("ethereum:T13").unwrap_err(),
+            "unknown ethereum hardfork 'T13'; did you mean 'tempo:T13'?"
+        );
+        assert_eq!(
+            FoundryHardfork::from_str("prague").unwrap(),
+            FoundryHardfork::Ethereum(EthereumHardfork::Prague)
+        );
     }
 }

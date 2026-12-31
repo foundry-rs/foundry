@@ -9,6 +9,7 @@
 //! `flaky` profile runs it with retries. These endpoints are free, unauthenticated, and rate
 //! limited, so an outage must not fail a normal CI run.
 
+use super::read_networks::{hex_field, json_output};
 use foundry_evm_networks::celo::CELO_DYNAMIC_FEE_TX_TYPE;
 use foundry_test_utils::{TestCommand, util::OutputExt};
 
@@ -185,27 +186,6 @@ fn replayable_transactions(block: &serde_json::Value, transaction_type: Option<u
 fn rpc_transaction_type(tx: &serde_json::Value) -> Option<u8> {
     let raw = tx.get("type")?.as_str()?;
     u8::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16).ok()
-}
-
-/// Runs a `cast` subcommand with `--json` and parses its output, returning `None` on any failure.
-///
-/// `--json` wraps the result in the shell's envelope, so the payload is unwrapped from `data`.
-fn json_output(cmd: &mut TestCommand, args: &[&str]) -> Option<serde_json::Value> {
-    let output = cmd.cast_fuse().args(args).arg("--json").execute();
-    if !output.status.success() {
-        return None;
-    }
-    let mut value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    if let Some(data) = value.get_mut("data") {
-        value = data.take();
-    }
-    Some(value)
-}
-
-/// Reads a hex-quantity field out of a JSON-RPC response.
-fn hex_field(value: &serde_json::Value, field: &str) -> Option<u64> {
-    let raw = value.get(field)?.as_str()?;
-    u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16).ok()
 }
 
 /// Extracts the gas total `cast run` prints.

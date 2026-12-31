@@ -252,13 +252,8 @@ async fn erc20_metadata_success(prj: _, cmd: _) {
     assert_eq!(output.trim(), "18");
 
     // Test totalSupply
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "total-supply", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let total_supply: U256 = output.split_whitespace().next().unwrap().parse().unwrap();
+    let total_supply =
+        get_u256_from_cmd(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
     assert_eq!(total_supply, U256::from(1_000_000_000_000_000_000_000u128));
 }
 
@@ -294,13 +289,8 @@ async fn erc20_mint_success(prj: _, cmd: _) {
     assert_eq!(addr2_balance_after, mint_amount);
 
     // Verify totalSupply increased
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "total-supply", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let total_supply: U256 = output.split_whitespace().next().unwrap().parse().unwrap();
+    let total_supply =
+        get_u256_from_cmd(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
     assert_eq!(total_supply, initial_supply + mint_amount);
 }
 
@@ -335,13 +325,8 @@ async fn erc20_burn_success(prj: _, cmd: _) {
     assert_eq!(addr1_balance_after, addr1_balance_before - burn_amount);
 
     // Verify totalSupply decreased
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "total-supply", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let total_supply: U256 = output.split_whitespace().next().unwrap().parse().unwrap();
+    let total_supply =
+        get_u256_from_cmd(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
     assert_eq!(total_supply, initial_supply - burn_amount);
 }
 
@@ -448,150 +433,38 @@ async fn erc20_transfer_incorrect_nonce(prj: _, cmd: _) {
     assert_eq!(balance, transfer_amount); // 2nd transfer failed
 }
 
-// tests that the --curl flag outputs a valid curl command for cast erc20 balance
 #[casttest]
-fn curl_erc20_balance(cmd: _) {
+fn erc20_curl_reads(cmd: _) {
+    let dead = "0xdead000000000000000000000000000000000000";
+    let beef = "0xbeef000000000000000000000000000000000000";
+    let usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
     let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-    let owner = "0xbeef000000000000000000000000000000000000";
 
-    let output = cmd
-        .args(["erc20", "balance", token, owner, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for cast erc20 name
-#[casttest]
-fn curl_erc20_name(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "name", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for cast erc20 decimals
-#[casttest]
-fn curl_erc20_decimals(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "decimals", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for cast erc20 total-supply
-#[casttest]
-fn curl_erc20_total_supply(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "total-supply", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 balance
-#[casttest]
-fn erc20_curl_balance(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-    let owner = "0xdead000000000000000000000000000000000000";
-
-    let output = cmd
-        .args(["erc20", "balance", token, owner, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 name
-#[casttest]
-fn erc20_curl_name(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-
-    let output = cmd
-        .args(["erc20", "name", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 decimals
-#[casttest]
-fn erc20_curl_decimals(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-
-    let output = cmd
-        .args(["erc20", "decimals", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
-}
-
-// tests that the --curl flag outputs a valid curl command for erc20 total-supply
-#[casttest]
-fn erc20_curl_total_supply(cmd: _) {
-    let rpc = "https://eth.example.com";
-    let token = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"; // USDC
-
-    let output = cmd
-        .args(["erc20", "total-supply", token, "--rpc-url", rpc, "--curl"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    // Verify curl command structure
-    assert!(output.contains("curl -X POST"));
-    assert!(output.contains("eth_call"));
-    assert!(output.contains(rpc));
+    for (token, owner) in [(dead, beef), (usdc, dead)] {
+        for (method, selector) in [
+            ("balance", "70a08231"),
+            ("name", "06fdde03"),
+            ("decimals", "313ce567"),
+            ("total-supply", "18160ddd"),
+        ] {
+            cmd.cast_fuse().args(["erc20", method, token]);
+            let input = if method == "balance" {
+                cmd.arg(owner);
+                format!("0x{selector}{:0>64}", &owner[2..])
+            } else {
+                format!("0x{selector}")
+            };
+            let payload = serde_json::json!({
+                "method": "eth_call",
+                "params": [{"to": token.to_lowercase(), "input": input}, "latest"],
+                "id": 0,
+                "jsonrpc": "2.0",
+            });
+            cmd.args(["--rpc-url", rpc, "--curl"]).assert_success().stdout_eq(format!(
+                "curl -X POST -H 'Content-Type: application/json' --data-raw '{payload}' '{rpc}/'\n"
+            ));
+        }
+    }
 }
 
 #[casttest]
@@ -753,11 +626,12 @@ async fn erc20_metadata_json(prj: _, cmd: _) {
 async fn setup_permit_test(
     prj: &foundry_test_utils::TestProject,
     cmd: &mut foundry_test_utils::TestCommand,
+    source: &str,
 ) -> (String, String, NodeHandle) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     let rpc = handle.http_endpoint();
     foundry_test_utils::util::initialize(prj.root());
-    prj.add_source("TestToken.sol", include_str!("../fixtures/PermitToken.sol"));
+    prj.add_source("TestToken.sol", source);
     cmd.forge_fuse();
     let token = deploy_test_token(cmd, &rpc, anvil_const::PK1);
     (rpc, token, handle)
@@ -765,7 +639,8 @@ async fn setup_permit_test(
 
 #[casttest]
 async fn erc20_permit_sign_and_relay(prj: _, cmd: _) {
-    let (rpc, token, _handle) = setup_permit_test(&prj, &mut cmd).await;
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     let output = cmd
         .cast_fuse()
         .args([
@@ -868,7 +743,8 @@ async fn erc20_permit_sign_and_relay(prj: _, cmd: _) {
 
 #[casttest]
 async fn erc20_permit_broadcast_and_domain_fallback(prj: _, cmd: _) {
-    let (rpc, token, _handle) = setup_permit_test(&prj, &mut cmd).await;
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     for (version, discovery, extra) in [
         ("2", "true", vec![]),
         ("1", "false", vec![]),
@@ -932,7 +808,8 @@ Error: EIP-712 domain does not match DOMAIN_SEPARATOR(); check --domain-name and
 
 #[casttest]
 async fn erc20_permit_rejects_wrong_owner_and_expired_submission(prj: _, cmd: _) {
-    let (rpc, token, _handle) = setup_permit_test(&prj, &mut cmd).await;
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     cmd.cast_fuse()
         .args([
             "erc20",
@@ -995,4 +872,183 @@ Error: --from must match the permit signing wallet
         get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
         U256::ZERO
     );
+}
+
+#[casttest]
+async fn erc20_permit_dai_relay_and_revoke(prj: _, cmd: _) {
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/DaiPermitToken.sol")).await;
+    let max = U256::MAX.to_string();
+    let permit = |amount: &str, deadline: &str| {
+        [
+            "erc20",
+            "permit",
+            token.as_str(),
+            anvil_const::ADDR2,
+            amount,
+            "--dai",
+            "--deadline",
+            deadline,
+            "--private-key",
+            anvil_const::PK1,
+            "--rpc-url",
+            rpc.as_str(),
+        ]
+        .map(str::to_string)
+    };
+    cmd.cast_fuse().args(permit("123", "4000000000")).assert_failure().stderr_eq(str![[r#"
+Error: DAI-style permits set an unlimited or zero allowance; pass $(cast max-uint) or 0
+
+"#]]);
+
+    let output = cmd
+        .cast_fuse()
+        .args(permit(&max, "4000000000"))
+        .arg("--json")
+        .assert_json_stdout_with_status(
+            true,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": true,
+  "data": {
+    "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+    "owner": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+    "spender": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "allowed": true,
+    "nonce": "0",
+    "deadline": "4000000000",
+    "signature": "[..]",
+    "calldata": "[..]",
+    "typed_data": "{...}"
+  },
+  "errors": [],
+  "warnings": []
+}
+"#]],
+        );
+    // Another account relays the signed permit to the token, which verifies it as DAI does.
+    let output = serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap();
+    let calldata = output["data"]["calldata"].as_str().unwrap();
+    let relay =
+        ["send", &token, "--data", calldata, "--private-key", anvil_const::_PK2, "--rpc-url", &rpc];
+    cmd.cast_fuse().args(relay).assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::MAX
+    );
+    cmd.cast_fuse().args(relay).assert_failure().stderr_eq(str![[r#"
+Error: [..]Dai/invalid-nonce[..]
+
+"#]]);
+
+    // A zero amount signs allowed=false, and DAI treats a zero expiry as never expiring.
+    cmd.cast_fuse().args(permit("0", "0")).arg("--broadcast").assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::ZERO
+    );
+    cmd.cast_fuse()
+        .args(["call", &token, "nonces(address)(uint256)", anvil_const::ADDR1, "--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+2
+
+"#]]);
+}
+
+#[casttest]
+async fn erc20_permit_polygon_dai_relay_and_revoke(prj: _, cmd: _) {
+    let (rpc, token, _handle) =
+        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PolygonDaiPermitToken.sol"))
+            .await;
+    let max = U256::MAX.to_string();
+    let permit = |amount: &str, deadline: &str| {
+        [
+            "erc20",
+            "permit",
+            token.as_str(),
+            anvil_const::ADDR2,
+            amount,
+            "--dai",
+            "--deadline",
+            deadline,
+            "--private-key",
+            anvil_const::PK1,
+            "--rpc-url",
+            rpc.as_str(),
+        ]
+        .map(str::to_string)
+    };
+    // Only DAI-style permits read Polygon DAI's getters, so an ERC-2612 permit still fails.
+    let erc2612 = permit(&max, "4000000000").into_iter().filter(|arg| arg != "--dai");
+    cmd.cast_fuse().args(erc2612).assert_failure().stderr_eq(str![[r#"
+Error: Could not read ERC-2612 DOMAIN_SEPARATOR()
+...
+"#]]);
+
+    // The domain puts the chain ID in the salt and has no chainId field.
+    let output = cmd
+        .cast_fuse()
+        .args(permit(&max, "4000000000"))
+        .arg("--json")
+        .assert_json_stdout_with_status(
+            true,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": true,
+  "data": {
+    "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+    "owner": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+    "spender": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "allowed": true,
+    "nonce": "0",
+    "deadline": "4000000000",
+    "signature": "[..]",
+    "calldata": "[..]",
+    "typed_data": {
+      "domain": {
+        "name": "(PoS) Dai Stablecoin",
+        "version": "1",
+        "verifyingContract": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+        "salt": "0x0000000000000000000000000000000000000000000000000000000000007a69"
+      },
+      "types": "{...}",
+      "primaryType": "Permit",
+      "message": "{...}"
+    }
+  },
+  "errors": [],
+  "warnings": []
+}
+"#]],
+        );
+    // Another account relays the signed permit to the token, which verifies it as Polygon DAI does.
+    let output = serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap();
+    let calldata = output["data"]["calldata"].as_str().unwrap();
+    let relay =
+        ["send", &token, "--data", calldata, "--private-key", anvil_const::_PK2, "--rpc-url", &rpc];
+    cmd.cast_fuse().args(relay).assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::MAX
+    );
+    cmd.cast_fuse().args(relay).assert_failure().stderr_eq(str![[r#"
+Error: [..]UChildDAI: INVALID-NONCE[..]
+
+"#]]);
+
+    cmd.cast_fuse().args(permit("0", "0")).arg("--broadcast").assert_success();
+    assert_eq!(
+        get_allowance(&mut cmd, &token, anvil_const::ADDR1, anvil_const::ADDR2, &rpc),
+        U256::ZERO
+    );
+    cmd.cast_fuse()
+        .args(["call", &token, "getNonce(address)(uint256)", anvil_const::ADDR1, "--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+2
+
+"#]]);
 }

@@ -15,6 +15,8 @@ use crate::utils::{now, parse_fee_token_address, parse_uint};
 mod configurable_account;
 pub use configurable_account::ConfigurableAccountOpts;
 
+mod pq;
+
 mod session;
 pub use session::TEMPO_SESSION_ID_ENV;
 
@@ -25,8 +27,8 @@ pub struct TempoOpts {
     /// Use a live Tempo wallet session for signing.
     ///
     /// When set, Foundry resolves the authorization witness from
-    /// `$TEMPO_HOME/wallet/store.json` and signs with that Accounts access key on behalf of its
-    /// root account.
+    /// Foundry's Tempo Accounts store (`~/.foundry/tempo/store.json`) and signs with that access
+    /// key on behalf of its root account.
     #[arg(long = "tempo.session", id = "tempo_session", value_name = "SESSION_ID")]
     pub session: Option<B256>,
 
@@ -98,7 +100,7 @@ pub struct TempoOpts {
     /// Sign Tempo sponsor digests in-band with the given signer URI.
     ///
     /// Supported forms include `env://VAR`, `keystore://PATH`, `account://NAME`,
-    /// `ledger://`, `trezor://`, `aws://`, `gcp://`, `turnkey://`, and
+    /// `ledger://`, `trezor://`, `aws://`, `gcp://`, `turnkey://`, `azure://`, and
     /// `private-key://KEY`.
     #[arg(
         long = "tempo.sponsor-signer",
@@ -208,6 +210,25 @@ pub struct TempoOpts {
         conflicts_with_all = ["tempo_configurable_account", "tempo_eoa", "key_id"]
     )]
     pub configurable_access_key: Option<Address>,
+
+    /// Sign with this post-quantum key (T15).
+    ///
+    /// The key is `ml-dsa-65://KEY` or `slh-dsa-128s://KEY`, or `ml-dsa-65+env://VAR` or
+    /// `slh-dsa-128s+env://VAR` for a key in an environment variable. `cast wallet new --key-type`
+    /// creates one.
+    ///
+    /// The sender is the key's own address, or `--from`. When `--from` is another account, the key
+    /// signs as its access key, which the account must have authorized with the same key type.
+    #[arg(
+        long = "tempo.pq-key",
+        id = "tempo_pq_key",
+        value_name = "SIGNER",
+        conflicts_with_all = [
+            "tempo_session", "tempo_configurable_account", "tempo_config", "tempo_owner",
+            "tempo_eoa", "tempo_configurable_access_key", "key_id",
+        ]
+    )]
+    pub pq_key: Option<String>,
 }
 
 impl TempoOpts {
@@ -227,6 +248,7 @@ impl TempoOpts {
             || self.valid_before.is_some()
             || self.valid_after.is_some()
             || self.has_configurable_account_options()
+            || self.pq_key.is_some()
     }
 
     /// Returns the absolute `valid_before` unix timestamp derived from `--tempo.expires`, if set.
@@ -270,15 +292,20 @@ impl TempoOpts {
         self.has_sponsor_submission() || self.sponsor_url.is_some() || self.print_sponsor_hash
     }
 
-    /// Rejects a Tempo sponsor for a `--browser` send, before any signer or wallet starts.
+    /// Rejects Tempo transaction options for a `--browser` send, before any signer or wallet
+    /// starts.
     ///
     /// A browser wallet signs a standard EVM transaction, which carries no fee payer signature,
-    /// so the sender would pay the fee instead of the sponsor.
-    pub fn ensure_browser_unsponsored(&self, browser: bool) -> Result<()> {
+    /// so the sender would pay the fee instead of the sponsor, and drops every other Tempo field.
+    pub fn ensure_browser_compatible(&self, browser: bool) -> Result<()> {
         eyre::ensure!(
             !browser || !self.has_sponsor_submission(),
             "--tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM \
              transactions, which a sponsor cannot pay for"
+        );
+        eyre::ensure!(
+            !browser || !self.is_tempo(),
+            foundry_common::tempo::BROWSER_TEMPO_OPTIONS_ERROR
         );
         Ok(())
     }

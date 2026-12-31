@@ -167,42 +167,7 @@ impl PartialOrd for ReplayFailure {
 
 impl Ord for ReplayFailure {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (
-                Self::Fuzz { selector, fingerprint, output },
-                Self::Fuzz {
-                    selector: other_selector,
-                    fingerprint: other_fingerprint,
-                    output: other_output,
-                },
-            ) => (selector, fingerprint, output).cmp(&(
-                other_selector,
-                other_fingerprint,
-                other_output,
-            )),
-            (
-                Self::Handler { target, selector, .. },
-                Self::Handler { target: other_target, selector: other_selector, .. },
-            ) => (target, selector).cmp(&(other_target, other_selector)),
-            (Self::HandlerRevert { name, .. }, Self::HandlerRevert { name: other_name, .. }) => {
-                name.cmp(other_name)
-            }
-            (Self::Invariant { name }, Self::Invariant { name: other_name }) => {
-                name.cmp(other_name)
-            }
-            (Self::AfterInvariant, Self::AfterInvariant) => Ordering::Equal,
-            _ => replay_failure_rank(self).cmp(&replay_failure_rank(other)),
-        }
-    }
-}
-
-const fn replay_failure_rank(failure: &ReplayFailure) -> u8 {
-    match failure {
-        ReplayFailure::Fuzz { .. } => 0,
-        ReplayFailure::Handler { .. } => 1,
-        ReplayFailure::HandlerRevert { .. } => 2,
-        ReplayFailure::Invariant { .. } => 3,
-        ReplayFailure::AfterInvariant => 4,
+        self.key().cmp(&other.key())
     }
 }
 
@@ -227,6 +192,29 @@ impl ReplayFailure {
     const fn is_predicate(&self) -> bool {
         matches!(self, Self::Invariant { .. } | Self::AfterInvariant)
     }
+
+    /// Returns the fields that identify this failure, which also decide how failures sort.
+    fn key(&self) -> ReplayFailureKey<'_> {
+        match self {
+            Self::Fuzz { selector, fingerprint, output } => {
+                ReplayFailureKey::Fuzz(*selector, *fingerprint, *output)
+            }
+            Self::Handler { target, selector, .. } => ReplayFailureKey::Handler(*target, *selector),
+            Self::HandlerRevert { name, .. } => ReplayFailureKey::HandlerRevert(name),
+            Self::Invariant { name } => ReplayFailureKey::Invariant(name),
+            Self::AfterInvariant => ReplayFailureKey::AfterInvariant,
+        }
+    }
+}
+
+/// The identity of a [`ReplayFailure`], with variants in the same order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ReplayFailureKey<'a> {
+    Fuzz(Selector, Option<B256>, B256),
+    Handler(Address, Selector),
+    HandlerRevert(&'a str),
+    Invariant(&'a str),
+    AfterInvariant,
 }
 
 /// Facts observed while replaying one candidate for corpus minimization.
@@ -342,6 +330,7 @@ pub fn replay_corpus_to_showmap<FEN: FoundryEvmNetwork>(
             had_accepted = true;
 
             register_replay_created(
+                &executor,
                 &call_result.state_changeset,
                 target.dynamic,
                 target.fuzzed_contracts,
@@ -527,6 +516,7 @@ pub fn replay_sequence_for_minimization<FEN: FoundryEvmNetwork>(
         observation.replayed += 1;
 
         register_replay_created(
+            &executor,
             &call_result.state_changeset,
             target.dynamic,
             target.fuzzed_contracts,
@@ -795,7 +785,7 @@ fn should_check_invariant(accepted: usize, check_interval: u32, is_optimization:
 fn accumulate_evm(dst: &mut EvmShowmap, src: Option<&HitMaps>) {
     let Some(maps) = src else { return };
     for (hash, hitmap) in maps.iter() {
-        for (pc, hits) in hitmap.iter() {
+        for (pc, hits) in hitmap.instruction_hits().iter() {
             let slot = dst.entry((*hash, pc)).or_default();
             *slot = slot.saturating_add(hits as u64);
         }

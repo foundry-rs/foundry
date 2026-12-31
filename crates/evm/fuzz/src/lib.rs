@@ -9,6 +9,7 @@
 extern crate tracing;
 
 use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
+use alloy_json_abi::Function;
 use alloy_primitives::{
     Address, Bytes, Log, U256,
     map::{AddressHashMap, HashMap},
@@ -178,62 +179,21 @@ impl BaseCounterExample {
         traces: Option<SparsedTraceArena>,
         show_solidity: bool,
     ) -> Self {
-        let sender = tx.sender;
-        let target = tx.call_details.target;
         let bytes = &tx.call_details.calldata;
-        let value = tx.call_details.value;
-        let gas_price = tx.call_details.gas_price;
-        let gas_starvation = tx.call_details.gas_starvation;
-        let warp = tx.warp;
-        let roll = tx.roll;
-        if let Some((name, abi)) = &contracts.get(&target)
+        if let Some((name, abi)) = &contracts.get(&tx.call_details.target)
             && let Some(func) = abi.functions().find(|f| f.selector() == bytes[..4])
-        {
             // skip the function selector when decoding
-            if let Ok(args) = func.abi_decode_input(&bytes[4..]) {
-                return Self {
-                    warp,
-                    roll,
-                    sender: Some(sender),
-                    addr: Some(target),
-                    calldata: bytes.clone(),
-                    value,
-                    gas_price,
-                    gas_starvation,
-                    contract_name: Some(name.clone()),
-                    func_name: Some(func.name.clone()),
-                    signature: Some(func.signature()),
-                    args: Some(foundry_common::fmt::format_tokens(&args).format(", ").to_string()),
-                    raw_args: Some(
-                        foundry_common::fmt::format_tokens_raw(&args).format(", ").to_string(),
-                    ),
-                    traces,
-                    show_solidity,
-                    fuzz: FuzzRunMetadata::default(),
-                    fork_block_number: None,
-                };
-            }
+            && let Ok(args) = func.abi_decode_input(&bytes[4..])
+        {
+            return Self {
+                contract_name: Some(name.clone()),
+                func_name: Some(func.name.clone()),
+                signature: Some(func.signature()),
+                show_solidity,
+                ..Self::from_tx(tx, traces).with_args(&args)
+            };
         }
-
-        Self {
-            warp,
-            roll,
-            sender: Some(sender),
-            addr: Some(target),
-            calldata: bytes.clone(),
-            value,
-            gas_price,
-            gas_starvation,
-            contract_name: None,
-            func_name: None,
-            signature: None,
-            args: None,
-            raw_args: None,
-            traces,
-            show_solidity: false,
-            fuzz: FuzzRunMetadata::default(),
-            fork_block_number: None,
-        }
+        Self::from_tx(tx, traces)
     }
 
     /// Creates counter example for a fuzz test failure.
@@ -242,52 +202,66 @@ impl BaseCounterExample {
         args: Vec<DynSolValue>,
         traces: Option<SparsedTraceArena>,
     ) -> Self {
+        Self::new(bytes, traces).with_args(&args)
+    }
+
+    /// Creates counter example for a fuzz test failure from the concrete executed transaction,
+    /// whose calldata calls `func`.
+    pub fn from_fuzz_tx(
+        tx: &BasicTxDetails,
+        func: &Function,
+        traces: Option<SparsedTraceArena>,
+    ) -> Self {
+        let args = tx
+            .call_details
+            .calldata
+            .get(4..)
+            .map_or_else(Vec::new, |data| func.abi_decode_input(data).unwrap_or_default());
+        Self::from_tx(tx, traces).with_args(&args)
+    }
+
+    /// Counter example calling `calldata`, without any call details.
+    const fn new(calldata: Bytes, traces: Option<SparsedTraceArena>) -> Self {
         Self {
             warp: None,
             roll: None,
             sender: None,
             addr: None,
-            calldata: bytes,
+            calldata,
             value: None,
             gas_price: None,
             gas_starvation: None,
             contract_name: None,
             func_name: None,
             signature: None,
-            args: Some(foundry_common::fmt::format_tokens(&args).format(", ").to_string()),
-            raw_args: Some(foundry_common::fmt::format_tokens_raw(&args).format(", ").to_string()),
+            args: None,
+            raw_args: None,
             traces,
             show_solidity: false,
-            fuzz: FuzzRunMetadata::default(),
+            fuzz: FuzzRunMetadata { seed: None, run: None, worker: None },
             fork_block_number: None,
         }
     }
 
-    /// Creates counter example for a fuzz test failure from the concrete executed transaction.
-    pub fn from_fuzz_tx(
-        tx: &BasicTxDetails,
-        args: Vec<DynSolValue>,
-        traces: Option<SparsedTraceArena>,
-    ) -> Self {
+    /// Counter example of `tx`, without decoded arguments.
+    fn from_tx(tx: &BasicTxDetails, traces: Option<SparsedTraceArena>) -> Self {
         Self {
             warp: tx.warp,
             roll: tx.roll,
             sender: Some(tx.sender),
             addr: Some(tx.call_details.target),
-            calldata: tx.call_details.calldata.clone(),
             value: tx.call_details.value,
             gas_price: tx.call_details.gas_price,
             gas_starvation: tx.call_details.gas_starvation,
-            contract_name: None,
-            func_name: None,
-            signature: None,
-            args: Some(foundry_common::fmt::format_tokens(&args).format(", ").to_string()),
-            raw_args: Some(foundry_common::fmt::format_tokens_raw(&args).format(", ").to_string()),
-            traces,
-            show_solidity: false,
-            fuzz: FuzzRunMetadata::default(),
-            fork_block_number: None,
+            ..Self::new(tx.call_details.calldata.clone(), traces)
         }
+    }
+
+    /// Sets the formatted `args`.
+    fn with_args(mut self, args: &[DynSolValue]) -> Self {
+        self.args = Some(foundry_common::fmt::format_tokens(args).format(", ").to_string());
+        self.raw_args = Some(foundry_common::fmt::format_tokens_raw(args).format(", ").to_string());
+        self
     }
 
     /// Sets fuzz metadata for reproducing this counterexample.
@@ -412,7 +386,7 @@ pub struct FuzzTestResult {
     pub logs: Vec<Log>,
 
     /// Labeled addresses
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
 
     /// Exemplary traces for a fuzz run of the test function
     ///
@@ -453,9 +427,7 @@ impl FuzzTestResult {
 
     /// Returns the average gas use of all test cases
     pub fn mean_gas(&self, with_stipend: bool) -> u64 {
-        let mut values = self.gas_values(with_stipend);
-        values.sort_unstable();
-        calc::mean(&values)
+        calc::mean(&self.gas_values(with_stipend))
     }
 
     fn gas_values(&self, with_stipend: bool) -> Vec<u64> {
@@ -473,76 +445,6 @@ pub struct FuzzCase {
     pub gas: u64,
     /// The initial gas stipend for the transaction
     pub stipend: u64,
-}
-
-/// Container type for all successful test cases
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct FuzzedCases {
-    cases: Vec<FuzzCase>,
-}
-
-impl FuzzedCases {
-    pub fn new(mut cases: Vec<FuzzCase>) -> Self {
-        cases.sort_by_key(|c| c.gas);
-        Self { cases }
-    }
-
-    pub fn cases(&self) -> &[FuzzCase] {
-        &self.cases
-    }
-
-    pub fn into_cases(self) -> Vec<FuzzCase> {
-        self.cases
-    }
-
-    /// Get the last [FuzzCase]
-    pub fn last(&self) -> Option<&FuzzCase> {
-        self.cases.last()
-    }
-
-    /// Returns the median gas of all test cases
-    pub fn median_gas(&self, with_stipend: bool) -> u64 {
-        let mut values = self.gas_values(with_stipend);
-        values.sort_unstable();
-        calc::median_sorted(&values)
-    }
-
-    /// Returns the average gas use of all test cases
-    pub fn mean_gas(&self, with_stipend: bool) -> u64 {
-        let mut values = self.gas_values(with_stipend);
-        values.sort_unstable();
-        calc::mean(&values)
-    }
-
-    fn gas_values(&self, with_stipend: bool) -> Vec<u64> {
-        self.cases
-            .iter()
-            .map(|c| if with_stipend { c.gas } else { c.gas.saturating_sub(c.stipend) })
-            .collect()
-    }
-
-    /// Returns the case with the highest gas usage
-    pub fn highest(&self) -> Option<&FuzzCase> {
-        self.cases.last()
-    }
-
-    /// Returns the case with the lowest gas usage
-    pub fn lowest(&self) -> Option<&FuzzCase> {
-        self.cases.first()
-    }
-
-    /// Returns the highest amount of gas spent on a fuzz case
-    pub fn highest_gas(&self, with_stipend: bool) -> u64 {
-        self.highest()
-            .map(|c| if with_stipend { c.gas } else { c.gas - c.stipend })
-            .unwrap_or_default()
-    }
-
-    /// Returns the lowest amount of gas spent on a fuzz case
-    pub fn lowest_gas(&self) -> u64 {
-        self.lowest().map(|c| c.gas).unwrap_or_default()
-    }
 }
 
 /// Fixtures to be used for fuzz tests.

@@ -46,7 +46,7 @@ pub fn apply_chain_specific_tx_replay_env_changes_for_chain<T: EvmTypesHost>(
     source_chain_id: ChainId,
 ) {
     let chain = NamedChain::try_from(source_chain_id);
-    if chain.is_ok_and(|chain| chain.is_arbitrum()) {
+    if arbitrum::is_arbitrum_chain(source_chain_id) {
         // Arbitrum does not enforce the EIP-1559 priority fee ordering constraint.
         evm_env.set_feature(EvmFeatures::PRIORITY_FEE_CHECK, false);
         // Arbitrum caps L2 execution gas, which excludes the L1 gas a transaction's gas limit

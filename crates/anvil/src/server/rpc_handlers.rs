@@ -15,18 +15,19 @@ use anvil_core::eth::{EthPubSub, EthRequest, EthRpcCall, subscription::Subscript
 use anvil_rpc::{error::RpcError, request::Id, response::ResponseResult};
 use anvil_server::{PubSubContext, PubSubRpcHandler, RpcHandler};
 use foundry_primitives::FoundryNetwork;
+use std::sync::Arc;
 
 /// A `RpcHandler` that expects `EthRequest` rpc calls via http
 #[derive(Clone)]
 pub struct HttpEthRpcHandler {
     /// Access to the node
-    api: EthApi<FoundryNetwork>,
+    api: Arc<EthApi<FoundryNetwork>>,
 }
 
 impl HttpEthRpcHandler {
     /// Creates a new instance of the handler using the given `EthApi`
-    pub const fn new(api: EthApi<FoundryNetwork>) -> Self {
-        Self { api }
+    pub fn new(api: EthApi<FoundryNetwork>) -> Self {
+        Self { api: Arc::new(api) }
     }
 }
 
@@ -52,13 +53,13 @@ impl RpcHandler for HttpEthRpcHandler {
 #[derive(Clone)]
 pub struct PubSubEthRpcHandler {
     /// Access to the node
-    api: EthApi<FoundryNetwork>,
+    api: Arc<EthApi<FoundryNetwork>>,
 }
 
 impl PubSubEthRpcHandler {
     /// Creates a new instance of the handler using the given `EthApi`
-    pub const fn new(api: EthApi<FoundryNetwork>) -> Self {
-        Self { api }
+    pub fn new(api: EthApi<FoundryNetwork>) -> Self {
+        Self { api: Arc::new(api) }
     }
 
     /// Invoked for an ethereum pubsub rpc call
@@ -73,10 +74,8 @@ impl PubSubEthRpcHandler {
             }
             EthPubSub::EthSubscribe(kind, raw_params) => {
                 let filter = match &*raw_params {
-                    Params::None => None,
                     Params::Logs(filter) => Some(filter.clone()),
-                    Params::Bool(_) => None,
-                    Params::TransactionReceipts(_) => None,
+                    Params::None | Params::Bool(_) | Params::TransactionReceipts(_) => None,
                 };
                 let params = FilteredParams::new(filter.map(|b| *b));
 
@@ -128,23 +127,19 @@ impl PubSubEthRpcHandler {
                     }
                     SubscriptionKind::TransactionReceipts => {
                         trace!(target: "rpc::ws", "received transaction receipts subscription");
-                        match *raw_params {
-                            Params::None => EthSubscription::TransactionReceipts(
-                                self.api.transaction_receipts_subscription(Default::default()),
-                                id.clone(),
-                            ),
-                            Params::TransactionReceipts(filter) => {
-                                EthSubscription::TransactionReceipts(
-                                    self.api.transaction_receipts_subscription(filter),
-                                    id.clone(),
-                                )
-                            }
+                        let filter = match *raw_params {
+                            Params::None => Default::default(),
+                            Params::TransactionReceipts(filter) => filter,
                             _ => {
                                 return ResponseResult::Error(RpcError::invalid_params(
                                     "Expected transactionReceipts params",
                                 ));
                             }
-                        }
+                        };
+                        EthSubscription::TransactionReceipts(
+                            self.api.transaction_receipts_subscription(filter),
+                            id.clone(),
+                        )
                     }
                     SubscriptionKind::Syncing => {
                         trace!(target: "rpc::ws", "received syncing subscription");

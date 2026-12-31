@@ -1,5 +1,5 @@
 use clap::{Parser, ValueHint};
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{BuildOpts, ProjectPathOpts},
     utils::LoadConfig,
@@ -38,7 +38,8 @@ impl FlattenArgs {
         let config = build.load_config_with_dependencies()?;
         let project = config.ephemeral_project()?;
 
-        let target_path = canonicalize_path(target_path)?;
+        let target_path = canonicalize_path(&target_path)
+            .wrap_err_with(|| format!("could not resolve `{}`", target_path.display()))?;
         let flattened = flatten(project, &target_path)?;
 
         match output {

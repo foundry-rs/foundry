@@ -289,11 +289,80 @@ fn curl_gas_price(cmd: _) {
 }
 
 #[casttest]
+async fn explicit_dotenv_selects_rpc(prj: _, cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    fs::write(prj.root().join(".env"), "ETH_RPC_URL=invalid").unwrap();
+    fs::write(prj.root().join(".env.local"), format!("ETH_RPC_URL={}", handle.http_endpoint()))
+        .unwrap();
+    cmd.unset_env("ETH_RPC_URL");
+    cmd.env("FOUNDRY_ENV_FILE", ".env.local");
+    cmd.arg("block-number").assert_success().stdout_eq("0\n");
+}
+
+#[casttest]
+fn missing_explicit_dotenv_is_fatal_even_when_quiet(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["--quiet", "to-hex", "1"]).assert_failure().stdout_eq("").stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
+
+#[casttest]
+fn missing_explicit_dotenv_json(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["--json", "to-hex", "1"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [{"level": "error", "code": "cast.error", "message": "Failed to load FOUNDRY_ENV_FILE .env.missing: [..]"}],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![""]);
+}
+
+#[casttest]
+fn malformed_explicit_dotenv_is_fatal_without_exposing_values(prj: _, cmd: _) {
+    fs::write(prj.root().join(".env.local"), "FIRST=one\nSECRET=\"sensitive-value\n").unwrap();
+    cmd.env("FOUNDRY_ENV_FILE", ".env.local");
+    cmd.args(["to-hex", "1"])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.local: invalid syntax; remaining variables were not loaded
+
+"#]]);
+}
+
+#[casttest]
 async fn chain_unknown(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     cmd.args(["chain", "--rpc-url", &handle.http_endpoint()])
         .assert_success()
         .stdout_eq("unknown\n");
+}
+
+#[casttest]
+async fn chain_tempo_moderato_genesis(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let mut genesis = serde_json::to_value(
+        handle.http_provider().get_block_by_number(0.into()).await.unwrap().unwrap(),
+    )
+    .unwrap();
+    genesis["hash"] = json!("0xba49153e6f3996a340f3fe3d69e7c0826b717ae672cb115cf0527cada0b78e9e");
+    let (rpc, _) = foundry_test_utils::rpc::spawn_rpc_proxy_canned_method(
+        handle.http_endpoint(),
+        "eth_getBlockByNumber",
+        genesis,
+    )
+    .await;
+    cmd.args(["chain", "--rpc-url", &rpc]).assert_success().stdout_eq("tempo-moderato\n");
 }
 
 #[casttest]

@@ -54,23 +54,6 @@ impl DebuggerBuilder {
         self
     }
 
-    /// Extends the debug arena.
-    #[inline]
-    pub fn trace_arena(mut self, arena: CallTraceArena) -> Self {
-        self.trace_arenas.push(arena);
-        self.debug_steps.push(None);
-        self
-    }
-
-    /// Extends the identified contracts from multiple decoders.
-    #[inline]
-    pub fn decoders(mut self, decoders: &[CallTraceDecoder]) -> Self {
-        for decoder in decoders {
-            self = self.decoder(decoder);
-        }
-        self
-    }
-
     /// Extends the identified contracts from a decoder.
     #[inline]
     pub fn decoder(mut self, decoder: &CallTraceDecoder) -> Self {
@@ -84,16 +67,6 @@ impl DebuggerBuilder {
     #[inline]
     pub fn known_contracts(mut self, known_contracts: &ContractsByArtifact) -> Self {
         self.known_contracts = known_contracts.clone();
-        self
-    }
-
-    /// Extends the identified contracts.
-    #[inline]
-    pub fn identified_contracts(
-        mut self,
-        identified_contracts: impl IntoIterator<Item = (Address, String)>,
-    ) -> Self {
-        self.identified_contracts.extend(identified_contracts);
         self
     }
 

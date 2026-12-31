@@ -1,18 +1,26 @@
-use alloy_primitives::{Address, hex};
+use alloy_primitives::{Address, hex, keccak256_uncached};
 use alloy_signer_local::PrivateKeySigner;
 use clap::Parser;
 use eyre::{Result, WrapErr};
 use foundry_cli::json::print_json_success;
 use foundry_common::{fs::write_sensitive_json_file, sh_println, shell};
+use k256::{
+    AffinePoint, ProjectivePoint, Scalar,
+    elliptic_curve::{BatchNormalize, sec1::ToEncodedPoint},
+};
 use rayon::iter::{self, ParallelIterator};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
+    iter::successors,
     path::{Path, PathBuf},
     time::Instant,
 };
+
+/// Number of consecutive private keys tried from each random one.
+const KEYS_PER_START: usize = 1024;
 
 /// CLI arguments for `cast wallet vanity`.
 #[derive(Clone, Debug, Parser)]
@@ -73,6 +81,12 @@ impl VanityArgs {
             left: starts_with.as_deref().map(|p| parse_pattern(p, true)).transpose()?,
             right: ends_with.as_deref().map(|p| parse_pattern(p, false)).transpose()?,
         };
+        // Generation never stops for patterns that no address satisfies, so reject them up front.
+        if let (Some(start), Some(end)) = (&starts_with, &ends_with)
+            && hex_patterns_conflict(start, end)
+        {
+            eyre::bail!("no address can start with {start} and end with {end}");
+        }
 
         sh_status!("Starting to generate vanity address...")?;
         let timer = Instant::now();
@@ -130,12 +144,29 @@ fn save_wallet_to_file(wallet: &PrivateKeySigner, path: &Path) -> Result<()> {
 
 /// Generates random wallets in parallel until `matcher` matches the wallet address, or the
 /// contract address it creates at `nonce` when one is given.
+///
+/// Adding the generator to a public key gives the one of the next private key, which is much
+/// cheaper than deriving it. So each random key is only the start of [`KEYS_PER_START`] tries.
 fn find_vanity(matcher: &Matcher, nonce: Option<u64>) -> PrivateKeySigner {
     iter::repeat(())
-        .map(|()| PrivateKeySigner::random())
-        .find_any(|wallet| {
-            let address = wallet.address();
-            matcher.is_match(&nonce.map_or(address, |nonce| address.create(nonce)))
+        .find_map_any(|()| {
+            let start = PrivateKeySigner::random();
+            let public_key = ProjectivePoint::from(*start.credential().verifying_key().as_affine());
+            let public_keys =
+                successors(Some(public_key), |key| Some(*key + AffinePoint::GENERATOR))
+                    .take(KEYS_PER_START)
+                    .collect::<Vec<_>>();
+            let index = ProjectivePoint::batch_normalize(public_keys.as_slice()).iter().position(
+                |public_key| {
+                    let public_key = public_key.to_encoded_point(false);
+                    // Keys do not repeat, so caching their hashes would only cost time.
+                    let hash = keccak256_uncached(&public_key.as_bytes()[1..]);
+                    let address = Address::from_word(hash);
+                    matcher.is_match(&nonce.map_or(address, |nonce| address.create(nonce)))
+                },
+            )?;
+            let private_key = **start.as_nonzero_scalar() + Scalar::from(index as u64);
+            PrivateKeySigner::from_field_bytes(&private_key.to_bytes()).ok()
         })
         .expect("infinite iterator")
 }
@@ -188,6 +219,19 @@ fn parse_pattern(pattern: &str, is_start: bool) -> Result<Pattern> {
     let (prefix, suffix) = if is_start { ("^", "") } else { ("", "$") };
     let pattern = if is_hex { pattern.to_ascii_lowercase() } else { pattern.to_string() };
     Ok(Pattern::Re(Regex::new(&format!("{prefix}{pattern}{suffix}"))?))
+}
+
+/// Returns whether hex `start` and `end` patterns, each at most 40 digits, overlap on different
+/// digits, so that no address matches both.
+fn hex_patterns_conflict(start: &str, end: &str) -> bool {
+    let [start, end] =
+        [start, end].map(|p| p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")).unwrap_or(p));
+    let is_hex = |p: &str| p.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let overlap = (start.len() + end.len()).saturating_sub(2 * Address::len_bytes());
+    is_hex(start)
+        && is_hex(end)
+        && overlap > 0
+        && !start[start.len() - overlap..].eq_ignore_ascii_case(&end[..overlap])
 }
 
 #[cfg(test)]
@@ -255,6 +299,16 @@ mod tests {
     }
 
     #[test]
+    fn finds_keys_of_matching_addresses() {
+        let matcher = Matcher {
+            left: Some(parse_pattern("ab", true).unwrap()),
+            right: Some(parse_pattern("c", false).unwrap()),
+        };
+        assert!(matcher.is_match(&find_vanity(&matcher, None).address()));
+        assert!(matcher.is_match(&find_vanity(&matcher, Some(7)).address().create(7)));
+    }
+
+    #[test]
     fn parse_patterns() {
         // odd-length hex is matched case-insensitively as a regex
         assert!(matches!(parse_pattern("A", true).unwrap(), Pattern::Re(_)));
@@ -293,6 +347,26 @@ mod tests {
             ("foobar", "Pattern contains non-hex characters and can never match"),
         ] {
             assert_eq!(parse_pattern(pattern, true).unwrap_err().to_string(), err);
+        }
+    }
+
+    #[test]
+    fn hex_patterns_conflict_on_overlap() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        // Patterns that fit side by side, or agree where they overlap, can match together.
+        for (start, end) in [
+            ("00", "ff"),
+            (&full[..20], &full[20..]),
+            (&full[..21], &full[19..]),
+            (full, full),
+            ("0x0123456789ABCDEF0123", "0X3456789abcdef01234567"),
+            // Regex patterns are left to the regex engine.
+            (&*"0".repeat(21), &*format!("f{}", ".".repeat(19))),
+        ] {
+            assert!(!hex_patterns_conflict(start, end), "{start} {end}");
+        }
+        for (start, end) in [(&*"0".repeat(21), &*"f".repeat(20)), (full, "0")] {
+            assert!(hex_patterns_conflict(start, end), "{start} {end}");
         }
     }
 }

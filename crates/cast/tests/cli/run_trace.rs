@@ -70,7 +70,6 @@ contract LocalProjectScript is Script {
 
     cmd.args([
         "script",
-        "--no-dynamic-test-linking",
         "--private-key",
         "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
         "--rpc-url",
@@ -81,12 +80,7 @@ contract LocalProjectScript is Script {
 
     cmd.assert_success();
 
-    let tx_hash = api
-        .transaction_by_block_number_and_index(BlockNumberOrTag::Latest, Index::from(0))
-        .await
-        .unwrap()
-        .unwrap()
-        .tx_hash();
+    let tx_hash = latest_tx_hash(&api).await;
 
     // Assert cast with local artifacts from outside the project.
     cmd.cast_fuse()
@@ -442,12 +436,7 @@ async fn cast_run_debug_trace_transaction_renders_nested_call_and_revert(cmd: _)
         ])
         .assert_success();
 
-    let tx_hash = api
-        .transaction_by_block_number_and_index(BlockNumberOrTag::Latest, Index::from(0))
-        .await
-        .unwrap()
-        .unwrap()
-        .tx_hash();
+    let tx_hash = latest_tx_hash(&api).await;
 
     cmd.cast_fuse()
         .args([
@@ -529,17 +518,7 @@ async fn show_state_changes_in_traces(prj: _, cmd: _) {
     let (api, handle) = anvil::spawn(NodeConfig::test()).await;
 
     prj.initialize_default_contracts();
-    // Deploy counter contract.
-    cmd.args([
-        "script",
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--rpc-url",
-        &handle.http_endpoint(),
-        "--broadcast",
-        "CounterScript",
-    ])
-    .assert_success();
+    deploy_counter(&mut cmd, &handle.http_endpoint());
 
     // Send tx to change counter storage value.
     cmd.cast_fuse()
@@ -555,12 +534,7 @@ async fn show_state_changes_in_traces(prj: _, cmd: _) {
         ])
         .assert_success();
 
-    let tx_hash = api
-        .transaction_by_block_number_and_index(BlockNumberOrTag::Latest, Index::from(0))
-        .await
-        .unwrap()
-        .unwrap()
-        .tx_hash();
+    let tx_hash = latest_tx_hash(&api).await;
 
     // Assert cast with verbosity displays storage changes.
     cmd.cast_fuse()
@@ -661,12 +635,7 @@ async fn cast_run_trace_printer_depth(cmd: _) {
         ])
         .assert_success();
 
-    let tx_hash = api
-        .transaction_by_block_number_and_index(BlockNumberOrTag::Latest, Index::from(0))
-        .await
-        .unwrap()
-        .unwrap()
-        .tx_hash();
+    let tx_hash = latest_tx_hash(&api).await;
 
     cmd.cast_fuse()
         .args([

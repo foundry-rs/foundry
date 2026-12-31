@@ -89,9 +89,10 @@ impl DocArgs {
             doc_cfg.out = out;
         }
 
+        let git = Git::new(root);
         // Auto-detect repository URL from git remote.
         if doc_cfg.repository.is_none()
-            && let Some(remote) = Git::new(root).remote_url("origin")
+            && let Some(remote) = git.remote_url("origin")
             && let Some(captures) = GH_REPO_PREFIX_REGEX.captures(&remote)
         {
             let brand = captures.name("brand").unwrap().as_str();
@@ -101,7 +102,6 @@ impl DocArgs {
                 Some(format!("https://{brand}.{tld}/{}", project_path.trim_end_matches(".git")));
         }
 
-        let git = Git::new(root);
         let commit = doc_cfg.commit.clone().or_else(|| git.commit_hash(false, "HEAD").ok());
         // Best-effort branch detection for editLink. May yield "HEAD" when in
         // detached HEAD state; treat that as unknown.
@@ -116,9 +116,8 @@ impl DocArgs {
         builder.commit = commit;
         builder.branch = branch;
         builder.deployments = self.deployments;
-        builder.config = doc_cfg.clone();
-
-        let out_dir = if doc_cfg.out.is_absolute() { doc_cfg.out } else { root.join(&doc_cfg.out) };
+        builder.config = doc_cfg;
+        let out_dir = builder.out_dir();
 
         if !shell::is_quiet() {
             sh_println!("Generating documentation...")?;
@@ -139,17 +138,15 @@ impl DocArgs {
                 ps = if stats.pages <= 1 { "" } else { "s" },
                 sources = stats.sources,
                 ss = if stats.sources <= 1 { "" } else { "s" },
-                elapsed = elapsed,
                 render = stats.render_elapsed,
                 site = stats.site_elapsed,
             )?;
 
             // TODO: `--legacy-peer-deps` flag is required waku dependency conflict resolution.
             // Remove this flag once vocs v2 and waku v1 are released.
+            let out_dir = out_dir.display();
             sh_println!(
-                "\nDocumentation written to: {}\n\nTo preview:\n  cd {}\n  npm install --legacy-peer-deps\n  npm run dev",
-                out_dir.display(),
-                out_dir.display(),
+                "\nDocumentation written to: {out_dir}\n\nTo preview:\n  cd {out_dir}\n  npm install --legacy-peer-deps\n  npm run dev",
             )?;
         }
 

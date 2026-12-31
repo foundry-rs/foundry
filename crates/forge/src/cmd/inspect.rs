@@ -2,17 +2,14 @@ use self::ContractArtifactField as Caf;
 use alloy_json_abi::{Event, EventParam, InternalType, JsonAbi, Param};
 use alloy_primitives::map::IndexMap;
 use clap::Parser;
-use comfy_table::{
-    Cell, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Table};
 use eyre::{Result, eyre};
 use foundry_cli::{
     opts::{BuildOpts, CompilerOpts},
     utils::LoadConfig,
 };
 use foundry_common::{
-    compile::{PathOrContractInfo, ProjectCompiler},
+    compile::{PathOrContractInfo, ProjectCompiler, dynamic_test_linking_keeps_native},
     find_matching_contract_artifact, find_target_path, namespaced_storage, shell,
 };
 use foundry_compilers::{
@@ -108,6 +105,10 @@ impl InspectArgs {
             .external_compilers(&config)
             .external_artifacts(false)
             .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && dynamic_test_linking_keeps_native(&project, &target_path),
+            )
             .quiet(true);
         if project.no_artifacts
             && project.cached
@@ -525,12 +526,7 @@ fn print_table(
     add_rows: impl FnOnce(&mut Table),
     should_wrap: bool,
 ) -> Result<()> {
-    let mut table = Table::new();
-    if shell::is_markdown() {
-        table.load_style(ASCII_MARKDOWN);
-    } else {
-        table.load_style(ASCII_FULL.with_rounded_corners());
-    }
+    let mut table = shell::table();
     table.set_header(headers);
     if should_wrap {
         table.set_content_arrangement(comfy_table::ContentArrangement::Dynamic);

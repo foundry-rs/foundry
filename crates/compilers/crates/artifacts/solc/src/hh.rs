@@ -2,7 +2,7 @@
 
 use crate::{
     Bytecode, BytecodeObject, CompactContract, CompactContractBytecode, CompactContractBytecodeCow,
-    ContractBytecode, DeployedBytecode, Offsets,
+    ContractBytecode, Offsets,
 };
 use alloy_json_abi::JsonAbi;
 use serde::{Deserialize, Serialize};
@@ -61,20 +61,19 @@ impl From<HardhatArtifact> for CompactContract {
 
 impl From<HardhatArtifact> for ContractBytecode {
     fn from(artifact: HardhatArtifact) -> Self {
-        let bytecode: Option<Bytecode> = artifact.bytecode.as_ref().map(|t| {
-            let mut bcode: Bytecode = t.clone().into();
-            bcode.link_references = artifact.link_references.clone();
-            bcode
+        let HardhatArtifact {
+            abi,
+            bytecode,
+            deployed_bytecode,
+            link_references,
+            deployed_link_references,
+            ..
+        } = artifact;
+        let bytecode = bytecode.map(|object| Bytecode { link_references, ..object.into() });
+        let deployed_bytecode = deployed_bytecode.map(|object| {
+            Bytecode { link_references: deployed_link_references, ..object.into() }.into()
         });
-
-        let deployed_bytecode: Option<DeployedBytecode> =
-            artifact.deployed_bytecode.as_ref().map(|t| {
-                let mut bcode: Bytecode = t.clone().into();
-                bcode.link_references = artifact.deployed_link_references.clone();
-                bcode.into()
-            });
-
-        Self { abi: Some(artifact.abi), bytecode, deployed_bytecode }
+        Self { abi: Some(abi), bytecode, deployed_bytecode }
     }
 }
 

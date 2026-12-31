@@ -1,6 +1,8 @@
 use crate::{
-    cmd::{rpc_provider, tip20::send_tip20_transaction},
-    tempo::print_payload,
+    cmd::{
+        print_json_success_or, resolve, rpc_provider, rpc_provider_and_addresses,
+        tip20::send_tip20_transaction,
+    },
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
@@ -142,8 +144,7 @@ async fn create(
     send_tx: SendTxOpts,
     tx: TxParams,
 ) -> Result<()> {
-    let provider = rpc_provider(&send_tx.eth.rpc)?;
-    let admin = admin.resolve(&provider).await?;
+    let (provider, [admin]) = rpc_provider_and_addresses(&send_tx.eth.rpc, [admin]).await?;
 
     let mut members = Vec::with_capacity(accounts.len());
     for account in accounts {
@@ -173,8 +174,7 @@ async fn create(
 
 async fn modify(kind: PolicyKind, args: MembershipArgs) -> Result<()> {
     let MembershipArgs { action, policy_id, account, send_tx, tx } = args;
-    let provider = rpc_provider(&send_tx.eth.rpc)?;
-    let account = account.resolve(&provider).await?;
+    let [account] = resolve(&send_tx.eth.rpc, [account]).await?;
     warn_if_virtual(account)?;
 
     let flag = matches!(action, MembershipAction::Add);
@@ -206,29 +206,29 @@ async fn info(policy_id: u64, rpc: RpcOpts) -> Result<()> {
 
     if !registry.policyExists(policy_id).call().await? {
         let payload = json!({ "policy_id": policy_id, "exists": false, "builtin": builtin });
-        return print_payload(payload, |_| sh_println!("Policy {policy_id} does not exist"));
+        return print_json_success_or(payload, format!("Policy {policy_id} does not exist"));
     }
 
     let data = registry.policyData(policy_id).call().await?;
+    let policy_type = policy_type_label(data.policyType);
     let payload = json!({
         "policy_id": policy_id,
         "exists": true,
         "builtin": builtin,
-        "policy_type": policy_type_label(data.policyType),
+        "policy_type": policy_type,
         "admin": format!("{}", data.admin),
     });
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Policy ID: {}\n\
+    print_json_success_or(
+        payload,
+        format!(
+            "Policy ID: {policy_id}\n\
              Built-in:  {}\n\
-             Type:      {}\n\
+             Type:      {policy_type}\n\
              Admin:     {}",
-            payload["policy_id"],
-            payload["builtin"].as_str().unwrap_or("no"),
-            payload["policy_type"].as_str().unwrap_or_default(),
-            payload["admin"].as_str().unwrap_or_default(),
-        )
-    })
+            builtin.unwrap_or("no"),
+            data.admin,
+        ),
+    )
 }
 
 async fn check(
@@ -237,8 +237,7 @@ async fn check(
     role: Option<PolicyRole>,
     rpc: RpcOpts,
 ) -> Result<()> {
-    let provider = rpc_provider(&rpc)?;
-    let address = address.resolve(&provider).await?;
+    let (provider, [address]) = rpc_provider_and_addresses(&rpc, [address]).await?;
     let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, provider);
     let (role_label, authorized) = match role {
         None => ("transfer", registry.isAuthorized(policy_id, address).call().await?),
@@ -259,18 +258,15 @@ async fn check(
         "role": role_label,
         "authorized": authorized,
     });
-    print_payload(payload, |payload| {
-        sh_println!(
-            "Policy ID:  {}\n\
-             Address:    {}\n\
-             Role:       {}\n\
-             Authorized: {}",
-            payload["policy_id"],
-            payload["address"].as_str().unwrap_or_default(),
-            payload["role"].as_str().unwrap_or_default(),
-            payload["authorized"].as_bool().unwrap_or_default(),
-        )
-    })
+    print_json_success_or(
+        payload,
+        format!(
+            "Policy ID:  {policy_id}\n\
+             Address:    {address}\n\
+             Role:       {role_label}\n\
+             Authorized: {authorized}"
+        ),
+    )
 }
 
 /// Warn (but don't fail) on virtual members; only T3+ chains reject them on-chain.

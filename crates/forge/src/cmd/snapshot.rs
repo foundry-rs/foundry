@@ -2,10 +2,7 @@ use super::test;
 use crate::result::{SuiteTestResult, TestKindReport, TestOutcome};
 use alloy_primitives::{U256, map::HashMap};
 use clap::{Parser, ValueHint, builder::RangedU64ValueParser};
-use comfy_table::{
-    Cell, Color, Row, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Color, Row, Table};
 use eyre::{Context, Result};
 use foundry_cli::utils::STATIC_FUZZ_SEED;
 use foundry_common::shell;
@@ -44,7 +41,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with_all = ["snap", "list", "debug", "mutate"],
+        conflicts_with_all = ["snap", "list", "debug", "mutate", "showmap_out"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -57,7 +54,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with_all = ["diff", "list", "debug", "mutate"],
+        conflicts_with_all = ["diff", "list", "debug", "mutate", "showmap_out"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -112,8 +109,10 @@ impl GasSnapshotArgs {
 
     pub async fn run(mut self) -> Result<()> {
         // Default to a static fuzz seed so gas snapshots are deterministic,
-        // but allow the user to override it via `--fuzz-seed`.
-        if self.test.fuzz_seed.is_none() {
+        // but allow the user to override it via `--fuzz-seed` or `FOUNDRY_FUZZ_SEED`.
+        if self.test.fuzz_seed.is_none()
+            && std::env::var_os("FOUNDRY_FUZZ_SEED").is_none_or(|seed| seed.is_empty())
+        {
             self.test.fuzz_seed = Some(U256::from_be_bytes(STATIC_FUZZ_SEED));
         }
 
@@ -121,6 +120,9 @@ impl GasSnapshotArgs {
         // Listing, debugging, and mutation testing leave no gas measurements to snapshot.
         if self.test.list || self.test.debug || self.test.mutate.is_some() {
             return Ok(());
+        }
+        if self.test.showmap_out.is_some() {
+            return outcome.ensure_ok(self.test.junit || shell::is_json());
         }
         if !shell::is_quiet()
             && !outcome.allow_failure
@@ -133,7 +135,7 @@ impl GasSnapshotArgs {
                 self.snap.display()
             )?;
         }
-        outcome.ensure_ok(false)?;
+        outcome.ensure_ok(self.test.junit || shell::is_json())?;
         let baseline = if let Some(path) = self.diff.as_ref().or(self.check.as_ref()) {
             read_gas_snapshot(path.as_ref().unwrap_or(&self.snap))?
         } else {
@@ -434,12 +436,7 @@ fn write_to_gas_snapshot_file(
 }
 
 fn build_gas_snapshot_table(tests: &[GasSnapshotEntry]) -> Table {
-    let mut table = Table::new();
-    if shell::is_markdown() {
-        table.load_style(ASCII_MARKDOWN);
-    } else {
-        table.load_style(ASCII_FULL.with_rounded_corners());
-    }
+    let mut table = shell::table();
 
     table.set_header(vec![
         Cell::new("Contract").fg(Color::Cyan),

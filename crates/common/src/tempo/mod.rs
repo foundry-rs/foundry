@@ -14,31 +14,38 @@ use alloy_primitives::{
 use alloy_provider::Provider;
 use alloy_signer::Signer;
 use alloy_sol_types::SolCall;
+use configurable_account::ConfigurableAccountOwnerKey;
 use eyre::{Context, Result};
 use foundry_wallets::{RawWalletOpts, TempoWalletSpec, WalletOpts, WalletSigner};
+use pq::PqSigningKey;
 use std::sync::Arc;
-pub use tempo_alloy::contracts::precompiles::PATH_USD_ADDRESS;
+pub use tempo_alloy::contracts::precompiles::{OUSD_ADDRESS, PATH_USD_ADDRESS};
 use tempo_alloy::{
+    TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
         DEFAULT_FEE_TOKEN, IFeeManager, INonce, IStablecoinDEX, ITIP20, ITIPFeeAMM,
         NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     },
+    provider::TempoProviderExt,
 };
 use tempo_primitives::{
     TempoAddressExt,
     transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
 };
 
+mod account_signer;
 mod hardfork;
 mod keystore;
 mod lane;
+pub mod pq;
 mod session;
 mod session_policy;
 #[cfg(test)]
 mod test_utils;
 mod tip20;
 
+pub use account_signer::TempoAccountSigner;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{
@@ -65,13 +72,12 @@ mod tests;
 
 /// Reserved Tempo TIP20 fee-token addresses created during Foundry genesis.
 ///
-/// Unlike [`PATH_USD_ADDRESS`], these tokens are not defined by the canonical
-/// `tempo-contracts` crate; they only exist in Foundry's local genesis setup, so
+/// Unlike [`PATH_USD_ADDRESS`] and [`OUSD_ADDRESS`], these tokens are not defined by the
+/// canonical `tempo-contracts` crate; they only exist in Foundry's local genesis setup, so
 /// they are defined here as the single source of truth and re-exported elsewhere.
 pub const ALPHA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000001");
 pub const BETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000002");
 pub const THETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000003");
-pub const OUSD_ADDRESS: Address = address!("0x20c0000000000000000000006a37DA5C996874BE");
 
 /// The balance a Tempo node answers `eth_getBalance` with, since Tempo has no native token.
 pub const NATIVE_BALANCE_PLACEHOLDER: U256 =
@@ -231,15 +237,7 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
             if value.is_empty() {
                 eyre::bail!("env:// {role} requires an environment variable name");
             }
-            let private_key = std::env::var(value).map_err(|err| match err {
-                std::env::VarError::NotPresent => {
-                    eyre::eyre!("environment variable named by env:// is not set")
-                }
-                std::env::VarError::NotUnicode(_) => {
-                    eyre::eyre!("environment variable named by env:// is not valid Unicode")
-                }
-            })?;
-            foundry_wallets::utils::create_private_key_signer(&private_key)
+            foundry_wallets::utils::create_private_key_signer(&signer_env_var(value)?)
         }
         "private-key" => {
             if value.is_empty() {
@@ -280,6 +278,7 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
         "aws" => WalletOpts { aws: true, ..Default::default() }.signer().await,
         "gcp" => WalletOpts { gcp: true, ..Default::default() }.signer().await,
         "turnkey" => WalletOpts { turnkey: true, ..Default::default() }.signer().await,
+        "azure" => WalletOpts { azure: true, ..Default::default() }.signer().await,
         "browser" => {
             let alternative = if sponsor { "--tempo.sponsor-sig or " } else { "" };
             eyre::bail!(
@@ -294,11 +293,33 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
             } else {
                 "value without a scheme".to_string()
             };
+            let post_quantum = if sponsor { "" } else { "ml-dsa-65://KEY, slh-dsa-128s://KEY, " };
             eyre::bail!(
-                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, {post_quantum}or private-key://KEY"
             );
         }
     }
+}
+
+/// Resolves a `--tempo.owner` URI into an owner key: a post-quantum key, or a signer that
+/// [`resolve_tempo_signer`] resolves.
+pub async fn resolve_tempo_owner_key(spec: &str) -> Result<ConfigurableAccountOwnerKey> {
+    if let Some(key) = PqSigningKey::from_uri(spec)? {
+        return Ok(key.into());
+    }
+    resolve_tempo_signer(spec, TempoSignerRole::Owner).await.map(Into::into)
+}
+
+/// Reads the environment variable `name` that a signer URI takes its key from.
+fn signer_env_var(name: &str) -> Result<String> {
+    std::env::var(name).map_err(|err| match err {
+        std::env::VarError::NotPresent => {
+            eyre::eyre!("environment variable named by env:// is not set")
+        }
+        std::env::VarError::NotUnicode(_) => {
+            eyre::eyre!("environment variable named by env:// is not valid Unicode")
+        }
+    })
 }
 
 /// Placeholder rendered by `Debug` impls in place of secret key material.
@@ -389,7 +410,9 @@ where
         || (!tx.is_tempo_aa() && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
 }
 
-async fn stored_user_fee_token<N>(
+/// Returns the fee token `fee_payer` stored in the Tempo fee manager. Fails when the endpoint does
+/// not serve the fee manager, as on a non-Tempo node.
+pub async fn stored_user_fee_token<N>(
     provider: &dyn Provider<N>,
     fee_payer: Address,
 ) -> Result<Option<Address>>
@@ -435,6 +458,19 @@ async fn payable_inferred_fee_token<N: Network>(
     None
 }
 
+/// Fee selection treats a missing token or failed balance lookup as a zero balance.
+async fn fee_token_balance<N: Network>(
+    provider: &dyn Provider<N>,
+    token: Address,
+    account: Address,
+) -> U256 {
+    let tx = N::TransactionRequest::default()
+        .with_to(token)
+        .with_input(ITIP20::balanceOfCall { account }.abi_encode());
+    let Ok(output) = provider.call(tx).await else { return U256::ZERO };
+    ITIP20::balanceOfCall::abi_decode_returns(&output).unwrap_or_default()
+}
+
 /// Returns whether `fee_payer` holds a non-zero balance of at least `needed` in `token`, and the
 /// FeeAMM can swap `max_fee` of `token` to [`DEFAULT_FEE_TOKEN`].
 ///
@@ -450,12 +486,7 @@ async fn can_pay_fee<N: Network>(
     needed: U256,
     max_fee: U256,
 ) -> bool {
-    let balance = async {
-        let call = ITIP20::balanceOfCall { account: fee_payer };
-        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
-        let output = provider.call(tx).await.ok()?;
-        ITIP20::balanceOfCall::abi_decode_returns(&output).ok()
-    };
+    let balance = fee_token_balance(provider, token, fee_payer);
     let swappable = async {
         if token == DEFAULT_FEE_TOKEN {
             return true;
@@ -471,7 +502,7 @@ async fn can_pay_fee<N: Network>(
         })
     };
     let (balance, swappable) = tokio::join!(balance, swappable);
-    swappable && balance.is_some_and(|balance| !balance.is_zero() && balance >= needed)
+    swappable && !balance.is_zero() && balance >= needed
 }
 
 /// Returns the TIP-20 the protocol infers as fee token from `calls` and the amount they transfer.
@@ -639,12 +670,9 @@ where
     P: Provider<N>,
 {
     if let Some(fee_token) = fee_token {
-        let symbol = if let Some(symbol) = known_fee_token_symbol(fee_token) {
-            Some(symbol.to_string())
-        } else if let Some(provider) = provider {
-            resolve_fee_token_symbol(provider, fee_token).await
-        } else {
-            None
+        let symbol = match provider {
+            Some(provider) => resolve_fee_token_symbol(provider, fee_token).await,
+            None => known_fee_token_symbol(fee_token).map(str::to_owned),
         };
         match symbol {
             Some(symbol) => sh_status!("Paying gas in {} ({})", symbol, fee_token)?,
@@ -706,15 +734,7 @@ where
     let max_fee = calc_gas_balance_spending(gas_cap, fee_per_gas);
     let mut balances = Vec::with_capacity(tokens.len());
     for token in tokens {
-        let call = ITIP20::balanceOfCall { account: payer };
-        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
-        let balance = provider
-            .call(tx)
-            .await
-            .ok()
-            .and_then(|output| ITIP20::balanceOfCall::abi_decode_returns(&output).ok())
-            .unwrap_or_default();
-        balances.push((token, balance));
+        balances.push((token, fee_token_balance(provider, token, payer).await));
     }
     let charged = if charges_first {
         balances.first()
@@ -761,12 +781,10 @@ pub async fn maybe_signer(
         Some(TempoWalletSpec::AccessKey { root_account, signer }) => {
             Some(TempoAccountsWallet::from_secp256k1(root_account, signer, None))
         }
-        Some(TempoWalletSpec::Store { from }) => {
-            match TempoAccountsWallet::try_from_default_store()? {
-                Some(store) if store.has_account(from)? => Some(store),
-                _ => None,
-            }
-        }
+        Some(TempoWalletSpec::Store { from }) => match try_tempo_accounts_wallet()? {
+            Some(store) if store.has_account(from)? => Some(store),
+            _ => None,
+        },
     };
     let tempo_wallet = match chain_id {
         Some(chain_id) => tempo_wallet.map(|wallet| wallet.with_chain_id(chain_id)),
@@ -811,4 +829,27 @@ where
 {
     eyre::ensure!(!tx.is_tempo_aa(), BROWSER_TEMPO_OPTIONS_ERROR);
     Ok(())
+}
+
+/// Remaining spending limit for `token` and, on T3+, the current period end.
+pub async fn remaining_limit<P: Provider<TempoNetwork>>(
+    provider: &P,
+    root_account: Address,
+    key_address: Address,
+    token: Address,
+    is_t3: bool,
+) -> Result<(U256, Option<u64>)> {
+    if is_t3 {
+        let limit = provider
+            .get_keychain_remaining_limit_with_period(root_account, key_address, token)
+            .await?;
+        Ok((limit.remaining, Some(limit.periodEnd)))
+    } else {
+        let remaining = provider
+            .account_keychain()
+            .getRemainingLimit(root_account, key_address, token)
+            .call()
+            .await?;
+        Ok((remaining, None))
+    }
 }

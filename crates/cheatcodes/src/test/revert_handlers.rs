@@ -6,10 +6,7 @@ use foundry_common::ContractsByArtifact;
 use foundry_evm_core::decode::RevertDecoder;
 use spec::Vm;
 
-use super::{
-    assume::{AcceptableRevertParameters, AssumeNoRevert},
-    expect::ExpectedRevert,
-};
+use super::{assume::AssumeNoRevert, expect::ExpectedRevert};
 
 /// For some cheatcodes we may internally change the status of the call, i.e. in `expectRevert`.
 /// Solidity will see a successful call and attempt to decode the return data. Therefore, we need
@@ -22,50 +19,31 @@ pub static DUMMY_CALL_OUTPUT: Bytes = Bytes::from_static(&[0u8; 8192]);
 /// Same reasoning as [DUMMY_CALL_OUTPUT], but for creates.
 pub const DUMMY_CREATE_ADDRESS: Address = Address::with_last_byte(1);
 
-/// Common parameters for expected or assumed reverts. Allows for code reuse.
-pub(crate) trait RevertParameters {
-    fn reverter(&self) -> Option<Address>;
-    fn reason(&self) -> Option<&[u8]>;
-    fn partial_match(&self) -> bool;
-}
-
-impl RevertParameters for AcceptableRevertParameters {
-    fn reverter(&self) -> Option<Address> {
-        self.reverter
-    }
-
-    fn reason(&self) -> Option<&[u8]> {
-        Some(&self.reason)
-    }
-
-    fn partial_match(&self) -> bool {
-        self.partial_match
-    }
+/// The reverter, reason and matching mode that `handle_revert` checks a revert against.
+struct RevertParameters<'a> {
+    reverter: Option<Address>,
+    reason: Option<&'a [u8]>,
+    partial_match: bool,
 }
 
 /// Core logic for handling reverts that may or may not be expected (or assumed).
 fn handle_revert(
     is_cheatcode: bool,
-    revert_params: &impl RevertParameters,
+    revert_params: &RevertParameters<'_>,
     status: InstrStop,
     retdata: &Bytes,
     known_contracts: &Option<ContractsByArtifact>,
     reverter: Option<&Address>,
 ) -> Result<(), Error> {
     // If expected reverter address is set then check it matches the actual reverter.
-    if let (Some(expected_reverter), Some(&actual_reverter)) = (revert_params.reverter(), reverter)
+    if let (Some(expected_reverter), Some(&actual_reverter)) = (revert_params.reverter, reverter)
         && expected_reverter != actual_reverter
     {
-        return Err(fmt_err!(
-            "Reverter != expected reverter: {} != {}",
-            actual_reverter,
-            expected_reverter
-        ));
+        bail!("Reverter != expected reverter: {} != {}", actual_reverter, expected_reverter);
     }
 
-    let expected_reason = revert_params.reason();
     // If None, accept any revert.
-    let Some(expected_reason) = expected_reason else {
+    let Some(expected_reason) = revert_params.reason else {
         return Ok(());
     };
 
@@ -79,7 +57,7 @@ fn handle_revert(
     };
 
     // Compare only the first 4 bytes if partial match.
-    if revert_params.partial_match()
+    if revert_params.partial_match
         && let (Some(actual_prefix), Some(expected_prefix)) =
             (actual_revert.get(..4), expected_reason.get(..4))
         && actual_prefix == expected_prefix
@@ -115,11 +93,11 @@ fn handle_revert(
     // disambiguate. Note that `retdata` is the original revert data, unlike `actual_reason`,
     // which may have been synthesized from the status or unwrapped by `decode_revert`.
     if expected == actual {
-        return Err(fmt_err!(
+        bail!(
             "Error != expected error: {actual} (raw {}) != {expected} (raw {})",
             hex::encode_prefixed(retdata),
             hex::encode_prefixed(expected_reason)
-        ));
+        );
     }
 
     Err(fmt_err!("Error != expected error: {} != {}", actual, expected))
@@ -142,7 +120,11 @@ pub(crate) fn handle_assume_no_revert(
             .find_map(|reason| {
                 handle_revert(
                     false,
-                    reason,
+                    &RevertParameters {
+                        reverter: reason.reverter,
+                        reason: Some(&reason.reason),
+                        partial_match: reason.partial_match,
+                    },
                     status,
                     retdata,
                     known_contracts,
@@ -179,16 +161,18 @@ pub(crate) fn handle_expect_revert(
         );
     }
 
+    let revert_params = RevertParameters {
+        reverter: expected_revert.reverter,
+        reason: expected_revert.reason.as_deref().map(|reason| &reason[..]),
+        partial_match: expected_revert.partial_match,
+    };
+
     if expected_revert.count == 0 {
         // If no specific reason or reverter is expected, we just check if it reverted
         if expected_revert.reverter.is_none() && expected_revert.reason.is_none() {
             ensure!(status.is_success(), "call reverted when it was expected not to revert");
             return Ok(success_return());
         }
-
-        // Flags to track if the reason and reverter match.
-        let mut reason_match = expected_revert.reason.as_ref().map(|_| false);
-        let mut reverter_match = expected_revert.reverter.as_ref().map(|_| false);
 
         // If we expect no reverts with a specific reason/reverter, but got a revert,
         // we need to check if it matches our criteria
@@ -198,25 +182,12 @@ pub(crate) fn handle_expect_revert(
         } else {
             // We got a revert, but we expected 0 reverts
             // We need to check if this revert matches our expected criteria
-
-            // Reverter check
-            if let (Some(expected_reverter), Some(actual_reverter)) =
-                (expected_revert.reverter, expected_revert.reverted_by)
-                && expected_reverter == actual_reverter
-            {
-                reverter_match = Some(true);
-            }
-
-            // Reason check
-            let expected_reason = expected_revert.reason();
-            if let Some(expected_reason) = expected_reason {
-                let mut actual_revert: Vec<u8> = retdata.to_vec();
-                actual_revert = decode_revert(actual_revert);
-
-                if actual_revert == expected_reason {
-                    reason_match = Some(true);
-                }
-            }
+            let decoded_revert = decode_revert(retdata.to_vec());
+            let expected_reason = revert_params.reason;
+            let reason_match = expected_reason.map(|reason| decoded_revert == reason);
+            let reverter_match = expected_revert
+                .reverter
+                .map(|reverter| expected_revert.reverted_by == Some(reverter));
 
             match (reason_match, reverter_match) {
                 (Some(true), Some(true)) => Err(fmt_err!(
@@ -235,8 +206,6 @@ pub(crate) fn handle_expect_revert(
                 _ => {
                     // The revert doesn't match our criteria, which means it's a different revert
                     // For expectRevert with count=0, any revert should fail the test
-                    let decoded_revert = decode_revert(retdata.to_vec());
-
                     // Provide more specific error messages based on what was expected
                     if let Some(reverter) = expected_revert.reverter {
                         if expected_revert.reason.is_some() {
@@ -269,7 +238,7 @@ pub(crate) fn handle_expect_revert(
 
         handle_revert(
             is_cheatcode,
-            expected_revert,
+            &revert_params,
             status,
             &retdata,
             known_contracts,
@@ -291,27 +260,7 @@ pub fn expect_revert_mismatch(
     retdata: &Bytes,
     known_contracts: &Option<ContractsByArtifact>,
 ) -> Option<Error> {
-    struct Expected<'a> {
-        reason: Option<&'a [u8]>,
-        partial_match: bool,
-        reverter: Option<Address>,
-    }
-
-    impl RevertParameters for Expected<'_> {
-        fn reverter(&self) -> Option<Address> {
-            self.reverter
-        }
-
-        fn reason(&self) -> Option<&[u8]> {
-            self.reason
-        }
-
-        fn partial_match(&self) -> bool {
-            self.partial_match
-        }
-    }
-
-    let expected = Expected { reason, partial_match, reverter };
+    let expected = RevertParameters { reason, partial_match, reverter };
     handle_revert(false, &expected, status, retdata, known_contracts, reverted_by.as_ref()).err()
 }
 
@@ -327,7 +276,7 @@ fn stringify(data: &[u8]) -> String {
 
 fn decode_revert(revert: Vec<u8>) -> Vec<u8> {
     if matches!(
-        revert.get(..4).map(|s| s.try_into().unwrap()),
+        revert.first_chunk::<4>().copied(),
         Some(Vm::CheatcodeError::SELECTOR | alloy_sol_types::Revert::SELECTOR)
     ) && let Ok(decoded) = Vec::<u8>::abi_decode(&revert[4..])
     {

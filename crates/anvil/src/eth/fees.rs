@@ -10,6 +10,7 @@ use alloy_consensus::{BlockHeader, Transaction, TxReceipt};
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_network::Network;
 use alloy_primitives::{B256, Bytes};
+use alloy_rpc_types::TransactionRequest;
 use futures::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -35,9 +36,6 @@ pub const INITIAL_BASE_FEE: u64 = 1_000_000_000;
 
 /// Initial default gas price for the first block
 pub const INITIAL_GAS_PRICE: u128 = 1_875_000_000;
-
-/// Bounds the amount the base fee can change between blocks.
-pub const BASE_FEE_CHANGE_DENOMINATOR: u128 = 8;
 
 /// Minimum suggested priority fee
 pub const MIN_SUGGESTED_PRIORITY_FEE: u128 = 1e9 as u128;
@@ -111,14 +109,7 @@ impl BaseFeeRules {
                 let inherited = optimism::OptimismBaseFeeRules::decode(header.extra_data());
                 ParentHeaderFees {
                     base_fee: inherited.map_or_else(
-                        || {
-                            calc_next_block_base_fee(
-                                header.gas_used(),
-                                header.gas_limit(),
-                                header.base_fee_per_gas().unwrap_or_default(),
-                                fallback,
-                            )
-                        },
+                        || Self::Standard(fallback).parent_header_fees(header).base_fee,
                         |rules| rules.next_block_base_fee(header),
                     ),
                     extra_data: inherited
@@ -291,16 +282,6 @@ impl FeeManager {
 
     pub fn is_eip4844(&self) -> bool {
         self.state.read().rules.spec_id.enables(SpecId::CANCUN)
-    }
-
-    /// Calculates the current blob gas price
-    pub fn blob_gas_price(&self) -> u128 {
-        let state = self.state.read();
-        if state.rules.spec_id.enables(SpecId::CANCUN) {
-            state.blob_excess_gas_and_price.blob_gasprice
-        } else {
-            0
-        }
     }
 
     pub fn base_fee(&self) -> u64 {
@@ -479,8 +460,6 @@ where
     new_blocks: ChainNotifications,
     /// contains all fee history related entries
     cache: FeeHistoryCache,
-    /// number of items to consider
-    fee_history_limit: u64,
     /// a type that can fetch ethereum-storage data
     storage_info: StorageInfo<N>,
 }
@@ -495,41 +474,22 @@ where
         cache: FeeHistoryCache,
         storage_info: StorageInfo<N>,
     ) -> Self {
-        Self {
-            fees,
-            new_blocks,
-            cache,
-            fee_history_limit: MAX_FEE_HISTORY_CACHE_SIZE,
-            storage_info,
-        }
-    }
-
-    /// Returns the configured history limit
-    pub const fn fee_history_limit(&self) -> u64 {
-        self.fee_history_limit
+        Self { fees, new_blocks, cache, storage_info }
     }
 
     /// Inserts a new cache entry for the given block
     pub(crate) fn insert_cache_entry_for_block(&self, hash: B256, header: &impl BlockHeader) {
-        let (result, block_number) = self.create_cache_entry(hash, header);
-        self.insert_cache_entry(result, block_number);
-    }
-
-    /// Create a new history entry for the block
-    fn create_cache_entry(
-        &self,
-        hash: B256,
-        header: &impl BlockHeader,
-    ) -> (FeeHistoryCacheItem, Option<u64>) {
-        create_fee_history_cache_item(hash, header, &self.storage_info, self.fees.blob_params())
-    }
-
-    fn insert_cache_entry(&self, item: FeeHistoryCacheItem, block_number: Option<u64>) {
-        insert_fee_history_cache_item(&self.cache, item, block_number, self.fee_history_limit);
+        let (item, block_number) = create_fee_history_cache_item(
+            hash,
+            header,
+            &self.storage_info,
+            self.fees.blob_params(),
+        );
+        insert_fee_history_cache_item(&self.cache, item, block_number);
     }
 }
 
-/// Inserts an entry into the fee history cache and trims it back to `fee_history_limit`.
+/// Inserts an entry into the fee history cache and trims it back to [`MAX_FEE_HISTORY_CACHE_SIZE`].
 ///
 /// Used by the async [`FeeHistoryService`]. The `eth_feeHistory` fallback applies the same bounded
 /// insertion policy to a batch under one lock.
@@ -537,7 +497,6 @@ pub(crate) fn insert_fee_history_cache_item(
     cache: &FeeHistoryCache,
     item: FeeHistoryCacheItem,
     block_number: Option<u64>,
-    fee_history_limit: u64,
 ) {
     if let Some(block_number) = block_number {
         trace!(target: "fees", "insert new history item={:?} for {}", item, block_number);
@@ -548,7 +507,7 @@ pub(crate) fn insert_fee_history_cache_item(
         // `pop_first` is saturating and correct regardless of insertion order, unlike the
         // previous index math which could underflow when the `eth_feeHistory` fallback inserts
         // entries out of order.
-        while cache.len() as u64 > fee_history_limit {
+        while cache.len() as u64 > MAX_FEE_HISTORY_CACHE_SIZE {
             cache.pop_first();
         }
     }
@@ -794,6 +753,17 @@ impl FeeDetails {
                 })
             }
         }
+    }
+
+    /// Returns the fees of a call request, which pays nothing when it sets no fee or tip.
+    pub fn for_call(request: &TransactionRequest) -> Result<Self, BlockchainError> {
+        Ok(Self::new(
+            request.gas_price,
+            request.max_fee_per_gas,
+            request.max_priority_fee_per_gas,
+            request.max_fee_per_blob_gas,
+        )?
+        .or_zero_fees())
     }
 }
 

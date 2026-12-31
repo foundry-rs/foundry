@@ -257,10 +257,12 @@ impl<'a> Backtrace<'a> {
         let mut frame = BacktraceFrame::new(contract_address);
 
         // Try to get source location from PC mapper. State diffs record only some steps, so a last
-        // SLOAD or SSTORE that did not end the frame does not point at where it ended.
+        // storage or transient storage access that did not end the frame does not point at where
+        // it ended.
         if !self.disable_source_locs
             && let Some(last_step) = trace.steps.last().filter(|step| {
-                step.status.is_some() || !matches!(step.op.get(), op::SLOAD | op::SSTORE)
+                step.status.is_some()
+                    || !matches!(step.op.get(), op::SLOAD | op::SSTORE | op::TLOAD | op::TSTORE)
             })
             && let Some(source_location) =
                 self.pc_mappers.get(&contract_address).and_then(|m| m.map_pc(last_step.pc as usize))

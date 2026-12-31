@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::{task::JoinHandle, time::Interval};
+use tokio::{sync::OwnedMutexGuard, task::JoinHandle, time::Interval};
 
 /// The type that drives the blockchain's state
 ///
@@ -187,6 +187,7 @@ where
             && let Some(work) = pin.queued.pop_front()
         {
             let backend = backend.clone();
+            let lock_backend = backend.clone();
             let generation = work.generation;
             let pause_epoch = work.pause_epoch;
             let block_time = work.block_time;
@@ -194,39 +195,49 @@ where
             let pool = pin.pool.clone();
             let miner = pin.miner.clone();
 
-            // we spawn this on as blocking task because this can be blocking for a while in
-            // forking mode, because of all the rpc calls to fetch the required state
-            let handle = tokio::runtime::Handle::current();
-            let mining = tokio::task::spawn_blocking(move || {
-                handle.block_on(async move {
-                    let mining_guard = backend.lock_mining_owned().await;
-                    // Mining was paused after this candidate was selected, so skip it even if
-                    // it has resumed since. Ready transactions are mined by auto mining on
-                    // resume, or by the next tick.
-                    if miner.is_stale(pause_epoch) {
-                        return (Ok(None), backend, generation, block_time);
-                    }
-                    let transactions = pool.ready_transactions().take(selected).collect::<Vec<_>>();
-                    if selected > 0 && transactions.is_empty() {
-                        return (Ok(None), backend, generation, block_time);
-                    }
-                    trace!(target: "miner", "creating new block");
-                    // Only auto mining waits for transactions deferred by a fork error; a block
-                    // time tick mines the block even if it ends up empty.
-                    let result = backend
-                        .mine_block_locked(transactions, false, !block_time)
-                        .await
-                        .map(|outcome| {
-                            let block_number = outcome.block_number;
-                            if let Some(delay) = pool.on_mined_block(outcome) {
-                                miner.retry_ready_transactions(delay);
-                            }
-                            trace!(target: "miner", "created new block: {block_number}");
-                            Some(block_number)
-                        });
-                    drop(mining_guard);
-                    (result, backend, generation, block_time)
+            let mine = move |mining_guard: OwnedMutexGuard<()>| async move {
+                // Mining was paused after this candidate was selected, so skip it even if it has
+                // resumed since. Ready transactions are mined by auto mining on resume, or by the
+                // next tick.
+                if miner.is_stale(pause_epoch) {
+                    return (Ok(None), backend, generation, block_time);
+                }
+                let transactions = pool.mineable_transactions().take(selected).collect::<Vec<_>>();
+                if selected > 0 && transactions.is_empty() {
+                    return (Ok(None), backend, generation, block_time);
+                }
+                trace!(target: "miner", "creating new block");
+                // Only auto mining waits for transactions deferred by a fork error; a block time
+                // tick mines the block even if it ends up empty.
+                let result = backend.mine_block_locked(transactions, false, !block_time).await.map(
+                    |mut outcome| {
+                        let block_number = outcome.block_number;
+                        pool.add_expired_transactions(&mut outcome);
+                        if let Some(delay) = pool.on_mined_block(outcome) {
+                            miner.retry_ready_transactions(delay);
+                        }
+                        trace!(target: "miner", "created new block: {block_number}");
+                        Some(block_number)
+                    },
+                );
+                drop(mining_guard);
+                (result, backend, generation, block_time)
+            };
+            let mining = tokio::spawn(async move {
+                // Forking mode blocks on rpc calls, so it mines on a blocking task that takes the
+                // lock itself.
+                let mining_guard = lock_backend.lock_mining_owned().await;
+                if !lock_backend.mining_may_block() {
+                    return mine(mining_guard).await;
+                }
+                drop(mining_guard);
+                let handle = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    handle
+                        .block_on(async move { mine(lock_backend.lock_mining_owned().await).await })
                 })
+                .await
+                .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))
             });
             pin.state = ProducerState::Mining(mining);
         }

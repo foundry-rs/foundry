@@ -52,6 +52,20 @@ fund_and_wait() {
   done
 }
 
+# The testnet faucet stopped minting AlphaUSD, BetaUSD, and ThetaUSD. Buy the missing ones with
+# PathUSD on the stablecoin DEX, because the checks pay fees in them and trade them.
+buy_fee_tokens() {
+  local addr="$1" pk="$2" token bal
+  for token in 0x20C0000000000000000000000000000000000001 0x20C0000000000000000000000000000000000002 0x20C0000000000000000000000000000000000003; do
+    bal=$(cast call --rpc-url "$ETH_RPC_URL" "$token" 'balanceOf(address)(uint256)' "$addr")
+    if [[ "$bal" == "0" ]]; then
+      cast erc20 approve 0x20c0000000000000000000000000000000000000 0xdec0000000000000000000000000000000000000 10000000000 --rpc-url "$ETH_RPC_URL" --private-key "$pk" >/dev/null
+      cast send 0xdec0000000000000000000000000000000000000 'swapExactAmountIn(address,address,uint128,uint128)' 0x20c0000000000000000000000000000000000000 "$token" 10000000000 9000000000 --rpc-url "$ETH_RPC_URL" --private-key "$pk" >/dev/null
+      echo "Bought $(cast call --rpc-url "$ETH_RPC_URL" "$token" 'balanceOf(address)(uint256)' "$addr") of $token"
+    fi
+  done
+}
+
 wallet_json_field() {
   local wallet_json="$1"
   local field="$2"
@@ -111,6 +125,9 @@ ADDR="$(wallet_json_field "$wallet_json" address)"
 PK="$(wallet_json_field "$wallet_json" private_key)"
 printf "address: %s\nprivate_key: %s\n" "$ADDR" "$PK"
 fund_and_wait "$ADDR"
+if [[ ${#FEE_TOKEN_ARG[@]} -eq 0 ]]; then
+  buy_fee_tokens "$ADDR" "$PK"
+fi
 
 echo -e "\n=== DEPLOY COUNTER ==="
 cp "$SCRIPT_DIR/contracts/BatchCounter.sol" src/BatchCounter.sol
@@ -1004,7 +1021,7 @@ fi
 # Forking Tempo fetches many accounts at once. Back off longer on rate limits (429)
 # so a burst does not exhaust the retries before genesis is built.
 anvil --tempo "${ANVIL_HARDFORK_ARGS[@]}" "${ANVIL_EPOCH_LENGTH_ARGS[@]}" --fork-url "$ETH_RPC_URL" --port $ANVIL_PORT \
-  --retries 20 --compute-units-per-second 100 --timeout 60000 &
+  --retries 60 --compute-units-per-second 100 --timeout 60000 &
 ANVIL_PID=$!
 
 # Ensure anvil is stopped on script exit

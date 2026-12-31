@@ -32,7 +32,7 @@ pub enum EdgeCovKind {
 }
 
 /// Configuration for [`EdgeCovInspector`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EdgeCovConfig {
     /// Which edge coverage representation should be collected.
     pub kind: EdgeCovKind,
@@ -49,12 +49,6 @@ impl EdgeCovConfig {
     /// Legacy fixed-size hash ID configuration.
     pub const fn legacy_hash_ids() -> Self {
         Self::new(EdgeCovKind::Hash, false)
-    }
-}
-
-impl Default for EdgeCovConfig {
-    fn default() -> Self {
-        Self::new(EdgeCovKind::CollisionFree, false)
     }
 }
 

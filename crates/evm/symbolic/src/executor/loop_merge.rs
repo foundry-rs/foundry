@@ -7,7 +7,7 @@
 //! condition, gives escaping paths back to the worklist, and joins the paths that reach the loop
 //! exit into one state whose stack selects each path's words by its branch conditions.
 
-use super::*;
+use super::{merge::is_pure_stack_opcode, *};
 
 /// Maximum number of instructions run in a loop region.
 const MAX_REGION_STEPS: usize = 64 * 1024;
@@ -37,12 +37,27 @@ pub(crate) struct LoopMerge {
     /// failed only in one context, such as a nearly used path budget, so its loop then forks as
     /// without merging.
     failed: HashSet<(SymBytes, usize)>,
+    /// How many regions the run explored. Exploring one can record facts in `SymCx`, such as hash
+    /// preimages, that later simplifications of the same path read.
+    explored_regions: usize,
 }
 
 impl LoopMerge {
     /// Forgets the loops and attempts of the previous run.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub(super) const fn candidate_seen(&self) -> bool {
+        self.candidate_seen
+    }
+
+    pub(super) const fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub(super) const fn explored_regions(&self) -> usize {
+        self.explored_regions
     }
 }
 
@@ -80,6 +95,8 @@ struct JoinedRegion {
     stack: SymStack,
     depth: usize,
     leaves: usize,
+    /// Whether any joined iteration read `ORIGIN` (over-approximated across joined iterations).
+    reads_origin: bool,
 }
 
 impl SymbolicExecutor {
@@ -92,11 +109,7 @@ impl SymbolicExecutor {
         err: SymbolicError,
         completed_paths: usize,
     ) -> SymbolicRunResult {
-        let first = SymbolicRunResult::Incomplete {
-            kind: err.stop_reason(),
-            reason: err.to_string(),
-            stats: self.stats_with_paths(completed_paths),
-        };
+        let first = self.incomplete_with_paths(&err, completed_paths);
         if !self.stateless_retry_safe
             || !self.loop_merge.candidate_seen
             || self.config.loop_bound.is_some()
@@ -109,21 +122,14 @@ impl SymbolicExecutor {
         // Like the search that remains after a solver unknown, the second pass takes one more
         // timeout, or what is left of the one the first pass started.
         let deadline = self.deadline;
-        if deadline.is_none() {
-            self.deadline = self
-                .config
-                .timeout
-                .filter(|seconds| *seconds > 0)
-                .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
-            self.solver.set_deadline(self.deadline);
-        }
+        self.start_timeout_if_unset();
         self.deferred_incomplete = None;
         self.loop_merge.enabled = true;
         let mut merged_paths = 0;
         let merged = self.run_inner(input, None, &mut merged_paths);
         self.loop_merge.enabled = false;
         self.deadline = deadline;
-        self.solver.set_deadline(deadline);
+        self.cx.set_deadline(deadline);
         let decided = matches!(
             merged,
             Ok(SymbolicRunResult::Safe { .. } | SymbolicRunResult::Counterexample { .. })
@@ -162,10 +168,7 @@ impl SymbolicExecutor {
         taken: &SymBoolExpr,
         dest: usize,
     ) -> bool {
-        if self.config.loop_bound.is_some()
-            || self.equivalence.is_some()
-            || !state.satisfies_branch_target()
-        {
+        if self.config.loop_bound.is_some() || !state.satisfies_branch_target() {
             return false;
         }
         let branch_pc = state.pc - 1;
@@ -189,6 +192,7 @@ impl SymbolicExecutor {
             checked_constraints: 0,
             escapes: Vec::new(),
         };
+        self.loop_merge.explored_regions += 1;
         let Some(joined) = self.explore_region_fork(
             executor,
             code,
@@ -230,6 +234,7 @@ impl SymbolicExecutor {
         state.stack = joined.stack;
         state.pc = exit;
         state.depth = state.depth.max(joined.depth);
+        state.reads_origin |= joined.reads_origin;
         if joined.cond.as_const() != Some(true) {
             let (seed_models, _) = state.split_corpus_seed_models(&joined.cond);
             state.set_corpus_seed_models(seed_models);
@@ -266,9 +271,6 @@ impl SymbolicExecutor {
         // An abstract state is a program counter with the words pushed since the JUMPI, where a
         // known word is a pushed constant. Words below them are unknown.
         type Abstract = (usize, Vec<Option<usize>>);
-        fn pop(stack: &mut Vec<Option<usize>>) -> Option<usize> {
-            stack.pop().flatten()
-        }
         let starts = [(dest, Vec::new()), (branch_pc + 1, Vec::new())];
         let mut index = HashMap::<Abstract, usize>::default();
         let mut states = Vec::<Abstract>::new();
@@ -318,45 +320,37 @@ impl SymbolicExecutor {
                     nexts.push(pc + 1);
                 }
                 opcode::POP => {
-                    pop(&mut stack);
+                    stack.pop();
                     nexts.push(pc + 1);
                 }
-                opcode::JUMP => {
-                    if let Some(target) = pop(&mut stack)
-                        && code.is_valid_jumpdest(target).is_ok_and(|valid| valid)
-                    {
-                        nexts.push(target);
+                opcode::JUMP | opcode::JUMPI => {
+                    let target = stack.pop().flatten();
+                    if op == opcode::JUMPI {
+                        stack.pop();
                     }
-                }
-                opcode::JUMPI => {
-                    let target = pop(&mut stack);
-                    pop(&mut stack);
                     if let Some(target) = target
                         && code.is_valid_jumpdest(target).is_ok_and(|valid| valid)
                     {
                         nexts.push(target);
-                        nexts.push(pc + 1);
+                        if op == opcode::JUMPI {
+                            nexts.push(pc + 1);
+                        }
                     }
                 }
                 opcode::JUMPDEST => nexts.push(pc + 1),
-                opcode::NOT | opcode::ISZERO => {
-                    pop(&mut stack);
-                    stack.push(None);
-                    nexts.push(pc + 1);
-                }
-                opcode::ADDRESS
-                | opcode::CALLER
-                | opcode::ORIGIN
-                | opcode::CALLVALUE
-                | opcode::TIMESTAMP
-                | opcode::NUMBER => {
-                    stack.push(None);
-                    nexts.push(pc + 1);
-                }
-                // The remaining region opcodes pop two words and push one.
+                // The remaining region opcodes pop their operands and push one unknown word.
                 _ if is_region_opcode(op) => {
-                    pop(&mut stack);
-                    pop(&mut stack);
+                    let operands = match op {
+                        opcode::NOT | opcode::ISZERO => 1,
+                        opcode::ADDRESS
+                        | opcode::CALLER
+                        | opcode::ORIGIN
+                        | opcode::CALLVALUE
+                        | opcode::TIMESTAMP
+                        | opcode::NUMBER => 0,
+                        _ => 2,
+                    };
+                    stack.truncate(stack.len().saturating_sub(operands));
                     stack.push(None);
                     nexts.push(pc + 1);
                 }
@@ -428,12 +422,12 @@ impl SymbolicExecutor {
         fallthrough_state.constraints.push(not_taken.clone());
         fallthrough_state.set_corpus_seed_models(not_taken_seed_models);
 
-        let taken_joined = if self.region_path_is_feasible(&taken_state, region)? {
+        let taken_joined = if self.region_path_is_feasible(&mut taken_state, region)? {
             self.explore_region(executor, code, taken_state, region)?
         } else {
             None
         };
-        let fallthrough_joined = if self.region_path_is_feasible(&fallthrough_state, region)? {
+        let fallthrough_joined = if self.region_path_is_feasible(&mut fallthrough_state, region)? {
             self.explore_region(executor, code, fallthrough_state, region)?
         } else {
             None
@@ -473,6 +467,7 @@ impl SymbolicExecutor {
                     stack,
                     depth: taken_joined.depth.max(fallthrough_joined.depth),
                     leaves: taken_joined.leaves + fallthrough_joined.leaves,
+                    reads_origin: taken_joined.reads_origin || fallthrough_joined.reads_origin,
                 })
             }
         })
@@ -510,6 +505,7 @@ impl SymbolicExecutor {
                     stack: state.stack.clone(),
                     depth: state.depth,
                     leaves: 1,
+                    reads_origin: state.reads_origin,
                 }));
             }
             region.steps += 1;
@@ -562,17 +558,16 @@ impl SymbolicExecutor {
 
     /// Returns whether the constraints of a region path are satisfiable, or `None` when only the
     /// solver could tell or the region used up its check budget.
-    fn region_path_is_feasible(&mut self, state: &PathState, region: &mut Region) -> Option<bool> {
+    fn region_path_is_feasible(
+        &mut self,
+        state: &mut PathState,
+        region: &mut Region,
+    ) -> Option<bool> {
         region.checked_constraints += state.constraints.len();
         if region.checked_constraints > MAX_REGION_CHECKED_CONSTRAINTS {
             return None;
         }
-        let replayable_storage = state.world.replay_storage_symbols();
-        match self.solver.branch_feasibility_with_replayable_storage(
-            &mut self.cx,
-            &state.constraints,
-            &replayable_storage,
-        ) {
+        match self.branch_feasibility_with_state(state) {
             Ok(BranchFeasibility::Sat) => Some(true),
             Ok(BranchFeasibility::Unsat) => Some(false),
             Ok(BranchFeasibility::NeedsSolver) | Err(_) => None,
@@ -584,42 +579,9 @@ impl SymbolicExecutor {
 /// while no branch target is pending, so a loop region can run it. The region checks the
 /// destinations of jumps.
 const fn is_region_opcode(op: u8) -> bool {
-    matches!(
-        op,
-        opcode::PUSH0..=opcode::PUSH32
-            | opcode::DUP1..=opcode::DUP16
-            | opcode::SWAP1..=opcode::SWAP16
-            | opcode::POP
-            | opcode::JUMP
-            | opcode::JUMPI
-            | opcode::JUMPDEST
-            | opcode::ADD
-            | opcode::SUB
-            | opcode::MUL
-            | opcode::DIV
-            | opcode::SDIV
-            | opcode::MOD
-            | opcode::SMOD
-            | opcode::AND
-            | opcode::OR
-            | opcode::XOR
-            | opcode::NOT
-            | opcode::LT
-            | opcode::GT
-            | opcode::SLT
-            | opcode::SGT
-            | opcode::EQ
-            | opcode::ISZERO
-            | opcode::SHL
-            | opcode::SHR
-            | opcode::SAR
-            | opcode::BYTE
-            | opcode::SIGNEXTEND
-            | opcode::ADDRESS
-            | opcode::CALLER
-            | opcode::ORIGIN
-            | opcode::CALLVALUE
-            | opcode::TIMESTAMP
-            | opcode::NUMBER
-    )
+    is_pure_stack_opcode(op)
+        || matches!(
+            op,
+            opcode::JUMP | opcode::JUMPI | opcode::DIV | opcode::SDIV | opcode::MOD | opcode::SMOD
+        )
 }

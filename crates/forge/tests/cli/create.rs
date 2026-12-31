@@ -10,7 +10,10 @@ use alloy_primitives::{U256, hex};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use anvil::{NodeConfig, spawn};
-use foundry_common::tempo::ALPHA_USD_ADDRESS;
+use foundry_common::tempo::{
+    ALPHA_USD_ADDRESS, PATH_USD_ADDRESS, lane_nonce,
+    pq::{PqKeyType, PqSigningKey},
+};
 use foundry_compilers::artifacts::{BytecodeHash, remappings::Remapping};
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{
@@ -426,6 +429,29 @@ async fn create_pays_no_tempo_tip_by_default(prj: _, cmd: _) {
     }
 }
 
+// A deployment on a Tempo 2D nonce lane takes the lane's nonce, not the protocol nonce.
+#[forgetest_init]
+async fn create_uses_tempo_lane_nonce(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let rpc = handle.http_endpoint();
+    let sender = handle.dev_accounts().next().unwrap();
+    let pk = hex::encode(handle.dev_wallets().next().unwrap().credential().to_bytes());
+
+    // The first deployment moves the protocol nonce ahead of lane 3's.
+    for args in [&[][..], &["--tempo.nonce-key", "3"][..]] {
+        cmd.forge_fuse()
+            .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+            .args(["--rpc-url", &rpc, "--private-key", &pk, "--broadcast", "--timeout", "10"])
+            .args(args)
+            .assert_success();
+    }
+
+    assert_eq!(lane_nonce(&provider, sender, U256::from(3)).await.unwrap(), 1);
+}
+
 #[forgetest_init]
 async fn create_broadcasts_with_local_tempo_sponsor(prj: _, cmd: _) {
     prj.initialize_default_contracts();
@@ -817,6 +843,67 @@ Error: deployment transaction failed (receipt status 0): [..]
 "#]]);
 }
 
+/// `forge create --tempo.pq-key` deploys from a post-quantum key's own address. An access key of
+/// another account cannot deploy.
+#[forgetest_init]
+async fn create_from_tempo_post_quantum_key(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| config.bytecode_hash = BytecodeHash::None);
+
+    let (api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let contract = format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}");
+    let fee_token = ALPHA_USD_ADDRESS.to_string();
+    let root = handle.dev_accounts().next().unwrap();
+
+    for key_type in [PqKeyType::MlDsa65, PqKeyType::SlhDsa128s] {
+        let key = PqSigningKey::random(key_type);
+        let address = key.address();
+        api.anvil_deal_tip20(address, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+            .await
+            .unwrap();
+        let uri = format!("{key_type}://{}", key.private_key());
+        let args = [
+            "create",
+            contract.as_str(),
+            "--broadcast",
+            "--rpc-url",
+            &rpc,
+            "--tempo.fee-token",
+            &fee_token,
+            "--tempo.pq-key",
+            &uri,
+        ];
+
+        let stdout = cmd.forge_fuse().args(args).assert_success().get_output().stdout_lossy();
+        let block = provider.get_block_number().await.unwrap();
+        let receipt = provider.get_block_receipts(block.into()).await.unwrap().unwrap();
+        let receipt = receipt.last().unwrap();
+        assert!(receipt.status());
+        assert_eq!(receipt.from(), address);
+        let deployed = receipt.contract_address().expect("a deployment");
+        assert_data_eq!(
+            stdout,
+            format!("...\nDeployer: {address}\nDeployed to: {deployed}\nTransaction hash: [..]\n")
+        );
+        assert!(!provider.get_code_at(deployed).await.unwrap().is_empty());
+
+        cmd.forge_fuse().args(args).args(["--from", &root.to_string()]).assert_failure().stderr_eq(
+            format!(
+                "Error: {address} cannot deploy as an access key of {root}: Tempo access keys \
+                 cannot sign CREATE\n"
+            ),
+        );
+        cmd.forge_fuse()
+            .args(args)
+            .args(["--from", &root.to_string(), "--unlocked"])
+            .assert_failure()
+            .stderr_eq("Error: --tempo.pq-key cannot be combined with --unlocked or --browser\n");
+    }
+}
+
 /// `forge create` deploys from a 2-of-3 Tempo configurable account, signed by two local owners:
 /// the first deployment registers the account with `--tempo.config`, and a later one detects it
 /// from the chain. The estimate models both approvals, and one owner alone fails clearly. A
@@ -890,18 +977,34 @@ async fn create_from_tempo_configurable_account(prj: _, cmd: _) {
     ));
 
     // With a keystore that `cast wallet new` linked to a configurable account, `forge create`
-    // deploys from the account, and `--eoa` deploys from the key.
+    // deploys from the account, and `--eoa` deploys from the key. The local chain ID does not
+    // identify Tempo, so without a `--tempo.*` option the node is asked. A configured Tempo network
+    // does not turn that off, while another one does, and an Ethereum node deploys from the key.
     let (keystore, account, owner) = tempo_linked_keystore(prj.root());
     for address in [account, owner] {
-        api.anvil_deal_tip20(address, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
-            .await
-            .unwrap();
+        for token in [ALPHA_USD_ADDRESS, PATH_USD_ADDRESS] {
+            api.anvil_deal_tip20(address, token, U256::from(1_000_000_000_000u64)).await.unwrap();
+        }
     }
-    for (extra, deployer) in [(&[][..], account), (&["--eoa"][..], owner)] {
-        cmd.forge_fuse()
-            .args(["create", &contract, "--broadcast", "--rpc-url", &rpc])
+    let (eth_api, eth) = spawn(NodeConfig::test()).await;
+    eth_api.anvil_set_balance(owner, U256::from(10).pow(U256::from(18))).await.unwrap();
+    let fee_token = ["--tempo.fee-token", fee_token.as_str()];
+    for (node, network, extra, deployer) in [
+        (&handle, None, &fee_token[..], account),
+        (&handle, None, &[&fee_token[..], &["--eoa"]].concat(), owner),
+        (&handle, None, &[], account),
+        (&handle, None, &["--eoa"], owner),
+        (&handle, Some("tempo"), &[], account),
+        (&handle, Some("ethereum"), &[], owner),
+        (&eth, None, &[], owner),
+    ] {
+        let provider = node.http_provider();
+        cmd.forge_fuse();
+        if let Some(network) = network {
+            cmd.env("FOUNDRY_NETWORK", network);
+        }
+        cmd.args(["create", &contract, "--broadcast", "--rpc-url", &node.http_endpoint()])
             .args(["--keystore", keystore.to_str().unwrap(), "--password", "keystorepassword"])
-            .args(["--tempo.fee-token", &fee_token])
             .args(extra);
         let stdout = cmd.assert_success().get_output().stdout_lossy();
         let block = provider.get_block_number().await.unwrap();
@@ -973,4 +1076,169 @@ async fn create_caps_gas_margin_on_unscheduled_tempo_chain(prj: _, cmd: _) {
     let output: Value = serde_json::from_str(&cmd.assert_success().get_output().stdout_lossy())
         .expect("forge create prints the transaction as JSON");
     assert_eq!(output["transaction"]["gas"], "0x1c9c380");
+}
+
+// A chain ID of 31337 does not identify Tempo, so only the configured `network` selects the Tempo
+// path, which explains an unfunded deployer's fee-token balance like `cast send`.
+#[forgetest_init]
+async fn create_uses_configured_tempo_network_on_local_chain(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let pk = hex::encode_prefixed(PrivateKeySigner::random().credential().to_bytes());
+    let create = |cmd: &mut foundry_test_utils::TestCommand| {
+        cmd.forge_fuse()
+            .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+            .args(["--rpc-url", &handle.http_endpoint(), "--private-key", &pk, "--broadcast"])
+            .assert_failure()
+    };
+
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Tempo.into()
+    });
+    create(&mut cmd).stderr_eq(str![[r#"
+Error: Failed to estimate gas: the Tempo fee payer [..] holds 0 PathUSD (0x20C0000000000000000000000000000000000000) and 0 OUSD (0x20c0000000000000000000006a37DA5C996874BE), not enough for the transaction fee. Fund it, or pass --tempo.fee-token with a USD TIP-20 it holds; on a testnet, `cast rpc tempo_fundAddress [..]` mints test fee tokens
+
+Context:
+- [..]gas required exceeds allowance[..]
+
+"#]]);
+
+    // Without a configured network the deployment stays on the Ethereum path.
+    prj.update_config(|config| config.networks = Default::default());
+    create(&mut cmd).stderr_eq(str![[r#"
+Error: server returned an error response: error code -32003: Out of gas: gas required exceeds allowance: 0
+
+"#]]);
+
+    // An explicit non-Tempo network rejects Tempo options before a funded deployer sends anything.
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Ethereum.into();
+    });
+    let funded = handle.dev_wallets().next().unwrap();
+    cmd.forge_fuse()
+        .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--broadcast", "--private-key"])
+        .arg(hex::encode_prefixed(funded.credential().to_bytes()))
+        .args(["--tempo.fee-token", &ALPHA_USD_ADDRESS.to_string()])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo transaction options conflict with configured network `ethereum`
+
+"#]]);
+    let nonce = handle.http_provider().get_transaction_count(funded.address()).await.unwrap();
+    assert_eq!(nonce, 0);
+}
+
+// A `chain_id` in foundry.toml configures tests, not deployments: only `--chain` overrides the
+// chain ID that `forge create` reads from the RPC and signs for.
+#[forgetest_init]
+async fn create_signs_for_rpc_chain_despite_configured_chain_id(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| config.chain = Some(1u64.into()));
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let pk = hex::encode(handle.dev_wallets().next().unwrap().credential().to_bytes());
+    let output = cmd
+        .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--private-key", &pk, "--broadcast", "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let output: Value = serde_json::from_str(output.trim()).unwrap();
+    let hash = output["transactionHash"].as_str().unwrap().parse().unwrap();
+    let tx = handle.http_provider().get_transaction_by_hash(hash).await.unwrap().unwrap();
+    assert_eq!(tx.chain_id(), Some(31337));
+}
+
+// Only a Tempo node serves the fee manager, so a configured Tempo network on another node fails
+// before signing instead of after broadcasting.
+#[forgetest_init]
+async fn create_rejects_configured_tempo_network_on_non_tempo_rpc(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Tempo.into()
+    });
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    cmd.args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--broadcast", "--private-key"])
+        .arg(hex::encode(wallet.credential().to_bytes()))
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: configured network `tempo`, but the RPC (chain 31337) is not a Tempo node; drop `network` or point at a Tempo RPC
+
+Context:
+- Error #0: failed to decode Tempo fee token lookup
+- Error #1: ABI decoding failed: buffer overrun while deserializing
+
+"#]]);
+    let nonce = handle.http_provider().get_transaction_count(wallet.address()).await.unwrap();
+    assert_eq!(nonce, 0);
+}
+
+// The node signs an unlocked deployment, so the Tempo Accounts store must not supply an access key,
+// even one for another chain, when a configured Tempo network keeps `--from`.
+#[forgetest_init]
+async fn create_unlocked_ignores_tempo_accounts_on_configured_tempo(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Tempo.into()
+    });
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let dev = handle.dev_accounts().next().unwrap();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let wallet_dir = tempo_home.path().join("wallet");
+    fs::create_dir_all(&wallet_dir).unwrap();
+    let store = serde_json::json!({
+        "tempo-cli.store": {
+            "state": {
+                "activeAccount": 0,
+                "chainId": 4217,
+                "accounts": [{"address": format!("{dev:?}")}],
+                "accessKeys": [{
+                    "access": format!("{dev:?}"),
+                    "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+                    "chainId": 4217,
+                    "keyType": "secp256k1",
+                    "privateKey": "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+                }],
+            },
+        },
+    });
+    fs::write(wallet_dir.join("store.json"), serde_json::to_vec(&store).unwrap()).unwrap();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let output = cmd
+        .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--from", &format!("{dev:?}")])
+        .args(["--unlocked", "--broadcast", "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let output: Value = serde_json::from_str(output.trim()).unwrap();
+    assert_eq!(
+        output["deployer"].as_str().unwrap().parse::<alloy_primitives::Address>().unwrap(),
+        dev
+    );
+}
+
+// An explicit Tempo access key requires Tempo like any other Tempo option, so it conflicts with an
+// explicit non-Tempo network before anything is signed.
+#[forgetest_init]
+async fn create_rejects_tempo_access_key_on_configured_ethereum(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Ethereum.into();
+    });
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let root = handle.dev_accounts().next().unwrap();
+    cmd.args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--broadcast", "--tempo.access-key"])
+        .arg("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d")
+        .args(["--tempo.root-account", &format!("{root:?}")])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo transaction options conflict with configured network `ethereum`
+
+"#]]);
+    let nonce = handle.http_provider().get_transaction_count(root).await.unwrap();
+    assert_eq!(nonce, 0);
 }

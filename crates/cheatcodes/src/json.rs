@@ -7,10 +7,7 @@ use alloy_sol_types::SolValue;
 use foundry_common::{fmt::StructDefinitions, fs};
 use foundry_config::fs_permissions::FsAccessKind;
 use serde_json::{Map, Value};
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{borrow::Cow, collections::BTreeSet};
 
 impl Cheatcode for keyExistsCall {
     fn apply_context_free(&self) -> Result {
@@ -314,8 +311,7 @@ impl Cheatcode for serializeUintToHexCall {
 impl Cheatcode for writeJson_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { json, path } = self;
-        let json = serde_json::from_str(json).unwrap_or_else(|_| Value::String(json.to_owned()));
-        let json_string = serde_json::to_string_pretty(&json)?;
+        let json_string = serde_json::to_string_pretty(&parse_json_or_string(json))?;
         super::fs::write_file(state, path.as_ref(), json_string.as_bytes())
     }
 }
@@ -329,7 +325,7 @@ impl Cheatcode for writeJson_1Call {
         let data_path = state.config.ensure_path_allowed(path, FsAccessKind::Read)?;
         let mut data = if data_path.exists() {
             let data_string = fs::locked_read_to_string(&data_path)?;
-            serde_json::from_str(&data_string).unwrap_or_else(|_| Value::String(data_string))
+            parse_json_or_string(&data_string)
         } else {
             Value::Object(Default::default())
         };
@@ -536,11 +532,7 @@ fn strip_json_comments(json: &str) -> Result<Cow<'_, str>> {
 }
 
 fn json_to_sol(defs: Option<&StructDefinitions>, json: &[&Value]) -> Result<Vec<DynSolValue>> {
-    let mut sol = Vec::with_capacity(json.len());
-    for value in json {
-        sol.push(json_value_to_token(value, defs)?);
-    }
-    Ok(sol)
+    json.iter().map(|value| json_value_to_token(value, defs)).collect()
 }
 
 fn select<'a>(value: &'a Value, mut path: &str) -> Result<Vec<&'a Value>> {
@@ -580,11 +572,7 @@ pub(super) fn json_value_to_token(
     value: &Value,
     defs: Option<&StructDefinitions>,
 ) -> Result<DynSolValue> {
-    if let Some(defs) = defs {
-        _json_value_to_token(value, defs)
-    } else {
-        _json_value_to_token(value, &StructDefinitions::default())
-    }
+    _json_value_to_token(value, defs.unwrap_or(&StructDefinitions::default()))
 }
 
 fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSolValue> {
@@ -634,11 +622,8 @@ fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSo
             } else {
                 // Fallback to alphabetical sorting if no matching struct is found.
                 // See: [#3647](https://github.com/foundry-rs/foundry/pull/3647)
-                let ordered_object: BTreeMap<_, _> =
-                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                ordered_object
-                    .values()
-                    .map(|value| _json_value_to_token(value, defs))
+                keys.iter()
+                    .map(|key| _json_value_to_token(&map[*key], defs))
                     .collect::<Result<_>>()
                     .map(DynSolValue::Tuple)
             }
@@ -861,25 +846,17 @@ pub(super) fn upsert_json_value(data: &mut Value, value: &str, key: &str) -> Res
         let mut current_level = data;
 
         for segment in path_to_parent {
-            if !current_level.is_object() {
-                return Err(fmt_err!("path segment '{segment}' does not resolve to an object."));
-            }
-            current_level = current_level
-                .as_object_mut()
-                .unwrap()
-                .entry(segment.clone())
-                .or_insert(Value::Object(Map::new()));
+            let Some(obj) = current_level.as_object_mut() else {
+                bail!("path segment '{segment}' does not resolve to an object.");
+            };
+            current_level = obj.entry(segment.clone()).or_insert(Value::Object(Map::new()));
         }
 
         // Upsert the new value
-        if let Some(parent_obj) = current_level.as_object_mut() {
-            parent_obj.insert(
-                key_to_insert.clone(),
-                serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned())),
-            );
-        } else {
-            return Err(fmt_err!("final destination is not an object, cannot insert key."));
-        }
+        let Some(parent_obj) = current_level.as_object_mut() else {
+            bail!("final destination is not an object, cannot insert key.");
+        };
+        parent_obj.insert(key_to_insert.clone(), parse_json_or_string(value));
     }
 
     Ok(())
@@ -939,9 +916,7 @@ fn split_json_value_key(key: &str) -> Result<Vec<String>> {
         }
     }
 
-    if parts.is_empty() {
-        return Err(fmt_err!("'valueKey' cannot be empty or just '$'"));
-    }
+    ensure!(!parts.is_empty(), "'valueKey' cannot be empty or just '$'");
     Ok(parts)
 }
 
@@ -957,9 +932,7 @@ pub(super) fn split_value_key(key: &str) -> Result<Vec<String>> {
         .map(str::to_string)
         .collect::<Vec<_>>();
 
-    if parts.is_empty() {
-        return Err(fmt_err!("'valueKey' cannot be empty or just '$'"));
-    }
+    ensure!(!parts.is_empty(), "'valueKey' cannot be empty or just '$'");
 
     Ok(parts)
 }
@@ -1011,6 +984,11 @@ fn reorder_type(ty: DynSolType, struct_defs: &StructDefinitions) -> Result<DynSo
         )),
         _ => Ok(ty),
     }
+}
+
+/// Parses `s` as JSON, or as a JSON string if it is not valid JSON.
+pub(super) fn parse_json_or_string(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_owned()))
 }
 
 #[cfg(test)]
