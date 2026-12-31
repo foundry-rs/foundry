@@ -2781,75 +2781,92 @@ impl<'ast> State<'_, 'ast> {
                 args.first().map(|p| p.span.lo()).unwrap_or_else(|| expr.span.lo()),
                 CommentConfig::skip_ws(),
             );
-            if !self.is_beginning_of_line() {
-                self.nbsp();
-            }
-
             if args.is_empty() {
+                self.print_space_before_block(expr.span.hi(), block);
                 self.end();
             } else {
+                if !self.is_beginning_of_line() {
+                    self.nbsp();
+                }
                 let returns_pos = self.find_uncommented_char(expr.span.between(args.span), 'r');
                 self.print_word_at(returns_pos.unwrap(), "returns ");
-                self.print_word("(");
-                self.zerobreak();
+                self.print_delimiter_at(args.span.lo(), "(");
+                // A list on a disabled line is copied with the parenthesis.
+                if self.cursor.enabled {
+                    self.zerobreak();
+                }
                 self.end();
-                let span = args.span.with_hi(block.span.lo());
+                // The comments before the block belong to the list, unless they are copied.
+                let list_hi =
+                    if self.has_disabled_brace(block) { args.span.hi() } else { block.span.lo() };
                 self.commasep(
                     args,
-                    span.lo(),
-                    span.hi(),
+                    args.span.lo(),
+                    list_hi,
                     |fmt, var| fmt.print_var(var, false),
                     get_span!(),
                     ListFormat::compact().with_delimiters(false),
                 );
-                self.print_word(")");
-                self.nbsp();
+                // The list leaves the cursor behind the parenthesis, maybe at the brace.
+                self.word(")");
+                self.print_space_before_block(args.span.hi(), block);
             }
-            if block.is_empty() {
-                self.print_block(block, *try_span);
+            let mut prev_block_multiline = self.is_multiline_clause(expr.span.hi(), block);
+            if self.print_span_if_disabled(block.span) {
+                self.end();
+            } else if block.is_empty() && !prev_block_multiline {
+                self.print_block(block, block.span);
                 self.end();
             } else {
-                self.print_word("{");
+                self.print_delimiter_at(block.span.lo(), "{");
                 self.end();
                 self.neverbreak();
-                self.print_trailing_comment_no_break(block.span.lo() + BytePos(1), None);
+                if !block.is_empty() {
+                    self.print_trailing_comment_no_break(block.span.lo() + BytePos(1), None);
+                }
                 self.print_block_without_braces(block, try_span.hi(), Some(self.ind));
                 self.print_word_at(try_span.hi() - BytePos(1), "}");
             }
 
-            let mut skip_ind = false;
-            if self.print_trailing_comment(try_span.hi(), other.first().map(|c| c.span.lo())) {
-                // if a trailing comment is printed at the very end, we have to manually
-                // adjust the offset to avoid having a double break.
-                self.break_offset_if_not_bol(0, self.ind, false);
-                skip_ind = true;
-            };
-
-            let mut prev_block_multiline = self.is_multiline_block(block, false, true);
-
             // Handle 'catch' clauses
+            let mut prev_hi = try_span.hi();
             for (pos, ast::TryCatchClause { name, args, block, span: catch_span }) in
                 other.iter().delimited()
             {
-                let current_block_multiline = self.is_multiline_block(block, false, true);
-                if !pos.is_first || !skip_ind {
-                    if (pos.is_first && block.is_empty() && is_call_with_named_args(&expr.kind))
-                        || (prev_block_multiline && (current_block_multiline || pos.is_last))
+                let head_hi = args.last().map_or(catch_span.lo(), |arg| arg.span.hi());
+                let current_block_multiline = self.is_multiline_clause(head_hi, block);
+                let ind = if current_block_multiline { 0 } else { self.ind };
+                let mut config =
+                    CommentConfig::skip_ws().offset(ind).mixed_no_break().mixed_post_nbsp();
+                if self.peek_comment_before(catch_span.lo()).is_none()
+                    && self.print_disabled_gap(prev_hi, catch_span.lo())
+                {
+                    // The clause stays on the disabled line.
+                } else if self
+                    .has_comment_before_with(catch_span.lo(), |cmnt| cmnt.style.ends_line())
+                {
+                    config = config.mixed_prev_space();
+                    if self
+                        .peek_comment_before(catch_span.lo())
+                        .is_some_and(|cmnt| cmnt.style.is_isolated())
                     {
-                        self.nbsp();
-                    } else {
-                        self.space();
-                        if !current_block_multiline {
-                            self.s.offset(self.ind);
-                        }
+                        self.hardbreak();
+                        self.s.offset(ind);
                     }
+                } else if (pos.is_first && block.is_empty() && is_call_with_named_args(&expr.kind))
+                    || (prev_block_multiline && (current_block_multiline || pos.is_last))
+                {
+                    self.nbsp();
+                } else {
+                    self.space();
+                    self.s.offset(ind);
                 }
-                self.s.ibox(self.ind);
-                self.print_comments(
-                    catch_span.lo(),
-                    CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
-                );
+                self.print_comments(catch_span.lo(), config);
+                if self.is_bol_after_hardbreak() {
+                    self.break_offset_if_not_bol(0, ind, false);
+                }
 
+                self.s.ibox(ind);
                 self.print_word_at(catch_span.lo(), "catch ");
                 if !args.is_empty() {
                     self.print_comments(
@@ -2859,25 +2876,56 @@ impl<'ast> State<'_, 'ast> {
                     if let Some(name) = name {
                         self.print_ident(name);
                     }
-                    self.print_parameter_list(
-                        args,
-                        args.span.with_hi(block.span.lo()),
-                        ListFormat::inline(),
-                    );
-                    self.nbsp();
+                    self.print_parameter_list(args, args.span, ListFormat::inline());
+                    self.print_space_before_block(args.span.hi(), block);
                 }
-                self.print_word("{");
-                self.end();
-                if !block.is_empty() {
-                    self.print_trailing_comment_no_break(block.span.lo() + BytePos(1), None);
+                if self.print_span_if_disabled(block.span) {
+                    self.end();
+                } else {
+                    self.print_delimiter_at(block.span.lo(), "{");
+                    self.end();
+                    if !block.is_empty() {
+                        self.print_trailing_comment_no_break(block.span.lo() + BytePos(1), None);
+                    }
+                    self.print_block_without_braces(block, catch_span.hi(), Some(self.ind));
+                    self.print_word_at(catch_span.hi() - BytePos(1), "}");
                 }
-                self.print_block_without_braces(block, catch_span.hi(), Some(self.ind));
-                self.print_word_at(catch_span.hi() - BytePos(1), "}");
 
                 prev_block_multiline = current_block_multiline;
+                prev_hi = catch_span.hi();
             }
         }
         self.end();
+    }
+
+    /// Checks if the block of a `try` or `catch` clause is printed on more than one line, as it
+    /// always is unless it is empty.
+    ///
+    /// The comments after `head_hi`, the end of the clause's head, are printed inside the block.
+    fn is_multiline_clause(&self, head_hi: BytePos, block: &ast::Block<'_>) -> bool {
+        !block.is_empty()
+            || self.has_comment_before_with(block.span.hi(), |cmnt| {
+                cmnt.pos() >= head_hi && cmnt.style.ends_line()
+            })
+    }
+
+    /// Checks if the opening brace of `block` is disabled, and so copied with the source before it.
+    fn has_disabled_brace(&self, block: &ast::Block<'_>) -> bool {
+        let lo = block.span.lo();
+        self.inline_config.is_disabled(Span::new(lo, lo + BytePos(1)))
+    }
+
+    /// Prints the space between the head of a `try` or `catch` clause, which ends at `head_hi`, and
+    /// its block.
+    fn print_space_before_block(&mut self, head_hi: BytePos, block: &ast::Block<'_>) {
+        if self.is_beginning_of_line() {
+            return;
+        }
+        if !self.has_disabled_brace(block) {
+            self.nbsp();
+        } else if self.peek_comment_before(block.span.lo()).is_none() {
+            self.print_disabled_gap(head_hi, block.span.lo());
+        }
     }
 
     fn print_if_no_else(
@@ -3214,9 +3262,7 @@ impl<'ast> State<'_, 'ast> {
         empty_as_multiline: bool,
     ) -> bool {
         match &stmt.kind {
-            ast::StmtKind::Block(block) => {
-                self.is_multiline_block(block, empty_as_multiline, false)
-            }
+            ast::StmtKind::Block(block) => self.is_multiline_block(block, empty_as_multiline),
             ast::StmtKind::While(..) => !self.is_single_line_block(stmt).outcome,
 
             // A parent's source-width estimate cannot account for normalized loop clauses.
@@ -3255,7 +3301,6 @@ impl<'ast> State<'_, 'ast> {
         &mut self,
         block: &'ast ast::Block<'ast>,
         empty_as_multiline: bool,
-        force_single_as_multiline: bool,
     ) -> bool {
         if block.stmts.is_empty() {
             return empty_as_multiline;
@@ -3263,10 +3308,6 @@ impl<'ast> State<'_, 'ast> {
         // A block with multiple statements should never be inlined, regardless of
         // whether it was written on a single line in the source.
         if block.stmts.len() > 1 {
-            return true;
-        }
-
-        if force_single_as_multiline {
             return true;
         }
 

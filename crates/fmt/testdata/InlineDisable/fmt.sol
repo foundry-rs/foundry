@@ -1096,3 +1096,57 @@ contract DisabledYulHeads {
         }
     }
 }
+
+contract DisabledTryClauses {
+    function f() external {
+        try this.a()   { // forgefmt: disable-line
+            b();
+        } catch   Error(string   memory)   { // forgefmt: disable-line
+            b();
+        } catch   { // forgefmt: disable-line
+            b();
+        }
+        try this.a() returns (uint   x)   { // forgefmt: disable-line
+            b();
+        }
+        // forgefmt: disable-next-line
+        catch   (bytes   memory)   {
+            b();
+        }
+        try this.a() {}
+            // forgefmt: disable-next-line
+        catch   (bytes   memory)   {   }
+    }
+
+    function disabledBodies() public {
+        try a.b() returns (address b) {
+            c   =   b; // forgefmt: disable-line
+        } catch {}
+        try a.b() returns (address b) {
+            c = b;
+            c   =   b; // forgefmt: disable-line
+        } catch (bytes memory) {
+            d(  ); // forgefmt: disable-line
+        } catch {
+            // forgefmt: disable-next-line
+            d(  );
+        }
+    }
+
+    function disabledArguments() public {
+        try a.b( // forgefmt: disable-next-line
+            c,   d) {} catch {}
+        try a.b{value: c}( // note
+            d,   e) {   } catch {} // forgefmt: disable-line
+    }
+
+    function closingLines() public {
+        try a.b() {
+            c += 1;
+            // forgefmt: disable-next-line
+        } catch Error(string   memory   reason) {
+            c += 1;
+            // forgefmt: disable-next-line
+          } // note
+    }
+}

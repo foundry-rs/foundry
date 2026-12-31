@@ -557,11 +557,7 @@ impl<'ast> State<'_, 'ast> {
             }
 
             // Print trailing comments.
-            let comment_config = if !is_last || format.with_delimiters {
-                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space()
-            } else {
-                CommentConfig::skip_ws().no_breaks().mixed_prev_space()
-            };
+            let comment_config = CommentConfig::skip_ws().mixed_no_break().mixed_prev_space();
             let with_trailing = self.print_comments(next_pos, comment_config).is_some();
 
             if is_last

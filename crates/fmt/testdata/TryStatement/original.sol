@@ -91,4 +91,70 @@ contract TryStatement {
             return true;
         } catch {} // https://github.com/foundry-rs/foundry/issues/12240
     }
+
+    function test_commentsInEmptyBlocks() {
+        try unknown.empty() {
+            // isolated
+        } catch {
+            // isolated
+
+        }
+        try unknown.empty() { // trailing
+        } catch { // trailing
+            // isolated
+        }
+        try unknown.empty()
+        // before the block
+        {} catch
+        // before the block
+        {}
+        try unknown.empty()
+        // before the block
+        {} catch {
+            unknown.handleError();
+        }
+        try unknown.lookup() returns (uint256
+            // behind the parameter
+        ) {} catch Error(string memory)
+        // before the block
+        {}
+        try unknown.empty() {
+            // isolated
+        } catch {}
+        try unknown.empty() {} catch {
+            // isolated
+        }
+        try unknown.empty() { /* mixed */ } catch { /* mixed */ }
+    }
+
+    function test_commentsBetweenClauses() {
+        try AggregatorV3Interface(oracle).latestRoundData() {}
+        // solhint-disable-next-line no-empty-blocks
+        catch {}
+        try unknown.empty() {} // trailing
+        // isolated
+        catch Error(string memory) {}
+        // isolated
+
+        catch Panic(uint) {} // trailing
+        catch {}
+        try unknown.empty() {
+            unknown.doSomething();
+        } // trailing
+        catch Error(string memory) {
+            unknown.handleError();
+        }
+        // isolated
+        catch Panic(uint) {
+            unknown.handleError();
+        } /* mixed */ // trailing
+        catch {
+            unknown.handleError();
+        } // last
+        try unknown.empty() {
+            unknown.doSomething();
+        }
+        // isolated
+        catch {}
+    }
 }
