@@ -149,19 +149,31 @@ pub struct SymbolicConfig {
     ///
     /// Empty means any ID. Non-empty frontier filters combine, so a frontier is imported only if
     /// it matches every non-empty filter (`frontier_ids`, `frontier_pcs`, `frontier_selectors`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub frontier_ids: Vec<u64>,
     /// Program counters of fuzz branch frontier comparisons to import.
     ///
     /// Empty means any program counter. Combines with the other frontier filters.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub frontier_pcs: Vec<usize>,
     /// Calldata selectors of fuzz branch frontiers to import.
     ///
     /// Each entry is a 4-byte hex selector, with or without `0x`, such as `"0x12345678"`; invalid
     /// entries are ignored with a warning. Empty means any selector. Combines with the other
     /// frontier filters.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub frontier_selectors: Vec<String>,
     /// SMT solver to invoke for symbolic tests.
     ///
@@ -194,7 +206,11 @@ pub struct SymbolicConfig {
     /// Start with a small portfolio such as `["yices", "z3"]`: broader ones can use more CPU and
     /// be slower when one solver already handles most queries. `dump_smt` prints each solver's
     /// order, launch delay and per-query outcome for comparison.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub solver_portfolio: Vec<String>,
     /// Whether a configured `solver_portfolio` accepts the first `unsat` result immediately.
     ///
@@ -311,6 +327,7 @@ pub struct SymbolicConfig {
     /// /// forge-config: default.symbolic.array_lengths = [3]
     /// function check_bytes(bytes memory data) external pure {}
     /// ```
+    #[serde(deserialize_with = "crate::deserialize_list")]
     pub array_lengths: Vec<u32>,
     /// Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic
     /// name.
@@ -325,13 +342,21 @@ pub struct SymbolicConfig {
     ///
     /// Each length becomes a separate calldata shape. When empty, `array_lengths` and then
     /// `default_dynamic_length` apply.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub default_array_lengths: Vec<u32>,
     /// Set of lengths for ABI `bytes` and `string` values without a `dynamic_lengths` entry.
     ///
     /// Each length becomes a separate calldata shape. When empty, `array_lengths` and then
     /// `default_dynamic_length` apply.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub default_bytes_lengths: Vec<u32>,
     /// Maximum size of symbolic calldata, in bytes.
     ///

@@ -2961,6 +2961,57 @@ contract SymbolicNativeLimits {
     ]);
 }
 
+// `forge test` takes these variables as flags. Every command, `forge test` included, also finds
+// them in the configuration, where they must not fail.
+#[forgetest_init]
+fn symbolic_environment_variables(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicEnvironment.t.sol",
+        r#"
+contract SymbolicEnvironment {
+    function checkLengths(uint256[] memory first, uint256[] memory second) public pure {
+        assert(first.length == 2 && second.length == 4);
+    }
+}
+"#,
+    );
+
+    cmd.env("FOUNDRY_SYMBOLIC", "true");
+    cmd.env("FOUNDRY_SYMBOLIC_ARRAY_LENGTHS", "2,4");
+    assert_symbolic(cmd.args(["test", "--match-contract", "SymbolicEnvironment"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+[PASS] checkLengths(uint256[],uint256[]) ([METRICS])
+...
+"#]]);
+
+    cmd.forge_fuse().env("FOUNDRY_SYMBOLIC", "true");
+    cmd.env("FOUNDRY_SYMBOLIC_ARRAY_LENGTHS", "3");
+    cmd.env("FOUNDRY_SYMBOLIC_DEFAULT_ARRAY_LENGTHS", "0,1");
+    cmd.env("FOUNDRY_SYMBOLIC_DEFAULT_BYTES_LENGTHS", "65");
+    cmd.env("FOUNDRY_SYMBOLIC_SOLVER_PORTFOLIO", "yices,z3");
+    cmd.env("FOUNDRY_SYMBOLIC_FRONTIER_IDS", "1,2");
+    cmd.env("FOUNDRY_SYMBOLIC_FRONTIER_PCS", "7");
+    cmd.env("FOUNDRY_SYMBOLIC_FRONTIER_SELECTORS", "0x26121ff0");
+    let config = cmd.config().symbolic;
+    assert!(!config.enabled);
+    assert_eq!(config.array_lengths, [3]);
+    assert_eq!(config.default_array_lengths, [0, 1]);
+    assert_eq!(config.default_bytes_lengths, [65]);
+    assert_eq!(config.solver_portfolio, ["yices", "z3"]);
+    assert_eq!(config.frontier_ids, [1, 2]);
+    assert_eq!(config.frontier_pcs, [7]);
+    assert_eq!(config.frontier_selectors, ["0x26121ff0"]);
+
+    cmd.forge_fuse().env("FOUNDRY_SYMBOLIC_ARRAY_LENGTHS", "2,x");
+    cmd.arg("build").assert_failure().stderr_eq(str![[r#"
+Error: failed to extract foundry config:
+foundry config error: invalid digit found in string for setting `symbolic.array_lengths`
+
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_warns_about_unknown_inline_config_keys(prj: _, cmd: _) {
     prj.add_test(
