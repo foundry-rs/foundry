@@ -141,13 +141,13 @@ where
     // A clone shares the snapshots, but restoring one there leaves the original's as it is.
     let mut clone = lifecycle.clone();
     let mut clone_evm = clone.create_evm();
-    assert!(clone.revert(&mut clone_evm, first, remove, phase).is_some());
+    assert!(clone.revert(&mut clone_evm, first, remove, phase, true).is_some());
     assert_eq!(slot(&mut clone_evm), U256::from(8));
     drop(clone_evm);
-    assert!(lifecycle.revert(&mut evm, first, keep, phase).is_some());
+    assert!(lifecycle.revert(&mut evm, first, keep, phase, true).is_some());
     assert_eq!((slot(&mut evm), nonce(&mut evm, caller)), (U256::from(8), 3));
-    assert!(lifecycle.revert(&mut evm, first, remove, phase).is_some());
-    assert!(lifecycle.revert(&mut evm, first, remove, phase).is_none());
+    assert!(lifecycle.revert(&mut evm, first, remove, phase, true).is_some());
+    assert!(lifecycle.revert(&mut evm, first, remove, phase, true).is_none());
     assert!(lifecycle.delete_snapshot(second), "later snapshot kept");
 
     // A nested transaction sees in-flight writes and merges its changes as journaled writes of
@@ -207,7 +207,7 @@ where
     lifecycle.select_fork(&mut evm, Some(fork), phase).unwrap();
     assert_eq!(slot(&mut evm), U256::from(101));
     lifecycle.select_fork(&mut evm, None, phase).unwrap();
-    assert!(lifecycle.revert(&mut evm, on_fork, remove, phase).is_some());
+    assert!(lifecycle.revert(&mut evm, on_fork, remove, phase, true).is_some());
     assert_eq!(lifecycle.forks().active(), Some(fork));
     assert_eq!(slot(&mut evm), U256::from(101));
     assert!(lifecycle.select_fork(&mut evm, Some(U256::from(9)), phase).is_err());
@@ -550,7 +550,7 @@ fn snapshots_share_the_accepted_state() {
     store(&mut evm, STORE_ADDRESS, 2);
     let snapshot = lifecycle.snapshot(&mut evm);
     store(&mut evm, STORE_ADDRESS, 3);
-    lifecycle.revert(&mut evm, snapshot, keep, phase).unwrap();
+    lifecycle.revert(&mut evm, snapshot, keep, phase, true).unwrap();
     assert_eq!((slot(&mut evm), shared(&evm)), (U256::from(2), state));
     store(&mut evm, STORE_ADDRESS, 4);
     evm.state_mut().commit_transaction();
@@ -565,7 +565,15 @@ fn snapshots_share_the_accepted_state() {
     let mut restores = SnapshotRestores::default();
     restores.frame_start(0, evm.state().checkpoint());
     store(&mut evm, STORE_ADDRESS, 5);
-    let replaced = lifecycle.revert(&mut evm, snapshot, keep, phase).unwrap();
+    assert!(restores.retains_next());
+    let replaced = lifecycle.revert(&mut evm, snapshot, keep, phase, true).unwrap();
+    assert_eq!(slot(&mut evm), U256::from(2));
+    restores.capture(replaced, &[], 0);
+    // Later restorations in the frame replace states that nothing reinstates.
+    assert!(!restores.retains_next());
+    store(&mut evm, STORE_ADDRESS, 6);
+    let replaced = lifecycle.revert(&mut evm, snapshot, keep, phase, false).unwrap();
+    assert!(replaced.is_none());
     assert_eq!(slot(&mut evm), U256::from(2));
     restores.capture(replaced, &[], 0);
     let backing = || lifecycle.active().db.clone_backing();
@@ -578,7 +586,7 @@ fn snapshots_share_the_accepted_state() {
     // The writes of the earlier transaction that took the snapshot are accepted, unlike those of
     // the running one.
     let mut evm = lifecycle.create_evm();
-    lifecycle.revert(&mut evm, snapshot, keep, phase).unwrap();
+    lifecycle.revert(&mut evm, snapshot, keep, phase, true).unwrap();
     store(&mut evm, STORE_ADDRESS, 6);
     lifecycle.park_detached(evm);
     assert_eq!(accepted(&lifecycle), 2);
@@ -655,7 +663,7 @@ fn inactive_transactions_keep_the_accepted_state_of_restored_snapshots() {
         ) -> Option<MessageResult<Types>> {
             let keep = RevertStateSnapshotAction::RevertKeep;
             let phase = ExecutionPhase::InFlight;
-            self.lifecycle.revert(interp.host(), self.snapshot, keep, phase).unwrap();
+            self.lifecycle.revert(interp.host(), self.snapshot, keep, phase, false).unwrap();
             None
         }
     }

@@ -2618,13 +2618,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.persistent_writes.extend(writes.into_iter().map(|write| (depth, 0, write)));
     }
 
-    /// Retains `replaced`, the running state a revert to `snapshot_id` replaced, and drops the
-    /// persistent writes recorded since the snapshot, which the restored state does not hold.
+    /// Retains `replaced`, the running state a revert to `snapshot_id` replaced, captured if
+    /// [`SnapshotRestores::retains_next`], and drops the persistent writes recorded since the
+    /// snapshot, which the restored state does not hold.
     /// `switched` is whether the revert switched to another fork.
     pub(crate) fn restore_persistent_writes(
         &mut self,
         snapshot_id: U256,
-        replaced: CapturedState,
+        replaced: Option<CapturedState>,
         remove: bool,
         switched: bool,
     ) {

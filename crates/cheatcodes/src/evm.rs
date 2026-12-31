@@ -1675,8 +1675,11 @@ fn inner_revert_to_state<FEN: FoundryEvmNetwork>(
     } else {
         RevertStateSnapshotAction::RevertKeep
     };
+    let capture = ccx.state.snapshot_restores.retains_next();
     let (evm, db) = ccx.evm_db_mut();
-    let Some(replaced) = db.revert_state(snapshot_id, evm, action, ExecutionPhase::InFlight) else {
+    let Some(replaced) =
+        db.revert_state(snapshot_id, evm, action, ExecutionPhase::InFlight, capture)
+    else {
         return Ok(false.abi_encode());
     };
     let switched = ccx.active_fork_id() != fork_id;
