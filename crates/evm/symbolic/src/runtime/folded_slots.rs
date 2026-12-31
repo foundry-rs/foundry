@@ -141,7 +141,7 @@ impl FoldedSlots {
                             &mut |cx, key, slot| {
                                 (!past_deadline(deadline)).then(|| {
                                     let (hash, bytes) = mapping_preimage(key, slot);
-                                    record_preimage_bytes(cx, hash, &bytes);
+                                    cx.record_concrete_keccak_preimage_bytes(hash, &bytes);
                                     hash
                                 })
                             },
@@ -247,7 +247,7 @@ impl FoldedSlots {
                         *hashes += 1;
                         let (hash, bytes) = mapping_preimage(key, base);
                         if slot.wrapping_sub(hash) < max_offset {
-                            record_preimage_bytes(cx, hash, &bytes);
+                            cx.record_concrete_keccak_preimage_bytes(hash, &bytes);
                             found = true;
                             return None;
                         }
@@ -410,11 +410,6 @@ fn mapping_preimage(key: U256, slot: U256) -> (U256, [u8; 64]) {
     (keccak256(bytes).into(), bytes)
 }
 
-fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8]) {
-    let preimage = bytes.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
-    cx.record_concrete_keccak_preimage(hash, preimage);
-}
-
 /// Returns whether `type_id` holds a mapping `depth` mapping levels deep, through struct members.
 fn has_nested_mapping(layout: &StorageLayout, type_id: &str, depth: usize) -> bool {
     let Some(ty) = layout.types.get(type_id) else { return false };
@@ -436,7 +431,7 @@ fn record_literal_hashes(cx: &mut SymCx, literals: &LiteralMaps, deadline: Optio
         if past_deadline(deadline) {
             return;
         }
-        record_preimage_bytes(cx, keccak256(bytes).into(), bytes);
+        cx.record_concrete_keccak_preimage_bytes(keccak256(bytes).into(), bytes);
     }
 }
 

@@ -201,7 +201,7 @@ impl SymExpr {
         }
     }
 
-    fn keccak_preimage(&self, cx: &SymCx, len: usize) -> Option<Arc<[Self]>> {
+    fn keccak_preimage(&self, cx: &mut SymCx, len: usize) -> Option<Arc<[Self]>> {
         match self.kind() {
             SymExprKind::Keccak { len: hashed, bytes, .. }
                 if hashed.as_const() == Some(U256::from(len)) && bytes.len() >= len =>
@@ -2971,9 +2971,8 @@ pub(crate) fn concrete_initcode_create2_address_word(
     initcode: &[u8],
 ) -> SymExpr {
     let hash = keccak256(initcode).into();
-    if cx.concrete_keccak_preimage(hash).is_none() {
-        let bytes = initcode.iter().map(|byte| SymExpr::constant(cx, U256::from(*byte))).collect();
-        cx.record_concrete_keccak_preimage(hash, bytes);
+    if !cx.has_concrete_keccak_preimage(hash) {
+        cx.record_concrete_keccak_preimage_bytes(hash, initcode);
     }
     let init_code_hash = SymExpr::constant(cx, hash);
     create2_hash_address_word(cx, deployer, salt, &init_code_hash)
