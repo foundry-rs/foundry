@@ -617,6 +617,7 @@ impl SymbolicExecutor {
                 fail_on_revert: input.fail_on_revert,
                 ffi_enabled: input.ffi_enabled,
                 dynamic_targets: input.dynamic_targets,
+                excluded_targets: input.excluded_targets,
             })],
             _ => self.run_invariant_suite_parallel(&input),
         }
@@ -1201,6 +1202,7 @@ impl SymbolicExecutor {
             fail_on_revert: input.fail_on_revert,
             ffi_enabled: input.ffi_enabled,
             dynamic_targets: input.dynamic_targets.as_ref(),
+            excluded_targets: &input.excluded_targets,
         };
         let mut sink = SinglePredicateSink {
             executor: &input.executor,
@@ -1297,7 +1299,18 @@ impl SymbolicExecutor {
         // finds only what the sequence without it finds.
         let same_checks = params.check_interval == 1 && params.after_invariant.is_none();
         let mut completed_call = false;
-        let mut reaches_new_target = false;
+        // Without `targetSender`, Forge may draw any account as the sender of the first call.
+        let mut reaches_new_target = params.depth > 1
+            && params.senders.is_empty()
+            && self.may_add_target(
+                params,
+                &initial.state,
+                params
+                    .executor
+                    .account_addresses
+                    .iter()
+                    .filter(|address| !params.excluded_senders.contains(address)),
+            )?;
         let mut sequence_unchecked = false;
         let mut frontier = vec![initial];
         for depth in 0..params.depth {
@@ -1401,16 +1414,16 @@ impl SymbolicExecutor {
                                 }
                                 let mut steps = sequence.steps.clone();
                                 steps.push(step.clone());
-                                if let Some(targets) = params.dynamic_targets
-                                    && !reaches_new_target
+                                // The targets that Forge finds after the last call of a run get no
+                                // calls.
+                                if !reaches_new_target
+                                    && depth + 1 < params.depth
                                     && !matches!(outcome.status, CallStatus::Failure)
                                 {
-                                    reaches_new_target = self.reaches_new_target(
-                                        params.executor,
-                                        &outcome.state,
-                                        params.invariant_address,
-                                        targets,
-                                    )?;
+                                    let touched =
+                                        outcome.state.touched_accounts(params.executor, sender);
+                                    reaches_new_target =
+                                        self.may_add_target(params, &outcome.state, &touched)?;
                                     if self.cx.symbols_exhausted() {
                                         return Ok(InvariantExplorationSummary::stopped());
                                     }
@@ -1587,6 +1600,7 @@ impl SymbolicExecutor {
             fail_on_revert: input.fail_on_revert,
             ffi_enabled: input.ffi_enabled,
             dynamic_targets: input.dynamic_targets.as_ref(),
+            excluded_targets: &input.excluded_targets,
         };
 
         let mut final_results = vec![None; count];
@@ -1894,6 +1908,7 @@ impl SymbolicExecutor {
                 fail_on_revert: input.fail_on_revert,
                 ffi_enabled: input.ffi_enabled,
                 dynamic_targets: input.dynamic_targets,
+                excluded_targets: input.excluded_targets.clone(),
             });
             self.solver.set_sessions(standalone.solver.take_sessions());
             per_predicate_used_keys[idx] = standalone.cx.used_length_keys().clone();
@@ -1913,27 +1928,29 @@ impl SymbolicExecutor {
             .collect()
     }
 
-    /// Returns whether `state` reached a contract that Forge would add to the targets of an
-    /// invariant without `targetContract`: one with project code that the artifact filters target
-    /// and `setUp` did not deploy. Code with symbolic bytes counts as such a contract.
-    fn reaches_new_target(
+    /// Returns whether Forge would add one of `accounts` to the targets of an invariant without
+    /// `targetContract` if a handler call touched it: a contract with project code in `state` that
+    /// the filters target and `setUp` did not deploy. Code with symbolic bytes counts as such a
+    /// contract.
+    fn may_add_target<'b>(
         &mut self,
-        executor: &ExecutorView<'_>,
+        params: &InvariantExplorationParams<'_, '_>,
         state: &PathState,
-        invariant_address: Address,
-        targets: &DynamicTargetCtx<'_>,
+        accounts: impl IntoIterator<Item = &'b Address>,
     ) -> Result<bool, SymbolicError> {
+        let Some(targets) = params.dynamic_targets else { return Ok(false) };
         let mut world = state.world.clone();
-        for address in state.world.reached_accounts() {
-            if address == invariant_address
+        for &address in accounts {
+            if address == params.invariant_address
                 || targets.setup_contracts.contains_key(&address)
-                || executor.is_listed_precompile(address)
+                || params.excluded_targets.contains(&address)
+                || params.executor.is_listed_precompile(address)
                 || [CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS]
                     .contains(&address)
             {
                 continue;
             }
-            let code = world.extcode(&mut self.cx, executor, address)?;
+            let code = world.extcode(&mut self.cx, params.executor, address)?;
             if code.is_empty() {
                 continue;
             }
@@ -2032,6 +2049,7 @@ struct InvariantExplorationParams<'b, 'a> {
     fail_on_revert: bool,
     ffi_enabled: bool,
     dynamic_targets: Option<&'b DynamicTargetCtx<'a>>,
+    excluded_targets: &'b [Address],
 }
 
 struct InvariantExplorationSummary {

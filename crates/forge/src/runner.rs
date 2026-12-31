@@ -4548,6 +4548,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 max_workers: Some(rayon::current_num_threads()),
                 should_stop: Some(&should_stop),
                 dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
+                excluded_targets: targeted.targets().excluded.clone(),
             });
             if should_stop() {
                 return Mutex::new(results);
@@ -5141,6 +5142,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         fail_on_revert: anchor_fail_on_revert,
                         ffi_enabled: self.config.ffi,
                         dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
+                        excluded_targets: targeted.targets().excluded.clone(),
                     }),
                     None,
                 ),

@@ -2831,6 +2831,7 @@ impl PathState {
         let (caller, origin) = self.next_call_prank_words(cx, delegates);
         if let Some(word) = caller {
             let address = self.resolve_pranked_word(cx, executor, word, writes_caller);
+            self.record_pranked_account(executor, address);
             let depth = self.next_call_depth();
             if let Some(prank) = self.pranks.by_depth.get_mut(&depth) {
                 prank.new_caller.0 = address;
@@ -2857,6 +2858,33 @@ impl PathState {
             self.world.record_pranked_address(word);
             address
         }
+    }
+
+    /// Records that Forge touches the account of a pranked sender, which makes a contract there a
+    /// target of later handler calls.
+    pub(crate) fn record_pranked_account(&mut self, executor: &ExecutorView<'_>, address: Address) {
+        if executor.account_addresses.contains(&address) {
+            self.world.record_state_read(address);
+        }
+    }
+
+    /// Returns the accounts that Forge may have touched in a handler call of `sender` that ended in
+    /// this state.
+    pub(crate) fn touched_accounts(
+        &self,
+        executor: &ExecutorView<'_>,
+        sender: Address,
+    ) -> HashSet<Address> {
+        let mut accounts = self.world.reached_accounts();
+        accounts.extend([sender, self.block.coinbase]);
+        // A symbolic address may be any of the known ones.
+        if self.block.coinbase_word.is_some()
+            || self.world.has_pranked_addresses()
+            || self.pranks.by_depth.values().any(|prank| prank.new_caller.1.as_const().is_none())
+        {
+            accounts.extend(&executor.account_addresses);
+        }
+        accounts
     }
 
     /// Returns the caller mode, sender, and origin of the nearest prank at or above this frame, as
@@ -7249,6 +7277,11 @@ impl SymbolicWorld {
     ) -> Result<bool, SymbolicError> {
         let balance = self.balance_word_for_address(cx, executor, address)?;
         if beneficiary == address || balance.as_const().is_some_and(|value| value.is_zero()) {
+            // Forge touches the beneficiary even if it gets nothing, but an isolated call only
+            // keeps the accounts that it changed.
+            if self.caller_transaction.is_none() {
+                self.record_state_read(beneficiary);
+            }
             return Ok(false);
         }
         let beneficiary_balance = self.balance_word_for_address(cx, executor, beneficiary)?;

@@ -4723,6 +4723,172 @@ contract SymbolicInvariantExcludedDiscovery is Test {
     );
 }
 
+// Forge touches the sender of a handler call, the beneficiary of its block, a pranked account, and
+// the beneficiary of a self-destruct, even of one without ether. Without `targetContract`, a
+// contract with project code that `setUp` placed there becomes a target of later calls, which only
+// `excludeContract` prevents.
+#[forgetest_init]
+fn symbolic_invariant_targets_touched_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantTouchedTargets.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract TouchedVault {
+    uint256 public total;
+
+    function add() external {
+        ++total;
+    }
+}
+
+contract TouchedCounter {
+    uint256 public calls;
+
+    function poke() external {
+        ++calls;
+    }
+}
+
+contract TouchedPranker is Test {
+    uint256 public calls;
+
+    function prank(address account) external {
+        vm.prank(account);
+        ++calls;
+    }
+}
+
+// Sends nothing to the vault, but touches it.
+contract TouchedDestroyer {
+    uint256 public calls;
+
+    function destroy() external {
+        ++calls;
+        selfdestruct(payable(0x4200000000000000000000000000000000000011));
+    }
+}
+
+contract TouchedDestroyerCaller {
+    TouchedDestroyer immutable destroyer;
+
+    constructor(TouchedDestroyer destroyer_) {
+        destroyer = destroyer_;
+    }
+
+    function destroy() external {
+        destroyer.destroy();
+    }
+}
+
+abstract contract TouchedTargetTest is Test {
+    TouchedVault constant vault = TouchedVault(0x4200000000000000000000000000000000000011);
+    TouchedCounter counter;
+
+    function setUp() public virtual {
+        vm.etch(address(vault), type(TouchedVault).runtimeCode);
+        counter = new TouchedCounter();
+    }
+
+    function invariant_calls() public view {
+        assert(counter.calls() < 3);
+    }
+
+    function afterInvariant() public view {
+        assert(vault.total() == 0);
+    }
+}
+
+contract AnySenderTest is TouchedTargetTest {}
+
+contract ExcludedTest is TouchedTargetTest {
+    function setUp() public override {
+        super.setUp();
+        excludeContract(address(vault));
+    }
+}
+
+contract OtherSenderTest is TouchedTargetTest {
+    function setUp() public virtual override {
+        super.setUp();
+        targetSender(address(0xA11CE));
+    }
+}
+
+contract SenderTest is OtherSenderTest {
+    function setUp() public override {
+        super.setUp();
+        targetSender(address(vault));
+    }
+}
+
+contract BeneficiaryTest is OtherSenderTest {
+    function setUp() public override {
+        super.setUp();
+        vm.coinbase(address(vault));
+    }
+}
+
+contract PrankedTest is OtherSenderTest {
+    function setUp() public override {
+        super.setUp();
+        new TouchedPranker();
+    }
+}
+
+contract DestroyedTest is OtherSenderTest {
+    function setUp() public override {
+        super.setUp();
+        new TouchedDestroyer();
+    }
+}
+
+// No call of the run follows the one that touches the vault.
+/// forge-config: default.symbolic.invariant_depth = 1
+contract LastCallTest is DestroyedTest {}
+
+// The handler's call runs as a transaction of its own, which only keeps the accounts it changed.
+contract DestroyedInCallTest is OtherSenderTest {
+    function setUp() public override {
+        super.setUp();
+        TouchedDestroyer destroyer = new TouchedDestroyer();
+        excludeContract(address(destroyer));
+        new TouchedDestroyerCaller(destroyer);
+    }
+}
+"#,
+    );
+
+    for (contract, status) in [
+        ("AnySenderTest", "incomplete"),
+        ("ExcludedTest", "pass"),
+        ("OtherSenderTest", "pass"),
+        ("SenderTest", "incomplete"),
+        ("BeneficiaryTest", "incomplete"),
+        ("PrankedTest", "incomplete"),
+        ("DestroyedTest", "incomplete"),
+        ("LastCallTest", "pass"),
+        ("DestroyedInCallTest", "pass"),
+    ] {
+        let pattern = format!("^{contract}$");
+        let args = symbolic_contract_json(&pattern);
+        let result = json_result(&mut cmd, args, true, "invariant_calls()");
+        assert_eq!(result["symbolic"]["status"], status, "{contract}: {result}");
+        if status == "incomplete" {
+            assert_eq!(
+                result["symbolic"]["incomplete"]["reason"],
+                "symbolic invariant execution does not model targets discovered during the run",
+                "{contract}: {result}"
+            );
+        }
+    }
+}
+
 // Without `targetSender`, Forge draws a random sender for each handler call. Sequences from the
 // default sender prove an invariant only if no call can tell that sender from another one.
 #[forgetest_init]

@@ -2139,6 +2139,7 @@ impl SymbolicExecutor {
                         &format!("vm.{name}: {error}"),
                     )));
                 }
+                state.record_pranked_account(executor, caller.0);
                 state.set_prank(caller, origin.map(|(_, word)| word), !persistent);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }

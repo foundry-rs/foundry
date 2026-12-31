@@ -376,6 +376,8 @@ pub struct SymbolicInvariantRunInput<'a> {
     /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
     /// such a contract makes the run incomplete instead of safe.
     pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
+    /// Contracts excluded by Foundry invariant targeting, which Forge never adds to its targets.
+    pub excluded_targets: Vec<Address>,
 }
 
 /// Input for bounded symbolic invariant execution over one or more predicates sharing setup,
@@ -422,6 +424,8 @@ pub struct SymbolicInvariantSuiteRunInput<'a> {
     /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
     /// such a contract makes the run incomplete instead of safe.
     pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
+    /// Contracts excluded by Foundry invariant targeting, which Forge never adds to its targets.
+    pub excluded_targets: Vec<Address>,
 }
 
 /// One concrete storage value required to replay a symbolic invariant candidate.

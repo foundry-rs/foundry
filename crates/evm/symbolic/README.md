@@ -769,7 +769,12 @@ sequence before reporting a counterexample. Without `targetContract`, Forge also
 targets project contracts that a sequence creates or touches, so a sequence that
 reaches a contract with project code that the artifact filters target and
 `setUp` did not deploy makes the run
-incomplete instead of passing.
+incomplete instead of passing if another call can follow. A contract that
+`setUp` placed with `vm.etch` is
+reached too when it sends a handler call, which any account may do without
+`targetSender`, when it is the beneficiary of the block, when a handler pranks
+it, or when a target that holds no ether destroys itself in its favor.
+`excludeContract` keeps Forge from targeting it.
 
 Without `targetSender`, Forge draws a random sender for each handler call, while
 symbolic sequences use only the default sender. They then prove an invariant only
