@@ -12593,6 +12593,43 @@ contract SymbolicSignedPrice {
     }
 }
 
+// solc guards the checked negation `-1 * x` with `x == sdiv(x * -1, -1)`, which holds for every
+// word, also for the minimum. Another factor or divisor gives another word.
+#[forgetest_init]
+fn symbolic_folds_guard_of_checked_negation(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNegationGuard.t.sol",
+        r#"
+contract SymbolicNegationGuard {
+    function divided(int256 x, int256 factor, int256 divisor) internal pure returns (int256 y) {
+        assembly {
+            y := sdiv(mul(x, factor), divisor)
+        }
+    }
+
+    function checkGuard(int256 x) public pure {
+        assert(divided(x, -1, -1) == x);
+    }
+
+    function checkOtherFactor(int256 x) public pure {
+        assert(divided(x, -2, -1) == x);
+    }
+
+    function checkOtherDivisor(int256 x) public pure {
+        assert(divided(x, -1, -2) == x);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        let output = failing_contract_output(&prj, &mut cmd, "SymbolicNegationGuard", optimized);
+        assert_pass_without_smt(&output, "checkGuard(int256)", optimized);
+        for signature in ["checkOtherFactor(int256)", "checkOtherDivisor(int256)"] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
 // Morpho's AdaptiveCurveIrm scales its utilization error by a constant, `ADJUSTMENT_SPEED *
 // err`, so solc's checked signed product guard `sdiv(c * err, c) == err` has no `c == 0` case.
 // The error's signed range keeps the product from overflowing, so the speed stays within the

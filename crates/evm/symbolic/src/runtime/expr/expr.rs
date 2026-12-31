@@ -1005,6 +1005,18 @@ impl SymExpr {
                 }
                 // `a / 1 => a`.
                 (_, SymExprKind::Const(value)) if *value == U256::ONE => left,
+                // `(a * -1) s/ -1 => a` and `(0 - a) s/ -1 => a`, the guard of a checked negation.
+                (
+                    SymExprKind::BinOp(SymBinOp::Mul, value, factor),
+                    SymExprKind::Const(U256::MAX),
+                ) if binop == SymBinOp::SDiv && factor.as_const() == Some(U256::MAX) => {
+                    value.clone()
+                }
+                (SymExprKind::BinOp(SymBinOp::Sub, zero, value), SymExprKind::Const(U256::MAX))
+                    if binop == SymBinOp::SDiv && zero.as_const() == Some(U256::ZERO) =>
+                {
+                    value.clone()
+                }
                 // `(a - (a & (2**n - 1))) u/ 2**n => a >> n`.
                 (
                     SymExprKind::BinOp(SymBinOp::Sub, value, low_bits),
