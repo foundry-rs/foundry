@@ -6,7 +6,7 @@ use crate::{
     evm::{
         GasRecord, RecordAccess, append_storage_access, mark_account_accesses_reverted,
         merge_recorded_frame,
-        mock::{self, MockCallDataContext, MockCallReturnData},
+        mock::{self, MockedCalls},
         prank::{Prank, PrankChanges},
         touch_account, warm_account_nonce,
     },
@@ -277,8 +277,8 @@ struct StorageHookInspectorState {
     mapping_slots: Option<AddressHashMap<MappingSlots>>,
     recorded_logs: Option<Vec<Vm::Log>>,
     recorded_logs_generation: u64,
-    mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
-    mocked_functions: HashMap<Address, HashMap<Bytes, Address>>,
+    mocked_calls: Arc<MockedCalls>,
+    mocked_functions: Arc<HashMap<Address, HashMap<Bytes, Address>>>,
     expected_revert: Option<ExpectedRevert>,
     assume_no_revert: Option<AssumeNoRevert>,
     expected_calls: ExpectedCallTracker,
@@ -1701,14 +1701,16 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.apply_next_call_gas_price(curr_depth);
 
         // Handle mocked calls
-        if let Some(mocks) = self.core.mocked_calls.get_mut(&call.call_target)
-            && let Some(return_data_queue) = mock::find_mock_returns(
+        if let Some(mocks) = self.core.mocked_calls.get(&call.call_target)
+            && let Some((mock, return_data_queue)) = mock::find_mock_returns(
                 mocks,
                 &call.input.to_bytes(interp.memory()),
                 transfer_value(call),
             )
-            && let Some(return_data) = return_data_queue.front().map(|x| x.to_owned())
+            && let Some(return_data) = return_data_queue.front().cloned()
         {
+            // The last return data answers every later call, so only a longer queue changes.
+            let advance = (return_data_queue.len() > 1).then(|| mock.clone());
             if let Some(value) = transfer_value(call) {
                 let checkpoint = interp.host().state().checkpoint();
                 let transferred =
@@ -1729,7 +1731,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 }
             }
 
-            mock::advance_mock_returns(return_data_queue);
+            if let Some(mock) = advance {
+                let mocks = Arc::make_mut(&mut self.core.mocked_calls);
+                mock::advance_mock_returns(mocks, call.call_target, &mock);
+            }
 
             let stop = if return_data.reverts { InstrStop::Revert } else { InstrStop::Return };
             return Some(message_result(call, stop, return_data.data));
