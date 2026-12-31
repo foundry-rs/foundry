@@ -361,7 +361,7 @@ impl<'ast> State<'_, 'ast> {
                 span.hi(),
             );
         }
-        self.print_yul_brace(span.hi() - BytePos(1), "}");
+        self.print_word_at(span.hi() - BytePos(1), "}");
     }
 
     /// Returns how much of [`Self::space_left`] the text before a block takes.
@@ -374,17 +374,6 @@ impl<'ast> State<'_, 'ast> {
         let prefix_len = self.space_left().saturating_sub(space_left);
         // The opening brace is buffered with the text, but does not wrap to a line without space.
         prefix_len + usize::from(prefix_len > 0 && space_left > 1)
-    }
-
-    /// Prints the brace at `pos`.
-    ///
-    /// The source after a disabled brace is copied from the cursor, so the cursor must be exact.
-    fn print_yul_brace(&mut self, pos: BytePos, brace: &'static str) {
-        if self.inline_config.is_disabled(Span::new(pos, pos + BytePos(1))) {
-            self.print_word_at(pos, brace);
-        } else {
-            self.print_word(brace);
-        }
     }
 
     /// Checks if a block statement `{ ... }` contains more than one line of actual code.
