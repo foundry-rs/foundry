@@ -5100,7 +5100,8 @@ impl SymbolicWorld {
     /// Marks the aliased word `expr` as written under guards, so it may still denote any of
     /// `candidates`. A new candidate received every write through the word only if nothing was
     /// written yet. A guarded `write` reaches only `candidates`, so the accounts guarded before
-    /// that it skips miss it.
+    /// that it skips miss it. A contract that the run created at the address is the account there,
+    /// whatever account the word names.
     pub(crate) fn guard_symbolic_address(
         &mut self,
         expr: &SymExpr,
@@ -5108,6 +5109,9 @@ impl SymbolicWorld {
         write: bool,
     ) {
         let Some((alias, representative)) = self.alias_entry(expr) else { return };
+        if self.created_accounts.contains(&representative) {
+            return;
+        }
         let alias = alias.clone();
         let holds_state = self.representative_holds_state(representative);
         let state = Arc::make_mut(&mut self.state);

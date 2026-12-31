@@ -6959,6 +6959,47 @@ Ran 2 tests for test/SymbolicLateDelegate.t.sol:SymbolicLateDelegate
 "#]]);
 }
 
+// `vm.deal` for a contract created with a symbolic salt does not hide its code from an account that
+// the run read before.
+#[forgetest_init]
+fn symbolic_salted_contract_keeps_its_code_after_deal(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSaltedDeal.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Runner {
+    uint256 public value = 7;
+}
+
+contract SymbolicSaltedDeal is Test {
+    address salted;
+
+    function setUp() public {
+        salted = vm.computeCreate2Address(
+            bytes32(uint256(2)), keccak256(type(Runner).creationCode), address(this)
+        );
+        require(salted.balance == 0);
+    }
+
+    // Fails for `salt == 2`: the contract is at `salted`, an account that `setUp` read.
+    function checkSaltedCodeAfterDeal(uint8 salt) public {
+        address created = address(new Runner{salt: bytes32(uint256(salt))}());
+        vm.deal(created, 5);
+        if (salt == 2) assert(created.code.length == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSaltedDeal"))).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicSaltedDeal.t.sol:SymbolicSaltedDeal
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkSaltedCodeAfterDeal(uint8) ([METRICS])
+...
+"#]]);
+}
+
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
 #[forgetest_init]
 fn symbolic_vm_call_and_emit_expectations(prj: _, cmd: _) {
