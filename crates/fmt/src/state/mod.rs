@@ -1230,32 +1230,18 @@ impl<'sess> State<'sess, '_> {
         self.ibox(0);
         self.word(prefix);
 
-        let content = &line[prefix.len()..];
-        let content = if is_doc {
-            // Doc comments preserve leading whitespaces (right after the prefix) as nbps.
-            let ws_len = content
-                .char_indices()
-                .take_while(|(_, c)| c.is_whitespace())
-                .last()
-                .map_or(0, |(idx, c)| idx + c.len_utf8());
-            let (leading_ws, rest) = content.split_at(ws_len);
-            if !leading_ws.is_empty() {
-                self.word(leading_ws.to_owned());
-            }
-            rest
-        } else {
-            // Non-doc comments: replace first whitespace with nbsp, rest of content continues
-            if let Some(first_char) = content.chars().next() {
-                if first_char.is_whitespace() {
-                    self.nbsp();
-                    &content[first_char.len_utf8()..]
-                } else {
-                    content
-                }
+        // Preserve leading whitespaces (right after the prefix) as nbsps. A break before the first
+        // word would leave an empty comment line behind.
+        let line_content = &line[prefix.len()..];
+        let content = line_content.trim_start();
+        let leading_ws = &line_content[..line_content.len() - content.len()];
+        if !leading_ws.is_empty() {
+            self.word(if is_doc {
+                leading_ws.to_owned()
             } else {
-                ""
-            }
-        };
+                " ".repeat(leading_ws.chars().count())
+            });
+        }
 
         let post_break = post_break_prefix(prefix, !content.is_empty());
 
@@ -1315,12 +1301,10 @@ impl<'sess> State<'sess, '_> {
             }
 
             if i + 1 < lines.len() {
-                let next_line = &lines[i + 1];
-
                 // Check if next line has the same prefix and is not empty.
-                if next_line.starts_with(prefix) && !next_line.trim().is_empty() {
-                    let next_content = next_line[prefix.len()..].trim_start();
-
+                if let Some(next_content) = lines[i + 1].strip_prefix(prefix).map(str::trim_start)
+                    && !next_content.is_empty()
+                {
                     // Keep each NatSpec tag on its own doc-comment line. Merging a wrapped
                     // `@dev`/`@param` line with the following tag changes the tag boundary.
                     if next_content.starts_with('@') {
@@ -1329,8 +1313,10 @@ impl<'sess> State<'sess, '_> {
                         continue;
                     }
 
-                    // Only merge if the current line doesn't fit within available width
+                    // Only merge if the current line doesn't fit within available width and leaves
+                    // a rest on the next line. A single long word, like a URL, does not.
                     if estimate_line_width(current_line, self.config.tab_width) > self.space_left()
+                        && current_line[prefix.len()..].trim().contains(char::is_whitespace)
                     {
                         // Merge the lines and let the wrapper handle breaking if needed
                         result.push(Cow::Owned(format!("{current_line} {next_content}")));

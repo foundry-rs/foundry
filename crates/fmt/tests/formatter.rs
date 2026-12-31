@@ -2176,3 +2176,51 @@ fn blank_line_before_the_first_statement_does_not_change_it() {
     let path = Path::new("test.sol");
     assert_eq!(format(&source("\n"), path, config.clone()), format(&source(""), path, config));
 }
+
+#[test]
+fn wrapped_comments_keep_empty_and_unbreakable_lines() {
+    let source = r#"contract C {
+    /// @notice Withdraws the maximum withdrawable amount from the stream to the provided address.
+    ///
+    /// Throws when the claim period has not opened.
+    /// @author Someone (https://github.com/some-organization/some-repository/blob/main/src/Token.sol)
+    ///
+    /// @dev Based on
+    ///      https://github.com/some-organization/some-repository/blob/main/src/tokens/Token.sol
+    ///      with minor changes.
+    function f() external {
+        // The first line of this comment is too long for the configured width of the lines.
+        //
+        // keccak256(
+        //   "metaSafeBatchTransferFrom(address,address,uint256[],uint256[],bool,bytes)"
+        // );
+        g();
+    }
+}
+"#;
+    let expected = r#"contract C {
+    /// @notice Withdraws the maximum withdrawable amount from the stream to the
+    /// provided address.
+    ///
+    /// Throws when the claim period has not opened.
+    /// @author Someone
+    /// (https://github.com/some-organization/some-repository/blob/main/src/Token.sol)
+    ///
+    /// @dev Based on
+    ///      https://github.com/some-organization/some-repository/blob/main/src/tokens/Token.sol
+    ///      with minor changes.
+    function f() external {
+        // The first line of this comment is too long for the configured width
+        // of the lines.
+        //
+        // keccak256(
+        //   "metaSafeBatchTransferFrom(address,address,uint256[],uint256[],bool,bytes)"
+        // );
+        g();
+    }
+}
+"#;
+    let config =
+        Arc::new(FormatterConfig { line_length: 80, wrap_comments: true, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
