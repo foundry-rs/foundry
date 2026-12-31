@@ -2327,3 +2327,74 @@ fn yul_blocks_that_exceed_the_line_are_broken() {
     let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
     assert_eq!(format(source, Path::new("test.sol"), config), expected);
 }
+
+#[test]
+fn bodies_that_do_not_fit_behind_the_condition_get_braces() {
+    // The line of the brace before the first statement has less space left than its own line.
+    let header = |name: &str| {
+        format!(
+            r#"    function {name}(
+        uint256 amount,
+        uint256 executionFee,
+        uint256 signatureDeadline,
+        address recipient
+    ) private view {{
+"#
+        )
+    };
+    let (f, g, h) = (header("f"), header("g"), header("h"));
+    let source = format!(
+        r#"contract C {{
+{f}        if (block.timestamp > submitterData.signatureDeadline) revert SignatureExpired();
+    }}
+
+{g}        while (block.timestamp > submitterData.signatureDeadline) submitSignature();
+    }}
+
+{h}        if (block.timestamp > submitterData.signatureDeadline) revert Expired();
+    }}
+}}
+"#
+    );
+    let expected = format!(
+        r#"contract C {{
+{f}        if (block.timestamp > submitterData.signatureDeadline) {{
+            revert SignatureExpired();
+        }}
+    }}
+
+{g}        while (block.timestamp > submitterData.signatureDeadline) {{
+            submitSignature();
+        }}
+    }}
+
+{h}        if (block.timestamp > submitterData.signatureDeadline) revert Expired();
+    }}
+}}
+"#
+    );
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(&source, path, config), expected);
+
+    // Parentheses have no inner padding, even with `bracket_spacing`.
+    let source = r#"contract C {
+    function f() external {
+        a = 1;
+        if (project.owner != msg.sender || !projects.isCurrentAcceptable(projectId, projectRevision, projectCommitment)) revert Unauthorized();
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        a = 1;
+        if (project.owner != msg.sender || !projects.isCurrentAcceptable(projectId, projectRevision, projectCommitment))
+        {
+            revert Unauthorized();
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { bracket_spacing: true, ..Default::default() });
+    assert_eq!(format(source, path, config), expected);
+}

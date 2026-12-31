@@ -3150,6 +3150,9 @@ impl<'ast> State<'_, 'ast> {
 
         // If no decision was made, estimate the length to be formatted.
         // NOTE: conservative check -> worst-case scenario is formatting as multi-line block.
+        // The source of a body can differ in width from its inlined form, so measure it as
+        // printed.
+        let body_len = self.estimate_inline_stmt_size(then);
         let then_margin = if let ast::StmtKind::For { init, cond, next, .. } = &stmt.kind {
             let header_len = self.estimate_for_header_size(init, cond, next);
             // A wrapped header can leave clauses beside the closing parenthesis.
@@ -3161,14 +3164,23 @@ impl<'ast> State<'_, 'ast> {
             let kw = if matches!(stmt.kind, ast::StmtKind::While(..)) { "while" } else { "if" };
             // `kw (cond)`.
             let header_len = kw.len() + 3 + self.estimate_size(cond);
-            // The body follows a header that fits, after a space. A wider header wraps and
-            // leaves the body beside `) `.
-            if header_len <= self.space_left() { header_len + 1 } else { 2 }
+            if header_len <= self.space_left() {
+                // The body follows a header that fits, after a space.
+                header_len + 1
+            } else {
+                // The header can still fit, as it starts a new line and its delimiters have no
+                // inner padding. A body that does not fit behind it, apart from its `;`, would move
+                // to the next line, where it needs braces.
+                let header_len = kw.len() + 3 + self.estimate_call_args_size(cond);
+                let line_space = self.max_space_left(0);
+                if header_len <= line_space && header_len + body_len > line_space {
+                    return Decision { outcome: false, is_cached: false };
+                }
+                // A wider header wraps and leaves the body beside `) `.
+                2
+            }
         };
-        // The source of a body can differ in width from its inlined form, so measure it as
-        // printed.
-        let body_len = Some(self.estimate_inline_stmt_size(then));
-        if !self.is_inline_stmt(then, then_margin, body_len)
+        if !self.is_inline_stmt(then, then_margin, Some(body_len))
             || els_opt.is_some_and(|els| !self.is_inline_stmt(els, 6, None))
         {
             return Decision { outcome: false, is_cached: false };
