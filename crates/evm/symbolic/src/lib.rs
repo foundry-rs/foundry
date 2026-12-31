@@ -713,8 +713,8 @@ pub struct SymbolicExecutor {
     cx: runtime::SymCx,
     solver: runtime::SmtLibSubprocessSolver,
     deferred_incomplete: Option<DeferredIncomplete>,
-    /// Number of paths dropped at the depth limit.
-    depth_limited_paths: u32,
+    /// Number of paths dropped at the depth limit or at something that is not modeled.
+    dropped_paths: u32,
     deadline: Option<Instant>,
     nested_deferred_mode: DeferredPathMode,
     stateless_retry_safe: bool,

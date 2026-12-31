@@ -3287,6 +3287,122 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 }
 
 #[forgetest_init]
+fn symbolic_unsupported_step_drops_only_the_path(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnsupportedStep.t.sol",
+        r#"
+interface Vm {
+    function getEvmVersion() external pure returns (string memory);
+}
+
+contract Vault {
+    Vm internal constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 public value;
+
+    function set(uint256 x) external {
+        if (x != 1) value = x;
+        else VM.getEvmVersion();
+    }
+}
+
+contract SymbolicUnsupportedStep {
+    Vm internal constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    Vault internal vault;
+
+    function setUp() public {
+        vault = new Vault();
+    }
+
+    function checkUnsupportedPath(uint256 x) external pure {
+        if (x == 1) VM.getEvmVersion();
+        assert(x != 7);
+    }
+
+    function checkUnsupportedCall(uint256 x) external {
+        vault.set(x);
+        assert(vault.value() != 7);
+    }
+
+    function checkSafeSiblings(uint256 x) external {
+        vault.set(x);
+        assert(vault.value() == x);
+    }
+
+    function checkOnlyUnsupportedPaths(uint256 x) external pure {
+        VM.getEvmVersion();
+        assert(x != 7);
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicUnsupportedStepInvariant {
+    Vault internal vault;
+
+    function setUp() public {
+        vault = new Vault();
+    }
+
+    function targetSenders() public view returns (address[] memory senders) {
+        senders = new address[](1);
+        senders[0] = address(this);
+    }
+
+    function invariant_first() public view {
+        assert(vault.value() ^ 0x5a5a5a5a5a5a5a5a != 0x123456789abcdef0);
+    }
+
+    function invariant_second() public view {
+        assert(vault.value() ^ 0x5a5a5a5a5a5a5a5a != 0xfedcba9876543210);
+    }
+
+    function invariant_true() public view {
+        assert(vault.value() < 100 || vault.value() >= 100);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicUnsupportedStep$"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 4 tests for test/SymbolicUnsupportedStep.t.sol:SymbolicUnsupportedStep
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getEvmVersion not modeled] checkOnlyUnsupportedPaths(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getEvmVersion not modeled] checkSafeSiblings(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkUnsupportedCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkUnsupportedPath(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUnsupportedStepInvariant")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+ invariant_first() ([METRICS])
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+ invariant_second() ([METRICS])
+[PASS] invariant_true() ([METRICS])
+...
+"#]])
+        .stderr_eq(str![[r#"
+...
+Warning: invariant_true() is not proven: unsupported symbolic execution feature: symbolic vm.getEvmVersion not modeled
+
+"#]]);
+}
+
+#[forgetest_init]
 fn symbolic_reports_calldata_variant_width_exhaustion(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicVariantLimit.t.sol",

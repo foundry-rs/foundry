@@ -914,8 +914,9 @@ impl SymbolicExecutor {
         }
     }
 
-    /// Runs `op` as [`Self::step`] does and applies `symbolic.loop` to the paths it leaves, which
-    /// are `state`, if it continues, and those it queued.
+    /// Runs `op` as [`Self::step`] does, drops `state` if it needs something that is not modeled,
+    /// and applies `symbolic.loop` to the paths that `op` leaves, which are `state`, if it
+    /// continues, and those it queued.
     pub(super) fn bounded_step(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -932,7 +933,13 @@ impl SymbolicExecutor {
             state.loops.passed.entry(state.loop_key(code)).or_insert(visit);
         }
         let queued = worklist.len();
-        let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
+        let outcome = match self.step(executor, code, state, worklist, used_paths, op) {
+            Err(SymbolicError::Unsupported(reason)) => {
+                self.drop_unsupported_path(reason)?;
+                StepOutcome::AssumeRejected
+            }
+            outcome => outcome?,
+        };
         let Some(bound) = self.config.loop_bound else { return Ok(outcome) };
 
         // A branch that can go only one way, such as an overflow check that never fails, unrolls

@@ -25,7 +25,7 @@ impl SymbolicExecutor {
             cx: SymCx::new(),
             solver,
             deferred_incomplete: None,
-            depth_limited_paths: 0,
+            dropped_paths: 0,
             deadline: None,
             nested_deferred_mode: DeferredPathMode::Skip,
             stateless_retry_safe: true,
@@ -56,7 +56,7 @@ impl SymbolicExecutor {
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
         self.deferred_incomplete = None;
-        self.depth_limited_paths = 0;
+        self.dropped_paths = 0;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
@@ -176,17 +176,33 @@ impl SymbolicExecutor {
     }
 
     /// Drops a path that reached the depth limit while continuing with its siblings.
+    pub(super) fn drop_path_at_depth_limit(&mut self) -> Result<(), SymbolicError> {
+        let limit = SymbolicError::DepthLimit(self.config.execution_depth());
+        self.drop_path(DeferredIncomplete::DepthLimit, limit)
+    }
+
+    /// Drops a path that needs something that is not modeled while continuing with its siblings,
+    /// which may still fail without it.
+    pub(super) fn drop_unsupported_path(
+        &mut self,
+        reason: &'static str,
+    ) -> Result<(), SymbolicError> {
+        self.drop_path(DeferredIncomplete::Unsupported(reason), SymbolicError::Unsupported(reason))
+    }
+
+    /// Drops a path for `reason`, or ends the run with `err` once it dropped too many.
     ///
     /// Like after a solver-unknown result, the search for counterexamples that remains is bounded
     /// by one timeout. Without a timeout, only the path limit bounds the paths dropped here.
-    pub(super) fn drop_path_at_depth_limit(&mut self) -> Result<(), SymbolicError> {
-        self.defer_over_hard_arithmetic(DeferredIncomplete::DepthLimit);
+    fn drop_path(
+        &mut self,
+        reason: DeferredIncomplete,
+        err: SymbolicError,
+    ) -> Result<(), SymbolicError> {
+        self.defer_over_hard_arithmetic(reason);
         self.start_timeout_if_unset();
-        self.depth_limited_paths += 1;
-        if self.depth_limited_paths >= self.config.path_width() {
-            return Err(SymbolicError::DepthLimit(self.config.execution_depth()));
-        }
-        Ok(())
+        self.dropped_paths += 1;
+        if self.dropped_paths >= self.config.path_width() { Err(err) } else { Ok(()) }
     }
 
     /// Defers an incomplete result for a hard-arithmetic branch skipped by nested execution.
@@ -334,8 +350,8 @@ impl SymbolicExecutor {
         })
     }
 
-    /// Returns why a run that ended with `err` is incomplete. A path dropped at the depth limit
-    /// before says more than a limit of the search that went on after it.
+    /// Returns why a run that ended with `err` is incomplete. A path dropped before says more than
+    /// a limit of the search that went on after it.
     pub(super) fn incomplete_reason(&self, err: &SymbolicError) -> (SymbolicStopReason, String) {
         self.incomplete_reason_for(err, self.deferred_incomplete)
     }
@@ -346,7 +362,12 @@ impl SymbolicExecutor {
         deferred: Option<DeferredIncomplete>,
     ) -> (SymbolicStopReason, String) {
         self.deferred_incomplete_message(deferred, false)
-            .filter(|_| deferred == Some(DeferredIncomplete::DepthLimit))
+            .filter(|_| {
+                matches!(
+                    deferred,
+                    Some(DeferredIncomplete::DepthLimit | DeferredIncomplete::Unsupported(_))
+                )
+            })
             .unwrap_or_else(|| (err.stop_reason(), err.to_string()))
     }
 
@@ -1673,7 +1694,7 @@ impl SymbolicExecutor {
                     }
                     self.deferred_incomplete = None;
                     self.cut_loops.clear();
-                    self.depth_limited_paths = 0;
+                    self.dropped_paths = 0;
                     self.unobserved_sender = default_unobserved_sender;
                     self.nested_deferred_mode = mode;
                     for &slot_idx in &active_slot_indices {
@@ -1682,7 +1703,7 @@ impl SymbolicExecutor {
                             .unwrap_or_else(PoisonError::into_inner);
                         pred.exec.deferred_incomplete = None;
                         pred.exec.cut_loops.clear();
-                        pred.exec.depth_limited_paths = 0;
+                        pred.exec.dropped_paths = 0;
                         pred.exec.unobserved_sender = default_unobserved_sender;
                         pred.exec.nested_deferred_mode = mode;
                         pred.predicate_paths = 0;
@@ -2791,7 +2812,7 @@ fn execute_suite_predicate_check(
     let prev_deferred = exec.deferred_incomplete.take();
     let prev_cut_loops_len = exec.cut_loops.len();
     let prev_unobserved_sender = exec.unobserved_sender;
-    let prev_depth_limited = exec.depth_limited_paths;
+    let prev_dropped_paths = exec.dropped_paths;
     let prev_mode = exec.nested_deferred_mode;
     let mut budget_paths = base_paths;
     let mut res = exec.execute_invariant_check(
@@ -2811,7 +2832,7 @@ fn execute_suite_predicate_check(
             exec.deferred_incomplete = None;
             exec.cut_loops.truncate(prev_cut_loops_len);
             exec.unobserved_sender = prev_unobserved_sender;
-            exec.depth_limited_paths = prev_depth_limited;
+            exec.dropped_paths = prev_dropped_paths;
             exec.nested_deferred_mode = retry_mode;
             budget_paths = base_paths;
             res = exec.execute_invariant_check(

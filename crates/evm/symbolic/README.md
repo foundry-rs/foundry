@@ -302,7 +302,8 @@ semantics, a backend error occurs, or a solver model does not replay concretely.
 Once the solver leaves a branch undecided, the test can only fail or end
 incomplete, so the rest of its search for counterexamples, including other
 queries of that branch check, is bounded by one more `symbolic.timeout`. The
-same holds once a path reaches `symbolic.max_depth`: only that path is dropped.
+same holds once a path reaches `symbolic.max_depth` or needs something that is
+not modeled: only that path is dropped.
 When a solver candidate does not replay, it can still be shown as a diagnostic
 legacy top-level `counterexample`; treat it as confirmed only when
 `symbolic.status` is `fail_counterexample` and `symbolic.replay.status` is
