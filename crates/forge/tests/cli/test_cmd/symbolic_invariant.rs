@@ -6144,3 +6144,58 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// The invariant campaign, which decides the status, runs concretely and has no `svm.*` helpers.
+#[forgetest_init]
+fn symbolic_invariant_explains_failure_of_svm_helper(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 1;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.storage_layout = foundry_config::SymbolicStorageLayout::ZeroInit;
+    });
+
+    prj.add_test(
+        "SymbolicSvmInvariant.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface SVM {
+    function createAddress(string calldata name) external returns (address);
+}
+
+contract HolderToken {
+    mapping(address => uint256) public balanceOf;
+    uint256 public totalSupply;
+
+    function mint(address to, uint128 amount) external {
+        totalSupply += amount;
+        balanceOf[to] += amount;
+    }
+}
+
+contract SymbolicSvmInvariant is Test {
+    HolderToken token;
+
+    function setUp() public {
+        token = new HolderToken();
+        targetContract(address(token));
+        targetSender(address(this));
+    }
+
+    function invariant_holder() public {
+        address holder = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createAddress("holder");
+        assertLe(token.balanceOf(holder), token.totalSupply());
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSvmInvariant")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: svm.* symbolic helpers do not work in the invariant campaign, which runs concretely; use vm.random* instead] invariant_holder() ([METRICS])
+...
+"#]]);
+}

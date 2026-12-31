@@ -1278,7 +1278,9 @@ or its storage does not fit the recorded `snapshotStorage` ids, Forge does not
 confirm the counterexample. Replay answers helper calls by position and does not
 check which helper a call names.
 Symbolic invariant replay does not answer helper calls yet, so an invariant
-counterexample that uses them reports incomplete.
+counterexample that uses them reports incomplete. The invariant campaign, which
+decides the status, does not answer them either: an invariant that calls a helper
+fails there with an explanation. Use the `vm.random*` cheatcodes in invariants.
 
 Forge also treats the `vm.random*` cheatcodes as symbolic value creators when
 running symbolically. Dynamic byte and string creators use the same dynamic ABI
