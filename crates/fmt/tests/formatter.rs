@@ -3109,6 +3109,28 @@ fn comments_beside_disabled_code_stay_there() {
 }
 
 #[test]
+fn comments_at_a_line_start_stay_there_beside_disabled_statements() {
+    let source = r#"contract C {
+    function f() external {
+        a(  1); // forgefmt: disable-line
+        /* b */ // after b
+        b(1);
+        a(1); // after a
+        /* b */ // forgefmt: disable-next-item
+        b(  1);
+        a(  1); // forgefmt: disable-line
+        /* b */ /* c */ // forgefmt: disable-line
+        b(  1);
+        a(1);
+        /* b */ // forgefmt: disable-next-item
+        b(  1);
+    }
+}
+"#;
+    assert_formatted(source, source);
+}
+
+#[test]
 fn partly_disabled_expressions_stay_beside_or_below_the_keyword() {
     let source = r#"contract C {
     function f() external {

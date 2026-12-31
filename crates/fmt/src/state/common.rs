@@ -881,16 +881,13 @@ impl<'ast> State<'_, 'ast> {
                 }
                 continue;
             }
-            // A disabled mixed comment is copied without the line break before it, so break here
-            // when it starts the next statement's line, unless an open disabled region already
-            // copied that break.
-            if !is_disabled
-                && self.cursor.enabled
-                && !is_last
-                && let Some(cmnt) = self.peek_comment()
+            // A mixed comment is printed without a line break before it, so break here if it starts
+            // the line of the next statement, unless that break is copied with the comment.
+            if !is_last
+                && let Some(cmnt) = self.peek_comment_before(get_block_span(&block[i + 1]).lo())
                 && cmnt.style.is_mixed()
-                && cmnt.pos() < get_block_span(&block[i + 1]).lo()
-                && self.inline_config.is_disabled(cmnt.span)
+                && self.starts_source_line(cmnt.pos())
+                && !self.continues_disabled_region(cmnt.span.hi())
             {
                 self.hardbreak_if_not_bol();
             }
