@@ -6147,3 +6147,41 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
 }
+
+// A callee may do less with an explicit gas limit than with all of the gas left, so the limit is
+// an input of a call into unknown code. `--ignore-out-of-gas` compares the calls without it.
+#[forgetest]
+fn equivalence_compares_explicit_gas_limits(cmd: _) {
+    // `return staticcall(gas, to, 0, 0, 0, 0)` for the code that pushes `gas`.
+    let call = |gas: &str, to: &str| format!("0x5f5f5f5f61{to}{gas}fa5f5260205ff3");
+    let modulo_gas = ["--ignore-out-of-gas"];
+    let all_gas = call("5a", "1234");
+
+    let stipend = call("6108fc", "1234");
+    equivalence(&mut cmd, &all_gas, &stipend, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it answers 2 calls into unknown code, depends on GAS
+
+"#]]);
+    assert_equivalent(&mut cmd, &all_gas, &stipend, &modulo_gas);
+    // The same limit, pushed as `2000 + 300`.
+    assert_equivalent(&mut cmd, &stipend, &call("61012c6107d001", "1234"), &[]);
+    // `not(0)` is more than any call can have.
+    assert_equivalent(&mut cmd, &all_gas, &call("5f19", "1234"), &[]);
+
+    // The identity precompile fails without gas, which the check does not model.
+    let succeeds = "0x60015f5260205ff3";
+    let no_gas = call("5f", "0004");
+    equivalence(&mut cmd, &no_gas, succeeds, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: explicit gas limit of a call into known code (pass --ignore-out-of-gas to ignore gas)
+
+"#]]);
+    assert_equivalent(&mut cmd, &no_gas, succeeds, &modulo_gas);
+    // `gas() - 2000` depends on the cost of the code, which is not compared.
+    assert_equivalent(&mut cmd, &call("6107d05a03", "0004"), succeeds, &[]);
+
+    // Sends the ether of the call back to its sender, which may be the history contract of
+    // EIP-2935. Its revert without data is like running out of gas.
+    let send = |gas: &str| format!("0x5f5f5f5f3433{gas}f15f5260205ff3");
+    let args = ["--promise-no-reent"];
+    assert_equivalent(&mut cmd, &send("6108fc"), &send("61012c6107d001"), &args);
+}

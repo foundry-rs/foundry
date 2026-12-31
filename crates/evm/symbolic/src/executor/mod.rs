@@ -22,6 +22,8 @@ pub(crate) use loop_merge::LoopMerge;
 const LEGACY_FAILED_UNMODELED: &str =
     "legacy_assertions failed() touches state Forge does not give it";
 const NETWORK_PRECOMPILE_REASON: &str = "network precompile not modeled";
+const KNOWN_CODE_GAS_LIMIT_REASON: &str =
+    "explicit gas limit of a call into known code (pass --ignore-out-of-gas to ignore gas)";
 const EXPECT_REVERT_MISMATCH_REASON: &str = "symbolic vm.expectRevert mismatch data";
 
 #[derive(Debug)]

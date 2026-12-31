@@ -3376,6 +3376,8 @@ pub(crate) struct UnknownCall {
     pub(crate) world: SymExpr,
     pub(crate) target: SymExpr,
     pub(crate) value: SymExpr,
+    /// Explicit gas limit, unless the check compares the programs modulo gas.
+    pub(crate) gas_limit: Option<SymExpr>,
     pub(crate) input_len: SymExpr,
     pub(crate) input: SymBytes,
     /// The accounts the program changed before the call, which the callee may read.

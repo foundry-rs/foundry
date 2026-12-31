@@ -136,7 +136,7 @@ impl SymbolicExecutor {
         }
 
         let gas = state.stack.pop()?;
-        // The equivalence check does not model the callee's gas, so explicit limits are kept.
+        // An equivalence check compares explicit limits as inputs of the call.
         if !gas.is_raw_gasleft() && !self.symbolic_gas() {
             return Err(SymbolicError::Unsupported("explicit CALL gas limit not modeled"));
         }
@@ -1822,6 +1822,9 @@ impl SymbolicExecutor {
             }
         }
         if runs_precompile && is_ethereum_precompile(code_address) {
+            if self.has_explicit_gas_limit(&gas) {
+                self.defer_incomplete(KNOWN_CODE_GAS_LIMIT_REASON);
+            }
             let input_len = in_size.size_word(&mut self.cx);
             let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
             let number = precompile_number(code_address);
@@ -1987,6 +1990,7 @@ impl SymbolicExecutor {
                 call_caller,
                 target,
                 value,
+                gas,
                 call_input,
                 input_len,
                 out_offset,
@@ -2010,6 +2014,12 @@ impl SymbolicExecutor {
             );
         }
 
+        // The callee runs as if it got all the gas it needs. If it runs out of its limit instead,
+        // it halts, unless it notices.
+        let gas_limited = self.has_explicit_gas_limit(&gas);
+        if gas_limited && child_code.observes_gas() {
+            self.defer_incomplete(KNOWN_CODE_GAS_LIMIT_REASON);
+        }
         let callee_address_word = state
             .world
             .symbolic_word_for_address(to)
@@ -2087,6 +2097,18 @@ impl SymbolicExecutor {
         let assume_no_revert = state.assume_no_revert_next_call.take();
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
+            // The caller cannot tell a halt from a revert without data.
+            if gas_limited
+                && match outcome.status {
+                    CallStatus::Success | CallStatus::Failure => true,
+                    CallStatus::Revert => {
+                        outcome.state.return_data.len_word.as_const() != Some(U256::ZERO)
+                    }
+                    CallStatus::ExceptionalHalt => false,
+                }
+            {
+                self.defer_incomplete(KNOWN_CODE_GAS_LIMIT_REASON);
+            }
             let callee = outcome.state.address_word.clone();
             if matches!(outcome.status, CallStatus::Revert) {
                 outcome.state.first_reverted_callee.get_or_insert_with(|| callee.clone());
@@ -2820,6 +2842,7 @@ impl SymbolicExecutor {
                         call_caller,
                         target,
                         value.clone(),
+                        gas.clone(),
                         input,
                         input_len,
                         out_offset.clone(),

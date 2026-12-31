@@ -768,6 +768,7 @@ impl SymbolicExecutor {
         caller: Address,
         target: SymExpr,
         value: SymExpr,
+        gas: SymExpr,
         input: SymBytes,
         input_len: SymExpr,
         out_offset: SymExpr,
@@ -794,6 +795,7 @@ impl SymbolicExecutor {
         let max = mode.max_returndata;
         let world = state.world.unknown_world(&mut self.cx);
         let caller_world = state.world.clone();
+        let gas_limit = self.has_explicit_gas_limit(&gas).then_some(gas);
 
         let pending_inputs = UnknownCallInputs {
             opcode,
@@ -801,6 +803,7 @@ impl SymbolicExecutor {
             world: &world,
             target: &target,
             value: &value,
+            gas_limit: gas_limit.as_ref(),
             input_len: &input_len,
             input: &input,
             caller_world: &caller_world,
@@ -879,6 +882,7 @@ impl SymbolicExecutor {
             world,
             target,
             value,
+            gas_limit,
             input_len,
             input,
             caller_world,
@@ -893,6 +897,20 @@ impl SymbolicExecutor {
         state.copy_call_output_offset(cx, out_offset, out_size)?;
         state.stack.push(success)?;
         Ok(StepOutcome::Continue)
+    }
+
+    /// Returns whether the check compares the gas limit of a call, which it does for explicit ones
+    /// unless it compares the programs modulo gas. The cost of a program is not modeled, so a limit
+    /// that depends on `GAS` stands for all of the gas left, as does one that no program can reach.
+    pub(super) fn has_explicit_gas_limit(&self, gas: &SymExpr) -> bool {
+        if self.equivalence.is_none_or(|mode| mode.ignore_out_of_gas)
+            || gas.as_const().is_some_and(|gas| gas > U256::from(u64::MAX))
+        {
+            return false;
+        }
+        let mut vars = SymbolicVars::default();
+        gas.collect_eval_vars(&mut vars);
+        !vars.iter().any(|&symbol| self.cx.symbol_name(symbol).starts_with("gas_"))
     }
 
     /// Finds a call on side A's current path whose inputs and ordinal are guaranteed equal to the
@@ -1173,7 +1191,10 @@ impl SymbolicExecutor {
         a: &UnknownCallInputs<'_>,
         b: &UnknownCallInputs<'_>,
     ) -> Result<SymBoolExpr, SymbolicError> {
-        if a.opcode != b.opcode || a.caller != b.caller {
+        if a.opcode != b.opcode
+            || a.caller != b.caller
+            || a.gas_limit.is_some() != b.gas_limit.is_some()
+        {
             return Ok(SymBoolExpr::constant(&mut self.cx, false));
         }
         let mut same = Vec::new();
@@ -1182,7 +1203,10 @@ impl SymbolicExecutor {
             (a.target, b.target),
             (a.value, b.value),
             (a.input_len, b.input_len),
-        ] {
+        ]
+        .into_iter()
+        .chain(a.gas_limit.zip(b.gas_limit))
+        {
             let eq = SymBoolExpr::eq(&mut self.cx, left.clone(), right.clone());
             if eq.as_const() == Some(false) {
                 return Ok(eq);
@@ -1356,6 +1380,7 @@ struct UnknownCallInputs<'a> {
     world: &'a SymExpr,
     target: &'a SymExpr,
     value: &'a SymExpr,
+    gas_limit: Option<&'a SymExpr>,
     input_len: &'a SymExpr,
     input: &'a SymBytes,
     caller_world: &'a SymbolicWorld,
@@ -1369,6 +1394,7 @@ impl<'a> UnknownCallInputs<'a> {
             world: &call.world,
             target: &call.target,
             value: &call.value,
+            gas_limit: call.gas_limit.as_ref(),
             input_len: &call.input_len,
             input: &call.input,
             caller_world: &call.caller_world,

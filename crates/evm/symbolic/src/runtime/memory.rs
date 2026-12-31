@@ -1147,6 +1147,28 @@ impl SymCode {
         false
     }
 
+    /// Returns whether this code may do anything else than halt when it gets less gas than it
+    /// needs: it reads the gas that is left, or goes on after a call or creation ran out of gas.
+    pub(crate) fn observes_gas(&self) -> bool {
+        let Some(bytes) = self.bytes.as_concrete_slice() else { return true };
+        let mut pc = 0;
+        while let Some(&op) = bytes.get(pc) {
+            pc += 1;
+            match op {
+                opcode::GAS
+                | opcode::CREATE
+                | opcode::CREATE2
+                | opcode::CALL
+                | opcode::CALLCODE
+                | opcode::DELEGATECALL
+                | opcode::STATICCALL => return true,
+                opcode::PUSH1..=opcode::PUSH32 => pc += usize::from(op - opcode::PUSH0),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Returns the condition under which this code is an EIP-7702 delegation designator,
     /// `0xef0100 || delegate`, or `None` when it cannot be one.
     pub(crate) fn eip7702_designator_condition(&self, cx: &mut SymCx) -> Option<SymBoolExpr> {

@@ -1002,10 +1002,10 @@ The model matches hevm's:
   because the comparison ends the transaction.
 - Calls into unknown code answer with fresh success flags and return data (at
   most `--max-returndata` bytes), as one fixed unknown function of the call's
-  inputs: the n-th call of either code with the same target, value, calldata and
-  state of all accounts gets the same answer. A `STATICCALL` is always
-  abstracted. A state-changing `CALL` may re-enter, so
-  it stops the check unless `--promise-no-reent` promises that it doesn't; the
+  inputs: the n-th call of either code with the same target, value, calldata,
+  explicit gas limit and state of all accounts gets the same answer. A
+  `STATICCALL` is always abstracted. A state-changing `CALL` may re-enter, so it
+  stops the check unless `--promise-no-reent` promises that it doesn't; the
   callee then gets the value if it succeeds and may send ether back. It may also
   deploy code and move ether elsewhere, so `EXTCODESIZE`, `EXTCODEHASH` and
   `BALANCE` of another account may change after the call, except that code
@@ -1040,6 +1040,15 @@ runs out of gas there reports incomplete.
 With that flag, inputs on which an opcode halts for another reason before memory
 expands, such as a `RETURNDATACOPY` beyond the return data or a `CALL` that
 sends value in a static frame, are still compared.
+
+A callee may do less with an explicit gas limit, such as the 2300 gas of
+Solidity's `transfer`, than with all of the gas left. Two calls into unknown code
+that differ in it therefore get unrelated answers, and a call with such a limit
+into known code, which is that of the contracts themselves, of accounts they
+created and of precompiles, reports incomplete, unless the callee halts or
+reverts without data as when it runs out of gas. With `--ignore-out-of-gas`, every
+callee gets the gas it needs instead. A limit that a code computes from `GAS`
+counts as all of the gas left.
 
 A counterexample is replayed through the concrete executor with the model's
 environment and pre-state—including zero-filled placeholder bytecode (or a
@@ -1437,7 +1446,7 @@ Known incomplete, bounded, or approximate surfaces include:
 | Area | Current behavior |
 |---|---|
 | Call depth limit | Calls and creates beyond the 1024 call depth limit fail, as on a node. As in concrete `forge test`, the depth counts from the first frame of the current transaction: under isolation, a `CALL` or `CREATE` from the test, handler, or invariant frame starts a new one, while any other call or create stays in the current transaction. A `vm.deployCode` constructor always starts a fresh depth budget. Reaching the limit nests 1024 frames, which needs a larger `--symbolic-max-depth` than the default. Concrete replay with the default gas limit runs out of gas first, so a counterexample that depends on reaching the limit can fail replay and report incomplete. |
-| Gas-dependent behavior | The engine does not use gas to prove properties, except precompile costs as described under Precompiles. A raw `GAS` / `gasleft()` value is tolerated only as the direct gas operand to a CALL-family opcode and is not used to model gas availability. Explicit or computed CALL-family gas caps report incomplete, including the caps emitted by Solidity `send` and `transfer`. Branches on observed gas may be explored through local solver witnesses, but they never produce counterexamples: arithmetic, call targets/values, calldata/returndata, memory/log offsets or sizes, `expectCall` gas matching, or counterexample models derived from observed gas report incomplete. Non-observable gas metering helpers are accepted as no-ops; observable gas read/snapshot helpers such as `lastCallGas`, `lastFrameGas`, `snapshotGasLastCall`, `snapshotGasLastFrame`, and `stopSnapshotGas` report incomplete and should not be used as symbolic properties. A counterexample whose concrete replay runs out of gas, including at the `SSTORE` stipend check or while paying for memory, did not replay the modeled failure and reports incomplete, unless a soft assertion failed first or the modeled failure is a memory access beyond `memory_limit` that the replay runs out of gas paying for at the same instruction. |
+| Gas-dependent behavior | The engine does not use gas to prove properties, except precompile costs as described under Precompiles. A raw `GAS` / `gasleft()` value is tolerated only as the direct gas operand to a CALL-family opcode and is not used to model gas availability. Explicit or computed CALL-family gas caps report incomplete, including the caps emitted by Solidity `send` and `transfer`; `forge equivalence` compares them as described under [Equivalence Checking](#equivalence-checking). Branches on observed gas may be explored through local solver witnesses, but they never produce counterexamples: arithmetic, call targets/values, calldata/returndata, memory/log offsets or sizes, `expectCall` gas matching, or counterexample models derived from observed gas report incomplete. Non-observable gas metering helpers are accepted as no-ops; observable gas read/snapshot helpers such as `lastCallGas`, `lastFrameGas`, `snapshotGasLastCall`, `snapshotGasLastFrame`, and `stopSnapshotGas` report incomplete and should not be used as symbolic properties. A counterexample whose concrete replay runs out of gas, including at the `SSTORE` stipend check or while paying for memory, did not replay the modeled failure and reports incomplete, unless a soft assertion failed first or the modeled failure is a memory access beyond `memory_limit` that the replay runs out of gas paying for at the same instruction. |
 | Ether transfer logs | From Amsterdam onward, where its log is observed, an ether transfer reports incomplete if its pranked sender may be a target that the run has not seen yet, if `vm.deployCode` sends a symbolic value that may be zero, or if `vm.expectEmit` forbids the log or matches it only for some inputs. |
 | EIP-2935 history | On Prague and later, `vm.roll` and `vm.setBlockhash` write the history contract's storage as Forge does, and reverts undo the writes. A local `vm.etch` that replaces the history contract clears its ring as Forge does. Reads of that storage after a `vm.roll` whose old or new block number the path does not fix, or after such a `vm.etch` with symbolic code or over a ring slot written at a symbolic key, report incomplete. |
 | `SELFDESTRUCT` | Pre-Cancun deletion is modeled. Cancun/EIP-6780 is modeled for concrete beneficiaries: contracts created in the current top-level symbolic transaction are deleted, while existing contracts transfer balance and halt without deleting code or storage. Unresolved symbolic Cancun beneficiaries report incomplete, except in `forge equivalence`. |
