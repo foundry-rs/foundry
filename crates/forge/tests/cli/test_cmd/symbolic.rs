@@ -4728,6 +4728,37 @@ contract SymbolicFuzzCorpusFailure {
 "#]]);
 }
 
+// A failure that a frontier search confirms is reported, however few inputs the fuzz run tries.
+#[forgetest_init]
+fn symbolic_fuzz_frontiers_report_failing_input(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFuzzFrontierFailure.t.sol",
+        r#"
+contract SymbolicFuzzFrontierFailure {
+    function testFuzz_rareFailure(uint256 x) public pure {
+        unchecked {
+            assert(x * 7 - 1 >= 1);
+        }
+    }
+}
+"#,
+    );
+
+    let test =
+        ["test", "--match-test", "testFuzz_rareFailure", "--fuzz-frontier-dir", "fuzz_frontiers"];
+    cmd.args(test).args(["--fuzz-runs", "8"]).assert_success();
+    cmd.forge_fuse()
+        .args(test)
+        .args(["--fuzz-runs", "1", "--fuzz-corpus-dir", "fuzz_corpus"])
+        .arg("--symbolic-use-fuzz-frontiers")
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareFailure(uint256) (runs: [..], [AVG_GAS])
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_seed_corpus_is_best_effort_for_symbolic_incomplete(prj: _, cmd: _) {
     prj.add_test(
@@ -4837,7 +4868,7 @@ contract SymbolicFuzzFrontierSeed {
             "--symbolic-frontier-selectors",
             &target_frontier_selector,
         ])
-        .assert_success()
+        .assert_failure()
         .get_output()
         .clone();
     let stdout = output.stdout_lossy();
@@ -5048,7 +5079,7 @@ contract SymbolicFuzzFrontierFallback {
             "--symbolic-frontier-limit",
             "1",
         ])
-        .assert_success();
+        .assert_failure();
 
     let values = single_uint_corpus_values(
         prj.root(),

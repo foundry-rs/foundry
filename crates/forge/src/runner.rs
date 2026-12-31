@@ -3581,18 +3581,25 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         Ok(())
     }
 
-    fn try_seed_fuzz_corpus_from_frontiers(&self, func: &Function, fuzz_config: &FuzzConfig) {
+    /// Solves the recorded branch frontiers of a fuzz test and writes the inputs that flip them to
+    /// the corpus. Returns the calldata of the first input that the test fails with.
+    fn try_seed_fuzz_corpus_from_frontiers(
+        &self,
+        func: &Function,
+        fuzz_config: &FuzzConfig,
+    ) -> Option<Bytes> {
         if !self.config.symbolic.use_fuzz_frontiers || !func.test_function_kind().is_fuzz_test() {
-            return;
+            return None;
         }
         if fuzz_config.corpus.corpus_dir.is_none() {
             let _ = sh_warn!(
                 "`--symbolic-use-fuzz-frontiers` requires `--fuzz-corpus-dir` or \
                  `fuzz.corpus_dir`; skipping targeted frontier seeding"
             );
-            return;
+            return None;
         }
 
+        let mut failure = None;
         for (id, sender, target, input) in self.import_symbolic_fuzz_frontiers(func, fuzz_config) {
             let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
             let result = symbolic.run(self.symbolic_run_input(
@@ -3642,6 +3649,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 );
                 continue;
             };
+            // The fuzz run replays the failure with its own sender.
+            if expect_failure
+                && (sender == self.sender
+                    || self.symbolic_fuzz_seed_replay(self.sender, &input, fuzz_config)
+                        == Some(false))
+            {
+                failure.get_or_insert_with(|| input.calldata.clone());
+            }
 
             match self.persist_symbolic_fuzz_seed(&fuzz_config.corpus, sender, input.calldata) {
                 Ok(Some(path)) => {
@@ -3663,6 +3678,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 }
             }
         }
+        failure
     }
 
     fn replay_invariant_sequence(
@@ -6072,8 +6088,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             fuzz_config.corpus.corpus_dir = None;
         }
 
-        self.try_seed_fuzz_corpus_from_frontiers(func, &fuzz_config);
-        if let Some(calldata) = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config)
+        let frontier_failure = self.try_seed_fuzz_corpus_from_frontiers(func, &fuzz_config);
+        let seeded_failure = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config);
+        if let Some(calldata) = seeded_failure.or(frontier_failure)
             && !is_explicit_target
             && !persisted_failure.as_ref().is_some_and(|failure| {
                 let input =

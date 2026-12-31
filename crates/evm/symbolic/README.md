@@ -196,7 +196,8 @@ forge test --match-test test_hard_branch \
 Forge imports up to `symbolic.frontier_limit` records (default 256), replays the
 recorded one-call seed as a path-priority hint, constrains symbolic execution to
 flip the captured comparison result, and persists only candidates that replay
-with the expected concrete outcome.
+with the expected concrete outcome. The test fails with the first of them that
+fails it.
 For an invariant campaign, point the follow-up run at both the captured
 frontiers and an invariant corpus directory:
 

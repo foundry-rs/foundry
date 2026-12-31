@@ -73,10 +73,10 @@ pub struct SymbolicConfig {
     /// For a fuzz test, Forge imports frontiers from `fuzz.frontier_dir`, replays each recorded
     /// one-call seed as a path-priority hint, constrains symbolic execution to flip the captured
     /// comparison, and writes to `fuzz.corpus_dir` only candidates that replay with the expected
-    /// concrete outcome. For an invariant test, it imports frontiers from
-    /// `invariant.frontier_dir`, replays each recorded call prefix, symbolically solves only the
-    /// call that reached the comparison, and writes candidates to `invariant.corpus_dir`. Missing
-    /// directories skip the seeding with a warning.
+    /// concrete outcome. The test fails with the first of them that fails it. For an invariant
+    /// test, it imports frontiers from `invariant.frontier_dir`, replays each recorded call
+    /// prefix, symbolically solves only the call that reached the comparison, and writes
+    /// candidates to `invariant.corpus_dir`. Missing directories skip the seeding with a warning.
     ///
     /// This is an explicit follow-up to a concrete campaign that captured frontiers, not symbolic
     /// work in every fuzz run. Keep `timeout` short to bound iteration, and use `frontier_ids`,
