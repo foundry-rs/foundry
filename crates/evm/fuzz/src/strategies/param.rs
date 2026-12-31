@@ -7,7 +7,7 @@ use crate::{
 };
 use alloy_dyn_abi::{DynSolType, DynSolValue, Word};
 use alloy_primitives::{Address, B256, I256, U256};
-use proptest::{prelude::*, strategy::ValueTree, test_runner::TestRunner};
+use proptest::{prelude::*, strategy::ValueTree, string::string_regex, test_runner::TestRunner};
 use rand::{SeedableRng, prelude::IndexedMutRandom, rngs::StdRng};
 use std::mem::replace;
 
@@ -99,7 +99,7 @@ fn fuzz_param_inner(
             .prop_map(move |x| DynSolValue::Uint(x, n))
             .boxed(),
         DynSolType::Function | DynSolType::Bool => param.value_strategy().boxed(),
-        DynSolType::String => value(param.value_strategy().prop_map(trim_string).boxed()),
+        DynSolType::String => value(any_string()),
         DynSolType::Tuple(ref params) => params
             .iter()
             .map(|param| fuzz_param_inner(param, None))
@@ -235,7 +235,7 @@ fn fuzz_param_from_state_inner(
                     }
 
                     // Fallback to random string generation
-                    DynSolType::String.value_strategy().prop_map(trim_string).boxed()
+                    any_string()
                 })
                 .boxed()
         }
@@ -556,9 +556,20 @@ pub fn generate_msg_value(test_runner: &mut TestRunner) -> U256 {
         .current()
 }
 
-/// Trims whitespace and trailing NUL characters from a generated string.
-fn trim_string(value: DynSolValue) -> DynSolValue {
-    DynSolValue::String(value.as_str().unwrap().trim().trim_end_matches('\0').to_string())
+/// Returns a strategy for any string, trimmed.
+///
+/// It generates the same values as `any::<String>()`, which is a regex that parses itself for every
+/// value, so each thread keeps the parsed one.
+fn any_string() -> BoxedStrategy<DynSolValue> {
+    thread_local! {
+        static ANY_STRING: BoxedStrategy<DynSolValue> = string_regex(any::<String>())
+            .expect("valid regex")
+            .prop_map(|value| {
+                DynSolValue::String(value.trim().trim_end_matches('\0').to_string())
+            })
+            .boxed();
+    }
+    ANY_STRING.with(Clone::clone)
 }
 
 #[cfg(test)]
@@ -575,6 +586,7 @@ mod tests {
     use foundry_common::abi::get_func;
     use foundry_config::FuzzDictionaryConfig;
     use proptest::{
+        arbitrary::any,
         strategy::{Strategy, ValueTree},
         test_runner::TestRunner,
     };
@@ -589,6 +601,25 @@ mod tests {
             assert!(fuzz_msg_value(0).new_tree(&mut runner).unwrap().current().is_none());
             assert!(fuzz_msg_value(100).new_tree(&mut runner).unwrap().current().is_some());
             assert!(fuzz_msg_value(250).new_tree(&mut runner).unwrap().current().is_some());
+        }
+    }
+
+    /// Strings must stay the ones a seed generated before, shrinking included.
+    #[test]
+    fn any_string_generates_what_proptest_does() {
+        let expected = any::<String>()
+            .prop_map(|value| DynSolValue::String(value.trim().trim_end_matches('\0').to_string()));
+        let strategy = super::any_string();
+        let mut runners = [(); 2].map(|()| TestRunner::deterministic());
+        for _ in 0..200 {
+            let mut trees = (
+                expected.new_tree(&mut runners[0]).unwrap(),
+                strategy.new_tree(&mut runners[1]).unwrap(),
+            );
+            for _ in 0..8 {
+                assert_eq!(trees.0.current(), trees.1.current());
+                assert_eq!(trees.0.simplify(), trees.1.simplify());
+            }
         }
     }
 
