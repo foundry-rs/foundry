@@ -82,7 +82,7 @@ impl BoundedCopySize {
         state: &PathState,
         offset: SymExpr,
     ) -> SymBytes {
-        let offset = state.memory_offset(cx, offset);
+        let offset = state.memory_offset(offset);
         match self {
             Self::Concrete(size) => state.memory.read_bytes_offset(cx, offset, *size),
             Self::Symbolic { size, max_size } => {

@@ -1608,6 +1608,112 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The path conditions bound a size or an offset without queries, also where the bound is that of a
+// difference, or is only one of several checks that assembly joins with `or`. The query limits are
+// far below the 13 queries that the search for one bound takes.
+#[forgetest_init]
+fn symbolic_bounds_sizes_from_path_conditions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPathBounds.t.sol",
+        r#"
+contract SymbolicPathBounds {
+    /// forge-config: default.symbolic.max_solver_queries = 2
+    function checkDifference(uint256 y) public pure {
+        if (y > 3) return;
+        assembly { mstore(sub(0x4c8, y), 0) }
+        assert(new bytes(1).length == 1);
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 2
+    function checkOrderedDifference(uint256 a, uint256 b) public pure {
+        if (a > b || b > 63) return;
+        assembly { mstore(add(0x4c0, sub(b, a)), 0) }
+        assert(new bytes(1).length == 1);
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 5
+    function checkJoinedUpperBound(uint256 a, uint256 b, uint256 size) public pure {
+        assembly {
+            if iszero(or(xor(a, b), gt(size, 20))) { pop(keccak256(0, size)) }
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 5
+    function checkJoinedDifference(uint256 a, uint256 b, uint256 word) public pure {
+        assembly {
+            let size := shr(240, word)
+            if iszero(or(xor(a, b), or(iszero(size), gt(size, 20)))) {
+                pop(keccak256(0, sub(size, 1)))
+            }
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 5
+    function checkSumBound(uint256 word) public pure {
+        assembly {
+            let size := shr(240, word)
+            if iszero(gt(add(size, 0x42), 67)) { pop(keccak256(0, size)) }
+        }
+    }
+
+    /// forge-config: default.symbolic.default_bytes_lengths = [2]
+    /// forge-config: default.symbolic.max_solver_queries = 8
+    function checkSlice(bytes calldata data, uint256 from, uint256 to, uint256 value) public view {
+        if (from > to || to > data.length) return;
+        (bool ok, bytes memory part) = address(4).staticcall(data[from:to]);
+        uint256[] memory next = new uint256[](2);
+        next[0] = value;
+        next[1] = part.length;
+        assert(ok && next[0] == value && next[1] == to - from);
+    }
+
+    /// forge-config: default.symbolic.default_bytes_lengths = [2]
+    function checkSliceIsShort(bytes calldata data, uint256 from, uint256 to) public view {
+        if (from > to || to > data.length) return;
+        (, bytes memory part) = address(4).staticcall(data[from:to]);
+        assert(part.length != 2);
+    }
+
+    // `size - 2` wraps where the size is one.
+    function checkWrappedDifference(uint256 a, uint256 b, uint256 word) public pure {
+        assembly {
+            let size := shr(240, word)
+            if iszero(or(xor(a, b), or(iszero(size), gt(size, 20)))) {
+                pop(keccak256(0, sub(size, 2)))
+            }
+        }
+        assert(a != b || word >> 240 != 1);
+    }
+
+    // The sum wraps, so it does not bound the size.
+    function checkWrappedSum(uint256 size) public pure {
+        assembly {
+            if iszero(gt(add(size, 0x42), 67)) { pop(keccak256(0, size)) }
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPathBounds")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicPathBounds.t.sol:SymbolicPathBounds
+[PASS] checkDifference(uint256) ([METRICS])
+[PASS] checkJoinedDifference(uint256,uint256,uint256) ([METRICS])
+[PASS] checkJoinedUpperBound(uint256,uint256,uint256) ([METRICS])
+[PASS] checkOrderedDifference(uint256,uint256) ([METRICS])
+[PASS] checkSlice(bytes,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSliceIsShort(bytes,uint256,uint256) ([METRICS])
+[PASS] checkSumBound(uint256) ([METRICS])
+[FAIL: EvmError: InvalidOperandOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrappedDifference(uint256,uint256,uint256) ([METRICS])
+[FAIL: EvmError: InvalidOperandOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrappedSum(uint256) ([METRICS])
+Suite result: FAILED. 6 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Copies to and from a symbolic offset consider only the positions that the path allows. After an
 // allocation of symbolic size every new object is at a symbolic offset. When such a copy may have
 // changed the free memory pointer or a length before it, `checkConcat` takes minutes.
