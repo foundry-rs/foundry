@@ -1915,6 +1915,8 @@ Ran 1 test for test/SymbolicJsonCounterexample.t.sol:SymbolicJsonCounterexample
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xf24fa427000000000000000000000000000000000000000000000000000000000000002a args=[42]] checkRejectsFortyTwo(uint256) ([GAS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
+...
 "#]])
     .get_output()
     .stdout_lossy();
@@ -17201,6 +17203,8 @@ Encountered a total of 1 failing tests, 2 tests succeeded
 Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 "#]]);
+    // A filter without a match keeps the failure.
+    cmd.forge_fuse().args(["test", "--symbolic", "--match-test", "checkMissing"]).assert_success();
     assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--rerun"]))
         .failure()
         .stdout_eq(str![[r#"

@@ -2191,7 +2191,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome);
+                persist_run_failures(&config_for_mutation, &outcome, self.rerun);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -3632,8 +3632,12 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-/// Replace the last run failures, clearing the record when the run succeeds.
-fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
+/// Replace the last run failures, clearing the record when the run succeeds. A filter that matches
+/// no test keeps it, unless it came from the record itself.
+fn persist_run_failures(config: &Config, outcome: &TestOutcome, rerun: bool) {
+    if !rerun && outcome.tests().next().is_none() {
+        return;
+    }
     if outcome.failed() == 0 {
         let _ = fs::remove_file(&config.test_failures_file);
     } else if fs::create_file(&config.test_failures_file).is_ok() {

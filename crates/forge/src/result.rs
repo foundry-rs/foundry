@@ -9,7 +9,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap},
 };
 use eyre::Report;
-use foundry_common::{ContractsByArtifact, get_contract_name, shell};
+use foundry_common::{ContractsByArtifact, TestFunctionKind, get_contract_name, shell};
 use foundry_config::{
     SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
 };
@@ -203,8 +203,12 @@ impl TestOutcome {
         )?;
 
         let test_word = if failures == 1 { "test" } else { "tests" };
-        // Without the flag, `check*` and `prove*` functions are not tests.
-        let rerun = if self.failures().any(|(_, result)| result.symbolic.is_some()) {
+        // Without the flag, `check*` and `prove*` functions are not tests. They have no symbolic
+        // result if an artifact was replayed.
+        let rerun = if self.failures().any(|(name, result)| {
+            result.symbolic.is_some()
+                || TestFunctionKind::classify(name, false, true).is_symbolic_test()
+        }) {
             "`forge test --symbolic --rerun`"
         } else {
             "`forge test --rerun`"
