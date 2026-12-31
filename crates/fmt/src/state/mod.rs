@@ -381,14 +381,6 @@ impl<'sess> State<'sess, '_> {
             self.replace_last_token_still_buffered(pp::Printer::hardbreak_tok_offset(off));
         }
     }
-
-    fn braces_break(&mut self) {
-        if self.config.bracket_spacing {
-            self.space();
-        } else {
-            self.zerobreak();
-        }
-    }
 }
 
 /// Span to source.

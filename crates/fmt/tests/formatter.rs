@@ -2770,6 +2770,88 @@ fn comments_between_for_clauses_stay_in_place() {
 }
 
 #[test]
+fn comments_in_import_and_using_lists_stay_in_place() {
+    let source = r#"import {
+    // first
+    A,
+    B, // trailing b
+    // third
+    C as D,
+    /* mixed */ E
+    // last
+} from "x.sol";
+import {
+    // only
+    A
+} from "y.sol";
+import { B, /* in */ A } from "z.sol";
+
+using { // opening
+    // first
+    a,
+    L.b, // trailing b
+    // third
+    c as +
+    // last
+} for T global;
+using {L.b /* one
+two */, c} for T;
+"#;
+    let expected = r#"import {
+    // first
+    A,
+    B, // trailing b
+    // third
+    C as D,
+    /* mixed */
+    E
+    // last
+} from "x.sol";
+import {
+    // only
+    A
+} from "y.sol";
+import {B, /* in */ A} from "z.sol";
+
+using { // opening
+    // first
+    a,
+    L.b, // trailing b
+    // third
+    c as +
+    // last
+} for T global;
+using {
+    L.b,
+    /* one
+    two */
+    c
+} for T;
+"#;
+    assert_formatted(source, expected);
+
+    // Sorting would move the names away from their comments.
+    let config = Arc::new(FormatterConfig { sort_imports: true, ..Default::default() });
+    let source = r#"import {C, B, A} from "a.sol";
+import {
+    C, // c
+    // about b
+    B,
+    A
+} from "b.sol";
+"#;
+    let expected = r#"import {A, B, C} from "a.sol";
+import {
+    C, // c
+    // about b
+    B,
+    A
+} from "b.sol";
+"#;
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
 fn nested_statements_are_idempotent_with_any_line_length() {
     let source = r#"contract C {
     function f() external {

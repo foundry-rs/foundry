@@ -183,7 +183,7 @@ impl<'ast> State<'_, 'ast> {
         match kind {
             ast::ItemKind::Pragma(pragma) => self.print_pragma(pragma),
             ast::ItemKind::Import(import) => self.print_import(import),
-            ast::ItemKind::Using(using) => self.print_using(using),
+            ast::ItemKind::Using(using) => self.print_using(using, span),
             ast::ItemKind::Contract(contract) => self.print_contract(contract, span),
             ast::ItemKind::Function(func) => self.print_function(func),
             ast::ItemKind::Variable(var) => self.print_var_def(var),
@@ -232,22 +232,31 @@ impl<'ast> State<'_, 'ast> {
         self.word(";");
     }
 
-    fn print_commasep_aliases<'a, I>(&mut self, aliases: I)
-    where
-        I: Iterator<Item = &'a (ast::Ident, Option<ast::Ident>)>,
-        'ast: 'a,
-    {
-        for (pos, (ident, alias)) in aliases.delimited() {
-            self.print_ident(ident);
-            if let Some(alias) = alias {
-                self.word(" as ");
-                self.print_ident(alias);
-            }
-            if !pos.is_last {
-                self.word(",");
-                self.space();
-            }
+    /// Prints the list of an import or `using` directive with its braces. The span starts with the
+    /// first item and contains the closing brace.
+    fn print_braced_list<'a, T>(
+        &mut self,
+        items: &'a [T],
+        span: Span,
+        break_single: bool,
+        print: impl FnMut(&mut Self, &'a T),
+        mut get_span: impl FnMut(&T) -> Span,
+    ) {
+        let items_hi = items.iter().map(|item| get_span(item).hi()).max().unwrap();
+        let close = self.find_uncommented_char(span.with_lo(items_hi), '}').unwrap();
+        let mut format = ListFormat::consistent().break_single(break_single);
+        // If a comment breaks the list, the other ones also stay with the next item.
+        if self
+            .has_comment_before_with(close, |cmnt| !cmnt.style.is_mixed() || cmnt.lines.len() > 1)
+        {
+            format = format.break_cmnts();
         }
+        if self.config.bracket_spacing {
+            format = format.with_space();
+        }
+        self.word("{");
+        self.commasep(items, span.lo(), close, print, get_span, format);
+        self.word("}");
     }
 
     fn print_import(&mut self, import: &'ast ast::ImportDirective<'ast>) {
@@ -278,39 +287,26 @@ impl<'ast> State<'_, 'ast> {
             }
 
             (ImportItems::Aliases(aliases), _) => {
-                // Check if we should keep single imports on one line
-                let use_single_line = self.config.single_line_imports && aliases.len() == 1;
-
-                if use_single_line {
-                    self.word("{");
-                    if self.config.bracket_spacing {
-                        self.nbsp();
-                    }
-                } else {
-                    self.s.cbox(self.ind);
-                    self.word("{");
-                    self.braces_break();
+                let mut aliases = aliases.iter().collect::<Vec<_>>();
+                let list = aliases[0].0.span.until(path.span);
+                // Sorting would move the names away from their comments.
+                if self.config.sort_imports && !self.has_comment_between(list.lo(), list.hi()) {
+                    aliases.sort_by_key(|(ident, _alias)| ident.name.as_str());
                 }
-
-                if self.config.sort_imports {
-                    let mut sorted: Vec<_> = aliases.iter().collect();
-                    sorted.sort_by_key(|(ident, _alias)| ident.name.as_str());
-                    self.print_commasep_aliases(sorted.into_iter());
-                } else {
-                    self.print_commasep_aliases(aliases.iter());
-                };
-
-                if use_single_line {
-                    if self.config.bracket_spacing {
-                        self.nbsp();
-                    }
-                    self.word("}");
-                } else {
-                    self.braces_break();
-                    self.s.offset(-self.ind);
-                    self.word("}");
-                    self.end();
-                }
+                self.print_braced_list(
+                    &aliases,
+                    list,
+                    // Check if we should keep single imports on one line
+                    !self.config.single_line_imports,
+                    |state, (ident, alias)| {
+                        state.print_ident(ident);
+                        if let Some(alias) = alias {
+                            state.word(" as ");
+                            state.print_ident(alias);
+                        }
+                    },
+                    |(ident, alias)| alias.map_or(ident.span, |alias| ident.span.to(alias.span)),
+                );
                 self.word(" from ");
                 self.print_ast_str_lit(path);
             }
@@ -318,31 +314,24 @@ impl<'ast> State<'_, 'ast> {
         self.word(";");
     }
 
-    fn print_using(&mut self, using: &'ast ast::UsingDirective<'ast>) {
+    fn print_using(&mut self, using: &'ast ast::UsingDirective<'ast>, span: Span) {
         let ast::UsingDirective { list, ty, global } = using;
         self.word("using ");
         match list {
             ast::UsingList::Single(path) => self.print_path(path, true),
-            ast::UsingList::Multiple(items) => {
-                self.s.cbox(self.ind);
-                self.word("{");
-                self.braces_break();
-                for (pos, (path, op)) in items.iter().delimited() {
-                    self.print_path(path, true);
+            ast::UsingList::Multiple(items) => self.print_braced_list(
+                items,
+                span.with_lo(items[0].0.span().lo()),
+                true,
+                |state, (path, op)| {
+                    state.print_path(path, true);
                     if let Some(op) = op {
-                        self.word(" as ");
-                        self.word(op.to_str());
+                        state.word(" as ");
+                        state.word(op.to_str());
                     }
-                    if !pos.is_last {
-                        self.word(",");
-                        self.space();
-                    }
-                }
-                self.braces_break();
-                self.s.offset(-self.ind);
-                self.word("}");
-                self.end();
-            }
+                },
+                |(path, _op)| path.span(),
+            ),
         }
         self.word(" for ");
         if let Some(ty) = ty {
