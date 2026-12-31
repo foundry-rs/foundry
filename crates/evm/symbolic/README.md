@@ -732,6 +732,10 @@ When `--symbolic` is enabled, `invariant*` and `statefulFuzz*` functions first r
 a bounded symbolic call sequence. A replayed counterexample fails the test.
 Otherwise the normal invariant fuzz campaign follows and decides the status, also
 when the symbolic run was incomplete.
+Symbolic handler calls send no value, while the campaign sends some to payable
+functions. A symbolic run with a payable target that finds no failure therefore
+reports the invariant as not proven, unless `invariant.payable_value_weight` is 0 or
+the function is left out with `excludeSelector`.
 Compatible boolean symbolic invariants with matching symbolic configuration
 (without `live`, frontier seeding, corpus/frontier directories, or `beforeTestSetup`)
 share one bounded symbolic handler exploration while checking predicates in parallel
@@ -772,6 +776,11 @@ targets project contracts that a sequence creates or touches, so a sequence that
 reaches a contract with project code that the artifact filters target and
 `setUp` did not deploy makes the run
 incomplete instead of passing.
+
+Symbolic sequences do not advance the block time or number between calls. A
+property that fails only later needs a handler that calls `vm.warp` or `vm.roll`.
+With `invariant.max_time_delay` or `invariant.max_block_delay`, a symbolic run
+that finds no failure reports the invariant as not proven.
 
 Without `targetSender`, Forge draws a random sender for each handler call, while
 symbolic sequences use only the default sender. They then prove an invariant only
@@ -1077,7 +1086,7 @@ The same values can be set inline with NatSpec:
 
 ```solidity
 /// forge-config: default.symbolic.timeout = 120
-/// forge-config: default.symbolic.array_lengths = [2, 4]
+/// forge-config: default.symbolic.array_lengths = [2]
 /// forge-config: default.symbolic.dynamic_lengths = { data = [3] }
 /// forge-config: default.symbolic.default_bytes_lengths = [8]
 /// forge-config: default.symbolic.exploration_order = "dfs"
@@ -1166,15 +1175,17 @@ custom or command-like `symbolic.solver_portfolio` entries execute local program
 when symbolic tests run. This also applies when these values come from inline
 `forge-config:` or translated legacy `@custom:halmos` annotations. Review solver
 settings before running symbolic tests from untrusted projects.
-Timeouts and portfolio cancellation terminate only the direct solver child
-process. Wrapper commands should forward termination to any subprocesses they
-spawn so descendant solvers do not outlive the cancelled query.
+Timeouts and portfolio cancellation kill only the direct solver child process,
+with a signal that it cannot catch. A wrapper command should therefore replace
+itself with the solver, as in `exec z3 -in -smt2`, or tie the solver to its own
+life, for example with `setpriv --pdeathsig KILL` on Linux, so that no solver
+outlives the cancelled query.
 
 Halmos-style annotations are accepted as compatibility input and translated into
 the same internal config:
 
 ```solidity
-/// @custom:halmos --array-lengths 2,4 --width 32 --depth 256
+/// @custom:halmos --array-lengths 2,4 --width 32
 function check_legacy(bytes memory a, bytes memory b) external {
     // ...
 }
@@ -1284,7 +1295,9 @@ decides the status, does not answer them either: an invariant that calls a helpe
 fails there with an explanation. Use the `vm.random*` cheatcodes in invariants.
 
 Forge also treats the `vm.random*` cheatcodes as symbolic value creators when
-running symbolically. Dynamic byte and string creators use the same dynamic ABI
+running symbolically. In `setUp` and constructors, which run concretely, they draw
+one concrete value instead, so a `PASS` covers only that value.
+Dynamic byte and string creators use the same dynamic ABI
 bounds as function arguments. Replay of a single-call counterexample answers these
 calls too, from `random_returns`, and rejects a value that the call could not draw.
 

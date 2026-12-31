@@ -124,8 +124,8 @@ pub struct SymbolicConfig {
     /// It does not support optimization campaigns or `invariant.call_override`, and solves only
     /// setup-known targets with zero transaction value, keeping the concrete sender. Unsupported
     /// operations and exhausted budgets leave the concrete campaign running. Frontier filters do
-    /// not apply. Only the direct solver process is terminated on shutdown, so wrapper commands
-    /// must stop any subprocesses they start.
+    /// not apply. Only the direct solver process is killed on shutdown, with a signal that it
+    /// cannot catch, so a wrapper command should replace itself with the solver.
     ///
     /// Live assistance does not prove safety. JSON output reports worker counters under
     /// `symbolic_live`, where `scheduled` counts sequences handed to the campaign, not coverage
@@ -189,8 +189,9 @@ pub struct SymbolicConfig {
     /// Exact solver command line to invoke, overriding `solver` and `solver_portfolio`.
     ///
     /// The command, such as `"z3 -in -smt2"`, is split into arguments and run directly, not
-    /// through a shell. Timeouts terminate only the direct solver process, so wrapper commands
-    /// must stop any subprocesses they start. Like `solver`, it runs a local program.
+    /// through a shell. Timeouts kill only the direct solver process, with a signal that it cannot
+    /// catch, so a wrapper command should replace itself with the solver. Like `solver`, it runs a
+    /// local program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solver_command: Option<String>,
     /// Solver names or commands to race in parallel.
