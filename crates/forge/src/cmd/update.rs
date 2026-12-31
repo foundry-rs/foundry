@@ -7,7 +7,7 @@ use foundry_cli::{
     opts::Dependency,
     utils::{Git, LoadConfig},
 };
-use foundry_common::fs::canonicalize_path;
+use foundry_common::fs::{canonicalize_path, normalize_path};
 use foundry_config::{Config, impl_figment_convert_basic};
 use std::path::PathBuf;
 use yansi::Paint;
@@ -62,12 +62,28 @@ impl UpdateArgs {
             );
         }
 
+        // With no selection, update all dependencies of this project. The lockfile also has the
+        // submodules of other projects in the repository, which must not be changed.
+        let update_all = paths.is_empty();
+        let paths = if update_all {
+            let project_root = canonicalize_path(root)?;
+            let libs = normalize_path(&project_root.join(config.install_lib_dir()));
+            let libs = relative_path(&libs, &project_root);
+            let mut paths = foundry_lock
+                .iter()
+                .map(|(path, _)| path)
+                .filter(|path| !path.starts_with("..") || path.starts_with(&libs))
+                .cloned()
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+        } else {
+            paths
+        };
+
         // Update selected branches without an explicit ref override.
         for (path, dep_id) in foundry_lock.iter_mut() {
-            if dep_id.is_branch()
-                && (paths.is_empty() || paths.contains(path))
-                && !dep_overrides.contains_key(path)
-            {
+            if dep_id.is_branch() && paths.contains(path) && !dep_overrides.contains_key(path) {
                 dep_id.mark_override();
             }
         }
@@ -147,25 +163,18 @@ impl UpdateArgs {
         let mut update_paths = self.update_dep_paths(&foundry_lock);
         let initialize_nested = !update_paths.is_empty();
         // Include every selected dependency, including pins that need initialization or recursive
-        // updates. With no selection, preserve the update-all behavior.
-        if !paths.is_empty() {
+        // updates. With no selection, only include pins if there are no branches to update.
+        if !update_all || update_paths.is_empty() {
             update_paths.clone_from(&paths);
         }
         trace!(?update_paths, "updating deps at");
 
-        git.submodule_update(self.force, true, false, self.recursive, update_paths)?;
-
-        if !self.recursive && initialize_nested && paths.is_empty() {
-            git.submodule_foreach(false, "git submodule update --init --progress --recursive")?;
+        // Without paths, Git updates all submodules of the repository.
+        if !update_paths.is_empty() {
+            git.submodule_update(self.force, true, false, self.recursive, update_paths)?;
         }
 
-        let mut checkout_paths = foundry_lock
-            .iter()
-            .map(|(path, _)| path)
-            .filter(|path| paths.is_empty() || paths.contains(path))
-            .collect::<Vec<_>>();
-        checkout_paths.sort();
-        for path in checkout_paths {
+        for path in &paths {
             let target = root.join(path);
             let initialized = dunce::canonicalize(&target).is_ok_and(|target| {
                 target.starts_with(&canonical_repo_root)
@@ -222,8 +231,8 @@ impl UpdateArgs {
         // checkout the submodules at the correct tags
         // Skip branches that were already updated above to avoid reverting to local branch
         for (path, dep_id) in foundry_lock.iter() {
-            // Ignore other dependencies if single update.
-            if !paths.is_empty() && !paths.contains(path) {
+            // Ignore dependencies that are not selected.
+            if !paths.contains(path) {
                 continue;
             }
 

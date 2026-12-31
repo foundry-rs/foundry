@@ -1004,16 +1004,6 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["config", "--get", "submodule.fetchJobs"]).exec().is_ok()
     }
 
-    pub fn submodule_foreach(self, recursive: bool, cmd: impl AsRef<OsStr>) -> Result<()> {
-        self.cmd()
-            .stderr(self.stderr())
-            .args(["submodule", "foreach"])
-            .args(recursive.then_some("--recursive"))
-            .arg(cmd)
-            .exec()
-            .map(drop)
-    }
-
     /// If the status is prefix with `-`, the submodule is not initialized.
     ///
     /// Ref: <https://git-scm.com/docs/git-submodule#Documentation/git-submodule.txt-status--cached--recursive--ltpathgt82308203>

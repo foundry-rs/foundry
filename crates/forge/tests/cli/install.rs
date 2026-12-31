@@ -2167,13 +2167,91 @@ fn update_in_subfolder_matches_install_lockfile(prj: _, cmd: _) {
     assert_eq!(Git::new(&project.join("lib/dep")).head().unwrap(), old);
     forge_in(&mut cmd, &project, &["build", "--locked"]);
 
+    // Without a selection, pinned dependencies are kept and the sibling is not updated.
+    forge_in(&mut cmd, &project, &["update"]);
+    assert_eq!(lockfile_revs(&project), revs(&old, &old));
+    assert_eq!(Git::new(&sibling.join("lib/dep")).head().unwrap(), old);
+
     // A new lockfile has the same paths.
     fs::remove_file(project.join(FOUNDRY_LOCK)).unwrap();
     forge_in(&mut cmd, &project, &["update"]);
-    assert_eq!(
-        lockfile_revs(&project).keys().collect::<Vec<_>>(),
-        ["../sibling/lib/dep", "lib/dep"]
-    );
+    assert_eq!(lockfile_revs(&project), revs(&new, &old));
+    assert_eq!(Git::new(&sibling.join("lib/dep")).head().unwrap(), old);
+    forge_in(&mut cmd, &project, &["build", "--locked"]);
+}
+
+#[forgetest]
+fn update_in_subfolder_does_not_reset_sibling(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let source_git = Git::new(source.path());
+    let (old, branch) = source_git.current_rev_branch(source.path()).unwrap();
+    let [project, sibling] = init_monorepo(prj.root(), source.path(), &branch);
+
+    fs::write(source.path().join("source.txt"), "updated dependency source\n").unwrap();
+    source_git.add(["source.txt"]).unwrap();
+    source_git.commit("update").unwrap();
+    let new = source_git.head().unwrap();
+
+    // The lockfile of the project has the old revision of the sibling's dependency.
+    forge_in(&mut cmd, &project, &["update"]);
+    assert_eq!(lockfile_revs(&project)["../sibling/lib/dep"], old);
+    forge_in(&mut cmd, &sibling, &["update"]);
+    assert_eq!(Git::new(&sibling.join("lib/dep")).head().unwrap(), new);
+
+    forge_in(&mut cmd, &project, &["update"]);
+    assert_eq!(Git::new(&project.join("lib/dep")).head().unwrap(), new);
+    assert_eq!(Git::new(&sibling.join("lib/dep")).head().unwrap(), new);
+    forge_in(&mut cmd, &sibling, &["build", "--locked"]);
+}
+
+#[forgetest]
+fn update_in_subfolder_without_dependencies(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let source_git = Git::new(source.path());
+    let (old, branch) = source_git.current_rev_branch(source.path()).unwrap();
+    let siblings = init_monorepo(prj.root(), source.path(), &branch);
+    let project = prj.root().join("empty");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(Config::FILE_NAME), "[profile.default]\n").unwrap();
+
+    fs::write(source.path().join("source.txt"), "updated dependency source\n").unwrap();
+    source_git.add(["source.txt"]).unwrap();
+    source_git.commit("update").unwrap();
+
+    forge_in(&mut cmd, &project, &["update"]);
+    for sibling in siblings {
+        assert_eq!(Git::new(&sibling.join("lib/dep")).head().unwrap(), old);
+    }
+}
+
+#[forgetest]
+fn update_in_subfolder_with_shared_library_directory(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let source_git = Git::new(source.path());
+    let (_, branch) = source_git.current_rev_branch(source.path()).unwrap();
+    add_local_submodule(prj.root(), source.path());
+    let project = prj.root().join("contracts");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(Config::FILE_NAME), "[profile.default]\nlibs = [\"../lib\"]\n").unwrap();
+
+    let branch_ref = format!("fixture/dep@{branch}");
+    forge_in(&mut cmd, &project, &["update", &branch_ref]);
+
+    fs::write(source.path().join("source.txt"), "updated dependency source\n").unwrap();
+    source_git.add(["source.txt"]).unwrap();
+    source_git.commit("update").unwrap();
+    let new = source_git.head().unwrap();
+
+    // The project's own library directory is updated even if it is outside of the project.
+    forge_in(&mut cmd, &project, &["update"]);
+    assert_eq!(Git::new(&prj.root().join("lib/dep")).head().unwrap(), new);
+    assert_eq!(lockfile_revs(&project), BTreeMap::from([("../lib/dep".to_string(), new)]));
     forge_in(&mut cmd, &project, &["build", "--locked"]);
 }
 
