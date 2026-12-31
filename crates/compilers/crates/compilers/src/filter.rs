@@ -103,18 +103,11 @@ impl<'a> SparseOutputFilter<'a> {
         settings: &mut S,
         graph: &GraphEdges<P>,
     ) -> Vec<PathBuf> {
-        let mut full_compilation: HashSet<PathBuf> = sources
-            .dirty_files()
-            .flat_map(|file| {
-                // If we have a custom filter and file does not match, we skip it.
-                if let Self::Custom(f) = self
-                    && !f.is_match(file)
-                {
-                    return vec![];
-                }
-
-                // Collect compilation dependencies for sources needing compilation.
-                let mut required_sources = vec![file.clone()];
+        let mut full_compilation = HashSet::new();
+        // Only a custom filter can exclude dirty libraries that need to be linked.
+        if let Self::Custom(filter) = self {
+            for file in sources.dirty_files().filter(|file| filter.is_match(file)) {
+                full_compilation.insert(file.clone());
                 if let Some(data) = graph.get_parsed_source(file) {
                     let imports = graph.imported_files(file).filter_map(|import| {
                         graph.get_parsed_source(import).map(|data| (import, data))
@@ -129,16 +122,16 @@ impl<'a> SparseOutputFilter<'a> {
                             PathBuf::from(import.to_slash_lossy().to_string())
                         };
 
-                        required_sources.push(import);
+                        full_compilation.insert(import);
                     }
                 }
+            }
 
-                required_sources
-            })
-            .collect();
-
-        // Remove clean sources, those will be read from cache.
-        full_compilation.retain(|file| sources.0.get(file).is_some_and(|s| s.is_dirty()));
+            // Clean dependencies will be read from cache.
+            full_compilation.retain(|file| sources.0.get(file).is_some_and(|s| s.is_dirty()));
+        } else {
+            full_compilation.extend(sources.dirty_files().cloned());
+        }
 
         settings.update_output_selection(|selection| {
             // When AST output is requested, we cannot use sparse output optimization because
