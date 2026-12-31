@@ -1437,17 +1437,6 @@ impl<'sess> State<'sess, '_> {
                     self.cursor.next_line(self.is_at_crlf());
                 }
 
-                // We need to do at least one, possibly two hardbreaks.
-                let twice = match self.last_token() {
-                    Some(Token::String(s)) => ";" == s,
-                    Some(Token::Begin(_)) => true,
-                    Some(Token::End) => true,
-                    _ => false,
-                };
-                if twice {
-                    config.hardbreak(&mut self.s);
-                    self.cursor.next_line(self.is_at_crlf());
-                }
                 config.hardbreak(&mut self.s);
                 self.cursor.next_line(self.is_at_crlf());
             }
