@@ -120,9 +120,9 @@ pub(super) struct State<'sess, 'ast> {
     directive_doc_groups: Vec<Span>,
     /// Source range copied verbatim by the latest run of contiguous `print_span` calls.
     copied: Option<Span>,
-    /// Start of the next `else` that is copied. Comments after it are copied with it, so they must
-    /// not be printed as trailing comments of the statement before it.
-    copied_else: Option<BytePos>,
+    /// Starts of the statements, `else` branches, and other parts of the current function body
+    /// that are copied although only a part of them may be disabled, in source order.
+    copied_starts: Vec<BytePos>,
     /// Start of each type in an expression, with the width that the printed spelling of its
     /// integer types adds, in source order.
     expr_int_types: Vec<(BytePos, isize)>,
@@ -264,7 +264,7 @@ impl<'sess> State<'sess, '_> {
             cursor: SourcePos { pos: file.start_pos, enabled: true },
             directive_doc_groups,
             copied: None,
-            copied_else: None,
+            copied_starts: Vec::new(),
             expr_int_types: Vec::new(),
             has_crlf: false,
             contract: None,
@@ -307,7 +307,10 @@ impl<'sess> State<'sess, '_> {
     /// only advance if it actually sits at a line break; otherwise the separator does not consume
     /// any source (e.g. it was already printed verbatim by a disabled trailing comment).
     fn cursor_next_line(&mut self) {
-        if self.cursor.enabled || matches!(self.char_at(self.cursor.pos), Some('\n' | '\r')) {
+        let next = self.char_at(self.cursor.pos);
+        if matches!(next, Some('\n' | '\r'))
+            || (self.cursor.enabled && next.is_some_and(char::is_whitespace))
+        {
             self.cursor.next_line(self.is_at_crlf());
         }
     }
@@ -468,10 +471,33 @@ impl<'sess> State<'sess, '_> {
     /// statement or comment on its line.
     fn print_closing_brace(&mut self, hi: BytePos) {
         let brace = Span::new(hi - BytePos(1), hi);
+        if self.is_on_copied_line(brace.lo()) {
+            self.print_span_cold(self.cursor.span(hi));
+            return;
+        }
         if !self.copied.is_some_and(|copied| copied.contains(brace)) {
             self.word("}");
             self.cursor.advance_to(hi, true);
         }
+    }
+
+    /// Returns `true` if the token at `pos` is on a disabled line whose start was already copied,
+    /// so that it needs no line break or indent of its own.
+    fn is_on_copied_line(&self, pos: BytePos) -> bool {
+        !self.cursor.enabled
+            && self.cursor.pos <= pos
+            && (self.is_bol_after_verbatim_break()
+                || (!self.is_bol_or_only_ind() && self.same_source_line(self.cursor.pos, pos)))
+            && self.inline_config.is_disabled(self.cursor.span(pos + BytePos(1)))
+    }
+
+    /// Returns `true` if a copy that starts at `pos` also copies the source after the previous
+    /// copy.
+    fn is_gap_copied(&self, pos: BytePos) -> bool {
+        !self.cursor.enabled
+            && self.cursor.pos < pos
+            && !self.is_bol_or_only_ind()
+            && self.inline_config.is_disabled(self.cursor.span(pos))
     }
 
     /// Returns `true` if the span is disabled and has been printed as-is.
@@ -494,10 +520,6 @@ impl<'sess> State<'sess, '_> {
             return true;
         }
         let mut cursor_span = self.cursor.span(span.hi());
-        // A disabled line starts after the `\r` of the CRLF line break before it.
-        if self.is_at_crlf() && !self.inline_config.is_disabled(cursor_span) {
-            cursor_span = cursor_span.with_lo(self.cursor.pos + BytePos(1));
-        }
         if self.inline_config.is_disabled(cursor_span) {
             // A hardbreak indents the line that the copy starts. Skip the source indent before the
             // span, or each run adds it to the printed one. A line break is not part of the indent:
@@ -518,11 +540,31 @@ impl<'sess> State<'sess, '_> {
         false
     }
 
+    /// Moves the cursor past the `\r` of the CRLF line break before `span` if that is disabled, as
+    /// a disabled line starts after it.
+    fn skip_cr_before_disabled(&mut self, span: Span) {
+        if self.is_at_crlf()
+            && !self.is_bol_or_only_ind()
+            && self.inline_config.is_disabled(span.with_lo(self.cursor.pos + BytePos(1)))
+        {
+            self.cursor.advance(1);
+        }
+    }
+
     /// Prints the span as-is, although only a part of it may be disabled.
     fn copy_span(&mut self, mut span: Span) {
         if self.copied.is_some_and(|copied| copied.contains(span.with_hi(span.lo() + BytePos(1)))) {
             span = span.with_lo(self.cursor.pos);
-        } else if self.cursor.pos < span.lo() && self.is_bol_after_verbatim_break() {
+            // A line break was already printed for the rest of the span.
+            if self.is_bol_after_hardbreak()
+                && let Some(snip) = self.snippet(span)
+            {
+                let ws_len = snip.len() - snip.trim_start().len();
+                span = span.with_lo(span.lo() + BytePos(ws_len as u32));
+            }
+        } else if self.cursor.pos < span.lo()
+            && (self.is_bol_after_verbatim_break() || self.is_gap_copied(span.lo()))
+        {
             // A line started by a copy gets no indent, so copy the disabled one.
             let _ = self.print_span_if_disabled(self.cursor.span(span.lo()));
         }
@@ -530,6 +572,7 @@ impl<'sess> State<'sess, '_> {
         self.neverbreak();
         self.print_span_cold(span);
         self.cursor.pos = span.hi();
+        self.skip_cr_before_disabled(Span::new(span.hi() + BytePos(1), span.hi() + BytePos(2)));
     }
 
     #[cold]
@@ -1515,6 +1558,12 @@ impl<'sess> State<'sess, '_> {
         self.comments.next()
     }
 
+    /// Returns the start of the next copied source after `pos`. Comments after it are copied with
+    /// it, so they must not be printed as trailing comments of the source before it.
+    fn next_copy(&self, pos: BytePos) -> Option<BytePos> {
+        self.copied_starts.get(self.copied_starts.partition_point(|&start| start <= pos)).copied()
+    }
+
     fn peek_trailing_comment<'b>(
         &'b self,
         span_pos: BytePos,
@@ -1523,7 +1572,7 @@ impl<'sess> State<'sess, '_> {
     where
         'sess: 'b,
     {
-        let next_pos = next_pos.into_iter().chain(self.copied_else).min();
+        let next_pos = next_pos.into_iter().chain(self.next_copy(span_pos)).min();
         self.comments.peek_trailing_in_file(self.file, span_pos, next_pos).map(|(cmnt, _)| cmnt)
     }
 
@@ -1534,7 +1583,7 @@ impl<'sess> State<'sess, '_> {
         config: Option<CommentConfig>,
     ) -> bool {
         let mut printed = 0;
-        let next_pos = next_pos.into_iter().chain(self.copied_else).min();
+        let next_pos = next_pos.into_iter().chain(self.next_copy(span_pos)).min();
         if let Some((_, n)) = self.comments.peek_trailing_in_file(self.file, span_pos, next_pos) {
             let config =
                 config.unwrap_or(CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());

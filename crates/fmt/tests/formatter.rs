@@ -416,9 +416,8 @@ fn disabled_line_inside_statement_prints_keywords_once() {
 "#;
     let expected = r#"contract C {
     function f(uint256 kind) internal returns (uint256) {
-        if (kind == 1) {
-            a();
-        } else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        if (kind == 1) a();
+        else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
         if (kind == 3) a();
         else b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
         // forgefmt: disable-next-line
@@ -921,6 +920,15 @@ fn disabled_line_in_statement_keeps_all_code() {
         "try c.d() {\nx(  1);\n} catch {\nif (b) {\nx(  1);\n}\n}",
         "uint256 p = 1;\nuint256\nq\n= x(  1);",
         "assembly {\nif a {\nlet p := 1 // z\n}\n}",
+        "do x(  1);\nwhile (b);",
+        "do x(  1); // z\nwhile (b);",
+        "if (b) x(  1); else\nx(  2);",
+        "if (b)\nx(  1);\n// z\nelse\nx(  2);",
+        "if (a ==\n1)\nif (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) { x(  1); } else { x(  2); }",
+        "if (b) {\nif (b) {\nx(  1);\n}\n} while (b) {\nx(  2);\n}",
+        "if (b) {\nx(  1);\n} if (b) x(  2);\nelse x(  3);",
+        "try c.d() {\nx(  1);\n} catch {} x(  2);",
+        "{\nx(  1);\n} uint256   p  =\n2;",
     ];
     let path = Path::new("test.sol");
     let code_and_comments = |s: &str| {
@@ -934,7 +942,9 @@ fn disabled_line_in_statement_keeps_all_code() {
         (code, comments)
     };
     for statement in statements {
-        for disabled in 0..statement.lines().count() {
+        for (disabled, is_next_line) in
+            (0..statement.lines().count()).flat_map(|i| [(i, false), (i, true)])
+        {
             for (line_length, wrap_comments, newline) in
                 [(120, false, "\n"), (40, false, "\r\n"), (40, true, "\n"), (120, true, "\r\n")]
             {
@@ -942,11 +952,14 @@ fn disabled_line_in_statement_keeps_all_code() {
                     String::from("contract C {\nfunction f(uint256 a, bool b) public {\n");
                 for (i, line) in statement.lines().enumerate() {
                     let is_disabled = i == disabled;
-                    if is_disabled && line.contains("//") {
+                    // A comment before `=` is dropped.
+                    let is_next_line =
+                        line.contains("//") || (is_next_line && !line.starts_with('='));
+                    if is_disabled && is_next_line {
                         source.push_str("// forgefmt: disable-next-line\n");
                     }
                     source.push_str(line);
-                    if is_disabled && !line.contains("//") {
+                    if is_disabled && !is_next_line {
                         source.push_str(" // forgefmt: disable-line");
                     }
                     source.push('\n');
@@ -964,6 +977,44 @@ fn disabled_line_in_statement_keeps_all_code() {
                 assert_eq!(format(&formatted, path, config), formatted, "{source}");
             }
         }
+    }
+}
+
+#[test]
+fn disabled_statement_stays_as_written() {
+    // A statement that has a body without braces is copied as a whole. A copied statement stays on
+    // the disabled line that it starts on.
+    let source = r#"contract C {
+    function f(uint256 a, bool b) public {
+        do x(  1); // forgefmt: disable-line
+        while (a > 0);
+        if (b) x(  1); else // forgefmt: disable-line
+            x(  2);
+        if (b)
+            x(  1); // forgefmt: disable-line
+        // c
+        else x(  2); // forgefmt: disable-line
+        if (b) {
+            if (a == 1) {
+                x(1);
+            }
+        } while (a  > 0) { // forgefmt: disable-line
+            x(2);
+        }
+        try c.d() {
+            x(1);
+        } catch   {} x(  2); // forgefmt: disable-line
+        uint256 z  = // forgefmt: disable-line
+            2;
+    }
+}
+"#;
+    let path = Path::new("test.sol");
+    for newline in ["\n", "\r\n"] {
+        let formatted =
+            format(&source.replace('\n', newline), path, Arc::new(FormatterConfig::default()));
+        // Copied source keeps its line endings.
+        assert_eq!(formatted.replace('\r', ""), source);
     }
 }
 

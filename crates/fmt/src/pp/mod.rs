@@ -472,7 +472,11 @@ impl Printer {
     fn print_string(&mut self, string: &str) {
         self.print_indent();
         self.out.push_str(string);
-        self.space -= string.len() as isize;
+        // Copied source can span lines, and only its last line shares the current one.
+        self.space = match string.rsplit_once('\n') {
+            Some((_, last)) => self.margin - last.len() as isize,
+            None => self.space - string.len() as isize,
+        };
     }
 
     fn print_indent(&mut self) {

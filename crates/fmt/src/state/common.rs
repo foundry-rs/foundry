@@ -727,8 +727,16 @@ impl<'ast> State<'_, 'ast> {
                 (false, None)
             } else {
                 let next_span = get_block_span(&block[i + 1]);
+                // A copied statement stays on the disabled line that it starts on.
+                let is_copied_on_line = self.copied_starts.binary_search(&next_span.lo()).is_ok()
+                    && self.same_source_line(get_block_span(stmt).hi(), next_span.lo())
+                    && self.inline_config.is_disabled(get_block_span(stmt).between(next_span));
+                if is_copied_on_line && self.cursor.enabled {
+                    // Copy the gap before it as well.
+                    self.cursor.advance_to(get_block_span(stmt).hi(), false);
+                }
                 (
-                    !self.inline_config.is_disabled(next_span),
+                    !self.inline_config.is_disabled(next_span) && !is_copied_on_line,
                     self.peek_comment_before(next_span.lo()).is_none().then_some(next_span.lo()),
                 )
             };
@@ -776,7 +784,7 @@ impl<'ast> State<'_, 'ast> {
             pos_hi,
             CommentConfig::skip_trailing_ws().mixed_no_break().mixed_prev_space(),
         );
-        if !block_format.breaks() {
+        if !block_format.breaks() && !self.is_on_copied_line(pos_hi - BytePos(1)) {
             if !self.last_token_is_break() && !self.is_beginning_of_line() {
                 self.hardbreak();
             }
@@ -806,6 +814,9 @@ impl<'ast> State<'_, 'ast> {
                 self.word("{}");
             }
             self.print_comments(pos_hi, CommentConfig::skip_ws());
+            if has_braces {
+                self.cursor.advance_to(pos_hi, true);
+            }
             return;
         }
 
@@ -827,7 +838,7 @@ impl<'ast> State<'_, 'ast> {
             CommentConfig::default().mixed_no_break().mixed_prev_space().mixed_post_glued(),
         );
         if has_braces {
-            self.word("}");
+            self.print_closing_brace(pos_hi);
         }
     }
 }
