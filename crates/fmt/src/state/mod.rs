@@ -350,6 +350,12 @@ impl<'sess> State<'sess, '_> {
             .saturating_sub(self.block_depth * self.config.tab_width + prefix_len)
     }
 
+    /// Returns the space of a whole line at the current block depth, of which the printer keeps a
+    /// minimum behind any indentation.
+    fn line_space(&self) -> usize {
+        self.max_space_left(0).max(pp::MIN_SPACE as usize)
+    }
+
     fn break_offset_if_not_bol(&mut self, n: usize, off: isize, search: bool) {
         // When searching, the break token is expected to be inside a closed box. Thus, we will
         // traverse the buffer and evaluate the first non-end token.

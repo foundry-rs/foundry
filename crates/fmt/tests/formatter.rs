@@ -2577,3 +2577,36 @@ fn comments_between_for_clauses_stay_in_place() {
 "#;
     assert_formatted(source, source);
 }
+
+#[test]
+fn nested_statements_are_idempotent_with_any_line_length() {
+    let source = r#"contract C {
+    function f() external {
+        if (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) x(1);
+        else x(2);
+        if (a == 1) if (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) { x(1); } else { x(2); }
+        if (a == 1) { if (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) x(1); else x(2); }
+        while (a == 1) if (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) { x(1); }
+        for (;;) if (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) { x(1); } else { x(2); }
+        if (a == 1) while (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) { x(1); }
+        assembly {
+            for {} lt(i, n) { i := add(i, 1) } {
+                a()
+                b()
+            }
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } { a() }
+            for { let i := 0 let j := 1 } lt(i, n) { i := add(i, 1) } { a() }
+            for { let i := mload(0x40) } lt(i, n) { i := add(i, 0x20) } { mstore(i, 0) }
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } {}
+            for {} 1 {} { if lt(a, b) { break } } // c
+        }
+    }
+}
+"#;
+    for line_length in 40..=100 {
+        let config = FormatterConfig { line_length, ..Default::default() };
+        // This also checks the next run.
+        let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+        assert_eof(&formatted);
+    }
+}

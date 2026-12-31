@@ -344,11 +344,14 @@ impl<'ast> State<'_, 'ast> {
 
     /// Returns how much of [`Self::space_left`] the text before a block takes.
     fn yul_prefix_len(&self) -> usize {
-        match self.s.space_left_behind(self.max_space_left(0)) {
+        let space_left = self.s.space_left_behind(self.line_space());
+        if space_left == 0 {
             // The text already fills the line.
-            0 => self.config.line_length,
-            space_left => self.space_left().saturating_sub(space_left),
+            return self.config.line_length;
         }
+        let prefix_len = self.space_left().saturating_sub(space_left);
+        // The opening brace is buffered with the text, but does not wrap to a line without space.
+        prefix_len + usize::from(prefix_len > 0 && space_left > 1)
     }
 
     /// Prints the brace at `pos`.

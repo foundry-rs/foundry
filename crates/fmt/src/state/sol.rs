@@ -3163,7 +3163,7 @@ impl<'ast> State<'_, 'ast> {
                 // inner padding. A body that does not fit behind it, apart from its `;`, would move
                 // to the next line, where it needs braces.
                 let header_len = kw.len() + 3 + self.estimate_call_args_size(cond);
-                let line_space = self.max_space_left(0);
+                let line_space = self.line_space();
                 if header_len <= line_space && header_len + body_len > line_space {
                     return Decision { outcome: false, is_cached: false };
                 }
