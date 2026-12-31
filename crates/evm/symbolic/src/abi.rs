@@ -76,11 +76,13 @@ impl SymbolicCalldata {
         let variants = builder.elements_variants(
             SymbolicAbiState::default(),
             function.inputs.iter().enumerate().map(|(idx, input)| {
-                let ty = input.selector_type();
-                let ty = DynSolType::parse(&ty)
-                    .map_err(|_| SymbolicError::UnsupportedAbi(ty.to_string()))?;
-                let abi_name = Some(input.name.clone()).filter(|name| !name.is_empty());
-                let path = AbiInputPath { halmos: abi_name.clone(), legacy: abi_name };
+                let ty = input.resolve().map_err(|_| {
+                    SymbolicError::UnsupportedAbi(input.selector_type().into_owned())
+                })?;
+                let path = AbiInputPath {
+                    halmos: Some(input.name.clone()),
+                    legacy: Some(input.name.clone()).filter(|name| !name.is_empty()),
+                };
                 Ok((format!("{prefix}_{idx}"), path, ty))
             }),
         )?;
@@ -351,10 +353,13 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                     .collect());
             }
             DynSolType::Tuple(types) | DynSolType::CustomStruct { tuple: types, .. } => {
-                let elements = types
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, ty)| Ok((format!("{name}_{idx}"), path.member(idx), ty)));
+                let fields = match ty {
+                    DynSolType::CustomStruct { prop_names, .. } => prop_names.as_slice(),
+                    _ => &[],
+                };
+                let elements = types.iter().enumerate().map(|(idx, ty)| {
+                    Ok((format!("{name}_{idx}"), path.member(idx, fields.get(idx)), ty))
+                });
                 return Ok(self
                     .elements_variants(state, elements)?
                     .into_iter()
@@ -414,7 +419,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
     ) -> Result<Vec<u32>, SymbolicError> {
         // The Halmos path wins over the legacy one.
         let named_lengths = std::iter::once(name)
-            .chain(path.halmos.as_deref())
+            .chain(path.halmos.as_deref().filter(|path| !path.is_empty()))
             .chain(path.legacy.as_deref())
             .find_map(|name| self.config.dynamic_lengths.get_key_value(name));
 
@@ -511,7 +516,8 @@ impl DynamicKind {
 /// The names a dynamic input's lengths can be keyed by, besides its generated name.
 #[derive(Clone, Debug)]
 pub(super) struct AbiInputPath {
-    /// The Halmos path, such as `items[1]`.
+    /// The Halmos path, such as `items[1]` or `order.data`. It is empty for an input without a
+    /// name.
     halmos: Option<String>,
     /// The legacy path, such as `items_1`.
     legacy: Option<String>,
@@ -526,10 +532,12 @@ impl AbiInputPath {
         }
     }
 
-    /// Returns the paths of tuple member `idx`; Halmos names members by field name, which is not
-    /// tracked here.
-    fn member(&self, idx: usize) -> Self {
-        Self { halmos: None, legacy: self.legacy.as_ref().map(|path| format!("{path}_{idx}")) }
+    /// Returns the paths of tuple member `idx`, whose Halmos path needs the name of the `field`.
+    fn member(&self, idx: usize, field: Option<&String>) -> Self {
+        let halmos = self.halmos.as_ref().zip(field).map(|(path, field)| {
+            if path.is_empty() { field.clone() } else { format!("{path}.{field}") }
+        });
+        Self { halmos, legacy: self.legacy.as_ref().map(|path| format!("{path}_{idx}")) }
     }
 }
 

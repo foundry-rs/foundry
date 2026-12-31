@@ -2,7 +2,7 @@
 
 #![warn(unused_crate_dependencies)]
 
-use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt};
+use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt, Specifier};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{

@@ -2879,6 +2879,12 @@ fn symbolic_uses_legacy_halmos_array_lengths(prj: _, cmd: _) {
         "SymbolicHalmosLengths.t.sol",
         r#"
 contract SymbolicHalmosLengths {
+    struct Order {
+        uint256 id;
+        bytes data;
+        bytes[] parts;
+    }
+
     /// @custom:halmos --array-lengths 3
     function checkArray(uint256[] memory values) public pure {
         assert(values.length == 3);
@@ -2910,6 +2916,18 @@ contract SymbolicHalmosLengths {
     function checkUnderscoreName(bytes[][] memory p, bytes[] memory p_0) public pure {
         assert(p[0][0].length != 3 && p_0[0].length == 3);
     }
+
+    /// @custom:halmos --array-lengths order.data=3,order.parts=2,order.parts[1]=5
+    function checkStructMember(Order memory order) public pure {
+        assert(order.data.length == 3);
+        assert(order.parts.length == 2 && order.parts[1].length == 5);
+    }
+
+    /// @custom:halmos --array-lengths [0]=4
+    function checkUnnamedElement(bytes[1] memory) public pure {
+        bytes[1] memory data = abi.decode(msg.data[4:], (bytes[1]));
+        assert(data[0].length == 4);
+    }
 }
 "#,
     );
@@ -2918,13 +2936,15 @@ contract SymbolicHalmosLengths {
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
+Ran 7 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
 [PASS] checkArray(uint256[]) ([METRICS])
 [PASS] checkContinuedLine(uint256[]) ([METRICS])
 [PASS] checkContinuedLineInBlock(uint256[]) ([METRICS])
 [PASS] checkNamedElement(bytes[]) ([METRICS])
+[PASS] checkStructMember((uint256,bytes,bytes[])) ([METRICS])
 [PASS] checkUnderscoreName(bytes[][],bytes[]) ([METRICS])
-Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkUnnamedElement(bytes[1]) ([METRICS])
+Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
