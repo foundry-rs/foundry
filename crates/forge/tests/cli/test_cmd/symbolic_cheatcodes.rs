@@ -12575,6 +12575,331 @@ contract SymbolicMappingStorageHooksSymbolicSize is Test {
     );
 }
 
+// The optimizer folds the slots of `balances[FEE]` and the root `allowance[FEE]`. A mapping hook
+// runs for them once the call hashed the same entry for a symbolic key.
+#[forgetest_init]
+fn symbolic_mapping_storage_hook_runs_for_folded_entries(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicFoldedMappingHook.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract FeeToken {
+    address constant FEE = address(0xFEE);
+    mapping(address => uint256) balances;
+    mapping(address => mapping(address => uint256)) allowance;
+
+    function pay(address to, uint128 amount) external {
+        balances[to] += amount;
+        balances[FEE] += 1;
+    }
+
+    function approve(address owner, address spender, uint256 amount) external {
+        allowance[owner][spender] = amount;
+        allowance[FEE][spender] = amount;
+    }
+}
+
+contract SymbolicFoldedMappingHook is Test {
+    FeeToken token;
+    uint256 writes;
+    bytes32 firstKey;
+
+    function setUp() public {
+        token = new FeeToken();
+    }
+
+    function onWrite(address, bytes32, bytes32, bytes32[] calldata keys, bytes32, bytes32) external {
+        require(msg.sender == address(vm));
+        writes++;
+        firstKey = keys[0];
+    }
+
+    function checkPay(address to, uint128 amount) public {
+        vm.registerMappingSstoreHook(address(token), 0, this.onWrite.selector);
+        token.pay(to, amount);
+        assert(writes == 1);
+    }
+
+    function checkApprove(address owner, address spender, uint256 amount) public {
+        vm.registerMappingSstoreHook(address(token), bytes32(uint256(1)), this.onWrite.selector);
+        token.approve(owner, spender, amount);
+        assert(writes == 1);
+    }
+
+    function checkWrites(address owner, address spender, uint128 amount) public {
+        vm.registerMappingSstoreHook(address(token), 0, this.onWrite.selector);
+        vm.registerMappingSstoreHook(address(token), bytes32(uint256(1)), this.onWrite.selector);
+        token.pay(owner, amount);
+        token.approve(owner, spender, amount);
+        assert(writes == (owner == address(0xFEE) ? 4 : 2));
+        assert(firstKey == bytes32(uint256(uint160(owner))));
+    }
+
+    // The hook is registered at the root of `allowance[FEE]`.
+    function checkApproveAtFoldedRoot(address owner, address spender, uint256 amount) public {
+        vm.registerMappingSstoreHook(
+            address(token), keccak256(abi.encode(address(0xFEE), uint256(1))), this.onWrite.selector
+        );
+        token.approve(owner, spender, amount);
+        assert(writes == 1);
+    }
+
+    function testPay() public {
+        checkPay(address(0xFEE), 5);
+    }
+
+    function testApprove() public {
+        checkApprove(address(0xFEE), address(1), 5);
+    }
+
+    function testApproveAtFoldedRoot() public {
+        checkApproveAtFoldedRoot(address(0xFEE), address(1), 5);
+    }
+
+    function testWrites() public {
+        checkWrites(address(0xFEE), address(1), 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicFoldedMappingHook")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicFoldedMappingHook.t.sol:SymbolicFoldedMappingHook
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkApprove(address,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkApproveAtFoldedRoot(address,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPay(address,uint128) ([METRICS])
+[PASS] checkWrites(address,address,uint128) ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testApprove() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testApproveAtFoldedRoot() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testPay() ([GAS])
+[PASS] testWrites() ([GAS])
+Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A mapping hook compares the written slot with every entry as storage does. An unchecked index
+// that starts at another entry can reach a hooked one, while the elements of a list in the hooked
+// mapping are no entries.
+#[forgetest_init]
+fn symbolic_mapping_storage_hook_compares_slots_as_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMappingHookSlots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Vault {
+    mapping(address => uint256) balances;
+    mapping(address => uint256[4]) marks;
+    mapping(address => uint256[]) lists;
+
+    function deposit(uint256 amount) external {
+        balances[msg.sender] = amount;
+    }
+
+    function mark(uint256 index, uint256 value) external {
+        uint256[4] storage own = marks[msg.sender];
+        assembly {
+            sstore(add(own.slot, index), value)
+        }
+    }
+
+    function push(uint256 value) external {
+        lists[msg.sender].push(value);
+    }
+}
+
+contract SymbolicMappingHookSlots is Test {
+    Vault vault;
+    uint256 writes;
+
+    function setUp() public {
+        vault = new Vault();
+    }
+
+    function onWrite(address, bytes32, bytes32, bytes32[] calldata, bytes32, bytes32) external {
+        require(msg.sender == address(vm));
+        writes++;
+    }
+
+    function countWrites(uint256 index) internal returns (uint256) {
+        vm.registerMappingSstoreHook(address(vault), 0, this.onWrite.selector);
+        vault.deposit(5);
+        vm.prank(address(0xB0B));
+        vault.mark(index, 1000);
+        return writes;
+    }
+
+    function checkMark(uint256 index) public {
+        assert(countWrites(index) == 1);
+    }
+
+    function checkMarkInBounds(uint256 index) public {
+        vm.assume(index < 4);
+        assert(countWrites(index) == 1);
+    }
+
+    function checkPush(uint256 first, uint256 second) public {
+        vm.registerMappingSstoreHook(address(vault), bytes32(uint256(2)), this.onWrite.selector);
+        vault.push(first);
+        vault.push(second);
+        assert(writes == 2);
+    }
+
+    function testMark() public {
+        uint256 balance = uint256(keccak256(abi.encode(address(this), 0)));
+        uint256 marks = uint256(keccak256(abi.encode(address(0xB0B), 1)));
+        unchecked {
+            checkMark(balance - marks);
+        }
+    }
+
+    function testPush() public {
+        checkPush(1, 2);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMappingHookSlots")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicMappingHookSlots.t.sol:SymbolicMappingHookSlots
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMark(uint256) ([METRICS])
+[PASS] checkMarkInBounds(uint256) ([METRICS])
+[PASS] checkPush(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testMark() ([GAS])
+[PASS] testPush() ([GAS])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A mapping hook follows a slot from hash to hash, also through a parent slot that the caller
+// passes. The members of an entry, such as a list or another mapping, are entries of their own.
+#[forgetest_init]
+fn symbolic_mapping_storage_hook_follows_observed_hashes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMappingHookChains.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Ledger {
+    struct Account {
+        uint256 balance;
+        uint256[] ids;
+        mapping(address => uint256) allowance;
+    }
+
+    mapping(address => Account) accounts;
+    mapping(uint256 => mapping(uint256 => uint256)) table;
+
+    function deposit(address owner, uint256 id, uint128 amount) external {
+        Account storage account = accounts[owner];
+        account.balance += amount;
+        account.ids.push(id);
+    }
+
+    function approve(address owner, address spender, uint256 amount) external {
+        accounts[owner].allowance[spender] = amount;
+    }
+
+    function set(uint256 row, uint256 column, uint256 value) external {
+        table[row][column] = value;
+    }
+
+    function setAt(bytes32 row, uint256 column, uint256 value) external {
+        assembly {
+            mstore(0, column)
+            mstore(32, row)
+            sstore(keccak256(0, 64), value)
+        }
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicMappingHookChains is Test {
+    Ledger ledger;
+    uint256 total;
+    uint256 writes;
+
+    function setUp() public {
+        ledger = new Ledger();
+    }
+
+    function onWrite(
+        address,
+        bytes32,
+        bytes32,
+        bytes32[] calldata,
+        bytes32 oldValue,
+        bytes32 newValue
+    ) external {
+        require(msg.sender == address(vm));
+        writes++;
+        total = total + uint256(newValue) - uint256(oldValue);
+    }
+
+    function checkDeposits(address owner, uint256 id, uint128 a, uint128 b) public {
+        vm.registerMappingSstoreHook(address(ledger), 0, this.onWrite.selector);
+        ledger.deposit(owner, id, a);
+        ledger.deposit(owner, id, b);
+        assert(writes == 2);
+        assert(total == uint256(a) + b);
+    }
+
+    function checkApprove(address owner, address spender, uint256 amount) public {
+        vm.registerMappingSstoreHook(address(ledger), 0, this.onWrite.selector);
+        ledger.approve(owner, spender, amount);
+        assert(writes == 0);
+    }
+
+    function checkParent(bytes32 row, uint256 value) public {
+        vm.registerMappingSstoreHook(
+            address(ledger), bytes32(uint256(1)), this.onWrite.selector
+        );
+        ledger.set(1, 2, value);
+        ledger.setAt(row, 3, value);
+        assert(writes == 1);
+    }
+
+    function testDeposits() public {
+        checkDeposits(address(1), 2, 3, 4);
+    }
+
+    function testApprove() public {
+        checkApprove(address(1), address(2), 3);
+    }
+
+    function testParent() public {
+        checkParent(keccak256(abi.encode(1, 1)), 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMappingHookChains")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicMappingHookChains.t.sol:SymbolicMappingHookChains
+[PASS] checkApprove(address,address,uint256) ([METRICS])
+[PASS] checkDeposits(address,uint256,uint128,uint128) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkParent(bytes32,uint256) ([METRICS])
+[PASS] testApprove() ([GAS])
+[PASS] testDeposits() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testParent() ([GAS])
+Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Like Forge, `vm.stopRecord` pauses recording but keeps the accesses for `vm.accesses`,
 // `vm.expectEmit(emitter, 0)` reverts the frame that emits a matching log, a log without
 // topics cannot fill the template of a non-anonymous `vm.expectEmit`, and the next non-static

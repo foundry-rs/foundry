@@ -1849,6 +1849,10 @@ impl SymbolicExecutor {
                 }
                 state.mapping_hook_keccak_preimages.retain(|(account, _), _| *account != target);
                 state.mapping_storage_store_hooks.insert((target, root), hook);
+                // The compiler may have folded the slot of a mapping in a mapping entry.
+                let root = SymExpr::constant(&mut self.cx, root);
+                let code = state.world.extcode(&mut self.cx, executor, state.code_address)?;
+                self.resolve_folded_slot(executor, state, &code, None, &root);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getRecordedLogsCall::SELECTOR | getRecordedLogsJsonCall::SELECTOR => {

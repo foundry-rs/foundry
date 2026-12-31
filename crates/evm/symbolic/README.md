@@ -569,9 +569,11 @@ enclosing operation reverts. Mapping hooks require complete, exact 64-byte Kecca
 after the latest mapping-hook registration for that target in the current top-level execution.
 Resolution follows the complete chain to its terminal root instead of stopping at a registered
 intermediate hash; offsets, incomplete provenance, hashes computed before registration, and hashes
-from earlier top-level executions do not match. Hashes computed after registration remain usable by
-later calls in the same top-level execution. The contract that calls `registerMappingSstoreHook`
-receives the callback.
+from earlier top-level executions do not match by themselves. A slot of another form, such as a
+constant that the optimizer folded, an unchecked index that starts at another entry, or an entry of a
+parent slot that the caller passes, matches an entry with such a chain where storage treats both as
+the same slot. Hashes computed after registration remain usable by later calls in the same top-level
+execution. The contract that calls `registerMappingSstoreHook` receives the callback.
 
 ```solidity
 contract RiddleTest is Test {

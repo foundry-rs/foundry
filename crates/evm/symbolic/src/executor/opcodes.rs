@@ -8,64 +8,124 @@ enum MappingStorageProvenance {
     Fork { equality: Vec<SymBoolExpr>, inequality: Vec<SymBoolExpr> },
 }
 
+/// Whether two storage slots are the same on a path.
+enum SlotMatch {
+    Never,
+    Always,
+    Fork { equality: Vec<SymBoolExpr>, inequality: Vec<SymBoolExpr> },
+}
+
 impl SymbolicExecutor {
-    fn classify_mapping_match(
+    fn classify_slot_match(
         &mut self,
         state: &PathState,
         matches: SymBoolExpr,
-        provenance: SymbolicMappingProvenance,
-    ) -> Result<Option<MappingStorageProvenance>, SymbolicError> {
+    ) -> Result<SlotMatch, SymbolicError> {
+        match matches.as_const() {
+            Some(true) => return Ok(SlotMatch::Always),
+            Some(false) => return Ok(SlotMatch::Never),
+            None => {}
+        }
         let does_not_match = matches.clone().not(&mut self.cx);
         let (inequality, inequality_is_sat) =
             self.constraints_with_condition(state, does_not_match)?;
         if !inequality_is_sat {
-            return Ok(Some(MappingStorageProvenance::Exact(provenance)));
+            return Ok(SlotMatch::Always);
         }
         let (equality, equality_is_sat) = self.constraints_with_condition(state, matches)?;
-        Ok(equality_is_sat.then_some(MappingStorageProvenance::Fork { equality, inequality }))
+        Ok(if equality_is_sat {
+            SlotMatch::Fork { equality, inequality }
+        } else {
+            SlotMatch::Never
+        })
     }
 
-    fn observed_mapping_chain(
+    /// Compares `slot` with a hash that the account computed, as storage does. A constant that is
+    /// no known hash is a fixed slot unless the path says otherwise.
+    fn observed_slot_eq(
+        &mut self,
+        state: &PathState,
+        slot: &SymExpr,
+        hash: &SymExpr,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        let matches = slot.storage_key_eq(&mut self.cx, hash);
+        if matches.as_const() != Some(false) || slot.as_const().is_none() {
+            return Ok(matches);
+        }
+        let differs = SymBoolExpr::eq(&mut self.cx, slot.clone(), hash.clone()).not(&mut self.cx);
+        let (_, may_differ) = self.constraints_with_condition(state, differs)?;
+        Ok(SymBoolExpr::constant(&mut self.cx, !may_differ))
+    }
+
+    /// Returns whether `slot`, if it is the slot `hash` that the account computed, may be an entry
+    /// of a mapping at one of `roots`. `hashes` are all the hashes that the account computed.
+    fn may_be_hooked_entry(
+        &mut self,
+        state: &PathState,
+        slot: &SymExpr,
+        hash: &SymExpr,
+        hashes: &[SymExpr],
+        roots: &[U256],
+    ) -> Result<bool, SymbolicError> {
+        let mut current = hash.clone();
+        // The preimage of a hash contains its parent slot, so the chain ends.
+        while let Some((_, parent)) = self.observed_mapping_entry(state, &current) {
+            current = parent;
+        }
+        // No entry is its own parent.
+        if current == *slot {
+            return Ok(false);
+        }
+        for hash in hashes {
+            if self.observed_slot_eq(state, &current, hash)?.as_const() != Some(false) {
+                return Ok(true);
+            }
+        }
+        Ok(self.may_be_mapping_root(&current, roots))
+    }
+
+    /// Returns whether `slot` may be one of `roots`.
+    fn may_be_mapping_root(&mut self, slot: &SymExpr, roots: &[U256]) -> bool {
+        roots.iter().any(|&root| {
+            let root = SymExpr::constant(&mut self.cx, root);
+            slot.storage_key_eq(&mut self.cx, &root).as_const() != Some(false)
+        })
+    }
+
+    /// Returns the key and the parent slot of a mapping entry whose slot `hash` the account
+    /// computed.
+    fn observed_mapping_entry(
         &mut self,
         state: &PathState,
         hash: &SymExpr,
-    ) -> Option<(SymExpr, Vec<SymExpr>)> {
-        let account = state.storage_address;
-        let mut current = hash.clone();
-        let mut keys = Vec::new();
-        let mut visited = Vec::new();
-        loop {
-            if visited.contains(&current) {
-                return None;
-            }
-            visited.push(current.clone());
-            let Some(bytes) =
-                state.mapping_hook_keccak_preimages.get(&(account, current.clone())).cloned()
-            else {
-                keys.reverse();
-                return Some((current, keys));
-            };
-            if bytes.len() != 64 {
-                return None;
-            }
-            keys.push(SymExpr::from_bytes(&mut self.cx, bytes[..32].iter().cloned()));
-            current = SymExpr::from_bytes(&mut self.cx, bytes[32..64].iter().cloned());
-        }
+    ) -> Option<(SymExpr, SymExpr)> {
+        let bytes =
+            state.mapping_hook_keccak_preimages.get(&(state.storage_address, hash.clone()))?;
+        let (key, parent) = bytes.split_at_checked(32)?;
+        Some((
+            SymExpr::from_bytes(&mut self.cx, key.iter().cloned()),
+            SymExpr::from_bytes(&mut self.cx, parent.iter().cloned()),
+        ))
     }
 
+    /// Returns the entry of a hooked mapping that a write to `key` changes.
+    ///
+    /// Like Forge, this follows the slot through the hashes that the account computed, from an
+    /// entry to its parent slot, up to a word that is none of them, which is the mapping's root.
     fn mapping_storage_provenance(
         &mut self,
         state: &PathState,
         key: &SymExpr,
     ) -> Result<MappingStorageProvenance, SymbolicError> {
         let account = state.storage_address;
-        let observed = |hash: &SymExpr| {
-            state.mapping_hook_keccak_preimages.get(&(account, hash.clone())).cloned()
-        };
-        if let Some(provenance) =
-            key.storage_mapping_provenance_observed_with(&mut self.cx, observed)
-        {
-            return Ok(MappingStorageProvenance::Exact(provenance));
+        let roots = state
+            .mapping_storage_store_hooks
+            .keys()
+            .filter(|(address, _)| *address == account)
+            .map(|(_, root)| *root)
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            return Ok(MappingStorageProvenance::None);
         }
         let mut hashes = state
             .mapping_hook_keccak_preimages
@@ -73,78 +133,54 @@ impl SymbolicExecutor {
             .filter(|(address, _)| *address == account)
             .map(|(_, hash)| hash.clone())
             .collect::<Vec<_>>();
-        let contains_observed_hash =
-            hashes.iter().any(|hash| key.visit_bool(|candidate| candidate == hash));
-        let key_is_const = key.as_const().is_some();
-        let key_contains_keccak = key.contains_keccak();
-        let key_is_storage_mapping_key = key.storage_mapping_key(&mut self.cx).is_some();
-        let roots = state
-            .mapping_storage_store_hooks
-            .keys()
-            .filter(|(address, _)| *address == account)
-            .map(|(_, root)| *root)
-            .collect::<Vec<_>>();
-        hashes.sort_by_key(|hash| hash != key);
-        for hash in hashes {
-            if contains_observed_hash && !key.visit_bool(|candidate| candidate == &hash) {
-                continue;
-            }
-            let use_legacy_match = contains_observed_hash || !key_contains_keccak;
-            if use_legacy_match
-                && let Some(provenance) =
-                    hash.storage_mapping_provenance_observed_with(&mut self.cx, observed)
-            {
-                if !state.mapping_storage_store_hooks.contains_key(&(account, provenance.root_slot))
+        let mut current = key.clone();
+        let mut keys = Vec::new();
+        'chain: while keys.len() <= hashes.len() {
+            hashes.sort_by_key(|hash| *hash != current);
+            // A hash of the account that is a hooked root has a root of its own.
+            let hooked = !keys.is_empty() && self.may_be_mapping_root(&current, &roots);
+            for hash in &hashes {
+                let matches = self.observed_slot_eq(state, &current, hash)?;
+                if matches.as_const().is_none()
+                    && !hooked
+                    && !self.may_be_hooked_entry(state, &current, hash, &hashes, &roots)?
                 {
                     continue;
                 }
-                let equality = SymBoolExpr::eq(&mut self.cx, key.clone(), hash.clone());
-                if key_is_const {
-                    let inequality = equality.not(&mut self.cx);
-                    let (_, inequality_is_sat) =
-                        self.constraints_with_condition(state, inequality)?;
-                    if !inequality_is_sat {
+                match self.classify_slot_match(state, matches)? {
+                    SlotMatch::Never => {}
+                    SlotMatch::Always => {
+                        let Some((key, parent)) = self.observed_mapping_entry(state, hash) else {
+                            return Ok(MappingStorageProvenance::None);
+                        };
+                        keys.push(key);
+                        current = parent;
+                        continue 'chain;
+                    }
+                    SlotMatch::Fork { equality, inequality } => {
+                        return Ok(MappingStorageProvenance::Fork { equality, inequality });
+                    }
+                }
+            }
+            if keys.is_empty() {
+                break;
+            }
+            keys.reverse();
+            for root_slot in roots {
+                let root = SymExpr::constant(&mut self.cx, root_slot);
+                let matches = current.storage_key_eq(&mut self.cx, &root);
+                match self.classify_slot_match(state, matches)? {
+                    SlotMatch::Never => {}
+                    SlotMatch::Always => {
+                        let provenance = SymbolicMappingProvenance { root_slot, keys };
                         return Ok(MappingStorageProvenance::Exact(provenance));
                     }
-                    continue;
-                }
-                if let Some(provenance) =
-                    self.classify_mapping_match(state, equality, provenance)?
-                {
-                    return Ok(provenance);
-                }
-                continue;
-            }
-            if (key_is_const || key_contains_keccak) && !key_is_storage_mapping_key {
-                continue;
-            }
-            let Some((root, keys)) = self.observed_mapping_chain(state, &hash) else {
-                continue;
-            };
-            for &root_slot in &roots {
-                let slot_matches = if key_is_const || key.visit_bool(|candidate| candidate == &hash)
-                {
-                    SymBoolExpr::eq(&mut self.cx, key.clone(), hash.clone())
-                } else {
-                    key.storage_key_eq(&mut self.cx, &hash)
-                };
-                let matches = if let Some(constrained_root) =
-                    state.constrained_word(&mut self.cx, &root)
-                {
-                    if constrained_root != root_slot {
-                        continue;
+                    SlotMatch::Fork { equality, inequality } => {
+                        return Ok(MappingStorageProvenance::Fork { equality, inequality });
                     }
-                    slot_matches
-                } else {
-                    let root_slot_expr = SymExpr::constant(&mut self.cx, root_slot);
-                    let root_matches = SymBoolExpr::eq(&mut self.cx, root.clone(), root_slot_expr);
-                    SymBoolExpr::and(&mut self.cx, vec![slot_matches, root_matches])
-                };
-                let provenance = SymbolicMappingProvenance { root_slot, keys: keys.clone() };
-                if let Some(provenance) = self.classify_mapping_match(state, matches, provenance)? {
-                    return Ok(provenance);
                 }
             }
+            break;
         }
         Ok(MappingStorageProvenance::None)
     }
