@@ -295,30 +295,22 @@ impl<'sess> State<'sess, '_> {
     /// only advance if it actually sits at a line break; otherwise the separator does not consume
     /// any source (e.g. it was already printed verbatim by a disabled trailing comment).
     fn cursor_next_line(&mut self) {
-        if self.cursor.enabled {
-            // Whitespace at the end of the line is not printed.
-            let src = self.src_from_cursor();
-            let line_break = src.trim_start_matches([' ', '\t']);
-            if line_break.starts_with(['\n', '\r']) {
-                self.cursor.advance((src.len() - line_break.len()) as u32);
-            }
-        }
+        self.cursor.pos = self.skip_trailing_spaces(self.cursor.pos);
         if self.cursor.enabled || matches!(self.char_at(self.cursor.pos), Some('\n' | '\r')) {
             self.cursor.next_line(self.is_at_crlf());
+            // The next line may be a blank one.
+            self.cursor.pos = self.skip_trailing_spaces(self.cursor.pos);
         }
     }
 
-    /// Returns the source from the cursor on, which may already be past the end of the file.
-    fn src_from_cursor(&self) -> &str {
-        self.file
-            .src
-            .get((self.cursor.pos.0 - self.file.start_pos.0) as usize..)
-            .unwrap_or_default()
+    /// Returns the source from `pos` on. The cursor may already be past the end of the file.
+    fn src_from(&self, pos: BytePos) -> &str {
+        self.file.src.get((pos.0 - self.file.start_pos.0) as usize..).unwrap_or_default()
     }
 
     /// Advances the cursor past the blank lines it is at, as a single printed one stands for all.
     fn cursor_skip_blank_lines(&mut self) {
-        let src = self.src_from_cursor();
+        let src = self.src_from(self.cursor.pos);
         if let Some(line_break) = src[..src.len() - src.trim_start().len()].rfind('\n') {
             self.cursor.advance(line_break as u32 + 1);
         }
@@ -385,6 +377,18 @@ impl<'sess> State<'sess, '_> {
     fn char_at(&self, pos: BytePos) -> Option<char> {
         let offset = pos.0.checked_sub(self.file.start_pos.0)? as usize;
         self.file.src.get(offset..)?.chars().next()
+    }
+
+    /// Returns the position of the line break behind `pos` if there are only spaces before it,
+    /// which are not printed. Otherwise, returns `pos`.
+    fn skip_trailing_spaces(&self, pos: BytePos) -> BytePos {
+        let src = self.src_from(pos);
+        let rest = src.trim_start_matches([' ', '\t']);
+        if rest.starts_with(['\r', '\n']) {
+            pos + BytePos((src.len() - rest.len()) as u32)
+        } else {
+            pos
+        }
     }
 
     /// Returns whether only whitespace precedes the span on its first line, and only whitespace
@@ -487,6 +491,7 @@ impl<'sess> State<'sess, '_> {
             // An empty word would indent the line.
             self.word(text);
         }
+        let span = span.with_hi(self.skip_trailing_spaces(span.hi()));
         self.copied = Some(match self.copied {
             Some(copied)
                 if (copied.lo()..=copied.hi()).contains(&span.lo())
@@ -577,7 +582,7 @@ impl<'sess> State<'sess, '_> {
         // The length of the copied source must not wrap what is printed before it.
         self.neverbreak();
         self.print_span_cold(span);
-        self.cursor.pos = span.hi();
+        self.cursor.pos = self.skip_trailing_spaces(span.hi());
     }
 
     /// Returns `true` if any part of the span is disabled and the whole span has been printed
@@ -712,7 +717,7 @@ impl<'sess> State<'sess, '_> {
     /// Copies the space between the code that ends at `pos` and other code on the same disabled
     /// line, so that the line stays as it is.
     fn print_gap_on_disabled_line(&mut self, pos: BytePos) -> bool {
-        let src = &self.file.src[(pos.0 - self.file.start_pos.0) as usize..];
+        let src = self.src_from(pos);
         let next = src.trim_start_matches([' ', '\t']);
         if next.is_empty()
             || next.starts_with(['\r', '\n'])
@@ -789,6 +794,7 @@ impl<'sess> State<'sess, '_> {
     fn print_word(&mut self, w: impl Into<Cow<'static, str>>) {
         let cow = w.into();
         self.cursor.advance(cow.len() as u32);
+        self.cursor.pos = self.skip_trailing_spaces(self.cursor.pos);
         self.word(cow);
     }
 
@@ -816,7 +822,7 @@ impl<'sess> State<'sess, '_> {
         {
             w = w.trim_start();
         }
-        let hi = token.hi();
+        let hi = self.skip_trailing_spaces(token.hi());
         // Whether the token ends its line and the next line is disabled. A disabled line starts
         // after the `\n` of a CRLF line break, so the `\r` before it is not disabled.
         let lf = if self.char_at(hi) == Some('\r') { hi + BytePos(1) } else { hi };
@@ -825,7 +831,9 @@ impl<'sess> State<'sess, '_> {
         // An enabled token that ends its line before a disabled one leaves the cursor before it,
         // so that the line break is copied with the disabled line instead of being consumed by
         // the separator that follows.
-        if before_disabled_line && !self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi)) {
+        if before_disabled_line
+            && !self.inline_config.is_disabled(token.with_lo(token.hi() - BytePos(1)))
+        {
             self.cursor.advance_to(lf, false);
             self.word(w.trim_end());
             return;
@@ -843,11 +851,7 @@ impl<'sess> State<'sess, '_> {
         if self.cursor.pos == hi && w.ends_with(' ') && matches!(self.char_at(hi), Some(' ' | '\t'))
         {
             self.cursor.advance(1);
-        } else if before_disabled_line
-            && !self.file.src[(hi.0 - self.file.start_pos.0) as usize..]
-                .trim_start()
-                .starts_with('/')
-        {
+        } else if before_disabled_line && !self.src_from(hi).trim_start().starts_with('/') {
             // The next copy starts with this line break, so a trailing space would end the line.
             // A comment there is printed with its own spacing instead.
             w = w.trim_end();
@@ -860,8 +864,9 @@ impl<'sess> State<'sess, '_> {
     }
 
     fn print_sep(&mut self, sep: Separator) {
+        self.cursor.pos = self.skip_trailing_spaces(self.cursor.pos);
         // Code at the cursor is not copied in place of a separator that the source does not have.
-        let src = self.src_from_cursor();
+        let src = self.src_from(self.cursor.pos);
         if src.starts_with(char::is_whitespace) {
             let spaces = src.len() - src.trim_start_matches([' ', '\t']).len();
             let len = if self.is_at_crlf() { 2 } else { spaces.max(1) };

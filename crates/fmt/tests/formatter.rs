@@ -3109,6 +3109,66 @@ fn comments_beside_disabled_code_stay_there() {
 }
 
 #[test]
+fn whitespace_behind_disabled_code_is_ignored() {
+    let expected = r#"// forgefmt: disable-next-line
+uint256   constant A = 1;
+uint256 constant B = 1;
+
+struct S {
+    // forgefmt: disable-next-line
+    uint256   a;
+    uint256 b;
+}
+
+enum E {
+    // forgefmt: disable-next-line
+    A   ,
+    B
+}
+
+contract C {
+    // forgefmt: disable-next-line
+    uint256   a;
+    uint256 b;
+
+    function f() external {
+        // forgefmt: disable-next-line
+        a   = 1;
+        b = 1;
+        // forgefmt: disable-next-line
+        if (a   > 0) { b = 1; }
+        unchecked {
+        a   = 1; // forgefmt: disable-line
+        }
+        do {
+            b = 1;
+            // forgefmt: disable-next-line
+        } while (a > 0);
+        assembly {
+            // forgefmt: disable-next-line
+            a   := 1
+            b := 1
+        a   := 1 // forgefmt: disable-line
+        }
+        // forgefmt: disable-next-line
+        a   = 1;
+    }
+
+    // forgefmt: disable-next-line
+    uint256   c;
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    for line_break in ["\n", " \n", "\t \n", " \r\n"] {
+        let source = expected.replace('\n', line_break);
+        let formatted = format(&source, Path::new("test.sol"), config.clone());
+        // A disabled comment keeps the whitespace behind it.
+        let lines = formatted.lines().map(str::trim_end).collect::<Vec<_>>();
+        assert_eq!(lines, expected.lines().collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn comments_at_a_line_start_stay_there_beside_disabled_statements() {
     let source = r#"contract C {
     function f() external {

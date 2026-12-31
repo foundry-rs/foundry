@@ -2425,7 +2425,7 @@ impl<'ast> State<'_, 'ast> {
                 if !self.print_disabled_gap(self.cursor.pos, body.span.lo()) {
                     self.nbsp();
                 }
-                let tail = span.with_lo(body.span.hi());
+                let tail = span.with_lo(self.skip_trailing_spaces(body.span.hi()));
                 self.drop_blank_lines(tail);
                 if self.inline_config.is_partially_disabled(tail) {
                     self.print_stmt_as_block(body, body.span.hi(), false);
@@ -3374,7 +3374,7 @@ impl<'ast> State<'_, 'ast> {
             } else {
                 self.word("}");
                 // The source behind the statement is not copied behind an added brace.
-                self.cursor.advance_to(stmt.span.hi(), true);
+                self.cursor.advance_to(self.skip_trailing_spaces(stmt.span.hi()), true);
             }
 
             // Restore cache for the rest of stmts within the same height.
