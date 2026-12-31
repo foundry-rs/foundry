@@ -9,8 +9,8 @@ use foundry_test_utils::{
 };
 
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
-    symbolic_contract, symbolic_contract_json, symbolic_test_json,
+    assert_symbolic, assert_symbolic_engine, assert_symbolic_witness, json_test_result,
+    read_artifact_ref, symbolic_contract, symbolic_contract_json, symbolic_test_json,
 };
 
 /// Legacy unsupported-feature messages that storage symbolic execution no longer reports.
@@ -2938,6 +2938,59 @@ Ran 1 test for test/SymbolicStaleLayout.t.sol:SymbolicStaleLayout
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFoldedSlotAliases(uint256) ([METRICS])
 ...
 "#]]);
+}
+
+// Tests that inline config makes symbolic need the storage layouts as much as `--symbolic` runs, in
+// either spelling of a key: a layout tells that the folded slot is an entry of `limits`, which a
+// write through a symbolic key reaches.
+#[forgetest_init]
+fn symbolic_inline_config_requests_storage_layouts(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_source(
+        "Accounts.sol",
+        r#"
+contract Accounts {
+    mapping(uint256 => uint256) limits;
+
+    function setLimit(uint256 account, uint256 amount) external {
+        limits[account] = amount;
+    }
+
+    function fixedLimit() external view returns (uint256) {
+        return limits[62837400007];
+    }
+}
+"#,
+    );
+
+    for (key, test) in [("enabled", "checkLimit"), ("use-fuzz-corpus", "testFuzz_checkLimit")] {
+        prj.add_test(
+            "SymbolicInlineLayout.t.sol",
+            &format!(
+                r#"
+import {{Accounts}} from "../src/Accounts.sol";
+
+/// forge-config: default.symbolic.{key} = true
+contract SymbolicInlineLayout {{
+    Accounts accounts = new Accounts();
+
+    function {test}(uint256 account) public {{
+        accounts.setLimit(account, 1);
+        assert(accounts.fixedLimit() == 0);
+    }}
+}}
+"#
+            ),
+        );
+
+        assert_symbolic_engine(cmd.forge_fuse().arg("test")).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicInlineLayout.t.sol:SymbolicInlineLayout
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[62837400007 [6.283e10]]] [..]checkLimit(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
 }
 
 // A filtered symbolic run must only recompile the artifacts of the compiler profiles it uses, or
