@@ -799,12 +799,10 @@ impl SmtLibSubprocessSolver {
             split_mode,
         );
         // Leaving the branch undecided can drop its path, so first look for any proof that decides
-        // its other side.
+        // its other side. This includes errors such as an exhausted query budget or a timeout,
+        // which the proof answers without a query.
         if defer_hard_arith_without_witness
-            && matches!(
-                feasibility,
-                Ok(BranchFeasibility::NeedsSolver) | Err(SymbolicError::SolverUnknown)
-            )
+            && matches!(feasibility, Ok(BranchFeasibility::NeedsSolver) | Err(_))
             && let Some((condition, base)) = constraints.split_last()
             && self.complement_is_unsat(cx, condition, base)
         {
