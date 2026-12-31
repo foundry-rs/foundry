@@ -332,8 +332,8 @@ Current modeling notes:
   empty transient storage, the caller's transient storage and block hashes are
   restored after it (the hashes unless the call restored a snapshot), and a
   `CALL` increments the nonce of the caller (the
-  pranked sender under a prank) even when it fails. Cheatcode, console, and `vm.mockCall` calls are
-  not isolated.
+  pranked sender under a prank) even when it fails. Its base fee is zero unless
+  `vm.fee` set one. Cheatcode, console, and `vm.mockCall` calls are not isolated.
   A hash that `vm.setBlockhash` sets anywhere else outlives handler calls, and
   reverts of calls that restored no snapshot.
 - As in concrete Forge, a new contract starts with empty storage, except for

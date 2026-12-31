@@ -323,8 +323,7 @@ impl SymbolicExecutor {
         state.share_cheatcode_access(executor, creator, &mut child);
         child.world = failure_world.clone();
         if isolated {
-            child.world.start_isolated_transaction();
-            child.call_depth_base = child.call_depth;
+            child.start_isolated_transaction(&mut self.cx);
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);

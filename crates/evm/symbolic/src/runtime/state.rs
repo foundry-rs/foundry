@@ -1068,6 +1068,16 @@ impl PathState {
         executor.isolate && self.call_depth == 0
     }
 
+    /// Makes this frame the first one of a new transaction, as an isolated call is. The base fee is
+    /// zero there unless `vm.fee` set one.
+    pub(crate) fn start_isolated_transaction(&mut self, cx: &mut SymCx) {
+        self.world.start_isolated_transaction();
+        self.call_depth_base = self.call_depth;
+        if !self.block.basefee_set {
+            self.block.basefee = SymExpr::zero(cx);
+        }
+    }
+
     /// Returns whether a CALL or CREATE issued by this frame exceeds the call depth limit.
     pub(crate) const fn at_call_depth_limit(&self) -> bool {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
@@ -8539,6 +8549,8 @@ pub(crate) struct SymbolicBlock {
     pub(crate) difficulty: SymExpr,
     pub(crate) gaslimit: SymExpr,
     pub(crate) basefee: SymExpr,
+    /// Whether `vm.fee` set the base fee. Forge runs an isolated call without any other one.
+    pub(crate) basefee_set: bool,
     pub(crate) blob_basefee: SymExpr,
     pub(crate) slot_num: SymExpr,
     pub(crate) block_hashes: HashMap<U256, SymExpr>,
@@ -8559,6 +8571,7 @@ impl SymbolicBlock {
             difficulty: SymExpr::zero(cx),
             gaslimit: SymExpr::zero(cx),
             basefee: SymExpr::zero(cx),
+            basefee_set: false,
             blob_basefee: SymExpr::zero(cx),
             slot_num: SymExpr::zero(cx),
             block_hashes: HashMap::default(),
@@ -8578,6 +8591,7 @@ impl SymbolicBlock {
             difficulty: SymExpr::constant(cx, block.difficulty),
             gaslimit: SymExpr::constant(cx, block.gas_limit),
             basefee: SymExpr::constant(cx, block.basefee),
+            basefee_set: block.basefee_set,
             blob_basefee: SymExpr::constant(cx, block.blob_basefee),
             slot_num: SymExpr::constant(cx, block.slot_num),
             block_hashes: HashMap::default(),

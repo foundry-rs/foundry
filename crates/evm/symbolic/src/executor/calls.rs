@@ -2178,8 +2178,7 @@ impl SymbolicExecutor {
         let mut child = state.child(frame);
         child.pranks = callee_pranks;
         if isolated {
-            child.world.start_isolated_transaction();
-            child.call_depth_base = child.call_depth;
+            child.start_isolated_transaction(&mut self.cx);
         }
         self.apply_call_value_transfer(executor, &mut child, kind, to, call_caller, value)?;
         let outcomes = self.execute_external_call(executor, child, &child_code, used_paths)?;

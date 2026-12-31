@@ -1490,3 +1490,112 @@ Suite result: FAILED. 5 passed; 8 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Forge runs an isolated call without the base fee of the block, but with one from `vm.fee`.
+#[forgetest_init]
+fn symbolic_isolated_call_has_no_base_fee(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicIsolatedBaseFee.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Meter {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 public fee;
+
+    constructor() {
+        fee = block.basefee;
+    }
+
+    function update() external {
+        fee = block.basefee;
+    }
+
+    function current() external view returns (uint256) {
+        return block.basefee;
+    }
+
+    function set(uint256 value) external {
+        vm.fee(value);
+    }
+
+    function restore(uint256 id) external {
+        vm.revertToState(id);
+        fee = block.basefee;
+    }
+}
+
+contract SymbolicIsolatedBaseFee is Test {
+    Meter meter;
+
+    function setUp() public {
+        meter = new Meter();
+    }
+
+    function checkCallReadsFee() public {
+        meter.update();
+        assert(meter.fee() == block.basefee);
+    }
+
+    function testCallReadsFee() public {
+        checkCallReadsFee();
+    }
+
+    function checkCreationReadsFee() public {
+        assert(new Meter().fee() == block.basefee);
+    }
+
+    function testCreationReadsFee() public {
+        checkCreationReadsFee();
+    }
+
+    function checkFeeAfterCalls(uint256 value) public {
+        // The static call is no transaction of its own.
+        assert(block.basefee == 7 && meter.current() == 7);
+        meter.update();
+        assert(meter.fee() == 0 && block.basefee == 7);
+        value = bound(value, 0, type(uint64).max);
+        meter.set(value);
+        assert(block.basefee == value);
+        meter.update();
+        assert(meter.fee() == value);
+    }
+
+    function testFeeAfterCalls(uint256 value) public {
+        checkFeeAfterCalls(value);
+    }
+
+    // A fee restored in an isolated call stays visible in later ones.
+    function checkRestoredFee() public {
+        meter.restore(vm.snapshotState());
+        assert(meter.fee() == 7);
+        meter.update();
+        assert(meter.fee() == 7 && block.basefee == 7);
+    }
+
+    function testRestoredFee() public {
+        checkRestoredFee();
+    }
+}
+"#,
+    );
+
+    let args = ["--block-base-fee-per-gas", "7"];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicIsolatedBaseFee")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicIsolatedBaseFee.t.sol:SymbolicIsolatedBaseFee
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkCallReadsFee() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkCreationReadsFee() ([METRICS])
+[PASS] checkFeeAfterCalls(uint256) ([METRICS])
+[PASS] checkRestoredFee() ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testCallReadsFee() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testCreationReadsFee() ([GAS])
+[PASS] testFeeAfterCalls(uint256) (runs: 256, [AVG_GAS])
+[PASS] testRestoredFee() ([GAS])
+Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

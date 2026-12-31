@@ -657,7 +657,7 @@ impl SymbolicExecutor {
         child.call_depth_base = child.call_depth;
         child.world = failure_world.clone();
         if isolated {
-            child.world.start_isolated_transaction();
+            child.start_isolated_transaction(&mut self.cx);
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);
@@ -2684,6 +2684,10 @@ impl SymbolicExecutor {
                         }
                     }
                     block.p256_changed |= state.block.p256_changed;
+                    // An isolated call reads the base fee that Forge restores.
+                    block.basefee_set |= executor.isolate
+                        && state.call_depth_base > 0
+                        && block.basefee.as_const() != Some(U256::ZERO);
                     let block_hashes = std::mem::replace(&mut state.block, block).block_hashes;
                     state.gas_price = gas_price;
                     let forgotten = aliases
@@ -2879,6 +2883,7 @@ impl SymbolicExecutor {
                     txGasPriceCall::SELECTOR => &mut state.gas_price,
                     _ => &mut state.block.difficulty,
                 } = value;
+                state.block.basefee_set |= selector == feeCall::SELECTOR;
                 state.block.track_p256_rules(executor);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }

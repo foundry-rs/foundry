@@ -208,9 +208,13 @@ impl SymbolicExecutor {
         parent.take_call_outcome_state(&mut outcome.state);
         let isolated =
             state.starts_isolated_transaction(executor) && outcome.state.call_depth_base > 0;
-        // An isolated call is its own transaction, so the origin it left ends with it.
+        // An isolated call is its own transaction, so the origin it left ends with it, as does the
+        // base fee that it ran without.
         if isolated {
             parent.pranks.origin_override = state.pranks.origin_override.clone();
+            if !parent.block.basefee_set {
+                parent.block.basefee = state.block.basefee.clone();
+            }
         }
         parent.settle_block_hashes(state, outcome.status == CallStatus::Success, isolated);
         parent.end_call_prank();

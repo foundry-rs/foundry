@@ -201,6 +201,8 @@ pub(crate) struct ExecutorBlock {
     pub(crate) difficulty: U256,
     pub(crate) gas_limit: U256,
     pub(crate) basefee: U256,
+    /// Whether `vm.fee` set the base fee.
+    pub(crate) basefee_set: bool,
     pub(crate) blob_basefee: U256,
     pub(crate) slot_num: U256,
 }
@@ -283,6 +285,8 @@ impl<'a> ExecutorView<'a> {
                 basefee: overrides
                     .and_then(|overrides| overrides.basefee_override())
                     .map_or(block.basefee, U256::from),
+                basefee_set: overrides
+                    .is_some_and(|overrides| overrides.basefee_override().is_some()),
                 blob_basefee: block.blob_basefee,
                 slot_num: block.slot_num,
             },
