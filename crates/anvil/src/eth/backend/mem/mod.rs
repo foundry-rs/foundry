@@ -2867,16 +2867,19 @@ impl<N: Network> Backend<N> {
             parent_beacon_block_root,
             execution_kind,
         );
-        if self.is_fork()
+        let ahead = if self.is_fork()
             && let Some(transitions) = &transitions
         {
-            let (accounts, slots) = system_call_prefetch_keys(
+            let (accounts, slots, ahead) = system_call_prefetch_keys(
                 transitions,
                 evm_env.block_env.number.saturating_to(),
                 evm_env.block_env.timestamp.saturating_to(),
             );
             db.prefetch(&accounts, &slots);
-        }
+            ahead
+        } else {
+            Vec::new()
+        };
         let opts = self.evm_options_at(evm_env, hardfork);
         if self.is_fork() {
             prefetch_transactions(
@@ -2938,6 +2941,8 @@ impl<N: Network> Backend<N> {
             );
             let output = executor.inspector.take_deferred_output();
             let (result, state, bal) = executor.finish()?;
+            // After the block's reads, so that these requests never compete with them.
+            db.prefetch_ahead(&ahead);
             Ok(ExecutedBlock { pool, result, state, bal, output })
         })
     }
