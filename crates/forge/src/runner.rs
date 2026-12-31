@@ -56,10 +56,10 @@ use foundry_evm::{
         fuzz::{FuzzedExecutor, comparison_result},
         invariant::{
             CandidateReplay, CheckSequenceFailureSite, CheckSequenceOptions, CheckSequenceOutcome,
-            HandlerAssertionFailure, InvariantExecutor, InvariantFuzzError, LiveInvariantSolution,
-            LiveInvariantSolver, ReplayErrorResult, apply_invariant_call_delay,
-            candidates_cancelled, check_sequence, deadline_passed, did_fail_on_assert,
-            execute_and_commit_tx, execute_tx, execute_tx_and_register_created,
+            HandlerAssertionFailure, IInvariantTest, InvariantExecutor, InvariantFuzzError,
+            LiveInvariantSolution, LiveInvariantSolver, ReplayErrorResult,
+            apply_invariant_call_delay, candidates_cancelled, check_sequence, deadline_passed,
+            did_fail_on_assert, execute_and_commit_tx, execute_tx, execute_tx_and_register_created,
             handler_edge_fingerprint, replay_error, replay_handler_failure_sequence, replay_run,
             reset_shrink_progress,
         },
@@ -5070,9 +5070,33 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     })
                 })
                 .collect::<Vec<_>>();
+            // `targetContract` only selects from the contracts that Forge identified in `setUp`,
+            // and of these only the ones with a function that changes state.
+            let drops_target = self
+                .executor
+                .call_sol_default(self.address, &IInvariantTest::targetContractsCall {})
+                .iter()
+                .any(|address| {
+                    let targets = targeted.targets();
+                    !targets.contains_key(address)
+                        && !targets.excluded.contains(address)
+                        && identified_contracts.get(address).map_or_else(
+                            || !matches!(self.executor.is_empty_code(*address), Ok(true)),
+                            |(_, abi)| {
+                                abi.fallback.is_some()
+                                    && abi.functions().all(|function| {
+                                        matches!(
+                                            function.state_mutability,
+                                            StateMutability::Pure | StateMutability::View
+                                        )
+                                    })
+                            },
+                        )
+                });
             let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
                 invariant_config,
                 &symbolic_targets,
+                drops_target,
                 evm.executor.legacy_assertions(),
             );
 
@@ -7110,6 +7134,7 @@ pub(crate) fn effective_test_function_kind(
 fn symbolic_invariant_unsupported_domain_reason(
     invariant_config: &InvariantConfig,
     symbolic_targets: &[SymbolicInvariantTarget],
+    drops_target: bool,
     legacy_assertions: bool,
 ) -> Option<&'static str> {
     if legacy_assertions {
@@ -7133,6 +7158,12 @@ fn symbolic_invariant_unsupported_domain_reason(
             .any(|target| target.function.state_mutability == StateMutability::Payable)
     {
         return Some("symbolic invariant execution does not model payable call values");
+    }
+    if drops_target {
+        return Some(
+            "Forge calls no state-changing function of a `targetContract` address; name them with \
+             `targetInterface`",
+        );
     }
     None
 }

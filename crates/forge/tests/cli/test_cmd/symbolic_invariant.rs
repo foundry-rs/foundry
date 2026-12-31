@@ -4889,6 +4889,154 @@ contract DestroyedInCallTest is OtherSenderTest {
     }
 }
 
+// Forge never calls an address named with `targetContract` whose functions it does not know. An
+// invariant that only such a call breaks is not proven. A contract without a function to call does
+// not matter, nor does an excluded one.
+#[forgetest_init]
+fn symbolic_invariant_with_dropped_target_contract(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicInvariantDroppedTargets.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract DroppedCounter {
+    uint256 public num;
+
+    function add(uint256 x) external {
+        require(x <= 2);
+        num += x;
+    }
+}
+
+contract DroppedProxy {
+    address immutable implementation;
+
+    constructor(address target) {
+        implementation = target;
+    }
+
+    fallback() external payable {
+        (bool ok, bytes memory data) = implementation.delegatecall(msg.data);
+        assembly {
+            if iszero(ok) { revert(add(data, 32), mload(data)) }
+            return(add(data, 32), mload(data))
+        }
+    }
+}
+
+contract KnownTarget {
+    uint256 public calls;
+
+    function poke() external {
+        calls = 1;
+    }
+}
+
+contract ViewOnlyTarget {
+    function value() external pure returns (uint256) {
+        return 1;
+    }
+}
+
+abstract contract DroppedTargetsBase is Test {
+    DroppedCounter counter;
+
+    function target(address account) internal {
+        counter = DroppedCounter(account);
+        targetContract(account);
+        targetContract(address(new KnownTarget()));
+        targetSender(address(0xA11CE));
+    }
+
+    function checkCounter() internal view {
+        assert(counter.num() != 3);
+    }
+
+    function testBreaks() public {
+        counter.add(2);
+        counter.add(1);
+        assert(counter.num() == 3);
+    }
+}
+
+contract EtchedTargetTest is DroppedTargetsBase {
+    function setUp() public {
+        address account = address(0xC0DE7);
+        vm.etch(account, type(DroppedCounter).runtimeCode);
+        target(account);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_etched() public view {
+        checkCounter();
+    }
+}
+
+contract ProxyTargetTest is DroppedTargetsBase {
+    function setUp() public {
+        target(address(new DroppedProxy(address(new DroppedCounter()))));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_proxy() public view {
+        checkCounter();
+    }
+}
+
+contract InterfaceTargetTest is DroppedTargetsBase {
+    function setUp() public {
+        address proxy = address(new DroppedProxy(address(new DroppedCounter())));
+        target(proxy);
+        string[] memory names = new string[](1);
+        names[0] = "DroppedCounter";
+        targetInterface(FuzzInterface(proxy, names));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_interface() public view {
+        checkCounter();
+    }
+}
+
+contract UncallableTargetTest is DroppedTargetsBase {
+    function setUp() public {
+        address proxy = address(new DroppedProxy(address(new DroppedCounter())));
+        target(proxy);
+        excludeContract(proxy);
+        targetContract(address(new ViewOnlyTarget()));
+        targetContract(address(0xBEEF));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_uncallable() public view {
+        checkCounter();
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--match-test", "testBreaks"]).assert_success();
+
+    for name in ["invariant_etched", "invariant_proxy"] {
+        let result = invariant_result(&mut cmd, name, true);
+        assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+        assert_eq!(
+            result["symbolic"]["incomplete"]["reason"],
+            "Forge calls no state-changing function of a `targetContract` address; name them with \
+             `targetInterface`",
+            "{result}"
+        );
+    }
+
+    let result = invariant_result(&mut cmd, "invariant_interface", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+
+    let result = invariant_result(&mut cmd, "invariant_uncallable", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+}
+
 // Without `targetSender`, Forge draws a random sender for each handler call. Sequences from the
 // default sender prove an invariant only if no call can tell that sender from another one.
 #[forgetest_init]
