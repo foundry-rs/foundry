@@ -37,6 +37,7 @@ use storage::{
 pub(crate) use fallback::{
     fallback_bounded_model, fallback_single_var_model, hard_arith_fallback_model,
 };
+pub(crate) use storage::{StorageRead, collect_storage_reads};
 
 const SOLVER_QUERY_END: &str = "foundry-query-complete";
 

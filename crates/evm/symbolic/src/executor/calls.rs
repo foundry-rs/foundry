@@ -935,7 +935,12 @@ impl SymbolicExecutor {
         let queued = worklist.len();
         let outcome = match self.step(executor, code, state, worklist, used_paths, op) {
             Err(SymbolicError::Unsupported(reason)) => {
-                self.drop_unsupported_path(reason)?;
+                // Nothing is missing if the path turns out to be infeasible.
+                if self.deferred_path_is_feasible(state)?
+                    && self.base_reads_agree(executor, state)?
+                {
+                    self.drop_unsupported_path(reason)?;
+                }
                 StepOutcome::AssumeRejected
             }
             outcome => outcome?,

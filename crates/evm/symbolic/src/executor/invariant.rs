@@ -34,11 +34,22 @@ impl SymbolicExecutor {
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
             if outcome.failed() {
-                return Ok(vec![InvariantCheckOutcome { failed: true, state: outcome.state }]);
+                let failed = self.base_reads_agree(executor, &mut outcome.state)?;
+                let outcome =
+                    InvariantCheckOutcome { failed, refuted: !failed, state: outcome.state };
+                if failed {
+                    return Ok(vec![outcome]);
+                }
+                checked.push(outcome);
+                continue;
             }
 
             let Some(after_invariant) = after_invariant else {
-                checked.push(InvariantCheckOutcome { failed: false, state: outcome.state });
+                checked.push(InvariantCheckOutcome {
+                    failed: false,
+                    refuted: false,
+                    state: outcome.state,
+                });
                 continue;
             };
 
@@ -53,11 +64,16 @@ impl SymbolicExecutor {
                 invariant_address,
                 after_invariant,
             )?;
-            while let Some(after_outcome) =
+            while let Some(mut after_outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
-                let failed = after_outcome.failed();
-                let checked_outcome = InvariantCheckOutcome { failed, state: after_outcome.state };
+                let fails = after_outcome.failed();
+                let failed = fails && self.base_reads_agree(executor, &mut after_outcome.state)?;
+                let checked_outcome = InvariantCheckOutcome {
+                    failed,
+                    refuted: fails && !failed,
+                    state: after_outcome.state,
+                };
                 if failed {
                     return Ok(vec![checked_outcome]);
                 }

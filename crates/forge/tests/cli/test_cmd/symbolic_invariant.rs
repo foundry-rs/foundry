@@ -5872,3 +5872,95 @@ where
 fn invariant_result(cmd: &mut TestCommand, name: &str, success: bool) -> Value {
     json_result(cmd, symbolic_test_json(name), success, &format!("{name}()"))
 }
+
+// A handler stores the value of an unwritten slot at a symbolic key. Where the path fixes that key,
+// a later read at the fixed key returns the same value, whether an invariant, `afterInvariant` or
+// another handler call makes it. The calls behind such a check follow the paths that it leaves.
+#[forgetest_init]
+fn symbolic_invariants_relate_reads_of_one_unwritten_slot(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantReads.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Registry {
+    mapping(uint256 => uint256) public values;
+}
+
+contract Reader {
+    Registry public registry = new Registry();
+    uint256 public key;
+    uint256 public value;
+
+    function read(uint256 key_) external {
+        key = key_;
+        value = registry.values(key_);
+    }
+
+    function sameValue() public view returns (bool) {
+        return key != 5 || value == registry.values(5);
+    }
+}
+
+contract CheckingReader is Reader {
+    function check() external {
+        assert(sameValue());
+    }
+}
+
+contract ReadInInvariant is Test {
+    Reader reader = new Reader();
+
+    function setUp() public {
+        targetContract(address(reader));
+    }
+
+    function invariant_sameValue() public view {
+        assert(reader.sameValue());
+    }
+}
+
+contract ReadInAfterInvariant is Test {
+    Reader reader = new Reader();
+
+    function setUp() public {
+        targetContract(address(reader));
+    }
+
+    function invariant_hasRegistry() public view {
+        assert(address(reader.registry()) != address(0));
+    }
+
+    function afterInvariant() public view {
+        assert(reader.sameValue());
+    }
+}
+
+contract ReadInHandler is Test {
+    CheckingReader reader = new CheckingReader();
+
+    function setUp() public {
+        targetContract(address(reader));
+    }
+
+    function invariant_hasRegistry() public view {
+        assert(address(reader.registry()) != address(0));
+    }
+}
+"#,
+    );
+
+    for (contract, invariant) in [
+        ("ReadInInvariant", "invariant_sameValue()"),
+        ("ReadInAfterInvariant", "invariant_hasRegistry()"),
+        ("ReadInHandler", "invariant_hasRegistry()"),
+    ] {
+        let result = json_result(&mut cmd, symbolic_contract_json(contract), true, invariant);
+        assert_eq!(result["symbolic"]["status"], "pass", "{contract}: {result}");
+    }
+}

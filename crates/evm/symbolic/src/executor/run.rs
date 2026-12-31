@@ -304,6 +304,29 @@ impl SymbolicExecutor {
             || self.branch_is_sat_or_defer(state, &state.constraints)?)
     }
 
+    /// Returns whether a path that fails, or needs something that is not modeled, is feasible if
+    /// its reads of unwritten storage agree.
+    ///
+    /// Such a read returns an unknown value at a symbolic key and the backend's at a fixed one, so
+    /// a path may have assumed another value than the slot holds that both keys name. Other paths
+    /// do not need this check, as they decide nothing.
+    pub(super) fn base_reads_agree(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<bool, SymbolicError> {
+        let links = state.world.base_read_links(&mut self.cx, executor, &state.constraints);
+        if links.is_empty() {
+            return Ok(true);
+        }
+        for link in links {
+            if !state.constraints.contains(&link) {
+                state.constraints.push(link);
+            }
+        }
+        self.branch_is_sat_or_defer(state, &state.constraints)
+    }
+
     /// Returns any deferred incomplete reason.
     pub(super) fn deferred_incomplete(&self) -> Option<(SymbolicStopReason, String)> {
         let cut_loop_uncovered =
@@ -895,6 +918,9 @@ impl SymbolicExecutor {
                             *completed_paths += 1;
                             break;
                         }
+                        if !self.base_reads_agree(&input.executor, &mut state)? {
+                            break;
+                        }
                         debug!(
                             constraint_count = state.constraints.len(),
                             "materializing counterexample from solver model"
@@ -1403,7 +1429,7 @@ impl SymbolicExecutor {
                                 return Ok(InvariantExplorationSummary::stopped());
                             }
 
-                            while let Some(outcome) = self.execute_sequence_call_next(
+                            while let Some(mut outcome) = self.execute_sequence_call_next(
                                 params.executor,
                                 &mut call,
                                 completed_paths,
@@ -1429,6 +1455,13 @@ impl SymbolicExecutor {
                                 }
 
                                 let failed = outcome.failed();
+                                if (matches!(outcome.status, CallStatus::Failure)
+                                    || (params.fail_on_revert && failed))
+                                    && !self
+                                        .base_reads_agree(params.executor, &mut outcome.state)?
+                                {
+                                    continue;
+                                }
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
                                         if sink.on_handler_failure(
@@ -2141,7 +2174,7 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
                 )?);
                 return Ok(InvariantStepAction::Stop);
             }
-            if carry_state {
+            if carry_state && !outcome.refuted {
                 let mut carried = state.clone();
                 carried.take_noncommitting_check_state(&mut outcome.state);
                 next.push(carried);

@@ -1,3 +1,5 @@
+use alloy_primitives::{Address, B256, U256, bytes};
+use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::{
@@ -5139,4 +5141,300 @@ Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]],
     );
+}
+
+// Only the backend knows what an unwritten slot holds, so a read at a symbolic key returns an
+// unknown value. A read at a key that the path fixes returns the backend's, which is the same
+// value where both keys name one slot.
+#[forgetest_init]
+fn symbolic_relates_reads_of_one_unwritten_slot(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReadsOfOneSlot.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+
+    constructor(address owner) {
+        balanceOf[owner] = 100 ether;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+    }
+
+    function revertWithBalance(address user) external view {
+        uint256 value = balanceOf[user];
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
+    }
+}
+
+contract SymbolicReadsOfOneSlot is Test {
+    Token token = new Token(address(0xA11CE));
+    mapping(address => uint256) balances;
+    mapping(uint256 => uint256[]) lists;
+
+    function checkBranchFixesKey(address user) public view {
+        uint256 balance = balances[user];
+        if (user == address(0xBEEF)) assert(balances[user] == balance);
+    }
+
+    function checkSymbolicKeyFirst(address user) public view {
+        uint256 balance = balances[user];
+        uint256 fixedBalance = balances[address(0xBEEF)];
+        assert(user != address(0xBEEF) || balance == fixedBalance);
+    }
+
+    function checkFixedKeyFirst(address user) public view {
+        uint256 fixedBalance = balances[address(0xBEEF)];
+        uint256 balance = balances[user];
+        assert(user != address(0xBEEF) || balance == fixedBalance);
+    }
+
+    function checkArrayElement(uint256 id, uint256 index) public view {
+        uint256 length = lists[id].length;
+        if (id == 7) assert(lists[7].length == length);
+        if (id == 7 && index == 3) assert(length == 0);
+    }
+
+    // The prank tells the sender from the accounts that the run knows, whose balances it then
+    // reads at fixed keys.
+    function checkTransfer(address from, address to, uint256 amount) public {
+        uint256 balance = token.balanceOf(from);
+        vm.assume(from != to && amount <= balance);
+        vm.prank(from);
+        token.transfer(to, amount);
+        assertEq(token.balanceOf(from), balance - amount);
+    }
+
+    function checkReadInRevertedCall(address user) public view {
+        uint256 balance;
+        try token.revertWithBalance(user) {} catch (bytes memory data) {
+            balance = abi.decode(data, (uint256));
+        }
+        if (user == address(0xBEEF)) assert(token.balanceOf(address(0xBEEF)) == balance);
+    }
+
+    function checkReadBeforeStateRevert(address user) public {
+        uint256 snapshot = vm.snapshotState();
+        uint256 balance = balances[user];
+        vm.revertToState(snapshot);
+        if (user == address(0xBEEF)) assert(balances[address(0xBEEF)] == balance);
+    }
+
+    // The slot of the fixed key holds zero, so no path that assumes another value reads it.
+    function checkAssumedBalance(address user) public view {
+        vm.assume(balances[user] != 0);
+        if (user == address(0xBEEF)) assertGt(balances[address(0xBEEF)], 0);
+    }
+
+    // Other keys keep an unknown value.
+    function checkOtherKey(address user) public view {
+        uint256 fixedBalance = balances[address(0xBEEF)];
+        assert(balances[user] == fixedBalance);
+    }
+
+    function revertWithSlot(address account, uint256 slot) external view {
+        bytes32 value = vm.load(account, bytes32(slot));
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
+    }
+
+    // Arbitrary storage may hold another value than the slot that the reverted call read.
+    function checkArbitraryStorage(address user, uint256 slot) public {
+        vm.deal(user, 1);
+        try this.revertWithSlot(address(0xBEEF), 7) {} catch {}
+        vm.load(user, bytes32(slot + 1));
+        vm.setArbitraryStorage(address(0xBEEF));
+        vm.assume(user == address(0xBEEF));
+        bytes32 drawn = vm.load(address(0xBEEF), bytes32(slot));
+        assert(slot != 7 || drawn == 0);
+    }
+
+    // The free address may name the account with arbitrary storage.
+    function checkArbitraryStorageOfUser(address user, uint256 slot) public {
+        vm.setArbitraryStorage(address(0xBEEF));
+        bytes32 value = vm.load(user, bytes32(slot));
+        vm.assume(slot == 7);
+        vm.load(user, bytes32(uint256(7)));
+        if (user == address(0xBEEF)) assert(value == 0);
+    }
+
+    function checkOwnerBalance(address user) public view {
+        uint256 balance = token.balanceOf(user);
+        if (user == address(0xA11CE)) assert(balance != 100 ether);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicReadsOfOneSlot"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 12 tests for test/SymbolicReadsOfOneSlot.t.sol:SymbolicReadsOfOneSlot
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 7]] checkArbitraryStorage(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 7]] checkArbitraryStorageOfUser(address,uint256) ([METRICS])
+[PASS] checkArrayElement(uint256,uint256) ([METRICS])
+[PASS] checkAssumedBalance(address) ([METRICS])
+[PASS] checkBranchFixesKey(address) ([METRICS])
+[PASS] checkFixedKeyFirst(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkOtherKey(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE]] checkOwnerBalance(address) ([METRICS])
+[PASS] checkReadBeforeStateRevert(address) ([METRICS])
+[PASS] checkReadInRevertedCall(address) ([METRICS])
+[PASS] checkSymbolicKeyFirst(address) ([METRICS])
+[PASS] checkTransfer(address,address,uint256) ([METRICS])
+Suite result: FAILED. 8 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
+// A path that assumed another value for a slot than the one it reads there ends, whatever reads the
+// slot, and hides no failure of another path.
+#[forgetest_init]
+fn symbolic_reads_end_paths_that_assumed_another_value(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReadsOfAssumedSlot.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function snapshotStorage(address target) external returns (uint256);
+}
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+
+    constructor(address owner) {
+        balanceOf[owner] = 100;
+    }
+
+    function set(address user, uint256 balance) external {
+        balanceOf[user] = balance;
+    }
+}
+
+contract SymbolicReadsOfAssumedSlot is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    Token token = new Token(address(0xA11CE));
+    Token hooked = new Token(address(0xA11CE));
+    uint256 replaced;
+
+    function setUp() public {
+        vm.registerSstoreHook(address(hooked), this.onStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32 value, bytes32) external {
+        replaced = uint256(value);
+    }
+
+    // Each of these fails for the owner and the amount 7 only.
+    function checkLoad(address user, uint256 amount) public view {
+        vm.assume(token.balanceOf(user) != 0);
+        bytes32 slot = keccak256(abi.encode(address(0xBEEF), 0));
+        if (user == address(0xBEEF)) assert(vm.load(address(token), slot) != 0);
+        assert(amount != 7);
+    }
+
+    function checkStoreHook(address user, uint256 amount) public {
+        vm.assume(hooked.balanceOf(user) != 0);
+        if (user == address(0xBEEF)) {
+            hooked.set(address(0xBEEF), 3);
+            assert(replaced != 0);
+        }
+        assert(amount != 7);
+    }
+
+    function checkSnapshots(address user, uint256 amount) public {
+        vm.assume(token.balanceOf(user) != 0);
+        if (user == address(0xBEEF)) {
+            uint256 snapshot = svm.snapshotStorage(address(token));
+            token.set(address(0xBEEF), 3);
+            assert(svm.snapshotStorage(address(token)) == snapshot);
+        }
+        assert(amount != 7);
+    }
+
+    // The path that needs the symbolic exponent assumed another balance than it read.
+    function checkUnsupportedStep(address user, uint256 amount) public view {
+        vm.assume(token.balanceOf(user) != 0);
+        if (user == address(0xBEEF)) {
+            uint256 balance = uint256(vm.load(address(token), keccak256(abi.encode(user, 0))));
+            unchecked {
+                if (balance == 0) amount = amount ** amount;
+            }
+        }
+        assert(amount == amount);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicReadsOfAssumedSlot")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicReadsOfAssumedSlot.t.sol:SymbolicReadsOfAssumedSlot
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE, 7]] checkLoad(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE, 7]] checkSnapshots(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE, 7]] checkStoreHook(address,uint256) ([METRICS])
+[PASS] checkUnsupportedStep(address,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Zero-init storage reads an unwritten slot as zero at a symbolic key, also where the fork holds
+// another value. The fork's value at the fixed key must not end that path.
+#[forgetest_init]
+async fn symbolic_relates_reads_of_one_fork_slot(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let token = Address::repeat_byte(0x70);
+    api.anvil_set_code(token, bytes!("00")).await.unwrap();
+    api.anvil_set_storage_at(token, U256::from(3), B256::from(U256::from(7))).await.unwrap();
+    prj.add_test(
+        "SymbolicForkSlot.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicForkSlot is Test {
+    function read(uint256 slot) internal view returns (uint256) {
+        return uint256(vm.load(0x7070707070707070707070707070707070707070, bytes32(slot)));
+    }
+
+    function checkForkValue(uint256 slot) public view {
+        uint256 value = read(slot);
+        if (slot == 3) assert(value == read(3));
+    }
+
+    /// forge-config: default.symbolic.storage_layout = "zero_init"
+    function checkZeroInit(uint256 slot) public view {
+        read(slot);
+        if (slot == 3) assert(read(3) != 7);
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkSlot")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicForkSlot.t.sol:SymbolicForkSlot
+[PASS] checkForkValue(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[3]] checkZeroInit(uint256) (block: 0) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }

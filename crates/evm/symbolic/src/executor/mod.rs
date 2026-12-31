@@ -132,6 +132,9 @@ struct SequenceStepTemplate {
 #[derive(Debug)]
 struct InvariantCheckOutcome {
     failed: bool,
+    /// Whether the check would fail if its reads of unwritten storage could differ. No run takes
+    /// such a path, so the check holds there, but no later call continues it.
+    refuted: bool,
     state: PathState,
 }
 

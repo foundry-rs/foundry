@@ -34,7 +34,7 @@ impl SymbolicExecutor {
         let fail = pass.clone().not(&mut self.cx);
         match fail.as_const() {
             Some(true) => {
-                return Ok(match self.fail_assertion(executor, state, selector, args_offset) {
+                return Ok(match self.fail_assertion(executor, state, selector, args_offset)? {
                     Some(revert) => CheatcodeOutcome::Revert(revert),
                     None => CheatcodeOutcome::Continue(Vec::new()),
                 });
@@ -52,7 +52,7 @@ impl SymbolicExecutor {
             passing.constraints.push(pass);
             passing.defer_feasibility_check();
             state.constraints = fail_constraints;
-            let revert = self.fail_assertion(executor, state, selector, args_offset);
+            let revert = self.fail_assertion(executor, state, selector, args_offset)?;
             return Ok(CheatcodeOutcome::Fork { passing: Box::new(passing), revert });
         }
 
@@ -69,7 +69,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         selector: [u8; 4],
         args_offset: Option<usize>,
-    ) -> Option<SymReturnData> {
+    ) -> Result<Option<SymReturnData>, SymbolicError> {
         state.assertion_failed = true;
         if executor.assertions_revert {
             let message = match selector {
@@ -90,16 +90,22 @@ impl SymbolicExecutor {
                 }
                 _ => None,
             };
-            let message = message.unwrap_or_else(|| {
-                self.defer_incomplete("symbolic assertion revert payload");
-                ASSERTION_FAILED_PREFIX.to_owned()
-            });
-            return Some(error_string_return_data(&mut self.cx, &message));
+            let message = match message {
+                Some(message) => message,
+                None => {
+                    // Nothing is missing if the path turns out to be infeasible.
+                    if self.base_reads_agree(executor, state)? {
+                        self.defer_incomplete("symbolic assertion revert payload");
+                    }
+                    ASSERTION_FAILED_PREFIX.to_owned()
+                }
+            };
+            return Ok(Some(error_string_return_data(&mut self.cx, &message)));
         }
         let failed_slot = SymExpr::constant(&mut self.cx, GLOBAL_FAIL_SLOT);
         let one = SymExpr::one(&mut self.cx);
         state.world.sstore(CHEATCODE_ADDRESS, failed_slot, one);
-        None
+        Ok(None)
     }
 
     /// Returns whether the path can end with the global fail slot set, keeping that case. A

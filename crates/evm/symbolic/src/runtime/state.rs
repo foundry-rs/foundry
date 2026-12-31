@@ -24,6 +24,9 @@ const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 /// Maximum number of nested `Ite` conditions split when checking if a word resolves to constants.
 const MAX_CONCRETE_ITE_SPLIT_DEPTH: usize = 4;
 
+/// Maximum number of facts about pairs of base reads that a path states at once.
+const MAX_BASE_READ_LINKS: usize = 1 << 10;
+
 /// Path facts extracted syntactically from `PathState::constraints` for expression simplification.
 pub(in crate::runtime) struct ConstraintFacts {
     known_true: HashSet<SymBoolExpr>,
@@ -4380,6 +4383,9 @@ pub(crate) struct SymbolicWorldState {
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
+    /// Values of the base reads at fixed keys. A base read at a symbolic key that names one of the
+    /// slots returned the same value.
+    fixed_key_base_reads: BTreeMap<(Address, U256), U256>,
     /// Accounts with a base read whose symbol a later draw of arbitrary storage would share. A
     /// revert keeps them, since a local may still hold the value.
     symbolic_base_read_accounts: HashSet<Address>,
@@ -5806,6 +5812,7 @@ impl SymbolicWorld {
             state_reads: _,
             code_write_history: _,
             symbolic_key_base_reads: _,
+            fixed_key_base_reads: _,
             symbolic_base_read_accounts: _,
             reverted_arbitrary_storage: _,
             symbolic_code_accounts: _,
@@ -5866,11 +5873,18 @@ impl SymbolicWorld {
         if self.created_accounts.contains(&address) {
             return Ok(SymExpr::zero(cx));
         }
-        if let Some(key) = concrete_key.or_else(|| key.as_const()) {
-            return executor
-                .backend
-                .storage(address, key)
-                .map(|value| SymExpr::constant(cx, value));
+        if let Some(slot) = concrete_key.or_else(|| key.as_const()) {
+            let value = executor.backend.storage(address, slot)?;
+            // The representative of a symbolic address may stand for an account with other
+            // storage, and zero-init storage reads unwritten slots as zero at symbolic keys, also
+            // where a fork holds another value.
+            if !self.zero_init_symbolic_storage
+                && self.symbolic_word_for_address(address).is_none()
+                && !self.fixed_key_base_reads.contains_key(&(address, slot))
+            {
+                Arc::make_mut(&mut self.state).fixed_key_base_reads.insert((address, slot), value);
+            }
+            return Ok(SymExpr::constant(cx, value));
         }
         if let Some(value) = self.symbolic_key_base_reads.get(&(address, key.clone())) {
             return Ok(value.clone());
@@ -5901,6 +5915,50 @@ impl SymbolicWorld {
             state.symbolic_base_read_accounts.insert(address);
         }
         Ok(value)
+    }
+
+    /// Returns, for each base read at a symbolic key whose value `constraints` mention, that it
+    /// returned the same value as each base read at a fixed key that names the same slot. Returns
+    /// none of these facts if they are too many, which leaves a path that they would refute.
+    pub(crate) fn base_read_links(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        constraints: &[SymBoolExpr],
+    ) -> Vec<SymBoolExpr> {
+        let mut links = Vec::new();
+        if self.fixed_key_base_reads.is_empty() {
+            return links;
+        }
+        for StorageRead { symbol, address, key } in collect_storage_reads(cx, constraints) {
+            // Other accounts draw arbitrary values.
+            if !self.symbolic_base_read_accounts.contains(&address)
+                || self.may_have_arbitrary_storage(address)
+                || self.reverted_arbitrary_storage.contains(&address)
+            {
+                continue;
+            }
+            let read = SymExpr::get_var(cx, symbol);
+            // The read selected these slots already, and its symbol only stands for the others.
+            let cached = executor.backend.storage_slots(address);
+            let slots = (address, U256::ZERO)..=(address, U256::MAX);
+            for (&(_, slot), &value) in self.fixed_key_base_reads.range(slots) {
+                if cached.binary_search_by_key(&slot, |(slot, _)| *slot).is_ok() {
+                    continue;
+                }
+                let slot = SymExpr::constant(cx, slot);
+                let elsewhere = key.storage_key_eq(cx, &slot).not(cx);
+                let same_value = SymBoolExpr::eq_word_const(cx, &read, value);
+                let link = SymBoolExpr::or(cx, vec![elsewhere, same_value]);
+                if link.as_const() != Some(true) {
+                    links.push(link);
+                }
+                if links.len() > MAX_BASE_READ_LINKS {
+                    return Vec::new();
+                }
+            }
+        }
+        links
     }
 
     /// Reads `key` of `address` where Forge may draw an arbitrary value for it, including the
@@ -6580,10 +6638,11 @@ impl SymbolicWorld {
         }
     }
 
-    /// Keeps the first concrete slot reads, the explicit and untracked slots, the cached slots,
-    /// and the accounts that `vm.setArbitraryStorage` marked or that were read at symbolic keys in
-    /// `other`, a world a revert discarded. Forge keeps the values those reads drew cached and the
-    /// explicit slots marked, but drops the draws the reads saved in its journal.
+    /// Keeps the first concrete slot reads, the base reads, the explicit and untracked slots, the
+    /// cached slots, and the accounts that `vm.setArbitraryStorage` marked or that were read at
+    /// symbolic keys in `other`, a world a revert discarded. Forge keeps the values those reads
+    /// drew cached and the explicit slots marked, but drops the draws the reads saved in its
+    /// journal.
     fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
         if other.cooled_slots && !self.cooled_slots {
             self.mark_cooled_slots();
@@ -6606,6 +6665,11 @@ impl SymbolicWorld {
                 && !self.reverted_arbitrary_storage.contains(address)
             {
                 Arc::make_mut(&mut self.state).reverted_arbitrary_storage.insert(*address);
+            }
+        }
+        for (&read, &value) in &other.fixed_key_base_reads {
+            if !self.fixed_key_base_reads.contains_key(&read) {
+                Arc::make_mut(&mut self.state).fixed_key_base_reads.insert(read, value);
             }
         }
         let untracked_journal =
@@ -7330,7 +7394,8 @@ impl SymbolicWorld {
     }
 
     /// Runs `read` on `representative`, the placeholder account of a free address word. It is not
-    /// an account the run knows, so the empty code that `read` may cache for it is dropped.
+    /// an account the run knows, so the empty code that `read` may cache for it is dropped. So are
+    /// the values of its slots, where the account that the word names may hold others.
     fn read_placeholder<T>(
         &mut self,
         representative: Address,
@@ -7340,6 +7405,11 @@ impl SymbolicWorld {
         let value = read(self);
         if !cached && self.code_cache.contains_key(&representative) {
             Arc::make_mut(&mut self.state).code_cache.remove(&representative);
+        }
+        let slots = (representative, U256::ZERO)..=(representative, U256::MAX);
+        if self.fixed_key_base_reads.range(slots.clone()).next().is_some() {
+            let reads = &mut Arc::make_mut(&mut self.state).fixed_key_base_reads;
+            reads.extract_if(slots, |_, _| true).for_each(drop);
         }
         value
     }
