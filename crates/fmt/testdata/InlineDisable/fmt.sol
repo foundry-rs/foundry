@@ -766,6 +766,10 @@ contract DisabledClosingLines {
         {
         // forgefmt: disable-next-line
           } // note
+        {
+            // note
+        // forgefmt: disable-next-line
+          } // note
         assembly {
             if a {
                 g()

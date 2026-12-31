@@ -865,8 +865,13 @@ impl<'ast> State<'_, 'ast> {
     fn print_empty_block(&mut self, block_format: BlockFormat, pos_hi: BytePos) {
         let has_braces = block_format.with_braces();
 
-        // Trailing comments are printed after the block
-        if self.peek_comment_before(pos_hi).is_none_or(|c| c.style.is_trailing()) {
+        // Trailing comments are printed after the block, unless others follow them.
+        if self.peek_comment_before(pos_hi).is_none()
+            || has_braces
+                && !self.has_comment_before_with(pos_hi, |cmnt| {
+                    !cmnt.style.is_trailing() && !cmnt.style.is_blank()
+                })
+        {
             if self.config.bracket_spacing {
                 if has_braces {
                     self.word("{ }");
@@ -880,22 +885,19 @@ impl<'ast> State<'_, 'ast> {
             return;
         }
 
-        // Non-trailing or mixed comments - print inside block
+        // Any other comments are printed inside the block.
         if has_braces {
             self.word("{");
         }
-        let offset = if let BlockFormat::NoBraces(Some(off)) = block_format { off } else { 0 };
+        let offset =
+            if let BlockFormat::NoBraces(Some(off)) = block_format { off } else { self.ind };
         self.print_comments(
             pos_hi,
-            CommentConfig::default()
+            CommentConfig::skip_trailing_ws()
                 .offset(offset)
                 .mixed_no_break()
                 .mixed_prev_space()
                 .mixed_post_glued(),
-        );
-        self.print_comments(
-            pos_hi,
-            CommentConfig::default().mixed_no_break().mixed_prev_space().mixed_post_glued(),
         );
         if has_braces {
             self.print_word_at(pos_hi - BytePos(1), "}");
