@@ -195,11 +195,8 @@ fn for_initializer_comment_run_is_idempotent() {
     let expected = r#"contract C {
     function f() external {
         for (
-            uint256 i = 0;
-
-            /* detail
-            more */
-            // after init
+            uint256 i = 0; /* detail
+                           more */ // after init
             i < 1;
             ++i
         ) {}
@@ -2550,4 +2547,33 @@ fn blank_lines_inside_yul_statements_are_dropped() {
 }
 "#;
     assert_formatted(source, expected);
+}
+
+#[test]
+fn comments_between_for_clauses_stay_in_place() {
+    let source = r#"contract C {
+    function f() external {
+        for (
+            uint256 i = 0;
+            // own line
+            i < 10;
+            // own line
+            ++i
+        ) {
+            g();
+        }
+        for (
+            uint256 i = 0; // init
+            i < 10; // condition
+            ++i
+        ) {
+            g();
+        }
+        for (uint256 i = 0; /* a */ i < 10; /* b */ ++i) {
+            g();
+        }
+    }
+}
+"#;
+    assert_formatted(source, source);
 }

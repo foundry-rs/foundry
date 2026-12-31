@@ -2548,50 +2548,23 @@ impl<'ast> State<'_, 'ast> {
 
         // Print init.
         self.s.cbox(0);
-        let init_trailing_comment = match init {
-            Some(init_stmt) => {
-                let has_trailing_comment = cond.as_ref().is_some_and(|cond| {
-                    self.comments
-                        .iter()
-                        .skip_while(|cmnt| cmnt.pos() < init_stmt.span.hi())
-                        .take_while(|cmnt| cmnt.pos() < cond.span.lo())
-                        .any(|cmnt| cmnt.style.is_trailing())
-                });
-                self.print_stmt_bound(init_stmt, Some(init_stmt.span.hi()));
-                has_trailing_comment
-            }
-            None => {
-                self.print_word(";");
-                false
-            }
-        };
+        match init {
+            Some(init_stmt) => self.print_stmt_bound(init_stmt, Some(init_stmt.span.hi())),
+            None => self.print_word(";"),
+        }
 
         // Print condition.
-        match cond {
-            Some(cond_expr) => {
-                if init_trailing_comment {
-                    self.hardbreak_if_not_bol();
-                }
-                self.print_sep(Separator::Space);
-                self.print_expr(cond_expr);
-            }
-            None => self.zerobreak(),
-        }
+        self.print_for_clause(cond.as_deref());
         self.print_word(";");
 
         // Print next clause.
-        match next {
-            Some(next_expr) => {
-                self.space();
-                self.print_expr(next_expr);
-            }
-            None => self.zerobreak(),
-        }
+        self.print_for_clause(next.as_deref());
 
         // Close head.
         self.break_offset_if_not_bol(0, -self.ind, false);
         self.end();
-        self.print_word(") ");
+        self.print_word(")");
+        self.nbsp();
         self.neverbreak();
         self.end();
 
@@ -2623,6 +2596,23 @@ impl<'ast> State<'_, 'ast> {
         if set_inline_cache {
             self.single_line_stmt = None;
         }
+    }
+
+    /// Prints a clause of a `for` head that follows a `;`, and what separates it from that.
+    fn print_for_clause(&mut self, clause: Option<&'ast ast::Expr<'ast>>) {
+        let Some(expr) = clause else {
+            self.zerobreak();
+            return;
+        };
+        if self.peek_comment_before(expr.span.lo()).is_some() {
+            self.print_comments(
+                expr.span.lo(),
+                CommentConfig::skip_trailing_ws().mixed_prev_space(),
+            );
+        } else {
+            self.space_if_not_bol();
+        }
+        self.print_expr(expr);
     }
 
     /// Prints an `if` statement, including its condition, `then` block, and any chained
