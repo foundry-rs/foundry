@@ -36,7 +36,11 @@ pub(crate) const EXPR_WALK_STACK_RED_ZONE: usize = 1024 * 1024;
 pub(crate) const EXPR_WALK_STACK_GROWTH: usize = 8 * 1024 * 1024;
 
 // Solver subprocess supervision.
-pub(crate) const SOLVER_CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+/// How often a wait on a solver checks for cancellation. The winner of a race waits for the loser
+/// to stop, so this adds to the time of every raced query.
+pub(crate) const SOLVER_CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(5);
+/// How long a solver that closed its output may take to report its error and exit.
+pub(crate) const SOLVER_EXIT_GRACE: Duration = Duration::from_millis(50);
 /// Bytes of a query that an empty pipe to a solver takes at once, on every supported system.
 pub(crate) const SOLVER_PIPE_CAPACITY: usize = 16 * 1024;
 /// How long to wait for the end of a write to a solver that has read the query or exited.

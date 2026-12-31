@@ -2,11 +2,12 @@
 
 use super::*;
 use std::{
+    collections::BTreeSet,
     io::Read,
     ops::ControlFlow,
     process::{Child, ChildStdin},
     sync::{
-        OnceLock,
+        OnceLock, PoisonError,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
 };
@@ -386,7 +387,12 @@ impl SmtLibSubprocessSolver {
     }
 
     /// Verifies that a configured solver can be invoked before exploration starts.
+    ///
+    /// A process checks each program until it works once: every test and invariant handler makes
+    /// this call, and a program that disappears later fails its next query.
     pub(crate) fn check_available(&self) -> Result<(), SymbolicError> {
+        static AVAILABLE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let available = || AVAILABLE.lock().unwrap_or_else(PoisonError::into_inner);
         let commands = self.commands()?;
         let mut errors = Vec::new();
         // Availability must not strand a joined live worker before exploration can check its
@@ -394,6 +400,9 @@ impl SmtLibSubprocessSolver {
         let seconds = self.timeout.filter(|seconds| *seconds > 0).unwrap_or(30);
         let deadline = Instant::now() + Duration::from_secs(seconds.into());
         for command in commands {
+            if available().contains(&command.program) {
+                return Ok(());
+            }
             let mut child = match spawn_version_check(&command.program) {
                 Ok(child) => child,
                 Err(err) => {
@@ -403,7 +412,10 @@ impl SmtLibSubprocessSolver {
             };
             match child.child_mut().wait_timeout(deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) if status.success() => {
+                    available().insert(command.program.clone());
+                    return Ok(());
+                }
                 Ok(Some(_)) => errors
                     .push(format!("`{}` is not a usable SMT solver executable", command.program)),
                 Ok(None) => return Err(SymbolicError::Timeout(seconds)),
@@ -2657,22 +2669,21 @@ impl SolverSession {
             }
             if self.output.pipes[0].is_none() {
                 if self.output.pipes[1].is_some() {
-                    let _ = self.output.read(SOLVER_CANCEL_CHECK_INTERVAL);
+                    let _ = self.output.read(SOLVER_EXIT_GRACE);
                 }
                 let stdout = String::from_utf8_lossy(&self.output.bytes[0]).into_owned();
                 let stderr = String::from_utf8_lossy(&self.output.bytes[1]).into_owned();
-                let outcome =
-                    match self.child.child_mut().wait_timeout(SOLVER_CANCEL_CHECK_INTERVAL) {
-                        Ok(Some(status)) => SolverProcessOutcome::Error(solver_exit_error(
-                            command, status, &stdout, &stderr,
-                        )),
-                        Ok(None) => SolverProcessOutcome::Error(
-                            "solver stdout closed before the query completed".to_string(),
-                        ),
-                        Err(err) => SolverProcessOutcome::Error(format!(
-                            "failed to query solver process status: {err}"
-                        )),
-                    };
+                let outcome = match self.child.child_mut().wait_timeout(SOLVER_EXIT_GRACE) {
+                    Ok(Some(status)) => SolverProcessOutcome::Error(solver_exit_error(
+                        command, status, &stdout, &stderr,
+                    )),
+                    Ok(None) => SolverProcessOutcome::Error(
+                        "solver stdout closed before the query completed".to_string(),
+                    ),
+                    Err(err) => SolverProcessOutcome::Error(format!(
+                        "failed to query solver process status: {err}"
+                    )),
+                };
                 return (outcome, delivered);
             }
             let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
