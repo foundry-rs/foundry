@@ -287,6 +287,27 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
         assert!(!query.contains("(ite (= d 0)"), "unexpected zero-divisor guard in:\n{query}");
     }
 
+    // An asserted `a <= ~b`, `a < ~b`, or `b <= MAX - a` keeps `a + b` from wrapping, while
+    // `~b <= a` allows it.
+    let max_const = cx.mk_expr_kind(SymExprKind::Const(U256::MAX));
+    let sum_ab = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, a.clone(), b.clone()));
+    let not_b = cx.mk_expr_kind(SymExprKind::Not(b.clone()));
+    let max_minus_a =
+        cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Sub, max_const.clone(), a.clone()));
+    let sum_guards = [
+        cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, a.clone(), not_b.clone())),
+        cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ult, a.clone(), not_b.clone())),
+        cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, b.clone(), max_minus_a)),
+    ];
+    let sum_eq = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, r.clone(), sum_ab.clone()));
+    for guard in &sum_guards {
+        let query = encode(&cx, &[guard.clone(), sum_eq.clone()]);
+        assert!(!query.contains("(mod (+ a b)"), "unexpected mod 2^256 in:\n{query}");
+    }
+    let sum_may_wrap = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, not_b, a.clone()));
+    let query = encode(&cx, &[sum_may_wrap.clone(), sum_eq]);
+    assert!(query.contains("(mod (+ a b)"), "`~b <= a` allows `a + b` to wrap:\n{query}");
+
     // Symbolic URem divisors keep their zero guard even when proven nonzero (dropping it degrades
     // z3 on `(mod (* a b) d)`), while nonzero constant divisors omit it.
     let urem_sym = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::URem, a.clone(), d.clone()));
@@ -340,7 +361,6 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
     // Differential soundness on boundary assignments with symbolic range/order assumptions encoded
     // before concrete pins are appended, so `IntBounds` exercises actual range reasoning.
     let mut cases = Vec::new();
-    let max_const = cx.mk_expr_kind(SymExprKind::Const(U256::MAX));
     let add_max = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, a.clone(), max_const));
     let sub_one = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Sub, a.clone(), one.clone()));
     let sample_vals = [
@@ -365,6 +385,13 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
                     cases.push(Case::with_assumptions(
                         expr.clone(),
                         bounded_assumptions.clone(),
+                        pinned.clone(),
+                    ));
+                }
+                for guard in sum_guards.iter().chain([&sum_may_wrap]) {
+                    cases.push(Case::with_assumptions(
+                        sum_ab.clone(),
+                        vec![guard.clone()],
                         pinned.clone(),
                     ));
                 }

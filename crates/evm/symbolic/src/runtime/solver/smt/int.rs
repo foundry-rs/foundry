@@ -130,6 +130,9 @@ struct IntWriter<'a> {
 struct IntBounds {
     direct_bounds: HashMap<SymExpr, (U256, U256)>,
     order_le: HashSet<(SymExpr, SymExpr)>,
+    /// Addend pairs in both orders whose sum an assertion `a <= ~b` or `a < ~b` keeps below
+    /// `2^256`.
+    sums_fit: HashSet<(SymExpr, SymExpr)>,
     intervals: RefCell<HashMap<SymExpr, (U256, U256)>>,
 }
 
@@ -138,6 +141,7 @@ impl IntBounds {
         let mut this = Self {
             direct_bounds: HashMap::default(),
             order_le: HashSet::default(),
+            sums_fit: HashSet::default(),
             intervals: RefCell::new(HashMap::default()),
         };
         for constraint in constraints {
@@ -153,6 +157,12 @@ impl IntBounds {
     }
 
     fn record_unsigned_cmp(&mut self, op: SymCmpOp, left: &SymExpr, right: &SymExpr) {
+        if matches!(op, SymCmpOp::Ult | SymCmpOp::Ule)
+            && let Some(addend) = right.complement_operand()
+        {
+            self.sums_fit.insert((left.clone(), addend.clone()));
+            self.sums_fit.insert((addend.clone(), left.clone()));
+        }
         match op {
             SymCmpOp::Eq => {
                 if let Some(c) = right.as_const() {
@@ -237,6 +247,15 @@ impl IntBounds {
         let (l_min, _) = self.interval(left);
         let (_, r_max) = self.interval(right);
         l_min >= r_max
+    }
+
+    fn add_no_overflow(&self, left: &SymExpr, right: &SymExpr) -> bool {
+        if self.sums_fit.contains(&(left.clone(), right.clone())) {
+            return true;
+        }
+        let (_, l_max) = self.interval(left);
+        let (_, r_max) = self.interval(right);
+        l_max.checked_add(r_max).is_some()
     }
 
     fn mul_no_overflow(&self, left: &SymExpr, right: &SymExpr) -> bool {
@@ -612,9 +631,7 @@ impl IntWriter<'_> {
     fn binop(&self, op: SymBinOp, left: &SymExpr, right: &SymExpr) -> Result<String, &'static str> {
         Ok(match op {
             SymBinOp::Add => {
-                let (_, l_max) = self.bounds.interval(left);
-                let (_, r_max) = self.bounds.interval(right);
-                if l_max.checked_add(r_max).is_some() {
+                if self.bounds.add_no_overflow(left, right) {
                     format!("(+ {} {})", self.expr(left)?, self.expr(right)?)
                 } else if right.as_const() == Some(U256::MAX) {
                     let (min, _) = self.bounds.interval(left);
