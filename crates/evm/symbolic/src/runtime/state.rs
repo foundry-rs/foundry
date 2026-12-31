@@ -6154,12 +6154,21 @@ impl SymbolicWorld {
         if self.created_accounts.contains(&address) {
             return Ok(SymExpr::zero(cx));
         }
-        if let Some(key) = concrete_key.or_else(|| key.as_const()) {
+        let slot = concrete_key.or_else(|| key.as_const());
+        // On a fork, the representative of a symbolic address may stand for an account that holds
+        // another value than the empty account at its own address.
+        let unknown_account = executor.active_fork_id.is_some()
+            && !self.zero_init_symbolic_storage
+            && is_representative(address);
+        if let Some(slot) = slot
+            && !unknown_account
+        {
             return executor
                 .backend
-                .storage(address, key)
+                .storage(address, slot)
                 .map(|value| SymExpr::constant(cx, value));
         }
+        let key = &slot.map_or_else(|| key.clone(), |slot| SymExpr::constant(cx, slot));
         if let Some(value) = self.symbolic_key_base_reads.get(&(address, key.clone())) {
             return Ok(value.clone());
         }
@@ -8384,11 +8393,21 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         has_state: impl Fn(&Self, Address) -> bool,
     ) -> Vec<Address> {
+        // On a fork, the run knows an account of the chain once it read one.
+        let read = self.state_reads.iter().chain(self.nonces.keys()).filter(|&&address| {
+            executor.active_fork_id.is_some()
+                && !is_representative(address)
+                && executor
+                    .backend
+                    .basic(address)
+                    .is_ok_and(|info| info.is_some_and(|info| !info.is_empty()))
+        });
         let mut addresses =
             self.code_cache
                 .keys()
                 .chain(self.balances.keys())
                 .chain(&self.existing_accounts)
+                .chain(read)
                 .chain(
                     executor.account_addresses.iter().filter(|&&address| {
                         !self.ignores_backend_cheatcode_account(executor, address)
