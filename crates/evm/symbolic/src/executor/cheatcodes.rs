@@ -632,7 +632,8 @@ impl SymbolicExecutor {
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
         // Like Forge, an address collision fails the CREATE after the nonce bump.
-        if failure_world.has_code_or_nonce(&mut self.cx, executor, created)? {
+        let account = state.decided_address(&mut self.cx, &created_word).unwrap_or(created);
+        if failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
             state.world = failure_world;
             let return_data = self.create_failure_before_frame_data(executor, state)?;
             revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
@@ -1001,7 +1002,7 @@ impl SymbolicExecutor {
                         candidates.push(HARDHAT_CONSOLE_ADDRESS);
                     }
                     // The run may have come to know accounts since it last forked the address.
-                    if !state.world.alias_was_created(&canonical_target) {
+                    if state.world.created_alias(&canonical_target).is_none() {
                         candidates.extend(state.world.concrete_alias_candidates(executor));
                     }
                     if !candidates.is_empty()
@@ -1137,7 +1138,7 @@ impl SymbolicExecutor {
                 // which of those accounts receives it before dispatching the write.
                 first_scanned = 1;
                 let word = state.link_known_symbolic_address_alias(&mut self.cx, &word);
-                if state.constrained_word(&mut self.cx, &word).is_none() {
+                if state.decided_address(&mut self.cx, &word).is_none() {
                     words.push((word, state.world.arbitrary_store_candidates(executor)));
                 }
             }
@@ -1149,8 +1150,7 @@ impl SymbolicExecutor {
                 // aliased them. Only the low 160 bits name the account.
                 for word in leading_words {
                     let word = state.link_known_symbolic_address_alias(&mut self.cx, &word);
-                    let address = word.clone().address_operand(&mut self.cx);
-                    if state.constrained_word(&mut self.cx, &address).is_none() {
+                    if state.decided_address(&mut self.cx, &word).is_none() {
                         let candidates =
                             state.world.concrete_alias_candidates_with_precompiles(executor);
                         words.push((word, candidates));
@@ -1297,8 +1297,7 @@ impl SymbolicExecutor {
                 continue;
             }
             for pranked in state.world.pranked_words_in(expr) {
-                let address = pranked.clone().address_operand(&mut self.cx);
-                if state.constrained_word(&mut self.cx, &address).is_some() {
+                if state.decided_address(&mut self.cx, &pranked).is_some() {
                     continue;
                 }
                 let known = candidates
@@ -1369,7 +1368,7 @@ impl SymbolicExecutor {
     ) -> Vec<(SymExpr, Vec<Address>)> {
         for raw_word in written {
             let word = state.link_known_symbolic_address_alias(&mut self.cx, &raw_word);
-            if state.constrained_word(&mut self.cx, &word).is_some() {
+            if state.decided_address(&mut self.cx, &word).is_some() {
                 continue;
             }
             let candidates = state.world.concrete_alias_candidates(executor);
@@ -1638,7 +1637,7 @@ impl SymbolicExecutor {
     ) -> Result<CheatcodeOutcome, SymbolicError> {
         // Like Forge, a codeless callee gets the one-byte code `0x00`, so Solidity's extcodesize
         // check before a high-level call passes.
-        match state.constrained_word(&mut self.cx, &callee).map(word_to_address) {
+        match state.decided_address(&mut self.cx, &callee) {
             Some(address) => {
                 if state.world.extcode(&mut self.cx, executor, address)?.is_empty() {
                     let code = SymCode::concrete(&mut self.cx, vec![0]);
@@ -1710,6 +1709,9 @@ impl SymbolicExecutor {
         let read_address = |cx: &mut SymCx, index, reason| {
             read_abi_address_arg(cx, &state.memory, args_offset, index, reason)
         };
+        let read_account = |cx: &mut SymCx, index, reason| {
+            read_abi_account_arg(cx, state, args_offset, index, reason)
+        };
         let read_string = |cx: &mut SymCx, index, reason| {
             read_abi_string_arg(cx, &state.memory, args_offset, index, reason)
         };
@@ -1776,7 +1778,7 @@ impl SymbolicExecutor {
                 ))
             }
             registerSloadHookCall::SELECTOR | registerSstoreHookCall::SELECTOR => {
-                let target = read_address(&mut self.cx, 0, "symbolic storage hook target")?;
+                let target = read_account(&mut self.cx, 0, "symbolic storage hook target")?;
                 let callback: [u8; 4] = state
                     .memory
                     .read_concrete(&mut self.cx, args_offset + 32, 4)?
@@ -1802,7 +1804,7 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             registerMappingSstoreHookCall::SELECTOR => {
-                let target = read_address(&mut self.cx, 0, "symbolic mapping storage hook target")?;
+                let target = read_account(&mut self.cx, 0, "symbolic mapping storage hook target")?;
                 let root =
                     read_concrete_word(&mut self.cx, 1, "symbolic mapping storage hook root")?;
                 let callback: [u8; 4] = state
@@ -2123,8 +2125,7 @@ impl SymbolicExecutor {
                 let mut read_address = |index| {
                     let word = read_word(&mut self.cx, index)?.address_operand(&mut self.cx);
                     let address = state
-                        .constrained_word(&mut self.cx, &word)
-                        .map(word_to_address)
+                        .decided_address(&mut self.cx, &word)
                         .unwrap_or_else(|| word.representative_symbolic_address());
                     Ok::<_, SymbolicError>((address, word))
                 };
@@ -2307,7 +2308,7 @@ impl SymbolicExecutor {
             }
             setArbitraryStorage_0Call::SELECTOR | setArbitraryStorage_1Call::SELECTOR => {
                 let target =
-                    read_address(&mut self.cx, 0, "symbolic vm.setArbitraryStorage target")?;
+                    read_account(&mut self.cx, 0, "symbolic vm.setArbitraryStorage target")?;
                 let overwrite = selector == setArbitraryStorage_1Call::SELECTOR
                     && !read_abi_constrained_word_arg(
                         &mut self.cx,
@@ -2992,7 +2993,7 @@ impl SymbolicExecutor {
                 // Forge reads a warm slot from its journal rather than drawing for it, and the
                 // world does not track how long the slot stays warm.
                 if state.world.has_arbitrary_storage() {
-                    let target = read_address(
+                    let target = read_account(
                         &mut self.cx,
                         0,
                         "symbolic vm.warmSlot target with arbitrary storage",

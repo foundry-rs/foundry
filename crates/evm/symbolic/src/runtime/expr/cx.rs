@@ -181,7 +181,7 @@ pub(crate) struct SymCx {
     /// condition encountered by `PathState::constrained_word`.
     pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
     /// Scoped recorder used during call, create, and cheatcode dispatch to capture all undecided
-    /// existing non-created symbolic address aliases for a new address word.
+    /// existing symbolic address aliases for a new address word.
     pending_address_alias_split: Option<Option<(SymExpr, Vec<SymExpr>)>>,
     /// Keys of `symbolic.dynamic_lengths` that set the length of an input.
     used_length_keys: HashSet<String>,
@@ -522,7 +522,7 @@ impl SymCx {
 
     /// Returns the hash that `address` is the low 160 bits of, if the run hashed the address or
     /// the engine derived it.
-    pub(in crate::runtime::expr) fn concrete_address_hash(&self, address: U256) -> Option<U256> {
+    pub(in crate::runtime) fn concrete_address_hash(&self, address: U256) -> Option<U256> {
         self.concrete_keccak_with_address(address)
             .or_else(|| self.derived_addresses.get(&address).copied())
     }

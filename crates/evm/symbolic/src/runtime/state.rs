@@ -2352,6 +2352,9 @@ impl PathState {
     /// written through it, so there each known account that has such a part itself matters. The
     /// nonce that a call bumps shows only once a later step uses it, so the bump needs no
     /// decision.
+    ///
+    /// Whether a contract that the run created at a symbolic address is at a fixed one matters for
+    /// each part, since the contract is the account there.
     pub(crate) fn late_state_condition(
         &self,
         cx: &mut SymCx,
@@ -2359,6 +2362,13 @@ impl PathState {
         word: &SymExpr,
         parts: &[AccountPart],
     ) -> Option<SymBoolExpr> {
+        // A contract that the run created is the only account at its address.
+        if self.world.created_alias(word).is_some() {
+            return None;
+        }
+        if let Some(named) = self.created_contract_condition(cx, word) {
+            return Some(named);
+        }
         let aliases = self.world.non_created_symbolic_address_aliases();
         if aliases.is_empty() {
             return None;
@@ -2400,21 +2410,80 @@ impl PathState {
 
     /// Makes the address word `word` of a creation that collided with the account at `account`
     /// name that account, as this path's constraints equate their addresses.
-    pub(crate) fn alias_collided_address(
-        &mut self,
-        word: &SymExpr,
-        account: Address,
-    ) -> Result<(), SymbolicError> {
+    pub(crate) fn alias_collided_address(&mut self, word: &SymExpr, account: Address) {
+        // A concrete address names the contract that the path puts there without an alias.
         if word.as_const().is_none() {
             self.world.alias_symbolic_address(word.clone(), account);
-        } else if self.world.placeholder_word(account).is_some() {
-            // A concrete address names its own account, so the contract would have to move off
-            // its placeholder, and reads of the concrete address may already have seen it empty.
-            return Err(SymbolicError::Unsupported(
-                "creation at a concrete address colliding with a contract at a symbolic address",
-            ));
         }
-        Ok(())
+    }
+
+    /// Returns the account that the path decides the address `word` to name.
+    ///
+    /// A contract that the run created at a symbolic address stays on the representative account
+    /// of that address once the path fixes the address, so this is the account there, for each
+    /// word that the path fixes to the same address too.
+    pub(crate) fn decided_address(&self, cx: &mut SymCx, word: &SymExpr) -> Option<Address> {
+        self.created_contract_word(cx, word)
+            .and_then(|word| self.world.created_alias(&word))
+            .or_else(|| self.fixed_address(cx, word))
+    }
+
+    /// Returns the address that the path fixes `word` to.
+    fn fixed_address(&self, cx: &mut SymCx, word: &SymExpr) -> Option<Address> {
+        let address = word.clone().address_operand(cx);
+        self.constrained_word(cx, word)
+            .or_else(|| self.constrained_word(cx, &address))
+            .map(word_to_address)
+    }
+
+    /// Returns the word of the symbolic address at which the run created the contract that the
+    /// path decides the address `word` to name.
+    pub(crate) fn created_contract_word(&self, cx: &mut SymCx, word: &SymExpr) -> Option<SymExpr> {
+        if self.world.created_alias(word).is_some() {
+            return Some(word.clone());
+        }
+        if !self.world.has_symbolic_address_aliases() {
+            return None;
+        }
+        let fixed = self.fixed_address(cx, word)?;
+        let decided = self
+            .world
+            .contracts_created_at(cx, fixed)
+            .into_iter()
+            .find(|(named, _)| self.constrained_bool(cx, named) == Some(true));
+        if let Some((_, created)) = decided {
+            return Some(created);
+        }
+        // A path may also fix the address of the contract to one whose hash the run does not know.
+        self.world.symbolic_address_aliases().into_iter().map(|(created, _)| created).find(
+            |created| {
+                self.world.created_alias(created).is_some()
+                    && self.fixed_address(cx, created) == Some(fixed)
+            },
+        )
+    }
+
+    /// Like [`Self::decided_address`], but records a split where the path leaves open whether a
+    /// contract that the run created at a symbolic address is there.
+    pub(crate) fn account_at(&self, cx: &mut SymCx, word: &SymExpr) -> Option<Address> {
+        if let Some(named) = self.created_contract_condition(cx, word) {
+            cx.record_concrete_ite_split(named);
+        }
+        self.decided_address(cx, word)
+    }
+
+    /// Returns the condition under which a contract that the run created at a symbolic address is
+    /// at the one that the path fixes `word` to, unless the path decides this.
+    fn created_contract_condition(&self, cx: &mut SymCx, word: &SymExpr) -> Option<SymBoolExpr> {
+        if !self.world.has_symbolic_address_aliases() || self.world.created_alias(word).is_some() {
+            return None;
+        }
+        let fixed = self.fixed_address(cx, word)?;
+        self.world
+            .contracts_created_at(cx, fixed)
+            .into_iter()
+            .map(|(named, _)| named)
+            .find(|named| self.constrained_bool(cx, named).is_none())
     }
 
     pub(crate) fn address_or_symbolic_slot(&mut self, cx: &mut SymCx, expr: SymExpr) -> Address {
@@ -2424,26 +2493,24 @@ impl PathState {
     /// Resolves `expr` to its concrete address, an existing alias's representative account, or a
     /// fresh representative account.
     ///
-    /// When another non-created symbolic address is already aliased on this path and its
-    /// low-160-bit equality with `expr` is neither proven nor ruled out, records a split condition
-    /// when concrete-ITE split recording is active so the caller forks `expr == other` before
-    /// assigning a distinct representative account.
+    /// When another symbolic address is already aliased on this path and its low-160-bit equality
+    /// with `expr` is neither proven nor ruled out, records a split condition when concrete-ITE
+    /// split recording is active so the caller forks `expr == other` before assigning a distinct
+    /// representative account. A concrete address at which a contract created at a symbolic one may
+    /// be records its split the same way.
     pub(crate) fn symbolic_address_slot(&mut self, cx: &mut SymCx, expr: SymExpr) -> Address {
         let canonical = self.world.canonical_alias_word(&expr);
-        if let Some(value) = self.constrained_word(cx, &canonical) {
-            return word_to_address(value);
+        if let Some(address) = self.account_at(cx, &canonical) {
+            return address;
         }
         let addr_word = canonical.clone().address_operand(cx);
-        if let Some(value) = self.constrained_word(cx, &addr_word) {
-            return word_to_address(value);
-        }
         if let Some(address) = self.world.resolve_address(&canonical) {
             return address;
         }
         if let Some((_, address)) = self.world.alias_entry(&canonical) {
             return address;
         }
-        let existing_aliases = self.world.non_created_symbolic_address_aliases();
+        let existing_aliases = self.world.symbolic_address_aliases();
         for (existing_word, rep) in &existing_aliases {
             let existing_addr = existing_word.clone().address_operand(cx);
             let eq = SymBoolExpr::eq(cx, addr_word.clone(), existing_addr);
@@ -2533,8 +2600,8 @@ impl PathState {
         (true, pairwise_distinct)
     }
 
-    /// Links `expr` to an existing non-created symbolic address alias when path constraints
-    /// already equate their low 160 bits, returning the canonical word to use for `expr`.
+    /// Links `expr` to an existing symbolic address alias when path constraints already equate
+    /// their low 160 bits, returning the canonical word to use for `expr`.
     pub(crate) fn link_known_symbolic_address_alias(
         &mut self,
         cx: &mut SymCx,
@@ -2553,7 +2620,7 @@ impl PathState {
         {
             return canonical;
         }
-        for (existing_word, _) in self.world.non_created_symbolic_address_aliases() {
+        for (existing_word, _) in self.world.symbolic_address_aliases() {
             let existing_addr = existing_word.clone().address_operand(cx);
             let eq = SymBoolExpr::eq(cx, addr_word.clone(), existing_addr);
             if self.constrained_bool(cx, &eq) == Some(true) {
@@ -2821,13 +2888,7 @@ impl PathState {
 
     /// Returns the account the path already fixes the pranked `word` to.
     fn fixed_prank_address(&self, cx: &mut SymCx, word: &SymExpr) -> Option<Address> {
-        self.constrained_word(cx, word)
-            .or_else(|| {
-                let addr = word.clone().address_operand(cx);
-                self.constrained_word(cx, &addr)
-            })
-            .map(word_to_address)
-            .or_else(|| self.world.resolve_address(word))
+        self.decided_address(cx, word).or_else(|| self.world.resolve_address(word))
     }
 
     /// Resolves the pranked caller and origin accounts from their words again, so a word the
@@ -4902,7 +4963,8 @@ impl SymbolicWorld {
     }
 
     /// Records that the running transaction creates `address`. Like in Forge, the contract does
-    /// not see storage that the account got before this transaction, such as from `vm.store`.
+    /// not see storage that the account got before this transaction, such as from `vm.store`. The
+    /// contract is the account at its address, whatever known account a symbolic one names.
     pub(crate) fn mark_current_transaction_created(
         &mut self,
         cx: &mut SymCx,
@@ -4914,6 +4976,8 @@ impl SymbolicWorld {
         let committed =
             |write: &StorageWrite| write.address == address && write.transaction < transaction;
         let state = Arc::make_mut(&mut self.state);
+        let aliases = &state.symbolic_address_aliases;
+        state.guarded_symbolic_addresses.retain(|alias, _| aliases.get(alias) != Some(&address));
         state.created_accounts.insert(address);
         if !state.current_transaction_created_accounts.insert(address)
             && state.storage.iter().any(committed)
@@ -5075,14 +5139,19 @@ impl SymbolicWorld {
         secondaries
     }
 
+    /// Returns the word that the path equates with the aliased `word` and whose hash gives the
+    /// address, as for a contract created at an address already in use, or else `word` itself.
+    fn hashed_alias_word(&self, word: SymExpr) -> SymExpr {
+        if word.address_keccak().is_some() {
+            return word;
+        }
+        let mut secondaries = self.symbolic_address_secondaries(&word).into_iter();
+        secondaries.find(|secondary| secondary.address_keccak().is_some()).unwrap_or(word)
+    }
+
     pub(crate) fn non_created_symbolic_address_aliases(&self) -> Vec<(SymExpr, Address)> {
-        let mut aliases = self
-            .symbolic_address_aliases
-            .iter()
-            .filter(|(_, rep)| !self.created_accounts.contains(*rep))
-            .map(|(word, rep)| (word.clone(), *rep))
-            .collect::<Vec<_>>();
-        aliases.sort_by_key(|(_, rep)| *rep);
+        let mut aliases = self.symbolic_address_aliases();
+        aliases.retain(|(_, rep)| !self.created_accounts.contains(rep));
         aliases
     }
 
@@ -5230,11 +5299,12 @@ impl SymbolicWorld {
             .is_some_and(|(_, representative)| self.written_code.contains(&representative))
     }
 
-    /// Returns whether the address word `expr` has an alias at which the run created a contract, as
-    /// with a symbolic CREATE2 salt.
-    pub(crate) fn alias_was_created(&self, expr: &SymExpr) -> bool {
+    /// Returns the account of the contract that the run created at the address word `expr`, as with
+    /// a symbolic CREATE2 salt.
+    pub(crate) fn created_alias(&self, expr: &SymExpr) -> Option<Address> {
         self.alias_entry(expr)
-            .is_some_and(|(_, representative)| self.created_accounts.contains(&representative))
+            .map(|(_, representative)| representative)
+            .filter(|representative| self.created_accounts.contains(representative))
     }
 
     pub(crate) fn representative_holds_state(&self, representative: Address) -> bool {
@@ -5365,12 +5435,16 @@ impl SymbolicWorld {
             || self.storage.iter().any(|write| write.address == address)
     }
 
-    /// Returns every aliased address word with its representative account.
+    /// Returns every aliased address word with its representative account, sorted by it for
+    /// deterministic branching.
     pub(crate) fn symbolic_address_aliases(&self) -> Vec<(SymExpr, Address)> {
-        self.symbolic_address_aliases
+        let mut aliases = self
+            .symbolic_address_aliases
             .iter()
             .map(|(word, address)| (word.clone(), *address))
-            .collect()
+            .collect::<Vec<_>>();
+        aliases.sort_by_key(|(_, address)| *address);
+        aliases
     }
 
     /// Returns each other account the run created or gave code, a nonce, or a balance, or a
@@ -5715,7 +5789,8 @@ impl SymbolicWorld {
     /// Returns the condition under which `expr` denotes the account at `address`. A
     /// representative account stands for its symbolic address expression, not for its
     /// placeholder address, and for a guarded word only where that word names none of the
-    /// concrete accounts it was written under guards for.
+    /// concrete accounts it was written under guards for. Where a contract that the run created at
+    /// a symbolic address is at a concrete one, the contract is the account there.
     pub(crate) fn symbolic_address_condition(
         &self,
         cx: &mut SymCx,
@@ -5725,7 +5800,15 @@ impl SymbolicWorld {
         let expr = expr.clone().address_operand(cx);
         let Some(word) = self.symbolic_word_for_address(address) else {
             let candidate = SymExpr::constant(cx, address_word(address));
-            return SymBoolExpr::eq(cx, expr, candidate);
+            let named = SymBoolExpr::eq(cx, expr, candidate);
+            if named.as_const() == Some(false) {
+                return named;
+            }
+            let mut conditions = vec![named];
+            for (created, _) in self.contracts_created_at(cx, address) {
+                conditions.push(created.not(cx));
+            }
+            return SymBoolExpr::and(cx, conditions);
         };
         let word_address = word.clone().address_operand(cx);
         let mut conditions = vec![SymBoolExpr::eq(cx, expr, word_address.clone())];
@@ -5736,6 +5819,30 @@ impl SymbolicWorld {
             }
         }
         SymBoolExpr::and(cx, conditions)
+    }
+
+    /// Returns the words of the symbolic addresses at which the run created a contract that may be
+    /// at the concrete `address`, each after the condition under which it is. A hash is assumed to
+    /// name no concrete address whose own hash the run does not know.
+    fn contracts_created_at(
+        &self,
+        cx: &mut SymCx,
+        address: Address,
+    ) -> Vec<(SymBoolExpr, SymExpr)> {
+        let address = address_word(address);
+        if self.symbolic_address_aliases.is_empty() || cx.concrete_address_hash(address).is_none() {
+            return Vec::new();
+        }
+        let mut aliases = self.symbolic_address_aliases();
+        aliases.retain(|(_, representative)| self.created_accounts.contains(representative));
+        aliases
+            .into_iter()
+            .map(|(word, _)| {
+                let created = self.hashed_alias_word(word.clone()).address_operand(cx);
+                (SymBoolExpr::eq_word_const(cx, &created, address), word)
+            })
+            .filter(|(named, _)| named.as_const() != Some(false))
+            .collect()
     }
 
     /// Returns the condition under which two accounts are the same one, as a symbolic address at

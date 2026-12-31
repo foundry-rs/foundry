@@ -588,8 +588,8 @@ impl SymbolicExecutor {
     }
 
     /// Fails with `reason` where the run may have written code through a symbolic address that
-    /// names `account` before it came to know the account. A call that runs the code of another
-    /// account than its target finds out too late to fork on it.
+    /// names `account` before it came to know the account, or created a contract there. A call that
+    /// runs the code of another account than its target finds out too late to fork on it.
     fn ensure_own_code(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -599,7 +599,11 @@ impl SymbolicExecutor {
     ) -> Result<(), SymbolicError> {
         let word = state.world.word_for_address(&mut self.cx, account);
         let named = state.late_state_condition(&mut self.cx, executor, &word, &[AccountPart::Code]);
-        if named.is_some() { Err(SymbolicError::Unsupported(reason)) } else { Ok(()) }
+        let created = state.created_contract_word(&mut self.cx, &word);
+        if named.is_some() || created.is_some_and(|created| created != word) {
+            return Err(SymbolicError::Unsupported(reason));
+        }
+        Ok(())
     }
 
     /// Returns the code address of a call to `to`, whose code runs unless a mock redirects it.

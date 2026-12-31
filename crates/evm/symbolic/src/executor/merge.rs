@@ -474,7 +474,7 @@ impl SymbolicExecutor {
     }
 
     /// Forks the current opcode step in one multi-way fan-out across every undecided existing
-    /// non-created symbolic address alias (`addr == existing_i` for each `i`, plus one
+    /// symbolic address alias (`addr == existing_i` for each `i`, plus one
     /// all-distinct leaf `addr != existing_0 && ... && addr != existing_{m-1}`).
     pub(super) fn fork_current_step_on_address_aliases(
         &mut self,

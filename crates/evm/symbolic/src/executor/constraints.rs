@@ -208,14 +208,18 @@ impl SymbolicExecutor {
     /// account read through it sees that account. A word whose alias holds state stands for the
     /// account and stays symbolic, as does a word another stateful alias may name, which only the
     /// symbolic read sees; that read is unsupported when the word's own alias would hide the
-    /// account. So is one of an address that holds the state of a symbolic one. Outside equivalence
-    /// mode, a cheatcode address still has to be named concretely.
+    /// account. So is one of an address that holds the state of a symbolic one. A word that names a
+    /// contract created at a symbolic address becomes that address. Outside equivalence mode, a
+    /// cheatcode address still has to be named concretely.
     pub(super) fn fixed_address_word(
         &mut self,
         state: &PathState,
         expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
         let expr = expr.address_operand(&mut self.cx);
+        if let Some(created) = state.created_contract_word(&mut self.cx, &expr) {
+            return Ok(created);
+        }
         if state.world.alias_holds_state(&expr) {
             return Ok(expr);
         }

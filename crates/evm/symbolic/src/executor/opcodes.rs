@@ -1422,6 +1422,9 @@ impl SymbolicExecutor {
                     return Ok(self.exceptional_halt(state));
                 }
                 let beneficiary_peek = state.stack.peek(0)?.clone();
+                if self.fork_on_late_state(executor, state, worklist, &beneficiary_peek, &[]) {
+                    return Ok(StepOutcome::Forked);
+                }
                 let beneficiary_word = beneficiary_peek.clone().address_operand(&mut self.cx);
                 if let Some(word) = state.constrained_word(&mut self.cx, &beneficiary_word) {
                     ensure_no_representative(word_to_address(word))?;
@@ -1491,10 +1494,10 @@ impl SymbolicExecutor {
                 // credit would ignore the balance the beneficiary already holds.
                 let beneficiary_pre_state = state.clone();
                 let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
-                let beneficiary = if let Some(word) =
-                    state.constrained_word(&mut self.cx, &beneficiary)
+                let beneficiary = if let Some(address) =
+                    state.decided_address(&mut self.cx, &beneficiary)
                 {
-                    word_to_address(word)
+                    address
                 } else if state.world.is_pranked_address(&beneficiary) {
                     // A pranked beneficiary already forked over every known concrete account
                     // above; also record and fork any alias or ITE split against existing
