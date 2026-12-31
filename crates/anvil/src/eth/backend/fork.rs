@@ -1189,25 +1189,6 @@ impl<N: Network> ClientForkConfig<N> {
     pub fn eth_rpc_url(&self) -> Option<&str> {
         self.fork_urls.first().map(|s| s.as_str())
     }
-
-    /// Updates the block forked off `(block number, block hash, timestamp)`
-    pub fn update_block(
-        &mut self,
-        block_number: u64,
-        evm_block_number: u64,
-        block_hash: B256,
-        timestamp: u64,
-        base_fee: Option<u128>,
-        total_difficulty: U256,
-    ) {
-        self.block_number = block_number;
-        self.evm_block_number = evm_block_number;
-        self.block_hash = block_hash;
-        self.timestamp = timestamp;
-        self.base_fee = base_fee;
-        self.total_difficulty = total_difficulty;
-        trace!(target: "fork", "Updated block number={} hash={:?}", block_number, block_hash);
-    }
 }
 
 impl ClientForkConfig {

@@ -1074,7 +1074,6 @@ impl FromStr for ForkUrl {
 /// Parses a hardfork string against the active network configuration.
 fn parse_hardfork(hf: &str, networks: &NetworkConfigs) -> eyre::Result<FoundryHardfork> {
     if let Ok(hardfork) = FoundryHardfork::from_str(hf) {
-        networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?;
         return Ok(hardfork);
     }
 
