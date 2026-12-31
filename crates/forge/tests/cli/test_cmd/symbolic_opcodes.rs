@@ -313,6 +313,70 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     }
 }
 
+// Solc divides by `256 ** (i % 32)` to read an element of a packed array, which z3 only decides as
+// a shift.
+#[forgetest_init]
+fn symbolic_divides_by_symbolic_power_of_two(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPackedArrays.t.sol",
+        r#"
+contract SymbolicPackedArrays {
+    uint8[] tiers;
+    uint64[] times;
+    uint128[] sizes;
+
+    function setUp() public {
+        for (uint256 k; k < 40; ++k) {
+            tiers.push();
+        }
+    }
+
+    function checkUint8(uint256 i, uint8 value) public {
+        require(i < 40);
+        tiers[i] = value;
+        assert(tiers[i] == value);
+    }
+
+    function checkUint128(uint256 i, uint128 value) public {
+        for (uint128 k; k < 3; ++k) {
+            sizes.push(k);
+        }
+        sizes[i] = value;
+        assert(sizes[i] == value);
+    }
+
+    function checkHalving(uint128 amount, uint256 n) public pure {
+        require(n < 32);
+        assert(uint256(amount) / 2 ** n == uint256(amount) >> n);
+    }
+
+    // `i == j`.
+    function checkElementsAreDistinct(uint256 i, uint256 j, uint64 value) public {
+        for (uint64 k; k < 3; ++k) {
+            times.push(k);
+        }
+        uint64 before = times[j];
+        times[i] = value;
+        assert(times[j] == before);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPackedArrays")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicPackedArrays.t.sol:SymbolicPackedArrays
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkElementsAreDistinct(uint256,uint256,uint64) ([METRICS])
+[PASS] checkHalving(uint128,uint256) ([METRICS])
+[PASS] checkUint128(uint256,uint128) ([METRICS])
+[PASS] checkUint8(uint256,uint8) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // The engine does not model gas consumption, so `GAS` / `gasleft()` must fail closed instead of
 // returning a concrete max value or a symbolic approximation that can produce non-replaying
 // counterexamples, as must an explicit gas limit of a call that runs code. Only the bytes that
