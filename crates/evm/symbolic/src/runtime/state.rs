@@ -2538,6 +2538,70 @@ impl PathState {
         self.world.insert_symbolic_address_slot(canonical)
     }
 
+    /// Returns the condition under which a symbolic address in use, or a known account at the hash
+    /// of a preimage that the run knows, is at the address `word` of a contract about to be
+    /// created, unless the path decides this for each of them. The step runs again on each side of
+    /// it. The contract then is the account there, so it finds what the account holds, and
+    /// [`SymbolicWorld::hashed_address_collisions`] compares it only with other accounts.
+    pub(crate) fn creation_alias_condition(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
+    ) -> Option<SymBoolExpr> {
+        if word.as_const().is_some() || self.world.alias_entry(word).is_some() {
+            return None;
+        }
+        let address = word.clone().address_operand(cx);
+        let used = self.world.non_created_symbolic_address_aliases();
+        let mut used =
+            used.into_iter().map(|(used, _)| used.address_operand(cx)).collect::<Vec<_>>();
+        for account in self.world.concrete_alias_candidates(executor) {
+            let account = address_word(account);
+            if cx.concrete_address_hash(account).is_some() {
+                used.push(SymExpr::constant(cx, account));
+            }
+        }
+        for used in used {
+            let named = SymBoolExpr::eq(cx, address.clone(), used);
+            match self.constrained_bool(cx, &named) {
+                Some(true) => return None,
+                Some(false) => {}
+                None => return Some(named),
+            }
+        }
+        None
+    }
+
+    /// Adds to the path of a successful creation that the address `word` of the contract `created`
+    /// names no other known account with code or a nonce, where the creation would have failed. A
+    /// use of the address after a revert of the creation still needs to know this.
+    pub(crate) fn separate_created_address(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
+        created: Address,
+    ) {
+        if word.as_const().is_some() {
+            return;
+        }
+        let address = word.clone().address_operand(cx);
+        for account in self.world.concrete_alias_candidates(executor) {
+            let named = SymBoolExpr::eq_word_const(cx, &address, address_word(account));
+            if account != created
+                && named.as_const().is_none()
+                && !self.world.is_destroyed(account)
+                && [AccountPart::Code, AccountPart::Nonce]
+                    .iter()
+                    .any(|&part| self.world.may_have_own_part(executor, account, part))
+                && self.constrained_bool(cx, &named).is_none()
+            {
+                self.constraints.push(named.not(cx));
+            }
+        }
+    }
+
     /// Returns `(guaranteed_feasible, pairwise_distinct)` for a multi-way address-alias fork on
     /// `addr_word` against `existing_words`.
     ///
@@ -5169,13 +5233,6 @@ impl SymbolicWorld {
             })
     }
 
-    /// Allocates or looks up the representative account for the address word of a contract about
-    /// to be created, whose collisions with existing accounts are handled separately via
-    /// `hashed_address_collisions`.
-    pub(crate) fn create2_symbolic_address_slot(&mut self, expr: SymExpr) -> Address {
-        self.insert_symbolic_address_slot(expr)
-    }
-
     fn insert_symbolic_address_slot(&mut self, expr: SymExpr) -> Address {
         if let Some(address) = expr.as_const().map(word_to_address) {
             return address;
@@ -5487,6 +5544,9 @@ impl SymbolicWorld {
             "created address that may equal an account's address without a hashed preimage",
         );
         let mut conditions = Vec::new();
+        let used = self.non_created_symbolic_address_aliases();
+        candidates
+            .retain(|account| !used.iter().any(|(_, representative)| representative == account));
         for account in candidates {
             let funded = self
                 .balances
@@ -5503,7 +5563,8 @@ impl SymbolicWorld {
             {
                 continue;
             }
-            let word = self.symbolic_word_for_address(account);
+            let word =
+                self.symbolic_word_for_address(account).map(|word| self.hashed_alias_word(word));
             // An account that was empty before the run and that the run did not create got its
             // state at an address the test chose, which may be the very address a hash names
             // without the run recording its preimage.

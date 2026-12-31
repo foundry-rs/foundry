@@ -2945,7 +2945,7 @@ pub(crate) fn create2_address_word(
         }
         Err(err) => return Err(err),
     };
-    let address = state.world.create2_symbolic_address_slot(word.clone());
+    let address = state.symbolic_address_slot(cx, word.clone());
     Ok((word, address))
 }
 
@@ -2962,7 +2962,7 @@ pub(crate) fn create_address_word(
         .placeholder_word(creator)
         .unwrap_or_else(|| SymExpr::constant(cx, address_word(creator)));
     let word = create_hash_address_word(cx, &deployer, nonce);
-    let address = state.world.create2_symbolic_address_slot(word.clone());
+    let address = state.symbolic_address_slot(cx, word.clone());
     (word, address)
 }
 

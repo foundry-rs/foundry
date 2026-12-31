@@ -102,7 +102,9 @@ impl SymbolicExecutor {
             return Ok(outcome);
         }
 
-        let start = state.world.has_symbolic_address_aliases().then(|| state.clone());
+        let start = (matches!(kind, CreateKind::Create2)
+            || state.world.has_symbolic_address_aliases())
+        .then(|| state.clone());
         let value = state.stack.pop()?;
         let offset = state.stack.pop()?;
         let size = state.stack.pop()?;
@@ -219,6 +221,12 @@ impl SymbolicExecutor {
         if let Some(mut start) = start {
             // The value transfer above may have queued its failure.
             start.constraints.clone_from(&state.constraints);
+            if let Some(named) =
+                start.creation_alias_condition(&mut self.cx, executor, &created_word)
+            {
+                self.fork_current_step_on_condition(&start, worklist, named);
+                return Ok(StepOutcome::Forked);
+            }
             let parts = [AccountPart::Code, AccountPart::Nonce, AccountPart::Storage];
             if self.fork_on_late_state(executor, &start, worklist, &created_word, &parts) {
                 return Ok(StepOutcome::Forked);
@@ -284,6 +292,7 @@ impl SymbolicExecutor {
         }
         worklist.extend(failures);
         state.constraints = success_constraints;
+        state.separate_created_address(&mut self.cx, executor, &created_word, created);
 
         // In an equivalence check, the address may also have code or a nonce from before the run
         // or from a call into unknown code.
