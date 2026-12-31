@@ -70,13 +70,14 @@ impl<'ast> State<'_, 'ast> {
                 self.print_word("for "); // 4 chars
                 self.print_yul_block(init, init.span, false, 4);
 
-                self.space();
+                // A comment that trails a part of the header ends its line.
+                self.space_if_not_bol();
                 self.print_yul_expr(cond);
 
-                self.space();
+                self.space_if_not_bol();
                 self.print_yul_block(step, step.span, false, 0);
 
-                self.space();
+                self.space_if_not_bol();
                 self.print_yul_block(body, body.span, false, 0);
 
                 self.end();
@@ -89,19 +90,12 @@ impl<'ast> State<'_, 'ast> {
 
                 for yul::StmtSwitchCase { constant, body, span } in cases.iter() {
                     self.hardbreak_if_not_bol();
+                    self.print_comments(span.lo(), CommentConfig::default().mixed_prev_space());
                     if let Some(constant) = constant {
-                        self.print_comments(
-                            constant.span.lo(),
-                            CommentConfig::default().mixed_prev_space(),
-                        );
                         self.print_word("case ");
                         self.print_lit_yul(constant);
                         self.nbsp();
                     } else {
-                        self.print_comments(
-                            body.span.lo(),
-                            CommentConfig::default().mixed_prev_space(),
-                        );
                         self.print_word("default ");
                     }
                     self.print_yul_block(body, *span, false, 0);
@@ -217,14 +211,20 @@ impl<'ast> State<'_, 'ast> {
             self.print_word("{");
         }
 
+        // Comments before the brace are printed after it.
+        let inline_lo =
+            self.peek_comment_before(block.span.lo()).map_or(block.span.lo(), |cmnt| cmnt.pos());
         let can_inline_block = if block.len() <= 1
             && !self.is_multiline_yul_block(block)
             && !self.yul_block_breaks(block)
-        {
+            && !block.first().is_some_and(|stmt| {
+                self.has_comment_before_with(stmt.span.lo(), |cmnt| cmnt.style.ends_line())
+            }) {
+            let size = self.estimate_size(block.span.with_lo(inline_lo));
             if self.max_space_left(prefix_len) == 0 {
-                self.estimate_size(block.span) + self.config.tab_width < self.space_left()
+                size + self.config.tab_width < self.space_left()
             } else {
-                self.estimate_size(block.span) + prefix_len < self.space_left()
+                size + prefix_len < self.space_left()
             }
         } else {
             false
@@ -246,13 +246,13 @@ impl<'ast> State<'_, 'ast> {
                         stmt.span.hi(),
                         CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
                     );
-                    if !s.last_token_is_space() {
-                        s.nbsp();
-                    }
                 },
                 |b| b.span,
                 span.hi(),
             );
+            if !block.is_empty() && !self.is_after_space() {
+                self.nbsp();
+            }
         } else {
             let (mut i, n_args) = (0, block.len().saturating_sub(1));
             self.print_block_inner(

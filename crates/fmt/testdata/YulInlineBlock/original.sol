@@ -19,3 +19,49 @@ contract YulInlineBlock {
         assembly { if 1 { pop(sload(0)) } }
     }
 }
+
+contract CommentsAroundInlineBlocks {
+    function test() public {
+        assembly {
+            if a { /* first */ x() }
+            if a { x() /* last */ }
+            if a { x() } /* after */
+            if a /* before */ { x() }
+            if a // before
+            { x() }
+            if a { /* only */ }
+            { /* first */ x() /* last */ }
+            switch a // selector
+            case 0 /* before */ { x() }
+            case 1 // before
+            { x() }
+            default /* before */ { x() }
+            switch a
+            case 0 { x() }
+            // own line
+            default // before
+            { x() }
+            function f() -> r { /* first */ r := 1 /* last */ }
+
+            for {} // init
+             lt(i, n) { i := add(i, 1) } {}
+            for { let i := 0 } // init
+                lt(i, n) // condition
+                { i := add(i, 1) } // step
+                { x() } // body
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } // step
+            {
+                x()
+                y()
+            }
+            for {} /* init */ a /* condition */ { x() } /* step */ { y() }
+            for { let i := 0 }
+                // init
+                lt(i, n)
+                // condition
+                { i := add(i, 1) }
+                // step
+                { x() }
+        }
+    }
+}
