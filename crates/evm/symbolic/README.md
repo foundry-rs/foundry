@@ -973,10 +973,11 @@ The model matches hevm's:
   block number, timestamp, prevrandao, gas limit, base fee, chain ID and
   coinbase, the gas price, the balances of all accounts, and the code sizes and
   code hashes of accounts without known code are symbolic. Every account starts
-  below 2^128 wei, and one that a code creates may already hold ether, since
-  anyone can pay an address in advance. Unknown external account code sizes
-  are bounded by the active fork's contract-size limit from Spurious Dragon
-  onward (unbounded before Spurious Dragon). The sender and origin exclude the
+  below 2^128 wei, so a larger `--value` is rejected, and one that a code creates
+  may already hold ether, since anyone can pay an address in advance. Unknown
+  external account code sizes are bounded by the active fork's contract-size
+  limit from Spurious Dragon onward (unbounded before Spurious Dragon). The sender
+  and origin exclude the
   contracts' own account and precompiles: those of the hardfork and the
   configured network, and `0x100`, which is `P256VERIFY` on BSC before Osaka, as
   the chain ID is symbolic. `tx.origin` also excludes accounts with invalid

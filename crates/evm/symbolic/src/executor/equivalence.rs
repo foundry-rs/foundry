@@ -286,6 +286,10 @@ impl SymbolicExecutor {
         let code_a = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_a.clone()));
         let code_b = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_b.clone()));
         let env = EquivalenceEnv::new(&mut self.cx, input);
+        // No account could pay such a value, which would leave no call to compare.
+        if below_ether_supply(&mut self.cx, &env.value).as_const() == Some(false) {
+            return Err(SymbolicError::Unsupported("call value of 2^128 wei or more"));
+        }
 
         let max = self.config.max_calldata_bytes as usize;
         let calldatas = match input.function {

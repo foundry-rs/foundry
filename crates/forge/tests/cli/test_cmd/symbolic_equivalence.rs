@@ -6196,3 +6196,15 @@ fn equivalence_starts_with_contract_nonce(cmd: _) {
     let nonce_one = predicted("5615deb798bb3e4dfa0139dfa1b3d433cc23b72f");
     assert_equivalent(&mut cmd, created, &nonce_one, &[]);
 }
+
+// Every account holds less than 2^128 wei, so no input is left with a larger call value.
+#[forgetest]
+fn equivalence_rejects_unpayable_call_value(cmd: _) {
+    let value = "340282366920938463463374607431768211456";
+    equivalence(&mut cmd, "0x60015f5260205ff3", "0x5f5f5260205ff3", &["--value", value])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: call value of 2^128 wei or more
+
+"#]]);
+}
