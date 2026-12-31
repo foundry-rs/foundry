@@ -2491,6 +2491,60 @@ fn multiline_comments_break_the_line_they_are_on() {
 }
 
 #[test]
+fn multiline_comments_do_not_break_the_item_before_them() {
+    let source = r#"contract C {
+    function f() external {
+        if ((a) || (b) /* c
+            d */ ) {
+            c();
+        }
+        if (a(b, c)) /* c
+            d */ d = e;
+        a = b(c(d), e(f(g)) /* c
+            d */ );
+        (uint256 a,, /* c
+            d */ bytes memory b) = c.d();
+        (bool a, bytes memory b /* c
+            d */ ) = c.call{value: d}("");
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (
+            (a) || (b) /* c
+                       d */
+        ) {
+            c();
+        }
+        if (
+            a(b, c) /* c
+                    d */
+        ) {
+            d = e;
+        }
+        a = b(
+            c(d),
+            e(f(g)) /* c
+                    d */
+        );
+        (
+            uint256 a,, /* c
+                        d */
+            bytes memory b
+        ) = c.d();
+        (
+            bool a,
+            bytes memory b /* c
+                           d */
+        ) = c.call{value: d}("");
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}
+
+#[test]
 fn blank_lines_inside_yul_statements_are_dropped() {
     let source = r#"contract C {
     function f() external {

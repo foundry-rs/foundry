@@ -1386,7 +1386,8 @@ impl<'sess> State<'sess, '_> {
             CommentStyle::Mixed => {
                 let Some(mut prefix) = cmnt.prefix() else { return };
                 let never_break = self.last_token_is_neverbreak();
-                let starts_line = self.is_bol_or_only_ind() || self.last_token_is_break();
+                let starts_line = self.is_bol_or_only_ind()
+                    || self.last_token_is_break() && !(never_break && config.mixed_prev_space);
                 // The code before the comment may have left a space for what follows it, which a
                 // line break would leave behind. So keep a single line on the line of the code.
                 let mut after_nbsp = self.is_after_nbsp();

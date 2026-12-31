@@ -565,6 +565,13 @@ impl<'ast> State<'_, 'ast> {
                 self.hardbreak(); // trailing and isolated comments already hardbreak
             }
 
+            // The line breaks of a comment must not break the value before it.
+            if cmnt_before_next.is_some_and(|(_, cmnt_style)| cmnt_style.is_mixed())
+                && self.peek_comment().is_some_and(|cmnt| cmnt.lines.len() > 1)
+            {
+                self.neverbreak();
+            }
+
             // Print trailing comments.
             let comment_config = CommentConfig::skip_ws().mixed_no_break().mixed_prev_space();
             let with_trailing = self.print_comments(next_pos, comment_config).is_some();
