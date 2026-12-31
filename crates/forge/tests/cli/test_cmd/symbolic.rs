@@ -16162,6 +16162,75 @@ contract SymbolicNarrowProducts {
     assert_confirmed_counterexample(&output, "checkBitsFails(uint256,uint32)", false);
 }
 
+// A `bytes32` argument is one word for the solver, like a `uint256`, so both versions of a role
+// registry need the same queries. A counterexample shows the bytes left-aligned.
+#[forgetest_init]
+fn symbolic_fixed_bytes_arguments_are_words(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFixedBytesArguments.t.sol",
+        r#"
+contract SymbolicFixedBytesArguments {
+    mapping(bytes32 => mapping(address => bool)) hasRole;
+    mapping(uint256 => mapping(address => bool)) hasRoleId;
+
+    function checkRoles(bytes32 a, bytes32 b, address user) public {
+        require(a != b);
+        hasRole[a][user] = true;
+        hasRole[b][user] = false;
+        assert(hasRole[a][user] && !hasRole[b][user]);
+    }
+
+    function checkRoleIds(uint256 a, uint256 b, address user) public {
+        require(a != b);
+        hasRoleId[a][user] = true;
+        hasRoleId[b][user] = false;
+        assert(hasRoleId[a][user] && !hasRoleId[b][user]);
+    }
+
+    function checkSelector(bytes4 selector, bytes32 word) public pure {
+        assert(selector != 0x12345678 || word[31] != 0x07 || bytes31(word) != bytes31(uint248(9)));
+    }
+
+    function checkProduct(bytes32 word) public pure {
+        unchecked {
+            assert((uint256(word) >> 128) * uint128(uint256(word)) != 0x1fffffffffffffffb);
+        }
+    }
+
+    function checkPackedFee(bytes32 fees, uint128 amount, uint256 flags) public pure {
+        if (uint256(fees) & flags == 0) return;
+        uint256 total = (uint256(fees) >> 128) * amount;
+        assert(amount == 0 || total / amount == uint256(fees) >> 128);
+    }
+}
+"#,
+    );
+
+    let output =
+        forge_stdout(&mut cmd, symbolic_contract_json("SymbolicFixedBytesArguments"), false);
+    assert_pass_without_smt(&output, "checkPackedFee(bytes32,uint128,uint256)", false);
+    let roles = json_test_result(&output, "checkRoles(bytes32,bytes32,address)");
+    let role_ids = json_test_result(&output, "checkRoleIds(uint256,uint256,address)");
+    for result in [&roles, &role_ids] {
+        assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    }
+    for key in ["solver_queries", "smt_queries", "sat_queries"] {
+        assert_eq!(
+            roles["symbolic"]["solver"]["stats"][key], role_ids["symbolic"]["solver"]["stats"][key],
+            "{key}: {roles} {role_ids}"
+        );
+    }
+    let result = json_test_result(&output, "checkSelector(bytes4,bytes32)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    assert_eq!(
+        read_artifact(&result["symbolic"])["calls"][0]["args"],
+        "0x12345678, 0x0000000000000000000000000000000000000000000000000000000000000907"
+    );
+    let result = json_test_result(&output, "checkProduct(bytes32)");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 // Each config word packs a pinned address beside a field the quote reads. A local witness for a
 // checked product's branch must keep the pinned address while it varies the rest of the word, or
 // the branch goes to a solver that times out on 256-bit products. A zero
