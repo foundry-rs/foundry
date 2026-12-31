@@ -1546,6 +1546,16 @@ impl SymExpr {
             // `a & MAX => a`.
             return expr;
         }
+        if let Some(value) = expr.known_masked(mask) {
+            // `a & mask => c` when every byte that `mask` keeps is known, as for a field of a
+            // packed slot that a later write cleared.
+            return Self::constant(cx, value);
+        }
+        if !matches!(expr.kind(), SymExprKind::Ite(..)) && expr.keeps_masked(mask) {
+            // `a & mask => a` when every bit that `mask` clears is already zero. A mask around a
+            // choice stays, as it saves the solver from proving those bits for each arm.
+            return expr;
+        }
 
         match expr.kind() {
             // `const & mask => const`.
@@ -1583,18 +1593,22 @@ impl SymExpr {
                     && let Some(shift) =
                         shift.as_const().and_then(|shift| usize::try_from(shift).ok())
                     && shift < 256
-                    && let Some(bits) = Self::and_const_probing(
+                    && let field = Self::and_const_probing(
                         cx,
                         value.clone(),
                         mask << shift,
                         false,
                         masked_ors,
                     )
-                    .as_const() =>
+                    && (field.as_const().is_some()
+                        || matches!(value.kind(), SymExprKind::BinOp(SymBinOp::Or, ..))
+                            && !matches!(field.kind(), SymExprKind::BinOp(SymBinOp::Or, ..))) =>
             {
-                // `(a >> n) & mask => c >> n` when `a & (mask << n)` is the constant `c`, as when
-                // reading the length of a short `bytes` that shares its slot with symbolic data.
-                Self::constant(cx, bits >> shift)
+                // `(a >> n) & mask => (a & (mask << n)) >> n` when that leaves a constant, as when
+                // reading the length of a short `bytes` that shares its slot with symbolic data, or
+                // a single term of the OR `a`, as when reading a field of a packed slot.
+                let shift = Self::constant(cx, U256::from(shift));
+                Self::binop(cx, SymBinOp::Shr, field, shift)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
                 let inner = right.as_const();
@@ -2078,6 +2092,31 @@ impl SymExpr {
         Some(U256::from_be_bytes(word))
     }
 
+    /// Returns `self & mask` when it is the same under every assignment.
+    fn known_masked(&self, mask: U256) -> Option<U256> {
+        let mut masked = mask.to_be_bytes::<32>();
+        for (byte, known) in masked.iter_mut().zip(self.known_bytes()) {
+            if *byte != 0 {
+                *byte &= known?;
+            }
+        }
+        Some(U256::from_be_bytes(masked))
+    }
+
+    /// Returns whether every bit that `mask` clears is zero in this word under every assignment.
+    fn keeps_masked(&self, mask: U256) -> bool {
+        mask.to_be_bytes::<32>()
+            .into_iter()
+            .zip(self.known_bytes())
+            .all(|(mask, known)| mask == u8::MAX || known.is_some_and(|byte| byte & !mask == 0))
+    }
+
+    /// Returns an upper bound of this word from its known bytes. It is at most each mask that
+    /// [`Self::keeps_masked`] makes redundant, whose bound the word would otherwise lose.
+    pub(crate) fn known_max(&self) -> U256 {
+        U256::from_be_bytes(self.known_bytes().map(|byte| byte.unwrap_or(u8::MAX)))
+    }
+
     /// Returns the bytes of this word that are the same under every assignment. Each node
     /// computes them once, so walks over shared subexpressions do not repeat.
     fn known_bytes(&self) -> [Option<u8>; 32] {
@@ -2271,12 +2310,10 @@ impl SymExpr {
 
             let bits = match expr.kind() {
                 SymExprKind::Const(value) => value.bit_len().max(1),
-                SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                    if let Some(mask) = right.as_const() {
-                        bit_widths[left].min(mask.bit_len())
-                    } else {
-                        256
-                    }
+                SymExprKind::BinOp(SymBinOp::And, left, right)
+                    if let Some(mask) = right.as_const() =>
+                {
+                    bit_widths[left].min(mask.bit_len())
                 }
                 SymExprKind::BinOp(SymBinOp::Add, left, right) => {
                     bit_widths[left].max(bit_widths[right]).saturating_add(1).min(256)
@@ -2316,7 +2353,7 @@ impl SymExpr {
                     bit_widths[modulus]
                 }
                 SymExprKind::Ite(_, left, right) => bit_widths[left].max(bit_widths[right]),
-                _ => 256,
+                _ => expr.known_max().bit_len().max(1),
             };
             let _ = expr.kind.memo().unsigned_bits.set(bits as u16);
             bit_widths.insert(expr, bits);

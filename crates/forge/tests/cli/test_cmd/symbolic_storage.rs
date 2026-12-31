@@ -282,6 +282,60 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     assert_absent(&stdout);
 }
 
+// Each write to a packed member replaces its old value, so a slot that a loop updates holds one
+// value per member. Keeping the overwritten values made every overflow check of the loop a solver
+// query that repeats all the updates before it.
+#[forgetest_init]
+fn symbolic_packed_updates_replace_old_values(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPackedUpdates.t.sol",
+        r#"
+contract SymbolicPackedUpdates {
+    struct Pool {
+        uint112 reserve0;
+        uint112 reserve1;
+        uint32 updated;
+    }
+
+    Pool pool;
+
+    function deposit(uint96 amount0, uint96 amount1, uint256 rounds) internal {
+        for (uint256 i; i < rounds; ++i) {
+            pool.reserve0 += amount0;
+            pool.reserve1 += amount1;
+            pool.updated = uint32(i);
+        }
+    }
+
+    function checkReserves(uint96 amount0, uint96 amount1) public {
+        deposit(amount0, amount1, 8);
+        assert(pool.reserve0 == uint256(amount0) * 8 && pool.updated == 7);
+    }
+
+    function checkReservesDiffer(uint96 amount0, uint96 amount1) public {
+        deposit(amount0, amount1, 2);
+        assert(pool.reserve0 != pool.reserve1 || amount0 == 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(symbolic_contract_json("SymbolicPackedUpdates"))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkReserves(uint96,uint96)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    // Only the assertion about the sum may need the solver.
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries <= 1, "{result}");
+    let result = json_test_result(&output, "checkReservesDiffer(uint96,uint96)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 // Packed members and `transferFrom` paths round trip through storage, and an uninitialized generic
 // or arbitrary storage read is arbitrary. A short `bytes` keeps its length beside its data, so
 // reading it back from storage must fold the length out of a slot whose other bytes are symbolic.

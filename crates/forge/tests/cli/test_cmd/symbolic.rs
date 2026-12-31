@@ -16097,8 +16097,9 @@ contract SymbolicCoupledGroups {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
-// The bits of a word bound its value after a shift to the right, also without a mask, so a product
-// of such values does not overflow. The solver did not decide these divisions in time.
+// The bits of a word bound its value after a shift to the right, also without a mask or after one
+// that changes nothing, so a product of such values does not overflow. The solver did not decide
+// these divisions in time.
 #[forgetest_init]
 fn symbolic_shifted_words_are_bounded_without_smt(prj: _, cmd: _) {
     prj.add_test(
@@ -16119,12 +16120,31 @@ contract SymbolicShiftedProducts {
             assert(factor == 0 || product / factor == word >> 127);
         }
     }
+
+    function checkCommonBits(uint256 word, uint256 other, uint128 factor, uint256 flags)
+        public
+        pure
+    {
+        if (word & flags == 0) return;
+        uint256 common = uint128(word >> 128) & uint128(other >> 128);
+        uint256 product = common * factor;
+        assert(factor == 0 || product / factor == common);
+    }
+
+    function checkSibling(uint256 word, uint128 factor, uint256 flags) public pure {
+        if (word & flags == 0) return;
+        uint256 sibling = uint128(word >> 128) ^ 1;
+        uint256 product = sibling * factor;
+        assert(factor == 0 || product / factor == sibling);
+    }
 }
 "#,
     );
 
     let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicShiftedProducts"), false);
     assert_pass_without_smt(&output, "checkUpperHalf(uint256,uint128,uint256)", false);
+    assert_pass_without_smt(&output, "checkCommonBits(uint256,uint256,uint128,uint256)", false);
+    assert_pass_without_smt(&output, "checkSibling(uint256,uint128,uint256)", false);
     assert_confirmed_counterexample(&output, "checkUpperHalfFails(uint256,uint128,uint256)", false);
 }
 

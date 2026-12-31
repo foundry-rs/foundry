@@ -2264,7 +2264,12 @@ impl ConstraintContext {
             return interval;
         }
 
-        let interval = self.structural_interval(expr, walk).or_else(explicit_bounds);
+        let known_bytes = || {
+            let max = expr.known_max();
+            (max != U256::MAX).then_some(WordInterval { min: U256::ZERO, max })
+        };
+        let interval =
+            self.structural_interval(expr, walk).or_else(known_bytes).or_else(explicit_bounds);
         let interval = interval.and_then(|interval| interval.with_bounds(lower, upper));
         walk.insert(expr.clone(), interval);
         interval
@@ -3668,17 +3673,8 @@ impl ConstraintContext {
 
         let bits = match expr.kind() {
             SymExprKind::Const(value) => value.bit_len().max(1),
-            SymExprKind::Var(_)
-            | SymExprKind::GasLeft(_)
-            | SymExprKind::Keccak { .. }
-            | SymExprKind::Hash { .. }
-            | SymExprKind::Not(_) => 256,
-            SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                if let Some(mask) = right.as_const() {
-                    self.unsigned_bits_cached(left, bit_widths, remaining)?.min(mask.bit_len())
-                } else {
-                    256
-                }
+            SymExprKind::BinOp(SymBinOp::And, left, right) if let Some(mask) = right.as_const() => {
+                self.unsigned_bits_cached(left, bit_widths, remaining)?.min(mask.bit_len())
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => self
                 .unsigned_bits_cached(left, bit_widths, remaining)?
@@ -3725,7 +3721,7 @@ impl ConstraintContext {
             SymExprKind::Ite(_, left, right) => self
                 .unsigned_bits_cached(left, bit_widths, remaining)?
                 .max(self.unsigned_bits_cached(right, bit_widths, remaining)?),
-            _ => 256,
+            _ => expr.known_max().bit_len().max(1),
         };
 
         let bits = self
