@@ -12630,6 +12630,87 @@ contract SymbolicNegationGuard {
     }
 }
 
+// solc guards a checked signed product with a constant by dividing it again, which holds exactly in
+// the range of the variable where the product does not overflow. The functions compare each bound
+// of that range with whether the call reverts.
+#[forgetest_init]
+fn symbolic_bounds_checked_signed_products(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSignedProducts.t.sol",
+        r#"
+contract SymbolicSignedProducts {
+    int256 constant MIN = type(int256).min;
+    int256 constant MAX = type(int256).max;
+
+    function timesMinusOne(int256 x) external pure returns (int256) { return x * -1; }
+    function timesMinusThree(int256 x) external pure returns (int256) { return x * -3; }
+    function minusThreeTimes(int256 x) external pure returns (int256) { return -3 * x; }
+    function timesFour(int256 x) external pure returns (int256) { return x * 4; }
+    function sevenTimes(int256 x) external pure returns (int256) { return 7 * x; }
+
+    function checkTimesMinusOne(int256 x) public view {
+        try this.timesMinusOne(x) { assert(x != MIN); } catch { assert(x == MIN); }
+    }
+
+    function checkTimesMinusThree(int256 x) public view {
+        bool fits = x >= MAX / -3 && x <= MIN / -3;
+        try this.timesMinusThree(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    function checkMinusThreeTimes(int256 x) public view {
+        bool fits = x >= MAX / -3 && x <= MIN / -3;
+        try this.minusThreeTimes(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    function checkTimesFour(int256 x) public view {
+        bool fits = x >= MIN / 4 && x <= MAX / 4;
+        try this.timesFour(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    function checkSevenTimes(int256 x) public view {
+        bool fits = x >= MIN / 7 && x <= MAX / 7;
+        try this.sevenTimes(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    // `x == MIN / 7 - 1`.
+    function checkSevenTimesFitsBelow(int256 x) public view {
+        require(x < 0 && x >= MIN / 7 - 1);
+        try this.sevenTimes(x) {} catch { assert(false); }
+    }
+
+    // `x == MIN / -3 + 1`.
+    function checkTimesMinusThreeFitsAbove(int256 x) public view {
+        require(x > 0 && x <= MIN / -3 + 1);
+        try this.timesMinusThree(x) {} catch { assert(false); }
+    }
+}
+"#,
+    );
+    // Without the optimizer, some guards still name the zero factor, which takes a short query.
+    for (optimized, queries) in [(false, 1), (true, 0)] {
+        let output = failing_contract_output(&prj, &mut cmd, "SymbolicSignedProducts", optimized);
+        for signature in [
+            "checkTimesMinusOne(int256)",
+            "checkTimesMinusThree(int256)",
+            "checkMinusThreeTimes(int256)",
+            "checkTimesFour(int256)",
+            "checkSevenTimes(int256)",
+        ] {
+            assert_pass(&output, signature, optimized);
+            let result = json_test_result(&output, signature);
+            assert!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64() <= Some(queries),
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in
+            ["checkSevenTimesFitsBelow(int256)", "checkTimesMinusThreeFitsAbove(int256)"]
+        {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
 // Morpho's AdaptiveCurveIrm scales its utilization error by a constant, `ADJUSTMENT_SPEED *
 // err`, so solc's checked signed product guard `sdiv(c * err, c) == err` has no `c == 0` case.
 // The error's signed range keeps the product from overflowing, so the speed stays within the

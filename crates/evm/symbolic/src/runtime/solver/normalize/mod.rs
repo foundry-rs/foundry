@@ -683,6 +683,9 @@ fn normalize_cmp_for_solver(
                 return SymBoolExpr::and(cx, vec![nonzero, fits]);
             }
         }
+        if let Some(normalized) = normalize_signed_quotient_eq(cx, &left, &right) {
+            return normalized;
+        }
         for (difference, zero) in [(&left, &right), (&right, &left)] {
             if zero.as_const() == Some(U256::ZERO)
                 && let SymExprKind::BinOp(SymBinOp::Sub | SymBinOp::Xor, left, right) =
@@ -731,6 +734,72 @@ fn normalize_cmp_for_solver(
         SymCmpOp::Eq | SymCmpOp::Ult | SymCmpOp::Ule | SymCmpOp::Slt => {
             SymBoolExpr::cmp(cx, op, left, right)
         }
+    }
+}
+
+/// Rewrites solc's guard of a checked signed product with a constant, `sdiv(x * c, c) == x` or
+/// `x != 0 && sdiv(x * c, x) == c`, into the range of `x` in which the product does not overflow.
+///
+/// If the quotient gives the other factor back, the exact product is no further from zero than the
+/// word that was divided, so it did not wrap. Only `int256.min / -1` breaks this, as it wraps too.
+fn normalize_signed_quotient_eq(
+    cx: &mut SymCx,
+    left: &SymExpr,
+    right: &SymExpr,
+) -> Option<SymBoolExpr> {
+    [(left, right), (right, left)].into_iter().find_map(|(quotient, expected)| {
+        let (guarded, zero_condition) = match quotient.kind() {
+            SymExprKind::Ite(condition, zero, guarded) if zero.as_const() == Some(U256::ZERO) => {
+                (guarded, Some(condition))
+            }
+            _ => (quotient, None),
+        };
+        let SymExprKind::BinOp(SymBinOp::SDiv, product, divisor) = guarded.kind() else {
+            return None;
+        };
+        let (value, factor, wrapping) = match divisor.as_const() {
+            Some(factor) => (expected, factor, I256::MINUS_ONE),
+            None => (divisor, expected.as_const()?, I256::MIN),
+        };
+        let signed_factor = I256::from_raw(factor);
+        if signed_factor.is_zero()
+            || signed_factor == wrapping
+            || !is_constant_multiple(product, value, factor)
+            || zero_condition
+                .is_some_and(|condition| condition.zero_check_operand() != Some(divisor))
+        {
+            return None;
+        }
+        // Only the minimum has no negation, so the range for -1 ends at the maximum.
+        let [a, b] = [I256::MIN, I256::MAX]
+            .map(|limit| limit.checked_div(signed_factor).unwrap_or(I256::MAX));
+        let (min, max) = (a.min(b).into_raw(), a.max(b).into_raw());
+        let mut out_of_range = vec![SymBoolExpr::cmp_word_const(cx, SymCmpOp::Slt, value, min)];
+        if max != SIGNED_MAX {
+            let max = SymExpr::constant(cx, max);
+            out_of_range.push(SymBoolExpr::cmp(cx, SymCmpOp::Slt, max, value.clone()));
+        }
+        if divisor.as_const().is_none() {
+            out_of_range.push(SymBoolExpr::eq_word_const(cx, value, U256::ZERO));
+        }
+        Some(SymBoolExpr::or(cx, out_of_range).not(cx))
+    })
+}
+
+/// Returns whether `product` is `value * factor`, which construction writes as a shift if `factor`
+/// is a power of two.
+fn is_constant_multiple(product: &SymExpr, value: &SymExpr, factor: U256) -> bool {
+    match product.kind() {
+        SymExprKind::BinOp(SymBinOp::Mul, ..) => product
+            .other_operand(SymBinOp::Mul, value)
+            .is_some_and(|other| other.as_const() == Some(factor)),
+        SymExprKind::BinOp(SymBinOp::Shl, left, shift) => {
+            left == value
+                && shift.as_const().is_some_and(|shift| {
+                    shift < U256::from(256) && U256::ONE << shift.to::<usize>() == factor
+                })
+        }
+        _ => false,
     }
 }
 
