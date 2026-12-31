@@ -1651,6 +1651,225 @@ contract SymbolicLoopBound is Test {
         if (x == 0) return;
         while (true) {}
     }
+
+    // The arms of the branch on `x` are merged, and each path that ends the loop can take both.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundCountsMergedArms(uint256 n, uint256 x, uint256 y) public pure {
+        uint256 value = y;
+        for (uint256 i; i < n; ++i) {
+            if (x > y) value = x;
+        }
+        assert(value >= y);
+    }
+
+    // The arms of the branch on `x` are merged, but no path ran the loop with `i == 5`.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsMergedBranch(uint256 n, uint256 x, uint256 y) public pure {
+        uint256 value = y;
+        for (uint256 i; i < n; ++i) {
+            if (x > i) value = i == 5 ? x : y;
+        }
+        assert(value == y);
+    }
+
+    // The arms of the branch on `x` are merged, but only the fifth iteration can assign `value`.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsMergedArm(uint256 n, uint128 x, uint128 y) public pure {
+        vm.assume(uint256(x) + y <= 100);
+        uint256 value;
+        for (uint256 i; i < n; ++i) {
+            unchecked {
+                if (x > 130 - 10 * i) value = uint256(y) + 1;
+            }
+        }
+        assert(value == 0);
+    }
+
+    // The arms of the branch on `n` are merged before the end of the loop decides it.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsArmOfLongerLoop(uint256 n, uint256 x) public pure {
+        uint256 value;
+        for (uint256 i; i < n; ++i) {
+            if (n > 3) value = x;
+        }
+        assert(value == 0);
+    }
+
+    // The arms of the branch on `n` are merged with the one on `i` in the first of them, which only
+    // a longer loop takes.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsBranchInMergedArm(uint256 n, uint256 x) public pure {
+        uint256 value;
+        for (uint256 i; i < n; ++i) {
+            if (i == 0 || n > 5) value = i == 0 ? 0 : x;
+        }
+        assert(value == 0);
+    }
+
+    // A path that skips the first arm of the branch on `n` only sees where the one on `i` goes.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsBranchInOtherArm(uint256 n, uint256 x, uint256 y) public pure {
+        uint256[2] memory values;
+        for (uint256 i; i < n; ++i) {
+            if ((y >> i) & 1 != 0) values[1] = i;
+            if (i == 0 || n > 5) {
+                if (i > 0) values[0] = x;
+            }
+        }
+        assert(values[0] == 0);
+    }
+
+    function rate(uint256 period) internal pure returns (uint256) {
+        if (period > 5) return 100;
+        return 1;
+    }
+
+    // Only the call behind the loop returns 100, which says nothing about the one in the loop.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsBranchOfSharedFunction(uint256 n) public pure {
+        uint256 sum;
+        for (uint256 i; i < n; ++i) sum += rate(i);
+        assert(rate(n | 1 << 200) == 100);
+        assert(sum <= 50);
+    }
+
+    function rateAt(uint256 period, uint256 depth) internal pure returns (uint256) {
+        if (depth > 0) return rateAt(period, depth - 1);
+        if (period > 5) return 100;
+        return 1;
+    }
+
+    // The same for a recursion, of which the calls in the loop and behind it have other depths.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsBranchOfSharedRecursion(uint256 n) public pure {
+        uint256 sum;
+        for (uint256 i; i < n; ++i) sum += rateAt(i, 2);
+        assert(rateAt(n | 1 << 200, 1) == 100);
+        assert(sum <= 50);
+    }
+
+    uint256 fees;
+
+    function charge(uint256 depth, uint256 periods, uint256 period, uint256 grace) internal {
+        if (depth == 0) return;
+        if (period >= grace) fees |= grace;
+        uint256 next = depth - 1;
+        uint256 i;
+        do {
+            charge(next, 1, i, 4);
+            charge(next, 1, i, 1);
+            ++i;
+        } while (i < periods);
+    }
+
+    // Only the second call in the loop takes the first arm, and the recursion began before the
+    // loop, so its calls there are two places.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsBranchOfStartedRecursion(uint256 periods) public {
+        charge(2, periods, 0, 1);
+        assert(fees < 4);
+    }
+
+    // Only the dropped path takes the first arm of the branch on `i`, in its last iteration.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsArmOfDroppedPath(uint256 n) public pure {
+        uint256 sum;
+        for (uint256 i; i < n; ++i) {
+            if (i >= 2) sum += 1;
+            else sum += 2;
+        }
+        assert(n > 10 || sum == 2 * n);
+    }
+
+    function pay(uint256 members, bool hasParent) internal pure returns (uint256 sum) {
+        for (uint256 i; i < members; ++i) {
+            if (i >= 2) sum += 2;
+            else sum += 1;
+        }
+        if (hasParent) sum += pay(5, false);
+    }
+
+    // Each path takes both arms in the inner call, which says nothing about the loop of the outer
+    // one.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsArmOfInnerCall(uint256 members) public pure {
+        assert(members > 10 || pay(members, true) == members + 8);
+    }
+
+    function search(uint256 x, uint256 low, uint256 high) internal pure returns (uint256) {
+        if (low >= high) return low;
+        uint256 middle = (low + high) / 2;
+        if (middle < x) return search(x, middle + 1, high);
+        return search(x, low, middle);
+    }
+
+    // The paths reach the same branches through different ones of the two recursive calls.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundComparesBranchesOfRecursion(uint256 x) public pure {
+        assert(search(x, 0, 4) <= 4);
+    }
+
+    function leaves(uint256 depth) internal pure returns (uint256 sum) {
+        if (depth == 0) return 1;
+        if (depth % 2 == 1) sum = leaves(0);
+        sum += leaves(depth - 1);
+    }
+
+    // The first of the two recursive calls never takes the second arm of the first branch, and
+    // returned before the bound drops a path in the other one.
+    /// forge-config: default.symbolic.loop = 3
+    function checkLoopBoundComparesReturnedCallsOfRecursion(uint256 depth) public pure {
+        assert(leaves(depth) != 0);
+    }
+
+    function bits(uint256 x, uint256 depth) internal pure returns (uint256 count) {
+        if (x == 0) return 0;
+        if (depth == 0) return 1;
+        uint256 half = 1 << (depth - 1);
+        count = bits(x % (1 << half), depth - 1);
+        count += bits(x >> half, depth - 1);
+    }
+
+    // Some branches of the lower half take one of their arms only in the upper half.
+    /// forge-config: default.symbolic.loop = 3
+    function checkLoopBoundComparesHalvesOfRecursion(uint8 x) public pure {
+        assert(bits(x, 3) <= 8);
+    }
+
+    // Only an inner call takes the arm that ends the recursion, which some dropped paths never
+    // started.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundComparesRecursionInLoop(uint256 n, uint256 mask) public pure {
+        uint256 value;
+        for (uint256 i; i < n; ++i) {
+            if ((mask >> i) & 1 == 1) value = down(3);
+        }
+        assert(value == 0 || value == 3);
+    }
+
+    function fee(uint256 i) internal pure returns (uint256) {
+        if (i == 0) return 3;
+        return 1;
+    }
+
+    // In some of the iterations, the index is the offset of a jump destination, as a return
+    // address is.
+    /// forge-config: default.symbolic.loop = 16
+    function checkLoopBoundIgnoresOtherStackWords(uint256 n) public pure {
+        uint256 sum;
+        for (uint256 i; i < n; ++i) sum += fee(i);
+        assert(n > 40 || sum == (n == 0 ? 0 : n + 2));
+    }
+
+    // Only a path that skips the loop takes the first arm of the branch behind it.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundCountsSkippedLoop(uint256 n, uint8 x) public pure {
+        uint256 sum;
+        uint256 i;
+        for (; i < n; ++i) sum += x;
+        uint256 average = i == 0 ? 0 : sum / i;
+        assert(average <= 255);
+    }
 }
 "#,
     );
@@ -1659,24 +1878,86 @@ contract SymbolicLoopBound is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 14 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 31 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
+[PASS] checkLoopBoundComparesBranchesOfRecursion(uint256) ([METRICS])
+[PASS] checkLoopBoundComparesHalvesOfRecursion(uint8) ([METRICS])
+[PASS] checkLoopBoundComparesRecursionInLoop(uint256,uint256) ([METRICS])
+[PASS] checkLoopBoundComparesReturnedCallsOfRecursion(uint256) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
+[PASS] checkLoopBoundCountsMergedArms(uint256,uint256,uint256) ([METRICS])
+[PASS] checkLoopBoundCountsSkippedLoop(uint256,uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallsInNestedConditions(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresEarlierBranch(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInfeasibleExit(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
 [PASS] checkLoopBoundIgnoresLaterConstantLoop(uint8) ([METRICS])
+[PASS] checkLoopBoundIgnoresOtherStackWords(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (500)] checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256) ([METRICS])
 [PASS] checkLoopBoundLeavesTimeToOtherPaths(bool,uint8,uint8) ([METRICS])
 [PASS] checkLoopBoundLimitsRecursion(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsArmOfDroppedPath(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsArmOfInnerCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsArmOfLongerLoop(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsBranchInMergedArm(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsBranchInOtherArm(uint256,uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsBranchOfSharedFunction(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsBranchOfSharedRecursion(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsBranchOfStartedRecursion(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsCodeBehindSearch(uint256[4]) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsMergedArm(uint256,uint128,uint128) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsMergedBranch(uint256,uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 9 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 12 passed; 19 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// With via-IR, the return address of the second call is on the stack in the first one too. The two
+// are still other code of a loop.
+#[forgetest_init]
+fn symbolic_loop_bound_compares_consecutive_calls(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLoopBoundConsecutive.t.sol",
+        r#"
+contract SymbolicLoopBoundConsecutive {
+    uint256 fees;
+
+    function charge(uint256 depth, uint256 periods, uint256 grace) internal {
+        if (depth == 0) return;
+        for (uint256 i; i < periods; ++i) {
+            if (i >= grace) fees |= grace;
+        }
+        charge(depth - 1, periods, grace);
+    }
+
+    // Within the bound, only the second call takes the first arm of the branch on `i`.
+    /// forge-config: default.symbolic.loop = 2
+    function checkConsecutiveCalls(uint256 periods) public {
+        charge(1, periods, 2);
+        charge(1, periods, 1);
+        assert(fees < 2);
+    }
+}
+"#,
+    );
+
+    for via_ir in [false, true] {
+        prj.update_config(|config| config.via_ir = via_ir);
+        assert_symbolic(
+            cmd.forge_fuse().args(symbolic_contract("SymbolicLoopBoundConsecutive")),
+        )
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicLoopBoundConsecutive.t.sol:SymbolicLoopBoundConsecutive
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkConsecutiveCalls(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
 }
 
 // The default `max_depth` leaves room for loops with a few hundred rounds, which cost little when

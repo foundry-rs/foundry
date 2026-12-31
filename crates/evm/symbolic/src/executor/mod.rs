@@ -618,11 +618,11 @@ impl SymbolicExecutor {
                                 self.successful_call_status(executor, sequence, &mut state)?
                             }
                             StepOutcome::Revert => {
-                                state.loops.leave(false);
+                                state.leave_loops(false);
                                 Self::failed_call_status(sequence, &state, CallStatus::Revert)
                             }
                             StepOutcome::ExceptionalHalt => {
-                                state.loops.leave(false);
+                                state.leave_loops(false);
                                 // An exceptional halt returns no output.
                                 state.return_data = SymReturnData::empty(&mut self.cx);
                                 self.halted_call_status(executor, sequence, &mut state, op)?
@@ -669,7 +669,7 @@ impl SymbolicExecutor {
         sequence: bool,
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
-        state.loops.leave(true);
+        state.leave_loops(true);
         if self.equivalence.is_some()
             || !sequence
             // Forge decodes any normal return from `failed()`, even after a caught assertion.

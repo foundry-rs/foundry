@@ -1075,17 +1075,63 @@ impl PathState {
     /// bounded.
     pub(crate) fn loop_key(&self, code: &SymCode) -> Vec<usize> {
         let mut key = vec![self.pc];
-        for pc in self
-            .stack
-            .iter()
-            .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
-            .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
-        {
+        for (_, pc) in self.stack_labels(code) {
             if !key[1..].contains(&pc) {
                 key.push(pc);
             }
         }
         key
+    }
+
+    /// Returns the arm of the `JUMPI` that the path just ran.
+    pub(crate) fn branch_arm(&self, code: &SymCode, jumped: bool) -> BranchArm {
+        BranchArm { pc: self.pc, jumped, labels: self.stack_labels(code).collect() }
+    }
+
+    /// Returns the return addresses on the stack, the outermost first, each with its distance from
+    /// the top. Data that equals the offset of a `JUMPDEST` is among them.
+    fn stack_labels(&self, code: &SymCode) -> impl Iterator<Item = (usize, usize)> {
+        let top = self.stack.len().saturating_sub(1);
+        self.stack
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, word)| {
+                let pc = word.as_const().and_then(|word| usize::try_from(word).ok())?;
+                Some((top - index, pc))
+            })
+            .filter(|(_, pc)| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
+    }
+
+    /// Records for the paths that parted from this one in its call what it ran since and, if it
+    /// `completed` the call, that it did. A loop that it ran past `symbolic.loop` shows nothing
+    /// about the paths that parted from it in that loop.
+    pub(crate) fn leave_loops(&self, completed: bool) {
+        let loops = &self.loops;
+        let past_bound = loops
+            .jumps
+            .values()
+            .map(|jumps| jumps.first_forks.end..jumps.forks_past_bound)
+            .filter(|forks| !forks.is_empty())
+            .collect::<Vec<_>>();
+        let recursions = loops.recursions();
+        let merged = (!loops.forks.is_empty() && !loops.merged_arms.is_empty()).then(|| {
+            Arc::new(MergedPath {
+                merged_arms: loops.merged_arms.clone(),
+                constraints: self.constraints.clone(),
+                replayable_storage: self.world.replay_storage_symbols(),
+                witness: self.witness.clone(),
+            })
+        });
+        for (index, fork) in loops.forks.iter().enumerate() {
+            if past_bound.iter().any(|forks| forks.contains(&index)) {
+                continue;
+            }
+            let mut fork = fork.lock().unwrap();
+            fork.completed |= completed;
+            fork.arms.extend(&loops.arms);
+            fork.recursions.extend(recursions.iter().cloned());
+            fork.merged.extend(merged.clone());
+        }
     }
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
@@ -4185,45 +4231,137 @@ pub(crate) struct PathLoops {
     /// loops and the number of `forks` before it, per [`PathState::loop_key`] and in the order it
     /// passed them.
     pub(crate) passed: IndexMap<Vec<usize>, (usize, usize)>,
-    /// The last step at which the path took each arm of a `JUMPI`, by its program counter and
-    /// whether it jumped, and the program counter of the arm. The step is zero for an arm that
-    /// the path did not take.
-    pub(crate) arms: HashMap<(usize, bool), (usize, usize)>,
+    /// The arms that the path took.
+    pub(crate) arms: BranchArms,
+    /// The arms of the branches that the path merged.
+    pub(crate) merged_arms: Vec<Arc<MergedArm>>,
+    /// The arms that the path only ran to see whether those of a branch meet again, such as the
+    /// ones behind a loop in which it stays.
+    pub(crate) tried_arms: BranchArms,
 }
 
 impl PathLoops {
-    /// Records that the `JUMPI` at `pc` took one of its arms, which start at `dest` and after it.
-    pub(crate) fn take_arm(&mut self, step: usize, pc: usize, dest: usize, jumped: bool) {
-        for (arm, start) in [(true, dest), (false, pc + 1)] {
-            let (last, _) = self.arms.entry((pc, arm)).or_insert((0, start));
-            if arm == jumped {
-                *last = step;
-            }
+    /// Returns the recursions that the path ran.
+    pub(crate) fn recursions(&self) -> Vec<Arc<Recursion>> {
+        self.jumps
+            .values()
+            .filter_map(|jumps| {
+                let (outermost, first_step) = jumps.recursion.clone()?;
+                // The key of a call can also start with that of another outermost call, as via-IR
+                // pushes the return address of a later call before it makes an earlier one.
+                let calls = self.jumps.iter().filter(|(_, jumps)| {
+                    jumps.recursion.as_ref().is_some_and(|(other, _)| *other == outermost)
+                });
+                let addresses = calls.flat_map(|(call, _)| &call[1..]).copied().collect();
+                Some(Arc::new(Recursion { first_step, outermost, addresses }))
+            })
+            .collect()
+    }
+}
+
+/// An arm of a `JUMPI`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BranchArm {
+    /// The program counter after the `JUMPI`.
+    pc: usize,
+    jumped: bool,
+    /// The [`PathState::stack_labels`] after the `JUMPI`.
+    labels: Vec<(usize, usize)>,
+}
+
+impl BranchArm {
+    fn other(&self) -> Self {
+        Self { jumped: !self.jumped, ..self.clone() }
+    }
+
+    /// Returns whether both arms of `JUMPI`s with the same program counter and direction belong to
+    /// the same code, as other calls of an internal function are other code of a loop.
+    ///
+    /// The code at a program counter finds its return address at one distance from the top of the
+    /// stack, and the code at this address the next one. So while the addresses are the same, both
+    /// stacks have one at the same distances, and where only one of them has a label, it is data.
+    /// In one of the `recursions`, the first address that differs is that of its function if this
+    /// arm has one of the recursion there, and each call in the outermost one is the same code. So
+    /// every other address of this arm is on the other stack too. The calls that only repeat the
+    /// same addresses are also one loop for [`PathState::loop_key`].
+    fn is_same_code(&self, other: &Self, recursions: &HashSet<Arc<Recursion>>) -> bool {
+        let differing = self.labels.iter().rev().find_map(|&(distance, label)| {
+            let index = other.labels.binary_search_by(|(other, _)| distance.cmp(other)).ok()?;
+            (other.labels[index].1 != label).then_some(label)
+        });
+        let Some(label) = differing else { return true };
+        let (addresses, others) = (self.addresses(), other.addresses());
+        addresses.iter().eq(&others)
+            || recursions.iter().any(|recursion| {
+                let outer = &recursion.outermost[1..];
+                recursion.addresses.contains(&label)
+                    && others.iter().take(outer.len()).eq(outer)
+                    && addresses.iter().all(|address| {
+                        recursion.addresses.contains(address) || others.contains(address)
+                    })
+            })
+    }
+
+    /// Returns the return addresses on the stack, each once.
+    fn addresses(&self) -> IndexSet<usize> {
+        self.labels.iter().map(|&(_, label)| label).collect()
+    }
+}
+
+/// The last step at which a path took each arm of a `JUMPI`, and the program counter of the arm.
+/// The step is zero for an arm that it did not take.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BranchArms(BTreeMap<BranchArm, (usize, usize)>);
+
+impl BranchArms {
+    /// Records that the path took `arm` of a `JUMPI` with the destination `dest` at `step`.
+    pub(crate) fn take(&mut self, step: usize, arm: BranchArm, dest: usize) {
+        let (start, other_start) = if arm.jumped { (dest, arm.pc) } else { (arm.pc, dest) };
+        self.0.entry(arm.other()).or_insert((0, other_start));
+        self.0.entry(arm).or_insert((0, start)).0 = step;
+    }
+
+    /// Adds the arms in `other`.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for (arm, &(step, start)) in &other.0 {
+            let (last, _) = self.0.entry(arm.clone()).or_insert((0, start));
+            *last = step.max(*last);
         }
     }
 
-    /// Records for the paths that parted from this one which arms it took and, if it `completed`
-    /// its call, that it did. A loop that it ran past `symbolic.loop` shows nothing about the
-    /// paths that parted from it in that loop.
-    pub(crate) fn leave(&self, completed: bool) {
-        let past_bound = self
-            .jumps
-            .values()
-            .map(|jumps| jumps.first_forks..jumps.forks_past_bound)
-            .filter(|forks| !forks.is_empty())
-            .collect::<Vec<_>>();
-        for (index, fork) in self.forks.iter().enumerate() {
-            if past_bound.iter().any(|forks| forks.contains(&index)) {
-                continue;
-            }
-            let mut fork = fork.lock().unwrap();
-            fork.completed |= completed;
-            for (&arm, &(step, _)) in &self.arms {
-                let last = fork.arms.entry(arm).or_default();
-                *last = step.max(*last);
-            }
-        }
+    /// Returns both arms of each branch that the path ran after `step`, with the program counter of
+    /// the arm.
+    pub(crate) fn since(&self, step: usize) -> Vec<(BranchArm, usize)> {
+        let took = |arm: &BranchArm| self.0.get(arm).is_some_and(|&(last, _)| last > step);
+        self.0
+            .iter()
+            .filter(|(arm, _)| took(arm) || took(&arm.other()))
+            .map(|(arm, &(_, start))| (arm.clone(), start))
+            .collect()
     }
+
+    /// Returns whether the path took `arm` after `step`, in one of the `recursions` at any depth.
+    fn took_after(
+        &self,
+        arm: &BranchArm,
+        step: usize,
+        recursions: &HashSet<Arc<Recursion>>,
+    ) -> bool {
+        let first = BranchArm { pc: arm.pc, jumped: arm.jumped, labels: Vec::new() };
+        self.0
+            .range(first..)
+            .take_while(|(other, _)| (other.pc, other.jumped) == (arm.pc, arm.jumped))
+            .any(|(other, &(last, _))| last > step && arm.is_same_code(other, recursions))
+    }
+}
+
+/// An arm of a merged branch.
+#[derive(Debug)]
+pub(crate) struct MergedArm {
+    /// The condition under which the path took the arm.
+    pub(crate) condition: SymBoolExpr,
+    /// The arm and those that it ran before it met the other one.
+    pub(crate) arms: BranchArms,
 }
 
 /// What the paths that went on from a fork ran before their call ended.
@@ -4235,8 +4373,12 @@ pub(crate) struct ForkCoverage {
     pub(crate) undecided: Vec<Vec<SymBoolExpr>>,
     /// Whether one of them completed the call without reverting.
     completed: bool,
-    /// The last step at which one of them took each arm of a `JUMPI`.
-    arms: HashMap<(usize, bool), usize>,
+    /// The arms that one of them took.
+    arms: BranchArms,
+    /// The recursions that one of them ran.
+    recursions: HashSet<Arc<Recursion>>,
+    /// The ones that merged branches.
+    merged: Vec<Arc<MergedPath>>,
 }
 
 impl ForkCoverage {
@@ -4245,27 +4387,89 @@ impl ForkCoverage {
     }
 }
 
+/// A path that merged branches, when its call ended.
+#[derive(Debug)]
+pub(crate) struct MergedPath {
+    merged_arms: Vec<Arc<MergedArm>>,
+    pub(crate) constraints: Vec<SymBoolExpr>,
+    pub(crate) replayable_storage: SymbolicVars,
+    pub(crate) witness: Option<Arc<SymbolicModel>>,
+}
+
+/// The calls of a recursive function.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Recursion {
+    /// The step of the outermost call.
+    pub(crate) first_step: usize,
+    /// The [`PathState::loop_key`] of this call.
+    pub(crate) outermost: Vec<usize>,
+    /// The return addresses on the stack in any of the calls, also in the ones that returned.
+    addresses: BTreeSet<usize>,
+}
+
 /// A path that `symbolic.loop` dropped.
 #[derive(Debug)]
 pub(crate) struct CutLoop {
-    /// Its forks since the first iteration of the loop.
+    /// Its forks since it entered the loop.
     pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
+    /// The number of those in the first iteration.
+    pub(crate) first_forks: usize,
     /// The step at which it entered the loop.
     pub(crate) first_step: usize,
-    /// The arms of the `JUMPI`s in the loop that it did not take, without those that only revert.
-    pub(crate) untaken_arms: Vec<(usize, bool)>,
+    /// The same, or that of the outermost call if the loop is a recursion.
+    pub(crate) outermost_step: usize,
+    /// The recursions that it ran.
+    pub(crate) recursions: Vec<Arc<Recursion>>,
+    /// The arms of the `JUMPI`s that it ran or merged in the loop, without those that only revert.
+    pub(crate) arms: Vec<BranchArm>,
+    /// The same for those that it only tried, most of them behind the loop.
+    pub(crate) tried_arms: Vec<BranchArm>,
 }
 
 impl CutLoop {
-    /// Returns whether paths that parted from the dropped one in the loop completed the call and
-    /// took every arm that it did not, so that all code in and behind the loop ran.
-    pub(crate) fn is_covered(&self) -> bool {
-        self.forks.iter().any(|fork| fork.lock().unwrap().completed)
-            && self.untaken_arms.iter().all(|arm| {
-                self.forks.iter().any(|fork| {
-                    fork.lock().unwrap().arms.get(arm).is_some_and(|&step| step > self.first_step)
+    /// Returns whether paths that parted from the dropped one after the first iteration completed
+    /// the call and took every arm of the branches that it ran, so that all code in the loop ran
+    /// along with the code behind it. Of the branches that it only tried, a path that left the loop
+    /// before may have taken the arm, such as one for an empty list. `can_take` tells whether a
+    /// path can meet the condition of an arm that it merged.
+    pub(crate) fn is_covered(
+        &self,
+        mut can_take: impl FnMut(&MergedPath, &SymBoolExpr) -> bool,
+    ) -> bool {
+        // All calls of a recursion in the loop are the same code, whichever of the paths ran it.
+        let mut recursions = self.recursions.iter().cloned().collect::<HashSet<_>>();
+        for fork in &self.forks {
+            recursions.extend(fork.lock().unwrap().recursions.iter().cloned());
+        }
+        recursions.retain(|recursion| recursion.first_step >= self.outermost_step);
+        let took =
+            |arms: &BranchArms, arm: &BranchArm| arms.took_after(arm, self.first_step, &recursions);
+        let mut all_taken = |forks: &[Arc<Mutex<ForkCoverage>>], arms: &[BranchArm]| {
+            let mut untaken = arms.to_vec();
+            for fork in forks {
+                let fork = fork.lock().unwrap();
+                untaken.retain(|arm| !took(&fork.arms, arm));
+            }
+            if untaken.is_empty() {
+                return true;
+            }
+            let merged = forks
+                .iter()
+                .flat_map(|fork| fork.lock().unwrap().merged.clone())
+                .map(|path| (Arc::as_ptr(&path), path))
+                .collect::<IndexMap<_, _>>();
+            untaken.iter().all(|arm| {
+                merged.values().any(|path| {
+                    path.merged_arms
+                        .iter()
+                        .any(|merged| took(&merged.arms, arm) && can_take(path, &merged.condition))
                 })
             })
+        };
+        let later_forks = &self.forks[self.first_forks..];
+        later_forks.iter().any(|fork| fork.lock().unwrap().completed)
+            && all_taken(later_forks, &self.arms)
+            && all_taken(&self.forks, &self.tried_arms)
     }
 }
 
@@ -4274,11 +4478,14 @@ impl CutLoop {
 pub(crate) struct LoopJumps {
     /// The step at which the path entered the loop.
     pub(crate) first_step: usize,
+    /// If the loop is a recursion, the [`PathState::loop_key`] of its outermost call and the step
+    /// of this call.
+    pub(crate) recursion: Option<(Vec<usize>, usize)>,
     pub(crate) total: u32,
     /// The path's `forks` in each iteration that counts against `symbolic.loop`.
     pub(crate) counted: Vec<Range<usize>>,
-    /// Number of the path's `forks` at the first jump.
-    pub(crate) first_forks: usize,
+    /// The path's `forks` in the first iteration.
+    pub(crate) first_forks: Range<usize>,
     /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.
     pub(crate) forks_past_bound: usize,
 }

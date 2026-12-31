@@ -22,6 +22,8 @@ struct ArmJumpdest {
     stack: SymStack,
     steps: usize,
     reads_origin: bool,
+    /// The arms of the `JUMPI`s it ran to get there.
+    branch_arms: BranchArms,
 }
 
 impl SymbolicExecutor {
@@ -45,6 +47,9 @@ impl SymbolicExecutor {
         let return_data = state.return_data.clone();
         let constraints = state.constraints.len();
         let reads_origin = state.reads_origin;
+        // The arms may run code that the path never reaches, such as the code behind a loop that it
+        // stays in, so its own record of branches does not count them.
+        let loops = std::mem::take(&mut state.loops);
 
         let mut fallthrough_jumpdests = Vec::new();
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
@@ -54,6 +59,7 @@ impl SymbolicExecutor {
         state.stack = stack.clone();
         state.pc = dest;
         state.reads_origin = reads_origin;
+        let mut tried = std::mem::take(&mut state.loops).arms;
         let mut join = None;
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
             join = fallthrough_jumpdests
@@ -71,10 +77,12 @@ impl SymbolicExecutor {
         state.constraints.truncate(constraints);
         state.return_data = return_data;
         state.reads_origin = reads_origin;
+        tried.extend(&std::mem::replace(&mut state.loops, loops).arms);
+        state.loops.tried_arms.extend(&tried);
         state.stack = stack;
         state.pc = fallthrough;
-        let Some((taken_arm, index)) = join.filter(|_| pure) else { return false };
-        let fallthrough_arm = &fallthrough_jumpdests[index];
+        let Some((mut taken_arm, index)) = join.filter(|_| pure) else { return false };
+        let mut fallthrough_arm = fallthrough_jumpdests.swap_remove(index);
         let Some((merged, merged_words)) =
             self.merge_arm_stacks(state, taken, &taken_arm.stack, &fallthrough_arm.stack)
         else {
@@ -82,6 +90,16 @@ impl SymbolicExecutor {
         };
 
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
+        if self.config.loop_bound.is_some() {
+            let not_taken = taken.clone().not(&mut self.cx);
+            for (jumped, condition, arm) in
+                [(true, taken.clone(), &mut taken_arm), (false, not_taken, &mut fallthrough_arm)]
+            {
+                let mut arms = std::mem::take(&mut arm.branch_arms);
+                arms.take(state.depth, state.branch_arm(code, jumped), dest);
+                state.loops.merged_arms.push(Arc::new(MergedArm { condition, arms }));
+            }
+        }
         state.stack = merged;
         state.pc = taken_arm.pc;
         state.reads_origin = fallthrough_arm.reads_origin || taken_arm.reads_origin;
@@ -113,6 +131,7 @@ impl SymbolicExecutor {
                     stack: state.stack.clone(),
                     steps,
                     reads_origin: state.reads_origin,
+                    branch_arms: state.loops.arms.clone(),
                 })
             {
                 return;

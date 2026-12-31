@@ -1005,18 +1005,24 @@ impl SymbolicExecutor {
         // more than the loop body, so counting them would drop a path that leaves the loop after
         // `bound` iterations.
         let shortest = if key[1..].contains(&(source_pc + 1)) { 1 } else { key.len() };
-        let passed =
-            (shortest..=key.len()).rev().find_map(|len| loops.passed.get(&key[..len]).copied());
+        let passed = (shortest..=key.len())
+            .filter_map(|len| Some((len, *loops.passed.get(&key[..len])?)))
+            .collect::<Vec<_>>();
         // The next iteration passes the places after the destination again.
         if let Some(index) = loops.passed.get_index_of(&key) {
             loops.passed.truncate(index);
         }
         loops.passed.insert(key.clone(), (state.depth, forks));
-        let Some((first_step, last_forks)) = passed else { return Ok(true) };
+        let (Some(&(outermost, (outermost_step, _))), Some(&(len, (first_step, last_forks)))) =
+            (passed.first(), passed.last())
+        else {
+            return Ok(true);
+        };
 
         let mut jumps = loops.jumps.remove(&key).unwrap_or_else(|| LoopJumps {
             first_step,
-            first_forks: forks,
+            recursion: (len < key.len()).then(|| (key[..outermost].to_vec(), outermost_step)),
+            first_forks: last_forks..forks,
             ..Default::default()
         });
         // An iteration in which the path did not fork, as in a loop with a constant number of
@@ -1036,20 +1042,36 @@ impl SymbolicExecutor {
                 jumps.counted = counted;
             }
             if jumps.counted.len() > bound as usize {
-                let loops = &state.loops;
                 let first_step = jumps.first_step;
-                let untaken_arms = loops
-                    .arms
+                let first_forks = jumps.first_forks.len();
+                let forks = state.loops.forks[jumps.first_forks.start..].to_vec();
+                let mut ran = state.loops.arms.clone();
+                for merged in &state.loops.merged_arms {
+                    ran.extend(&merged.arms);
+                }
+                let [arms, tried_arms] = [&ran, &state.loops.tried_arms].map(|arms| {
+                    let mut arms = arms.since(first_step);
+                    arms.retain(|&(_, start)| !code.only_reverts(&mut self.cx, start));
+                    arms.into_iter().map(|(arm, _)| arm).collect()
+                });
+                state.loops.jumps.insert(key.clone(), jumps);
+                let recursions = state.loops.recursions();
+                // A call that via-IR makes as a tail call repeats the addresses of its caller, so
+                // only the other calls show that the loop is a recursion.
+                let outermost_step = recursions
                     .iter()
-                    .filter(|&(&(pc, jumped), &(step, start))| {
-                        step <= first_step
-                            && loops.arms[&(pc, !jumped)].0 > first_step
-                            && !code.only_reverts(&mut self.cx, start)
-                    })
-                    .map(|(&arm, _)| arm)
-                    .collect();
-                let forks = loops.forks[jumps.first_forks..].to_vec();
-                self.cut_loops.push(CutLoop { forks, first_step, untaken_arms });
+                    .filter(|recursion| key.starts_with(&recursion.outermost))
+                    .map(|recursion| recursion.first_step)
+                    .fold(first_step, usize::min);
+                self.cut_loops.push(CutLoop {
+                    forks,
+                    first_forks,
+                    first_step,
+                    outermost_step,
+                    recursions,
+                    arms,
+                    tried_arms,
+                });
                 return Ok(false);
             }
         }
@@ -1076,14 +1098,7 @@ impl SymbolicExecutor {
                 }
                 let Some(constraints) = arms.undecided.pop() else { break };
                 drop(arms);
-                let feasible = if self.timeout().is_some_and(|t| self.loop_fork_check_time >= t) {
-                    Err(SymbolicError::SolverUnknown)
-                } else {
-                    let start = Instant::now();
-                    let feasible = self.is_sat_with_state(state, &constraints);
-                    self.loop_fork_check_time += start.elapsed();
-                    feasible
-                };
+                let feasible = self.loop_check(|this| this.is_sat_with_state(state, &constraints));
                 let feasible = match feasible {
                     // Counts as a fork, so that the bound still ends the loop.
                     Err(SymbolicError::SolverUnknown) => {
@@ -1096,6 +1111,42 @@ impl SymbolicExecutor {
             }
         }
         Ok(false)
+    }
+
+    /// Returns whether `symbolic.loop` dropped a path that may run code which no other path ran.
+    pub(super) fn has_uncovered_loop(&mut self) -> bool {
+        let cut_loops = std::mem::take(&mut self.cut_loops);
+        let covered = cut_loops.iter().all(|cut_loop| {
+            cut_loop.is_covered(|path, condition| {
+                let mut constraints = path.constraints.clone();
+                constraints.push(condition.clone());
+                let can_take = self.loop_check(|this| {
+                    this.solver.is_sat_with_replayable_storage(
+                        &mut this.cx,
+                        &constraints,
+                        &path.replayable_storage,
+                        &mut path.witness.clone(),
+                    )
+                });
+                matches!(can_take, Ok(true))
+            })
+        });
+        self.cut_loops = cut_loops;
+        !covered
+    }
+
+    /// Asks the solver about paths for `symbolic.loop`, unless such checks used up their timeout.
+    fn loop_check(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> Result<bool, SymbolicError>,
+    ) -> Result<bool, SymbolicError> {
+        if self.timeout().is_some_and(|timeout| self.loop_check_time >= timeout) {
+            return Err(SymbolicError::SolverUnknown);
+        }
+        let start = Instant::now();
+        let feasible = check(self);
+        self.loop_check_time += start.elapsed();
+        feasible
     }
 
     pub(super) fn handle_log(

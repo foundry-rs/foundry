@@ -713,12 +713,23 @@ internal function does not, because a loop condition that calls one runs once
 more than the loop body. Paths that would iterate further are dropped. Each of
 them makes the run incomplete unless paths that parted from it after the loop's
 first iteration end their call, at least one of them without reverting, and take
-every branch in the loop that it did not take, except those that only revert. A
-search that returns from a loop over a longer fixed array is therefore
-incomplete, because no path reaches the code behind the loop. A path that goes
-past the bound of the same loop in iterations that do not count is not enough
-either, such as one that found its element and runs through the rest of the
-array.
+both arms of every branch that it ran in the loop, except those that only
+revert. So a branch such as `if (i >= 2)` needs a bound that lets a path leave
+the loop after it took this arm. The same holds for a branch with a constant
+condition, like this one, directly behind a `for` or `while` loop if only stack
+operations come before it; there, a path that skipped the loop counts too. A
+branch of an internal function counts once for each place that calls it, and all
+calls of a recursion that starts in the loop, or that is the loop, count for the
+place that starts it. Of a merged branch, a path counts as having taken the arms
+that the solver finds feasible when its call ends. Branches of contracts that
+the loop calls, and those that no dropped path reaches, are not compared. So a
+`PASS` says nothing about other branches behind the loop that only more
+iterations take, such as one on a value in storage or one in the caller of the
+function with the loop. A search that returns from a loop over a longer fixed
+array is incomplete, because no path reaches the code behind the loop. A path
+that goes past the bound of the same loop in iterations that do not count is not
+enough either, such as one that found its element and runs through the rest of
+the array.
 
 Supported ABI shapes include:
 
@@ -1061,8 +1072,8 @@ solver = "z3"
 # argv strings, not shell snippets.
 # solver_portfolio = ["yices", "z3"]
 # Per SMT query and, for stateless tests, the deferred hard-arithmetic phase, all
-# checks of whether an iteration counts for `loop`, and the rest of a test after a
-# query the solver left undecided.
+# checks for `loop`, and the rest of a test after a query the solver left
+# undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
 max_depth = 100000

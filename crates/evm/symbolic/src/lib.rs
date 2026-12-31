@@ -753,9 +753,10 @@ pub struct SymbolicExecutor {
     loop_merge: executor::LoopMerge,
     /// The paths that `symbolic.loop` dropped.
     cut_loops: Vec<runtime::CutLoop>,
-    /// Time spent on asking the solver which iterations that `symbolic.loop` counts really forked.
-    /// All of these checks share one timeout, which bounds none of the other exploration.
-    loop_fork_check_time: Duration,
+    /// Time spent on asking the solver which iterations that `symbolic.loop` counts really forked,
+    /// and which arms of a merged branch a path can take. All of these checks share one timeout,
+    /// which bounds none of the other exploration.
+    loop_check_time: Duration,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,

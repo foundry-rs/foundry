@@ -34,7 +34,7 @@ impl SymbolicExecutor {
             equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
             cut_loops: Vec::new(),
-            loop_fork_check_time: Duration::ZERO,
+            loop_check_time: Duration::ZERO,
             unwritten_storage_counterexample: None,
             unwritten_storage_sequence: None,
             unobserved_sender: None,
@@ -62,7 +62,7 @@ impl SymbolicExecutor {
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
         self.cut_loops.clear();
-        self.loop_fork_check_time = Duration::ZERO;
+        self.loop_check_time = Duration::ZERO;
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.unwritten_storage_sequence = None;
@@ -291,9 +291,8 @@ impl SymbolicExecutor {
     }
 
     /// Returns any deferred incomplete reason.
-    pub(super) fn deferred_incomplete(&self) -> Option<(SymbolicStopReason, String)> {
-        let cut_loop_uncovered =
-            self.config.loop_bound.is_some() && !self.cut_loops.iter().all(CutLoop::is_covered);
+    pub(super) fn deferred_incomplete(&mut self) -> Option<(SymbolicStopReason, String)> {
+        let cut_loop_uncovered = self.deferred_incomplete.is_none() && self.has_uncovered_loop();
         self.deferred_incomplete_message(self.deferred_incomplete, cut_loop_uncovered)
     }
 
@@ -801,7 +800,7 @@ impl SymbolicExecutor {
                     outcome => outcome,
                 };
                 if matches!(outcome, StepOutcome::Halt | StepOutcome::Revert) {
-                    state.loops.leave(matches!(outcome, StepOutcome::Halt));
+                    state.leave_loops(matches!(outcome, StepOutcome::Halt));
                 }
                 match outcome {
                     StepOutcome::Continue => {}
@@ -1779,8 +1778,7 @@ impl SymbolicExecutor {
                 let handler_observed_sender =
                     default_unobserved_sender.is_some() && self.unobserved_sender.is_none();
                 let handler_deferred = self.deferred_incomplete;
-                let handler_cut_loop = self.config.loop_bound.is_some()
-                    && !self.cut_loops.iter().all(CutLoop::is_covered);
+                let handler_cut_loop = self.has_uncovered_loop();
                 let (producer_err, reaches_new_target, sequence_unchecked) = match res {
                     Ok(summary) => (None, summary.reaches_new_target, summary.sequence_unchecked),
                     Err(err) => (Some(err), false, false),
@@ -1809,9 +1807,8 @@ impl SymbolicExecutor {
                             );
                             let mut combined_stats = handler_stats
                                 .combine_with(pred.exec.stats_with_paths(pred.predicate_paths));
-                            let cut_loop_uncovered = handler_cut_loop
-                                || (pred.exec.config.loop_bound.is_some()
-                                    && !pred.exec.cut_loops.iter().all(CutLoop::is_covered));
+                            let cut_loop_uncovered =
+                                handler_cut_loop || pred.exec.has_uncovered_loop();
                             if let Some(err) = &producer_err {
                                 pred.hit_wall_timeout |= matches!(err, SymbolicError::Timeout(_));
                                 let (kind, mut reason) =
