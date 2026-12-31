@@ -523,6 +523,9 @@ where
         let proof = self
             .with_account_at(address, block_request, |block_db, _| {
                 trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
+                if let Some(proof) = block_db.maybe_account_proof(address, &keys) {
+                    return Ok(proof);
+                }
                 let db = full_accounts(block_db, pending)?;
                 Ok(prove_account(&db, address, &keys))
             })

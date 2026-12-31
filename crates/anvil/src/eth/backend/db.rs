@@ -12,7 +12,9 @@ use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256,
     map::{AddressMap, B256Map, U256Map},
 };
-use alloy_rpc_types::{BlockOverrides, TransactionRequest, state::AccountOverride};
+use alloy_rpc_types::{
+    BlockOverrides, EIP1186AccountProofResponse, TransactionRequest, state::AccountOverride,
+};
 use anvil_core::eth::{
     block::Block,
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
@@ -825,6 +827,16 @@ pub trait MaybeFullDatabase: DatabaseRef {
         false
     }
 
+    /// Proves `address` and its storage `keys` from a state trie this database keeps up to date,
+    /// or returns `None` if it keeps none.
+    fn maybe_account_proof(
+        &self,
+        _address: Address,
+        _keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        None
+    }
+
     /// Clear the state and move it into a new `StateSnapshot`.
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot;
 
@@ -855,6 +867,14 @@ impl<'a, T: 'a + MaybeFullDatabase + ?Sized> MaybeFullDatabase for &'a T {
 
     fn is_persistent(&self) -> bool {
         T::is_persistent(self)
+    }
+
+    fn maybe_account_proof(
+        &self,
+        address: Address,
+        keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        T::maybe_account_proof(self, address, keys)
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -893,6 +913,14 @@ impl<T: MaybeFullDatabase + ?Sized> MaybeFullDatabase for Box<T> {
 
     fn is_persistent(&self) -> bool {
         T::is_persistent(self)
+    }
+
+    fn maybe_account_proof(
+        &self,
+        address: Address,
+        keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        T::maybe_account_proof(self, address, keys)
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
