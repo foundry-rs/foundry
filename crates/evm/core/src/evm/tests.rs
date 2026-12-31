@@ -138,6 +138,12 @@ where
     let keep = RevertStateSnapshotAction::RevertKeep;
     let remove = RevertStateSnapshotAction::RevertRemove;
     let phase = ExecutionPhase::Boundary;
+    // A clone shares the snapshots, but restoring one there leaves the original's as it is.
+    let mut clone = lifecycle.clone();
+    let mut clone_evm = clone.create_evm();
+    assert!(clone.revert(&mut clone_evm, first, remove, phase).is_some());
+    assert_eq!(slot(&mut clone_evm), U256::from(8));
+    drop(clone_evm);
     assert!(lifecycle.revert(&mut evm, first, keep, phase).is_some());
     assert_eq!((slot(&mut evm), nonce(&mut evm, caller)), (U256::from(8), 3));
     assert!(lifecycle.revert(&mut evm, first, remove, phase).is_some());
