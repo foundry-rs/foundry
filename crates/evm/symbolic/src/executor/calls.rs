@@ -2721,7 +2721,9 @@ impl SymbolicExecutor {
             && outside_sat
             && (sends_value || !executor.unknown_accounts_are_empty(&state.block.chain_id))
         {
-            return Err(SymbolicError::Unsupported("symbolic CALL target"));
+            return Err(SymbolicError::Unsupported(
+                "symbolic CALL target without `symbolic.symbolic_call_targets`",
+            ));
         }
 
         let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());

@@ -2672,13 +2672,13 @@ contract SymbolicUnknownTarget is Test {
         str![[r#"
 ...
 Ran 7 tests for test/SymbolicUnknownTarget.t.sol:SymbolicUnknownTarget
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkArbitrum(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target without `symbolic.symbolic_call_targets`] checkArbitrum(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000009]] checkCodelessTargetAccepts(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkExpectedCall(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkMockedFunction(address) ([METRICS])
 [PASS] checkRegistry(address) ([METRICS])
 [PASS] checkUnknownAccountAccepts(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkValue(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target without `symbolic.symbolic_call_targets`] checkValue(address) ([METRICS])
 Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]],
@@ -2691,7 +2691,7 @@ Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
         .failure()
         .stdout_eq(str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkRegistry(address) [..]([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target without `symbolic.symbolic_call_targets`] checkRegistry(address) [..]([METRICS])
 ...
 "#]]);
 }
