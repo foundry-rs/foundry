@@ -1,3 +1,4 @@
+use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::{
@@ -4653,6 +4654,62 @@ Ran 8 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: it needs a nonzero value in storage that was never written, which `symbolic.storage_layout = "zero_init"` reads as zero] checkValueIsNotSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A contract that the test deploys on a fork has no storage on the chain, so counterexamples prefer
+// zero there as well. Another contract's slot may hold any value, so the reason does not suggest to
+// read it as zero.
+#[forgetest_init]
+async fn symbolic_counterexample_prefers_zero_storage_on_fork(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    prj.add_test(
+        "SymbolicForkStorage.t.sol",
+        r#"
+contract Coin {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    // A transfer to the sender adds the amount.
+    function transfer(address to, uint256 amount) external {
+        uint256 sent = balanceOf[msg.sender];
+        uint256 received = balanceOf[to];
+        require(sent >= amount);
+        balanceOf[msg.sender] = sent - amount;
+        balanceOf[to] = received + amount;
+    }
+}
+
+contract SymbolicForkStorage {
+    Coin coin = new Coin();
+
+    function checkBalance(address to, uint256 amount) public {
+        coin.mint(address(this), 100);
+        coin.transfer(to, amount);
+        assert(coin.balanceOf(to) <= 100);
+    }
+
+    function checkBalanceIsNotSeven(address account) public view {
+        assert(coin.balanceOf(account) != 7);
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicForkStorage")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicForkStorage.t.sol:SymbolicForkStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkBalance(address,uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkBalanceIsNotSeven(address) (block: 0) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

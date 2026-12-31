@@ -1132,7 +1132,7 @@ impl SymbolicExecutor {
     }
 
     /// Returns whether `model` gives a nonzero value to unloaded storage in `state`'s constraints
-    /// that replay does not set. Without a fork such storage is usually zero on replay.
+    /// that replay does not set. Such storage is usually zero on replay.
     pub(super) fn model_needs_unwritten_storage(
         &self,
         state: &PathState,

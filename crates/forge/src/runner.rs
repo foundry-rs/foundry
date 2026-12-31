@@ -3078,7 +3078,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 "symbolic counterexample did not replay: ran out of gas"
             } else if pruned_revert {
                 "symbolic counterexample did not replay: reverted outside the modeled failure"
-            } else if needs_unwritten_storage {
+            } else if needs_unwritten_storage && self.executor.backend().active_fork_id().is_none()
+            {
                 "symbolic counterexample did not replay: it needs a nonzero value in storage that \
                  was never written, which `symbolic.storage_layout = \"zero_init\"` reads as zero"
             } else {
@@ -5196,9 +5197,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         unchecked_invariants: &[],
                         shrink_deadline: None,
                     };
+                    let on_fork = self.executor.backend().active_fork_id().is_some();
                     let replayed = self
                         .symbolic_sequence_failure(check, &symbolic_calls)
-                        .ok_or(if needs_unwritten_storage {
+                        .ok_or(if needs_unwritten_storage && !on_fork {
                             "symbolic invariant counterexample did not replay: it needs a nonzero \
                              value in storage that was never written, which \
                              `symbolic.storage_layout = \"zero_init\"` reads as zero"
