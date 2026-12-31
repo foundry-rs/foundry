@@ -142,6 +142,16 @@ impl ConstraintFacts {
                     known_false.insert(inner.clone());
                     if let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = inner.kind() {
                         neq_pairs.push((left.clone(), right.clone()));
+                        // A selection that differs from its last word selects the other one, as a
+                        // merged `cond && flag` does.
+                        let mut selection = left;
+                        while let SymExprKind::Ite(cond, selected, last) = selection.kind()
+                            && last == right
+                        {
+                            pending.push(cond);
+                            neq_pairs.push((selected.clone(), right.clone()));
+                            selection = selected;
+                        }
                     }
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
@@ -4027,25 +4037,25 @@ impl Default for ExpectedEmitChecks {
 impl ExpectedEmitChecks {
     pub(crate) fn from_non_anonymous_args(
         cx: &mut SymCx,
-        memory: &SymMemory,
+        state: &PathState,
         args_offset: usize,
     ) -> Result<Self, SymbolicError> {
-        Self::from_args(cx, memory, args_offset, false)
+        Self::from_args(cx, state, args_offset, false)
     }
 
     pub(crate) fn from_anonymous_args(
         cx: &mut SymCx,
-        memory: &SymMemory,
+        state: &PathState,
         args_offset: usize,
     ) -> Result<Self, SymbolicError> {
-        Self::from_args(cx, memory, args_offset, true)
+        Self::from_args(cx, state, args_offset, true)
     }
 
     /// Reads the check flags, which start at the first topic for an anonymous event and at the
     /// second otherwise, as the first topic of a non-anonymous event is always checked.
     fn from_args(
         cx: &mut SymCx,
-        memory: &SymMemory,
+        state: &PathState,
         args_offset: usize,
         anonymous: bool,
     ) -> Result<Self, SymbolicError> {
@@ -4053,7 +4063,7 @@ impl ExpectedEmitChecks {
             if anonymous { "symbolic vm.expectEmitAnonymous" } else { "symbolic vm.expectEmit" };
         let mut flags = [true; 5];
         for (index, flag) in flags[usize::from(!anonymous)..].iter_mut().enumerate() {
-            *flag = read_abi_bool_arg(cx, memory, args_offset, index, reason)?;
+            *flag = read_abi_bool_arg(cx, state, args_offset, index, reason)?;
         }
         let [topic0, topic1, topic2, topic3, data] = flags;
         Ok(Self { topics: [topic0, topic1, topic2, topic3], data })

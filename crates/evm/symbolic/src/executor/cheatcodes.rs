@@ -375,7 +375,7 @@ impl SymbolicExecutor {
             .map(|index| {
                 read_abi_uint_arg::<u64>(
                     &mut self.cx,
-                    &state.memory,
+                    state,
                     args_offset,
                     index,
                     "symbolic vm.expectEmit",
@@ -1710,14 +1710,11 @@ impl SymbolicExecutor {
 
         let read_word =
             |cx: &mut SymCx, index| read_abi_word_arg(cx, &state.memory, args_offset, index);
-        let read_concrete_word = |cx: &mut SymCx, index, reason| {
-            read_abi_concrete_word_arg(cx, &state.memory, args_offset, index, reason)
-        };
         let read_constrained_word = |cx: &mut SymCx, index, reason| {
             read_abi_constrained_word_arg(cx, state, args_offset, index, reason)
         };
         let read_address = |cx: &mut SymCx, index, reason| {
-            read_abi_address_arg(cx, &state.memory, args_offset, index, reason)
+            read_abi_constrained_address_arg(cx, state, args_offset, index, reason)
         };
         let read_string = |cx: &mut SymCx, index, reason| {
             read_abi_string_arg(cx, &state.memory, args_offset, index, reason)
@@ -1813,7 +1810,7 @@ impl SymbolicExecutor {
             registerMappingSstoreHookCall::SELECTOR => {
                 let target = read_address(&mut self.cx, 0, "symbolic mapping storage hook target")?;
                 let root =
-                    read_concrete_word(&mut self.cx, 1, "symbolic mapping storage hook root")?;
+                    read_constrained_word(&mut self.cx, 1, "symbolic mapping storage hook root")?;
                 let callback: [u8; 4] = state
                     .memory
                     .read_concrete(&mut self.cx, args_offset + 64, 4)?
@@ -1895,7 +1892,7 @@ impl SymbolicExecutor {
                         _ => {
                             count = read_abi_uint_arg::<u64>(
                                 &mut self.cx,
-                                &state.memory,
+                                state,
                                 args_offset,
                                 index,
                                 "symbolic vm.expectRevert",
@@ -1928,14 +1925,10 @@ impl SymbolicExecutor {
                     0 => ExpectedEmitChecks::default(),
                     4 => ExpectedEmitChecks::from_non_anonymous_args(
                         &mut self.cx,
-                        &state.memory,
+                        state,
                         args_offset,
                     )?,
-                    _ => ExpectedEmitChecks::from_anonymous_args(
-                        &mut self.cx,
-                        &state.memory,
-                        args_offset,
-                    )?,
+                    _ => ExpectedEmitChecks::from_anonymous_args(&mut self.cx, state, args_offset)?,
                 };
                 let emitter = params.iter().position(|param| *param == DynSolType::Address);
                 let count = params.iter().position(|param| *param == DynSolType::Uint(64));
@@ -1964,7 +1957,7 @@ impl SymbolicExecutor {
                 for (index, param) in vm_params(selector).into_iter().enumerate().skip(1) {
                     match param {
                         DynSolType::Uint(256) => {
-                            value = Some(read_concrete_word(
+                            value = Some(read_constrained_word(
                                 &mut self.cx,
                                 index,
                                 "symbolic vm.expectCall",
@@ -1981,7 +1974,7 @@ impl SymbolicExecutor {
                         _ => {
                             let arg = read_abi_uint_arg::<u64>(
                                 &mut self.cx,
-                                &state.memory,
+                                state,
                                 args_offset,
                                 index,
                                 "symbolic vm.expectCall",
@@ -2036,7 +2029,7 @@ impl SymbolicExecutor {
                 let params = vm_params(selector);
                 let callee = read_word(&mut self.cx, 0)?.address_operand(&mut self.cx);
                 let value = (params[1] == DynSolType::Uint(256))
-                    .then(|| read_concrete_word(&mut self.cx, 1, message))
+                    .then(|| read_constrained_word(&mut self.cx, 1, message))
                     .transpose()?;
                 let data_index = params.len() - 2;
                 let data = if params[data_index] == DynSolType::FixedBytes(4) {
@@ -2059,7 +2052,7 @@ impl SymbolicExecutor {
             mockCalls_0Call::SELECTOR | mockCalls_1Call::SELECTOR => {
                 let has_value = selector == mockCalls_1Call::SELECTOR;
                 let (value, data_idx, ret_idx) = if has_value {
-                    let value = read_concrete_word(&mut self.cx, 1, "symbolic vm.mockCalls")?;
+                    let value = read_constrained_word(&mut self.cx, 1, "symbolic vm.mockCalls")?;
                     (Some(value), 2, 3)
                 } else {
                     (None, 1, 2)
@@ -2119,7 +2112,7 @@ impl SymbolicExecutor {
                 if params.last() == Some(&DynSolType::Bool)
                     && read_abi_bool_arg(
                         &mut self.cx,
-                        &state.memory,
+                        state,
                         args_offset,
                         params.len() - 1,
                         message,
@@ -2197,7 +2190,7 @@ impl SymbolicExecutor {
                 };
                 let index = read_abi_uint_arg::<u32>(
                     &mut self.cx,
-                    &state.memory,
+                    state,
                     args_offset,
                     index_arg,
                     "symbolic vm.deriveKey",
@@ -2228,7 +2221,7 @@ impl SymbolicExecutor {
                 };
                 let count = read_abi_uint_arg::<u32>(
                     &mut self.cx,
-                    &state.memory,
+                    state,
                     args_offset,
                     count_index,
                     "symbolic vm.rememberKeys",
@@ -3071,7 +3064,7 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![isolate]))
             }
             isContextCall::SELECTOR => {
-                let context = read_concrete_word(&mut self.cx, 0, "symbolic vm.isContext")?;
+                let context = read_constrained_word(&mut self.cx, 0, "symbolic vm.isContext")?;
                 let context = u8::try_from(context)
                     .ok()
                     .and_then(|context| ForgeContext::try_from(context).ok())
@@ -3098,14 +3091,14 @@ impl SymbolicExecutor {
                     )?),
                     toString_3Call::SELECTOR => read_abi_bool_arg(
                         &mut self.cx,
-                        &state.memory,
+                        state,
                         args_offset,
                         0,
                         "symbolic vm.toString",
                     )?
                     .to_string(),
                     _ => {
-                        let value = read_concrete_word(&mut self.cx, 0, "symbolic vm.toString")?;
+                        let value = read_constrained_word(&mut self.cx, 0, "symbolic vm.toString")?;
                         match selector {
                             toString_2Call::SELECTOR => {
                                 hex::encode_prefixed(value.to_be_bytes::<32>())
@@ -3301,7 +3294,7 @@ impl SymbolicExecutor {
                         .as_word()
                         .ok_or(SymbolicError::Unsupported("symbolic env type"))?
                         .into(),
-                    None => read_concrete_word(&mut self.cx, 1, "symbolic vm.envOr")?,
+                    None => read_constrained_word(&mut self.cx, 1, "symbolic vm.envOr")?,
                 };
                 Ok(CheatcodeOutcome::Continue(vec![SymExpr::constant(&mut self.cx, value)]))
             }
@@ -3310,7 +3303,7 @@ impl SymbolicExecutor {
             | envOr_3Call::SELECTOR
             | envOr_4Call::SELECTOR => {
                 let name = read_string(&mut self.cx, 0, "symbolic vm.envOr")?;
-                let default = read_concrete_word(&mut self.cx, 1, "symbolic vm.envOr")?;
+                let default = read_constrained_word(&mut self.cx, 1, "symbolic vm.envOr")?;
                 self.stateless_retry_safe = false;
                 let ty = match selector {
                     envOr_1Call::SELECTOR => DynSolType::Uint(256),

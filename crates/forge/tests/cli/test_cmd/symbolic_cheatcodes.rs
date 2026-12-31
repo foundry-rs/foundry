@@ -14007,3 +14007,68 @@ Ran 3 tests for test/SymbolicMissingArtifact.t.sol:SymbolicMissingArtifact
 ...
 "#]]);
 }
+
+// An operand that the path fixes to one value counts as that value.
+#[forgetest_init]
+fn symbolic_cheatcodes_take_operands_fixed_by_the_path(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFixedOperands.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ValueSink {
+    uint256 public total;
+
+    function put(uint256 amount) external payable {
+        total += amount;
+    }
+}
+
+contract SymbolicFixedOperands is Test {
+    address constant USER = address(0xBEEF0001);
+    ValueSink sink;
+
+    function setUp() public {
+        sink = new ValueSink();
+        vm.deal(address(this), 1 ether);
+    }
+
+    function checkExpectedValue(uint96 value, uint64 count) public {
+        vm.assume(value == 5 && count == 2);
+        vm.expectCall(address(sink), value, abi.encodeCall(ValueSink.put, (1)), count);
+        sink.put{value: value}(1);
+        sink.put{value: value}(1);
+    }
+
+    function checkLabel(address who) public {
+        vm.assume(who == USER);
+        vm.label(who, "user");
+        assertEq(vm.getLabel(who), "user");
+    }
+
+    function checkString(uint256 number, address who, bool flag) public pure {
+        vm.assume(number == 12 && who == USER && flag);
+        assertEq(vm.toString(number), "12");
+        assertEq(vm.toString(who), vm.toString(USER));
+        assertEq(vm.toString(flag), "true");
+    }
+
+    function checkWrongString(uint256 number) public pure {
+        if (number == 12) assertEq(vm.toString(number), "13");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicFixedOperands")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicFixedOperands.t.sol:SymbolicFixedOperands
+[PASS] checkExpectedValue(uint96,uint64) ([METRICS])
+[PASS] checkLabel(address) ([METRICS])
+[PASS] checkString(uint256,address,bool) ([METRICS])
+[FAIL: assertion failed: 12 != 13; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrongString(uint256) ([METRICS])
+...
+"#]]);
+}
