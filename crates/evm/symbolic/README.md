@@ -1289,8 +1289,9 @@ bounds as function arguments. Replay of a single-call counterexample answers the
 calls too, from `random_returns`, and rejects a value that the call could not draw.
 
 `--emit-regression` skips counterexamples with helper or `vm.random*` values and prints
-a warning, since a Solidity test cannot answer these calls without other effects. Their
-artifacts replay with `--replay-symbolic-artifact`.
+a warning, since a Solidity test cannot answer these calls without other effects. It
+also skips tests in a file whose path a Solidity import cannot name, such as one with a
+letter outside ASCII. The artifacts of both replay with `--replay-symbolic-artifact`.
 
 ## How It Works
 

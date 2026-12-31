@@ -340,10 +340,56 @@ contract SymbolicRegressionReceive {
     );
     let generated = std::fs::read_to_string(&regression)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", regression.display()));
-    assert!(generated.contains("pragma solidity >=0.8.0;"), "{generated}");
+    assert!(generated.contains("pragma solidity >=0.6.2;"), "{generated}");
     assert!(!generated.contains("receive() external payable"), "{generated}");
 
     assert_regression_fails(&mut cmd, "test_regression_checkReceiveRegression_symbolic");
+}
+
+// A regression test must compile with the test that it imports, or every later command fails.
+#[forgetest_init]
+fn symbolic_emits_only_regressions_that_compile(prj: _, cmd: _) {
+    prj.update_config(|config| config.solc = None);
+    prj.add_test(
+        "OldPragma.t.sol",
+        r#"
+pragma solidity ^0.7.0;
+
+contract OldPragma {
+    function checkOldPragma(uint256 x) public pure {
+        assert(x != 42);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Übung/Path.t.sol",
+        r#"
+contract NonAsciiPath {
+    function checkNonAsciiPath(uint256 x) public pure {
+        assert(x != 42);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--symbolic", "--emit-regression"]).assert_failure().stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkNonAsciiPath(uint256): a Solidity test cannot import its file; use `--replay-symbolic-artifact [..]`
+...
+Warning: Regression test: [..]OldPragma_checkOldPragma_SymbolicRegression.t.sol (from [..])
+...
+"#]]);
+    // Before Solidity 0.8, a failed `assert` halts without data, so the generated test reverts
+    // without data.
+    cmd.forge_fuse()
+        .args(["test", "--match-test", "test_regression_checkOldPragma_symbolic"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: EvmError: Revert] test_regression_checkOldPragma_symbolic() ([GAS])
+...
+"#]]);
 }
 
 #[forgetest_init]
