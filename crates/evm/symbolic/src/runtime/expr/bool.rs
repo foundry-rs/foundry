@@ -387,38 +387,48 @@ impl SymBoolExpr {
     /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
     /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
     /// preimage, and 20 bytes that spell out an address as that address, such as the creator in a
-    /// CREATE preimage, both of which may compare by their own preimage in turn. Since a preimage
-    /// may hold a hash many times, which compares it as many times, that nesting is bounded in
-    /// depth and in the words one comparison and those it nests compare; past either bound, bytes
-    /// compare one by one.
+    /// CREATE preimage, both of which may compare by their own preimage in turn. A preimage may
+    /// hold a hash many times, so each pair of words is compared once and each condition kept
+    /// once. Past `MAX_WORD_EQS` pairs, bytes compare one by one.
     fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
-        const MAX_WORD_EQ_DEPTH: usize = 4;
-        const WORD_EQ_BUDGET: usize = 32;
-        if cx.word_eq_depth == 0 {
-            cx.word_eq_budget = WORD_EQ_BUDGET;
-        }
-        let words = cx.word_eq_depth < MAX_WORD_EQ_DEPTH;
+        const MAX_WORD_EQS: usize = 4096;
         cx.word_eq_depth += 1;
         let mut conditions = Vec::new();
+        let mut seen = HashSet::<Self>::default();
         let mut index = 0;
         while index < left.len() {
-            if words
-                && cx.word_eq_budget > 0
+            let condition = if cx.word_eqs.len() < MAX_WORD_EQS
                 && left[index] != right[index]
                 && let Some((len, left, right)) = [32, 20].into_iter().find_map(|len| {
                     let left = SymExpr::word_of_bytes(cx, &left[index..], len)?;
                     Some((len, left, SymExpr::word_of_bytes(cx, &right[index..], len)?))
-                })
-            {
-                cx.word_eq_budget -= 1;
-                conditions.push(Self::eq(cx, left, right));
+                }) {
                 index += len;
+                let words = (left, right);
+                if let Some(condition) = cx.word_eqs.get(&words) {
+                    condition.clone()
+                } else {
+                    let condition =
+                        ensure_sufficient_stack(|| Self::eq(cx, words.0.clone(), words.1.clone()));
+                    cx.word_eqs.insert(words, condition.clone());
+                    condition
+                }
             } else {
-                conditions.push(Self::eq(cx, left[index].clone(), right[index].clone()));
                 index += 1;
+                Self::eq(cx, left[index - 1].clone(), right[index - 1].clone())
+            };
+            // A nested comparison is a conjunction of its own, which may share conditions.
+            match condition.kind() {
+                SymBoolExprKind::And(terms) => conditions
+                    .extend(terms.iter().filter(|term| seen.insert((*term).clone())).cloned()),
+                _ if seen.insert(condition.clone()) => conditions.push(condition),
+                _ => {}
             }
         }
         cx.word_eq_depth -= 1;
+        if cx.word_eq_depth == 0 {
+            cx.word_eqs.clear();
+        }
         conditions
     }
 

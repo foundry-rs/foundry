@@ -150,8 +150,8 @@ pub(crate) struct SymCx {
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
     pub(in crate::runtime::expr) word_eq_depth: usize,
-    /// How many more words of preimages the byte comparison in progress may compare as words.
-    pub(in crate::runtime::expr) word_eq_budget: usize,
+    /// The conditions of the word comparisons that the byte comparison in progress already made.
+    pub(in crate::runtime::expr) word_eqs: HashMap<(SymExpr, SymExpr), SymBoolExpr>,
     /// Slots of ERC-7201 namespace members. Their roots derive from a hash, so no folded mapping
     /// entry lands on one.
     namespace_slots: HashSet<U256>,
@@ -273,7 +273,7 @@ impl SymCx {
             derived_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
-            word_eq_budget: 0,
+            word_eqs: HashMap::default(),
             namespace_slots: HashSet::default(),
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
@@ -332,7 +332,7 @@ impl SymCx {
             derived_addresses: self.derived_addresses.clone(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             word_eq_depth: 0,
-            word_eq_budget: 0,
+            word_eqs: HashMap::default(),
             namespace_slots: self.namespace_slots.clone(),
             storage_read_keys: self.storage_read_keys.clone(),
             unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
