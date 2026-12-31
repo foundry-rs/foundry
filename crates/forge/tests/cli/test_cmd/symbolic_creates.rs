@@ -1606,6 +1606,83 @@ Suite result: FAILED. 11 passed; 26 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Forge installs a few accounts itself, such as the one of its cheatcodes. A CREATE2 address with a
+// symbolic salt compares with theirs by preimage too, so its account is new. The sources must not
+// name the preimages, since the run also knows the hashes of literals.
+#[forgetest_init]
+fn symbolic_create2_address_is_no_account_of_forge(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicForgeAccounts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Account {
+    address public immutable owner;
+
+    constructor(address owner_) {
+        owner = owner_;
+    }
+}
+
+contract AccountFactory {
+    function createAccount(address owner, uint256 salt) external returns (Account) {
+        address account = getAddress(owner, salt);
+        if (account.code.length > 0) return Account(account);
+        return new Account{salt: bytes32(salt)}(owner);
+    }
+
+    function getAddress(address owner, uint256 salt) public view returns (address) {
+        bytes32 codeHash = keccak256(abi.encodePacked(type(Account).creationCode, abi.encode(owner)));
+        return address(
+            uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, codeHash))))
+        );
+    }
+}
+
+contract SymbolicForgeAccounts is Test {
+    AccountFactory factory;
+
+    function setUp() public {
+        factory = new AccountFactory();
+    }
+
+    function checkOwner(address owner, uint256 salt) public {
+        assert(factory.createAccount(owner, salt).owner() == owner);
+    }
+
+    function checkOwnerIsNotZero(address owner, uint256 salt) public {
+        assert(factory.createAccount(owner, salt).owner() != address(0));
+    }
+
+    function checkIsNew(address owner, uint256 salt) public view {
+        address account = factory.getAddress(owner, salt);
+        assert(account.code.length == 0 && account.balance == 0 && vm.getNonce(account) == 0);
+    }
+
+    // Two of these accounts have an address of CREATE.
+    function checkCreated(address creator) public view {
+        vm.assume(creator != 0x3462413Af4609098e1E27A490f554f260213D685);
+        vm.assume(creator != 0x3fAB184622Dc19b6109349B94811493BF2a45362);
+        assert(vm.computeCreateAddress(creator, 0).code.length == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicForgeAccounts")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicForgeAccounts.t.sol:SymbolicForgeAccounts
+[PASS] checkCreated(address) ([METRICS])
+[PASS] checkIsNew(address,uint256) ([METRICS])
+[PASS] checkOwner(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOwnerIsNotZero(address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // A CREATE2 in the test contract's constructor or `setUp` records its preimage, so a later CREATE2
 // with symbolic inputs collides with it exactly when the salts and initcode match.
 #[forgetest_init]

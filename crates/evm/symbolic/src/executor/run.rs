@@ -107,14 +107,25 @@ impl SymbolicExecutor {
                 self.cx.record_concrete_keccak_preimage_bytes(hash.into(), input);
             }
         }
-        // Record also those of the contracts that setup created with CREATE, found by trying the
-        // nonces of each account, and of the default caller, the hash of a name, which created the
-        // test contract. Where the bounded search misses one, a comparison with it can end
-        // incomplete.
-        let caller = b"foundry default caller";
-        let preimage =
-            caller.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte))).collect();
-        self.cx.record_derived_address_preimage(keccak256(caller).into(), preimage);
+        // Record also those of the default caller, which created the test contract, and of the
+        // contracts that setup created with CREATE, found by trying the nonces of each account.
+        // Where the bounded search misses one, a comparison with it can end incomplete.
+        let mut forge_accounts = vec![DEFAULT_CALLER_PREIMAGE];
+        // On a fork, a hashed address may name an account of the chain that the run reads as empty.
+        // The comparisons with the other accounts that Forge installs stay open there, so that a
+        // test which depends on such a read ends incomplete.
+        if executor.active_fork_id.is_none() {
+            forge_accounts.extend(FORGE_ACCOUNT_PREIMAGES);
+            let deployer = SymExpr::constant(&mut self.cx, address_word(HISTORY_DEPLOYER));
+            create_hash_address_word(&mut self.cx, &deployer, 0);
+        }
+        for bytes in forge_accounts {
+            let preimage = bytes
+                .iter()
+                .map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)))
+                .collect();
+            self.cx.record_derived_address_preimage(keccak256(bytes).into(), preimage);
+        }
         let mut accounts = executor.account_addresses.clone();
         accounts.sort_unstable();
         for &creator in &accounts {
