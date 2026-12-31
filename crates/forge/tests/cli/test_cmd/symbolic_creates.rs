@@ -1808,10 +1808,9 @@ contract MaskTest {
     );
 
     // When the addresses match, the mask is all ones and the deployment collides with setup.
-    // Without a replayable witness the result must stay incomplete.
-    assert_symbolic(cmd.args(symbolic_test("checkMask"))).failure().stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMask"))).failure().stdout_eq(str![[r#"
 ...
-[FAIL: incomplete symbolic execution [..]] checkMask(uint256,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMask(uint256,address) ([METRICS])
 ...
 "#]]);
 }

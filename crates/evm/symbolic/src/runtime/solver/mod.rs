@@ -199,6 +199,8 @@ pub(crate) struct SmtLibSubprocessSolver {
     unsat_by_anchor: HashMap<SymBoolExpr, Vec<Vec<SymBoolExpr>>>,
     unsat_index_entries: usize,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
+    /// The solver's last model that only the values of real hashes refute.
+    refuted_model: Option<SymbolicModel>,
     /// Joins the models of the constraint groups that the current call finds satisfiable.
     witness: SymbolicModel,
     /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
@@ -262,6 +264,7 @@ impl SmtLibSubprocessSolver {
             unsat_by_anchor: HashMap::default(),
             unsat_index_entries: 0,
             model_cache: HashMap::default(),
+            refuted_model: None,
             witness: SymbolicModel::default(),
             hard_arith_fallback_misses: HashSet::default(),
             skip_symbolic_len_axioms: false,
@@ -514,7 +517,7 @@ impl SmtLibSubprocessSolver {
                     // Name each variable, as a solver model does, so replay sets it.
                     model.extend(zeros);
                 } else {
-                    match self.model_normalized(cx, group, group, None) {
+                    match self.model_with_real_hashes(cx, group, group, None) {
                         Ok(assignments) => model.extend(assignments),
                         // A group can miss a concrete witness (e.g. for an opaque Keccak) that
                         // the bounded search over the original constraints would find.
@@ -523,7 +526,12 @@ impl SmtLibSubprocessSolver {
                             | SymbolicError::SolverUnknown
                             | SymbolicError::InvalidKeccakModel,
                         ) => {
-                            return self.model_normalized(cx, constraints, &normalized, congruence);
+                            return self.model_with_real_hashes(
+                                cx,
+                                constraints,
+                                &normalized,
+                                congruence,
+                            );
                         }
                         Err(err) => return Err(err),
                     }
@@ -536,7 +544,81 @@ impl SmtLibSubprocessSolver {
                 return Ok(model);
             }
         }
-        self.model_normalized(cx, constraints, &normalized, congruence.take())
+        self.model_with_real_hashes(cx, constraints, &normalized, congruence.take())
+    }
+
+    /// Returns a model like [`Self::model_normalized`].
+    ///
+    /// The solver gives a hash any value. If real hashes refute its model, this asks again with
+    /// the inputs that the model gives to the innermost hashes, which fix their values, and goes
+    /// on with the hashes of these hashes. The solver then finds the rest of the model, such as
+    /// the siblings of a Merkle proof, for hashes that exist.
+    fn model_with_real_hashes(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+        congruence: Option<CongruencePlan>,
+    ) -> Result<SymbolicModel, SymbolicError> {
+        self.refuted_model = None;
+        let result = self.model_normalized(cx, constraints, smt_constraints, congruence);
+        if !matches!(result, Err(SymbolicError::InvalidKeccakModel)) {
+            return result;
+        }
+
+        let mut hashes = Vec::new();
+        let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
+            if matches!(expr.kind(), SymExprKind::Keccak { .. }) {
+                let mut symbols = SymbolicVars::default();
+                collect_unique_eval_vars([expr], std::iter::empty(), &mut symbols);
+                hashes.push((expr.clone(), symbols));
+            }
+            ControlFlow::Continue(())
+        });
+        let mut pinned = constraints.to_vec();
+        let mut inputs = SymbolicModel::default();
+        while !hashes.is_empty() {
+            let Some(mut model) = self.refuted_model.take() else { break };
+            // Normalization can leave a pinned input out of the next model.
+            model.extend(&inputs);
+            for (hash, symbols) in &hashes {
+                let depends_on_hash = visit_unique([hash], std::iter::empty(), |expr| {
+                    if expr != hash && hashes.iter().any(|(other, _)| other == expr) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+                if depends_on_hash {
+                    continue;
+                }
+                for &symbol in symbols {
+                    let value = model.get(&symbol).copied().unwrap_or_default();
+                    if inputs.insert(symbol, value).is_none() {
+                        let input = SymExpr::get_var(cx, symbol);
+                        let value = SymExpr::constant(cx, value);
+                        pinned.push(SymBoolExpr::eq(cx, input, value));
+                    }
+                }
+            }
+            hashes.retain(|(hash, symbols)| {
+                let known = symbols.iter().all(|symbol| inputs.contains_key(symbol));
+                if known && let Ok(value) = hash.eval_model(&model) {
+                    // An equality with a hash that the run knows would only compare the inputs.
+                    let value = SymExpr::constant(cx, value);
+                    pinned.push(SymBoolExpr::cmp(cx, SymCmpOp::Ule, value.clone(), hash.clone()));
+                    pinned.push(SymBoolExpr::cmp(cx, SymCmpOp::Ule, hash.clone(), value));
+                }
+                !known
+            });
+            let normalized =
+                normalize_constraints_for_solver_cached(cx, &pinned, &mut self.normalization_cache);
+            if let Ok(model) = self.model_normalized(cx, &pinned, &normalized, None) {
+                return Ok(model);
+            }
+        }
+        result
     }
 
     fn model_normalized(
@@ -652,7 +734,7 @@ impl SmtLibSubprocessSolver {
                     let mut model =
                         parse_model_for_plan(cx, &output, constraints, &working_smt, &plan)?;
                     plan.expand_model(&mut model);
-                    validate_parsed_model(constraints, model).inspect(|model| {
+                    self.validated_model(constraints, model).inspect(|model| {
                         self.cache_sat_model(cache_key, model.clone());
                     })
                 }
@@ -686,7 +768,7 @@ impl SmtLibSubprocessSolver {
                     plan.expand_model(&mut model);
                     let conflicts = plan.find_conflicts(&model)?;
                     if conflicts.is_empty() {
-                        let model = validate_parsed_model(constraints, model)?;
+                        let model = self.validated_model(constraints, model)?;
                         self.cache_sat_model(cache_key, model.clone());
                         return Ok(model);
                     }
@@ -722,6 +804,22 @@ impl SmtLibSubprocessSolver {
             }
         }
         Err(SymbolicError::SolverUnknown)
+    }
+
+    /// Returns `model` if it satisfies `constraints`, and keeps it if only real hashes refute it.
+    fn validated_model(
+        &mut self,
+        constraints: &[SymBoolExpr],
+        model: SymbolicModel,
+    ) -> Result<SymbolicModel, SymbolicError> {
+        match validate_parsed_model(constraints, &model) {
+            Ok(()) => Ok(model),
+            Err(err) => {
+                self.refuted_model =
+                    matches!(err, SymbolicError::InvalidKeccakModel).then_some(model);
+                Err(err)
+            }
+        }
     }
 
     /// Decides the normalized groups of `constraints` that share no variable or congruent hash one
@@ -2290,8 +2388,8 @@ fn run_solver_commands(
         let mut saw_unsat = false;
         let mut saw_invalid_sat_model = false;
         let mut errors = Vec::new();
-        // The first invalid model's error, and how many later ones repeated it.
-        let mut invalid_model = None::<SymbolicError>;
+        // The first invalid model's error and output, and how many later ones repeated the error.
+        let mut invalid_model = None::<(SymbolicError, String)>;
         let mut repeated_invalid_models = 0;
         let mut decisive = None;
         let mut summaries = Vec::new();
@@ -2427,11 +2525,11 @@ fn run_solver_commands(
                         saw_invalid_sat_model = true;
                         errors.push(format!("{display}: {err}"));
                         match &invalid_model {
-                            Some(first) if first.to_string() == err.to_string() => {
+                            Some((first, _)) if first.to_string() == err.to_string() => {
                                 repeated_invalid_models += 1;
                             }
                             Some(_) => {}
-                            None => invalid_model = Some(err),
+                            None => invalid_model = Some((err, output)),
                         }
                         continue;
                     }
@@ -2509,16 +2607,17 @@ fn run_solver_commands(
             // One message serves when several solvers' models failed the same check and nothing
             // else went wrong. A solver that answered unsat disagrees with a model that only
             // contradicts the Keccak heuristic, so that disagreement stays a solver error.
+            // Otherwise such a model goes to the caller, which validates it again and can use it.
             match invalid_model {
-                Some(SymbolicError::InvalidKeccakModel) if saw_unsat => {
+                Some((SymbolicError::InvalidKeccakModel, _)) if saw_unsat => {
                     Err(SymbolicError::Solver(errors.join("; ")))
                 }
-                Some(SymbolicError::InvalidKeccakModel)
+                Some((SymbolicError::InvalidKeccakModel, output))
                     if repeated_invalid_models + 1 == errors.len() =>
                 {
-                    Err(SymbolicError::InvalidKeccakModel)
+                    Ok(output)
                 }
-                Some(err)
+                Some((err, _))
                     if repeated_invalid_models > 0
                         && repeated_invalid_models + 1 == errors.len() =>
                 {
@@ -3162,9 +3261,9 @@ fn parse_and_validate_model(
     cx: &SymCx,
     output: &str,
     constraints: &[SymBoolExpr],
-) -> Result<SymbolicModel, SymbolicError> {
+) -> Result<(), SymbolicError> {
     let vars = collect_constraint_vars(constraints);
-    validate_parsed_model(constraints, parse_model_for_vars(cx, output, vars)?)
+    validate_parsed_model(constraints, &parse_model_for_vars(cx, output, vars)?)
 }
 
 fn parse_model_for_plan(
@@ -3198,17 +3297,17 @@ fn parse_model_for_vars(
 
 fn validate_parsed_model(
     constraints: &[SymBoolExpr],
-    model: SymbolicModel,
-) -> Result<SymbolicModel, SymbolicError> {
-    if eval_model_constraints(constraints, &model) {
-        return Ok(model);
+    model: &SymbolicModel,
+) -> Result<(), SymbolicError> {
+    if eval_model_constraints(constraints, model) {
+        return Ok(());
     }
     // Blame the hash heuristics only when every constraint the model fails depends on them, so an
     // unrelated encoding bug on a path that also hashes still fails loudly. A SHA256 hash the model
     // leaves free evaluates to the hash of its input, which the solver does not know.
     let keccak_only = constraints
         .iter()
-        .filter(|constraint| !eval_model_constraints(std::slice::from_ref(constraint), &model))
+        .filter(|constraint| !eval_model_constraints(std::slice::from_ref(constraint), model))
         .all(|constraint| {
             constraint.visit_bool(|expr| {
                 matches!(

@@ -1452,3 +1452,90 @@ Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
 "#
     ]]);
 }
+
+// The solver gives a hash any value. Its model is refuted then, but the hash inputs in it lead to a
+// counterexample if the rest of the path can follow the real hashes.
+#[forgetest_init]
+fn symbolic_counterexamples_follow_real_hashes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRealHashes.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Wallet {}
+
+contract Airdrop {
+    bytes32 immutable root;
+
+    constructor(bytes32 root_) {
+        root = root_;
+    }
+
+    function claim(address user, uint256 amount, bytes32 sibling) external view {
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(user, amount))));
+        bytes32 node = leaf < sibling
+            ? keccak256(abi.encodePacked(leaf, sibling))
+            : keccak256(abi.encodePacked(sibling, leaf));
+        require(node == root);
+    }
+}
+
+contract SymbolicRealHashes is Test {
+    bytes32 known;
+
+    function setUp() public {
+        known = keccak256(abi.encode(known, known));
+    }
+
+    function checkUserIsNoWallet(address user, uint256 salt) public {
+        assert(user != address(new Wallet{salt: bytes32(salt)}()));
+    }
+
+    function checkClaim(bytes32 root, address user, uint256 amount, bytes32 sibling) public {
+        Airdrop airdrop = new Airdrop(root);
+        try airdrop.claim(user, amount, sibling) {
+            assert(amount < 1000);
+        } catch {}
+    }
+
+    function checkCommitment(bytes32 commitment, uint256 secret, uint256 number) public pure {
+        vm.assume(number * 3 == 27);
+        assert(keccak256(abi.encode(secret, number)) != commitment);
+    }
+
+    function checkDifference(uint256 x, uint256 y) public pure {
+        unchecked {
+            assert(uint256(keccak256(abi.encode(x))) - y != 7);
+        }
+    }
+
+    // The model may name two words whose hash the run knows.
+    function checkRoot(bytes32 root, bytes32 left, bytes32 right) public pure {
+        assert(keccak256(abi.encode(left, right)) != root);
+    }
+
+    // Must stay incomplete: no input with this hash is known.
+    function checkUnknownInput(uint256 x) public pure {
+        assert(uint256(keccak256(abi.encode(x))) != 2 ** 255 + 1);
+    }
+}
+"#,
+    );
+
+    // The second run validates the models of a portfolio.
+    for args in [&[][..], &["--symbolic-solver-portfolio", "z3 -in -smt2,z3 -smt2 -in"]] {
+        cmd.forge_fuse().args(symbolic_contract("SymbolicRealHashes")).args(args);
+        assert_symbolic_witness(&mut cmd).failure().stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicRealHashes.t.sol:SymbolicRealHashes
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkClaim(bytes32,address,uint256,bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCommitment(bytes32,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDifference(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRoot(bytes32,bytes32,bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkUnknownInput(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUserIsNoWallet(address,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
+}
