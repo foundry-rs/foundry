@@ -1634,6 +1634,21 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
+    /// Drops the blank lines inside the span, as its code is laid out anew. Disabled code is copied
+    /// with its blank lines.
+    fn drop_blank_lines(&mut self, span: Span) {
+        let mut kept = Vec::new();
+        while self.peek_comment().is_some_and(|cmnt| cmnt.pos() < span.hi()) {
+            let cmnt = self.next_comment().unwrap();
+            if !cmnt.style.is_blank() || cmnt.pos() < span.lo() {
+                kept.push(cmnt);
+            }
+        }
+        for cmnt in kept.into_iter().rev() {
+            self.comments.push_front(cmnt);
+        }
+    }
+
     /// Returns `true` if the next comment is a mixed comment that starts before the given
     /// position.
     fn peek_mixed_comment_before(&self, pos: Option<BytePos>) -> bool {

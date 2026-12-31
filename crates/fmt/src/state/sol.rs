@@ -152,6 +152,15 @@ impl<'ast> State<'_, 'ast> {
             if skip_ws { CommentConfig::skip_leading_ws(false) } else { CommentConfig::default() },
         );
 
+        if !matches!(
+            kind,
+            ast::ItemKind::Contract(_)
+                | ast::ItemKind::Function(_)
+                | ast::ItemKind::Struct(_)
+                | ast::ItemKind::Enum(_)
+        ) {
+            self.drop_blank_lines(span);
+        }
         let is_copied = match kind {
             // These are copied as a whole, even if only a part of them is disabled.
             ast::ItemKind::Pragma(_)
@@ -388,6 +397,7 @@ impl<'ast> State<'_, 'ast> {
             .unwrap_or(name.span.hi());
         let body_lo = body.first().map_or(span.hi(), |item| item.span.lo());
         let brace = self.find_opening_brace(Span::new(header_hi, body_lo));
+        self.drop_blank_lines(span.with_hi(brace.unwrap_or(header_hi)));
 
         self.s.cbox(self.ind);
         if brace.is_none_or(|brace| {
@@ -550,6 +560,7 @@ impl<'ast> State<'_, 'ast> {
         let ind = if self.estimate_size(name.span) + 8 >= self.space_left() { self.ind } else { 0 };
         let brace = self.find_opening_brace(span.with_lo(name.span.hi())).unwrap();
         let head = span.with_hi(brace + BytePos(1));
+        self.drop_blank_lines(head);
         self.s.ibox(self.ind);
         if !self.print_span_if_partially_disabled(head) {
             self.word("struct");
@@ -569,6 +580,7 @@ impl<'ast> State<'_, 'ast> {
             let semicolon = self.find_uncommented_char(span.with_lo(var.span.hi()), ';').unwrap();
             let field = var.span.with_hi(semicolon + BytePos(1));
             self.print_comments(field.lo(), CommentConfig::default());
+            self.drop_blank_lines(field);
             if !self.print_span_if_partially_disabled(field) {
                 self.print_var_def(var);
                 self.print_comments_before_semicolon(semicolon);
@@ -596,6 +608,7 @@ impl<'ast> State<'_, 'ast> {
         let ast::ItemEnum { name, variants } = enm;
         let brace = self.find_opening_brace(span.with_lo(name.span.hi())).unwrap();
         let head = span.with_hi(brace + BytePos(1));
+        self.drop_blank_lines(head);
         self.s.cbox(self.ind);
         if !self.print_span_if_partially_disabled(head) {
             self.word("enum ");
@@ -615,6 +628,7 @@ impl<'ast> State<'_, 'ast> {
                 let comma = self.find_uncommented_char(span.with_lo(ident.span.hi()), ',').unwrap();
                 ident.span.with_hi(comma + BytePos(1))
             };
+            self.drop_blank_lines(variant);
             if !self.print_span_if_partially_disabled(variant) {
                 self.print_ident(ident);
                 if !pos.is_last {
@@ -661,6 +675,7 @@ impl<'ast> State<'_, 'ast> {
             ..
         } = *header;
 
+        self.drop_blank_lines(Span::new(header.span.lo(), body_span.lo()));
         self.s.cbox(self.ind);
 
         // Print fn name and params
@@ -2301,7 +2316,23 @@ impl<'ast> State<'_, 'ast> {
         let ast::Stmt { span, ref kind, .. } = *stmt;
 
         // Handle disabled statements.
-        if self.handle_span(span, false) {
+        self.print_comments(span.lo(), CommentConfig::default());
+        self.drop_blank_lines(match kind {
+            // Only the head, as blocks keep their blank lines.
+            ast::StmtKind::Assembly(assembly) => span.until(assembly.block.span),
+            ast::StmtKind::DoWhile(body, _)
+            | ast::StmtKind::For { body, .. }
+            | ast::StmtKind::If(_, body, _)
+            | ast::StmtKind::While(_, body) => span.until(body.span),
+            ast::StmtKind::Try(ast::StmtTry { clauses, .. }) => {
+                clauses.first().map_or(span, |clause| span.until(clause.block.span))
+            }
+            ast::StmtKind::Block(_) | ast::StmtKind::UncheckedBlock(_) => {
+                span.with_hi(self.find_opening_brace(span).unwrap())
+            }
+            _ => span,
+        });
+        if self.print_span_if_disabled(span) {
             self.print_trailing_comment_no_break(stmt.span.hi(), next_pos);
             return;
         }
@@ -2323,6 +2354,7 @@ impl<'ast> State<'_, 'ast> {
             ast::StmtKind::Continue => self.word("continue"),
             ast::StmtKind::DoWhile(body, cond) => {
                 self.print_word_at(span.lo(), "do ");
+                self.drop_blank_lines(span.with_lo(body.span.hi()));
                 self.print_stmt_as_block(body, cond.span.lo(), false);
                 self.nbsp();
                 let while_pos = self.find_uncommented_char(body.span.between(cond.span), 'w');
@@ -2636,11 +2668,11 @@ impl<'ast> State<'_, 'ast> {
         let mut prev_then = then;
         let mut current_else = els_opt.as_deref();
         while let Some(els) = current_else {
+            let body = if let ast::StmtKind::If(_, then, _) = &els.kind { then } else { els };
+            self.drop_blank_lines(prev_then.span.between(body.span));
             if self.ends_with('}') {
                 // If there are comments with line breaks, don't add spaces to mixed comments
-                if self.has_comment_before_with(els.span.lo(), |cmnt| {
-                    !cmnt.style.is_mixed() && !cmnt.style.is_blank()
-                }) {
+                if self.has_comment_before_with(els.span.lo(), |cmnt| !cmnt.style.is_mixed()) {
                     // If last comment is miced, ensure line break
                     if self
                         .print_comments(els.span.lo(), CommentConfig::skip_ws().mixed_no_break())
@@ -2827,6 +2859,7 @@ impl<'ast> State<'_, 'ast> {
             for (pos, ast::TryCatchClause { name, args, block, span: catch_span }) in
                 other.iter().delimited()
             {
+                self.drop_blank_lines(Span::new(prev_hi, block.span.lo()));
                 let head_hi = args.last().map_or(catch_span.lo(), |arg| arg.span.hi());
                 let current_block_multiline = self.is_multiline_clause(head_hi, block);
                 let ind = if current_block_multiline { 0 } else { self.ind };

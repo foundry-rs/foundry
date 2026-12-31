@@ -797,7 +797,6 @@ fn array_type_comment_before_bracket_is_idempotent() {
     function f() external {
         uint256 /* first */ [
             /* second */
-
             3] memory values;
     }
 }
@@ -2543,6 +2542,144 @@ fn blank_lines_inside_yul_statements_are_dropped() {
             let c := b(a)
             for {} a {} { b() }
         }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn blank_lines_inside_statements_are_dropped() {
+    let source = r#"error E
+
+(uint256 a);
+
+contract C is
+
+    A,
+
+    B
+
+{
+    using L for
+
+        uint256;
+    mapping
+
+    (address => uint256) m;
+
+    struct S
+
+    {
+        uint256
+
+        a;
+    }
+
+    function f
+
+    (uint256 a)
+
+        public
+
+        returns (uint256)
+
+    {
+        a = "b"
+
+        "c";
+        unchecked
+
+        {
+            a = 1;
+        }
+        b = new
+
+            uint256[](3);
+        do
+
+        {
+            c();
+        }
+
+        while
+
+        (a > 0);
+        if
+
+        (a > 0) c();
+
+        else
+
+        d();
+        try
+
+        this.f(1)
+
+        returns (uint256)
+
+        {
+            c();
+        } catch
+
+        Error
+
+        (string memory)
+
+        {
+            c();
+        }
+        x[a] =
+
+            keccak256(
+
+                abi.encode(someLongArgument, anotherLongArgument, a)
+
+            );
+        assembly
+
+        {
+            c := 1
+        }
+        return hex"00"
+
+            hex"11"
+
+            hex"22";
+    }
+}
+"#;
+    let expected = r#"error E(uint256 a);
+
+contract C is A, B {
+    using L for uint256;
+    mapping(address => uint256) m;
+
+    struct S {
+        uint256 a;
+    }
+
+    function f(uint256 a) public returns (uint256) {
+        a = "b" "c";
+        unchecked {
+            a = 1;
+        }
+        b = new uint256[](3);
+        do {
+            c();
+        } while (a > 0);
+        if (a > 0) c();
+        else d();
+        try this.f(1) returns (uint256) {
+            c();
+        } catch Error(string memory) {
+            c();
+        }
+        x[a] = keccak256(abi.encode(someLongArgument, anotherLongArgument, a));
+        assembly {
+            c := 1
+        }
+        return hex"00" hex"11" hex"22";
     }
 }
 "#;
