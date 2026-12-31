@@ -975,6 +975,7 @@ impl SmtLibSubprocessSolver {
                 // sub-group has a witness whose union validates/repairs to a storage-consistent
                 // model, we avoid calling the external solver on the merged component.
                 let mut all_sat = true;
+                let mut deferred = Vec::new();
                 for group in &groups {
                     match self.is_sat_normalized(
                         cx,
@@ -982,6 +983,34 @@ impl SmtLibSubprocessSolver {
                         group,
                         None,
                         defer_hard_arith_without_witness,
+                        GroupSplitMode::None,
+                    ) {
+                        Ok(BranchFeasibility::Unsat) => {
+                            self.cache_unsat_superset(cache_key);
+                            return Ok(BranchFeasibility::Unsat);
+                        }
+                        Ok(BranchFeasibility::Sat) => {}
+                        Ok(BranchFeasibility::NeedsSolver) => deferred.push(group),
+                        Err(SymbolicError::SolverUnknown) => all_sat = false,
+                        Err(err) => return Err(err),
+                    }
+                }
+                // Unless the component is deferred too, the solver gets its deferred groups first:
+                // the answer for a group also serves the other combinations that contain it.
+                if !deferred.is_empty() {
+                    all_sat &= hard_arith_fallback_first_vars(cx, smt_constraints)
+                        .is_none_or(|vars| vars > HARD_ARITH_DEFER_MAX_VARS);
+                }
+                for group in deferred {
+                    if !all_sat {
+                        break;
+                    }
+                    match self.is_sat_normalized(
+                        cx,
+                        group,
+                        group,
+                        None,
+                        false,
                         GroupSplitMode::None,
                     ) {
                         Ok(BranchFeasibility::Unsat) => {

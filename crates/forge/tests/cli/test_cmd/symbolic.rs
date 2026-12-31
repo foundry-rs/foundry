@@ -15966,6 +15966,56 @@ contract SymbolicIndependentGroups is Test {
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
+// Reads of one array couple the constraints of independent picks. The solver still decides each
+// pick once, instead of every combination of the branches of the others.
+#[forgetest_init]
+fn symbolic_decides_storage_coupled_groups_once(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCoupledGroups.t.sol",
+        r#"
+contract SymbolicCoupledGroups {
+    address[] actors;
+
+    function setUp() public {
+        actors.push(address(0x1001));
+        actors.push(address(0x1002));
+        actors.push(address(0x1003));
+    }
+
+    function pick(uint256 i) internal view returns (uint256) {
+        address actor = actors[i % 3];
+        if (actor == address(0x1001)) return 1;
+        assert(actor != address(0));
+        return 0;
+    }
+
+    function checkFivePicks(uint256 a, uint256 b, uint256 c, uint256 d, uint256 e) public view {
+        assert(pick(a) + pick(b) + pick(c) + pick(d) + pick(e) <= 5);
+    }
+
+    // Every index is a multiple of three.
+    function checkOnePickDiffers(uint256 a, uint256 b, uint256 c, uint256 d, uint256 e)
+        public
+        view
+    {
+        assert(pick(a) + pick(b) + pick(c) + pick(d) + pick(e) < 5);
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicCoupledGroups"), false);
+    let result =
+        json_test_result(&output, "checkFivePicks(uint256,uint256,uint256,uint256,uint256)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries <= 10, "expected at most 10 SMT queries, got {smt_queries}");
+    let result =
+        json_test_result(&output, "checkOnePickDiffers(uint256,uint256,uint256,uint256,uint256)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 // Each config word packs a pinned address beside a field the quote reads. A local witness for a
 // checked product's branch must keep the pinned address while it varies the rest of the word, or
 // the branch goes to a solver that times out on 256-bit products. A zero
