@@ -1516,7 +1516,8 @@ impl SymbolicExecutor {
         if let Some(constraints) = self.constraints_for_condition(state, unmatched_condition)? {
             let mut branch = state.clone();
             branch.constraints = constraints;
-            let return_data = accesses_return_data(&mut self.cx, Some(&record), Address::ZERO);
+            // An account with no recorded accesses has none, whatever `Address::ZERO` recorded.
+            let return_data = accesses_return_data(&mut self.cx, None, Address::ZERO);
             complete_cheatcode_call(&mut self.cx, &mut branch, out_offset, out_size, return_data)?;
             branches.push_back(branch);
         }
@@ -1558,7 +1559,7 @@ impl SymbolicExecutor {
             }
         }
 
-        Ok(accesses_return_data(&mut self.cx, Some(&record), Address::ZERO))
+        Ok(accesses_return_data(&mut self.cx, None, Address::ZERO))
     }
 
     /// Reverts a cheatcode call whose arguments Forge rejects, reading its input from `input`

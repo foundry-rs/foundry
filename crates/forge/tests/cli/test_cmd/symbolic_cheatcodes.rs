@@ -10019,6 +10019,57 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
     );
 }
 
+// Like Forge, `vm.accesses` returns no accesses for an account without recorded ones, even when
+// `address(0)` recorded some, while `address(0)` keeps its own.
+#[forgetest_init]
+fn symbolic_vm_accesses_miss_ignores_zero_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicAccessesMiss.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicAccessesMiss is Test {
+    function setUp() public {
+        // Writes 1 to slot 7.
+        vm.etch(address(0), hex"600160075500");
+        vm.record();
+        (bool ok,) = address(0).call("");
+        require(ok);
+        vm.stopRecord();
+        (, bytes32[] memory writes) = vm.accesses(address(0xBEEF));
+        require(writes.length == 0);
+    }
+
+    function testAccessesMiss() public {
+        checkAccessesMiss();
+    }
+
+    function checkAccessesMiss() public {
+        (, bytes32[] memory writes) = vm.accesses(address(0xBEEF));
+        assert(writes.length == 0);
+        (, writes) = vm.accesses(address(0xCAFE));
+        assert(writes.length == 0);
+        (, writes) = vm.accesses(address(0));
+        assert(writes.length == 1 && writes[0] == bytes32(uint256(7)));
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--match-test", "testAccessesMiss"]).assert_success();
+    cmd.forge_fuse();
+
+    assert_symbolic_witness(cmd.args(symbolic_test("checkAccessesMiss"))).success().stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicAccessesMiss.t.sol:SymbolicAccessesMiss
+[PASS] checkAccessesMiss() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
 #[forgetest_init]
 fn symbolic_vm_bound_invalid_range_fails_without_stuck(prj: _, cmd: _) {
     prj.add_test(
