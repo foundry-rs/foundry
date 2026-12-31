@@ -329,4 +329,22 @@ contract IfStatement {
             doIt(); // keep going
         }
     }
+
+    function blankLineBeforeElse() external {
+        if (condition) {
+            execute();
+            execute();
+        } else if (anotherLongCondition) {
+            execute();
+            execute();
+        } /* mixed */ else if (thirdCondition) {
+            execute();
+            execute();
+        }
+        // isolated
+        else {
+            execute();
+            execute();
+        }
+    }
 }

@@ -2471,7 +2471,9 @@ impl<'ast> State<'_, 'ast> {
         while let Some(els) = current_else {
             if self.ends_with('}') {
                 // If there are comments with line breaks, don't add spaces to mixed comments
-                if self.has_comment_before_with(els.span.lo(), |cmnt| !cmnt.style.is_mixed()) {
+                if self.has_comment_before_with(els.span.lo(), |cmnt| {
+                    !cmnt.style.is_mixed() && !cmnt.style.is_blank()
+                }) {
                     // If last comment is miced, ensure line break
                     if self
                         .print_comments(els.span.lo(), CommentConfig::skip_ws().mixed_no_break())
