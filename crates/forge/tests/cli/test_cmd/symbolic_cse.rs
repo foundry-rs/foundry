@@ -984,3 +984,99 @@ contract SymbolicCseNestedTransientTest is Test {
     assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
     assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
 }
+
+// CSE summary instantiation must observe `vm.prank(sender, origin)` / `vm.startPrank(sender,
+// origin)` overrides via `child.origin()` rather than substituting the unpranked `origin_word`.
+#[forgetest_init]
+fn symbolic_cse_respects_prank_origin_override(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCsePrankOrigin.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+contract OriginCallee {
+    function isBeefOrigin() external view returns (bool) {
+        return tx.origin == address(0xBEEF);
+    }
+
+    function readOrigin() external view returns (address) {
+        return tx.origin;
+    }
+}
+
+contract SymbolicCsePrankOriginTest is Test {
+    OriginCallee callee;
+
+    function setUp() public {
+        callee = new OriginCallee();
+    }
+
+    function check_prank_origin_override_caught(address caller) external {
+        vm.assume(caller != address(0));
+        // Warm up the summary on the first two calls so the pranked third call hits the cache.
+        assertFalse(callee.isBeefOrigin());
+        assertFalse(callee.isBeefOrigin());
+        vm.prank(caller, address(0xBEEF));
+        assertFalse(callee.isBeefOrigin());
+    }
+
+    function check_prank_origin_override_observed(address caller) external {
+        vm.assume(caller != address(0));
+        address orig = tx.origin;
+        assertEq(callee.readOrigin(), orig);
+        assertEq(callee.readOrigin(), orig);
+        vm.prank(caller, address(0xBEEF));
+        assertEq(callee.readOrigin(), address(0xBEEF));
+    }
+}
+"#,
+    );
+
+    let fail_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--symbolic-cse",
+            "--json",
+            "--match-test",
+            "^check_prank_origin_override_caught\\(",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let fail = json_test_result(&fail_out, "check_prank_origin_override_caught(address)");
+    assert_eq!(fail["symbolic"]["status"], "fail_counterexample", "{fail}");
+    assert_eq!(fail["symbolic"]["replay"]["status"], "confirmed", "{fail}");
+    assert!(
+        fail["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0) >= 2,
+        "expected summary cache hits including pranked call: {fail}"
+    );
+
+    let pass_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--symbolic-cse",
+            "--json",
+            "--match-test",
+            "^check_prank_origin_override_observed\\(",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let pass = json_test_result(&pass_out, "check_prank_origin_override_observed(address)");
+    assert_eq!(pass["symbolic"]["status"], "pass", "{pass}");
+    assert!(
+        pass["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0) >= 2,
+        "expected summary cache hits including pranked call: {pass}"
+    );
+}

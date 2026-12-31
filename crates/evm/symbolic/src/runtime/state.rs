@@ -4592,6 +4592,11 @@ impl SymbolicPranks {
     fn set_origin(&mut self, transaction_origin: &SymExpr, origin: SymExpr) {
         self.origin_override = (origin != *transaction_origin).then_some(origin);
     }
+
+    /// Returns whether any caller/origin prank is currently queued at any call depth.
+    pub(crate) fn has_active_pranks(&self) -> bool {
+        !self.by_depth.is_empty()
+    }
 }
 
 /// Forge's `Prank`, with the words of its accounts.

@@ -695,6 +695,10 @@ impl SymbolicExecutor {
         if summary.concrete_storage_accounts.contains(&child.storage_address) {
             return Ok(false);
         }
+        // Nested calls inside a summary would not observe an active prank queued on the path.
+        if !summary.dependencies.is_empty() && child.pranks.has_active_pranks() {
+            return Ok(false);
+        }
         // Verify every bottom-up dependency still has the same runtime bytecode (e.g. not etched).
         for &(dep_addr, expected_hash) in &summary.dependencies {
             let mut world = child.world.clone();
@@ -1172,7 +1176,7 @@ impl SymbolicExecutor {
             let mut subst = SummarySubstitutor::new();
             subst.insert_initial(summary.params.self_address, child.address_word.clone());
             subst.insert_initial(summary.params.caller, child.caller_word.clone());
-            subst.insert_initial(summary.params.origin, child.origin_word.clone());
+            subst.insert_initial(summary.params.origin, child.origin().clone());
             subst.insert_initial(summary.params.callvalue, child.callvalue.clone());
             subst.insert_initial(summary.params.chain_id, child.block.chain_id.clone());
             subst.insert_initial(summary.params.coinbase, coinbase_expr.clone());
@@ -1306,6 +1310,9 @@ impl SymbolicExecutor {
             }
 
             branch_child.reads_origin |= branch.reads_origin;
+            if branch.reads_origin && self.summary_extraction.is_none() {
+                self.observe_sender(branch_child.origin());
+            }
             let substituted_return_data =
                 subst.subst_return_data(&mut self.cx, &branch.return_data);
             branch_child.frame.return_data = substituted_return_data;

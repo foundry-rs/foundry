@@ -333,6 +333,9 @@ struct ChcLoopStep {
     transitions: Vec<ChcTransition>,
     exits: Vec<PathState>,
     in_loop_bad: Vec<ChcBadQuery>,
+    /// Whether any non-trap instruction in the loop body may expand `MSIZE` beyond the loop
+    /// header's pre-loop memory size.
+    expands_msize: bool,
 }
 
 /// Complete CHC extraction for one loop header.
@@ -1740,39 +1743,8 @@ impl SymbolicExecutor {
                 }
                 Ok(mod_set.record_mem_write(offset, size))
             }
-            opcode::MLOAD => {
-                let offset = state.stack.peek(0)?;
-                let expands = match state
-                    .constrained_word(&mut self.cx, offset)
-                    .and_then(|v| usize::try_from(v).ok())
-                {
-                    Some(offset) => {
-                        let needed = SymMemory::size_after_access(offset, 32);
-                        pre_loop_msize.is_none_or(|base| needed > base)
-                    }
-                    None => true,
-                };
-                Ok(expands && mod_set.record_dynamic_msize())
-            }
-            opcode::KECCAK256 => {
-                let offset = state.stack.peek(0)?;
-                let size = state.stack.peek(1)?;
-                let concrete_size = state.constrained_word(&mut self.cx, size);
-                if concrete_size == Some(U256::ZERO) {
-                    return Ok(false);
-                }
-                let expands = match (
-                    state
-                        .constrained_word(&mut self.cx, offset)
-                        .and_then(|v| usize::try_from(v).ok()),
-                    concrete_size.and_then(|v| usize::try_from(v).ok()),
-                ) {
-                    (Some(offset), Some(size)) => {
-                        let needed = SymMemory::size_after_access(offset, size);
-                        pre_loop_msize.is_none_or(|base| needed > base)
-                    }
-                    _ => true,
-                };
+            opcode::MLOAD | opcode::KECCAK256 => {
+                let expands = self.op_may_expand_msize(state, op, pre_loop_msize)?;
                 Ok(expands && mod_set.record_dynamic_msize())
             }
             opcode::MSIZE => Err(SymbolicError::Unsupported("loopInvariant body reads MSIZE")),
@@ -2000,8 +1972,13 @@ impl SymbolicExecutor {
             let mut bad_queries = step.in_loop_bad;
             let mut post_ok_paths = 0usize;
             for exit_state in step.exits {
-                let Some((exit_bad, ok_count)) =
-                    self.extract_chc_post_loop_bad(executor, code, exit_state, used_paths)?
+                let Some((exit_bad, ok_count)) = self.extract_chc_post_loop_bad(
+                    executor,
+                    code,
+                    exit_state,
+                    used_paths,
+                    step.expands_msize,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -2072,6 +2049,56 @@ impl SymbolicExecutor {
         }
     }
 
+    /// Returns whether `MLOAD` or `KECCAK256` about to execute on `state` can expand `MSIZE`
+    /// beyond `pre_loop_msize`.
+    fn op_may_expand_msize(
+        &mut self,
+        state: &PathState,
+        op: u8,
+        pre_loop_msize: Option<usize>,
+    ) -> Result<bool, SymbolicError> {
+        match op {
+            opcode::MLOAD => {
+                let offset = state.stack.peek(0)?;
+                Ok(
+                    match state
+                        .constrained_word(&mut self.cx, offset)
+                        .and_then(|v| usize::try_from(v).ok())
+                    {
+                        Some(offset) => {
+                            let needed = SymMemory::size_after_access(offset, 32);
+                            pre_loop_msize.is_none_or(|base| needed > base)
+                        }
+                        None => true,
+                    },
+                )
+            }
+            opcode::KECCAK256 => {
+                let offset = state.stack.peek(0)?;
+                let size = state.stack.peek(1)?;
+                let concrete_size = state.constrained_word(&mut self.cx, size);
+                if concrete_size == Some(U256::ZERO) {
+                    return Ok(false);
+                }
+                Ok(
+                    match (
+                        state
+                            .constrained_word(&mut self.cx, offset)
+                            .and_then(|v| usize::try_from(v).ok()),
+                        concrete_size.and_then(|v| usize::try_from(v).ok()),
+                    ) {
+                        (Some(offset), Some(size)) => {
+                            let needed = SymMemory::size_after_access(offset, size);
+                            pre_loop_msize.is_none_or(|base| needed > base)
+                        }
+                        _ => true,
+                    },
+                )
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Explores one symbolic iteration from `havoc_state` at `loop_cfg.header_pc` to extract
     /// back-edge transitions, post-loop exit states, and in-loop failure conditions.
     fn extract_chc_loop_step(
@@ -2083,11 +2110,14 @@ impl SymbolicExecutor {
         used_paths: usize,
         base_next_symbol: usize,
     ) -> Result<Option<ChcLoopStep>, SymbolicError> {
+        let header_msize = havoc_state.memory.size_word(&mut self.cx);
+        let pre_loop_msize = header_msize.as_const().and_then(|v| usize::try_from(v).ok());
         let mut queue = VecDeque::new();
         queue.push_back((havoc_state, true));
         let mut transitions = Vec::new();
         let mut exits = Vec::new();
         let mut in_loop_bad = Vec::new();
+        let mut expands_msize = false;
         let mut steps = 0usize;
         let mut paths = 0usize;
 
@@ -2143,17 +2173,35 @@ impl SymbolicExecutor {
                     break;
                 };
 
-                // Reject any memory/storage/call/log/create mutations inside the CHC loop body
-                // (allow `MSTORE` inside `trap_only_pcs`, which only encodes Solidity Panic
-                // revert payloads immediately before `REVERT`).
-                if !loop_cfg.trap_only_pcs.contains(&state.pc) && is_chc_disallowed_loop_op(op) {
-                    return Ok(None);
+                // Reject any memory/storage/call/log/create mutations or `MSIZE` reads inside the
+                // CHC loop body (allow `MSTORE` inside `trap_only_pcs`, which only encodes
+                // Solidity Panic revert payloads immediately before `REVERT`).
+                let in_trap = loop_cfg.trap_only_pcs.contains(&state.pc);
+                if !in_trap {
+                    if is_chc_disallowed_loop_op(op) {
+                        return Ok(None);
+                    }
+                    if !expands_msize && self.op_may_expand_msize(&state, op, pre_loop_msize)? {
+                        expands_msize = true;
+                    }
                 }
 
                 state.depth += 1;
                 let mut forks = VecDeque::new();
                 let outcome = self.step(executor, code, &mut state, &mut forks, used_paths, op)?;
+                if !in_trap
+                    && !expands_msize
+                    && state.memory.size_word(&mut self.cx) != header_msize
+                {
+                    expands_msize = true;
+                }
                 for forked in forks {
+                    if !in_trap
+                        && !expands_msize
+                        && forked.memory.size_word(&mut self.cx) != header_msize
+                    {
+                        expands_msize = true;
+                    }
                     queue.push_back((forked, false));
                 }
 
@@ -2179,7 +2227,7 @@ impl SymbolicExecutor {
             }
         }
 
-        Ok(Some(ChcLoopStep { transitions, exits, in_loop_bad }))
+        Ok(Some(ChcLoopStep { transitions, exits, in_loop_bad, expands_msize }))
     }
 
     /// Symbolically explores post-loop code from `exit_state` to collect all failing path
@@ -2190,6 +2238,7 @@ impl SymbolicExecutor {
         code: &SymCode,
         exit_state: PathState,
         used_paths: usize,
+        reject_msize: bool,
     ) -> Result<Option<(Vec<ChcBadQuery>, usize)>, SymbolicError> {
         let mut queue = VecDeque::new();
         queue.push_back(exit_state);
@@ -2216,6 +2265,11 @@ impl SymbolicExecutor {
                 }
 
                 let op = code.opcode(&mut self.cx, state.pc)?;
+                if reject_msize && op == Some(opcode::MSIZE) {
+                    // The loop body may have expanded `MSIZE` in earlier iterations, which the
+                    // stack-only CHC transition system does not carry across iterations.
+                    return Ok(None);
+                }
                 let outcome = match op {
                     Some(op) => {
                         state.depth += 1;
@@ -2276,6 +2330,7 @@ const fn is_chc_disallowed_loop_op(op: u8) -> bool {
         opcode::MSTORE
             | opcode::MSTORE8
             | opcode::MCOPY
+            | opcode::MSIZE
             | opcode::CALLDATACOPY
             | opcode::CODECOPY
             | opcode::EXTCODECOPY

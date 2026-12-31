@@ -345,6 +345,40 @@ contract SymbolicAutoChcLoop is Test {
         }
         assert(acc != 10000);
     }
+
+    // In-loop `MSIZE` after symbolic-offset `MLOAD` exceeds 512 bytes for `n = 20` (beyond
+    // `--symbolic-max-paths 8`), so automatic CHC must not prove it safe.
+    function check_auto_chc_in_loop_msize_bug(uint256 n) external pure {
+        vm.assume(n <= 64);
+        for (uint256 i = 0; i < n; i++) {
+            uint256 off = (n - 1 - i) * 32;
+            uint256 curMsize;
+            assembly {
+                pop(mload(off))
+                curMsize := msize()
+            }
+            if (i + 1 == n) {
+                assert(curMsize <= 512);
+            }
+        }
+    }
+
+    // Post-loop `MSIZE` after symbolic-offset `MLOAD` inside the loop also exceeds 512 bytes
+    // for `n = 20`, so automatic CHC must not prove it safe.
+    function check_auto_chc_post_loop_msize_bug(uint256 n) external pure {
+        vm.assume(n <= 64);
+        for (uint256 i = 0; i < n; i++) {
+            uint256 off = (n - 1 - i) * 32;
+            assembly {
+                pop(mload(off))
+            }
+        }
+        uint256 finalMsize;
+        assembly {
+            finalMsize := msize()
+        }
+        assert(finalMsize <= 512);
+    }
 }
 "#,
     );
@@ -381,6 +415,28 @@ contract SymbolicAutoChcLoop is Test {
         .clone();
     let deep_bug = json_test_result(&deep_bug_out, "check_auto_counter_deep_bug(uint256)");
     assert_ne!(deep_bug["symbolic"]["status"], "pass", "{deep_bug}");
+
+    let msize_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-max-paths",
+            "8",
+            "--json",
+            "--match-test",
+            "^check_auto_chc_(in|post)_loop_msize_bug\\(",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for sig in
+        ["check_auto_chc_in_loop_msize_bug(uint256)", "check_auto_chc_post_loop_msize_bug(uint256)"]
+    {
+        let res = json_test_result(&msize_out, sig);
+        assert_ne!(res["symbolic"]["status"], "pass", "{sig} must not falsely pass: {res}");
+    }
 }
 
 #[forgetest_init]
