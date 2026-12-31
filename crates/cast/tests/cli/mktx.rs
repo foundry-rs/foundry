@@ -779,3 +779,30 @@ async fn batch_mktx_json_envelope(cmd: _) {
 }
 "#]]);
 }
+
+// Config warnings print once, although the network lookup and the command both read the config.
+#[casttest]
+fn mktx_prints_config_warnings_once(prj: _, cmd: _) {
+    fs::write(prj.root().join("foundry.toml"), "[profile.default]\nunknown_key = 1\n").unwrap();
+    cmd.args([
+        "mktx",
+        "--private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--chain",
+        "1",
+        "--nonce",
+        "0",
+        "--gas-limit",
+        "21000",
+        "--gas-price",
+        "10000000000",
+        "--priority-gas-price",
+        "1000000000",
+        "0x0000000000000000000000000000000000000001",
+    ])
+    .assert_success()
+    .stderr_eq(str![[r#"
+Warning: Found unknown `unknown_key` config for profile `default` defined in foundry.toml.
+
+"#]]);
+}
