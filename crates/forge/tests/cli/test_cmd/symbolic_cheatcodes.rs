@@ -3540,7 +3540,7 @@ contract SymbolicSign is Test {
     }
 
     function checkEqualDigests(bytes32 a, bytes32 b) public view {
-        vm.assume(uint256(a) ^ uint256(b) == 0);
+        vm.assume(a | b == a & b);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, a);
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(KEY, b);
         assertTrue(v == v2 && r == r2 && s == s2);

@@ -1,5 +1,5 @@
 use super::symbolic_helpers::{
-    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
+    assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
 };
 use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
 
@@ -1377,4 +1377,78 @@ Ran 2 tests for test/SymbolicLengthKeccakUndecided.t.sol:SymbolicLengthKeccakUnd
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Assembly often tests `a != b` as `xor(a, b)`, and several comparisons at once as their OR. Both
+// must reach the rules for equal hashes and words as well.
+#[forgetest_init]
+fn symbolic_xor_compares_hashes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicXorHashes.t.sol",
+        r#"
+contract SymbolicXorHashes {
+    function same(bytes32 a, bytes32 b) internal pure returns (bool result) {
+        assembly {
+            if iszero(xor(a, b)) { result := 1 }
+        }
+    }
+
+    function hash(uint256 x) internal pure returns (bytes32) {
+        return keccak256(abi.encode(x));
+    }
+
+    function checkKnownHash(uint256 x) external pure {
+        if (same(hash(x), hash(7))) assert(x == 7);
+    }
+
+    function checkTwoHashes(uint256 x, uint256 y) external pure {
+        if (same(hash(x), hash(y))) assert(x == y);
+    }
+
+    function checkOtherHash(uint256 x) external pure {
+        assert(!same(hash(x), hash(7)));
+    }
+
+    function checkTwoPairs(uint256 x, uint256 y, uint256 u, uint256 v) external pure {
+        bytes32 difference = hash(x) ^ hash(y);
+        difference |= hash(u) ^ hash(v);
+        if (difference == 0) assert(x == y && u == v);
+    }
+
+    function checkWrongPairs(uint256 x, uint256 y, uint256 u, uint256 v) external pure {
+        if ((hash(x) ^ hash(y)) | (hash(u) ^ hash(v)) == 0) assert(x != y || u != 9);
+    }
+
+    // `lt` and `iszero` give a flag, and `sub` is another way to compare two words.
+    function checkFlags(uint256 x, uint256 y, uint256 length) external pure {
+        bytes32 left = hash(x);
+        bytes32 right = hash(y);
+        assembly {
+            if or(sub(left, right), or(lt(length, 5), iszero(x))) { stop() }
+        }
+        assert(x == y && x != 0 && length >= 5);
+    }
+
+    function checkQuotients(uint256 a, uint256 b, uint256 c, uint256 d) external pure {
+        if ((a ^ b) | (c ^ d) == 0 && c != 0) assert(a / c == b / d);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicXorHashes"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 7 tests for test/SymbolicXorHashes.t.sol:SymbolicXorHashes
+[PASS] checkFlags(uint256,uint256,uint256) ([METRICS])
+[PASS] checkKnownHash(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkOtherHash(uint256) ([METRICS])
+[PASS] checkQuotients(uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkTwoHashes(uint256,uint256) ([METRICS])
+[PASS] checkTwoPairs(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkWrongPairs(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
 }

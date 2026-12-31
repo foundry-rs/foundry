@@ -492,7 +492,7 @@ pub(super) fn word_division_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymEx
     let division = match expr.kind() {
         SymExprKind::Ite(condition, zero, division) if zero.as_const() == Some(U256::ZERO) => {
             let (_, denominator) = division.udiv_operands()?;
-            (condition.zero_check_operand() == Some(denominator)).then_some(division)?
+            condition.is_zero_check_of(denominator).then_some(division)?
         }
         _ => expr,
     };

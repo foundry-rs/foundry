@@ -13662,6 +13662,17 @@ contract SymbolicFeeOnRemainder {
         assert(keep * f / 10_000 <= keep);
     }
 
+    function checkFeeOnChangedBits(uint128 left, uint128 right, uint16 bps) public pure {
+        require(bps <= 10_000);
+        uint256 changed = left ^ right;
+        assert(changed * bps / 10_000 <= changed);
+    }
+
+    function checkMultipleOfChangedBits(uint256 amount, uint256 left, uint256 right) public pure {
+        uint256 changed = left ^ right;
+        assert(amount / changed * changed <= amount);
+    }
+
     function checkRateTooLarge(uint128 amount, uint16 f1, uint16 f2) public pure {
         require(f1 <= 10_000 && f2 <= 10_001);
         uint256 remainder = uint256(amount) - uint256(amount) * f1 / 10_000;
@@ -13685,6 +13696,8 @@ contract SymbolicFeeOnRemainder {
             "checkSecondFee(uint128,uint16,uint16)",
             "checkProfitFee(uint128,uint128,uint16)",
             "checkFeeOnComplement(uint16,uint16)",
+            "checkFeeOnChangedBits(uint128,uint128,uint16)",
+            "checkMultipleOfChangedBits(uint256,uint256,uint256)",
         ] {
             assert_pass_without_smt(&output, signature, optimized);
         }

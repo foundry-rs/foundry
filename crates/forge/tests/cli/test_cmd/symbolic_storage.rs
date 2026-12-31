@@ -1490,7 +1490,7 @@ contract SymbolicEqualKeys {
 
     // Key equality implied only indirectly through arithmetic exercises the lazy CEGAR loop.
     function checkIndirectEqualKeys(uint256 a, uint256 b) public view {
-        vm.assume((a ^ b) == 0);
+        vm.assume(a | b == a & b);
         uint256 x = arbitrary.balanceOfWord(a);
         uint256 y = arbitrary.balanceOfWord(b);
         assert(x == y);
