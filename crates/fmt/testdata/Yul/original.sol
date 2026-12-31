@@ -191,5 +191,14 @@ contract Yul {
                 }
             }
         }
+
+        assembly {
+            a, b := g(
+                x, // first
+                y // second
+            )
+            a, b := g(x, /* first */ y)
+            consideration, invalidReceivedItems := copyReceivedItems(originalConsideration, add(offset, 32), length)
+        }
     }
 }

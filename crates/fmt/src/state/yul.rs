@@ -40,21 +40,18 @@ impl<'ast> State<'_, 'ast> {
                 self.print_yul_expr(expr);
             }
             yul::StmtKind::AssignMulti(paths, expr_call) => {
-                self.ibox(0);
+                self.s.ibox(self.ind);
                 self.commasep(
                     paths,
                     stmt.span.lo(),
-                    stmt.span.hi(),
+                    paths.last().map_or(stmt.span.lo(), |path| path.span().hi()),
                     |this, path| this.print_path(path, false),
                     get_span!(()),
                     ListFormat::consistent(),
                 );
                 self.word(" :=");
                 self.space();
-                self.s.offset(self.ind);
-                self.ibox(0);
                 self.print_yul_expr(expr_call);
-                self.end();
                 self.end();
             }
             yul::StmtKind::Expr(expr_call) => self.print_yul_expr(expr_call),
