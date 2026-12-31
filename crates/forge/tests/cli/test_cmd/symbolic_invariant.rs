@@ -5964,3 +5964,183 @@ contract ReadInHandler is Test {
         assert_eq!(result["symbolic"]["status"], "pass", "{contract}: {result}");
     }
 }
+
+// Forge judges a predicate and `afterInvariant` only by how they end, so an assertion that they
+// catch is no failure. With `assertions_revert = false`, it sets the fail slot, which stays set. An
+// assertion that a handler catches always fails.
+#[forgetest_init]
+fn symbolic_invariant_catches_failed_assertion(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicCaughtAssertion.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract CaughtHandler is Test {
+    uint256 public calls;
+
+    function requireZero(uint256 value) external pure {
+        assertTrue(value == 0);
+    }
+
+    function count() external {
+        calls++;
+    }
+
+    function countAndCatch() external {
+        calls++;
+        try this.requireZero(calls) {} catch {}
+    }
+}
+
+abstract contract CaughtAssertion is Test {
+    CaughtHandler handler;
+
+    function targetOnly(bytes4 selector) internal {
+        handler = new CaughtHandler();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector(address(handler), selectors));
+        targetSender(address(this));
+    }
+}
+
+contract SymbolicCaughtInPredicate is CaughtAssertion {
+    function setUp() public {
+        targetOnly(CaughtHandler.count.selector);
+    }
+
+    function invariant_expected() public {
+        uint256 calls = handler.calls();
+        if (calls != 0) vm.expectRevert();
+        handler.requireZero(calls);
+    }
+
+    function invariant_restored() public {
+        uint256 id = vm.snapshotState();
+        assertEq(handler.calls(), 0);
+        vm.revertToState(id);
+    }
+
+    function invariant_tried() public view {
+        try handler.requireZero(handler.calls()) {} catch {}
+    }
+
+    function invariant_uncaught() public view {
+        handler.requireZero(handler.calls());
+    }
+}
+
+contract SymbolicCaughtInAfterInvariant is CaughtAssertion {
+    function setUp() public {
+        targetOnly(CaughtHandler.count.selector);
+    }
+
+    function invariant_true() public pure {}
+
+    function afterInvariant() public view {
+        try handler.requireZero(handler.calls()) {} catch {}
+    }
+}
+
+contract SymbolicCaughtInHandler is CaughtAssertion {
+    function setUp() public {
+        targetOnly(CaughtHandler.countAndCatch.selector);
+    }
+
+    function invariant_true() public pure {}
+}
+"#,
+    );
+
+    // No warning says that one of them is not proven.
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCaughtInPredicate")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicCaughtAssertion.t.sol:SymbolicCaughtInPredicate
+[PASS] invariant_expected() ([METRICS])
+[FAIL: assertion failed: 1 != 0]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=count() [ARGS]
+ invariant_restored() ([METRICS])
+[PASS] invariant_tried() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=count() [ARGS]
+ invariant_uncaught() ([METRICS])
+Suite result: FAILED. 2 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+        .stderr_eq(str![[r#"
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+
+"#]]);
+    assert_symbolic_witness(
+        cmd.forge_fuse().args(symbolic_contract("SymbolicCaughtInAfterInvariant")),
+    )
+    .success()
+    .stdout_eq(str![[r#"
+...
+[PASS] invariant_true() ([METRICS])
+...
+"#]])
+    .stderr_eq(str![[]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicCaughtInHandler")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCaughtAssertion.t.sol:SymbolicCaughtInHandler
+Assertion Tests: 1 assertion bug(s) found
+[FAIL: assertion failed] test/SymbolicCaughtAssertion.t.sol:CaughtHandler::countAndCatch
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=countAndCatch() [ARGS]
+ invariant_true() ([METRICS])
+...
+"#]]);
+
+    prj.update_config(|config| config.assertions_revert = false);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicCaughtInPredicate")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicCaughtAssertion.t.sol:SymbolicCaughtInPredicate
+[FAIL: next call did not revert as expected]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=count() [ARGS]
+ invariant_expected() ([METRICS])
+[FAIL: assertion failed: 1 != 0]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=count() [ARGS]
+ invariant_restored() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=count() [ARGS]
+ invariant_tried() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=count() [ARGS]
+ invariant_uncaught() ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(
+        cmd.forge_fuse().args(symbolic_contract("SymbolicCaughtInAfterInvariant")),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=count() [ARGS]
+ invariant_true() ([METRICS])
+...
+"#]]);
+}
