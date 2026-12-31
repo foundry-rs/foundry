@@ -24,7 +24,7 @@ use foundry_common::{
     provider::ProviderBuilder,
     tempo::{configurable_account::prepare_request, estimate_sponsored_gas},
 };
-use foundry_config::Config;
+use foundry_config::{Chain, Config};
 use foundry_wallets::{BrowserWalletOpts, WalletOpts};
 use std::{str::FromStr, sync::Arc};
 use tempo_alloy::TempoNetwork;
@@ -123,22 +123,27 @@ impl EstimateArgs {
         let requires_tempo = self.tx.tempo.is_tempo()
             || self.tx.tempo.session_id()?.is_some()
             || self.wallet.tempo_access_key.is_some();
-        let (network, _) =
+        let (network, chain) =
             tempo::resolve_sender_network(&config, requires_tempo, &self.tx.tempo, &self.wallet)
                 .await?;
         if network.is_tempo() {
-            return self.run_with_network::<TempoNetwork>(config, false).await;
+            return self.run_with_network::<TempoNetwork>(config, chain, false).await;
         }
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_with_network::<Base>(config, true).await;
+            return self.run_with_network::<Base>(config, chain, true).await;
         }
-        self.run_with_network::<Ethereum>(config, network.is_optimism()).await
+        self.run_with_network::<Ethereum>(config, chain, network.is_optimism()).await
     }
 
     /// `op_stack` adds the fees an OP-stack chain charges on top of execution to `--cost`.
-    async fn run_with_network<N: Network>(self, config: Config, op_stack: bool) -> Result<()>
+    async fn run_with_network<N: Network>(
+        self,
+        config: Config,
+        chain: Option<Chain>,
+        op_stack: bool,
+    ) -> Result<()>
     where
         N::TransactionRequest: FoundryTransactionBuilder<N>,
         N::UnsignedTx: SignableTransaction<Signature>,
@@ -158,7 +163,8 @@ impl EstimateArgs {
         } = self;
 
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
-        let chain_id = get_chain(config.chain, &provider).await?.id();
+        let chain = get_chain(chain.or(config.chain), &provider).await?;
+        let chain_id = chain.id();
         tempo::ensure_configurable_account_is_from(&tx.tempo, wallet.from)?;
         let as_access_key = tx.tempo.configurable_access_key.is_some();
         let simulation_wallet = wallet.clone();
@@ -229,7 +235,7 @@ impl EstimateArgs {
             None
         };
 
-        let mut builder = CastTxBuilder::new(&provider, tx, &config)
+        let mut builder = CastTxBuilder::for_chain(&provider, tx, &config, chain)
             .await?
             .with_to(to)
             .await?

@@ -18,10 +18,10 @@ use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
     opts::{EthereumOpts, TransactionOpts},
-    utils::{LoadConfig, resolve_lane},
+    utils::{LoadConfig, get_chain, resolve_lane},
 };
 use foundry_common::{FoundryTransactionBuilder, provider::ProviderBuilder, shell};
-use foundry_config::Config;
+use foundry_config::{Chain, Config};
 use foundry_wallets::WalletSigner;
 use serde_json::json;
 use std::{path::PathBuf, str::FromStr};
@@ -135,7 +135,7 @@ impl MakeTxArgs {
         );
 
         let config = self.eth.load_config()?;
-        let (network, _, signer, access_key) =
+        let (network, chain, signer, access_key) =
             tempo::resolve_transaction_network_and_signer_with_config(
                 &self.tx.tempo,
                 &self.eth,
@@ -153,16 +153,16 @@ impl MakeTxArgs {
             "--tempo.digest does not support sponsored transactions"
         );
         if network.is_tempo() {
-            return self.run_generic::<TempoNetwork>(config, signer, access_key).await;
+            return self.run_generic::<TempoNetwork>(config, signer, access_key, chain).await;
         }
 
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_generic::<Base>(config, signer, None).await;
+            return self.run_generic::<Base>(config, signer, None, chain).await;
         }
 
-        self.run_generic::<Ethereum>(config, signer, None).await
+        self.run_generic::<Ethereum>(config, signer, None, chain).await
     }
 
     async fn run_generic<N: Network>(
@@ -170,6 +170,7 @@ impl MakeTxArgs {
         config: Config,
         pre_resolved_signer: Option<WalletSigner>,
         pre_resolved_access_key: Option<TempoAccountsWallet>,
+        chain: Option<Chain>,
     ) -> Result<()>
     where
         N::TxEnvelope: From<Signed<N::UnsignedTx>>,
@@ -223,7 +224,8 @@ impl MakeTxArgs {
         let lane = resolved_lane.as_ref();
 
         let is_create = code.is_some();
-        let mut tx_builder = CastTxBuilder::new(&provider, tx.clone(), &config)
+        let chain = get_chain(chain.or(config.chain), &provider).await?;
+        let mut tx_builder = CastTxBuilder::for_chain(&provider, tx.clone(), &config, chain)
             .await?
             .with_to(to)
             .await?
