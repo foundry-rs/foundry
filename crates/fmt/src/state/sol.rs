@@ -725,8 +725,9 @@ impl<'ast> State<'_, 'ast> {
                 if !self.is_bol_or_only_ind() && !self.last_token_is_space() {
                     self.print_sep(Separator::Space);
                 }
+                // The span starts at the parenthesis.
+                self.word("returns ");
                 self.cursor.advance_to(ret.span.lo(), true);
-                self.print_word("returns ");
             }
             self.print_parameter_list(
                 ret,
@@ -847,6 +848,11 @@ impl<'ast> State<'_, 'ast> {
                     }
                     self.ibox(0);
                     print_fn(self);
+                    // Parentheses without arguments are dropped, but not the comments in them.
+                    self.print_comments(
+                        span.hi(),
+                        CommentConfig::skip_ws().mixed_no_break_post().mixed_prev_space(),
+                    );
                     self.cursor.advance_to(span.hi(), true);
                     true
                 };

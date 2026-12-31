@@ -74,6 +74,15 @@ contract C {
         a = 1;
     }
 
+    function shortReturnType() internal returns (bool) // note
+    {
+        a = 1;
+    }
+
+    function droppedParentheses() internal initializer /* note */ () {
+        a = 1;
+    }
+
     function withoutBody() external /* note */ ;
 
     constructor(uint256 someLongParameter, uint256 anotherParameter) /* note */ {
