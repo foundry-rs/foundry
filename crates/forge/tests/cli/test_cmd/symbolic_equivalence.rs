@@ -6186,6 +6186,20 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
     assert_equivalent(&mut cmd, &send("6108fc"), &send("61012c6107d001"), &args);
 }
 
+// Before EIP-150 a call with all of the gas left halts, since the call itself costs gas.
+#[forgetest]
+fn equivalence_before_eip150_does_not_cap_call_gas(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Homestead);
+    // `call(gas(), 4, 0, 0, 0, 0, 0)` and then `return 1`, against `return 1`.
+    let succeeds = "0x600160005260206000f3";
+    let calls = "0x6000600060006000600060045af150600160005260206000f3";
+    equivalence(&mut cmd, calls, succeeds, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: call with all of the gas left before EIP-150 (pass --ignore-out-of-gas to ignore gas)
+
+"#]]);
+    assert_equivalent(&mut cmd, calls, succeeds, &["--ignore-out-of-gas"]);
+}
+
 // The nonce of a contract starts at one, so its first creation is not the one for nonce zero.
 #[forgetest]
 fn equivalence_starts_with_contract_nonce(cmd: _) {

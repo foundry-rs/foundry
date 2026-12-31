@@ -136,9 +136,21 @@ impl SymbolicExecutor {
         }
 
         let gas = state.stack.pop()?;
-        // An equivalence check compares explicit limits as inputs of the call.
-        if !gas.is_raw_gasleft() && !self.symbolic_gas() {
+        // Before EIP-150 a limit above the gas that is left, such as the result of `GAS`, halts
+        // the caller.
+        let caps_gas = executor.spec_id >= SpecId::TANGERINE;
+        if self.symbolic_gas() {
+            // An equivalence check compares explicit limits as inputs of the call.
+            if !caps_gas && !self.ignores_out_of_gas() && !self.has_explicit_gas_limit(&gas) {
+                return Err(SymbolicError::Unsupported(
+                    "call with all of the gas left before EIP-150 (pass --ignore-out-of-gas to \
+                     ignore gas)",
+                ));
+            }
+        } else if !gas.is_raw_gasleft() {
             return Err(SymbolicError::Unsupported("explicit CALL gas limit not modeled"));
+        } else if !caps_gas {
+            return Err(SymbolicError::Unsupported("call with all of the gas left before EIP-150"));
         }
         let target = state.stack.pop()?;
         self.ensure_gas_modeled(&target)?;
