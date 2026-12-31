@@ -22,12 +22,6 @@ pub struct RpcMethodCall {
     pub id: Id,
 }
 
-impl RpcMethodCall {
-    pub fn id(&self) -> Id {
-        self.id.clone()
-    }
-}
-
 /// Represents a JSON-RPC request which is considered a notification (missing [Id] optional
 /// [Version])
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

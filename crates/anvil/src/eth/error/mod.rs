@@ -484,7 +484,7 @@ pub(crate) fn to_rpc_result<T: Serialize>(val: T) -> ResponseResult {
         Ok(json) => ResponseResult::Success(unsafe { RawValue::from_string_unchecked(json) }),
         Err(err) => {
             error!(%err, "Failed serialize rpc response");
-            ResponseResult::error(RpcError::internal_error())
+            ResponseResult::Error(RpcError::internal_error())
         }
     }
 }

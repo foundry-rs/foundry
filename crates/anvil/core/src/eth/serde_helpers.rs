@@ -1,19 +1,7 @@
 //! custom serde helper functions
 
 pub mod sequence {
-    use serde::{
-        Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq,
-    };
-
-    pub fn serialize<S, T>(val: &T, s: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        T: Serialize,
-    {
-        let mut seq = s.serialize_seq(Some(1))?;
-        seq.serialize_element(val)?;
-        seq.end()
-    }
+    use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
     pub fn deserialize<'de, T, D>(d: D) -> Result<T, D::Error>
     where
