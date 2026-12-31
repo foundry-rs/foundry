@@ -764,11 +764,11 @@ contract DisabledClosingLines {
             // forgefmt: disable-next-line
           } // note
         {
-        // forgefmt: disable-next-line
+            // forgefmt: disable-next-line
           } // note
         {
             // note
-        // forgefmt: disable-next-line
+            // forgefmt: disable-next-line
           } // note
         assembly {
             if a {
@@ -1164,7 +1164,7 @@ contract DisabledCommentsBeforeArgs {
             d + 1, e
         );
         a.b{value: c}( // note
-        // forgefmt: disable-next-line
+            // forgefmt: disable-next-line
             d   + 1, e);
         a.b{value: c}(
             // forgefmt: disable-next-line

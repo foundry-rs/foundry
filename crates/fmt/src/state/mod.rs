@@ -967,7 +967,12 @@ impl<'sess> State<'sess, '_> {
 impl<'sess> State<'sess, '_> {
     /// Returns `None` if the span is disabled and has been printed as-is.
     #[must_use]
-    fn handle_comment(&mut self, cmnt: Comment, skip_break: bool) -> Option<Comment> {
+    fn handle_comment(
+        &mut self,
+        cmnt: Comment,
+        skip_break: bool,
+        offset: isize,
+    ) -> Option<Comment> {
         // A disabled comment that does not continue the previous disabled region (e.g. a
         // `disable-next-line` right after a `disable-line`) must be laid out like the enabled case.
         let continues_disabled_region = !self.cursor.enabled
@@ -995,7 +1000,9 @@ impl<'sess> State<'sess, '_> {
                     if !self.is_bol_or_only_ind() {
                         self.s.trim_trailing_space();
                     }
-                    self.hardbreak_if_not_bol();
+                    CommentConfig::default()
+                        .offset(offset)
+                        .hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);
                 } else if cmnt.style.is_trailing() && !self.is_after_space() {
                     self.nbsp();
                 }
@@ -1071,6 +1078,14 @@ impl<'sess> State<'sess, '_> {
                 None => false,
             };
 
+            // The previous comment ended its line without the offset, as code may follow it.
+            if !cmnt.style.is_blank()
+                && last_style.is_some_and(|s| s.ends_line())
+                && self.is_beginning_of_line()
+            {
+                self.break_offset_if_not_bol(SIZE_INFINITY as usize, config.offset, false);
+            }
+
             // Handle disabled comments
             let Some(mut cmnt) = self.handle_comment(
                 cmnt,
@@ -1079,6 +1094,7 @@ impl<'sess> State<'sess, '_> {
                     CommentStyle::BlankLine => skip_blank,
                     CommentStyle::Trailing | CommentStyle::Mixed => config.trailing_no_break,
                 },
+                config.offset,
             ) else {
                 last_style = Some(style_cache);
                 continue;
@@ -1172,11 +1188,6 @@ impl<'sess> State<'sess, '_> {
                     config.mixed_no_break_post = true;
                     config.mixed_prev_space = false;
                 }
-            }
-
-            // The previous comment ended its line without the offset, as code may follow it.
-            if last_style.is_some_and(|s| s.ends_line()) && self.is_beginning_of_line() {
-                self.break_offset_if_not_bol(SIZE_INFINITY as usize, config.offset, false);
             }
 
             last_style = Some(cmnt.style);
@@ -1687,7 +1698,9 @@ impl<'sess> State<'sess, '_> {
                 config.unwrap_or(CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());
             while printed <= n {
                 let cmnt = self.comments.next().unwrap();
-                if let Some(cmnt) = self.handle_comment(cmnt, config.trailing_no_break) {
+                if let Some(cmnt) =
+                    self.handle_comment(cmnt, config.trailing_no_break, config.offset)
+                {
                     self.print_comment(cmnt, config);
                 };
                 printed += 1;
@@ -1723,7 +1736,7 @@ impl<'sess> State<'sess, '_> {
             }
 
             is_leading = false;
-            if let Some(cmnt) = self.handle_comment(cmnt, false) {
+            if let Some(cmnt) = self.handle_comment(cmnt, false, 0) {
                 self.print_comment(cmnt, CommentConfig::default());
             } else if self.peek_comment().is_none() && !self.is_bol_or_only_ind() {
                 self.hardbreak();

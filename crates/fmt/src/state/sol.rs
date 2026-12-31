@@ -534,7 +534,7 @@ impl<'ast> State<'_, 'ast> {
         // turns them into trailing comments, which are relocated again on the next run.
         while self.peek_mixed_comment_before(brace) {
             let cmnt = self.next_comment().unwrap();
-            if let Some(cmnt) = self.handle_comment(cmnt, true) {
+            if let Some(cmnt) = self.handle_comment(cmnt, true, 0) {
                 self.print_comment(cmnt, CommentConfig::skip_ws().mixed_no_break());
             }
             self.nbsp();
@@ -710,7 +710,7 @@ impl<'ast> State<'_, 'ast> {
                     if pos.is_first && cmnt.style.is_isolated() && !this.is_bol_or_only_ind() {
                         this.print_sep(Separator::Hardbreak);
                     }
-                    if let Some(cmnt) = this.handle_comment(cmnt, false) {
+                    if let Some(cmnt) = this.handle_comment(cmnt, false, 0) {
                         this.print_comment(cmnt, CommentConfig::skip_ws().mixed_post_nbsp());
                     }
                     if pos.is_last {
@@ -880,7 +880,7 @@ impl<'ast> State<'_, 'ast> {
                         self.hardbreak_if_not_bol();
                     }
                     previous_mixed = cmnt.style.is_mixed();
-                    let Some(cmnt) = self.handle_comment(cmnt, false) else {
+                    let Some(cmnt) = self.handle_comment(cmnt, false, 0) else {
                         continue;
                     };
                     self.print_comment(
@@ -911,7 +911,7 @@ impl<'ast> State<'_, 'ast> {
                 };
                 // Print subsequent comments.
                 for cmnt in post_cmnts {
-                    let Some(cmnt) = self.handle_comment(cmnt, false) else {
+                    let Some(cmnt) = self.handle_comment(cmnt, false, 0) else {
                         continue;
                     };
                     self.print_comment(
