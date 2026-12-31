@@ -1362,6 +1362,17 @@ impl SymbolicExecutor {
                 None => true,
             };
         if (reaches_cheatcodes && to == CHEATCODE_ADDRESS) || compatibility_cheatcode {
+            // Forge rejects the call if the account or the one whose code runs has no access.
+            if to == CHEATCODE_ADDRESS
+                && ![state.address, state.code_address]
+                    .into_iter()
+                    .all(|account| state.has_cheatcode_access(executor, account))
+            {
+                self.defer_incomplete(
+                    "cheatcode call on a fork without access (see vm.allowCheatcodes)",
+                );
+                return Ok(StepOutcome::AssumeRejected);
+            }
             let prev_deferred = self.deferred_incomplete;
             let prev_deadline = self.deadline;
             let prev_stateless_retry_safe = self.stateless_retry_safe;
@@ -2152,6 +2163,16 @@ impl SymbolicExecutor {
         );
         frame.address_word = address_word;
         frame.caller_word = caller_word;
+        frame.code_address = code_address;
+        if executor.is_create2_deployer(code_address) {
+            // A delegated deployer creates from the calling account.
+            let creator = if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
+                state.address
+            } else {
+                call_caller
+            };
+            frame.shares_access = state.grants_cheatcode_access(executor, creator);
+        }
 
         let original_world = state.world.clone();
         let mut child = state.child(frame);
@@ -3354,6 +3375,7 @@ impl SymbolicExecutor {
                 self.observe_account_storage(executor, &mut state, account)?;
                 // Like the concrete inspector, a mock target's own delegation is not resolved.
                 state.mocked_code = Some(state.world.extcode(&mut self.cx, executor, mock)?);
+                state.code_address = mock;
             }
             paths.push(state);
         }

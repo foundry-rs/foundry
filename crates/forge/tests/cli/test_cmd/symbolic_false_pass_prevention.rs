@@ -1345,3 +1345,148 @@ Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// On a fork, Forge rejects the cheatcodes of a contract without access, which the test and the
+// contracts it creates have.
+#[forgetest_init]
+async fn symbolic_fork_cheatcodes_need_access(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    prj.add_test(
+        "SymbolicForkAccess.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Clock {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 public last;
+
+    function set(uint256 time) external {
+        vm.warp(time);
+        last = time;
+    }
+}
+
+contract Factory {
+    function create() external returns (Clock) {
+        return new Clock();
+    }
+
+    function deploy() external returns (Clock) {
+        address deployer = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+        bytes memory data = abi.encodePacked(bytes32(0), type(Clock).creationCode);
+        (, bytes memory result) = deployer.call(data);
+        return Clock(address(bytes20(result)));
+    }
+}
+
+contract SymbolicForkAccess is Test {
+    Clock constant ETCHED = Clock(address(0x70));
+    Factory constant ETCHED_FACTORY = Factory(address(0x71));
+    Clock clock;
+    Factory factory;
+
+    function setUp() public {
+        vm.etch(address(ETCHED), type(Clock).runtimeCode);
+        vm.etch(address(ETCHED_FACTORY), type(Factory).runtimeCode);
+        clock = new Clock();
+        factory = new Factory();
+        targetContract(address(clock));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = Clock.set.selector;
+        targetSelector(FuzzSelector(address(clock), selectors));
+    }
+
+    function checkEtched(uint256 time) public {
+        ETCHED.set(time);
+        assert(block.timestamp == time);
+    }
+
+    function testEtched() public {
+        checkEtched(5);
+    }
+
+    function checkDelegated(uint256 time) public {
+        (bool success,) = address(ETCHED).delegatecall(abi.encodeCall(Clock.set, (time)));
+        assert(success);
+    }
+
+    function testDelegated() public {
+        checkDelegated(5);
+    }
+
+    function checkCreatedByEtched(uint256 time) public {
+        ETCHED_FACTORY.create().set(time);
+        assert(block.timestamp == time);
+    }
+
+    function testCreatedByEtched() public {
+        checkCreatedByEtched(5);
+    }
+
+    function checkDeployedByEtched(uint256 time) public {
+        ETCHED_FACTORY.deploy().set(time);
+        assert(block.timestamp == time);
+    }
+
+    function testDeployedByEtched() public {
+        checkDeployedByEtched(5);
+    }
+
+    function checkAllowed(uint256 time) public {
+        vm.allowCheatcodes(address(ETCHED));
+        ETCHED.set(time);
+        assert(block.timestamp == time);
+    }
+
+    // The access follows the symbolic address to the account that the path gives it.
+    function checkAllowedUser(address user, uint256 time) public {
+        vm.allowCheatcodes(user);
+        vm.assume(user == address(ETCHED));
+        ETCHED.set(time);
+        assert(block.timestamp == time);
+    }
+
+    function checkCreated(uint256 time) public {
+        factory.create().set(time);
+        assert(block.timestamp == time);
+    }
+
+    function checkDeployed(uint256 time) public {
+        factory.deploy().set(time);
+        assert(block.timestamp == time);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    /// forge-config: default.invariant.runs = 0
+    function invariantHandlerSetsTime() public view {
+        assert(clock.last() == 0 || clock.last() == block.timestamp);
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkAccess")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 13 tests for test/SymbolicForkAccess.t.sol:SymbolicForkAccess
+[PASS] checkAllowed(uint256) ([METRICS])
+[PASS] checkAllowedUser(address,uint256) ([METRICS])
+[PASS] checkCreated(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkCreatedByEtched(uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkDelegated(uint256) (block: 0) ([METRICS])
+[PASS] checkDeployed(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkDeployedByEtched(uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkEtched(uint256) (block: 0) ([METRICS])
+[PASS] invariantHandlerSetsTime() ([METRICS])
+[FAIL: cheatcodes are not enabled for 0x1811C1F0e2483dA41140Dd4fD87cFbCE68306563; see `vm.allowCheatcodes(address)`] testCreatedByEtched() (block: 0) ([GAS])
+[FAIL: panic: assertion failed (0x01)] testDelegated() (block: 0) ([GAS])
+[FAIL: cheatcodes are not enabled for 0x[..]; see `vm.allowCheatcodes(address)`] testDeployedByEtched() (block: 0) ([GAS])
+[FAIL: cheatcodes are not enabled for 0x0000000000000000000000000000000000000070; see `vm.allowCheatcodes(address)`] testEtched() (block: 0) ([GAS])
+Suite result: FAILED. 5 passed; 8 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

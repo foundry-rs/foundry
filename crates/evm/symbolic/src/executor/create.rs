@@ -320,6 +320,7 @@ impl SymbolicExecutor {
             matches!(kind, CreateKind::Create) && state.starts_isolated_transaction(executor);
         let mut child = state.child(frame);
         child.pranks = callee_pranks;
+        state.share_cheatcode_access(executor, creator, &mut child);
         child.world = failure_world.clone();
         if isolated {
             child.world.start_isolated_transaction();

@@ -790,6 +790,8 @@ pub(crate) struct PathState {
     pub(crate) call_mocks: Vec<CallMock>,
     pub(crate) function_mocks: Vec<FunctionMock>,
     pub(crate) persistent_accounts: HashSet<Address>,
+    /// Accounts that got cheatcode access on this path of a fork, besides those of the backend.
+    pub(crate) cheatcode_access: HashSet<Address>,
     pub(crate) wallets: IndexSet<Address>,
     pub(crate) labels: HashMap<Address, String>,
     /// Addresses labeled while symbolic, or with a symbolic label, whose labels are not modeled.
@@ -887,6 +889,7 @@ impl PathState {
             call_mocks: Vec::new(),
             function_mocks: Vec::new(),
             persistent_accounts: HashSet::default(),
+            cheatcode_access: HashSet::default(),
             wallets: IndexSet::default(),
             labels: HashMap::default(),
             symbolic_labels: Vec::new(),
@@ -908,6 +911,7 @@ impl PathState {
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
     ) -> Result<(), SymbolicError> {
+        self.allow_cheatcodes(executor, [self.address, self.caller]);
         self.block = SymbolicBlock::from_executor(cx, executor);
         self.gas_price = SymExpr::constant(cx, U256::from(executor.gas_price));
         for &(target, overwrite) in &executor.arbitrary_storage_targets {
@@ -1067,6 +1071,57 @@ impl PathState {
     /// Returns whether a CALL or CREATE issued by this frame exceeds the call depth limit.
     pub(crate) const fn at_call_depth_limit(&self) -> bool {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
+    }
+
+    /// Gives `accounts` cheatcode access, which Forge only checks on a fork.
+    pub(crate) fn allow_cheatcodes<const N: usize>(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        accounts: [Address; N],
+    ) {
+        if executor.active_fork_id.is_some() {
+            self.cheatcode_access.extend(accounts);
+        }
+    }
+
+    /// Returns whether `account` is known to have cheatcode access or needs none.
+    pub(crate) fn has_cheatcode_access(
+        &self,
+        executor: &ExecutorView<'_>,
+        account: Address,
+    ) -> bool {
+        executor.active_fork_id.is_none()
+            || self.cheatcode_access.contains(&account)
+            || executor.backend.has_cheatcode_access(account)
+    }
+
+    /// Returns whether Forge gives cheatcode access to a contract that this frame creates for
+    /// `creator`: the code that creates it needs access, and so does `creator` below the test.
+    pub(crate) fn grants_cheatcode_access(
+        &self,
+        executor: &ExecutorView<'_>,
+        creator: Address,
+    ) -> bool {
+        self.has_cheatcode_access(executor, self.code_address)
+            && (self.call_depth == 0 || self.has_cheatcode_access(executor, creator))
+    }
+
+    /// Gives the contract of `child`, which this frame creates for `creator`, cheatcode access if
+    /// Forge does. For the CREATE2 deployer, the call to it decides.
+    pub(crate) fn share_cheatcode_access(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        creator: Address,
+        child: &mut Self,
+    ) {
+        let shares = if executor.is_create2_deployer(self.code_address) {
+            std::mem::take(&mut self.shares_access)
+        } else {
+            self.grants_cheatcode_access(executor, creator)
+        };
+        if shares {
+            child.allow_cheatcodes(executor, [child.address]);
+        }
     }
 
     /// Returns the program counter and then the return addresses on the stack, the outermost first.
@@ -1482,6 +1537,7 @@ impl PathState {
         self.labels = std::mem::take(&mut other.labels);
         self.symbolic_labels = std::mem::take(&mut other.symbolic_labels);
         self.persistent_accounts = std::mem::take(&mut other.persistent_accounts);
+        self.cheatcode_access = std::mem::take(&mut other.cheatcode_access);
         self.expected_calls = std::mem::take(&mut other.expected_calls);
         self.expected_creates = std::mem::take(&mut other.expected_creates);
         self.call_mocks = std::mem::take(&mut other.call_mocks);
@@ -1619,6 +1675,8 @@ impl PathState {
             storage_hook_active: _,
             pending_storage_hook_revert: _,
             persistent_writes: _,
+            // A later call that lacks this access reports incomplete.
+            cheatcode_access: _,
             // Only fuzz tests and equivalence checks use these.
             reverter: _,
             unknown_calls: _,
@@ -2305,6 +2363,9 @@ impl PathState {
             }
             if let Some(record) = &mut self.access_record {
                 record.move_account(representative, account);
+            }
+            if self.cheatcode_access.remove(&representative) {
+                self.cheatcode_access.insert(account);
             }
             let hooks = self
                 .storage_load_hooks
@@ -4174,6 +4235,9 @@ pub(crate) struct CallFrame {
     pub(crate) address: Address,
     pub(crate) address_word: SymExpr,
     pub(crate) storage_address: Address,
+    /// The account whose code runs, which a DELEGATECALL, a mock or an EIP-7702 delegation
+    /// chooses.
+    pub(crate) code_address: Address,
     pub(crate) caller: Address,
     pub(crate) caller_word: SymExpr,
     pub(crate) callvalue: SymExpr,
@@ -4193,6 +4257,9 @@ pub(crate) struct CallFrame {
     /// Whether this root frame returned with an expectation unmet, for which Forge reverts the
     /// call but keeps its writes.
     pub(crate) returned_unmet: bool,
+    /// Whether the next contract that this call to the CREATE2 deployer creates gets cheatcode
+    /// access.
+    pub(crate) shares_access: bool,
 }
 
 impl CallFrame {
@@ -4210,6 +4277,7 @@ impl CallFrame {
             address,
             address_word: SymExpr::constant(cx, address_word(address)),
             storage_address,
+            code_address: address,
             caller,
             caller_word: SymExpr::constant(cx, address_word(caller)),
             callvalue,
@@ -4223,6 +4291,7 @@ impl CallFrame {
             mocked_code: None,
             mock_reverts: false,
             returned_unmet: false,
+            shares_access: false,
         }
     }
 }

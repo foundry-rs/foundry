@@ -650,6 +650,7 @@ impl SymbolicExecutor {
         let isolated = state.starts_isolated_transaction(executor);
         let mut child = state.child(frame);
         child.pranks = callee_pranks;
+        state.share_cheatcode_access(executor, creator, &mut child);
         // Forge runs the constructor below the cheatcode call, one depth deeper than for a native
         // CREATE, in a nested EVM, so its call depth limit starts over even without isolation.
         child.call_depth += 1;
@@ -1120,6 +1121,7 @@ impl SymbolicExecutor {
                 revokePersistent_0Call::SELECTOR,
             ]
             .contains(&selector)
+                || (selector == allowCheatcodesCall::SELECTOR && executor.active_fork_id.is_some())
             {
                 let count = vm_params(selector)
                     .iter()
@@ -2516,7 +2518,15 @@ impl SymbolicExecutor {
                 state.set_persistent_nonce(executor, target, nonce)?;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
-            allowCheatcodesCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),
+            allowCheatcodesCall::SELECTOR => {
+                // Without a fork, each account may call cheatcodes.
+                if executor.active_fork_id.is_some() {
+                    let account =
+                        read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
+                    state.allow_cheatcodes(executor, [account]);
+                }
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
             makePersistent_0Call::SELECTOR
             | makePersistent_1Call::SELECTOR
             | makePersistent_2Call::SELECTOR

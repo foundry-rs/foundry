@@ -32,6 +32,9 @@ pub(crate) trait AcceptedState {
 
     /// Returns a block hash.
     fn block_hash(&self, number: U256) -> Result<B256, SymbolicError>;
+
+    /// Returns whether Forge runs the cheatcodes that `address` calls while a fork is active.
+    fn has_cheatcode_access(&self, address: Address) -> bool;
 }
 
 impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
@@ -59,6 +62,10 @@ impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
 
     fn block_hash(&self, number: U256) -> Result<B256, SymbolicError> {
         Self::block_hash(self, number).map_err(backend_error)
+    }
+
+    fn has_cheatcode_access(&self, address: Address) -> bool {
+        Self::has_cheatcode_access(self, &address)
     }
 }
 
@@ -366,6 +373,14 @@ impl<'a> ExecutorView<'a> {
     /// Returns whether cheatcodes reject `address` as a precompile.
     pub(crate) fn is_listed_precompile(&self, address: Address) -> bool {
         self.precompile_addresses.binary_search(&address).is_ok()
+    }
+
+    /// Returns whether Forge treats `address` as a CREATE2 deployer.
+    pub(crate) fn is_create2_deployer(&self, address: Address) -> bool {
+        address == DEFAULT_CREATE2_DEPLOYER
+            || self
+                .cheatcodes
+                .is_some_and(|cheats| cheats.config.evm_opts.create2_deployer == address)
     }
 
     /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
