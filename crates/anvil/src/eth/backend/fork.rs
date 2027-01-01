@@ -64,7 +64,8 @@ use std::{num::NonZeroU64, sync::Arc, time::Duration};
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use tokio::sync::RwLock as AsyncRwLock;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ForkEndpointIdentity {
     pub(crate) execution_chain_id: u64,
     pub(crate) source_chain_id: u64,
