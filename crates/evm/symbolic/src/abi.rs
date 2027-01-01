@@ -46,20 +46,32 @@ impl SymbolicCalldata {
 
     /// Builds `len` bytes of unconstrained raw calldata that is not tied to any ABI.
     pub(super) fn raw(cx: &mut SymCx, len: usize, prefix: &str) -> Self {
-        let words = (0..len.div_ceil(32))
-            .map(|idx| {
-                let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_{idx}"));
-                SymBytes::word(cx, word)
-            })
-            .collect::<Vec<_>>();
-        let bytes = SymBytes::concat(cx, words).slice_concrete(cx, 0, len);
+        let bytes = Self::raw_bytes(cx, len, prefix, len % 32 == 4);
         Self::unstructured(bytes, Vec::new(), None)
+    }
+
+    /// Builds `len` unconstrained bytes from one symbol per word, so that loading a word gives its
+    /// symbol. The words start after the four bytes of a selector if there is a `selector`.
+    fn raw_bytes(cx: &mut SymCx, len: usize, prefix: &str, selector: bool) -> SymBytes {
+        let mut parts = Vec::new();
+        let words_len = if selector {
+            let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_selector"));
+            parts.push(SymBytes::word(cx, word).slice_concrete(cx, 28, 4));
+            len.saturating_sub(4)
+        } else {
+            len
+        };
+        parts.extend((0..words_len.div_ceil(32)).map(|idx| {
+            let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_{idx}"));
+            SymBytes::word(cx, word)
+        }));
+        SymBytes::concat(cx, parts).slice_concrete(cx, 0, len)
     }
 
     /// Builds unconstrained raw calldata of a symbolic length of at most `max` bytes, whose
     /// bytes past its end read as zero.
     pub(super) fn symbolic_size(cx: &mut SymCx, max: usize, prefix: &str) -> Self {
-        let Self { bytes, .. } = Self::raw(cx, max, prefix);
+        let bytes = Self::raw_bytes(cx, max, prefix, true);
         let size = SymExpr::var(cx, &format!("{prefix}_size"));
         let fits = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &size, U256::from(max));
         let bytes = SymBytes::sized(cx, bytes, size.clone(), max);
@@ -284,10 +296,11 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 SymbolicAbiValue::Int { bits: *bits, word }
             }
             DynSolType::FixedBytes(size) => {
-                let bytes = (0..*size)
-                    .map(|idx| self.fresh_byte(state, &format!("{name}_{idx}")))
-                    .collect();
-                SymbolicAbiValue::FixedBytes { bytes: SymBytes::exprs(self.cx, bytes), size: *size }
+                // One symbol as for the `uintN` of the same size. A symbol per byte would put 32
+                // range conjuncts on the path and hide the word from every rule and the solver.
+                let word = self.fresh_word(&name);
+                self.constrain_uint(state, &word, size * 8);
+                SymbolicAbiValue::FixedBytes { size: *size, word }
             }
             DynSolType::Address => {
                 let word = self.fresh_word(&name);
@@ -546,7 +559,7 @@ pub(super) enum SymbolicAbiValue {
     Bool { word: SymExpr },
     Uint { bits: usize, word: SymExpr },
     Int { bits: usize, word: SymExpr },
-    FixedBytes { bytes: SymBytes, size: usize },
+    FixedBytes { size: usize, word: SymExpr },
     Address { word: SymExpr },
     Bytes { len: SymExpr, bytes: SymBytes },
     String { bytes: SymBytes },
@@ -593,11 +606,8 @@ impl SymbolicAbiValue {
             Self::Int { bits, word } => {
                 DynSolValue::Int(I256::from_raw(word.eval_model(model)?), *bits)
             }
-            Self::FixedBytes { bytes, size } => {
-                let mut word = [0u8; 32];
-                for (idx, out) in word.iter_mut().enumerate().take(bytes.len()) {
-                    *out = bytes.byte(cx, idx).eval_model(model)?.to::<u8>();
-                }
+            Self::FixedBytes { size, word } => {
+                let word = word.eval_model(model)? << (256 - size * 8);
                 DynSolValue::FixedBytes(B256::from(word), *size)
             }
             Self::Address { word } => {
@@ -654,10 +664,10 @@ impl SymbolicAbiValue {
             {
                 word.assign_model_value(model, value.into_raw())
             }
-            (Self::FixedBytes { bytes, size }, DynSolValue::FixedBytes(value, value_size))
+            (Self::FixedBytes { size, word }, DynSolValue::FixedBytes(value, value_size))
                 if size == value_size =>
             {
-                seed_model_bytes(cx, model, bytes, &value.as_slice()[..*size])
+                word.assign_model_value(model, U256::from_be_bytes(value.0) >> (256 - size * 8))
             }
             (Self::Address { word }, DynSolValue::Address(value)) => {
                 word.assign_model_value(model, address_word(*value))
@@ -740,9 +750,10 @@ fn encode_value(cx: &mut SymCx, value: &SymbolicAbiValue) -> SymBytes {
         | SymbolicAbiValue::Uint { word, .. }
         | SymbolicAbiValue::Int { word, .. }
         | SymbolicAbiValue::Address { word } => word.clone().into_bytes(cx),
-        SymbolicAbiValue::FixedBytes { bytes, .. } => {
-            let padding = SymBytes::concrete(cx, vec![0; 32usize.saturating_sub(bytes.len())]);
-            SymBytes::concat(cx, [bytes.clone(), padding])
+        SymbolicAbiValue::FixedBytes { size, word } => {
+            // Fixed bytes are left-aligned.
+            let shift = SymExpr::constant(cx, U256::from(256 - size * 8));
+            SymExpr::binop(cx, SymBinOp::Shl, word.clone(), shift).into_bytes(cx)
         }
         SymbolicAbiValue::Bytes { len, bytes } => {
             encode_packed_bytes_with_len(cx, len.clone(), bytes)

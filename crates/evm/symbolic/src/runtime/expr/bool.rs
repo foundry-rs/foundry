@@ -6,6 +6,9 @@ use std::sync::OnceLock;
 const MAX_CONSTANT_ITE_EQ_NODES: usize = 128;
 const MAX_CONSTANT_ITE_EQ_UNFOLDED_NODES: usize = 8 * 1024;
 
+/// Bounds the operands that [`SymBoolExpr::zero_words`] returns.
+const MAX_JOINED_CHECKS: usize = 8;
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SymBoolExpr {
     pub(in crate::runtime::expr) kind: HashConsed<SymBoolExprKind, SymBoolExprMemo>,
@@ -158,6 +161,9 @@ impl SymBoolExpr {
                         if let Some(known) = word.known_word() {
                             // `known(a) == const => const`.
                             return Self::constant(cx, known == *value);
+                        }
+                        if let Some(condition) = Self::shifted_word_eq_const(cx, word, *value) {
+                            return condition;
                         }
                         Self::ordered_eq(cx, left, right)
                     }
@@ -313,6 +319,25 @@ impl SymBoolExpr {
         })
     }
 
+    /// `a << n == c => a & (MAX >> n) == c >> n`, or false if `c` has one of the low `n` bits set.
+    ///
+    /// A comparison with zero keeps the shift, by which the solver rules know the guard of a
+    /// product with a power of two.
+    fn shifted_word_eq_const(cx: &mut SymCx, word: &SymExpr, value: U256) -> Option<Self> {
+        let SymExprKind::BinOp(SymBinOp::Shl, shifted, shift) = word.kind() else { return None };
+        let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?.to::<usize>();
+        if value.is_zero() {
+            return None;
+        }
+        if value.trailing_zeros() < shift {
+            return Some(Self::constant(cx, false));
+        }
+        let mask = SymExpr::constant(cx, U256::MAX >> shift);
+        let shifted = SymExpr::binop(cx, SymBinOp::And, shifted.clone(), mask);
+        let value = SymExpr::constant(cx, value >> shift);
+        Some(Self::eq(cx, shifted, value))
+    }
+
     fn ite_eq_arm(cx: &mut SymCx, conditional: &SymExpr, expected: &SymExpr) -> Option<Self> {
         let SymExprKind::Ite(condition, then_expr, else_expr) = conditional.kind() else {
             return None;
@@ -384,38 +409,48 @@ impl SymBoolExpr {
     /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
     /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
     /// preimage, and 20 bytes that spell out an address as that address, such as the creator in a
-    /// CREATE preimage, both of which may compare by their own preimage in turn. Since a preimage
-    /// may hold a hash many times, which compares it as many times, that nesting is bounded in
-    /// depth and in the words one comparison and those it nests compare; past either bound, bytes
-    /// compare one by one.
+    /// CREATE preimage, both of which may compare by their own preimage in turn. A preimage may
+    /// hold a hash many times, so each pair of words is compared once and each condition kept
+    /// once. Past `MAX_WORD_EQS` pairs, bytes compare one by one.
     fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
-        const MAX_WORD_EQ_DEPTH: usize = 4;
-        const WORD_EQ_BUDGET: usize = 32;
-        if cx.word_eq_depth == 0 {
-            cx.word_eq_budget = WORD_EQ_BUDGET;
-        }
-        let words = cx.word_eq_depth < MAX_WORD_EQ_DEPTH;
+        const MAX_WORD_EQS: usize = 4096;
         cx.word_eq_depth += 1;
         let mut conditions = Vec::new();
+        let mut seen = HashSet::<Self>::default();
         let mut index = 0;
         while index < left.len() {
-            if words
-                && cx.word_eq_budget > 0
+            let condition = if cx.word_eqs.len() < MAX_WORD_EQS
                 && left[index] != right[index]
                 && let Some((len, left, right)) = [32, 20].into_iter().find_map(|len| {
                     let left = SymExpr::word_of_bytes(cx, &left[index..], len)?;
                     Some((len, left, SymExpr::word_of_bytes(cx, &right[index..], len)?))
-                })
-            {
-                cx.word_eq_budget -= 1;
-                conditions.push(Self::eq(cx, left, right));
+                }) {
                 index += len;
+                let words = (left, right);
+                if let Some(condition) = cx.word_eqs.get(&words) {
+                    condition.clone()
+                } else {
+                    let condition =
+                        ensure_sufficient_stack(|| Self::eq(cx, words.0.clone(), words.1.clone()));
+                    cx.word_eqs.insert(words, condition.clone());
+                    condition
+                }
             } else {
-                conditions.push(Self::eq(cx, left[index].clone(), right[index].clone()));
                 index += 1;
+                Self::eq(cx, left[index - 1].clone(), right[index - 1].clone())
+            };
+            // A nested comparison is a conjunction of its own, which may share conditions.
+            match condition.kind() {
+                SymBoolExprKind::And(terms) => conditions
+                    .extend(terms.iter().filter(|term| seen.insert((*term).clone())).cloned()),
+                _ if seen.insert(condition.clone()) => conditions.push(condition),
+                _ => {}
             }
         }
         cx.word_eq_depth -= 1;
+        if cx.word_eq_depth == 0 {
+            cx.word_eqs.clear();
+        }
         conditions
     }
 
@@ -706,7 +741,27 @@ impl SymBoolExpr {
                 match op {
                     SymCmpOp::Ult | SymCmpOp::Ule => (expected && direct) || (!expected && swapped),
                     SymCmpOp::Uge | SymCmpOp::Ugt => (expected && swapped) || (!expected && direct),
-                    SymCmpOp::Eq => expected && (direct || swapped),
+                    SymCmpOp::Eq if expected => {
+                        direct
+                            || swapped
+                            || self.zero_words().into_iter().any(|word| {
+                                word.bool_word_condition().is_some_and(|condition| {
+                                    condition.implies_unsigned_less_or_equal(
+                                        false, left, right, remaining,
+                                    )
+                                })
+                            })
+                    }
+                    // A word that is not zero is at least one.
+                    SymCmpOp::Eq => {
+                        left.as_const() == Some(U256::ONE)
+                            && [(fact_left, fact_right), (fact_right, fact_left)].into_iter().any(
+                                |(word, zero)| {
+                                    word == right
+                                        && zero.as_const().is_some_and(|zero| zero.is_zero())
+                                },
+                            )
+                    }
                     SymCmpOp::Slt | SymCmpOp::Sgt => false,
                 }
             }
@@ -739,28 +794,88 @@ impl SymBoolExpr {
         }
     }
 
-    pub(crate) fn upper_bound_usize(&self, expr: &SymExpr) -> Option<usize> {
+    /// Returns the constant upper bound that this condition puts on `expr` where it is `expected`.
+    /// The operands of ORs count against `remaining`.
+    pub(crate) fn upper_bound(
+        &self,
+        expected: bool,
+        expr: &SymExpr,
+        remaining: &mut usize,
+    ) -> Option<U256> {
         match self.kind() {
             SymBoolExprKind::Const(_) => None,
-            SymBoolExprKind::Not(value) => match value.kind() {
-                // `!(a > k) => a <= k`, so a negated comparison bounds through its complement.
-                SymBoolExprKind::Cmp(op, left, right) => {
-                    let complement = match op {
-                        SymCmpOp::Ult => SymCmpOp::Uge,
-                        SymCmpOp::Ugt => SymCmpOp::Ule,
-                        SymCmpOp::Ule => SymCmpOp::Ugt,
-                        SymCmpOp::Uge => SymCmpOp::Ult,
-                        SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt => return None,
-                    };
-                    cmp_upper_bound_usize(complement, left, right, expr)
-                }
-                _ => None,
-            },
-            SymBoolExprKind::And(values) => {
-                values.iter().filter_map(|value| value.upper_bound_usize(expr)).min()
+            SymBoolExprKind::Not(value) => value.upper_bound(!expected, expr, remaining),
+            SymBoolExprKind::And(values) if expected => {
+                values.iter().filter_map(|value| value.upper_bound(true, expr, remaining)).min()
             }
-            SymBoolExprKind::Cmp(op, left, right) => cmp_upper_bound_usize(*op, left, right, expr),
+            SymBoolExprKind::And(_) => None,
+            SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+                if !expected {
+                    return None;
+                }
+                if left == expr
+                    && let Some(value) = right.as_const()
+                {
+                    return Some(value);
+                }
+                if right == expr
+                    && let Some(value) = left.as_const()
+                {
+                    return Some(value);
+                }
+                self.zero_words()
+                    .into_iter()
+                    .filter_map(|word| {
+                        *remaining = remaining.checked_sub(1)?;
+                        if word == expr {
+                            return Some(U256::ZERO);
+                        }
+                        word.bool_word_condition()?.upper_bound(false, expr, remaining)
+                    })
+                    .min()
+            }
+            SymBoolExprKind::Cmp(op, left, right) => {
+                let (small, large, strict) = op.unsigned_order(left, right)?;
+                // `!(a < b)` is `b <= a`, and `!(a <= b)` is `b < a`.
+                let (small, large, strict) =
+                    if expected { (small, large, strict) } else { (large, small, !strict) };
+                // A strict bound `expr < k` is `expr <= k - 1`, and no word is below zero.
+                let bound = large.as_const()?.checked_sub(U256::from(strict))?;
+                if small == expr {
+                    return Some(bound);
+                }
+                // `expr + k <= bound` bounds `expr` too where the sum does not wrap.
+                let SymExprKind::BinOp(SymBinOp::Add, word, offset) = small.kind() else {
+                    return None;
+                };
+                let offset = offset.as_const()?;
+                (word == expr && word.unsigned_bits() < 256 && offset.bit_len() < 256)
+                    .then(|| bound.saturating_sub(offset))
+            }
         }
+    }
+
+    /// Returns words that are zero where this comparison of an OR with zero holds, if the OR joins
+    /// a few checks, such as `or(xor(a, b), gt(size, 32))`. An OR of more operands usually puts the
+    /// bytes of a word together, so only some of its operands are returned.
+    fn zero_words(&self) -> Vec<&SymExpr> {
+        let mut words = Vec::new();
+        if let SymBoolExprKind::Cmp(SymCmpOp::Eq, word, zero) = self.kind()
+            && zero.as_const().is_some_and(|zero| zero.is_zero())
+        {
+            let mut operand = Some(word);
+            let mut next = 0;
+            while let Some(word) = operand
+                && words.len() < MAX_JOINED_CHECKS
+            {
+                if let SymExprKind::BinOp(SymBinOp::Or, left, right) = word.kind() {
+                    words.extend([left, right]);
+                }
+                operand = words.get(next).copied();
+                next += 1;
+            }
+        }
+        words
     }
 
     pub(crate) fn eval_model<M: SymbolicModelLookup + ?Sized>(
@@ -986,27 +1101,6 @@ impl SymCmpOp {
             Self::Uge => Some((right, left, false)),
             Self::Eq | Self::Slt | Self::Sgt => None,
         }
-    }
-}
-
-/// Returns the constant upper bound a comparison places on `expr`, when it fits a `usize`.
-fn cmp_upper_bound_usize(
-    op: SymCmpOp,
-    left: &SymExpr,
-    right: &SymExpr,
-    expr: &SymExpr,
-) -> Option<usize> {
-    // A strict bound `expr < k` is `expr <= k - 1`, and no word is below zero.
-    let bound = |bound: &SymExpr, strict: bool| {
-        let bound = bound.as_const()?;
-        usize::try_from(if strict { bound.checked_sub(U256::ONE)? } else { bound }).ok()
-    };
-    match (op, left == expr, right == expr) {
-        (SymCmpOp::Eq, true, _) => bound(right, false),
-        (SymCmpOp::Eq, _, true) => bound(left, false),
-        (SymCmpOp::Ult | SymCmpOp::Ule, true, _) => bound(right, op == SymCmpOp::Ult),
-        (SymCmpOp::Ugt | SymCmpOp::Uge, false, true) => bound(left, op == SymCmpOp::Ugt),
-        _ => None,
     }
 }
 

@@ -362,10 +362,7 @@ pub(crate) fn recorded_logs_return_data(cx: &mut SymCx, logs: Vec<SymbolicLog>) 
                 let topics = topics
                     .iter()
                     .cloned()
-                    .map(|topic| SymbolicAbiValue::FixedBytes {
-                        bytes: topic.into_bytes(cx),
-                        size: 32,
-                    })
+                    .map(|topic| SymbolicAbiValue::FixedBytes { size: 32, word: topic })
                     .collect();
                 SymbolicAbiValue::Tuple {
                     elements: vec![
@@ -432,7 +429,7 @@ pub(crate) fn accesses_return_data(
 ) -> SymReturnData {
     let reads = record.map(|record| record.read_slots(target)).unwrap_or_default();
     let writes = record.map(|record| record.write_slots(target)).unwrap_or_default();
-    let values = [storage_slots_abi_array(cx, reads), storage_slots_abi_array(cx, writes)];
+    let values = [storage_slots_abi_array(reads), storage_slots_abi_array(writes)];
     let bytes = encode_sequence(cx, values.iter());
     SymReturnData::from_bytes(cx, bytes)
 }
@@ -466,11 +463,11 @@ pub(crate) fn revert_cheatcode_call(
     Ok(())
 }
 
-pub(crate) fn storage_slots_abi_array(cx: &mut SymCx, slots: Vec<SymExpr>) -> SymbolicAbiValue {
+pub(crate) fn storage_slots_abi_array(slots: Vec<SymExpr>) -> SymbolicAbiValue {
     SymbolicAbiValue::Array {
         elements: slots
             .into_iter()
-            .map(|slot| SymbolicAbiValue::FixedBytes { bytes: slot.into_bytes(cx), size: 32 })
+            .map(|slot| SymbolicAbiValue::FixedBytes { size: 32, word: slot })
             .collect(),
     }
 }

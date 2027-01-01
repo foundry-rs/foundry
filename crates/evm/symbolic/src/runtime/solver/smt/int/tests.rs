@@ -125,6 +125,25 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
                 let expr = cx.mk_expr_kind(SymExprKind::BinOp(op, x.clone(), constant.clone()));
                 cases.push(Case::new(expr, pinned.clone()));
             }
+            // `(x << n) | (y >> (256 - n))` and the like, whose parts share no bit, alone and in a
+            // product that reads their bounds.
+            for op in [SymBinOp::And, SymBinOp::Or, SymBinOp::Xor] {
+                for high_shift in [1u64, 8, 255] {
+                    let shift = cx.mk_expr_kind(SymExprKind::Const(U256::from(high_shift)));
+                    let high = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Shl, x.clone(), shift));
+                    let shift = cx.mk_expr_kind(SymExprKind::Const(U256::from(256 - high_shift)));
+                    let low = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Shr, y.clone(), shift));
+                    let word = cx.mk_expr_kind(SymExprKind::BinOp(op, high.clone(), low.clone()));
+                    let swapped = cx.mk_expr_kind(SymExprKind::BinOp(op, low, high));
+                    let shift = cx.mk_expr_kind(SymExprKind::Const(U256::from(192)));
+                    let part = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Shr, word, shift));
+                    let product =
+                        cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Mul, part.clone(), part));
+                    for expr in [swapped, product] {
+                        cases.push(Case::new(expr, pinned.clone()));
+                    }
+                }
+            }
             for op in CMP_OPS {
                 let cond = cx.mk_bool_kind(SymBoolExprKind::Cmp(op, x.clone(), y.clone()));
                 let (one, zero) = (SymExpr::constant(&mut cx, U256::ONE), SymExpr::zero(&mut cx));
@@ -558,14 +577,14 @@ fn assert_same_values(cx: &mut SymCx, cases: &[Case], label: &str) {
     );
 }
 
-/// Writes the bit-vector query with plain SMT-LIB semantics, without division narrowing.
+/// Writes the bit-vector query with plain SMT-LIB semantics, without narrow divisions or symbols.
 fn bv_query(cx: &SymCx, vars: &SymbolicVars, constraints: &[SymBoolExpr]) -> String {
     let mut out = String::new();
     for var in vars {
         let _ = writeln!(out, "(declare-fun {} () (_ BitVec 256))", cx.symbol_name(*var));
     }
     let plan = SmtCsePlan::new(constraints, HashMap::default());
-    let writer = SmtCseWriter { cx, plan: &plan };
+    let writer = SmtCseWriter { cx, plan: &plan, narrow_symbols: &HashMap::default() };
     for (idx, binding) in plan.bindings.iter().enumerate() {
         out.push_str("(define-fun ");
         binding.write_definition_header(&mut out, idx);
@@ -761,12 +780,20 @@ impl Generator<'_> {
             }
             5 | 6 => {
                 let op = self.rng.pick(&[SymBinOp::And, SymBinOp::Or, SymBinOp::Xor]);
-                let (a, b) = match self.rng.below(3) {
+                let (a, b) = match self.rng.below(4) {
                     0 => {
                         let mask = self.rng.mask();
                         (self.word(depth), self.constant(mask))
                     }
                     1 => (self.bit(depth), self.bit(depth)),
+                    2 => {
+                        let bits = self.rng.pick(&[1u64, 8, 128, 255]);
+                        let (high, low) = (self.word(depth), self.word(depth));
+                        let shift = self.constant(U256::from(bits));
+                        let high = self.binop(SymBinOp::Shl, high, shift);
+                        let shift = self.constant(U256::from(256 - bits));
+                        (high, self.binop(SymBinOp::Shr, low, shift))
+                    }
                     _ => (self.bit(depth), self.word(depth)),
                 };
                 if self.rng.chance(50) { self.binop(op, a, b) } else { self.binop(op, b, a) }
