@@ -74,13 +74,7 @@ fn fork_config(asserter: Asserter, block_hash: B256) -> ClientForkConfig {
         endpoint_identity: ForkEndpointIdentity {
             execution_chain_id: 1,
             source_chain_id: 1,
-            network: None,
-            network_profile: None,
-            hardfork: None,
-            blob_params: None,
-            instance_id: None,
-            source_fork_block_number: None,
-            source_fork_block_hash: None,
+            ..Default::default()
         },
         state_is_mutable: false,
         tempo_epoch_length: None,
