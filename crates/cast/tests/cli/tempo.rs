@@ -1324,7 +1324,7 @@ async fn send_sponsored_memo_transfer_from_capped_access_key(cmd: _) {
     {
       "level": "error",
       "code": "cast.revert",
-      "message": "a call in the transaction spends more of a token than the Tempo access key's remaining spending limit allows",
+      "message": "a call in the transaction likely spends more of a token than the Tempo access key's remaining spending limit allows",
       "details": { "data": "0x8a9e71ea", "reason": "SpendingLimitExceeded" }
     },
     {

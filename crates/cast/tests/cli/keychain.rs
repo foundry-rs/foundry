@@ -1120,7 +1120,7 @@ async fn send_explains_access_key_scope_and_limit_errors(cmd: _) {
         .args(["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: the Tempo access key's scopes do not allow this call; send it with the owner key or a key whose scopes allow it
+Error: the call likely falls outside the Tempo access key's scopes; send it with the owner key or a key whose scopes allow it
 
 Context:
 - Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x576b38b4, data: "0x576b38b4"[..]
@@ -1132,7 +1132,7 @@ Context:
         .args(["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: a call in the transaction spends more of a token than the Tempo access key's remaining spending limit allows
+Error: a call in the transaction likely spends more of a token than the Tempo access key's remaining spending limit allows
 
 Context:
 - Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x8a9e71ea, data: "0x8a9e71ea"[..]

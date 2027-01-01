@@ -773,7 +773,8 @@ where
 /// error when it rejects the transaction, which includes a fee over the key's spending limit: fees
 /// the sender pays count against the limit for the fee token, so a key limited in one token fails
 /// when the fee is charged in another. A contract can revert with an error of the same signature,
-/// so callers pass only errors for access-key transactions.
+/// so callers pass only errors for access-key transactions, and a revert's hint says it likely
+/// comes from the key.
 pub fn explain_access_key_error(error: eyre::Report) -> eyre::Report {
     let message = format!("{error:#}");
     let reverted = |selector: [u8; 4]| message.contains(&hex::encode_prefixed(selector));
@@ -789,12 +790,15 @@ pub fn explain_access_key_error(error: eyre::Report) -> eyre::Report {
                     && !message[at + name.len()..].starts_with(in_word)
             })
     };
-    let hint = if reverted(IAccountKeychain::CallNotAllowed::SELECTOR) || named("CallNotAllowed") {
+    let hint = if reverted(IAccountKeychain::CallNotAllowed::SELECTOR) {
+        "the call likely falls outside the Tempo access key's scopes; send it with the owner key or \
+         a key whose scopes allow it"
+    } else if named("CallNotAllowed") {
         "the Tempo access key's scopes do not allow this call; send it with the owner key or a key \
          whose scopes allow it"
     } else if reverted(IAccountKeychain::SpendingLimitExceeded::SELECTOR) {
-        "a call in the transaction spends more of a token than the Tempo access key's remaining \
-         spending limit allows"
+        "a call in the transaction likely spends more of a token than the Tempo access key's \
+         remaining spending limit allows"
     } else if named("SpendingLimitExceeded") {
         "the transaction exceeds the Tempo access key's spending limit. Fees the sender pays count \
          against the limit for the fee token, so pass --tempo.fee-token with a token the key may \
