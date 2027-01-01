@@ -3676,6 +3676,10 @@ fn multiline_comments_do_not_break_the_item_before_them() {
             d */ bytes memory b) = c.d();
         (bool a, bytes memory b /* c
             d */ ) = c.call{value: d}("");
+        a = [b + c /* d */ /* e
+            f */ , g];
+        a{value: b}( /* c
+            d */ e);
     }
 }
 "#;
@@ -3708,6 +3712,15 @@ fn multiline_comments_do_not_break_the_item_before_them() {
             bytes memory b /* c
                            d */
         ) = c.call{value: d}("");
+        a = [
+            b + c, /* d */ /* e
+                           f */
+            g
+        ];
+        a{value: b}( /* c
+                     d */
+            e
+        );
     }
 }
 "#;
