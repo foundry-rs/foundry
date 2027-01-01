@@ -1141,7 +1141,7 @@ impl<'sess> State<'sess, '_> {
         if let Some(snip) = self.snippet(span) {
             let (mut size, mut first, mut prev_needs_space) = (0, true, false);
             let (mut in_block_comment, mut quote) = (false, None);
-            let mut is_ternary = false;
+            let (mut is_ternary, mut has_broken_delimiters) = (false, false);
 
             for line in snip.lines() {
                 let line = line.trim();
@@ -1156,19 +1156,13 @@ impl<'sess> State<'sess, '_> {
                     // A line break or a space are required if this line:
                     // - starts with an operator.
                     // - starts with one of the ternary operators
-                    // - starts with a bracket and fmt config forces bracket spacing.
+                    // - starts with a brace and fmt config forces bracket spacing.
                     match char {
                         '&' | '|' | '=' | '>' | '<' | '+' | '-' | '*' | '/' | '%' | '^' | '?' => {
                             size += 1
                         }
                         // The colon of a slice or a named argument has no space before it.
                         ':' if is_ternary => size += 1,
-                        ')' | ']'
-                            if self.config.bracket_spacing
-                                && (!normalize_delimiters || quote.is_some()) =>
-                        {
-                            size += 1
-                        }
                         '}' if self.config.bracket_spacing => size += 1,
                         '!' if line.starts_with("!=") => size += 1,
                         _ => (),
@@ -1176,6 +1170,7 @@ impl<'sess> State<'sess, '_> {
                 }
                 first = false;
                 is_ternary |= line.contains('?');
+                has_broken_delimiters |= line.starts_with([')', ']']) || line.ends_with(['(', '[']);
 
                 // trim spaces before and after mixed comments
                 let mut search = line;
@@ -1195,21 +1190,23 @@ impl<'sess> State<'sess, '_> {
                 size = size.saturating_add_signed(brace_delta);
 
                 // Next line requires a line break if this one:
-                // - ends with a bracket and fmt config forces bracket spacing.
+                // - ends with a brace and fmt config forces bracket spacing.
                 // - ends with ',' a line break or a space are required.
                 // - ends with ';' a line break is required.
                 // - ends with an operator, mirroring lines that start with one.
                 prev_needs_space = match line.chars().next_back() {
                     Some('{') => self.config.bracket_spacing,
-                    Some('[' | '(') => {
-                        self.config.bracket_spacing && (!normalize_delimiters || quote.is_some())
-                    }
                     Some(',' | ';') => true,
                     Some(
                         '&' | '|' | '=' | '>' | '<' | '+' | '-' | '*' | '/' | '%' | '^' | '?' | ':',
                     ) => !line.ends_with("*/"),
                     _ => false,
                 };
+            }
+            // With bracket spacing, broken delimiters count as padded. Only one pair does, as the
+            // ones inside of it mostly fit on a line once it is broken.
+            if self.config.bracket_spacing && !normalize_delimiters && has_broken_delimiters {
+                size += 2;
             }
             let first = self.expr_int_types.partition_point(|&(pos, _)| pos < span.lo());
             let int_types = self.expr_int_types[first..]

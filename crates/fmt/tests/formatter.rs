@@ -5836,3 +5836,55 @@ fn yul_blocks_behind_copied_lines_use_the_space_of_the_last_one() {
     assert_formatted(source, expected);
     assert_formatted(expected, expected);
 }
+
+#[test]
+fn bracket_spacing_keeps_broken_values_stable() {
+    let source = r#"contract C {
+    function f() external {
+        return router.send{ value: address(this).balance }(destinationChainSelector, validatedMessage, feeToken, someMoreData);
+        return (vars.relayedCallSuccess ? RelayCallStatus.OK : RelayCallStatus.RelayedCallFailed, vars.relayedReturnValue);
+        return manager == account || IRegistry(accessControlRegistry).hasRole(
+            indefiniteWhitelisterRole, account, someOtherArgument
+        );
+        uint256 num = IEthBridge(address(bridge)).enqueueDelayedMessage(
+            INITIALIZATION_MSG_TYPE, address(0), keccak256(initMsg)
+        );
+        proxyAddress = address(
+            new DapiProxy{ salt: keccak256(metadata) }(
+                api3ServerV1, keccak256(abi.encodePacked(dapiName))
+            )
+        );
+        (bool _success, bytes memory _result) = address(this).staticcall(
+            abi.encodeWithSelector(LegacyPriceFeedSolver.solve.selector, feedId, someMoreData)
+        );
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        return router.send{ value: address(this).balance }(
+            destinationChainSelector, validatedMessage, feeToken, someMoreData
+        );
+        return
+            (vars.relayedCallSuccess ? RelayCallStatus.OK : RelayCallStatus.RelayedCallFailed, vars.relayedReturnValue);
+        return manager == account
+            || IRegistry(accessControlRegistry).hasRole(indefiniteWhitelisterRole, account, someOtherArgument);
+        uint256 num =
+            IEthBridge(address(bridge)).enqueueDelayedMessage(INITIALIZATION_MSG_TYPE, address(0), keccak256(initMsg));
+        proxyAddress =
+            address(new DapiProxy{ salt: keccak256(metadata) }(api3ServerV1, keccak256(abi.encodePacked(dapiName))));
+        (bool _success, bytes memory _result) =
+            address(this).staticcall(abi.encodeWithSelector(LegacyPriceFeedSolver.solve.selector, feedId, someMoreData));
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { bracket_spacing: true, ..Default::default() });
+    assert_data_eq!(format(source, Path::new("test.sol"), config), expected);
+
+    // The first run decides like the next one, also where a value fits exactly.
+    for line_length in 40..=130 {
+        let config = FormatterConfig { line_length, bracket_spacing: true, ..Default::default() };
+        let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+        assert_eof(&formatted);
+    }
+}

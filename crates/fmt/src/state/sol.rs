@@ -1058,7 +1058,7 @@ impl<'ast> State<'_, 'ast> {
                 && !self.has_comment_between(rhs.span.lo(), rhs.span.hi())
             {
                 self.estimate_binary_size(rhs)
-            } else if assignment_member_depth(rhs) >= 2
+            } else if can_break_before_member(rhs)
                 && self.peek_comment_before(rhs.span.lo()).is_none()
             {
                 // These chains can break before a member after collapsing their terminal
@@ -2721,14 +2721,18 @@ impl<'ast> State<'_, 'ast> {
         self.end();
         let eq_pos = self.find_uncommented_char(Span::new(vars_hi, init_expr.span.lo()), '=');
         self.print_word_at(eq_pos.unwrap(), " =");
+        let init_size = if can_break_before_member(init_expr) {
+            self.estimate_assignment_size(init_expr.span)
+        } else {
+            self.estimate_size(init_expr.span)
+        };
 
         if let Some(cmnt) = self.print_comments(
             init_expr.span.lo(),
             CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_glued(),
         ) {
             self.s.ibox(if cmnt.is_mixed() { -self.ind } else { 0 });
-        } else if self.estimate_size(init_expr.span) + self.config.tab_width
-            <= std::cmp::max(space_left, self.space_left())
+        } else if init_size + self.config.tab_width <= std::cmp::max(space_left, self.space_left())
         {
             self.print_sep(Separator::Space);
             self.ibox(0);
@@ -3014,11 +3018,15 @@ impl<'ast> State<'_, 'ast> {
         }
 
         let space_left = self.space_left();
-        let expr_size = expr.as_ref().map_or(0, |expr| self.estimate_size(expr.span));
+        let expr_size = expr.as_ref().map_or(0, |expr| self.estimate_call_args_size(expr.span));
+        // With bracket spacing, broken delimiters count as padded. Count those at the end of the
+        // expression before they break, so that the next run decides the same.
+        let has_padding = self.config.bracket_spacing
+            && expr.as_ref().is_some_and(|expr| ends_with_delimiter(&expr.kind));
 
         // `return ' + expr + ';'
         let overflows = space_left < 8 + expr_size;
-        let fits_alone = space_left > expr_size;
+        let fits_alone = space_left > expr_size + if has_padding { 2 } else { 0 };
 
         if let Some(expr) = expr {
             let is_simple = matches!(expr.kind, ast::ExprKind::Lit(..) | ast::ExprKind::Ident(..));
@@ -4349,14 +4357,24 @@ pub(super) fn get_callee_head_size(callee: &ast::Expr<'_>) -> usize {
     }
 }
 
-/// Counts member links in an assignment RHS, through calls and indexes.
-fn assignment_member_depth(expr: &ast::Expr<'_>) -> usize {
+/// Returns whether an assignment RHS has a member of something other than a name, so that it can
+/// break before this member.
+fn can_break_before_member(expr: &ast::Expr<'_>) -> bool {
     match &expr.kind {
-        ast::ExprKind::Member(child, _) => 1 + assignment_member_depth(child),
+        ast::ExprKind::Member(child, _) => !matches!(child.kind, ast::ExprKind::Ident(..)),
         ast::ExprKind::Call(child, _) | ast::ExprKind::Index(child, _) => {
-            assignment_member_depth(child)
+            can_break_before_member(child)
         }
-        _ => 0,
+        _ => false,
+    }
+}
+
+/// Returns whether an expression ends with parentheses or brackets that have no inner padding.
+fn ends_with_delimiter(expr_kind: &ast::ExprKind<'_>) -> bool {
+    match expr_kind {
+        ast::ExprKind::Call(_, args) => matches!(args.kind, ast::CallArgsKind::Unnamed(..)),
+        ast::ExprKind::Index(..) | ast::ExprKind::Tuple(..) => true,
+        _ => false,
     }
 }
 
