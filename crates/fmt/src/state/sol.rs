@@ -1095,13 +1095,16 @@ impl<'ast> State<'_, 'ast> {
             (rhs_size, fits_alone, fits_alone_no_cmnts, force_break)
         });
 
-        if lhs_size <= space_left {
-            self.neverbreak();
-        }
-
+        // Only the last line of a comment with several lines is beside the RHS.
+        let cmnts_size = self
+            .comments
+            .iter()
+            .take_while(|cmnt| cmnt.pos() < rhs.span.lo())
+            .filter(|cmnt| !cmnt.style.is_blank())
+            .map(|cmnt| 1 + cmnt.lines.last().map_or(0, String::len))
+            .sum::<usize>();
         // A comment that ends its line puts the RHS on a line of its own, and so does one that is
         // wrapped.
-        let cmnts_size = self.estimate_comments_size(Span::new(self.file.start_pos, rhs.span.lo()));
         let ends_line = self.has_comment_before_with(rhs.span.lo(), |cmnt| cmnt.style.ends_line());
         let is_wrapped = self.config.wrap_comments
             && cmnts_size > 0
@@ -1109,6 +1112,11 @@ impl<'ast> State<'_, 'ast> {
                 || self.has_comment_before_with(rhs.span.lo(), |cmnt| {
                     cmnt.lines.len() > 1 && !cmnt.is_doc
                 }));
+        // A comment does not count in the width of the code before it.
+        if lhs_size <= space_left || cmnts_size > 0 {
+            self.neverbreak();
+        }
+
         let config = CommentConfig::skip_ws().mixed_no_break().mixed_prev_space();
         if ends_line || is_wrapped {
             self.s.ibox(self.ind);

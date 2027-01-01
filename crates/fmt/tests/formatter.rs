@@ -5752,3 +5752,43 @@ fn comments_in_address_payable_count_like_those_behind_types() {
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
 }
+
+#[test]
+fn values_stay_beside_the_last_line_of_a_comment() {
+    let source = r#"contract C {
+    function f() external {
+        accountBalance = firstValue = /* some words
+        and more */ secondValue;
+        someValue /* some words
+        and more */ = anotherValue;
+        function(uint256) external returns (bool) g /* some words
+        and more */ = h;
+        function(uint256) external returns (bool) g /* note */ = h;
+        someValue = /* some words
+        and more */ anotherValueThatDoesNotFit;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        accountBalance = firstValue = /* some words
+                                      and more */ secondValue;
+        someValue = /* some words
+                    and more */ anotherValue;
+        function(uint256)
+            external returns (bool) g = /* some words
+                                        and more */
+            h;
+        function(uint256)
+            external returns (bool) g = /* note */
+            h;
+        someValue = /* some words
+                    and more */
+            anotherValueThatDoesNotFit;
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 48, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}
