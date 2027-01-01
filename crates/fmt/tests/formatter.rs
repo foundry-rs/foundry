@@ -5227,3 +5227,26 @@ fn code_is_measured_without_comments_that_end_a_list() {
     assert_formatted_with(config(), source, expected);
     assert_formatted_with(config(), expected, expected);
 }
+
+#[test]
+fn function_type_on_several_lines_is_measured_on_one() {
+    let source = r#"contract C {
+    function f() external {
+        function(MemoryPointer, uint256)
+            internal
+            pure
+            returns (MemoryPointer) next = MemoryPointerLib.pptrOffset;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        function(MemoryPointer, uint256) internal pure returns (MemoryPointer) next =
+            MemoryPointerLib.pptrOffset;
+    }
+}
+"#;
+    let config = || FormatterConfig { line_length: 85, ..Default::default() };
+    assert_formatted_with(config(), source, expected);
+    assert_formatted_with(config(), expected, expected);
+}
