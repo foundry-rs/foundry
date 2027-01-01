@@ -1653,6 +1653,32 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 "#]]);
 }
 
+// Symbolic tests report no gas, so a snapshot leaves them out.
+#[forgetest]
+fn snapshot_skips_symbolic_tests(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSnapshot.t.sol",
+        r#"
+/// forge-config: default.symbolic.enabled = true
+contract SymbolicSnapshot {
+    function checkValue(uint256 value) public pure {
+        assert(value == value);
+    }
+
+    function testValue() public pure {}
+}
+"#,
+    );
+
+    cmd.arg("snapshot").assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str!["SymbolicSnapshot:testValue() (gas: [..])"]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse().args(["snapshot", "--diff"]).assert_success();
+}
+
 #[forgetest]
 fn snapshot_fuzz_seed_overrides(prj: _, cmd: _) {
     prj.add_test(

@@ -6,6 +6,10 @@ mod int;
 
 pub(super) use int::{has_nonlinear_arithmetic, write_int_query};
 
+/// Maximum number of nodes visited to recognize a selected power of two. `2 ** e` for an exponent
+/// of up to 256 has 513.
+const MAX_SELECTED_POWER_VISITS: usize = 1024;
+
 pub(super) fn write_smt_assertions(
     cx: &SymCx,
     out: &mut String,
@@ -214,6 +218,14 @@ impl SmtCseWriter<'_> {
                     self.write_narrow_division(out, *op, left, right, *width);
                     return;
                 }
+                if *op == SymBinOp::UDiv && selects_power_of_two(right) {
+                    out.push_str("(bvlshr ");
+                    self.write_expr(out, left);
+                    out.push(' ');
+                    self.write_selected_exponent(out, right);
+                    out.push(')');
+                    return;
+                }
                 if *op == SymBinOp::MulHigh {
                     out.push_str("((_ extract 511 256) (bvmul ((_ zero_extend 256) ");
                     self.write_expr(out, left);
@@ -273,6 +285,25 @@ impl SmtCseWriter<'_> {
         out.push_str(")))");
         if op == SymBinOp::UDiv {
             out.push(')');
+        }
+    }
+
+    /// Writes the exponent of the power of two that `expr` selects.
+    fn write_selected_exponent(&self, out: &mut String, expr: &SymExpr) {
+        match expr.kind() {
+            SymExprKind::Ite(cond, left, right) => {
+                out.push_str("(ite ");
+                self.write_bool(out, cond);
+                out.push(' ');
+                ensure_sufficient_stack(|| self.write_selected_exponent(out, left));
+                out.push(' ');
+                ensure_sufficient_stack(|| self.write_selected_exponent(out, right));
+                out.push(')');
+            }
+            _ => {
+                let exponent = expr.as_const().unwrap_or_default().trailing_zeros();
+                let _ = write!(out, "(_ bv{exponent} 256)");
+            }
         }
     }
 
@@ -344,9 +375,12 @@ fn narrow_division_widths(constraints: &[SymBoolExpr]) -> HashMap<SymExpr, usize
     let mut widths = HashMap::default();
     for constraint in constraints {
         let _ = constraint.visit_exprs(&mut |expr| {
-            if let SymExprKind::BinOp(SymBinOp::UDiv | SymBinOp::URem, left, right) = expr.kind() {
+            if let SymExprKind::BinOp(op @ (SymBinOp::UDiv | SymBinOp::URem), left, right) =
+                expr.kind()
+            {
                 let width = context.unsigned_bits(left).max(context.unsigned_bits(right));
-                if width < 256 {
+                let shifts = *op == SymBinOp::UDiv && selects_power_of_two(right);
+                if width < 256 && !shifts {
                     widths.insert(expr.clone(), width);
                 }
             }
@@ -354,4 +388,19 @@ fn narrow_division_widths(constraints: &[SymBoolExpr]) -> HashMap<SymExpr, usize
         });
     }
     widths
+}
+
+/// Returns whether `expr` selects a constant power of two, such as the `256 ** (i % 32)` by which
+/// solc divides to read an element of a packed array.
+fn selects_power_of_two(expr: &SymExpr) -> bool {
+    let mut pending = vec![expr];
+    for _ in 0..MAX_SELECTED_POWER_VISITS {
+        match pending.pop().map(SymExpr::kind) {
+            None => return true,
+            Some(SymExprKind::Ite(_, left, right)) => pending.extend([left, right]),
+            Some(SymExprKind::Const(value)) if value.is_power_of_two() => {}
+            Some(_) => return false,
+        }
+    }
+    false
 }

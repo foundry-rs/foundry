@@ -256,6 +256,7 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | bound_1Call::SELECTOR
         | registerMappingSstoreHookCall::SELECTOR => Some(abi_static_input_size(3)),
         expectEmit_0Call::SELECTOR
+        | getNonce_1Call::SELECTOR
         | deriveKey_3Call::SELECTOR
         | rememberKeys_1Call::SELECTOR
         | assertEqDecimal_1Call::SELECTOR
@@ -281,6 +282,8 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         expectEmitAnonymous_0Call::SELECTOR
         | expectEmit_1Call::SELECTOR
         | expectEmit_4Call::SELECTOR
+        | sign_0Call::SELECTOR
+        | signCompact_0Call::SELECTOR
         | assertApproxEqAbsDecimal_1Call::SELECTOR
         | assertApproxEqAbsDecimal_3Call::SELECTOR
         | assertApproxEqRelDecimal_1Call::SELECTOR
@@ -527,16 +530,6 @@ pub(crate) fn read_abi_word_arg(
     memory.load_word(cx, args_offset + index * 32)
 }
 
-pub(crate) fn read_abi_concrete_word_arg(
-    cx: &mut SymCx,
-    memory: &SymMemory,
-    args_offset: usize,
-    index: usize,
-    reason: &'static str,
-) -> Result<U256, SymbolicError> {
-    read_abi_word_arg(cx, memory, args_offset, index)?.as_const_or(reason)
-}
-
 pub(crate) fn read_abi_constrained_word_arg(
     cx: &mut SymCx,
     state: &PathState,
@@ -591,34 +584,29 @@ pub(crate) fn read_abi_address_word_or_symbolic_slot_arg(
     Ok((address, word))
 }
 
-pub(crate) fn read_abi_address_arg(
-    cx: &mut SymCx,
-    memory: &SymMemory,
-    args_offset: usize,
-    index: usize,
-    reason: &'static str,
-) -> Result<Address, SymbolicError> {
-    Ok(word_to_address(read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?))
-}
-
 pub(crate) fn read_abi_bool_arg(
     cx: &mut SymCx,
-    memory: &SymMemory,
+    state: &PathState,
     args_offset: usize,
     index: usize,
     reason: &'static str,
 ) -> Result<bool, SymbolicError> {
-    Ok(!read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?.is_zero())
+    let word = read_abi_word_arg(cx, &state.memory, args_offset, index)?;
+    let is_true = word.clone().nonzero_bool(cx);
+    if let Some(value) = state.constrained_bool(cx, &is_true) {
+        return Ok(value);
+    }
+    Ok(!state.expect_constrained_word(cx, word, reason)?.is_zero())
 }
 
 pub(crate) fn read_abi_uint_arg<T: TryFrom<U256>>(
     cx: &mut SymCx,
-    memory: &SymMemory,
+    state: &PathState,
     args_offset: usize,
     index: usize,
     reason: &'static str,
 ) -> Result<T, SymbolicError> {
-    let value = read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?;
+    let value = read_abi_constrained_word_arg(cx, state, args_offset, index, reason)?;
     T::try_from(value).map_err(|_| SymbolicError::Unsupported(reason))
 }
 
@@ -638,9 +626,7 @@ pub(crate) fn read_abi_dynamic_bytes_arg(
     index: usize,
     reason: &'static str,
 ) -> Result<Vec<u8>, SymbolicError> {
-    let offset =
-        usize::try_from(read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?)
-            .map_err(|_| SymbolicError::Unsupported(reason))?;
+    let offset = read_abi_word_arg(cx, memory, args_offset, index)?.as_usize_or(reason)?;
     let len_offset = args_offset.checked_add(offset).ok_or(SymbolicError::Unsupported(reason))?;
     let data_offset = len_offset.checked_add(32).ok_or(SymbolicError::Unsupported(reason))?;
     let len = memory.load_word(cx, len_offset)?.as_usize_or(reason)?;

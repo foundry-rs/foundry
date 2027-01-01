@@ -27,7 +27,8 @@ pub(crate) use folded_slots::*;
 pub(crate) use memory::*;
 pub(crate) use precompiles::*;
 pub(crate) use solver::{
-    BranchFeasibility, SmtLibSubprocessSolver, SolverCacheSnapshot, SolverSession,
+    BranchFeasibility, SmtLibSubprocessSolver, SolverCacheSnapshot, SolverSession, StorageRead,
+    collect_storage_reads,
 };
 pub(crate) use state::*;
 pub(crate) use symbols::*;
