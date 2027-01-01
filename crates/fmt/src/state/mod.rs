@@ -1561,6 +1561,8 @@ impl<'sess> State<'sess, '_> {
         if !current_word.is_empty() {
             self.word(current_word);
         }
+        // The code behind the comment does not count as a part of its last word.
+        self.neverbreak();
 
         self.end();
     }
@@ -1682,13 +1684,24 @@ impl<'sess> State<'sess, '_> {
                     config = config.mixed_prev_space();
                     after_nbsp = false;
                 }
+                // A comment that does not fit there starts a line before it is wrapped.
+                let is_boxed = after_nbsp
+                    && wrap_comments
+                    && !is_cut
+                    && !config.mixed_no_break_prev
+                    && cmnt.kind == ast::CommentKind::Block;
+                if is_boxed {
+                    self.s.trim_trailing_space();
+                    self.cbox(0);
+                    self.space();
+                }
+                let no_break = never_break || config.mixed_no_break_prev || glue;
                 if cmnt.kind == ast::CommentKind::Line && !self.is_bol_or_only_ind() {
                     // A block doc comment converted to `///` after code starts its own line, or it
                     // would be trailing and move on the next run.
                     self.s.trim_trailing_space();
                     config.hardbreak(&mut self.s);
                 } else if !self.is_bol_or_only_ind() && !keeps_gap {
-                    let no_break = never_break || config.mixed_no_break_prev || glue;
                     if (no_break || after_nbsp)
                         && !starts_line
                         && (config.mixed_ends_line || self.breaks_line(&cmnt))
@@ -1714,6 +1727,10 @@ impl<'sess> State<'sess, '_> {
                     let offset = if starts_line {
                         self.ibox(config.offset);
                         0
+                    } else if is_boxed
+                        || cmnt.lines.len() > 1 && !no_break && self.s.is_in_consistent_box()
+                    {
+                        config.offset // the comment does not stay behind the code
                     } else {
                         self.dedent_wrapped_comment(&mut cmnt)
                     };
@@ -1729,6 +1746,10 @@ impl<'sess> State<'sess, '_> {
                     }
                     if starts_line {
                         self.end();
+                    }
+                    if is_boxed {
+                        self.end();
+                        self.neverbreak(); // the box is measured without the code behind it
                     }
                 } else {
                     // Match the opening-column normalization of continuation lines.

@@ -525,7 +525,7 @@ impl<'ast> State<'_, 'ast> {
             }
             self.print_comments(
                 first_lo,
-                CommentConfig::default().mixed_no_break().mixed_post_nbsp(),
+                CommentConfig::default().mixed_no_break().mixed_post_glued(),
             );
             let last = bases.len() - 1;
             for (i, base) in bases.iter().enumerate() {
@@ -536,7 +536,7 @@ impl<'ast> State<'_, 'ast> {
                         if self
                             .print_comments(
                                 bases[i + 1].span().lo(),
-                                CommentConfig::skip_ws().mixed_prev_space().mixed_post_nbsp(),
+                                CommentConfig::skip_ws().mixed_prev_space().mixed_post_glued(),
                             )
                             .is_none()
                         {
@@ -1099,13 +1099,25 @@ impl<'ast> State<'_, 'ast> {
             self.neverbreak();
         }
 
-        // A comment that ends its line puts the RHS on a line of its own.
-        if self.has_comment_before_with(rhs.span.lo(), |cmnt| cmnt.style.ends_line()) {
+        // A comment that ends its line puts the RHS on a line of its own, and so does one that is
+        // wrapped.
+        let cmnts_size = self.estimate_comments_size(Span::new(self.file.start_pos, rhs.span.lo()));
+        let ends_line = self.has_comment_before_with(rhs.span.lo(), |cmnt| cmnt.style.ends_line());
+        let is_wrapped = self.config.wrap_comments
+            && cmnts_size > 0
+            && (lhs_size + cmnts_size > space_left
+                || self.has_comment_before_with(rhs.span.lo(), |cmnt| {
+                    cmnt.lines.len() > 1 && !cmnt.is_doc
+                }));
+        let config = CommentConfig::skip_ws().mixed_no_break().mixed_prev_space();
+        if ends_line || is_wrapped {
             self.s.ibox(self.ind);
-            self.print_comments(
-                rhs.span.lo(),
-                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_glued(),
-            );
+            if ends_line {
+                self.print_comments(rhs.span.lo(), config.mixed_post_glued());
+            } else {
+                self.print_comments(rhs.span.lo(), config);
+                self.hardbreak_if_not_bol();
+            }
             self.print_expr(rhs);
             self.end();
             self.var_init = cache;
@@ -1113,16 +1125,12 @@ impl<'ast> State<'_, 'ast> {
         }
 
         // Handle comments before the RHS expression
-        let cmnts_size = self.estimate_comments_size(Span::new(self.file.start_pos, rhs.span.lo()));
         if let Some(cmnt) = self.peek_comment_before(rhs.span.lo())
             && self.inline_config.is_disabled(cmnt.span)
         {
             self.print_sep(Separator::Nbsp);
         }
-        self.print_comments(
-            rhs.span.lo(),
-            CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
-        );
+        self.print_comments(rhs.span.lo(), config);
 
         // A certified inline body must not acquire source-dependent assignment hard breaks.
         let Some((rhs_size, fits_alone, fits_alone_no_cmnts, force_break)) = rhs_layout else {
@@ -1409,7 +1417,7 @@ impl<'ast> State<'_, 'ast> {
                 self.print_sep(Separator::SpaceOrNbsp(is_var_def && override_.is_none()));
                 self.print_comments(
                     ident.span.lo(),
-                    CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
+                    CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
                 );
                 self.print_ident(ident);
                 pre_init_size += self.estimate_size(ident.span) + 1;
@@ -1527,7 +1535,7 @@ impl<'ast> State<'_, 'ast> {
                 self.print_comments(
                     // Comments inside empty brackets go before them.
                     if size.is_some() { open_bracket } else { ty.span.hi() },
-                    CommentConfig::skip_ws().mixed_prev_space().mixed_post_nbsp(),
+                    CommentConfig::skip_ws().mixed_prev_space().mixed_post_glued(),
                 );
                 if let Some(size) = size {
                     self.word("[");
@@ -1608,7 +1616,7 @@ impl<'ast> State<'_, 'ast> {
                             CommentConfig::skip_ws()
                                 .mixed_no_break()
                                 .mixed_prev_space()
-                                .mixed_post_nbsp(),
+                                .mixed_post_glued(),
                         )
                         .is_none()
                     {
@@ -1637,7 +1645,7 @@ impl<'ast> State<'_, 'ast> {
                             CommentConfig::skip_ws()
                                 .mixed_no_break()
                                 .mixed_prev_space()
-                                .mixed_post_nbsp(),
+                                .mixed_post_glued(),
                         )
                         .is_none()
                     {
@@ -2118,7 +2126,7 @@ impl<'ast> State<'_, 'ast> {
                         CommentConfig::skip_ws()
                             .mixed_prev_space()
                             .mixed_no_break()
-                            .mixed_post_nbsp(),
+                            .mixed_post_glued(),
                     );
                     self.print_expr(end);
                 }
@@ -2435,7 +2443,7 @@ impl<'ast> State<'_, 'ast> {
                         }
                         s.print_comments(
                             arg.value.span.lo(),
-                            CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
+                            CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
                         );
                     }
                     s.print_expr(arg.value);
@@ -2815,7 +2823,7 @@ impl<'ast> State<'_, 'ast> {
         if self
             .print_comments(
                 open_paren,
-                CommentConfig::skip_ws().mixed_prev_space().mixed_post_nbsp(),
+                CommentConfig::skip_ws().mixed_prev_space().mixed_post_glued(),
             )
             .is_none()
         {
@@ -2941,7 +2949,7 @@ impl<'ast> State<'_, 'ast> {
                         CommentConfig::skip_ws()
                             .mixed_no_break()
                             .mixed_prev_space()
-                            .mixed_post_nbsp(),
+                            .mixed_post_glued(),
                     )
                     .is_none()
                 {
@@ -3148,7 +3156,7 @@ impl<'ast> State<'_, 'ast> {
                 let current_block_multiline = self.is_multiline_clause(head_hi, block);
                 let ind = if current_block_multiline { 0 } else { self.ind };
                 let mut config =
-                    CommentConfig::skip_ws().offset(ind).mixed_no_break().mixed_post_nbsp();
+                    CommentConfig::skip_ws().offset(ind).mixed_no_break().mixed_post_glued();
                 let gap_hi = self
                     .peek_comment_before(catch_span.lo())
                     .map_or(catch_span.lo(), |cmnt| cmnt.pos());
@@ -3199,7 +3207,7 @@ impl<'ast> State<'_, 'ast> {
                     if !args.is_empty() {
                         self.print_comments(
                             args.span.lo(),
-                            CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
+                            CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
                         );
                         if let Some(name) = name {
                             self.print_ident(name);
@@ -3351,7 +3359,7 @@ impl<'ast> State<'_, 'ast> {
         if self
             .print_comments(
                 path.span().lo(),
-                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_nbsp(),
+                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_glued(),
             )
             .is_none()
         {

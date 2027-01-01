@@ -216,6 +216,24 @@ impl Printer {
         }
     }
 
+    /// Returns whether the innermost open box breaks at all of its breaks if it breaks at one.
+    pub(crate) fn is_in_consistent_box(&self) -> bool {
+        let mut closed = 0;
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                Token::End => closed += 1,
+                Token::Begin(_) if closed > 0 => closed -= 1,
+                Token::Begin(token) => return token.breaks == Breaks::Consistent,
+                _ => (),
+            }
+        }
+        // The start of the box is already printed.
+        self.print_stack.iter().rev().nth(closed).is_some_and(|frame| {
+            matches!(frame, PrintFrame::Fits(breaks) | PrintFrame::Broken(_, breaks)
+                if *breaks == Breaks::Consistent)
+        })
+    }
+
     pub(crate) fn last_token(&self) -> Option<&Token> {
         self.last_token_still_buffered().or(self.last_printed.as_ref())
     }

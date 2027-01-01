@@ -331,7 +331,7 @@ impl<'ast> State<'_, 'ast> {
                     }
                     s.print_comments(
                         stmt.span.hi(),
-                        CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
+                        CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
                     );
                 },
                 |b| b.span,

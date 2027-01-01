@@ -2277,8 +2277,7 @@ fn wrapped_block_comments_do_not_move() {
             b = 1; /* some words that are long enough to exceed the line
                 and more words */
         } /* if (noopBit == SuperAppDefinitions.AFTER_AGREEMENT_TERMINATED_NOOP)
-            */
-        else {
+            */ else {
             c = 1;
         }
         if (
@@ -5638,4 +5637,96 @@ fn operands_stay_beside_the_comments_before_them() {
     let config = FormatterConfig { line_length: 55, ..Default::default() };
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
+}
+
+#[test]
+fn wrapped_comments_settle_in_one_run() {
+    let source = r#"contract C {
+    event /* c */ FirstTransfer(address indexed sender, uint256 amount);
+
+    function f() external {
+        (firstBalance, secondBalance) /* c */ = (firstAmount, secondAmount);
+        firstBalance[secondBalance] = /* some longer words here */ secondAmount;
+        if (a) { f(); } /* if (firstBalance != 0) */ else { g(); }
+        for (i = 0; i < someLimit; i++) /* each of the items */ { f(); }
+        uint256[] memory someValues = new uint256 /* c */ [](3);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    event /* c */ FirstTransfer(
+        address indexed sender, uint256 amount
+    );
+
+    function f() external {
+        (firstBalance, secondBalance) = /* c */
+            (firstAmount, secondAmount);
+        firstBalance[secondBalance] = /* some longer words
+                here */
+            secondAmount;
+        if (a) {
+            f();
+        } /* if (firstBalance != 0) */ else {
+            g();
+        }
+        for (i = 0; i < someLimit; i++)
+        /* each of the items */ {
+            f();
+        }
+        uint256[] memory someValues = new uint256
+        /* c */ [](3);
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 60, wrap_comments: true, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}
+
+#[test]
+fn wrapped_multi_line_comments_settle_in_one_run() {
+    let source = r#"contract C {
+    function f() external {
+        firstValue = /* some words
+        and more */ secondValue;
+        for (i = 0; i < 9; i++) /* some words
+        and more */ { f(); }
+        g(firstValue /* some words
+        and more */, secondValue);
+        try /* some words
+        and more */ a.b() {} catch {}
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        firstValue = /* some words
+                and more */
+            secondValue;
+        for (i = 0; i < 9; i++)
+        /* some words
+        and more */
+        {
+            f();
+        }
+        g(
+            firstValue,
+            /* some words
+            and more */
+            secondValue
+        );
+        try /* some words
+            and more */ a.b() {}
+            catch {}
+    }
+}
+"#;
+    let config = FormatterConfig { wrap_comments: true, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config.clone(), expected, expected);
+
+    let expected = expected.replace("    ", "\t");
+    let config = FormatterConfig { style: IndentStyle::Tab, ..config };
+    assert_formatted_with(config.clone(), source, &expected);
+    assert_formatted_with(config, &expected, &expected);
 }
