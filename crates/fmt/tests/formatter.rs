@@ -5069,3 +5069,59 @@ fn multiline_comments_do_not_break_the_code_before_them() {
     assert_formatted(source, expected);
     assert_formatted(expected, expected);
 }
+
+#[test]
+fn comments_that_end_a_list_are_idempotent() {
+    let source = r#"contract C {
+    function f() external {
+        a = type(A /* type */ ).max;
+        a = f(b /* value */ ).d;
+        (a, b) = (c /** doc */ , d);
+        assembly {
+            for {} lt(i, n) { i := add(i, 1 /* step */ ) } { mstore(i, 0) }
+            function g(a) /* input */ -> b { b := a }
+        }
+        assembly { function g(a) -> /* output */ b { b := a } }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        a = type(
+                A /* type */
+            )
+            .max;
+        a = f(
+                b /* value */
+            )
+            .d;
+        (a, b) = (
+            c, /**
+                * doc
+                */
+            d
+        );
+        assembly {
+            for {} lt(i, n) {
+                i := add(
+                    i,
+                    1 /* step */
+                )
+            } { mstore(i, 0) }
+            function g(a) /* input */
+                ->
+                b
+            { b := a }
+        }
+        assembly {
+            function g(a) /* output */
+                ->
+                b
+            { b := a }
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+}

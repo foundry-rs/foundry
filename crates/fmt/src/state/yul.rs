@@ -302,7 +302,7 @@ impl<'ast> State<'_, 'ast> {
             && !self.is_multiline_yul_block(block)
             && !self.yul_block_breaks(block)
             && !block.first().is_some_and(|stmt| {
-                self.has_comment_before_with(stmt.span.lo(), |cmnt| self.breaks_line(cmnt))
+                self.has_comment_before_with(stmt.span.hi(), |cmnt| self.breaks_line(cmnt))
             }) {
             let size = self.estimate_size(block.span.with_lo(inline_lo));
             if self.max_space_left(prefix_len) == 0 {
@@ -397,7 +397,13 @@ impl<'ast> State<'_, 'ast> {
                     || self.yul_block_breaks(step)
                     || self.yul_block_breaks(body)
             }
-            yul::StmtKind::FunctionDef(yul::Function { body, .. }) => self.yul_block_breaks(body),
+            yul::StmtKind::FunctionDef(yul::Function { parameters, returns, body, .. }) => {
+                // Comments beside the arrow break the header.
+                self.yul_block_breaks(body)
+                    || parameters.last().zip(returns.first()).is_some_and(|(param, ret)| {
+                        self.has_comment_between(param.span.hi(), ret.span.lo())
+                    })
+            }
             _ => false,
         }
     }

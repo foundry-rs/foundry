@@ -1958,13 +1958,22 @@ impl<'sess> State<'sess, '_> {
         self.comments.iter().take_while(|c| c.pos() < pos).any(f)
     }
 
-    /// Returns whether the line breaks at the comment, as it ends its line or has several lines.
+    /// Returns whether the line breaks at the comment, as it ends its line, has several lines or
+    /// follows the last item of a list, which breaks the list.
     fn breaks_line(&self, cmnt: &Comment) -> bool {
         // `docs_style = "line"` keeps a doc comment beside code on its line.
         let has_several_lines = cmnt.lines.len() > 1
             && (self.config.docs_style != DocCommentStyle::Line
                 || !self.same_source_line(cmnt.span.lo(), cmnt.span.hi()));
-        cmnt.style.ends_line() || has_several_lines
+        let before = &self.file.src[..(cmnt.pos().0 - self.file.start_pos.0) as usize];
+        let after = self.src_from(cmnt.span.hi()).trim_start();
+        let ends_list = after.starts_with(')')
+            || after
+                .strip_prefix('}')
+                .is_some_and(|rest| rest.trim_start().starts_with(['(', ')']));
+        cmnt.style.ends_line()
+            || has_several_lines
+            || ends_list && !before.trim_end().ends_with(['(', '{'])
     }
 
     fn peek_comment_between<'b>(&'b self, pos_lo: BytePos, pos_hi: BytePos) -> Option<&'b Comment>
