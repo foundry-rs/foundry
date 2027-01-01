@@ -238,11 +238,7 @@ impl TempoOpts {
             || self.expires.is_some()
             || self.nonce_key.is_some()
             || self.lane.is_some()
-            || self.sponsor.is_some()
-            || self.sponsor_signer.is_some()
-            || self.sponsor_sig.is_some()
-            || self.sponsor_url.is_some()
-            || self.print_sponsor_hash
+            || self.is_sponsored()
             || self.key_id.is_some()
             || self.expiring_nonce
             || self.valid_before.is_some()
@@ -317,25 +313,20 @@ impl TempoOpts {
         };
 
         let signer = if let Some(spec) = &self.sponsor_signer {
-            Some(Arc::new(Box::pin(resolve_tempo_signer(spec, TempoSignerRole::Sponsor)).await?))
-        } else {
-            None
-        };
-
-        if let Some(signer) = &signer {
+            let signer = Box::pin(resolve_tempo_signer(spec, TempoSignerRole::Sponsor)).await?;
             let signer_address = signer.address();
-            if signer_address != sponsor {
-                eyre::bail!(
-                    "Tempo sponsor signer address {signer_address} does not match --tempo.sponsor {sponsor}"
-                );
-            }
-        }
-
-        if signer.is_none() && self.sponsor_sig.is_none() {
-            eyre::bail!(
+            eyre::ensure!(
+                signer_address == sponsor,
+                "Tempo sponsor signer address {signer_address} does not match --tempo.sponsor {sponsor}"
+            );
+            Some(Arc::new(signer))
+        } else {
+            eyre::ensure!(
+                self.sponsor_sig.is_some(),
                 "--tempo.sponsor requires either --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
-        }
+            None
+        };
 
         Ok(Some(TempoSponsor::new(sponsor, signer, self.sponsor_sig)))
     }
@@ -370,15 +361,10 @@ impl TempoOpts {
 
         // --tempo.expires sets valid_before relative to now; --tempo.valid-before takes a raw
         // unix timestamp. The two flags are mutually exclusive (enforced by clap).
-        let effective_valid_before = self.expires_at().or(self.valid_before);
-        if let Some(valid_before) = effective_valid_before
-            && let Some(v) = NonZeroU64::new(valid_before)
-        {
+        if let Some(v) = self.expires_at().or(self.valid_before).and_then(NonZeroU64::new) {
             tx.set_valid_before(v);
         }
-        if let Some(valid_after) = self.valid_after
-            && let Some(v) = NonZeroU64::new(valid_after)
-        {
+        if let Some(v) = self.valid_after.and_then(NonZeroU64::new) {
             tx.set_valid_after(v);
         }
 

@@ -189,15 +189,11 @@ impl LazyAccountsProvider {
     /// when no account holds MACH.
     fn resolve(&self, challenge: &PaymentChallenge) -> Result<TempoAccountsProvider, MppError> {
         let store = crate::tempo::try_open_tempo_accounts_store()
-            .map_err(|error| MppError::InvalidConfig(error.to_string()))?;
-        let key = match &store {
-            Some(store) => payment_key(store, challenge, &|_| false, &HashSet::new())?,
-            None => None,
-        };
-        let (Some(store), Some((key, _))) = (&store, key) else {
-            return Err(no_payment_key(challenge, None));
-        };
-        self.provider_for(store, key)
+            .map_err(|error| MppError::InvalidConfig(error.to_string()))?
+            .ok_or_else(|| no_payment_key(challenge, None))?;
+        let (key, _) = payment_key(&store, challenge, &|_| false, &HashSet::new())?
+            .ok_or_else(|| no_payment_key(challenge, None))?;
+        self.provider_for(&store, key)
     }
 
     /// The key that pays `challenge` and its provider, from a key that may make the calls mpp
@@ -211,25 +207,26 @@ impl LazyAccountsProvider {
         refused: &mut HashSet<PaymentKey>,
         refusal: &mut Option<String>,
     ) -> Result<Option<(PaymentKey, TempoAccountsProvider)>, MppError> {
-        let store = crate::tempo::try_open_tempo_accounts_store()
-            .map_err(|error| MppError::InvalidConfig(error.to_string()))?;
+        let Some(store) = crate::tempo::try_open_tempo_accounts_store()
+            .map_err(|error| MppError::InvalidConfig(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let route = mach_route(challenge);
         loop {
-            let key = match (&store, mach_route(challenge)) {
-                (Some(store), Some(route)) => {
+            let key = match &route {
+                Some(route) => {
                     // mpp decides on the route from the chain's own RPC, as Foundry sets no other.
                     let url = default_rpc_url(route.chain_id)?;
                     let rpc = alloy_provider::ProviderBuilder::<_, _, TempoNetwork>::default()
                         .connect_http(url);
-                    mach_payment_key(store, challenge, &route, &rpc, refused).await?
+                    mach_payment_key(&store, challenge, route, &rpc, refused).await?
                 }
-                (Some(store), None) => payment_key(store, challenge, &|_| false, refused)?,
-                (None, _) => None,
+                None => payment_key(&store, challenge, &|_| false, refused)?,
             };
-            let (Some(store), Some((key, limited))) = (&store, key) else {
-                return Ok(None);
-            };
+            let Some((key, limited)) = key else { return Ok(None) };
             let (account, chain_id, key_address) = key;
-            let provider = self.provider_for(store, key)?;
+            let provider = self.provider_for(&store, key)?;
             if let Some((token, amount)) = limited {
                 let url = match provider.rpc_url() {
                     Some(url) => url.clone(),
@@ -393,13 +390,13 @@ impl LazyAccountsProvider {
 
     fn take_funding_context(&self, challenge_id: Option<&str>) -> FundingContext {
         let mut contexts = lock_map(&self.funding_by_challenge);
-        let context =
-            challenge_id.and_then(|challenge_id| contexts.remove(challenge_id)).or_else(|| {
-                (contexts.len() == 1)
-                    .then(|| contexts.keys().next().cloned())
-                    .flatten()
-                    .and_then(|challenge_id| contexts.remove(&challenge_id))
-            });
+        let context = challenge_id.and_then(|id| contexts.remove(id)).or_else(|| {
+            if contexts.len() == 1 {
+                contexts.drain().next().map(|(_, context)| context)
+            } else {
+                None
+            }
+        });
         context.unwrap_or_else(|| FundingContext {
             wallet_address: crate::tempo::try_open_tempo_accounts_store()
                 .ok()

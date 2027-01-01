@@ -43,11 +43,7 @@ impl TempoOpts {
         wallet: &WalletOpts,
         expected_chain_id: u64,
     ) -> Result<Option<ResolvedSessionSigner>> {
-        let Some(session_id) = self.session_id()? else {
-            return Ok(None);
-        };
-        ensure_no_explicit_wallet_signer(wallet)?;
-        Ok(Some(resolve_session_signer(session_id, wallet.from, expected_chain_id)?))
+        self.resolve_session_signer(wallet, wallet.from, Some(expected_chain_id))
     }
 
     /// Resolves the configured Tempo wallet session for multi-wallet commands.
@@ -57,11 +53,7 @@ impl TempoOpts {
         expected_sender: Option<Address>,
         expected_chain_id: u64,
     ) -> Result<Option<ResolvedSessionSigner>> {
-        let Some(session_id) = self.session_id()? else {
-            return Ok(None);
-        };
-        ensure_no_explicit_multi_wallet_signer(wallets)?;
-        Ok(Some(resolve_session_signer(session_id, expected_sender, expected_chain_id)?))
+        self.resolve_session_signer(wallets, expected_sender, Some(expected_chain_id))
     }
 
     /// Resolves the configured Tempo wallet session for multi-chain commands.
@@ -74,12 +66,40 @@ impl TempoOpts {
         wallets: &MultiWalletOpts,
         expected_sender: Option<Address>,
     ) -> Result<Option<ResolvedSessionSigner>> {
+        self.resolve_session_signer(wallets, expected_sender, None)
+    }
+
+    fn resolve_session_signer(
+        &self,
+        wallet: &impl ExplicitSignerOpts,
+        expected_sender: Option<Address>,
+        expected_chain_id: Option<u64>,
+    ) -> Result<Option<ResolvedSessionSigner>> {
         let Some(session_id) = self.session_id()? else {
             return Ok(None);
         };
-        ensure_no_explicit_multi_wallet_signer(wallets)?;
-        let resolved = resolve_session(session_id)?;
-        ensure_expected_sender(expected_sender, resolved.access_key.account())?;
+        eyre::ensure!(
+            !wallet.has_explicit_signer(),
+            "--tempo.session/TEMPO_SESSION_ID cannot be combined with explicit wallet signer options"
+        );
+        let resolved =
+            resolve_live_session_signer(session_id, now().as_secs())?.ok_or_else(|| {
+                eyre::eyre!("Tempo session {session_id:?} is not active or has no live key")
+            })?;
+        if let Some(chain_id) = expected_chain_id
+            && resolved.session.chain_id != chain_id
+        {
+            eyre::bail!(
+                "Tempo session {session_id:?} is for chain {}, but command is using chain {chain_id}",
+                resolved.session.chain_id
+            );
+        }
+        let session_sender = resolved.access_key.account();
+        if let Some(from) = expected_sender
+            && from != session_sender
+        {
+            eyre::bail!("sender {from} does not match Tempo session root account {session_sender}");
+        }
         Ok(Some(resolved))
     }
 
@@ -97,56 +117,6 @@ impl TempoOpts {
             .session_signer_for_multi_wallet_any_chain(wallets, expected_sender)?
             .map(|resolved| resolved.access_key.account()))
     }
-}
-
-/// Loads the live session signer and validates it against the command context.
-///
-/// The session must be active on the requested chain, and any explicit sender must match the
-/// session root account.
-fn resolve_session_signer(
-    session_id: B256,
-    expected_sender: Option<Address>,
-    expected_chain_id: u64,
-) -> Result<ResolvedSessionSigner> {
-    let resolved = resolve_session(session_id)?;
-
-    if resolved.session.chain_id != expected_chain_id {
-        eyre::bail!(
-            "Tempo session {session_id:?} is for chain {}, but command is using chain {}",
-            resolved.session.chain_id,
-            expected_chain_id
-        );
-    }
-
-    ensure_expected_sender(expected_sender, resolved.access_key.account())?;
-    Ok(resolved)
-}
-
-fn resolve_session(session_id: B256) -> Result<ResolvedSessionSigner> {
-    resolve_live_session_signer(session_id, now().as_secs())?
-        .ok_or_else(|| eyre::eyre!("Tempo session {session_id:?} is not active or has no live key"))
-}
-
-fn ensure_expected_sender(expected_sender: Option<Address>, session_sender: Address) -> Result<()> {
-    if let Some(from) = expected_sender
-        && from != session_sender
-    {
-        eyre::bail!("sender {from} does not match Tempo session root account {session_sender}");
-    }
-
-    Ok(())
-}
-
-/// Rejects single-wallet signer options when a Tempo session is already selected.
-///
-/// Session signing must fail closed instead of falling back to a long-lived or explicit signer.
-fn ensure_no_explicit_wallet_signer(wallet: &WalletOpts) -> Result<()> {
-    if wallet.has_explicit_signer() {
-        eyre::bail!(
-            "--tempo.session/TEMPO_SESSION_ID cannot be combined with explicit wallet signer options"
-        );
-    }
-    Ok(())
 }
 
 pub(super) trait ExplicitSignerOpts {
@@ -168,19 +138,6 @@ impl ExplicitSignerOpts for WalletOpts {
             || self.azure
             || self.tempo_access_key.is_some()
     }
-}
-
-/// Rejects multi-wallet signer options when a Tempo session is already selected.
-///
-/// Script and broadcast session signing must not fall back to long-lived, browser, or explicit
-/// signers.
-fn ensure_no_explicit_multi_wallet_signer(wallets: &MultiWalletOpts) -> Result<()> {
-    if wallets.has_explicit_signer() {
-        eyre::bail!(
-            "--tempo.session/TEMPO_SESSION_ID cannot be combined with explicit wallet signer options"
-        );
-    }
-    Ok(())
 }
 
 impl ExplicitSignerOpts for MultiWalletOpts {
