@@ -1179,6 +1179,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
         );
 
         for i in 0..self.sequence.sequences().len() {
+            let mut missing_receipt = false;
             // In multichain runs, errors from a sequence are prefixed with its chain.
             let broadcast_sequence = async {
                 let sequence_offset = operation_ordinal(self.sequence.sequences(), i, 0);
@@ -1658,10 +1659,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                         self.sequence.save(true, false)?;
                         result?;
                         self.sequence.ensure_delegated_outcomes_known(i)?;
+                        // Polling can return Ok without a receipt. With --slow, later batches
+                        // and sequences must wait even if the next sender's nonce is ready.
+                        missing_receipt = self.args.slow
+                            && batch.iter().any(|&(_, _, index)| {
+                                !is_operation_completed(&self.sequence, i, index)
+                            });
                         sequence = self.sequence.sequences_mut().get_mut(i).unwrap();
+                        if missing_receipt {
+                            break;
+                        }
                     }
 
-                    if !awaiting_owners.is_empty() {
+                    if !missing_receipt && !awaiting_owners.is_empty() {
                         seq_progress.lock().set_status("Awaiting owner approvals");
                         seq_progress.lock().finish();
                         owner_approvals::export(&mut self.sequence, i, &provider, awaiting_owners)
@@ -1705,6 +1715,9 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     build_data: self.build_data,
                     sequence: self.sequence,
                 });
+            }
+            if missing_receipt {
+                break;
             }
         }
 
