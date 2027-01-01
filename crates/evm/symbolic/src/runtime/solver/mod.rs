@@ -38,6 +38,8 @@ pub(crate) use fallback::{
 };
 
 const SOLVER_QUERY_END: &str = "foundry-query-complete";
+/// Up to this many models, the values of one more merged arm are joined with those of each.
+const MAX_JOINED_ARM_MODELS: usize = 1 << 6;
 
 /// Errors that arise when parsing or constructing solver commands from configuration.
 #[derive(Debug, thiserror::Error)]
@@ -530,6 +532,106 @@ impl SmtLibSubprocessSolver {
             }
         }
         self.model_normalized(cx, constraints, &normalized, congruence.take())
+    }
+
+    /// Returns values for the symbols of `words` that satisfy those of the `constraints` which
+    /// compare no hash once they are simplified. Other ones may contradict them. Symbols without a
+    /// value are zero.
+    ///
+    /// The `arms` are the conditions of branches that the path merged. Each one that these values
+    /// do not meet adds values that do, also together with those of the arms before it, and the
+    /// last ones meet all arms if they can. An arm that multiplies symbols is not worth its query.
+    ///
+    /// The `witness` of an earlier feasibility check saves most queries.
+    pub(crate) fn models_of_words(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        arms: &[SymBoolExpr],
+        words: &HashSet<SymExpr>,
+        witness: Option<&SymbolicModel>,
+    ) -> Vec<SymbolicModel> {
+        let compares_hash = |constraint: &SymBoolExpr| {
+            constraint.contains_gasleft()
+                || constraint.contains_keccak()
+                || constraint.contains_symbolic_hash()
+        };
+        let mut constraints =
+            normalize_constraints_for_solver_cached(cx, constraints, &mut self.normalization_cache);
+        constraints.retain(|constraint| !compares_hash(constraint));
+        let groups =
+            independent_constraint_groups(&constraints, &CongruencePlan::new(&constraints))
+                .into_iter()
+                .map(|group| (collect_constraint_eval_vars(&group), group))
+                .collect::<Vec<_>>();
+        let mut vars = SymbolicVars::default();
+        for word in words {
+            word.collect_eval_vars(&mut vars);
+        }
+        let mut model = SymbolicModel::default();
+        for (group_vars, group) in &groups {
+            if group_vars.is_disjoint(&vars)
+                || eval_model_constraints(group, &SymbolicModel::default())
+            {
+                continue;
+            }
+            if let Some(witness) = witness
+                && eval_model_constraints(group, witness)
+            {
+                model.extend(group_vars.iter().filter_map(|var| Some((*var, *witness.get(var)?))));
+            } else if let Ok(values) = self.model(cx, group) {
+                model.extend(values);
+            }
+        }
+
+        let mut all_arms = model.clone();
+        let mut unmet_arms = Vec::new();
+        let mut models = vec![model];
+        for arm in arms.iter().collect::<IndexSet<_>>() {
+            let is_linear = |constraint: &SymBoolExpr| {
+                !has_nonlinear_arithmetic(std::slice::from_ref(constraint))
+            };
+            let mut group = normalize_constraints_for_solver_cached(
+                cx,
+                std::slice::from_ref(arm),
+                &mut self.normalization_cache,
+            );
+            group.retain(|constraint| !compares_hash(constraint) && is_linear(constraint));
+            let arm_vars = collect_constraint_eval_vars(&group);
+            let mut names_word = !arm_vars.is_disjoint(&vars);
+            let met = eval_model_constraints(&group, &models[0]);
+            for (group_vars, constraints) in &groups {
+                if !group_vars.is_disjoint(&arm_vars) {
+                    names_word |= !group_vars.is_disjoint(&vars);
+                    group.extend(constraints.iter().filter(|other| is_linear(other)).cloned());
+                }
+            }
+            if !met
+                && names_word
+                && let Ok(values) = self.model(cx, &group)
+            {
+                let joined = if models.len() < MAX_JOINED_ARM_MODELS { models.len() } else { 1 };
+                for index in 0..joined {
+                    let mut model = models[index].clone();
+                    model.extend(values.iter().map(|(var, value)| (*var, *value)));
+                    if !models.iter().rev().any(|known| *known == model) {
+                        models.push(model);
+                    }
+                }
+                all_arms.extend(values);
+                unmet_arms.extend(group);
+            }
+        }
+        // Arms that each fix a part of one value only meet in a model of their own.
+        if !eval_model_constraints(&unmet_arms, &all_arms)
+            && let Ok(values) = self.model(cx, &unmet_arms)
+        {
+            all_arms.extend(values);
+        }
+        if !models.contains(&all_arms) {
+            models.push(all_arms);
+        }
+        models
     }
 
     fn model_normalized(

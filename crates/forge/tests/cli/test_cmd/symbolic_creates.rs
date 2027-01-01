@@ -1573,7 +1573,7 @@ Ran 37 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [PASS] checkCreateThenSymbolicSize(uint256) ([METRICS])
 [PASS] checkDistinctArgs(uint256,uint256) ([METRICS])
 [PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkEtchedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEtchedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEtchedTarget(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFactoryChild(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFailedDeployHasCode(bytes32,bytes32) ([METRICS])
@@ -1581,10 +1581,10 @@ Ran 37 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFundedTarget(uint256) ([METRICS])
 [PASS] checkMadeAddrCreator(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNestedHashes(bytes32,bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkNoncedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoncedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoncedTarget(uint256) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkPrankedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrankedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
 [PASS] checkPredicted(bytes32,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadInRevertedCallBeforeCollision(bytes32) ([METRICS])
@@ -2418,6 +2418,230 @@ Ran 8 tests for test/SymbolicWalletAtUsedAddress.t.sol:SymbolicWalletAtUsedAddre
 Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// A wallet that a symbolic salt deploys may be at a literal address of the test. The run always
+// considers the salt zero. It may learn of another one only after it used that address: from a
+// path, or the arms of merged branches, that fix the salt, or from a hash that the test computes.
+// It then starts again with all of its paths, but keeps a counterexample that it found. An address
+// that no such salt gives stays apart.
+#[forgetest_init]
+fn symbolic_salt_can_deploy_to_literal_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLiteralWallet.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Other {}
+
+contract SymbolicLiteralWallet is Test {
+    // The addresses for the salts 0, 1, 11, and (7 << 128) + 9, and one that no salt is known to
+    // give.
+    address constant FIRST = 0x2757d818b8Ce8d4819C36d3e7AAafBf8BAbd352F;
+    address constant SECOND = 0x6C27Bb8AED0E297382d4968b451275694278982D;
+    address constant TWELFTH = 0x2F1BFd675482504986F7a17dD7D8C20C8b8DDFB8;
+    address constant COMBINED = 0x938CA515b7777292e8A1f0dEFe8e6dAbBe8D7E3a;
+    address constant UNKNOWN = 0x8ba1f109551bD432803012645Ac136ddd64DBA72;
+    address constant SIGNER = 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf;
+    bytes constant CODE = hex"6001600c60003960016000f300";
+
+    uint256 count;
+
+    function deploy(uint256 salt) internal returns (address wallet) {
+        bytes memory code = CODE;
+        assembly {
+            wallet := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function checkAnySalt(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(FIRST, 5);
+        assert(wallet.balance == 0);
+    }
+
+    function checkSameAddress(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(FIRST, 5);
+        if (wallet == FIRST) assert(wallet.balance == 0);
+    }
+
+    function checkFixedSalt(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (salt == 1) assert(wallet.balance == 0);
+    }
+
+    function checkBoundedSalt(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (salt > 0 && salt < 2) assert(wallet.balance == 0);
+    }
+
+    function checkLaterHash(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        vm.computeCreate2Address(bytes32(uint256(1)), keccak256(CODE), address(this));
+        assert(wallet.balance == 0);
+    }
+
+    function checkBalance(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (salt == 1) assert(wallet.balance == 5);
+        if (wallet != SECOND) assert(wallet.balance == 0);
+    }
+
+    function checkSigner(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SIGNER, 5);
+        assert(vm.addr(1) == SIGNER && wallet.balance == 0);
+    }
+
+    // Only the first contract may be at the address that it is compared with.
+    function checkOtherContract(uint256 salt, bytes32 otherSalt) public {
+        address wallet = deploy(salt);
+        address other = address(new Other{salt: otherSalt}());
+        vm.deal(UNKNOWN, 5);
+        if (wallet == UNKNOWN) count = 1;
+        assert(other.balance == 0);
+    }
+
+    // No path of its own fixes the salt, as both arms of the branch only compute words.
+    function checkMergedBranch(uint256 salt) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt == 1) assert(size == 0);
+    }
+
+    function checkMergedChoice(address owner, uint256 value) public {
+        deploy(uint160(owner));
+        uint256 choice = owner == address(1) ? value : 0;
+        uint256 size = SECOND.code.length;
+        assert(choice != 7 || size == 0);
+    }
+
+    function checkMergedBytes(bytes32 salt) public {
+        deploy(uint256(salt));
+        uint256 size = SECOND.code.length;
+        if (salt == bytes32(uint256(1))) assert(size == 0);
+    }
+
+    function checkMergedBounds(uint256 salt) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt > 0 && salt < 2) assert(size == 0);
+    }
+
+    // Two of the branches fix the salt together, and the third one names another value.
+    function checkMergedArms(uint256 a, uint256 b) public {
+        deploy(a ^ b);
+        uint256 size = SECOND.code.length;
+        uint256 first = a == 3 ? 1 : 0;
+        uint256 second = b == 2 ? 1 : 0;
+        uint256 other = b == 4 ? 1 : 0;
+        assert(size == 0 || first == 0 || second == 0 || other == 1);
+    }
+
+    // Each branch fixes one half of the salt.
+    function checkMergedHalves(uint256 salt, uint256 value) public {
+        vm.assume(value != 0);
+        deploy(salt);
+        uint256 size = COMBINED.code.length;
+        uint256 high = salt >> 128 == 7 ? value : 0;
+        uint256 low = uint128(salt) == 9 ? value : 0;
+        assert(size == 0 || high == 0 || low == 0);
+    }
+
+    function checkSkippedSalt(uint256 salt) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt == 1) {
+            vm.skip(size == 0);
+            assert(false);
+        }
+    }
+
+    /// forge-config: default.symbolic.max_paths = 10
+    function checkManyPaths(uint256 salt, uint256 flags) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        for (uint256 i; i < 2; i++) {
+            if (flags & (1 << i) != 0) count++;
+        }
+        if (salt == 1) assert(wallet.balance == 5);
+    }
+
+    function digits(uint256 value) internal pure returns (uint256 length) {
+        while (value != 0) {
+            value /= 1e10;
+            ++length;
+        }
+    }
+
+    // Only merged exits of the loops keep the limit.
+    /// forge-config: default.symbolic.max_paths = 40
+    function checkManyLoopExits(uint256 salt, uint256 a, uint256 b) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (digits(a) == 8 && digits(b) == 8 && salt == 1) assert(wallet.balance == 5);
+    }
+
+    // The number of iterations fixes the salt.
+    /// forge-config: default.symbolic.max_paths = 10
+    function checkMergedLoopExits(uint256 salt) public {
+        vm.assume(salt < 20);
+        deploy(salt);
+        uint256 size = TWELFTH.code.length;
+        uint256 last;
+        for (uint256 i; i < salt; i++) {
+            last = i == 10 ? size : 0;
+        }
+        assert(last == 0);
+    }
+
+    // The run does not model the step behind the first branch, which it only reaches in the end.
+    function checkOtherSalt(uint256 salt, uint256 value) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt == 1) {
+            if (size != 0) vm.lastCallGas();
+            count = 1;
+        } else {
+            assert(value != 7);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLiteralWallet"))).failure().stdout_eq(str![
+        [r#"
+...
+Ran 19 tests for test/SymbolicLiteralWallet.t.sol:SymbolicLiteralWallet
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0]] checkAnySalt(uint256) ([METRICS])
+[PASS] checkBalance(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBoundedSalt(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkFixedSalt(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkLaterHash(uint256) ([METRICS])
+[PASS] checkManyLoopExits(uint256,uint256,uint256) ([METRICS])
+[PASS] checkManyPaths(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[3, 2]] checkMergedArms(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkMergedBounds(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkMergedBranch(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000000000000000000000000000001]] checkMergedBytes(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000001, 7]] checkMergedChoice(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2381976568446569244243622252022377480201 [2.381e39], 1]] checkMergedHalves(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[11]] checkMergedLoopExits(uint256) ([METRICS])
+[PASS] checkOtherContract(uint256,bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0, 7]] checkOtherSalt(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0]] checkSameAddress(uint256) ([METRICS])
+[PASS] checkSigner(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkSkippedSalt(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 14 failed; 0 skipped; [ELAPSED]
+...
+"#]
+    ]);
 }
 
 // A factory that deploys a wallet for a symbolic user with a symbolic salt. Only the wallet of the

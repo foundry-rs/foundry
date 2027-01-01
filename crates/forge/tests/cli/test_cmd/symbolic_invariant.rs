@@ -5855,6 +5855,130 @@ contract SymbolicSuiteDeterministicSmt is Test {
     }
 }
 
+// The wallet that the handler deploys with a symbolic salt may be at a literal address. The search
+// learns this only once an invariant fixes the salt or computes the hash of that address, after the
+// handler used it, so it starts again, also where several invariants share it.
+#[forgetest_init]
+fn symbolic_invariant_deploys_to_literal_address(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicLiteralWallet.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+abstract contract WalletDeployer {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    // The address that the handler of each test gives a wallet with the salt 1.
+    address constant WALLET = 0xa1995e8d24A06aCFB255f6de7ab23547831fdbBA;
+
+    address public wallet;
+    uint256 public salt;
+
+    function create(uint256 salt_) internal {
+        require(wallet == address(0));
+        bytes memory code = hex"6001600c60003960016000f300";
+        address created;
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt_)
+        }
+        wallet = created;
+        salt = salt_;
+        vm.deal(WALLET, 5);
+    }
+}
+
+contract WalletHandler is WalletDeployer {
+    function deploy(uint256 salt_) external {
+        create(salt_);
+    }
+}
+
+contract FundedWalletHandler is WalletDeployer {
+    function deploy(uint256 salt_) external {
+        create(salt_);
+        require(wallet.balance == 5);
+    }
+}
+
+abstract contract WalletTest is Test {
+    WalletHandler handler;
+
+    function setUp() public {
+        handler = new WalletHandler();
+        targetContract(address(handler));
+    }
+}
+
+contract SharedWalletInvariants is WalletTest {
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_walletIsEmpty() public view {
+        if (handler.salt() == 1) assert(handler.wallet().balance == 0);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_walletIsFunded() public view {
+        if (handler.salt() == 1) assert(handler.wallet().balance == 5);
+    }
+}
+
+// Only the first invariant computes the hash, and the handler completes no call without it.
+contract PredictedWalletInvariants is Test {
+    FundedWalletHandler handler;
+
+    function setUp() public {
+        handler = new FundedWalletHandler();
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_noWallet() public view {
+        bytes32 codeHash = keccak256(hex"6001600c60003960016000f300");
+        vm.computeCreate2Address(bytes32(uint256(1)), codeHash, address(handler));
+        assert(handler.wallet() == address(0));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_handlerHasCode() public view {
+        assert(address(handler).code.length != 0);
+    }
+}
+
+contract SingleWalletInvariant is WalletTest {
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_walletIsEmpty() public view {
+        if (handler.salt() == 1) assert(handler.wallet().balance == 0);
+    }
+}
+"#,
+    );
+
+    for (contract, tests) in [
+        (
+            "SharedWalletInvariants",
+            &[
+                ("invariant_walletIsEmpty()", "fail_counterexample"),
+                ("invariant_walletIsFunded()", "pass"),
+            ][..],
+        ),
+        ("SingleWalletInvariant", &[("invariant_walletIsEmpty()", "fail_counterexample")]),
+        (
+            "PredictedWalletInvariants",
+            &[
+                ("invariant_handlerHasCode()", "pass"),
+                ("invariant_noWallet()", "fail_counterexample"),
+            ],
+        ),
+    ] {
+        cmd.forge_fuse().args(symbolic_contract_json(contract));
+        let output = cmd.assert_failure().get_output().stdout.clone();
+        for &(signature, status) in tests {
+            let result = json_test_result(&output, signature);
+            assert_eq!(result["symbolic"]["status"], status, "{result}");
+        }
+    }
+}
+
 /// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.
 #[track_caller]
 fn json_result<I, A>(cmd: &mut TestCommand, args: I, success: bool, signature: &str) -> Value

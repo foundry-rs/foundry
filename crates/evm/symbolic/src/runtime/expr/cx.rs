@@ -123,6 +123,7 @@ pub(crate) struct SymCxMetaSnapshot {
     concrete_keccak_preimages: BTreeMap<U256, KeccakPreimage>,
     concrete_keccak_addresses: HashMap<U256, U256>,
     derived_addresses: HashMap<U256, U256>,
+    unequal_addresses: HashMap<U256, HashSet<SymExpr>>,
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     namespace_slots: HashSet<U256>,
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
@@ -146,6 +147,15 @@ pub(crate) struct SymCx {
     /// addresses. The test did not hash them itself, so a collision check takes them for addresses
     /// of unknown origin.
     derived_addresses: HashMap<U256, U256>,
+    /// Constant addresses that the current pass took for others than those of the contracts it
+    /// created at symbolic ones, as it did not know their hashes, with those of these contracts.
+    unequal_addresses: HashMap<U256, HashSet<SymExpr>>,
+    /// The addresses of such contracts, each with a constant one at which the current pass found
+    /// out too late that the contract may be.
+    missed_created_addresses: HashSet<(SymExpr, U256)>,
+    /// The constant addresses that earlier passes missed, which the current one knows from its
+    /// start, with the contract that may be there. `None` stands for each contract.
+    created_addresses: HashMap<U256, Option<SymExpr>>,
     /// Inputs of the SHA256 precompile calls the run made with concrete input, by their output.
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
@@ -267,6 +277,9 @@ impl SymCx {
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
             derived_addresses: HashMap::default(),
+            unequal_addresses: HashMap::default(),
+            missed_created_addresses: HashSet::default(),
+            created_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
             word_eq_budget: 0,
@@ -325,6 +338,9 @@ impl SymCx {
             concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
             concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
             derived_addresses: self.derived_addresses.clone(),
+            unequal_addresses: self.unequal_addresses.clone(),
+            missed_created_addresses: HashSet::default(),
+            created_addresses: self.created_addresses.clone(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             word_eq_depth: 0,
             word_eq_budget: 0,
@@ -352,6 +368,7 @@ impl SymCx {
             concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
             concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
             derived_addresses: self.derived_addresses.clone(),
+            unequal_addresses: self.unequal_addresses.clone(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             namespace_slots: self.namespace_slots.clone(),
             storage_read_keys: self.storage_read_keys.clone(),
@@ -373,6 +390,13 @@ impl SymCx {
         }
         for (&addr, &hash) in &snapshot.derived_addresses {
             self.derived_addresses.insert(addr, hash);
+        }
+        for (&addr, created) in &snapshot.unequal_addresses {
+            self.unequal_addresses.entry(addr).or_default().extend(created.iter().cloned());
+        }
+        let assumed = self.unequal_addresses.keys().copied().collect::<Vec<_>>();
+        for addr in assumed {
+            self.check_unequal_address(addr);
         }
         for (&hash, preimage) in &snapshot.concrete_sha256_preimages {
             self.concrete_sha256_preimages.entry(hash).or_insert_with(|| Arc::clone(preimage));
@@ -471,13 +495,119 @@ impl SymCx {
     fn record_concrete_keccak_address(&mut self, hash: U256) {
         let address = hash & ((U256::ONE << 160) - U256::ONE);
         self.concrete_keccak_addresses.entry(address).or_insert(hash);
+        self.check_unequal_address(address);
     }
 
     /// Records the preimage of a concrete address the engine derived, `hash` cut to its low 160
     /// bits.
     pub(crate) fn record_derived_address_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
         self.concrete_keccak_preimages.entry(hash).or_insert(KeccakPreimage::Words(bytes));
-        self.derived_addresses.insert(hash & ((U256::ONE << 160) - U256::ONE), hash);
+        let address = hash & ((U256::ONE << 160) - U256::ONE);
+        self.derived_addresses.insert(address, hash);
+        self.check_unequal_address(address);
+    }
+
+    /// Returns whether the contract that the run created at the symbolic address `created` may be
+    /// at the constant `address`, which it does not rule out itself. A hash is assumed to name no
+    /// constant address whose own hash the run does not know, unless its input gives this address
+    /// if all unknown values are zero, as salts often are, or an earlier pass found the contract
+    /// there.
+    pub(in crate::runtime) fn may_be_created_address(
+        &mut self,
+        created: &SymExpr,
+        address: U256,
+    ) -> bool {
+        if self.concrete_address_hash(address).is_some()
+            || self.is_created_address(created, address)
+        {
+            return true;
+        }
+        let zeros = SymbolicModel::default();
+        if created.eval_model(&zeros).is_ok_and(|zero| zero == address) {
+            return created.eval_model_recording_keccak_preimages(self, &zeros).is_ok();
+        }
+        self.unequal_addresses.entry(address).or_default().insert(created.clone());
+        false
+    }
+
+    /// Returns whether an earlier pass found that the contract at the symbolic address `created`
+    /// may be at the constant `address`.
+    fn is_created_address(&self, created: &SymExpr, address: U256) -> bool {
+        self.created_addresses
+            .get(&address)
+            .is_some_and(|known| known.as_ref().is_none_or(|known| known == created))
+    }
+
+    /// Returns the addresses of created contracts that the current pass assumed to differ from
+    /// constant ones.
+    pub(crate) fn assumed_created_addresses(&self) -> HashSet<SymExpr> {
+        self.unequal_addresses.values().flatten().cloned().collect()
+    }
+
+    /// Checks what the current pass assumed of `created`, the address of a contract, which a path
+    /// fixes to the constant `address`.
+    pub(crate) fn check_created_address(&mut self, created: &SymExpr, address: U256) {
+        if self.unequal_addresses.get(&address).is_some_and(|assumed| assumed.contains(created)) {
+            self.miss_created_address(created.clone(), address);
+        }
+    }
+
+    /// Checks what the current pass assumed of `created`, the address of a contract, for the one
+    /// that it has in `model`. The run knows the hash of an address that it finds this way.
+    pub(crate) fn check_modeled_address(&mut self, created: &SymExpr, model: &SymbolicModel) {
+        if let Ok(address) = created.eval_model(model)
+            && self.unequal_addresses.get(&address).is_some_and(|assumed| assumed.contains(created))
+            && created.eval_model_recording_keccak_preimages(self, model).is_ok()
+        {
+            self.miss_created_address(created.clone(), address);
+        }
+    }
+
+    /// Checks what the current pass assumed of the constant `address` once it knows the hash of
+    /// that.
+    fn check_unequal_address(&mut self, address: U256) {
+        if !self.unequal_addresses.contains_key(&address)
+            || self.concrete_address_hash(address).is_none()
+        {
+            return;
+        }
+        for created in self.unequal_addresses.remove(&address).unwrap_or_default() {
+            if SymBoolExpr::eq_word_const(self, &created, address).as_const() != Some(false) {
+                self.miss_created_address(created, address);
+            }
+        }
+    }
+
+    /// Records that the contract at the symbolic address `created` may be at the constant
+    /// `address`, of which the current pass did not know this in time.
+    pub(in crate::runtime) fn miss_created_address(&mut self, created: SymExpr, address: U256) {
+        self.missed_created_addresses.insert((created, address));
+    }
+
+    /// Returns whether the current pass missed that a contract may be at a constant address.
+    pub(crate) fn missed_created_address(&self) -> bool {
+        !self.missed_created_addresses.is_empty()
+    }
+
+    /// Starts another pass if it would know more than the last one of the constant addresses at
+    /// which contracts may be. Returns whether it does.
+    pub(crate) fn repeat_pass(&mut self) -> bool {
+        if self
+            .missed_created_addresses
+            .iter()
+            .all(|(created, address)| self.is_created_address(created, *address))
+        {
+            return false;
+        }
+        for (created, address) in self.missed_created_addresses.drain() {
+            // After a second contract, each one may be there, which limits the number of passes.
+            self.created_addresses
+                .entry(address)
+                .and_modify(|known| *known = known.take().filter(|known| *known == created))
+                .or_insert(Some(created));
+        }
+        self.unequal_addresses.clear();
+        true
     }
 
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(

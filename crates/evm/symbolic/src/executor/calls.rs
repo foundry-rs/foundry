@@ -969,6 +969,7 @@ impl SymbolicExecutor {
         }
         let queued = worklist.len();
         let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
+        self.defer_missed_created_address();
         let Some(bound) = self.config.loop_bound else { return Ok(outcome) };
 
         // A branch that can go only one way, such as an overflow check that never fails, unrolls

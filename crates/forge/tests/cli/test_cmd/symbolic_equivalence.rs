@@ -6241,3 +6241,88 @@ contract HalfValueFactory {
         assert!(out.contains(&format!("args:   (0x{:064x})", 0)), "{out}");
     }
 }
+
+// The codes pay a literal address at which they created a contract if the salt is one. The check
+// learns this only from the paths that fix the salt, after the payment. It then starts again, but
+// keeps a difference that it found.
+#[forgetest]
+fn equivalence_creates_contracts_at_literal_addresses(prj: _, cmd: _) {
+    prj.add_source(
+        "Payments.sol",
+        r#"
+contract Payment {
+    constructor(address payable to) payable {
+        selfdestruct(to);
+    }
+}
+
+abstract contract Payer {
+    // The address for the salt 1.
+    address payable constant WALLET = payable(0x7296d39DA0Bd59ac780483a616c0bec29f1cb223);
+
+    // Returns whether the payment reached the contract with this salt.
+    function pay(uint256 salt) internal returns (bool) {
+        bytes memory code = hex"6003600c60003960036000f35f3556";
+        address wallet;
+        assembly {
+            wallet := create2(0, add(code, 0x20), mload(code), salt)
+        }
+        require(wallet != address(0));
+        uint256 balance = wallet.balance;
+        new Payment{value: 1}(WALLET);
+        return wallet.balance != balance;
+    }
+}
+
+contract PaidWallet is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        return pay(salt) && salt == 1;
+    }
+}
+
+contract PaidOne is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        pay(salt);
+        return salt == 1;
+    }
+}
+
+contract PaidNone is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        pay(salt);
+        return false;
+    }
+}
+
+// The code of the wallet jumps to a destination that the check does not model.
+contract OneOrSeven is Payer {
+    function g(uint256 salt, uint256 value) external payable returns (bool) {
+        pay(salt);
+        WALLET.staticcall(abi.encode(value));
+        return salt == 1 || value == 7;
+    }
+}
+
+contract OnlyOne is Payer {
+    function g(uint256 salt, uint256) external payable returns (bool) {
+        pay(salt);
+        return salt == 1;
+    }
+}
+"#,
+    );
+    let [wallet, one, none, one_or_seven, only_one] = deployed_bytecodes(
+        &mut cmd,
+        ["PaidWallet", "PaidOne", "PaidNone", "OneOrSeven", "OnlyOne"],
+    );
+    let args = ["--sig", "f(uint256)"];
+    assert_equivalent(&mut cmd, &wallet, &one, &args);
+    assert_equivalent(&mut cmd, &one, &wallet, &args);
+    for (code_a, code_b) in [(&wallet, &none), (&none, &wallet)] {
+        let out = not_equivalent(&mut cmd, code_a, code_b, &args);
+        assert!(out.contains("args:   (1)"), "{out}");
+    }
+    let args = ["--sig", "g(uint256,uint256)"];
+    let out = not_equivalent(&mut cmd, &one_or_seven, &only_one, &args);
+    assert!(out.contains(", 7)"), "{out}");
+}

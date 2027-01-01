@@ -727,6 +727,9 @@ pub(crate) struct PathState {
     pub(crate) world: SymbolicWorld,
     pub(crate) pranks: SymbolicPranks,
     pub(crate) constraints: Vec<SymBoolExpr>,
+    /// The condition of each arm of the branches that this path merged, which the constraints do
+    /// not hold.
+    pub(crate) merged_conditions: Vec<SymBoolExpr>,
     /// Model of the constraints at the last feasibility check that found one. It satisfies one
     /// side of the next branch, which then needs no solver query.
     pub(crate) witness: Option<Arc<SymbolicModel>>,
@@ -854,6 +857,7 @@ impl PathState {
             world: SymbolicWorld::default(),
             pranks: SymbolicPranks::default(),
             constraints: Vec::new(),
+            merged_conditions: Vec::new(),
             witness: None,
             witness_preferences: Vec::new(),
             next_symbol: 0,
@@ -1380,6 +1384,7 @@ impl PathState {
 
     pub(crate) fn take_noncommitting_check_state(&mut self, check: &mut Self) {
         self.constraints = std::mem::take(&mut check.constraints);
+        self.merged_conditions = std::mem::take(&mut check.merged_conditions);
         self.witness_preferences = std::mem::take(&mut check.witness_preferences);
         self.next_symbol = self.next_symbol.max(check.next_symbol);
         self.svm_returns = std::mem::take(&mut check.svm_returns);
@@ -1389,6 +1394,7 @@ impl PathState {
 
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
         self.constraints = std::mem::take(&mut child.constraints);
+        self.merged_conditions = std::mem::take(&mut child.merged_conditions);
         self.witness = child.witness.take();
         self.witness_preferences = std::mem::take(&mut child.witness_preferences);
         self.next_symbol = child.next_symbol;
@@ -1507,6 +1513,7 @@ impl PathState {
             first_reverted_callee: _,
             // Conditions of the path, and values that are free to differ in every call.
             constraints: _,
+            merged_conditions: _,
             witness: _,
             witness_preferences: _,
             next_symbol: _,
@@ -2538,10 +2545,10 @@ impl PathState {
         self.world.insert_symbolic_address_slot(canonical)
     }
 
-    /// Returns the condition under which a symbolic address in use, or a known account at the hash
-    /// of a preimage that the run knows, is at the address `word` of a contract about to be
-    /// created, unless the path decides this for each of them. The step runs again on each side of
-    /// it. The contract then is the account there, so it finds what the account holds, and
+    /// Returns the condition under which a symbolic address in use, or an account at the hash of a
+    /// preimage that the run knows, is at the address `word` of a contract about to be created,
+    /// unless the path decides this for each of them. The step runs again on each side of it. The
+    /// contract then is the account there, so it finds what the account holds, and
     /// [`SymbolicWorld::hashed_address_collisions`] compares it only with other accounts.
     pub(crate) fn creation_alias_condition(
         &self,
@@ -2549,23 +2556,27 @@ impl PathState {
         executor: &ExecutorView<'_>,
         word: &SymExpr,
     ) -> Option<SymBoolExpr> {
-        if word.as_const().is_some() || self.world.alias_entry(word).is_some() {
+        if word.as_const().is_some() || self.world.created_alias(word).is_some() {
             return None;
         }
         let address = word.clone().address_operand(cx);
-        let used = self.world.non_created_symbolic_address_aliases();
-        let mut used =
-            used.into_iter().map(|(used, _)| used.address_operand(cx)).collect::<Vec<_>>();
+        let mut used = Vec::new();
+        // The path already tells the symbolic addresses in use apart.
+        if self.world.alias_entry(word).is_none() {
+            for (used_word, _) in self.world.non_created_symbolic_address_aliases() {
+                used.push(used_word.address_operand(cx));
+            }
+        }
         for account in self.world.concrete_alias_candidates(executor) {
             let account = address_word(account);
-            if cx.concrete_address_hash(account).is_some() {
+            if cx.may_be_created_address(&address, account) {
                 used.push(SymExpr::constant(cx, account));
             }
         }
         for used in used {
             let named = SymBoolExpr::eq(cx, address.clone(), used);
             match self.constrained_bool(cx, &named) {
-                Some(true) => return None,
+                Some(true) => break,
                 Some(false) => {}
                 None => return Some(named),
             }
@@ -2598,6 +2609,32 @@ impl PathState {
                 && self.constrained_bool(cx, &named).is_none()
             {
                 self.constraints.push(named.not(cx));
+            }
+        }
+    }
+
+    /// Checks at the end of this path that no contract which the run `created` at a symbolic
+    /// address is at a constant one that it took for another, as it did not know the hash behind
+    /// it. The `models` give values that the path allows, also if their hashes do not meet its
+    /// conditions.
+    pub(crate) fn check_created_addresses(
+        &self,
+        cx: &mut SymCx,
+        created: &HashSet<SymExpr>,
+        models: &[SymbolicModel],
+    ) {
+        for created in created {
+            if let Some(address) = self.fixed_address(cx, created) {
+                cx.check_created_address(created, address_word(address));
+            }
+            for condition in &self.merged_conditions {
+                let context = std::slice::from_ref(condition);
+                if let Some(address) = condition.forces_expr_const_with_context(created, context) {
+                    cx.check_created_address(created, address);
+                }
+            }
+            for model in models {
+                cx.check_modeled_address(created, model);
             }
         }
     }
@@ -5883,26 +5920,30 @@ impl SymbolicWorld {
     }
 
     /// Returns the words of the symbolic addresses at which the run created a contract that may be
-    /// at the concrete `address`, each after the condition under which it is. A hash is assumed to
-    /// name no concrete address whose own hash the run does not know.
+    /// at the concrete `address`, each after the condition under which it is, see
+    /// [`SymCx::may_be_created_address`].
     fn contracts_created_at(
         &self,
         cx: &mut SymCx,
         address: Address,
     ) -> Vec<(SymBoolExpr, SymExpr)> {
-        let address = address_word(address);
-        if self.symbolic_address_aliases.is_empty() || cx.concrete_address_hash(address).is_none() {
+        if self.symbolic_address_aliases.is_empty() {
             return Vec::new();
         }
+        let address = address_word(address);
         let mut aliases = self.symbolic_address_aliases();
         aliases.retain(|(_, representative)| self.created_accounts.contains(representative));
         aliases
             .into_iter()
-            .map(|(word, _)| {
+            .filter_map(|(word, _)| {
                 let created = self.hashed_alias_word(word.clone()).address_operand(cx);
-                (SymBoolExpr::eq_word_const(cx, &created, address), word)
+                let named = |cx: &mut SymCx| SymBoolExpr::eq_word_const(cx, &created, address);
+                let may_be = named(cx)
+                    .as_const()
+                    .unwrap_or_else(|| cx.may_be_created_address(&created, address));
+                // The run may only know the hash behind `address` now.
+                may_be.then(|| (named(cx), word))
             })
-            .filter(|(named, _)| named.as_const() != Some(false))
             .collect()
     }
 

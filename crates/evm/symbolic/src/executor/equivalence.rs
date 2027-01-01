@@ -229,13 +229,14 @@ impl SymbolicExecutor {
     }
 
     /// Compares the programs on all of their paths, once more with merged loop exits when the paths
-    /// exceed the limit.
+    /// exceed the limit, and again while a pass finds out too late at which constant addresses the
+    /// programs may have created contracts.
     fn run_equivalence_pass(
         &mut self,
         input: &SymbolicEquivalenceInput<'_>,
         completed_paths: &mut usize,
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
-        match self.run_equivalence_inner(input, completed_paths) {
+        let result = match self.run_equivalence_inner(input, completed_paths) {
             Err(err)
                 if err.is_path_limit()
                     && self.loop_merge.candidate_seen()
@@ -245,7 +246,21 @@ impl SymbolicExecutor {
                 self.retry_equivalence_with_merged_loop_exits(input, err, completed_paths)
             }
             result => result,
+        };
+        if !self.cx.repeat_pass() {
+            return result;
         }
+        self.deferred_incomplete = None;
+        self.cut_loops.clear();
+        *completed_paths = 0;
+        if let Some(mode) = &mut self.equivalence {
+            mode.reset_reads();
+        }
+        let next = self.run_equivalence_pass(input, completed_paths);
+        let undecided =
+            next.is_err() || (matches!(next, Ok(None)) && self.deferred_incomplete.is_some());
+        // Replay decides whether the counterexample of a pass that started over is real.
+        if undecided && matches!(result, Ok(Some(_))) { result } else { next }
     }
 
     /// Reruns an equivalence check that exceeded the path limit with pure loop-exit merging

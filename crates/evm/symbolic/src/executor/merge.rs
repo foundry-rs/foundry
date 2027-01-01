@@ -82,6 +82,8 @@ impl SymbolicExecutor {
         };
 
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
+        let not_taken = taken.clone().not(&mut self.cx);
+        state.merged_conditions.extend([taken.clone(), not_taken]);
         state.stack = merged;
         state.pc = taken_arm.pc;
         state.reads_origin = fallthrough_arm.reads_origin || taken_arm.reads_origin;
