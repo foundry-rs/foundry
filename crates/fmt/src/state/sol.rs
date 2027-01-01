@@ -3034,15 +3034,15 @@ impl<'ast> State<'_, 'ast> {
             // A partly disabled expression keeps lines that cannot be measured, so it stays beside
             // or below the keyword.
             let is_partially_disabled = self.inline_config.is_partially_disabled(expr.span);
-            // Let a commented operator chain choose its own breaks. Moving a comment across an
-            // operator can change the flattened source width on the next formatting pass.
+            // Let a commented expression choose its own breaks. Comments break most expressions,
+            // and moving one across an operator or a comma can change the flattened source width on
+            // the next formatting pass.
             let allow_break = if is_partially_disabled {
                 self.starts_source_line(expr.span.lo())
             } else {
                 overflows
                     && fits_alone
-                    && !(self.return_bin_expr
-                        && self.peek_comment_between(expr.span.lo(), expr.span.hi()).is_some())
+                    && self.peek_comment_between(expr.span.lo(), expr.span.hi()).is_none()
             };
             let indent = if is_simple || allow_break { self.ind } else { 0 };
             self.s.ibox(indent);

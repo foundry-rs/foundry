@@ -1556,10 +1556,9 @@ fn concatenated_string_trailing_comment_stays_after_last_literal() {
 "#;
     let expected = r#"contract C {
     function f() public pure returns (bytes memory) {
-        return
-            bytes.concat(
-                "abc" "123456789012345678901234567890123456789012345678901234567890" // Longer than 32 bytes
-            );
+        return bytes.concat(
+            "abc" "123456789012345678901234567890123456789012345678901234567890" // Longer than 32 bytes
+        );
     }
 }
 "#;
@@ -5886,5 +5885,91 @@ fn bracket_spacing_keeps_broken_values_stable() {
         let config = FormatterConfig { line_length, bracket_spacing: true, ..Default::default() };
         let formatted = format(source, Path::new("test.sol"), Arc::new(config));
         assert_eof(&formatted);
+    }
+}
+
+#[test]
+fn commented_values_stay_beside_return() {
+    let source = r#"contract C {
+    function f() external {
+        return super.outboundTransferCustomRefund(
+            _l1Token,
+            _refundTo // c
+            ,
+            _to,
+            _amount,
+            _maxGas,
+            _gasPriceBid,
+            _data
+        );
+        return
+            (
+                hex"0f", // 01111
+                _EIP712Name(), _EIP712Version(), block.chainid, address(this), bytes32(0), new uint256[](0)
+            );
+        return someFunction(otherFunction(firstArgument, /* c */ secondArgument), thirdArgument, fourthArgument);
+        return SomeStruct({firstField: firstValue, /* c */
+            secondField: secondValue, thirdField: thirdValue});
+        return someFunction{value: someValue /* c */, gas: someGas}(firstArgument, secondArgument, thirdArgument);
+        return someObject.someFunctionWithALongName(firstArgument, secondArgument, thirdArgument, fourthArgument, another);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        return super.outboundTransferCustomRefund(
+            _l1Token,
+            _refundTo, // c
+            _to,
+            _amount,
+            _maxGas,
+            _gasPriceBid,
+            _data
+        );
+        return (
+            hex"0f", // 01111
+            _EIP712Name(),
+            _EIP712Version(),
+            block.chainid,
+            address(this),
+            bytes32(0),
+            new uint256[](0)
+        );
+        return someFunction(
+            otherFunction(
+                firstArgument,
+                /* c */
+                secondArgument
+            ),
+            thirdArgument,
+            fourthArgument
+        );
+        return SomeStruct({
+            firstField: firstValue, /* c */
+            secondField: secondValue,
+            thirdField: thirdValue
+        });
+        return someFunction{
+            value: someValue,
+            /* c */
+            gas: someGas
+        }(
+            firstArgument, secondArgument, thirdArgument
+        );
+        return
+            someObject.someFunctionWithALongName(firstArgument, secondArgument, thirdArgument, fourthArgument, another);
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for bracket_spacing in [false, true] {
+            let config = FormatterConfig { line_length, bracket_spacing, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
     }
 }
