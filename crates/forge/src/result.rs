@@ -14,7 +14,11 @@ use foundry_config::{
     SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
 };
 use foundry_evm::{
-    core::{Breakpoints, evm::FoundryEvmNetwork},
+    core::{
+        Breakpoints,
+        evm::FoundryEvmNetwork,
+        tempo::{TEMPO_PRECOMPILE_ADDRESSES, is_tip20_prefix},
+    },
     coverage::HitMaps,
     decode::SkipReason,
     executors::{
@@ -1451,6 +1455,10 @@ pub struct TestResult {
     /// Deprecated cheatcodes (mapped to their replacements, if any) used in current test.
     #[serde(skip)]
     pub deprecated_cheatcodes: HashMap<&'static str, Option<&'static str>>,
+
+    /// A Tempo precompile address without code that a failed unit test loaded.
+    #[serde(skip)]
+    pub missing_tempo_precompile: Option<Address>,
 }
 
 impl fmt::Display for TestResult {
@@ -1760,6 +1768,19 @@ impl TestResult {
         self.reason = reason;
         self.duration = Duration::default();
         self.gas_report_traces = Vec::new();
+        // The call's state lists every account it loaded, including reads in reverted frames, so
+        // a failure can be explained without recording traces.
+        if !success {
+            self.missing_tempo_precompile = raw_call_result
+                .state_changeset
+                .account_changes()
+                .find(|account| {
+                    (TEMPO_PRECOMPILE_ADDRESSES.contains(&account.address)
+                        || is_tip20_prefix(account.address))
+                        && account.current.is_none_or(|info| info.is_empty_code_hash())
+                })
+                .map(|account| account.address);
+        }
 
         if let Some(cheatcodes) = raw_call_result.cheatcodes {
             self.breakpoints = cheatcodes.breakpoints;

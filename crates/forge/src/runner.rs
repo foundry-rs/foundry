@@ -2395,10 +2395,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
 
         // Run current unit test.
-        let Ok((mut raw_call_result, reason)) = self.call_test(func, &[]) else {
+        let Ok((raw_call_result, reason)) = self.call_test(func, &[]) else {
             return self.result;
         };
-        let success = self.executor.is_raw_call_mut_success(self.address, &mut raw_call_result);
+        // Borrow the state: the result reads the accounts it loaded to explain a failure.
+        let success = self.executor.is_raw_call_success(
+            self.address,
+            Cow::Borrowed(&raw_call_result.state_changeset),
+            &raw_call_result,
+        );
         self.result.single_result(success, reason, raw_call_result);
         self.result
     }
