@@ -268,7 +268,7 @@ impl<'sess> State<'sess, '_> {
             directive_doc_groups,
             copied: None,
             expr_int_types: Vec::new(),
-            has_crlf: file.src.contains('\r'),
+            has_crlf: false,
             contract: None,
             single_line_stmt: None,
             call_with_opts_and_args: false,

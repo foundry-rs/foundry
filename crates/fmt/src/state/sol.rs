@@ -29,6 +29,7 @@ macro_rules! get_span {
 /// Language-specific pretty printing: Solidity.
 impl<'ast> State<'_, 'ast> {
     pub(crate) fn print_source_unit(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
+        self.has_crlf = self.file.src.contains('\r');
         self.record_expr_int_types(source_unit);
 
         let mut items = source_unit.items.iter().peekable();
@@ -3788,6 +3789,7 @@ impl<'ast> State<'_, 'ast> {
         let mut state = Self::new(self.file, config.into(), Default::default(), Default::default());
         // Measure indentation in spaces even when the output uses tabs.
         state.s = crate::pp::Printer::new(SIZE_INFINITY as usize, None);
+        state.has_crlf = self.has_crlf;
         state.inline_assignments = true;
         state
     }
