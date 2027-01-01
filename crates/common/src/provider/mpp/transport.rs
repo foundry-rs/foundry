@@ -1,5 +1,6 @@
 //! Foundry policy for the canonical MPP Alloy HTTP transport.
 
+use crate::provider::runtime_transport::http_error_status;
 use alloy_chains::Chain;
 use alloy_json_rpc::{RequestPacket, ResponsePacket, RpcError};
 use alloy_primitives::{Address, U256};
@@ -29,6 +30,7 @@ use mpp::{
     tempo_alloy::{TempoNetwork, accounts::TempoAccountsWallet},
 };
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     env, fmt, fs, io,
     io::IsTerminal,
@@ -68,6 +70,12 @@ const MAX_MPP_SESSION_DEPOSIT: u128 = 1_000_000;
 
 /// Per-process serialization of 402 logins, so concurrent requests run one login, not one each.
 static LOGIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+tokio::task_local! {
+    /// Whether the current request sent a payment that the server did not refuse. Concurrent
+    /// requests share one provider, and mpp pays in the future of the request.
+    static PAID: Cell<bool>;
+}
 
 /// The MPP transport used by Foundry's runtime transport builder.
 #[derive(Clone, Debug)]
@@ -110,8 +118,15 @@ impl Service<RequestPacket> for LazyMppHttpTransport {
     fn call(&mut self, request: RequestPacket) -> Self::Future {
         let mut transport = self.0.clone();
         let provider = self.0.payment_provider().clone();
-        Box::pin(async move {
+        Box::pin(PAID.scope(Cell::new(false), async move {
             match transport.call(request).await {
+                // The server may have accepted the payment, and a retry would pay again.
+                Err(error)
+                    if PAID.with(Cell::get)
+                        && http_error_status(&error).is_some_and(|status| status >= 500) =>
+                {
+                    Err(TransportErrorKind::non_retryable(PaymentOutcomeUnknown(error)))
+                }
                 Err(error) => {
                     let Some(problem) = insufficient_balance_details(&error).filter(|problem| {
                         provider.payments && problem.problem_type.ends_with("/insufficient-balance")
@@ -123,8 +138,19 @@ impl Service<RequestPacket> for LazyMppHttpTransport {
                 }
                 result => result,
             }
-        })
+        }))
     }
+}
+
+/// A server error in answer to a request that carried a payment.
+#[derive(Debug, thiserror::Error)]
+#[error("payment outcome unknown: the paid request returned {0}")]
+struct PaymentOutcomeUnknown(#[source] TransportError);
+
+/// Whether failing over to another endpoint could pay for the same request twice.
+pub(in crate::provider) fn is_payment_outcome_unknown(error: &TransportError) -> bool {
+    matches!(error.as_transport_err(), Some(TransportErrorKind::NonRetryable(source))
+        if source.is::<PaymentOutcomeUnknown>())
 }
 
 /// Build the canonical MPP WebSocket connector with Foundry's lazy Accounts
@@ -306,6 +332,10 @@ impl LazyAccountsProvider {
                         Some(format!("Tempo access key {} has used up its spending limit", key.2));
                 }
                 result => {
+                    // Payments outside a request of the transport have no flag to set.
+                    if result.is_ok() {
+                        let _ = PAID.try_with(|paid| paid.set(true));
+                    }
                     return result.map_err(|error| with_payment_help(error, &funding));
                 }
             }
@@ -546,6 +576,9 @@ impl PaymentProvider for LazyAccountsProvider {
         challenge: &PaymentChallenge,
         credential: &PaymentCredential,
     ) -> Result<(), MppError> {
+        // The server refused the payment or never got it, and mpp can send the request again
+        // without one.
+        let _ = PAID.try_with(|paid| paid.set(false));
         self.take_paid_provider(challenge)?.rollback_payment(challenge, credential).await
     }
 
@@ -967,17 +1000,30 @@ fn redacted_url(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tempo::{
-        EnsureAccessKeyConfig, PATH_USD_ADDRESS, auth::requested_key_authorization,
+    use crate::{
+        provider::{
+            RoundRobinService, retry::RetryLayer, runtime_transport::is_transient_transport_error,
+        },
+        tempo::{EnsureAccessKeyConfig, PATH_USD_ADDRESS, auth::requested_key_authorization},
     };
     use alloy_primitives::{B256, address};
     use alloy_provider::{ProviderBuilder, mock::Asserter};
+    use alloy_rpc_client::ClientBuilder;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use alloy_sol_types::SolError;
-    use axum::{Json, Router, routing::post};
-    use mpp::protocol::core::{Base64UrlJson, IntentName, MethodName};
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    use mpp::{
+        format_www_authenticate,
+        protocol::core::{Base64UrlJson, IntentName, MethodName},
+    };
     use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempo_alloy::contracts::precompiles::IAccountKeychain;
     use tempo_primitives::transaction::{
         AccountSignature, CallScope, ConfigurableAccountConfig, ConfigurableAccountOwner,
@@ -1195,7 +1241,8 @@ mod tests {
 
         // The login for the session's currency, whose key Tempo ID always scopes.
         let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
-        let (url, _) = paying_rpc(Vec::new(), Some(U256::MAX), false, (Address::ZERO, false)).await;
+        let (url, _) =
+            paying_rpc(Some(Vec::new()), Some(U256::MAX), false, (Address::ZERO, false)).await;
         provider.invalidate();
         for challenge in challenges {
             // The retry finds the key, so it pays without another login.
@@ -1625,8 +1672,10 @@ mod tests {
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
     }
 
+    /// Serves a chain on which a payment reverts with `revert`, or succeeds without it. Returns its
+    /// URL and the calls it served.
     async fn paying_rpc(
-        revert: Vec<u8>,
+        revert: Option<Vec<u8>>,
         remaining: Option<U256>,
         pre_t3: bool,
         (key_id, revoked): (Address, bool),
@@ -1644,12 +1693,12 @@ mod tests {
                 };
                 let (name, reply) = match method.as_str() {
                     "eth_chainId" => (method.clone(), json!({"result": "0xa5bf"})),
-                    "eth_estimateGas" => (
+                    "eth_estimateGas" if revert.is_some() => (
                         method.clone(),
                         json!({"error": {
                             "code": 3,
                             "message": "execution reverted",
-                            "data": alloy_primitives::hex::encode_prefixed(&revert),
+                            "data": alloy_primitives::hex::encode_prefixed(revert.as_ref().unwrap()),
                         }}),
                     ),
                     "eth_call"
@@ -1732,7 +1781,7 @@ mod tests {
             paid("session", "1000", ALPHA_USD),
         ] {
             let (url, _) = paying_rpc(
-                IAccountKeychain::SpendingLimitExceeded::SELECTOR.to_vec(),
+                Some(IAccountKeychain::SpendingLimitExceeded::SELECTOR.to_vec()),
                 Some(U256::MAX),
                 false,
                 (Address::ZERO, false),
@@ -1772,7 +1821,8 @@ mod tests {
             token: PATH_USD_ADDRESS,
         };
         let (url, _) =
-            paying_rpc(revert.abi_encode(), Some(U256::MAX), false, (Address::ZERO, false)).await;
+            paying_rpc(Some(revert.abi_encode()), Some(U256::MAX), false, (Address::ZERO, false))
+                .await;
         let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
         let charge = paid("charge", "1000", ALPHA_USD);
         let paying = provider.resolve(&charge).unwrap().with_rpc_url(url);
@@ -1801,7 +1851,7 @@ mod tests {
         unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
         let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
         let pay = |challenge: PaymentChallenge, remaining: Option<U256>, pre_t3: bool, info| async move {
-            let (url, served) = paying_rpc(Vec::new(), remaining, pre_t3, info).await;
+            let (url, served) = paying_rpc(Some(Vec::new()), remaining, pre_t3, info).await;
             let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
             let paying = provider.resolve(&challenge).unwrap().with_rpc_url(url);
             let pinned = paying.wallet().active_access_key().unwrap();
@@ -1914,9 +1964,9 @@ mod tests {
             assert_eq!(selected(challenge), Some(newer));
             let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
             let (newer_url, newer_log) =
-                paying_rpc(revert, Some(U256::from(999)), false, info).await;
+                paying_rpc(Some(revert), Some(U256::from(999)), false, info).await;
             let (older_url, older_served) =
-                paying_rpc(Vec::new(), Some(U256::MAX), false, (older, false)).await;
+                paying_rpc(Some(Vec::new()), Some(U256::MAX), false, (older, false)).await;
             for (key, url) in [(newer, newer_url), (older, older_url)] {
                 let key = (payer().address(), 42431, key);
                 let paying = provider.provider_for(&store, key).unwrap().with_rpc_url(url);
@@ -1946,6 +1996,98 @@ mod tests {
 
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paid_request_is_not_retried_after_a_server_error() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+        let charge = paid("charge", "1000", ALPHA_USD);
+        let mut outcomes = Vec::new();
+        let mut refused = Vec::new();
+        // The server rejects a payment with a 429, so the request can be paid again.
+        for status in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let credentials = Arc::new(AtomicUsize::new(0));
+            let endpoint = Router::new().route(
+                "/",
+                post({
+                    let (credentials, charge) = (credentials.clone(), charge.clone());
+                    move |headers: HeaderMap| async move {
+                        if headers.contains_key("authorization") {
+                            credentials.fetch_add(1, Ordering::Relaxed);
+                            return (status, "overloaded").into_response();
+                        }
+                        let id = format!("challenge-{}", credentials.load(Ordering::Relaxed));
+                        let challenge = PaymentChallenge { id, ..charge };
+                        let header = format_www_authenticate(&challenge).unwrap();
+                        (StatusCode::PAYMENT_REQUIRED, [("www-authenticate", header)])
+                            .into_response()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            tokio::spawn(async move { axum::serve(listener, endpoint).await });
+
+            let (rpc_url, _) = paying_rpc(None, Some(U256::MAX), false, (key, false)).await;
+            let provider = LazyAccountsProvider::new(url.to_string(), true);
+            let paying = provider.resolve(&charge).unwrap().with_rpc_url(rpc_url);
+            lock_map(&provider.inner).insert((payer().address(), 42431, key), paying);
+            // `LazyMppHttpTransport::lazy` does not pay over plain HTTP.
+            let transport = LazyMppHttpTransport(
+                MppHttpTransport::new(reqwest::Client::new(), url, provider.clone())
+                    .with_headers(with_accept_payment(HeaderMap::new(), &provider)),
+            );
+            let mut endpoints = vec![transport.clone()];
+            if status.is_server_error() {
+                endpoints.push(transport);
+            }
+            let client = ClientBuilder::default()
+                .layer(RetryLayer::new(2, 1, 1000))
+                .transport(RoundRobinService::new(endpoints), true);
+            let error = client.request_noparams::<U256>("eth_blockNumber").await.unwrap_err();
+            outcomes.push((
+                credentials.load(Ordering::Relaxed),
+                http_error_status(&error),
+                error.to_string(),
+                is_transient_transport_error(&error),
+            ));
+            // A payment that is rolled back leaves the request unpaid.
+            refused.push(
+                PAID.scope(Cell::new(false), async {
+                    let credential = provider.pay(&charge).await.unwrap();
+                    let paid = PAID.with(Cell::get);
+                    provider.rollback_payment(&charge, &credential).await.unwrap();
+                    (paid, PAID.with(Cell::get))
+                })
+                .await,
+            );
+        }
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+
+        assert_eq!(
+            outcomes[0],
+            (
+                1,
+                Some(503),
+                "payment outcome unknown: the paid request returned HTTP error 503 with body: \
+                 overloaded"
+                    .to_owned(),
+                // Anvil does not defer a forked transaction to run it again.
+                false
+            )
+        );
+        assert_eq!((outcomes[1].0, outcomes[1].1), (1, Some(502)), "{outcomes:?}");
+        assert_eq!(outcomes[2].0, 3, "{outcomes:?}");
+        assert_eq!(refused, [(true, false); 3]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
