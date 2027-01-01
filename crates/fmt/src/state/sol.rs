@@ -1920,7 +1920,7 @@ impl<'ast> State<'_, 'ast> {
         // Handle assignment (`+=`, etc.) vs binary ops (`+`, `*`, etc.).
         let no_trailing_comment = !self.print_trailing_comment(lhs.span.hi(), Some(rhs.span.lo()));
         if is_assign {
-            if no_trailing_comment && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo()) {
+            if no_trailing_comment && !self.print_op_trailing_comment(rhs.span.lo()) {
                 self.nbsp();
             }
             let op = bin_op.kind.to_str();
@@ -1974,14 +1974,20 @@ impl<'ast> State<'_, 'ast> {
         }
     }
 
-    /// Prints a trailing comment that directly follows an operator before the operator, as it is
-    /// printed when the operator ends the line. Otherwise the comment ends up after the operator
-    /// on the operand's line, and the next run moves it. A disabled comment stays in place, as it
-    /// is copied verbatim with the code it disables.
-    fn print_op_trailing_comment(&mut self, op: Span, rhs_lo: BytePos) -> bool {
-        self.peek_comment_between(op.hi(), rhs_lo).is_some_and(|cmnt| {
-            cmnt.style.is_trailing() && !self.inline_config.is_disabled(cmnt.span)
-        }) && self.print_trailing_comment(op.hi(), Some(rhs_lo))
+    /// Prints comments that end a line between the operands before the operator, as they are
+    /// printed when they follow the left operand. Otherwise they end up after the operator on the
+    /// right operand's line, and the next run moves them. Disabled comments stay in place, as they
+    /// are copied verbatim with the code they disable.
+    fn print_op_trailing_comment(&mut self, rhs_lo: BytePos) -> bool {
+        let end = self
+            .peek_comment_before(rhs_lo)
+            .filter(|cmnt| !self.inline_config.is_disabled(cmnt.span))
+            .and_then(|cmnt| self.peek_trailing_comment(cmnt.pos(), Some(rhs_lo)))
+            .map(|cmnt| cmnt.span.hi());
+        end.is_some_and(|end| {
+            self.print_comments(end, CommentConfig::skip_ws().mixed_no_break().mixed_prev_space())
+                .is_some()
+        })
     }
 
     /// Prints the comments that end a line between a binary operator and its right operand in front

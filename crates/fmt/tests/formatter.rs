@@ -5147,3 +5147,28 @@ fn comments_beside_type_words_stay_in_place() {
     assert_formatted(source, expected);
     assert_formatted(expected, expected);
 }
+
+#[test]
+fn comment_runs_move_before_compound_operators() {
+    let source = r#"contract C {
+    function f() external {
+        a
+            /* first */ // second
+            += b;
+        a -= /* first */ // second
+            b;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        a /* first */ // second
+            += b;
+        a /* first */ // second
+            -= b;
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+}

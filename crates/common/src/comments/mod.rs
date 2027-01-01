@@ -123,6 +123,8 @@ impl Comments {
                 CommentStyle::Mixed if !cmnt.is_doc => line = line_at(cmnt.span.hi()),
                 CommentStyle::Mixed => {}
                 CommentStyle::Trailing => return Some((cmnt, i)),
+                // Ends a line that starts with another comment.
+                CommentStyle::Isolated if i > 0 => return Some((cmnt, i)),
                 _ => break,
             }
         }
