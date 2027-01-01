@@ -6615,3 +6615,56 @@ fn comments_behind_types_stay_before_the_attributes() {
         }
     }
 }
+
+#[test]
+fn call_args_behind_disabled_callees_keep_their_indentation() {
+    // The line before each call is disabled as well, or the callee is a chain.
+    let source = r#"contract C {
+    function f() external {
+        a(); // forgefmt: disable-line
+        b.c( // forgefmt: disable-line
+            dddddddddddddddddddd,
+            e
+        );
+        // forgefmt: disable-next-line
+        a();
+        b( // forgefmt: disable-line
+            dddddddddddddddddddd,
+            e
+        );
+        a(); // forgefmt: disable-line
+        emit E( // forgefmt: disable-line
+            dddddddddddddddddddd,
+            e
+        );
+        b.c.d( // forgefmt: disable-line
+            dddddddddddddddddddd,
+            e
+        );
+        uint256 x = b(x).c( // forgefmt: disable-line
+            dddddddddddddddddddd,
+            e
+        );
+        require(
+            b(x).c( // forgefmt: disable-line
+                dddddddddddddddddddd,
+                e
+            ),
+            "f"
+        );
+        // The links behind the arguments still get an indentation of their own.
+        b(x).c( // forgefmt: disable-line
+                dddddddddddddddddddd,
+                e
+            )
+            .d();
+    }
+}
+"#;
+    assert_formatted(source, source);
+
+    for line_length in 40..=120 {
+        let config = FormatterConfig { line_length, ..Default::default() };
+        assert_eq!(format(source, Path::new("test.sol"), Arc::new(config)), source);
+    }
+}

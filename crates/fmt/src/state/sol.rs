@@ -2327,8 +2327,13 @@ impl<'ast> State<'_, 'ast> {
                 .chained_named_call
                 .is_some_and(|call| call.keep_inline && call.callee.contains(child_expr.span));
             let chain_lo = child_expr.span.lo();
+            // A chain that is copied with the start of its last link can't break.
+            let is_copied = self.is_disabled_at(chain_lo)
+                && self.same_source_line(chain_lo, child_expr.span.hi())
+                && self.has_code_after_on_its_line(child_expr.span);
             let chain_has_indent = member_or_args.breaks() && indented_chain != Some(chain_lo)
                 || !keep_chain_inline
+                    && !is_copied
                     && (is_call_chain(&child_expr.kind, true)
                         || !(no_cmnt_or_mixed
                             || matches!(&child_expr.kind, ast::ExprKind::CallOptions(..)))
