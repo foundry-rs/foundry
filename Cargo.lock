@@ -1089,7 +1089,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-mpp"
 version = "0.2.0"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=4bc5ecb640cab159943e33b1308ab032634da92b#4bc5ecb640cab159943e33b1308ab032634da92b"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=60e248258138b8df73328e219d129726973b7cc7#60e248258138b8df73328e219d129726973b7cc7"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -9045,8 +9045,8 @@ dependencies = [
 
 [[package]]
 name = "mpp"
-version = "0.30.0"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=4bc5ecb640cab159943e33b1308ab032634da92b#4bc5ecb640cab159943e33b1308ab032634da92b"
+version = "0.33.0"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=60e248258138b8df73328e219d129726973b7cc7#60e248258138b8df73328e219d129726973b7cc7"
 dependencies = [
  "alloy",
  "async-stream",
@@ -9064,6 +9064,7 @@ dependencies = [
  "libc",
  "p256 0.13.2",
  "reqwest 0.13.5",
+ "ruint",
  "rusqlite",
  "serde",
  "serde_json",

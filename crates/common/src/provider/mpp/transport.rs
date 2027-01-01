@@ -898,8 +898,8 @@ pub(super) fn extract_challenge_chain_and_currency(
     }
 }
 
-/// MPP only pays a 402 answering a request that carries `Accept-Payment`, so add the provider's
-/// preference unless the user set one.
+/// Add the provider's `Accept-Payment` preference unless the user set one, as mpp also does for a
+/// request that sets none.
 fn with_accept_payment(
     mut headers: reqwest::header::HeaderMap,
     provider: &LazyAccountsProvider,
