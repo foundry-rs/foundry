@@ -904,3 +904,59 @@ contract SymbolicLoopHelperReuse is Test, LoopVmBase {
         }
     }
 }
+
+// Plain `if` branches without any loop back edge must not trigger a redundant CHC retry pass when
+// hitting `max_paths`.
+#[forgetest_init]
+fn symbolic_loop_free_branches_do_not_trigger_chc_retry(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLoopFreeBranches.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+contract SymbolicLoopFreeBranches {
+    function check_eight_branches(
+        bool b0,
+        bool b1,
+        bool b2,
+        bool b3,
+        bool b4,
+        bool b5,
+        bool b6,
+        bool b7
+    ) external pure returns (uint256 acc) {
+        if (b0) acc += 1;
+        if (b1) acc += 2;
+        if (b2) acc += 4;
+        if (b3) acc += 8;
+        if (b4) acc += 16;
+        if (b5) acc += 32;
+        if (b6) acc += 64;
+        if (b7) acc += 128;
+        assert(acc <= 255);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-max-paths",
+            "200",
+            "--json",
+            "--match-contract",
+            "SymbolicLoopFreeBranches$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let res =
+        json_test_result(&out, "check_eight_branches(bool,bool,bool,bool,bool,bool,bool,bool)");
+    assert_eq!(res["symbolic"]["status"], "incomplete", "{res}");
+    assert_eq!(res["symbolic"]["solver"]["stats"]["paths"], 200, "{res}");
+}

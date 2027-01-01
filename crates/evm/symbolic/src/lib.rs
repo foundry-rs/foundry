@@ -750,7 +750,7 @@ pub struct SymbolicStats {
     #[serde(skip)]
     pub used_default_length: bool,
     /// Whether strict unbounded proof mode was active during the run.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbounded: bool,
     /// Number of compositional function summaries constructed during the run.
     #[serde(default, skip_serializing_if = "is_zero")]

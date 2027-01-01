@@ -542,7 +542,7 @@ pub struct SymbolicResult {
     /// Normalized symbolic outcome.
     pub status: SymbolicResultStatus,
     /// Whether strict unbounded proof mode was enabled for this run.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbounded: bool,
     /// Incomplete reason when [`Self::status`] is [`SymbolicResultStatus::Incomplete`].
     pub incomplete: Option<SymbolicIncomplete>,
@@ -872,7 +872,7 @@ pub struct SymbolicBounds {
     /// Storage modelling mode.
     pub storage_layout: SymbolicStorageLayout,
     /// Whether strict unbounded proof mode is enabled.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbounded: bool,
 }
 
@@ -948,6 +948,7 @@ pub struct SymbolicAssumption {
 
 impl SymbolicAssumption {
     fn for_config(config: &SymbolicConfig) -> Vec<Self> {
+        let category = |category| (config.unbounded || config.inductive).then_some(category);
         let mut assumptions = Vec::new();
         if !config.unbounded {
             let bounded_description = if config.inductive {
@@ -960,36 +961,36 @@ impl SymbolicAssumption {
             };
             assumptions.push(Self {
                 kind: "bounded_exploration".to_string(),
-                category: Some(SymbolicAssumptionCategory::SoundnessGap),
+                category: category(SymbolicAssumptionCategory::SoundnessGap),
                 description: bounded_description,
             });
         }
         assumptions.push(Self {
             kind: "hash_model".to_string(),
-            category: Some(SymbolicAssumptionCategory::SemanticAssumption),
+            category: category(SymbolicAssumptionCategory::SemanticAssumption),
             description: "Symbolic Keccak and hash-like precompile reasoning assumes collision and preimage resistance for modeled cases.".to_string(),
         });
         assumptions.push(Self {
             kind: "keccak_storage_non_aliasing".to_string(),
-            category: Some(SymbolicAssumptionCategory::SemanticAssumption),
+            category: category(SymbolicAssumptionCategory::SemanticAssumption),
             description: "Storage keys of the form keccak(...) + offset with offset < 2^64 are assumed not to alias fixed slots or distinct hash bases.".to_string(),
         });
         assumptions.push(Self {
             kind: "gas_unmodeled".to_string(),
-            category: Some(SymbolicAssumptionCategory::SemanticAssumption),
+            category: category(SymbolicAssumptionCategory::SemanticAssumption),
             description: "EVM gas accounting and out-of-gas reverts are unmodeled except for configured memory limits and precompile gas upper bounds.".to_string(),
         });
         if config.unbounded && config.unbounded_dynamic_lengths {
             assumptions.push(Self {
                 kind: "memory_limit".to_string(),
-                category: Some(SymbolicAssumptionCategory::SemanticAssumption),
+                category: category(SymbolicAssumptionCategory::SemanticAssumption),
                 description: "Memory-limit halts are fully checked whenever all unbounded dynamic ABI inputs stay within memory_limit / 16 bytes (word arrays: (memory_limit / 16) / 32 elements); only memory-limit halts requiring an unbounded dynamic input longer than memory_limit / 16 bytes are excluded as out-of-scope.".to_string(),
             });
         }
         if config.inductive && config.inductive_k >= 2 {
             assumptions.push(Self {
                 kind: "fixed_block_env".to_string(),
-                category: Some(SymbolicAssumptionCategory::SemanticAssumption),
+                category: category(SymbolicAssumptionCategory::SemanticAssumption),
                 description: format!(
                     "Block environment fields (such as timestamp and number) are symbolic in the inductive pre-state and stay fixed across the {} inductive steps unless a call changes them with a cheatcode, matching concrete invariant campaigns without max_time_delay or max_block_delay.",
                     config.inductive_k
@@ -999,14 +1000,14 @@ impl SymbolicAssumption {
         if !config.unbounded && config.symbolic_call_targets {
             assumptions.push(Self {
                 kind: "symbolic_call_targets_empty_account".to_string(),
-                category: Some(SymbolicAssumptionCategory::SoundnessGap),
+                category: category(SymbolicAssumptionCategory::SoundnessGap),
                 description: "Unknown symbolic external call targets outside known contracts and active precompiles are modeled as successful calls to empty accounts with no code.".to_string(),
             });
         }
         if config.storage_layout == SymbolicStorageLayout::ZeroInit {
             assumptions.push(Self {
                 kind: "storage_layout_zero_init".to_string(),
-                category: Some(if config.unbounded {
+                category: category(if config.unbounded {
                     SymbolicAssumptionCategory::SemanticAssumption
                 } else {
                     SymbolicAssumptionCategory::SoundnessGap
@@ -2555,6 +2556,7 @@ mod tests {
         let stats = serde_json::to_value(SymbolicStats {
             int_encoding_races: 1,
             int_encoding_unsat: 1,
+            unbounded: true,
             summaries_built: 1,
             summary_hits: 1,
             ..Default::default()
@@ -2569,6 +2571,33 @@ mod tests {
         expected.sort();
         actual.sort();
         assert_eq!(actual, expected);
+
+        // Default bounded results stay backwards-compatible with v1 schema consumers: optional
+        // unbounded/inductive fields are omitted when disabled, and v1 JSON without them still
+        // satisfies all required schema fields and deserializes cleanly.
+        let bounded_pass = serde_json::to_value(SymbolicResult::pass(
+            &SymbolicConfig::default(),
+            SymbolicStats::default(),
+        ))
+        .unwrap();
+        let bounded_obj = bounded_pass.as_object().unwrap();
+        assert!(!bounded_obj.contains_key("unbounded"));
+        assert!(!bounded_obj["bounds"].as_object().unwrap().contains_key("unbounded"));
+        assert!(!bounded_obj["solver"]["stats"].as_object().unwrap().contains_key("unbounded"));
+        for assumption in bounded_obj["assumptions"].as_array().unwrap() {
+            assert!(!assumption.as_object().unwrap().contains_key("category"));
+        }
+        for req in result_schema["required"].as_array().unwrap() {
+            let key = req.as_str().unwrap();
+            assert!(
+                bounded_obj.contains_key(key),
+                "required result field `{key}` missing from default bounded output"
+            );
+        }
+        let roundtrip_bounded: SymbolicResult = serde_json::from_value(bounded_pass).unwrap();
+        assert!(!roundtrip_bounded.unbounded);
+        assert!(!roundtrip_bounded.bounds.unbounded);
+        assert!(!roundtrip_bounded.solver.stats.unbounded);
 
         // A failing invariant has a call sequence instead of a counterexample here, so the schema
         // of a failure must not require one.

@@ -40,7 +40,7 @@ contract SymbolicUnboundedPass {
 "#,
     );
 
-    // Bounded mode preserves existing `bounded_exploration` assumption metadata.
+    // Bounded mode preserves existing v1 JSON shape and omits optional unbounded/category fields.
     let bounded_out = cmd
         .forge_fuse()
         .args(symbolic_contract_json("SymbolicUnboundedPass"))
@@ -50,11 +50,11 @@ contract SymbolicUnboundedPass {
         .clone();
     let bounded = json_test_result(&bounded_out, "checkLoopFree(uint256,uint256)");
     assert_eq!(bounded["symbolic"]["status"], "pass");
-    assert_eq!(bounded["symbolic"]["unbounded"], false);
-    assert_eq!(bounded["symbolic"]["bounds"]["unbounded"], false);
-    assert_eq!(bounded["symbolic"]["solver"]["stats"]["unbounded"], false);
+    assert!(bounded["symbolic"].get("unbounded").is_none());
+    assert!(bounded["symbolic"]["bounds"].get("unbounded").is_none());
+    assert!(bounded["symbolic"]["solver"]["stats"].get("unbounded").is_none());
     assert_eq!(bounded["symbolic"]["assumptions"][0]["kind"], "bounded_exploration");
-    assert_eq!(bounded["symbolic"]["assumptions"][0]["category"], "soundness_gap");
+    assert!(bounded["symbolic"]["assumptions"][0].get("category").is_none());
 
     // Unbounded proof mode via CLI flag passes and emits only active semantic assumptions.
     let unbounded_out = cmd

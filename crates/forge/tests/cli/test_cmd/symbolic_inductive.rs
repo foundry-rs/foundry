@@ -1520,3 +1520,181 @@ contract InductiveSymbolicNonceLeakTest is Test {
         "synthetic 0xfe... placeholder address leaked into inductive_prestate.nonces: {nonces:?}"
     );
 }
+
+// `afterInvariant` runs only at sequence end (depths >= `min_depth`), never on bare `setUp` or
+// earlier intermediate base-case steps, matching concrete Forge and bounded symbolic execution.
+#[forgetest_init]
+fn symbolic_inductive_after_invariant_sequence_end_semantics(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicInductiveAfterInvariant.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+contract CallCountingHandler {
+    uint256 public calls;
+
+    function inc() external {
+        calls += 1;
+    }
+}
+
+contract InductiveAfterInvariantPositiveTest is Test {
+    CallCountingHandler handler;
+
+    function setUp() public {
+        handler = new CallCountingHandler();
+        targetContract(address(handler));
+        targetSender(address(0xA11CE));
+    }
+
+    function invariant_calls_ge_zero() public view {
+        assertGe(handler.calls(), 0);
+    }
+
+    function afterInvariant() public view {
+        require(handler.calls() > 0, "no calls made");
+    }
+}
+
+contract InductiveAfterInvariantTwoCallsTest is Test {
+    CallCountingHandler handler;
+
+    function setUp() public {
+        handler = new CallCountingHandler();
+        targetContract(address(handler));
+        targetSender(address(0xA11CE));
+    }
+
+    function invariant_calls_ge_zero() public view {
+        assertGe(handler.calls(), 0);
+    }
+
+    function afterInvariant() public view {
+        require(handler.calls() >= 2, "fewer than 2 calls");
+    }
+}
+
+contract BreakingAfterInvariantHandler {
+    bool public broken;
+
+    function breakIt() external {
+        broken = true;
+    }
+}
+
+contract InductiveAfterInvariantNegativeTest is Test {
+    BreakingAfterInvariantHandler handler;
+
+    function setUp() public {
+        handler = new BreakingAfterInvariantHandler();
+        targetContract(address(handler));
+        targetSender(address(0xA11CE));
+    }
+
+    function invariant_always_true() public pure {
+        assertTrue(true);
+    }
+
+    function afterInvariant() public view {
+        assertFalse(handler.broken());
+    }
+}
+"#,
+    );
+
+    // Positive control (`k = 1` and `k = 2`): `afterInvariant` requiring `calls > 0` must pass
+    // without falsely failing on the bare `setUp` state.
+    for k in ["1", "2"] {
+        let out = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--symbolic-inductive",
+                "--symbolic-inductive-k",
+                k,
+                "--json",
+                "--match-contract",
+                "InductiveAfterInvariantPositiveTest$",
+            ])
+            .assert_success()
+            .get_output()
+            .stdout
+            .clone();
+        let res = json_test_result(&out, "invariant_calls_ge_zero()");
+        assert_eq!(res["symbolic"]["status"], "pass", "k={k} {res}");
+    }
+
+    // With default fixed depth (`min_depth = 500`) and `k = 2`, step 1 is not a sequence end so
+    // `afterInvariant` requiring `calls >= 2` must pass.
+    let fixed_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-inductive",
+            "--symbolic-inductive-k",
+            "2",
+            "--json",
+            "--match-contract",
+            "InductiveAfterInvariantTwoCallsTest$",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let fixed_res = json_test_result(&fixed_out, "invariant_calls_ge_zero()");
+    assert_eq!(fixed_res["symbolic"]["status"], "pass", "{fixed_res}");
+
+    // Negative control: a real `afterInvariant` violation must still fail with a confirmed
+    // counterexample.
+    let neg_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-inductive",
+            "--json",
+            "--match-contract",
+            "InductiveAfterInvariantNegativeTest$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let neg_res = json_test_result(&neg_out, "invariant_always_true()");
+    assert_eq!(neg_res["symbolic"]["status"], "fail_counterexample", "{neg_res}");
+    assert_eq!(neg_res["symbolic"]["replay"]["status"], "confirmed", "{neg_res}");
+
+    // Under `depth_mode = "random"` (`min_depth = 1`), a concrete run can end after 1 call, so
+    // `k = 2` must catch `require(handler.calls() >= 2)` in the base case.
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.invariant.depth_mode = foundry_config::InvariantDepthMode::Random;
+    });
+    let random_out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-inductive",
+            "--symbolic-inductive-k",
+            "2",
+            "--json",
+            "--match-contract",
+            "InductiveAfterInvariantTwoCallsTest$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let random_res = json_test_result(&random_out, "invariant_calls_ge_zero()");
+    assert_eq!(random_res["symbolic"]["status"], "fail_counterexample", "{random_res}");
+    assert_eq!(random_res["symbolic"]["replay"]["status"], "confirmed", "{random_res}");
+    assert_eq!(random_res["symbolic"]["inductive_phase"], "base_case", "{random_res}");
+}

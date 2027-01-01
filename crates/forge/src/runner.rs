@@ -5279,9 +5279,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         senders: sender_filters.targeted.clone(),
                         excluded_senders: sender_filters.excluded.clone(),
                         depth: symbolic_config.invariant_depth as usize,
-                        min_depth: match invariant_config.depth_mode {
-                            InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
-                            InvariantDepthMode::Random => *invariant_config.run_depths().start(),
+                        min_depth: if is_inductive {
+                            *invariant_config.run_depths().start()
+                        } else {
+                            match invariant_config.depth_mode {
+                                InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
+                                InvariantDepthMode::Random => {
+                                    *invariant_config.run_depths().start()
+                                }
+                            }
                         } as usize,
                         inductive: is_inductive,
                         inductive_k: symbolic_config.inductive_k as usize,

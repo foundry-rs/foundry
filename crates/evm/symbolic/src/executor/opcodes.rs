@@ -1555,7 +1555,7 @@ impl SymbolicExecutor {
                         };
                         let op_pc = state.pc.saturating_sub(1);
                         if self.summary_extraction.is_none() {
-                            self.note_potential_chc_loop(dest, op_pc);
+                            self.note_potential_chc_loop(code, state, dest, op_pc);
                             if let Some(outcome) = self
                                 .try_prove_loop_with_chc(executor, code, state, used_paths, op_pc)?
                             {

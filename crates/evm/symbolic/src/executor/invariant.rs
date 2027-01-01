@@ -127,8 +127,9 @@ impl SymbolicExecutor {
 
     /// Runs the 2-phase `k`-induction proof engine for a stateful invariant.
     ///
-    /// - **Phase 1 (Base Case):** verifies `invariant` (and `afterInvariant` if present) holds on
-    ///   concrete `setUp()` state and every bounded sequence of length `1..k - 1`.
+    /// - **Phase 1 (Base Case):** verifies `invariant` holds on concrete `setUp()` state and every
+    ///   bounded sequence of length `1..k - 1`, and checks `afterInvariant` (if present) as a
+    ///   terminal check at any base-case length `>= input.min_depth`.
     /// - **Phase 2 (Inductive Step):** constructs an arbitrary symbolic pre-state over all
     ///   discovered targets and setup-deployed contracts, assumes `invariant` holds in the
     ///   pre-state (requiring at least one feasible pre-state), runs `k` symbolic transition steps
@@ -159,12 +160,13 @@ impl SymbolicExecutor {
         base_state.world.set_storage_layout(self.config.storage_layout);
         base_state.world.set_unbounded(self.config.unbounded);
 
+        let set_up_after_invariant = input.after_invariant.filter(|_| input.min_depth == 0);
         for outcome in self.execute_invariant_check(
             &input.executor,
             &base_state,
             input.invariant_address,
             input.invariant,
-            input.after_invariant,
+            set_up_after_invariant,
             completed_paths,
         )? {
             if outcome.failed {
@@ -276,7 +278,7 @@ impl SymbolicExecutor {
                                     &post_state,
                                     input.invariant_address,
                                     input.invariant,
-                                    input.after_invariant,
+                                    None,
                                     completed_paths,
                                 )? {
                                     if invariant_outcome.failed {
@@ -292,6 +294,37 @@ impl SymbolicExecutor {
                                     state.take_noncommitting_check_state(
                                         &mut invariant_outcome.state,
                                     );
+                                    // If a concrete campaign can end at this depth, also verify
+                                    // `afterInvariant` as a terminal check without carrying its
+                                    // paths into longer sequences.
+                                    if steps.len() >= input.min_depth
+                                        && let Some(after_invariant) = input.after_invariant
+                                    {
+                                        let mut after_call = self.prepare_invariant_call(
+                                            &input.executor,
+                                            state.clone(),
+                                            input.invariant_address,
+                                            after_invariant,
+                                            false,
+                                        )?;
+                                        while let Some(after_outcome) = self
+                                            .execute_sequence_call_next(
+                                                &input.executor,
+                                                &mut after_call,
+                                                completed_paths,
+                                            )?
+                                        {
+                                            if after_outcome.failed() {
+                                                return self.invariant_counterexample(
+                                                    SymbolicInvariantCounterexampleKind::Predicate,
+                                                    &steps,
+                                                    &after_outcome.state,
+                                                    false,
+                                                    *completed_paths,
+                                                );
+                                            }
+                                        }
+                                    }
                                     next_frontier
                                         .push(SequencePath { state, steps: steps.clone() });
                                 }

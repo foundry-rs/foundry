@@ -8,7 +8,6 @@
   "required": [
     "schema_version",
     "status",
-    "unbounded",
     "incomplete",
     "bounds",
     "solver",

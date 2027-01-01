@@ -60,6 +60,10 @@ const MAX_CHC_POST_STEPS: usize = 8192;
 /// Maximum number of symbolic paths when collecting post-loop bad states for CHC.
 const MAX_CHC_POST_PATHS: usize = 64;
 
+/// Maximum number of abstract states scanned while checking whether a symbolic `JUMPI` closes a
+/// CHC-eligible loop.
+const MAX_CHC_LOOP_SCAN: usize = 2048;
+
 /// State of loop-invariant and automatic CHC loop verification for a single executor run.
 #[derive(Default)]
 pub(crate) struct LoopInvariantState {
@@ -81,6 +85,9 @@ pub(crate) struct LoopInvariantState {
     chc_extracting: bool,
     /// Whether the initial pass encountered a symbolic loop branch eligible for CHC retry.
     chc_candidate_seen: bool,
+    /// Cached check of whether a symbolic `(code, branch_pc, dest)` `JUMPI` closes a CHC-eligible
+    /// loop cycle.
+    chc_loop_sites: HashMap<(SymBytes, usize, usize), bool>,
     /// Loop headers where CHC already failed or gave up during this pass.
     chc_failed_sites: HashSet<(SymBytes, usize)>,
     /// Whether the initial pass already observed at least one normal (non-reverting) path.
@@ -1825,13 +1832,142 @@ impl SymbolicExecutor {
 
     /// Marks that a symbolic `JUMPI` controlling a loop was seen, so the executor knows a CHC
     /// retry pass may help if the run hits `PathLimit` or `DepthLimit`.
-    pub(super) const fn note_potential_chc_loop(&mut self, dest: usize, branch_pc: usize) {
-        if !self.loop_invariant.chc_enabled
-            && self.config.loop_bound.is_none()
-            && dest != branch_pc + 1
+    pub(super) fn note_potential_chc_loop(
+        &mut self,
+        code: &SymCode,
+        state: &PathState,
+        dest: usize,
+        branch_pc: usize,
+    ) {
+        if self.loop_invariant.chc_candidate_seen
+            || self.loop_invariant.chc_enabled
+            || self.config.loop_bound.is_some()
+            || state.call_depth != 0
+            || self.equivalence.is_some()
         {
+            return;
+        }
+        if self.has_chc_loop_cycle(code, branch_pc, dest) {
             self.loop_invariant.chc_candidate_seen = true;
         }
+    }
+
+    /// Returns whether either arm of the `JUMPI` at `branch_pc` (with taken destination `dest`)
+    /// can reach `branch_pc` again through CHC-allowed opcodes, cached per `(code, branch_pc,
+    /// dest)`.
+    fn has_chc_loop_cycle(&mut self, code: &SymCode, branch_pc: usize, dest: usize) -> bool {
+        let key = (code.bytes().clone(), branch_pc, dest);
+        if let Some(&is_loop) = self.loop_invariant.chc_loop_sites.get(&key) {
+            return is_loop;
+        }
+        let is_loop = if self
+            .loop_header_candidates_for_code(code)
+            .is_some_and(|candidates| candidates.is_empty())
+        {
+            false
+        } else {
+            self.scan_chc_loop_cycle(code, branch_pc, dest)
+        };
+        self.loop_invariant.chc_loop_sites.insert(key, is_loop);
+        is_loop
+    }
+
+    /// Scans forward from both arms of the `JUMPI` at `branch_pc` with a lightweight abstract
+    /// stack of pushed jump destinations to detect whether a back edge closes a cycle to
+    /// `branch_pc` through CHC-allowed opcodes.
+    fn scan_chc_loop_cycle(&mut self, code: &SymCode, branch_pc: usize, dest: usize) -> bool {
+        type Abstract = (usize, Vec<Option<usize>>);
+        let starts = [(dest, Vec::new()), (branch_pc + 1, Vec::new())];
+        let mut seen = HashSet::<Abstract>::default();
+        let mut pending = Vec::new();
+        for start in starts {
+            if start.0 == branch_pc {
+                return true;
+            }
+            if seen.insert(start.clone()) {
+                pending.push(start);
+            }
+        }
+        while let Some((pc, mut stack)) = pending.pop() {
+            if seen.len() > MAX_CHC_LOOP_SCAN {
+                return false;
+            }
+            let op = match code.guarded_opcode(&mut self.cx, pc) {
+                Ok(GuardedOpcode::Concrete(op)) => op,
+                Ok(GuardedOpcode::End) => continue,
+                _ => return false,
+            };
+            let mut nexts = Vec::new();
+            match op {
+                opcode::PUSH0..=opcode::PUSH32 => {
+                    let len = usize::from(op - opcode::PUSH0);
+                    let word = code.push_data_word(&mut self.cx, pc + 1, len);
+                    stack.push(word.as_const().and_then(|word| usize::try_from(word).ok()));
+                    nexts.push(pc + 1 + len);
+                }
+                opcode::DUP1..=opcode::DUP16 => {
+                    let depth = usize::from(op - opcode::DUP1) + 1;
+                    let word = stack.len().checked_sub(depth).and_then(|at| stack[at]);
+                    stack.push(word);
+                    nexts.push(pc + 1);
+                }
+                opcode::SWAP1..=opcode::SWAP16 => {
+                    let depth = usize::from(op - opcode::SWAP1) + 2;
+                    while stack.len() < depth {
+                        stack.insert(0, None);
+                    }
+                    let top = stack.len() - 1;
+                    stack.swap(top, top + 1 - depth);
+                    nexts.push(pc + 1);
+                }
+                opcode::POP => {
+                    stack.pop();
+                    nexts.push(pc + 1);
+                }
+                opcode::JUMP | opcode::JUMPI => {
+                    let target = stack.pop().flatten();
+                    if op == opcode::JUMPI {
+                        stack.pop();
+                    }
+                    if let Some(target) = target
+                        && code.is_valid_jumpdest(target).is_ok_and(|valid| valid)
+                    {
+                        nexts.push(target);
+                    }
+                    if op == opcode::JUMPI {
+                        nexts.push(pc + 1);
+                    }
+                }
+                opcode::JUMPDEST => nexts.push(pc + 1),
+                opcode::STOP
+                | opcode::RETURN
+                | opcode::REVERT
+                | opcode::INVALID
+                | opcode::SELFDESTRUCT => {}
+                _ if is_chc_disallowed_loop_op(op) => {}
+                _ => {
+                    if let Some(info) = OpCode::new(op) {
+                        let inputs = usize::from(info.inputs());
+                        let outputs = usize::from(info.outputs());
+                        stack.truncate(stack.len().saturating_sub(inputs));
+                        stack.resize(stack.len() + outputs, None);
+                        nexts.push(pc + 1);
+                    }
+                }
+            }
+            let known_from = stack.iter().position(Option::is_some).unwrap_or(stack.len());
+            stack.drain(..known_from);
+            for next in nexts {
+                if next == branch_pc {
+                    return true;
+                }
+                let state = (next, stack.clone());
+                if seen.insert(state.clone()) {
+                    pending.push(state);
+                }
+            }
+        }
+        false
     }
 
     /// Retries a stateless proof that hit `PathLimit` or `DepthLimit` with automatic CHC loop

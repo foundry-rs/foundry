@@ -93,9 +93,10 @@ When `--json` is enabled, each symbolic test result includes a stable
 `symbolic` object in addition to the legacy test fields. The schema lives at
 `crates/evm/symbolic/assets/symbolic-result.schema.json` and records the
 normalized status (`pass`, `fail_counterexample`, or `incomplete`), whether
-strict unbounded proof mode (`unbounded`) was active, incomplete reason kind,
-effective bounds, solver identity and counters, explicit assumptions (classified
-as `semantic_assumption` vs. `soundness_gap`), call-trace location metadata,
+strict unbounded proof mode (`unbounded`) was active when enabled, incomplete
+reason kind, effective bounds, solver identity and counters, explicit
+assumptions (classified as `semantic_assumption` vs. `soundness_gap` when
+unbounded or inductive mode is enabled), call-trace location metadata,
 replay status, and counterexample payload when one exists. The payload holds a
 single call, so it is `null` for a failing invariant, whose call sequence is in
 `invariant_failures`, or in `invariant_handler_failures` if a handler assertion
