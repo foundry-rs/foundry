@@ -135,6 +135,15 @@ where
                     {
                         return Err(error);
                     }
+                    // Another endpoint could fail with an error that the retry layer retries,
+                    // and the next round would send the request to this one again.
+                    Err(error)
+                        if error
+                            .as_transport_err()
+                            .is_some_and(|error| error.is_non_retryable()) =>
+                    {
+                        return Err(error);
+                    }
                     Err(error) => {
                         // The error can echo the endpoint's URL, so log only its HTTP status.
                         let status = error

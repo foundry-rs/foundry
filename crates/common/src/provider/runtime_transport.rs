@@ -599,7 +599,10 @@ pub fn http_error_status(error: &TransportError) -> Option<u16> {
     if let Some(http) = kind.as_http_error() {
         return Some(http.status);
     }
-    let TransportErrorKind::Custom(source) = kind else { return None };
+    let (TransportErrorKind::Custom(source) | TransportErrorKind::NonRetryable(source)) = kind
+    else {
+        return None;
+    };
     source.source()?.downcast_ref::<TransportError>().and_then(http_error_status)
 }
 
