@@ -147,6 +147,12 @@ impl Service<RequestPacket> for LazyMppHttpTransport {
 #[error("payment outcome unknown: the paid request returned {0}")]
 struct PaymentOutcomeUnknown(#[source] TransportError);
 
+/// Whether failing over to another endpoint could pay for the same request twice.
+pub(in crate::provider) fn is_payment_outcome_unknown(error: &TransportError) -> bool {
+    matches!(error.as_transport_err(), Some(TransportErrorKind::NonRetryable(source))
+        if source.is::<PaymentOutcomeUnknown>())
+}
+
 /// Build the canonical MPP WebSocket connector with Foundry's lazy Accounts
 /// provider. Without `payments`, or over plain `ws`, a challenge closes the connection without
 /// paying.
@@ -992,7 +998,7 @@ fn redacted_url(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        provider::retry::RetryLayer,
+        provider::{RoundRobinService, retry::RetryLayer},
         tempo::{EnsureAccessKeyConfig, PATH_USD_ADDRESS, auth::requested_key_authorization},
     };
     use alloy_primitives::{B256, address};
@@ -2033,9 +2039,13 @@ mod tests {
                 MppHttpTransport::new(reqwest::Client::new(), url, provider.clone())
                     .with_headers(with_accept_payment(HeaderMap::new(), &provider)),
             );
+            let mut endpoints = vec![transport.clone()];
+            if status.is_server_error() {
+                endpoints.push(transport);
+            }
             let client = ClientBuilder::default()
                 .layer(RetryLayer::new(2, 1, 1000))
-                .transport(transport, true);
+                .transport(RoundRobinService::new(endpoints), true);
             let error = client.request_noparams::<U256>("eth_blockNumber").await.unwrap_err();
             outcomes.push((
                 credentials.load(Ordering::Relaxed),

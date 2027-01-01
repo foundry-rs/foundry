@@ -135,13 +135,9 @@ where
                     {
                         return Err(error);
                     }
-                    // Another endpoint could fail with an error that the retry layer retries,
-                    // and the next round would send the request to this one again.
-                    Err(error)
-                        if error
-                            .as_transport_err()
-                            .is_some_and(|error| error.is_non_retryable()) =>
-                    {
+                    // Failing over could pay twice. An unpaid failure can still be specific
+                    // to one endpoint even if retrying that endpoint would fail again.
+                    Err(error) if mpp::transport::is_payment_outcome_unknown(&error) => {
                         return Err(error);
                     }
                     Err(error) => {
@@ -754,7 +750,7 @@ fn resolve_path(path: &Path) -> Result<PathBuf, ()> {
 #[cfg(test)]
 mod tests {
     use alloy_json_rpc::{ErrorPayload, Id, Request};
-    use alloy_transport::TransportErrorKind;
+    use alloy_transport::{BoxTransport, TransportErrorKind};
 
     use super::*;
 
@@ -980,6 +976,16 @@ mod tests {
             assert_eq!(error.error_code(), Some(-403));
         }
         assert_eq!(refused_calls.load(Ordering::Relaxed), 1);
+
+        // A failed WebSocket handshake can be fatal to that endpoint before any payment.
+        let mut service = RoundRobinService::new(vec![
+            BoxTransport::new(tower::service_fn(|_: RequestPacket| {
+                Box::pin(async { Err(TransportErrorKind::non_retryable_str("handshake failed")) })
+                    as TransportFut<'static>
+            })),
+            BoxTransport::new(endpoint(Some(403), Arc::new(AtomicUsize::new(0)))),
+        ]);
+        assert_eq!(service.call(request.clone()).await.unwrap_err().error_code(), Some(-403));
 
         // A server error moves on even with a JSON-RPC error body, and so does a gateway error.
         for status in [500, 401] {
