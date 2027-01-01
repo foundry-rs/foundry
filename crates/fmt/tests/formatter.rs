@@ -6395,3 +6395,164 @@ fn comments_at_the_end_of_for_heads_stay_inside() {
         }
     }
 }
+
+#[test]
+fn comments_before_bodies_without_braces_go_into_their_blocks() {
+    let source = r#"contract C {
+    function f() external {
+        if (a)
+            // Why this is called.
+            b();
+        if (a) // Why this is checked.
+            // Why this is called.
+            b();
+        if (a) /* Beside the condition. */ b();
+        if (
+            a
+            // Inside the condition.
+        )
+            /* Before the call. */ b();
+        if (a)
+            // First.
+            b();
+        else if (c)
+
+            // Second.
+
+            d();
+        else
+            // Third.
+            e();
+        if (a) b();
+        else
+            // The only branch with a comment.
+            e();
+        if (a)
+            for (uint256 i = 0; i < n; ++i)
+                // Nested.
+                b();
+        while (a)
+            /* First.
+             * Second. */
+            b();
+        for (uint256 i = 0; i < n; ++i) // Behind the head.
+            // Before the call.
+            b();
+        do
+            // Before the call.
+            b();
+        while (a);
+        if (a)
+            // Before a disabled line.
+            b(
+                1,  2, // forgefmt: disable-line
+                3
+            );
+        if (a)
+            // forgefmt: disable-next-line
+            b( 1 );
+        if (a)
+            // The braces would go into the disabled line.
+            b( 1 ); // forgefmt: disable-line
+        if ( a ) // forgefmt: disable-line
+            // The brace would go into the disabled line.
+            b( 1 );
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (a) {
+            // Why this is called.
+            b();
+        }
+        if (
+            a // Why this is checked.
+        ) {
+            // Why this is called.
+            b();
+        }
+        if (
+            a /* Beside the condition. */
+        ) {
+            b();
+        }
+        if (
+            a
+            // Inside the condition.
+        ) {
+            /* Before the call. */
+            b();
+        }
+        if (a) {
+            // First.
+            b();
+        } else if (c) {
+            // Second.
+            d();
+        } else {
+            // Third.
+            e();
+        }
+        if (a) {
+            b();
+        } else {
+            // The only branch with a comment.
+            e();
+        }
+        if (a) {
+            for (uint256 i = 0; i < n; ++i) {
+                // Nested.
+                b();
+            }
+        }
+        while (a) {
+            /* First.
+             * Second. */
+            b();
+        }
+        for (uint256 i = 0; i < n; ++i) // Behind the head.
+        {
+            // Before the call.
+            b();
+        }
+        do {
+            // Before the call.
+            b();
+        } while (a);
+        if (a) {
+            // Before a disabled line.
+            b(
+                1,  2, // forgefmt: disable-line
+                3
+            );
+        }
+        if (a)
+        // forgefmt: disable-next-line
+            b( 1 );
+        if (a)
+        // The braces would go into the disabled line.
+        b( 1 ); // forgefmt: disable-line
+        if ( a ) // forgefmt: disable-line
+        // The brace would go into the disabled line.
+        {
+            b(1);
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for single_line_statement_blocks in
+        [SingleLineBlockStyle::Single, SingleLineBlockStyle::Multi, SingleLineBlockStyle::Preserve]
+    {
+        for line_length in 40..=120 {
+            let config =
+                FormatterConfig { line_length, single_line_statement_blocks, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
+    }
+}

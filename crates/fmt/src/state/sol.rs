@@ -2548,7 +2548,7 @@ impl<'ast> State<'_, 'ast> {
                 }
                 self.print_stmt_as_block(body, while_pos, false);
                 self.nbsp();
-                self.print_if_cond("while", while_pos, cond, close + BytePos(1));
+                self.print_if_cond("while", while_pos, cond, close, close + BytePos(1));
             }
             ast::StmtKind::Emit(path, args) => {
                 self.print_emit_or_revert(span.lo(), "emit", path, args)
@@ -2593,7 +2593,9 @@ impl<'ast> State<'_, 'ast> {
                 }
 
                 // Print while cond and its statement
-                self.print_if_cond("while", span.lo(), cond, body.span.lo());
+                let close = self.find_uncommented_char(cond.span.between(body.span), ')').unwrap();
+                let cmnts_hi = self.head_comments_hi(close, body);
+                self.print_if_cond("while", span.lo(), cond, close, cmnts_hi);
                 self.print_sep_before_body(body, Separator::Nbsp);
                 self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
 
@@ -2866,7 +2868,8 @@ impl<'ast> State<'_, 'ast> {
         self.break_offset_if_not_bol(0, -self.ind, false);
         self.end();
         self.print_word(")");
-        let has_comments = self.peek_comment_before(body.span.lo()).is_some();
+        let cmnts_hi = self.head_comments_hi(span.hi(), body);
+        let has_comments = self.peek_comment_before(cmnts_hi).is_some();
         if has_comments {
             self.nbsp();
         } else {
@@ -2875,7 +2878,7 @@ impl<'ast> State<'_, 'ast> {
         self.neverbreak();
         self.end();
         if has_comments {
-            self.print_comments(body.span.lo(), CommentConfig::skip_ws());
+            self.print_comments(cmnts_hi, CommentConfig::skip_ws());
             // The last one of several comments leaves no space for the brace, unless it is copied.
             if self.cursor.enabled && !self.is_after_space() && !self.is_bol_or_only_ind() {
                 self.nbsp();
@@ -2935,14 +2938,14 @@ impl<'ast> State<'_, 'ast> {
                 .map_or(else_pos, |cmnt| cmnt.pos());
             let is_disabled = self.inline_config.is_disabled(Span::new(else_lo, else_hi));
             // The comments behind an `else` are printed before it, unless a directive disables its
-            // line or the one of the body.
+            // line or the one of the body, or they belong to the block that the body gets.
             let keeps_comments = is_disabled || self.is_disabled_at(els.span.lo());
             let cmnts_hi = if is_disabled {
                 else_lo
             } else if keeps_comments {
                 else_pos
             } else {
-                els.span.lo()
+                self.else_comments_hi(else_hi, els)
             };
             if is_disabled && self.print_disabled_gap(prev_then.span.hi(), else_lo) {
                 // The space before the `else` has been copied.
@@ -3305,7 +3308,9 @@ impl<'ast> State<'_, 'ast> {
     ) {
         // Include the keyword, or a copy that starts at the condition drops it.
         if !self.handle_span(Span::new(if_pos, then.span.lo()), true) {
-            self.print_if_cond("if", if_pos, cond, then.span.lo());
+            let close = self.find_uncommented_char(cond.span.between(then.span), ')').unwrap();
+            let cmnts_hi = self.head_comments_hi(close, then);
+            self.print_if_cond("if", if_pos, cond, close, cmnts_hi);
             if let ast::StmtKind::Block(block) = &then.kind
                 // if empty block without comments, ensure braces are inlined
                 && block.is_empty()
@@ -3335,14 +3340,16 @@ impl<'ast> State<'_, 'ast> {
         }
     }
 
+    /// Prints a keyword and its condition, which ends at the parenthesis at `close`, with the
+    /// comments before `cmnts_hi`.
     fn print_if_cond(
         &mut self,
         kw: &'static str,
         kw_pos: BytePos,
         cond: &'ast ast::Expr<'ast>,
-        pos_hi: BytePos,
+        close: BytePos,
+        cmnts_hi: BytePos,
     ) {
-        let close = self.find_uncommented_char(Span::new(cond.span.hi(), pos_hi), ')').unwrap();
         if self.print_span_if_partially_disabled(Span::new(kw_pos, close + BytePos(1))) {
             return;
         }
@@ -3351,12 +3358,13 @@ impl<'ast> State<'_, 'ast> {
 
         // The comments behind the parenthesis go inside it, unless a directive disables the line of
         // the body.
-        let list_hi =
-            if self.peek_comment_between(close, pos_hi).is_none() || self.is_disabled_at(pos_hi) {
-                close + BytePos(1)
-            } else {
-                pos_hi
-            };
+        let list_hi = if self.peek_comment_between(close, cmnts_hi).is_none()
+            || self.is_disabled_at(cmnts_hi)
+        {
+            close + BytePos(1)
+        } else {
+            cmnts_hi
+        };
         self.print_inside_parens(kw_pos, close + BytePos(1), |state| {
             state.commasep(
                 std::slice::from_ref(cond),
@@ -3430,7 +3438,7 @@ impl<'ast> State<'_, 'ast> {
     /// Prints the comments and the separator between the head of a statement and its body, or
     /// copies them as far as they are disabled.
     fn print_sep_before_body(&mut self, body: &'ast ast::Stmt<'ast>, sep: Separator) {
-        let hi = body.span.lo();
+        let hi = self.head_comments_hi(BytePos(0), body);
         self.print_comments(hi, CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());
         if !self.cursor.enabled && self.cursor.pos >= hi || self.is_bol_or_only_ind() {
             // The head is copied with the source behind it, or a comment ends its line.
@@ -3448,17 +3456,9 @@ impl<'ast> State<'_, 'ast> {
 
     // Body of a if/loop.
     fn print_stmt_as_block(&mut self, stmt: &'ast ast::Stmt<'ast>, pos_hi: BytePos, inline: bool) {
-        if self.handle_span(stmt.span, false) {
-            return;
-        }
-        // The braces that a body gets would have to go into its disabled first line, or between it
-        // and the code behind it on its disabled last line.
-        let (lo, hi) = (stmt.span.lo(), stmt.span.hi());
-        if !matches!(stmt.kind, ast::StmtKind::Block(_))
-            && (self.is_disabled_at(lo)
-                || self.is_disabled_at(hi - BytePos(1))
-                    && self.has_code_after_on_its_line(stmt.span))
-            && self.print_span_if_partially_disabled(stmt.span)
+        self.print_comments(self.head_comments_hi(BytePos(0), stmt), CommentConfig::default());
+        if self.print_span_if_disabled(stmt.span)
+            || !self.can_get_braces(stmt) && self.print_span_if_partially_disabled(stmt.span)
         {
             return;
         }
@@ -3484,7 +3484,7 @@ impl<'ast> State<'_, 'ast> {
             // Added braces are not in the source, so the cursor must not pass them.
             let has_braces = matches!(stmt.kind, ast::StmtKind::Block(_));
             if has_braces {
-                self.print_delimiter_at(lo, "{");
+                self.print_delimiter_at(stmt.span.lo(), "{");
             } else {
                 self.word("{");
             }
@@ -3508,6 +3508,56 @@ impl<'ast> State<'_, 'ast> {
         }
     }
 
+    /// Returns `false` if the braces that a body without them would get had to go into its disabled
+    /// first line, or between it and the code behind it on its disabled last line.
+    fn can_get_braces(&self, body: &ast::Stmt<'_>) -> bool {
+        matches!(body.kind, ast::StmtKind::Block(_))
+            || !self.is_disabled_at(body.span.lo())
+                && !(self.is_disabled_at(body.span.hi() - BytePos(1))
+                    && self.has_code_after_on_its_line(body.span))
+    }
+
+    /// Returns where the comments end that are printed with the head of a statement, which ends at
+    /// `head_hi`. The first comment that starts a line before a body without braces belongs to the
+    /// block that the body gets, like the ones behind it:
+    /// ```solidity
+    /// if (a)
+    ///     // Comment.
+    ///     b();
+    /// ```
+    fn head_comments_hi(&self, head_hi: BytePos, body: &ast::Stmt<'_>) -> BytePos {
+        let body_lo = body.span.lo();
+        if matches!(body.kind, ast::StmtKind::Block(_)) || !self.can_get_braces(body) {
+            return body_lo;
+        }
+        self.comments
+            .iter()
+            .skip_while(|cmnt| cmnt.pos() < head_hi)
+            .take_while(|cmnt| cmnt.pos() < body_lo)
+            .filter(|cmnt| !cmnt.style.is_blank())
+            .map(|cmnt| cmnt.pos())
+            .find(|&pos| self.starts_source_line(pos))
+            // The brace goes to the line before the comment. Neither that line nor the ones up to
+            // the body may be disabled.
+            .filter(|&pos| {
+                let before = &self.file.src[..(pos.0 - self.file.start_pos.0) as usize];
+                let gap_len = before.len() - before.trim_end().len() + 1;
+                !self
+                    .inline_config
+                    .is_partially_disabled(Span::new(pos - BytePos(gap_len as u32), body_lo))
+            })
+            .unwrap_or(body_lo)
+    }
+
+    /// Returns where the comments end that are printed before an `else`, which ends at `else_hi`.
+    fn else_comments_hi(&self, else_hi: BytePos, els: &ast::Stmt<'_>) -> BytePos {
+        if matches!(els.kind, ast::StmtKind::If(..)) {
+            els.span.lo()
+        } else {
+            self.head_comments_hi(else_hi, els)
+        }
+    }
+
     /// Determines whether a statement body can be inlined and whether the decision came from
     /// the parent cache.
     fn is_single_line_block(&mut self, stmt: &'ast ast::Stmt<'ast>) -> Decision {
@@ -3525,11 +3575,13 @@ impl<'ast> State<'_, 'ast> {
             return Decision { outcome: false, is_cached: false };
         }
 
-        // A body on the line after a disabled `else` gets braces, as it cannot move beside it.
+        // A body on the line after a disabled `else` gets braces, as it cannot move beside it, and
+        // so does one with comments before it.
         if let Some(els) = els_opt
             && let Some(else_pos) = self.find_uncommented_char(then.span.between(els.span), 'e')
-            && self.inline_config.is_disabled(Span::new(else_pos, else_pos + BytePos(4)))
             && !self.same_source_line(else_pos, els.span.lo())
+            && (self.inline_config.is_disabled(Span::new(else_pos, else_pos + BytePos(4)))
+                || self.else_comments_hi(else_pos, els) < els.span.lo())
         {
             return Decision { outcome: false, is_cached: false };
         }
