@@ -174,24 +174,29 @@ impl<'ast> CommentGatherer<'ast> {
     fn group(self) -> Vec<Comment> {
         let mut processed = Vec::new();
         let mut cursor = self.comments.into_iter().peekable();
+        let line_at = |pos| self.sf.lookup_line(self.sf.relative_position(pos)).unwrap();
+        // The comment on a disabled line is copied, so it does not join the ones after it.
+        let mut disabled_line = None;
 
         while let Some(mut current) = cursor.next() {
+            let mut ref_line = line_at(current.span.hi());
+            if current
+                .format_directives()
+                .any(|item| matches!(item, Ok(InlineConfigItem::DisableNextLine(()))))
+            {
+                disabled_line = Some(ref_line + 1);
+            }
             if current.kind == CommentKind::Line
                 && (current.style.is_trailing() || current.style.is_isolated())
                 && current.format_directives().next().is_none()
+                && disabled_line != Some(ref_line)
             {
-                let mut ref_line =
-                    self.sf.lookup_line(self.sf.relative_position(current.span.hi())).unwrap();
                 while let Some(next_comment) = cursor.peek() {
                     if !next_comment.style.is_isolated()
                         || next_comment.kind != CommentKind::Line
                         || next_comment.is_doc != current.is_doc
                         || next_comment.format_directives().next().is_some()
-                        || ref_line + 1
-                            != self
-                                .sf
-                                .lookup_line(self.sf.relative_position(next_comment.span.lo()))
-                                .unwrap()
+                        || ref_line + 1 != line_at(next_comment.span.lo())
                     {
                         break;
                     }

@@ -4274,3 +4274,69 @@ import {H} from "h.sol";
 "#;
     assert_formatted_with(config, source, expected);
 }
+
+#[test]
+fn wrapped_comments_do_not_join_disabled_ones() {
+    let config = FormatterConfig { wrap_comments: true, ..Default::default() };
+    let source = r"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        //   a     comment
+        // another comment
+        a();
+        if (b)
+            // forgefmt: disable-next-line
+            c(  ); // a comment
+        // another comment
+        else d();
+    }
+}
+";
+    let expected = r"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        //   a     comment
+        // another comment
+        a();
+        if (b)
+        // forgefmt: disable-next-line
+            c(  ); // a comment
+        // another comment
+        else {
+            d();
+        }
+    }
+}
+";
+    assert_formatted_with(config, source, expected);
+}
+
+#[test]
+fn partly_disabled_doc_comments_keep_their_style() {
+    let config = FormatterConfig { docs_style: DocCommentStyle::Block, ..Default::default() };
+    let source = r"contract C {
+    // forgefmt: disable-next-line
+    ///   @notice   A
+    /// @dev B
+    uint256 a;
+
+    /// @notice A
+    /// @dev B
+    uint256 b;
+}
+";
+    let expected = r"contract C {
+    // forgefmt: disable-next-line
+    ///   @notice   A
+    /// @dev B
+    uint256 a;
+
+    /**
+     * @notice A
+     * @dev B
+     */
+    uint256 b;
+}
+";
+    assert_formatted_with(config, source, expected);
+}

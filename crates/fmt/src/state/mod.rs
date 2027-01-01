@@ -251,7 +251,7 @@ impl<'sess> State<'sess, '_> {
         inline_config: InlineConfig<()>,
         comments: Comments,
     ) -> Self {
-        let directive_doc_groups = Self::directive_doc_groups(file, &comments);
+        let directive_doc_groups = Self::directive_doc_groups(file, &comments, &inline_config);
         Self {
             s: pp::Printer::new(
                 config.line_length,
@@ -2007,7 +2007,11 @@ impl<'sess> State<'sess, '_> {
         self.directive_doc_groups.iter().any(|span| span.contains(cmnt.span))
     }
 
-    fn directive_doc_groups(file: &SourceFile, comments: &Comments) -> Vec<Span> {
+    fn directive_doc_groups(
+        file: &SourceFile,
+        comments: &Comments,
+        inline_config: &InlineConfig<()>,
+    ) -> Vec<Span> {
         let line = |pos| file.lookup_line(file.relative_position(pos)).unwrap();
         let mut groups = Vec::new();
         let mut comments = comments.iter().peekable();
@@ -2028,7 +2032,8 @@ impl<'sess> State<'sess, '_> {
                 span = span.to(next.span);
                 comments.next();
             }
-            if has_directive {
+            // The lines of a group are printed alike, even if a directive disables only some.
+            if has_directive || inline_config.is_partially_disabled(span) {
                 groups.push(span);
             }
         }
