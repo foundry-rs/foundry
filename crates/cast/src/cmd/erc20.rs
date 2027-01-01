@@ -3,8 +3,8 @@ use std::str::FromStr;
 
 use crate::{
     cmd::{
-        ReadOpts, call_overrides::CallOverrideOpts, contract_at, print_json_success_or, resolve,
-        send,
+        ReadOpts, call_overrides::CallOverrideOpts, print_json_success_or, resolve,
+        resolve_with_provider, send,
     },
     tx::{SendTxOpts, TxParams},
 };
@@ -240,36 +240,34 @@ impl Erc20Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Permit(args) => args.run().await,
-            Self::Allowance { token, owner, spender, read: ReadOpts { block, rpc } } => {
-                let (provider, erc20) = contract_at(&rpc, token, IERC20::new).await?;
-                let owner = owner.resolve(&provider).await?;
-                let spender = spender.resolve(&provider).await?;
-                let allowance =
-                    erc20.allowance(owner, spender).block(block.unwrap_or_default()).call().await?;
-                print_amount(allowance)
+            Self::Allowance { token, owner, spender, read } => {
+                let (erc20, block) = read.contract_at(token, IERC20::new).await?;
+                let [owner, spender] =
+                    resolve_with_provider(erc20.provider(), [owner, spender]).await?;
+                print_amount(erc20.allowance(owner, spender).block(block).call().await?)
             }
-            Self::Balance { token, owner, read: ReadOpts { block, rpc }, overrides } => {
-                let (provider, erc20) = contract_at(&rpc, token, IERC20::new).await?;
-                let owner = owner.resolve(&provider).await?;
-                let call = erc20.balanceOf(owner).block(block.unwrap_or_default());
+            Self::Balance { token, owner, read, overrides } => {
+                let (erc20, block) = read.contract_at(token, IERC20::new).await?;
+                let owner = owner.resolve(erc20.provider()).await?;
+                let call = erc20.balanceOf(owner).block(block);
                 let balance = overrides.apply(call.call())?.await?;
                 print_scalar(balance.to_string())
             }
-            Self::Name { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
-                print_scalar(erc20.name().block(block.unwrap_or_default()).call().await?)
+            Self::Name { token, read } => {
+                let (erc20, block) = read.contract_at(token, IERC20::new).await?;
+                print_scalar(erc20.name().block(block).call().await?)
             }
-            Self::Symbol { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
-                print_scalar(erc20.symbol().block(block.unwrap_or_default()).call().await?)
+            Self::Symbol { token, read } => {
+                let (erc20, block) = read.contract_at(token, IERC20::new).await?;
+                print_scalar(erc20.symbol().block(block).call().await?)
             }
-            Self::Decimals { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
-                print_scalar(erc20.decimals().block(block.unwrap_or_default()).call().await?)
+            Self::Decimals { token, read } => {
+                let (erc20, block) = read.contract_at(token, IERC20::new).await?;
+                print_scalar(erc20.decimals().block(block).call().await?)
             }
-            Self::TotalSupply { token, read: ReadOpts { block, rpc } } => {
-                let (_, erc20) = contract_at(&rpc, token, IERC20::new).await?;
-                print_amount(erc20.totalSupply().block(block.unwrap_or_default()).call().await?)
+            Self::TotalSupply { token, read } => {
+                let (erc20, block) = read.contract_at(token, IERC20::new).await?;
+                print_amount(erc20.totalSupply().block(block).call().await?)
             }
             Self::Transfer { token, to, amount, send_tx, tx } => {
                 let [to] = resolve(&send_tx.eth.rpc, [to]).await?;

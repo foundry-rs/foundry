@@ -59,17 +59,37 @@ pub struct ReadOpts {
     pub rpc: RpcOpts,
 }
 
+impl ReadOpts {
+    /// Bind a contract to the query's provider and return the block to read it at.
+    async fn contract_at<C>(
+        &self,
+        contract: NameOrAddress,
+        new: impl FnOnce(Address, RetryProvider) -> C,
+    ) -> Result<(C, BlockId)> {
+        let (provider, [address]) = rpc_provider_and_addresses(&self.rpc, [contract]).await?;
+        Ok((new(address, provider), self.block.unwrap_or_default()))
+    }
+}
+
 /// Builds the default provider for `rpc` and resolves `accounts` against it, in order.
 pub(crate) async fn rpc_provider_and_addresses<const N: usize>(
     rpc: &RpcOpts,
     accounts: [NameOrAddress; N],
 ) -> Result<(RetryProvider, [Address; N])> {
     let provider = rpc_provider(rpc)?;
+    let addresses = resolve_with_provider(&provider, accounts).await?;
+    Ok((provider, addresses))
+}
+
+async fn resolve_with_provider<const N: usize>(
+    provider: &RetryProvider,
+    accounts: [NameOrAddress; N],
+) -> Result<[Address; N]> {
     let mut addresses = [Address::ZERO; N];
     for (address, account) in addresses.iter_mut().zip(accounts) {
-        *address = account.resolve(&provider).await?;
+        *address = account.resolve(provider).await?;
     }
-    Ok((provider, addresses))
+    Ok(addresses)
 }
 
 /// Resolves `accounts` in order with one provider built from `rpc`.
@@ -78,17 +98,6 @@ pub(crate) async fn resolve<const N: usize>(
     accounts: [NameOrAddress; N],
 ) -> Result<[Address; N]> {
     Ok(rpc_provider_and_addresses(rpc, accounts).await?.1)
-}
-
-/// Resolves `contract` with the provider for `rpc` and binds it with `new`, such as
-/// `IERC20::new`, returning the provider too.
-pub(crate) async fn contract_at<C>(
-    rpc: &RpcOpts,
-    contract: NameOrAddress,
-    new: impl FnOnce(Address, RetryProvider) -> C,
-) -> Result<(RetryProvider, C)> {
-    let (provider, [address]) = rpc_provider_and_addresses(rpc, [contract]).await?;
-    Ok((provider.clone(), new(address, provider)))
 }
 
 /// Sends `call` to `contract` like `cast send`.

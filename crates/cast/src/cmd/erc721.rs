@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, contract_at, resolve, send},
+    cmd::{ReadOpts, resolve, resolve_with_provider, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
@@ -206,38 +206,28 @@ pub enum Erc721Subcommand {
 impl Erc721Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::OwnerOf { token, token_id, read: ReadOpts { block, rpc } } => {
-                let (_, nft) = contract_at(&rpc, token, IERC721::new).await?;
-                let owner = nft.ownerOf(token_id).block(block.unwrap_or_default()).call().await?;
-                print_scalar(owner.to_string())
+            Self::OwnerOf { token, token_id, read } => {
+                let (nft, block) = read.contract_at(token, IERC721::new).await?;
+                print_scalar(nft.ownerOf(token_id).block(block).call().await?.to_string())
             }
-            Self::Balance { token, owner, read: ReadOpts { block, rpc } } => {
-                let (provider, nft) = contract_at(&rpc, token, IERC721::new).await?;
-                let owner = owner.resolve(&provider).await?;
-                let balance = nft.balanceOf(owner).block(block.unwrap_or_default()).call().await?;
-                print_scalar(balance.to_string())
+            Self::Balance { token, owner, read } => {
+                let (nft, block) = read.contract_at(token, IERC721::new).await?;
+                let owner = owner.resolve(nft.provider()).await?;
+                print_scalar(nft.balanceOf(owner).block(block).call().await?.to_string())
             }
-            Self::TokenUri { token, token_id, read: ReadOpts { block, rpc } } => {
-                let (_, nft) = contract_at(&rpc, token, IERC721::new).await?;
-                let uri = nft.tokenURI(token_id).block(block.unwrap_or_default()).call().await?;
-                print_scalar(uri)
+            Self::TokenUri { token, token_id, read } => {
+                let (nft, block) = read.contract_at(token, IERC721::new).await?;
+                print_scalar(nft.tokenURI(token_id).block(block).call().await?)
             }
-            Self::GetApproved { token, token_id, read: ReadOpts { block, rpc } } => {
-                let (_, nft) = contract_at(&rpc, token, IERC721::new).await?;
-                let approved =
-                    nft.getApproved(token_id).block(block.unwrap_or_default()).call().await?;
-                print_scalar(approved.to_string())
+            Self::GetApproved { token, token_id, read } => {
+                let (nft, block) = read.contract_at(token, IERC721::new).await?;
+                print_scalar(nft.getApproved(token_id).block(block).call().await?.to_string())
             }
-            Self::IsApprovedForAll { token, owner, operator, read: ReadOpts { block, rpc } } => {
-                let (provider, nft) = contract_at(&rpc, token, IERC721::new).await?;
-                let owner = owner.resolve(&provider).await?;
-                let operator = operator.resolve(&provider).await?;
-                let approved = nft
-                    .isApprovedForAll(owner, operator)
-                    .block(block.unwrap_or_default())
-                    .call()
-                    .await?;
-                print_scalar(approved)
+            Self::IsApprovedForAll { token, owner, operator, read } => {
+                let (nft, block) = read.contract_at(token, IERC721::new).await?;
+                let [owner, operator] =
+                    resolve_with_provider(nft.provider(), [owner, operator]).await?;
+                print_scalar(nft.isApprovedForAll(owner, operator).block(block).call().await?)
             }
             Self::TransferFrom { token, owner, to, token_id, send_tx, tx } => {
                 let [from, to] = resolve(&send_tx.eth.rpc, [owner, to]).await?;
