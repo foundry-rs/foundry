@@ -338,24 +338,14 @@ impl<'ast> State<'_, 'ast> {
                 self.nbsp();
             }
         } else {
-            let (mut i, n_args) = (0, block.len().saturating_sub(1));
+            let mut next_lo = block.iter().skip(1).map(|stmt| stmt.span.lo());
             self.print_block_inner(
                 block,
                 BlockFormat::NoBraces(Some(self.ind)),
                 |s, stmt| {
                     s.print_yul_stmt(stmt);
                     s.print_comments(stmt.span.hi(), CommentConfig::default());
-                    if i == n_args {
-                        s.print_trailing_comment(stmt.span.hi(), None);
-                    } else {
-                        let next_span = block[i + 1].span;
-                        s.print_trailing_comment(stmt.span.hi(), Some(next_span.lo()));
-                        if !s.is_bol_or_only_ind() && !s.inline_config.is_disabled(stmt.span) {
-                            s.cursor.advance_to(stmt.span.hi(), true);
-                            s.print_sep(Separator::Hardbreak);
-                        }
-                        i += 1;
-                    }
+                    s.print_trailing_comment(stmt.span.hi(), next_lo.next());
                 },
                 |b| b.span,
                 span.hi(),

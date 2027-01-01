@@ -3936,3 +3936,169 @@ fn nested_statements_are_idempotent_with_any_line_length() {
         assert_eof(&formatted);
     }
 }
+
+#[test]
+fn touching_code_stays_on_its_disabled_line() {
+    let source = r"contract C {
+    uint256[]a;uint256[2]b; // forgefmt: disable-line
+    uint256   c;
+
+    enum D{E,F} // forgefmt: disable-line
+
+    enum G{
+        H,I} // forgefmt: disable-line
+
+    struct J{uint256 k;
+        uint256 l;uint256 m; // forgefmt: disable-line
+        uint256   n;}
+
+    function f()public{a();
+        b();c(); // forgefmt: disable-line
+        if(a){b();
+        c();}else{d();e();} // forgefmt: disable-line
+        g(a,b,(// forgefmt: disable-line
+            c  ));
+    }function g()public{ // forgefmt: disable-line
+        a  ();
+    }
+}
+";
+    let expected = r"contract C {
+    uint256[]a;uint256[2]b; // forgefmt: disable-line
+    uint256 c;
+
+    enum D{E,F} // forgefmt: disable-line
+
+    enum G {
+        H,I} // forgefmt: disable-line
+
+    struct J {
+        uint256 k;
+        uint256 l;uint256 m; // forgefmt: disable-line
+        uint256 n;
+    }
+
+    function f() public {
+        a();
+        b();c(); // forgefmt: disable-line
+        if (a) {
+            b();
+        c();}else{d();e();} // forgefmt: disable-line
+        g(a,b,(// forgefmt: disable-line
+                c
+            )
+        );
+    }function g()public{ // forgefmt: disable-line
+        a();
+    }
+}
+";
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn touching_yul_statements_stay_on_their_disabled_line() {
+    let source = r"contract C {
+    function f() public {
+        assembly { a
+        () b // forgefmt: disable-line
+        ()   c() }
+        assembly{let
+        a:=b let // forgefmt: disable-line
+        c  := d if a{b()c()}}
+    }
+}
+";
+    let expected = r"contract C {
+    function f() public {
+        assembly {
+            a
+        () b // forgefmt: disable-line
+        ()
+            c()
+        }
+        assembly {
+            let
+        a:=b let // forgefmt: disable-line
+        c  := d
+            if a {
+                b()
+                c()
+            }
+        }
+    }
+}
+";
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn disabled_first_statements_are_indented() {
+    let source = r"contract C {
+    function f() public {
+        if (a) {
+            b();
+        } else  {
+        c(  ); // forgefmt: disable-line
+        }
+        do {
+        c(  ); // forgefmt: disable-line
+        } while (a);
+    }
+}
+";
+    let expected = r"contract C {
+    function f() public {
+        if (a) {
+            b();
+        } else {
+            c(  ); // forgefmt: disable-line
+        }
+        do {
+            c(  ); // forgefmt: disable-line
+        } while (a);
+    }
+}
+";
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn sorted_imports_may_end_the_file() {
+    let config = Arc::new(FormatterConfig { sort_imports: true, ..Default::default() });
+    for end in ["", "\n"] {
+        let source = format!("import \"b.sol\";\nimport \"a.sol\";{end}");
+        let formatted = format(&source, Path::new("test.sol"), config.clone());
+        assert_eq!(formatted, "import \"a.sol\";\nimport \"b.sol\";\n");
+    }
+}
+
+#[test]
+fn comments_behind_disabled_semicolons_keep_their_spaces() {
+    let source = r"contract C {
+    event A(
+        uint256   a
+    );  /* a */ // forgefmt: disable-line
+    error B(
+        uint256   b
+        // forgefmt: disable-next-line
+    ); /* b */ /* c */
+    mapping(address => uint256 /* d */
+        // forgefmt: disable-next-line
+        ) internal e; /* f */
+}
+";
+    let expected = r"contract C {
+    event A(uint256 a
+    );  /* a */ // forgefmt: disable-line
+    error B(
+        uint256 b
+        // forgefmt: disable-next-line
+    ); /* b */ /* c */
+    mapping(address => uint256 /* d */
+        // forgefmt: disable-next-line
+        ) internal e; /* f */
+}
+";
+    assert_formatted(source, expected);
+}

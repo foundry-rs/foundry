@@ -82,12 +82,12 @@ impl<'ast> State<'_, 'ast> {
 
     /// Prints a hardbreak if the item needs an isolated line break.
     fn separate_items(&mut self, next_item: &'ast ast::Item<'ast>, advance: bool) {
-        // The space before an item on the disabled line of the previous one has been copied.
+        // An item stays on the disabled line of the previous one.
         let next_lo = next_item.span.lo();
         let next_lo = self.peek_comment_before(next_lo).map_or(next_lo, |cmnt| cmnt.pos());
-        let is_copied = !self.starts_source_line(next_lo)
-            && self.copied.is_some_and(|copied| copied.hi() == next_lo);
-        if is_copied || !item_needs_iso(&next_item.kind) {
+        let is_on_same_line =
+            !self.starts_source_line(next_lo) && self.cursor.pos == next_lo && !self.cursor.enabled;
+        if is_on_same_line || !item_needs_iso(&next_item.kind) {
             return;
         }
         // A trailing directive can begin a doc group that continues before the next item.
@@ -201,7 +201,10 @@ impl<'ast> State<'_, 'ast> {
             ast::ItemKind::Event(event) => self.print_event(event, span),
         }
 
-        self.cursor.advance_to(span.hi(), true);
+        // The cursor is exact behind a disabled end of the item.
+        if self.cursor.pos < span.hi() {
+            self.cursor.advance_to(span.hi(), true);
+        }
         self.print_comments_before_semicolon(span.hi());
         self.print_trailing_comment(span.hi(), None);
         if !self.print_gap_on_disabled_line(span.hi()) && !self.is_bol_or_only_ind() {
@@ -3355,12 +3358,10 @@ impl<'ast> State<'_, 'ast> {
 
             // Added braces are not in the source, so the cursor must not pass them.
             let has_braces = matches!(stmt.kind, ast::StmtKind::Block(_));
-            if !has_braces {
-                self.word("{");
-            } else if self.cursor.pos < stmt.span.lo() {
-                self.print_word_at(stmt.span.lo(), "{");
+            if has_braces {
+                self.print_delimiter_at(lo, "{");
             } else {
-                self.print_word("{");
+                self.word("{");
             }
             self.print_block_inner(
                 stmts,

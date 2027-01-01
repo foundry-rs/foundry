@@ -847,8 +847,7 @@ enum   DisabledHead { // forgefmt: disable-line
     B,
     // forgefmt: disable-next-line
     C  ,
-    D,
-    E,   F, // forgefmt: disable-line
+    D,E,   F, // forgefmt: disable-line
     G   // forgefmt: disable-line
 }
 

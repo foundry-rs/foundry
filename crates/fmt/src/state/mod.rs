@@ -692,8 +692,12 @@ impl<'sess> State<'sess, '_> {
     /// Copies the whitespace before the code at `hi`, which follows the code that ends at `lo`, as
     /// far as it is disabled. For a disabled line, that starts with the line break before it.
     ///
-    /// Returns `false` if there is nothing to copy.
+    /// Returns `false` if the code needs a separator, as that whitespace is not disabled.
     fn print_disabled_gap(&mut self, lo: BytePos, hi: BytePos) -> bool {
+        if lo <= hi && lo.max(self.cursor.pos) >= hi && self.is_glued_on_disabled_line(hi) {
+            self.cursor.advance_to(hi, false);
+            return true;
+        }
         let Some(gap) = self.disabled_gap(lo, hi) else { return false };
         self.cursor.advance_to(gap.lo(), true);
         self.print_span_if_disabled(self.cursor.span(hi))
@@ -743,9 +747,15 @@ impl<'sess> State<'sess, '_> {
     /// Returns `true` if there is no space between the source at `pos` and the code before it on
     /// the same disabled line.
     fn is_glued_on_disabled_line(&self, pos: BytePos) -> bool {
-        let before = &self.file.src[..(pos.0 - self.file.start_pos.0) as usize];
+        // The cursor may already be past the end of the file.
+        let Some((before, after)) =
+            self.file.src.split_at_checked((pos.0 - self.file.start_pos.0) as usize)
+        else {
+            return false;
+        };
         before.ends_with(|c: char| !c.is_whitespace())
-            && self.inline_config.is_disabled(Span::new(pos - BytePos(1), pos))
+            && after.starts_with(|c: char| !c.is_whitespace())
+            && self.inline_config.is_disabled(Span::new(pos - BytePos(1), pos + BytePos(1)))
     }
 
     /// Returns `true` if the last verbatim copy ends with its source line and the next code is at
@@ -839,7 +849,7 @@ impl<'sess> State<'sess, '_> {
             return;
         }
         // The rest of a disabled line is copied from the cursor.
-        if matches!(w, "{" | "}")
+        if matches!(w, "{" | "}" | ";")
             && self.char_at(lf) != Some('\n')
             && self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi + BytePos(1)))
         {
@@ -873,7 +883,7 @@ impl<'sess> State<'sess, '_> {
             if self.handle_span(self.cursor.span(self.cursor.pos + len as u32), true) {
                 return;
             }
-        } else if src.starts_with("//") && self.is_glued_on_disabled_line(self.cursor.pos) {
+        } else if self.is_glued_on_disabled_line(self.cursor.pos) {
             return;
         }
 
@@ -918,6 +928,7 @@ impl<'sess> State<'sess, '_> {
         if self.cursor.pos > pos {
             self.word(delimiter);
         } else {
+            self.cursor.advance_to(pos, self.cursor.enabled);
             self.print_word(delimiter);
         }
     }
@@ -930,9 +941,7 @@ impl<'sess> State<'sess, '_> {
             return;
         }
         if self.cursor.pos < pos_hi {
-            if !self.print_disabled_spaces(pos) {
-                self.cursor.advance_to(pos, self.cursor.enabled);
-            }
+            self.print_disabled_spaces(pos);
             self.print_delimiter_at(pos, delimiter);
             return;
         }
