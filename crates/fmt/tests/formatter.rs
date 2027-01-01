@@ -4686,3 +4686,27 @@ fn disabled_lines_may_start_with_comments() {
 ";
     assert_formatted(source, expected);
 }
+
+#[test]
+fn enabled_lines_of_copied_code_lose_trailing_spaces() {
+    let expected = r"contract C {
+    address constant OWNER =
+            0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2; // forgefmt: disable-line
+
+    function f() public {
+        a = b
+            +   c; // forgefmt: disable-line
+        if (a
+            &&   b) { // forgefmt: disable-line
+            g();
+        }
+    }
+}
+";
+    let source = expected
+        .lines()
+        .map(|line| if line.contains("forgefmt") { line.to_string() } else { format!("{line} \t") })
+        .map(|line| line + "\n")
+        .collect::<String>();
+    assert_formatted(&source, expected);
+}

@@ -481,11 +481,10 @@ impl<'sess> State<'sess, '_> {
         let Some(snip) = self.snippet(span) else {
             panic!("failed to print {span:?}: invalid source span")
         };
-        let mut text = if matches!(self.config.style, IndentStyle::Tab) {
-            snippet_with_tabs(snip, self.config.tab_width)
-        } else {
-            snip.to_owned()
-        };
+        let mut text = self.trim_enabled_lines(snip, span.lo());
+        if matches!(self.config.style, IndentStyle::Tab) {
+            text = snippet_with_tabs(&text, self.config.tab_width);
+        }
         let continues_copy = self.copied.is_some_and(|copied| {
             (copied.lo()..=copied.hi()).contains(&span.lo())
                 // The `\r` of a CRLF line break is not copied with the line after it.
@@ -523,6 +522,23 @@ impl<'sess> State<'sess, '_> {
         let lf = self.skip_carriage_return(hi);
         let is_rest_disabled = self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
         self.cursor.advance_to(hi, !is_rest_disabled);
+    }
+
+    /// Removes the spaces at the ends of the enabled lines from the source that starts at `lo`.
+    fn trim_enabled_lines(&self, snip: &str, mut lo: BytePos) -> String {
+        let mut text = String::with_capacity(snip.len());
+        for line in snip.split_inclusive('\n') {
+            let content = line.trim_end_matches(['\r', '\n']);
+            let code = content.trim_end_matches([' ', '\t']);
+            let code_hi = lo + BytePos(code.len() as u32);
+            let trims = code.len() < content.len()
+                && content.len() < line.len()
+                && !self.inline_config.is_disabled(Span::new(code_hi, code_hi + BytePos(1)));
+            text.push_str(if trims { code } else { content });
+            text.push_str(&line[content.len()..]);
+            lo += BytePos(line.len() as u32);
+        }
+        text
     }
 
     /// Returns `true` if the span is disabled and has been printed as-is.
