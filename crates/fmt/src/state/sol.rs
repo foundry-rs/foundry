@@ -419,11 +419,16 @@ impl<'ast> State<'_, 'ast> {
             // update block depth
             self.block_depth += 1;
 
+            let body_lo = body[0].span.lo();
+            // A comment behind a disabled brace stays on that line.
+            if !self.cursor.enabled {
+                self.print_trailing_comment_no_break(self.cursor.pos, Some(body_lo));
+            }
             self.print_sep(Separator::Hardbreak);
-            if self.config.contract_new_lines {
+            // There is no other line break to add a blank line to if the source is copied.
+            if self.config.contract_new_lines && self.is_bol_after_hardbreak() {
                 self.hardbreak();
             }
-            let body_lo = body[0].span.lo();
             if self.peek_comment_before(body_lo).is_some() {
                 self.print_comments(body_lo, CommentConfig::skip_leading_ws(true));
             }
@@ -443,17 +448,18 @@ impl<'ast> State<'_, 'ast> {
             }
 
             let cmnt = self.print_comments(span.hi(), CommentConfig::skip_trailing_ws());
+            // A disabled brace stays on its line, below or behind the code before it.
+            let is_brace_disabled =
+                self.inline_config.is_disabled(span.with_lo(span.hi() - BytePos(1)));
+            let has_new_line = self.config.contract_new_lines && !is_brace_disabled;
             let mut glued = false;
             if self.last_token_is_break() {
-                if self.config.contract_new_lines && cmnt.is_some_and(|cmnt| !cmnt.is_blank()) {
-                    self.print_sep(Separator::Hardbreak);
-                }
                 self.s.offset(-self.ind);
             } else {
                 glued = self.glue_brace_to_trailing_comments(cmnt.is_some());
             }
             self.end();
-            if self.config.contract_new_lines && !glued {
+            if has_new_line && !glued {
                 self.hardbreak_if_nonempty();
             }
 

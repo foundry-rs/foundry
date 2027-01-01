@@ -4200,3 +4200,51 @@ contract D {
 ";
     assert_formatted_with(config, source, expected);
 }
+
+#[test]
+fn contract_new_lines_keep_disabled_braces() {
+    let config = FormatterConfig { contract_new_lines: true, ..Default::default() };
+    let source = r"contract A { // forgefmt: disable-line
+    uint256   a;
+    // last comment
+}
+
+contract B {
+    uint256   b;
+} // forgefmt: disable-line
+
+contract C {   uint256   c; // forgefmt: disable-line
+    uint256   d;
+    // forgefmt: disable-next-line
+    }
+
+contract D { // comment
+    uint256   e; // last comment
+}
+";
+    let expected = r"contract A { // forgefmt: disable-line
+
+    uint256 a;
+    // last comment
+
+}
+
+contract B {
+
+    uint256 b;
+} // forgefmt: disable-line
+
+contract C {   uint256   c; // forgefmt: disable-line
+    uint256 d;
+    // forgefmt: disable-next-line
+    }
+
+contract D {
+
+    // comment
+    uint256 e; // last comment
+
+}
+";
+    assert_formatted_with(config, source, expected);
+}
