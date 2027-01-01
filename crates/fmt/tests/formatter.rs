@@ -4412,3 +4412,18 @@ fn code_behind_disabled_braces_ignores_the_line_ending() {
 ";
     assert_formatted_with(config, source, expected);
 }
+
+#[test]
+fn block_comments_may_end_the_file() {
+    for (source, expected) in [
+        ("contract C {}\n/* a */", "contract C {}\n/* a */\n"),
+        ("contract C {} /* a */", "contract C {} /* a */\n"),
+        ("contract C {} /* a */ /* b */  ", "contract C {} /* a */ /* b */\n"),
+        ("contract C {}\n\n/*\na\n*/", "contract C {}\n\n/*\na\n*/\n"),
+        ("contract C {}\n\n/**\n * a\n */", "contract C {}\n\n/**\n * a\n */\n"),
+        ("/* a */", "/* a */\n"),
+    ] {
+        assert_formatted(source, expected);
+        assert_formatted(&format!("{source}\n"), expected);
+    }
+}
