@@ -520,8 +520,7 @@ impl<'sess> State<'sess, '_> {
         // line break.
         let hi = span.hi();
         let lf = self.skip_carriage_return(hi);
-        let is_rest_disabled = self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
-        self.cursor.advance_to(hi, !is_rest_disabled);
+        self.cursor.advance_to(hi, !self.is_disabled_at(lf));
     }
 
     /// Removes the spaces at the ends of the enabled lines from the source that starts at `lo`.
@@ -533,7 +532,7 @@ impl<'sess> State<'sess, '_> {
             let code_hi = lo + BytePos(code.len() as u32);
             let trims = code.len() < content.len()
                 && content.len() < line.len()
-                && !self.inline_config.is_disabled(Span::new(code_hi, code_hi + BytePos(1)));
+                && !self.is_disabled_at(code_hi);
             text.push_str(if trims { code } else { content });
             text.push_str(&line[content.len()..]);
             lo += BytePos(line.len() as u32);
@@ -788,6 +787,11 @@ impl<'sess> State<'sess, '_> {
             || self.print_disabled_spaces(pos)
     }
 
+    /// Returns `true` if the source character at `pos` is disabled.
+    fn is_disabled_at(&self, pos: BytePos) -> bool {
+        self.inline_config.is_disabled(Span::new(pos, pos + BytePos(1)))
+    }
+
     /// Returns `true` if there is no space between the source at `pos` and the code before it on
     /// the same disabled line.
     fn is_glued_on_disabled_line(&self, pos: BytePos) -> bool {
@@ -808,7 +812,7 @@ impl<'sess> State<'sess, '_> {
         let cursor = self.cursor.pos;
         self.copied.is_some_and(|copied| copied.hi() == cursor)
             && cursor < pos
-            && self.inline_config.is_disabled(Span::new(cursor - BytePos(1), cursor))
+            && self.is_disabled_at(cursor - BytePos(1))
             && self
                 .snippet(self.cursor.span(pos))
                 .is_some_and(|gap| gap.contains('\n') && gap.trim().is_empty())
@@ -874,14 +878,11 @@ impl<'sess> State<'sess, '_> {
         // Whether the token ends its line and the next line is disabled. A disabled line starts
         // after the `\n` of a CRLF line break, so the `\r` before it is not disabled.
         let lf = self.skip_carriage_return(hi);
-        let before_disabled_line = self.char_at(lf) == Some('\n')
-            && self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
+        let before_disabled_line = self.char_at(lf) == Some('\n') && self.is_disabled_at(lf);
         // An enabled token that ends its line before a disabled one leaves the cursor before it,
         // so that the line break is copied with the disabled line instead of being consumed by
         // the separator that follows.
-        if before_disabled_line
-            && !self.inline_config.is_disabled(token.with_lo(token.hi() - BytePos(1)))
-        {
+        if before_disabled_line && !self.is_disabled_at(token.hi() - BytePos(1)) {
             self.cursor.advance_to(lf, false);
             self.word(w.trim_end());
             return;

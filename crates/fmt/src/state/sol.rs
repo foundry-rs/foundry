@@ -456,8 +456,7 @@ impl<'ast> State<'_, 'ast> {
 
             let cmnt = self.print_comments(span.hi(), CommentConfig::skip_trailing_ws());
             // A disabled brace stays on its line, below or behind the code before it.
-            let is_brace_disabled =
-                self.inline_config.is_disabled(span.with_lo(span.hi() - BytePos(1)));
+            let is_brace_disabled = self.is_disabled_at(span.hi() - BytePos(1));
             let has_new_line = self.config.contract_new_lines && !is_brace_disabled;
             let mut glued = false;
             if self.last_token_is_break() {
@@ -2474,12 +2473,11 @@ impl<'ast> State<'_, 'ast> {
             ast::StmtKind::UncheckedBlock(block) => {
                 let brace_pos = self.find_opening_brace(span).unwrap();
                 self.print_word_at(span.lo(), "unchecked");
-                let brace = Span::new(brace_pos, brace_pos + BytePos(1));
                 if self.print_disabled_gap(self.cursor.pos, brace_pos) {
                     // The space before the brace has been copied.
                 } else if self.peek_comment_before(brace_pos).is_some_and(|cmnt| {
                     self.inline_config.is_partially_disabled(cmnt.span)
-                        || self.inline_config.is_disabled(brace)
+                        || self.is_disabled_at(brace_pos)
                 }) {
                     // The brace's line is copied from the brace, so its comments go before it.
                     if !self.print_span_if_disabled(self.cursor.span(brace_pos)) {
@@ -2829,8 +2827,7 @@ impl<'ast> State<'_, 'ast> {
             let is_disabled = self.inline_config.is_disabled(Span::new(else_lo, else_hi));
             // The comments behind an `else` are printed before it, unless a directive disables its
             // line or the one of the body.
-            let keeps_comments = is_disabled
-                || self.inline_config.is_disabled(els.span.with_hi(els.span.lo() + BytePos(1)));
+            let keeps_comments = is_disabled || self.is_disabled_at(els.span.lo());
             let cmnts_hi = if is_disabled {
                 else_lo
             } else if keeps_comments {
@@ -3025,8 +3022,8 @@ impl<'ast> State<'_, 'ast> {
                 }
                 self.end();
                 // The comments before the block belong to the list, unless they are copied.
-                let list_hi =
-                    if self.has_disabled_brace(block) { args.span.hi() } else { block.span.lo() };
+                let block_lo = block.span.lo();
+                let list_hi = if self.is_disabled_at(block_lo) { args.span.hi() } else { block_lo };
                 self.commasep(
                     args,
                     args.span.lo(),
@@ -3158,12 +3155,6 @@ impl<'ast> State<'_, 'ast> {
             })
     }
 
-    /// Checks if the opening brace of `block` is disabled, and so copied with the source before it.
-    fn has_disabled_brace(&self, block: &ast::Block<'_>) -> bool {
-        let lo = block.span.lo();
-        self.inline_config.is_disabled(Span::new(lo, lo + BytePos(1)))
-    }
-
     /// Copies the head of a `try` or `catch` clause with the comments before its block, if any part
     /// of it is disabled.
     fn print_clause_head_if_disabled(&mut self, head: Span, block: &ast::Block<'_>) -> bool {
@@ -3183,7 +3174,7 @@ impl<'ast> State<'_, 'ast> {
         if self.is_bol_or_only_ind() {
             return;
         }
-        if !self.has_disabled_brace(block) {
+        if !self.is_disabled_at(block.span.lo()) {
             self.nbsp();
         } else if self.peek_comment_before(block.span.lo()).is_none() {
             self.print_disabled_gap(head_hi, block.span.lo());
@@ -3245,13 +3236,12 @@ impl<'ast> State<'_, 'ast> {
 
         // The comments behind the parenthesis go inside it, unless a directive disables the line of
         // the body.
-        let list_hi = if self.peek_comment_between(close, pos_hi).is_none()
-            || self.inline_config.is_disabled(Span::new(pos_hi, pos_hi + BytePos(1)))
-        {
-            close + BytePos(1)
-        } else {
-            pos_hi
-        };
+        let list_hi =
+            if self.peek_comment_between(close, pos_hi).is_none() || self.is_disabled_at(pos_hi) {
+                close + BytePos(1)
+            } else {
+                pos_hi
+            };
         self.print_inside_parens(kw_pos, close + BytePos(1), |state| {
             state.commasep(
                 std::slice::from_ref(cond),
@@ -3354,8 +3344,8 @@ impl<'ast> State<'_, 'ast> {
         // and the code behind it on its disabled last line.
         let (lo, hi) = (stmt.span.lo(), stmt.span.hi());
         if !matches!(stmt.kind, ast::StmtKind::Block(_))
-            && (self.inline_config.is_disabled(Span::new(lo, lo + BytePos(1)))
-                || self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi))
+            && (self.is_disabled_at(lo)
+                || self.is_disabled_at(hi - BytePos(1))
                     && self.has_code_after_on_its_line(stmt.span))
             && self.print_span_if_partially_disabled(stmt.span)
         {

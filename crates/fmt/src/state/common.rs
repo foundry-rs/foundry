@@ -532,9 +532,7 @@ impl<'ast> State<'_, 'ast> {
                 .and_then(|next_span| {
                     self.find_uncommented_char(Span::new(value_hi, next_span.lo()), ',')
                 })
-                .filter(|&comma| {
-                    self.inline_config.is_disabled(Span::new(comma, comma + BytePos(1)))
-                });
+                .filter(|&comma| self.is_disabled_at(comma));
             if let Some(comma) = disabled_comma {
                 // The comma is copied, with the line break before it if it starts its line.
                 self.cursor.advance_to(value_hi, self.cursor.enabled);
@@ -736,9 +734,8 @@ impl<'ast> State<'_, 'ast> {
                 self.s.cbox(0);
             }
             BlockFormat::NoBraces(Some(offset)) => {
-                let enabled =
-                    !self.inline_config.is_disabled(Span::new(block_lo, block_lo + BytePos(1)))
-                        && !self.handle_span(self.cursor.span(block_lo), true);
+                let enabled = !self.is_disabled_at(block_lo)
+                    && !self.handle_span(self.cursor.span(block_lo), true);
                 if enabled || self.cursor.enabled {
                     self.skip_blank_lines(block_lo);
                 }
@@ -747,13 +744,10 @@ impl<'ast> State<'_, 'ast> {
                     .and_then(|c| (c.span.hi() <= block_lo).then_some((c.span, c.style)))
                 {
                     Some((span, style)) => {
-                        // The comment may also end on a later line, which is not disabled.
-                        let starts_disabled = |c: Span| {
-                            self.inline_config.is_disabled(c.with_hi(c.lo() + BytePos(1)))
-                        };
                         if enabled {
-                            // Inline config is not disabled and span not handled
-                            if !starts_disabled(span) || style.is_isolated() {
+                            // Inline config is not disabled and span not handled. The comment may
+                            // also end on a later line, which is not disabled.
+                            if !self.is_disabled_at(span.lo()) || style.is_isolated() {
                                 self.cursor.advance_to(span.lo(), true);
                                 self.break_offset(SIZE_INFINITY as usize, offset);
                             }
@@ -768,7 +762,7 @@ impl<'ast> State<'_, 'ast> {
                         } else if style.is_isolated()
                             || (style.is_mixed()
                                 && (!self.has_comment_before_with(block_lo, |c| {
-                                    starts_disabled(c.span)
+                                    self.is_disabled_at(c.pos())
                                 }) || (self.cursor.enabled
                                     && !self.same_source_line(span.lo(), self.cursor.pos))))
                         {
@@ -785,9 +779,9 @@ impl<'ast> State<'_, 'ast> {
                             // A block whose end is copied has no other break that ends this line.
                             // Behind a disabled brace, the rest of its line says nothing about the
                             // space for the first statement.
-                            let is_brace_disabled = [self.cursor.pos, pos_hi].iter().any(|&hi| {
-                                self.inline_config.is_disabled(Span::new(hi - BytePos(1), hi))
-                            });
+                            let is_brace_disabled = [self.cursor.pos, pos_hi]
+                                .iter()
+                                .any(|&hi| self.is_disabled_at(hi - BytePos(1)));
                             if is_brace_disabled {
                                 self.hardbreak();
                             } else {
@@ -832,10 +826,7 @@ impl<'ast> State<'_, 'ast> {
                                 .is_some_and(|c| c.style.is_mixed());
                     // The rest of a disabled line stays beside the brace.
                     let is_line_disabled = self.peek_comment().is_some_and(|cmnt| {
-                        !self.starts_source_line(cmnt.pos())
-                            && self
-                                .inline_config
-                                .is_disabled(cmnt.span.with_hi(cmnt.pos() + BytePos(1)))
+                        !self.starts_source_line(cmnt.pos()) && self.is_disabled_at(cmnt.pos())
                     });
                     // A doc comment printed as `///` starts its own line, so that it is not
                     // glued to the brace.
