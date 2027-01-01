@@ -325,6 +325,7 @@ impl SymbolicExecutor {
         let callvalue = SymExpr::zero(&mut self.cx);
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
+        state.frame.code_address = code_address;
         state.constraints.extend(constraints);
         Ok(SequenceCall {
             code,

@@ -4479,6 +4479,1187 @@ Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The code uses the folded slot of `limits[7][9]` so often that solc keeps it in the data of the
+// code and copies it from there.
+#[forgetest_init]
+fn symbolic_folded_slot_in_code_data_aliases_symbolic_write(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicFoldedSlotInData.t.sol",
+        r#"
+contract Limits {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) limits;
+
+    function init(uint256 id, uint256 limit) external {
+        limits[7][9][id] = limit;
+    }
+
+    function raise(uint256 id) external {
+        limits[7][9][id] += 1;
+    }
+
+    function lower(uint256 id) external {
+        limits[7][9][id] -= 1;
+    }
+
+    function clear(uint256 id) external {
+        delete limits[7][9][id];
+    }
+
+    function get(uint256 id) external view returns (uint256) {
+        return limits[7][9][id];
+    }
+
+    function set(uint256 chain, uint256 token, uint256 id, uint256 limit) external {
+        limits[chain][token][id] = limit;
+    }
+}
+
+contract SymbolicFoldedSlotInData {
+    Limits limits = new Limits();
+
+    function checkAlias(uint256 chain, uint256 token, uint256 id, uint256 limit) public {
+        limits.init(id, 1);
+        limits.set(chain, token, id, limit);
+        assert(limits.get(id) == 1);
+    }
+
+    function checkOtherKeys(uint256 chain, uint256 token, uint256 id, uint256 limit) public {
+        require(chain != 7 || token != 9);
+        limits.init(id, 1);
+        limits.set(chain, token, id, limit);
+        assert(limits.get(id) == 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFoldedSlotInData"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 2 tests for test/SymbolicFoldedSlotInData.t.sol:SymbolicFoldedSlotInData
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7, 9, 0, 0]] checkAlias(uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkOtherKeys(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
+// The optimizer also folds the slots of entries whose constant key is no literal of the sources: a
+// value of an enum, the interface id of a contract, the selector of an error, and a literal whose
+// slot the constructor pushes as its complement, as it starts with ones. The code that uses such a
+// slot may have data behind it, so that no artifact matches it. As each function goes on to another
+// entry, no code holds the first key.
+#[forgetest]
+fn symbolic_folded_keys_of_types_alias_symbolic_writes(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicTypeKeys.t.sol",
+        r#"
+interface Vm {
+    function etch(address target, bytes calldata code) external;
+}
+
+interface IFlashReceiver {
+    function onFlash(address token, uint256 amount) external returns (bytes32);
+    function maxFlash(address token) external view returns (uint256);
+}
+
+interface ISwapReceiver {
+    function onSwap(address token, uint256 amount) external returns (bytes32);
+}
+
+interface IVault is IFlashReceiver, ISwapReceiver {
+    function deposit(uint256 amount) external;
+}
+
+contract Registry {
+    error Paused(address by);
+
+    enum Month {
+        January,
+        February,
+        March,
+        April,
+        May,
+        June,
+        July,
+        August,
+        September,
+        October,
+        November,
+        December
+    }
+
+    mapping(uint256 => mapping(uint256 => uint256)) public rates;
+    mapping(Month => uint256) fees;
+    mapping(bytes4 => bool) supported;
+    mapping(bytes4 => bool) ignored;
+
+    constructor() {
+        rates[7][8389] = 5;
+        fees[Month.January] = 1;
+    }
+
+    function setFee(Month month, uint256 fee) external {
+        fees[month] = fee;
+    }
+
+    function lastFees() external view returns (uint256 november, uint256 december) {
+        return (fees[Month.November], fees[Month.December]);
+    }
+
+    function support(bytes4 id) external {
+        supported[id] = true;
+    }
+
+    function receivers() external view returns (bool flash, bool swap) {
+        return (
+            supported[type(IFlashReceiver).interfaceId], supported[type(ISwapReceiver).interfaceId]
+        );
+    }
+
+    function isVault() external view returns (bool vault, bool swap) {
+        return (supported[type(IVault).interfaceId], supported[type(ISwapReceiver).interfaceId]);
+    }
+
+    function ignore(bytes4 error) external {
+        ignored[error] = true;
+    }
+
+    function ignores() external view returns (bool paused, bool other) {
+        return (ignored[Paused.selector], ignored[this.ignores.selector]);
+    }
+}
+
+contract SymbolicTypeKeys {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function checkEnum(Registry.Month month, uint256 fee) public {
+        Registry registry = new Registry();
+        registry.setFee(month, fee);
+        (uint256 november,) = registry.lastFees();
+        assert(november == 0);
+    }
+
+    function checkOtherEnum(Registry.Month month, uint256 fee) public {
+        require(month != Registry.Month.November);
+        Registry registry = new Registry();
+        registry.setFee(month, fee);
+        (uint256 november,) = registry.lastFees();
+        assert(november == 0);
+    }
+
+    function checkInterface(bytes4 id) public {
+        Registry registry = new Registry();
+        registry.support(id);
+        (bool flash,) = registry.receivers();
+        assert(!flash);
+    }
+
+    function checkOtherInterface(bytes4 id) public {
+        require(id != type(IFlashReceiver).interfaceId);
+        Registry registry = new Registry();
+        registry.support(id);
+        (bool flash,) = registry.receivers();
+        assert(!flash);
+    }
+
+    function checkOtherThanVault(bytes4 id) public {
+        require(id != type(IVault).interfaceId);
+        Registry registry = new Registry();
+        registry.support(id);
+        (bool vault,) = registry.isVault();
+        assert(!vault);
+    }
+
+    function checkOtherError(bytes4 error) public {
+        require(error != Registry.Paused.selector);
+        Registry registry = new Registry();
+        registry.ignore(error);
+        (bool paused,) = registry.ignores();
+        assert(!paused);
+    }
+
+    function checkConstructor(uint256 from, uint256 to) public {
+        assert(new Registry().rates(from, to) == 0);
+    }
+
+    function checkCodeWithData(Registry.Month month, uint256 fee) public {
+        Registry registry = Registry(address(0x1234567));
+        vm.etch(address(registry), abi.encodePacked(address(new Registry()).code, "v2"));
+        registry.setFee(month, fee);
+        (uint256 november,) = registry.lastFees();
+        assert(november == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicTypeKeys"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 8 tests for test/SymbolicTypeKeys.t.sol:SymbolicTypeKeys
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[10, 1]] checkCodeWithData(uint8,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7, 8389]] checkConstructor(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[10, 1]] checkEnum(uint8,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0xeb3c6901]] checkInterface(bytes4) ([METRICS])
+[PASS] checkOtherEnum(uint8,uint256) ([METRICS])
+[PASS] checkOtherError(bytes4) ([METRICS])
+[PASS] checkOtherInterface(bytes4) ([METRICS])
+[PASS] checkOtherThanVault(bytes4) ([METRICS])
+Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+}
+
+// `setUp` writes entries of mappings behind constant keys, of which the code only holds the folded
+// slot. Also with zeros for unwritten storage, a symbolic key may name such a mapping, and the run
+// does not claim the contrary where no search finds the constant keys.
+#[forgetest_init]
+fn symbolic_zero_init_keeps_entries_of_folded_mappings(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicFoldedSetupEntries.t.sol",
+        r#"
+interface IReceiver {
+    function onFlash(address token, uint256 amount) external returns (bytes32);
+    function onSwap(address token, uint256 amount) external returns (bytes32);
+}
+
+contract Limits {
+    mapping(bytes4 => mapping(uint256 => uint256)) public limits;
+
+    function set(uint256 kind, uint256 limit) external {
+        limits[IReceiver.onFlash.selector][kind] = limit;
+    }
+}
+
+contract Hooks {
+    mapping(bytes4 => mapping(bytes4 => mapping(uint256 => uint256))) public hooks;
+
+    function set(uint256 kind, uint256 hook) external {
+        hooks[IReceiver.onFlash.selector][IReceiver.onSwap.selector][kind] = hook;
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicFoldedSetupEntries {
+    Limits limits;
+    Hooks hooks;
+
+    function setUp() public {
+        limits = new Limits();
+        limits.set(4, 1);
+        hooks = new Hooks();
+        hooks.set(4, 1);
+    }
+
+    function checkLimit(bytes4 selector) public view {
+        assert(limits.limits(selector, 4) == 0);
+    }
+
+    function checkOtherKind(bytes4 selector, uint256 kind) public view {
+        require(kind != 4);
+        assert(limits.limits(selector, kind) == 0);
+    }
+
+    function checkOtherSelector(bytes4 selector, uint256 kind) public view {
+        require(selector != IReceiver.onFlash.selector);
+        assert(limits.limits(selector, kind) == 0);
+    }
+
+    // No search finds two selectors as keys.
+    function checkHook(bytes4 first, bytes4 second) public view {
+        assert(hooks.hooks(first, second, 4) == 0);
+    }
+
+    function checkOtherHook(bytes4 first, bytes4 second, uint256 kind) public view {
+        require(kind != 4);
+        assert(hooks.hooks(first, second, kind) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFoldedSetupEntries")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicFoldedSetupEntries.t.sol:SymbolicFoldedSetupEntries
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkHook(bytes4,bytes4) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x307d3b11]] checkLimit(bytes4) ([METRICS])
+[PASS] checkOtherHook(bytes4,bytes4,uint256) ([METRICS])
+[PASS] checkOtherKind(bytes4,uint256) ([METRICS])
+[PASS] checkOtherSelector(bytes4,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The optimizer also folds the entries of mappings that no storage layout of a deployed contract
+// declares: those of diamond storage, those of a contract that the test creates, and those that
+// assembly keeps in transient storage. A symbolic key that goes through such a mapping reaches the
+// folded entry of a constant key all the same.
+#[forgetest_init]
+fn symbolic_folded_entry_without_layout_aliases_symbolic_write(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicFoldedEntryWithoutLayout.t.sol",
+        r#"
+library LimitStorage {
+    struct Layout {
+        mapping(uint256 => uint256) limits;
+        mapping(uint256 => mapping(uint256 => uint256)) nested;
+    }
+
+    function layout() internal pure returns (Layout storage $) {
+        bytes32 slot = keccak256("example.storage.limits");
+        assembly {
+            $.slot := slot
+        }
+    }
+}
+
+contract Diamond {
+    function setLimit(uint256 id, uint256 value) external {
+        LimitStorage.layout().limits[id] = value;
+    }
+
+    function defaultLimit() external view returns (uint256) {
+        return LimitStorage.layout().limits[7];
+    }
+
+    function setNested(uint256 outer, uint256 inner, uint256 value) external {
+        LimitStorage.layout().nested[outer][inner] = value;
+    }
+
+    function defaultNested() external view returns (uint256) {
+        return LimitStorage.layout().nested[7][9];
+    }
+
+    function innerNested(uint256 inner) external view returns (uint256) {
+        return LimitStorage.layout().nested[7][inner];
+    }
+
+    function senderNested() external view returns (uint256) {
+        return LimitStorage.layout().nested[7][uint160(msg.sender)];
+    }
+}
+
+contract Token {
+    address constant COLLECTOR = address(0xC011EC7);
+    mapping(address => uint256) balanceOf;
+    mapping(address => mapping(address => uint256)) allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] = amount;
+    }
+
+    function collected() external view returns (uint256) {
+        return balanceOf[COLLECTOR];
+    }
+
+    function approve(address owner, address spender, uint256 amount) external {
+        allowance[owner][spender] = amount;
+    }
+
+    function collectorAllowance() external view returns (uint256) {
+        return allowance[COLLECTOR][address(0x5BE)];
+    }
+}
+
+contract Transient {
+    function setThenRead(uint256 key, uint256 value) external returns (uint256 result) {
+        assembly {
+            mstore(0x00, key)
+            mstore(0x20, 3)
+            tstore(keccak256(0x00, 0x40), value)
+            mstore(0x00, 7)
+            mstore(0x20, 3)
+            result := tload(keccak256(0x00, 0x40))
+        }
+    }
+}
+
+contract SymbolicFoldedEntryWithoutLayout {
+    Diamond diamond = new Diamond();
+    Transient store = new Transient();
+
+    function checkDiamondEntry(uint256 id, uint256 value) public {
+        diamond.setLimit(id, value);
+        assert(diamond.defaultLimit() == 0);
+    }
+
+    function checkDiamondOtherEntry(uint256 id, uint256 value) public {
+        require(id != 7);
+        diamond.setLimit(id, value);
+        assert(diamond.defaultLimit() == 0);
+    }
+
+    function checkDiamondNestedEntry(uint256 outer, uint256 inner, uint256 value) public {
+        diamond.setNested(outer, inner, value);
+        assert(diamond.defaultNested() == 0);
+    }
+
+    function checkDiamondNestedRoot(uint256 outer, uint256 inner, uint256 value) public {
+        diamond.setNested(outer, inner, value);
+        assert(diamond.innerNested(inner) == 0);
+    }
+
+    function checkDiamondNestedRootAtSender(uint256 outer, uint256 value) public {
+        diamond.setNested(outer, uint160(address(this)), value);
+        assert(diamond.senderNested() == 0);
+    }
+
+    function checkCreatedEntry(address to, uint256 amount) public {
+        Token token = new Token();
+        token.mint(to, amount);
+        assert(token.collected() == 0);
+    }
+
+    function checkCreatedNestedEntry(address owner, address spender, uint256 amount) public {
+        Token token = new Token();
+        token.approve(owner, spender, amount);
+        assert(token.collectorAllowance() == 0);
+    }
+
+    function checkTransientEntry(uint256 key, uint256 value) public {
+        assert(store.setThenRead(key, value) == 0);
+    }
+
+    function checkTransientOtherEntry(uint256 key, uint256 value) public {
+        require(key != 7);
+        assert(store.setThenRead(key, value) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFoldedEntryWithoutLayout")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicFoldedEntryWithoutLayout.t.sol:SymbolicFoldedEntryWithoutLayout
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000C011ec7, 1]] checkCreatedEntry(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000C011ec7, 0x00000000000000000000000000000000000005BE, 1]] checkCreatedNestedEntry(address,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7, 1]] checkDiamondEntry(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7, 9, 1]] checkDiamondNestedEntry(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7, 0, 1]] checkDiamondNestedRoot(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7, 1]] checkDiamondNestedRootAtSender(uint256,uint256) ([METRICS])
+[PASS] checkDiamondOtherEntry(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7, 1]] checkTransientEntry(uint256,uint256) ([METRICS])
+[PASS] checkTransientOtherEntry(uint256,uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The code of a folded slot need not push the key of its entry: it builds a selector or an array
+// element from pieces, and a slot that `cast index` printed stands alone. The key then comes from
+// the scratch space, the storage layout, the accessed slots, or the literals of the sources.
+#[forgetest_init]
+fn symbolic_folded_slots_alias_symbolic_writes(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicFoldedSlots.t.sol",
+        r#"
+interface Vm {
+    function load(address target, bytes32 slot) external view returns (bytes32);
+}
+
+address constant TREASURY = address(0xBEEF);
+address constant SPENDER = address(0xCAFE);
+
+contract Market {
+    mapping(address => uint256)[2] shares;
+    mapping(bytes4 => uint256) limits;
+
+    function mint(uint256 outcome, address user, uint256 amount) external {
+        shares[outcome][user] = amount;
+    }
+
+    function treasuryShares() external view returns (uint256) {
+        return shares[1][TREASURY];
+    }
+
+    function setLimit(bytes4 selector, uint256 limit) external {
+        limits[selector] = limit;
+    }
+
+    function mintLimit() external view returns (uint256) {
+        return limits[this.mint.selector];
+    }
+}
+
+contract Book {
+    uint256[][2] orders;
+
+    function place(uint256 side, uint256 amount) external {
+        orders[side].push(amount);
+    }
+
+    // The first word of `orders[1]` is at `keccak256(uint256(1))`.
+    function firstAsk() external view returns (uint256 amount) {
+        if (orders[1].length == 0) return 0;
+        assembly {
+            amount := sload(0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6)
+        }
+    }
+}
+
+contract Token {
+    uint256 supply;
+    mapping(address => mapping(address => uint256)) allowance;
+
+    function approve(address owner, address spender, uint256 amount) external {
+        allowance[owner][spender] = amount;
+    }
+}
+
+contract SymbolicFoldedSlots {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    // The slot of `allowance[TREASURY][SPENDER]`.
+    bytes32 constant ALLOWANCE = 0x1977078c0583085679b11112ff54a93eedb42611988e1a56b6513ecd6ab50417;
+    Market market = new Market();
+
+    function checkTreasuryShares(uint256 outcome, address user, uint256 amount) public {
+        market.mint(outcome, user, amount);
+        assert(market.treasuryShares() == 0);
+    }
+
+    function checkOtherShares(uint256 outcome, address user, uint256 amount) public {
+        require(outcome != 1 || user != TREASURY);
+        market.mint(outcome, user, amount);
+        assert(market.treasuryShares() == 0);
+    }
+
+    function checkMintLimit(bytes4 selector, uint256 limit) public {
+        market.setLimit(selector, limit);
+        assert(market.mintLimit() == 0);
+    }
+
+    function checkFirstAsk(uint256 side, uint256 amount) public {
+        Book book = new Book();
+        book.place(side, amount);
+        assert(book.firstAsk() == 0);
+    }
+
+    function checkLoadedAllowance(address owner, address spender, uint256 amount) public {
+        Token token = new Token();
+        token.approve(owner, spender, amount);
+        assert(vm.load(address(token), ALLOWANCE) == 0);
+    }
+
+    function checkOtherLoadedAllowance(address owner, address spender, uint256 amount) public {
+        require(owner != TREASURY || spender != SPENDER);
+        Token token = new Token();
+        token.approve(owner, spender, amount);
+        assert(vm.load(address(token), ALLOWANCE) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFoldedSlots"))).failure().stdout_eq(str![
+        [r#"
+...
+Ran 6 tests for test/SymbolicFoldedSlots.t.sol:SymbolicFoldedSlots
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1, 1]] checkFirstAsk(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 0x000000000000000000000000000000000000cafE, 1]] checkLoadedAllowance(address,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x836a1040, 1]] checkMintLimit(bytes4,uint256) ([METRICS])
+[PASS] checkOtherLoadedAllowance(address,address,uint256) ([METRICS])
+[PASS] checkOtherShares(uint256,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1, 0x000000000000000000000000000000000000bEEF, 1]] checkTreasuryShares(uint256,address,uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]
+    ]);
+}
+
+// A dependency names the key of `vaultAllowance`, which the search only tries for a folded slot
+// that nothing else explains. No source gives that of `reserveAllowance`, so a write through a
+// symbolic key may reach its slot, also where a condition selects it. The slots that a source
+// spells, as a label or as a literal, are no entries of a mapping.
+#[forgetest_init]
+fn symbolic_folded_slot_with_unknown_key_is_incomplete(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_lib(
+        "book/Book.sol",
+        r#"
+library Accounts {
+    address internal constant VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
+    address internal constant RESERVE = address(uint160(uint256(keccak256("book.reserve"))));
+}
+
+library Slots {
+    bytes32 internal constant PAUSED = keccak256("book.storage.paused");
+    bytes32 internal constant FEE = 0x5a5a35acfbc15ff81a39ae7d344fd709f28e8600b4aa8c65c6b64bfe7fe36b07;
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicFoldedUnknownKey.t.sol",
+        r#"
+import {Accounts, Slots} from "../lib/book/Book.sol";
+
+contract Token {
+    mapping(address => mapping(address => uint256)) allowance;
+
+    function approve(address owner, address spender, uint256 amount) external {
+        allowance[owner][spender] = amount;
+    }
+
+    function vaultAllowance(address spender) external view returns (uint256) {
+        return allowance[Accounts.VAULT][spender];
+    }
+
+    function reserveAllowance(address spender) external view returns (uint256) {
+        return allowance[Accounts.RESERVE][spender];
+    }
+
+    function settings() external view returns (uint256 paused, uint256 fee) {
+        bytes32 pausedSlot = Slots.PAUSED;
+        bytes32 feeSlot = Slots.FEE;
+        assembly {
+            paused := sload(pausedSlot)
+            fee := sload(feeSlot)
+        }
+    }
+}
+
+contract SymbolicFoldedUnknownKey {
+    Token token = new Token();
+
+    function checkVaultAllowance(address owner, address spender, uint256 amount) public {
+        token.approve(owner, spender, amount);
+        assert(token.vaultAllowance(spender) == 0);
+    }
+
+    function checkCreatedVaultAllowance(address owner, address spender, uint256 amount) public {
+        Token created = new Token();
+        created.approve(owner, spender, amount);
+        assert(created.vaultAllowance(spender) == 0);
+    }
+
+    function checkReserveAllowance(address owner, address spender, uint256 amount) public {
+        Token created = new Token();
+        created.approve(owner, spender, amount);
+        assert(created.reserveAllowance(spender) == 0);
+    }
+
+    function checkSettings(address owner, address spender, uint256 amount) public {
+        token.approve(owner, spender, amount);
+        (uint256 paused, uint256 fee) = token.settings();
+        assert(paused == 0 && fee == 0);
+    }
+}
+
+contract Pool {
+    struct Position {
+        uint256 assets;
+        uint256 debt;
+    }
+
+    mapping(address => Position) positions;
+    mapping(address => mapping(address => uint256)) shares;
+
+    function set(address owner, uint256 debt) external {
+        positions[owner].debt = debt;
+    }
+
+    function setShares(address owner, address token, uint256 amount) external {
+        shares[owner][token] = amount;
+    }
+
+    function debtOf(bool isReserve, address owner) external view returns (uint256) {
+        Position storage reserve = positions[Accounts.RESERVE];
+        Position storage position = positions[owner];
+        Position storage selected = isReserve ? reserve : position;
+        return selected.debt;
+    }
+
+    function debtOfOther(bool isOther, address owner) external view returns (uint256) {
+        Position storage reserve = positions[Accounts.RESERVE];
+        Position storage position = positions[owner];
+        Position storage selected = isOther ? position : reserve;
+        return selected.debt;
+    }
+
+    function sharesOf(bool isReserve, address owner, address token) external view returns (uint256) {
+        mapping(address => uint256) storage reserve = shares[Accounts.RESERVE];
+        mapping(address => uint256) storage position = shares[owner];
+        mapping(address => uint256) storage selected = isReserve ? reserve : position;
+        return selected[token];
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicSelectedFoldedKey {
+    Pool pool = new Pool();
+
+    function checkDebt(address owner, address other, bool isReserve) public {
+        require(owner != other);
+        pool.set(owner, 5);
+        assert(pool.debtOf(isReserve, other) != 5);
+    }
+
+    function checkDebtOfOther(address owner, address other, bool isOther) public {
+        require(owner != other);
+        pool.set(owner, 5);
+        assert(pool.debtOfOther(isOther, other) != 5);
+    }
+
+    function checkShares(address owner, address other, address token, bool isReserve) public {
+        require(owner != other);
+        pool.setShares(owner, token, 5);
+        assert(pool.sharesOf(isReserve, other, token) != 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFoldedUnknownKey"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 4 tests for test/SymbolicFoldedUnknownKey.t.sol:SymbolicFoldedUnknownKey
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0xBA12222222228d8Ba445958a75a0704d566BF2C8, [..]]] checkCreatedVaultAllowance(address,address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot with an unknown key] checkReserveAllowance(address,address,uint256) ([METRICS])
+[PASS] checkSettings(address,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0xBA12222222228d8Ba445958a75a0704d566BF2C8, [..]]] checkVaultAllowance(address,address,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+
+    cmd.forge_fuse();
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSelectedFoldedKey"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 3 tests for test/SymbolicFoldedUnknownKey.t.sol:SymbolicSelectedFoldedKey
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot with an unknown key] checkDebt(address,address,bool) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot with an unknown key] checkDebtOfOther(address,address,bool) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot with an unknown key] checkShares(address,address,address,bool) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
+// No symbolic key of these checks names the constant slot next to it, although no source spells
+// that slot in hexadecimal: an entry whose key a dependency names, the folded root of the holders
+// of a role, a slot whose label the contract hashes, a label that is the slot, a slot that the
+// code computes from two hashes, a slot that is a decimal number, a variable at a custom base, and
+// a member of an entry to which the code keeps a pointer. Nor does a key in another storage name
+// an entry whose key no search finds.
+#[forgetest_init]
+fn symbolic_keys_do_not_name_explained_constant_slots(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_lib(
+        "book/Book.sol",
+        r#"
+library Tokens {
+    address internal constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+}
+
+library Kinds {
+    uint256 internal constant FEE = (4711 << 20) + 321;
+    uint256 internal constant TAX = (4711 << 20) + 322;
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicExplainedSlots.t.sol",
+        r#"
+import {Kinds, Tokens} from "../lib/book/Book.sol";
+
+contract Reserves {
+    mapping(address => uint256) reserves;
+    mapping(address => uint256) public balances;
+
+    function sync(uint256 amount) external {
+        reserves[Tokens.WETH] = amount;
+    }
+
+    function reserve() external view returns (uint256) {
+        return reserves[Tokens.WETH];
+    }
+
+    function credit(address user, uint256 amount) external {
+        balances[user] = amount;
+    }
+}
+
+library AccessStorage {
+    bytes32 constant MINTER = keccak256("MINTER");
+
+    struct Layout {
+        mapping(bytes32 => mapping(address => bool)) roles;
+        mapping(address => uint256) balances;
+    }
+
+    function layout() internal pure returns (Layout storage $) {
+        bytes32 slot = keccak256("example.storage.access");
+        assembly {
+            $.slot := slot
+        }
+    }
+}
+
+contract Diamond {
+    constructor() {
+        AccessStorage.layout().roles[AccessStorage.MINTER][msg.sender] = true;
+    }
+
+    function mint(address to, uint256 amount) external {
+        require(AccessStorage.layout().roles[AccessStorage.MINTER][msg.sender]);
+        AccessStorage.layout().balances[to] = amount;
+    }
+
+    function balanceOf(address user) external view returns (uint256) {
+        return AccessStorage.layout().balances[user];
+    }
+}
+
+contract NamedProxy {
+    mapping(address => uint256) balances;
+    string name = "vault";
+
+    function ownerSlot() internal view returns (bytes32) {
+        return bytes32(uint256(keccak256(abi.encodePacked("proxy.", name))) - 1);
+    }
+
+    function setOwner(uint256 owner) external {
+        bytes32 slot = ownerSlot();
+        assembly {
+            sstore(slot, owner)
+        }
+    }
+
+    function getOwner() external view returns (uint256 owner) {
+        bytes32 slot = ownerSlot();
+        assembly {
+            owner := sload(slot)
+        }
+    }
+
+    function credit(address user, uint256 amount) external {
+        balances[user] = amount;
+    }
+}
+
+contract LabelSlot {
+    bytes32 constant FEE = "vault.settings.fee";
+
+    mapping(address => uint256) balances;
+
+    function setFee(uint256 fee) external {
+        bytes32 slot = FEE;
+        assembly {
+            sstore(slot, fee)
+        }
+    }
+
+    function getFee() external view returns (uint256 fee) {
+        bytes32 slot = FEE;
+        assembly {
+            fee := sload(slot)
+        }
+    }
+
+    function credit(address user, uint256 amount) external {
+        balances[user] = amount;
+    }
+}
+
+contract Records {
+    bytes32 constant RECORDS = keccak256("records");
+
+    mapping(address => uint256) balances;
+
+    function slotOf(bytes32 table) internal pure returns (bytes32) {
+        return RECORDS ^ keccak256(abi.encodePacked(table));
+    }
+
+    function setRecord(bytes32 table, uint256 record) external {
+        bytes32 slot = slotOf(table);
+        assembly {
+            sstore(slot, record)
+        }
+    }
+
+    function getRecord(bytes32 table) external view returns (uint256 record) {
+        bytes32 slot = slotOf(table);
+        assembly {
+            record := sload(slot)
+        }
+    }
+
+    function credit(address user, uint256 amount) external {
+        balances[user] = amount;
+    }
+}
+
+contract DecimalSlot {
+    uint256 constant CAP = 97302481566420197813559764028145937720618853940271665518204937716025839140711;
+
+    mapping(address => uint256) balances;
+
+    function setCap(uint256 cap) external {
+        assembly {
+            sstore(CAP, cap)
+        }
+    }
+
+    function getCap() external view returns (uint256 cap) {
+        assembly {
+            cap := sload(CAP)
+        }
+    }
+
+    function credit(address user, uint256 amount) external {
+        balances[user] = amount;
+    }
+}
+
+contract CustomBase layout at 2 ** 200 {
+    uint256 public total;
+    mapping(address => uint256) balances;
+
+    function credit(address user, uint256 amount) external {
+        balances[user] = amount;
+        total = amount;
+    }
+}
+
+contract Volumes {
+    struct Volume {
+        uint256 day;
+        uint256 total;
+    }
+
+    mapping(uint256 => mapping(uint256 => Volume)) volumes;
+    mapping(address => uint256) balances;
+
+    function send(address user, uint256 amount, bool native) external {
+        Volume storage volume = native ? volumes[1][7] : volumes[1][9];
+        balances[user] = amount;
+        volume.total = amount;
+    }
+
+    function balanceOf(address user) external view returns (uint256) {
+        return balances[user];
+    }
+}
+
+contract Hooks {
+    mapping(uint256 => uint256) hooks;
+
+    function setHooks(uint256 fee, uint256 tax) external {
+        hooks[Kinds.FEE] = fee;
+        hooks[Kinds.TAX] = tax;
+    }
+
+    function getHooks() external view returns (uint256 fee, uint256 tax) {
+        return (hooks[Kinds.FEE], hooks[Kinds.TAX]);
+    }
+
+    function lock(address user) external {
+        assembly {
+            mstore(0, user)
+            mstore(0x20, 0)
+            tstore(keccak256(0, 0x40), 1)
+        }
+    }
+}
+
+contract SymbolicExplainedSlots {
+    Reserves reserves = new Reserves();
+    Diamond diamond = new Diamond();
+    NamedProxy proxy = new NamedProxy();
+    LabelSlot label = new LabelSlot();
+    Records records = new Records();
+    DecimalSlot decimal = new DecimalSlot();
+    CustomBase base = new CustomBase();
+    Volumes volumes = new Volumes();
+    Hooks hooks = new Hooks();
+
+    function checkEntryAtKeyOfDependency(address user, uint256 amount, uint256 reserve) public {
+        reserves.sync(reserve);
+        reserves.credit(user, amount);
+        assert(reserves.reserve() == reserve);
+    }
+
+    function checkRootOfRole(address user, uint256 amount) public {
+        diamond.mint(user, amount);
+        assert(diamond.balanceOf(user) == amount);
+    }
+
+    function checkHashedLabel(address user, uint256 amount, uint256 owner) public {
+        proxy.setOwner(owner);
+        proxy.credit(user, amount);
+        assert(proxy.getOwner() == owner);
+    }
+
+    function checkLabel(address user, uint256 amount, uint256 fee) public {
+        label.setFee(fee);
+        label.credit(user, amount);
+        assert(label.getFee() == fee);
+    }
+
+    function checkComputedSlot(address user, uint256 amount, uint256 version) public {
+        records.setRecord("version", version);
+        records.credit(user, amount);
+        assert(records.getRecord("version") == version);
+    }
+
+    function checkDecimalSlot(address user, uint256 amount, uint256 cap) public {
+        decimal.setCap(cap);
+        decimal.credit(user, amount);
+        assert(decimal.getCap() == cap);
+    }
+
+    function checkCustomBase(address user, uint256 amount) public {
+        base.credit(user, amount);
+        assert(base.total() == amount);
+    }
+
+    function checkEntryBehindPointer(address user, uint256 amount, bool native) public {
+        volumes.send(user, amount, native);
+        assert(volumes.balanceOf(user) == amount);
+    }
+
+    function checkEntryInOtherStorage(address user, uint256 amount, uint256 hook) public {
+        hooks.setHooks(hook, 1);
+        hooks.lock(user);
+        reserves.credit(user, amount);
+        (uint256 fee,) = hooks.getHooks();
+        assert(fee == hook);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicExplainedSlots"))).success().stdout_eq(
+        str![[r#"
+...
+Ran 9 tests for test/SymbolicExplainedSlots.t.sol:SymbolicExplainedSlots
+[PASS] checkComputedSlot(address,uint256,uint256) ([METRICS])
+[PASS] checkCustomBase(address,uint256) ([METRICS])
+[PASS] checkDecimalSlot(address,uint256,uint256) ([METRICS])
+[PASS] checkEntryAtKeyOfDependency(address,uint256,uint256) ([METRICS])
+[PASS] checkEntryBehindPointer(address,uint256,bool) ([METRICS])
+[PASS] checkEntryInOtherStorage(address,uint256,uint256) ([METRICS])
+[PASS] checkHashedLabel(address,uint256,uint256) ([METRICS])
+[PASS] checkLabel(address,uint256,uint256) ([METRICS])
+[PASS] checkRootOfRole(address,uint256) ([METRICS])
+Suite result: ok. 9 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
+// The optimizer folds the slots of a table with constant keys. One search explains all of them, so
+// that none counts as a possible balance, whether a layout declares the table or it is only next to
+// the balances, in a struct that no layout declares.
+#[forgetest_init]
+fn symbolic_keys_do_not_name_entries_of_constant_table(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    add_literals(&prj, "ManyLiterals", 150);
+    let table = |name: &str, header: &str, prefix: &str| {
+        let keys = (1..=4u64).flat_map(|kind| (1..=3u64).map(move |tier| (kind, tier)));
+        let set = keys
+            .clone()
+            .map(|(kind, tier)| format!("        {prefix}rates[{kind}][{tier}] = {tier};\n"))
+            .collect::<String>();
+        let sum = keys
+            .map(|(kind, tier)| format!("{prefix}rates[{kind}][{tier}]"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        format!(
+            r#"
+contract {name} {{
+{header}
+
+    function init() external {{
+{set}    }}
+
+    function sum() external view returns (uint256) {{
+        return {sum};
+    }}
+
+    function credit(address user, uint256 amount) external {{
+        {prefix}balances[user] = amount;
+    }}
+}}
+"#
+        )
+    };
+    let declared = table(
+        "RateTable",
+        r#"    mapping(uint256 => mapping(uint256 => uint256)) rates;
+    mapping(address => uint256) balances;"#,
+        "",
+    );
+    let facet = table(
+        "RateFacet",
+        r#"    struct Store {
+        uint256 total;
+        mapping(uint256 => mapping(uint256 => uint256)) rates;
+        mapping(address => uint256) balances;
+    }
+
+    function store() private pure returns (Store storage s) {
+        bytes32 slot = keccak256("rates.storage");
+        assembly {
+            s.slot := slot
+        }
+    }"#,
+        "store().",
+    );
+    prj.add_test(
+        "SymbolicRateTable.t.sol",
+        &format!(
+            r#"
+{declared}
+{facet}
+contract SymbolicRateTable {{
+    RateTable table = new RateTable();
+    RateFacet facet = new RateFacet();
+
+    function setUp() public {{
+        table.init();
+        facet.init();
+    }}
+
+    function checkTable(address user, uint256 amount) public {{
+        table.credit(user, amount);
+        assert(table.sum() == 24);
+    }}
+
+    function checkFacet(address user, uint256 amount) public {{
+        facet.credit(user, amount);
+        assert(facet.sum() == 24);
+    }}
+}}
+"#
+        ),
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicRateTable"))).success().stdout_eq(str![[
+        r#"
+...
+Ran 2 tests for test/SymbolicRateTable.t.sol:SymbolicRateTable
+[PASS] checkFacet(address,uint256) ([METRICS])
+[PASS] checkTable(address,uint256) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+}
+
 // A constant mapping root is only searched when it is compared with a written key under another
 // root, only in variables that nest a mapping three levels deep, and ERC-7201 namespace roots are
 // skipped, so high pushed bases in contracts with two-level mappings, namespaces, or unused

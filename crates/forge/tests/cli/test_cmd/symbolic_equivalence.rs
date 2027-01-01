@@ -6106,14 +6106,6 @@ contract BalancesB is Payments {
         not_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
 
-    // The address that stands for the symbolic sender inside the check is no exception.
-    not_equivalent(
-        &mut cmd,
-        "0x73fe6db7c0fa6a7a9ad0290cee096cb3ccb25a3c75315f5260205ff3",
-        "0x33315f5260205ff3",
-        &["--calldata-lengths", "0", "--value", "0"],
-    );
-
     // Neither the order of reads and payments nor how the addresses overlap matters.
     for sig in [
         "reads(address,address)",
@@ -6149,6 +6141,245 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
+}
+
+// The optimizer folds the slot of a mapping entry at a constant key into one `PUSH32`. A write
+// through the calldata reaches that entry too when it names the key, whether or not the code still
+// pushes the key.
+#[forgetest]
+fn equivalence_folded_mapping_entry_aliases_symbolic_key(cmd: _) {
+    // `keccak256(key . 0)` for a key on the stack.
+    const HASH: &str = "5f525f60205260405f20";
+    const ENTRY_7: &str = "870253054e3d98b71abec8fff9ebf8a15d167f15909091a800d4acaab9266d2b";
+    const ENTRY_DEADBEEF: &str = "49361c85d50c86f43fdb7ff3f85f3cac00c47bda054279b6563a02b9b214ccf4";
+    // Writes one to `values[calldataload(0)]` and returns the entry as it was after or before.
+    let write_then_read = |entry: &str| format!("0x60015f35{HASH}557f{entry}545f5260205ff3");
+    let read_then_write = |entry: &str| format!("0x7f{entry}5460015f35{HASH}555f5260205ff3");
+    let args = ["--calldata-lengths", "32"];
+
+    let (code_a, code_b) = (write_then_read(ENTRY_7), read_then_write(ENTRY_7));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000007
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // Neither code tells which key gives this constant, so it stays a possible entry of any.
+    let (code_a, code_b) = (write_then_read(ENTRY_DEADBEEF), read_then_write(ENTRY_DEADBEEF));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): solver model does not satisfy path constraints involving symbolic Keccak heuristic
+
+"#]]);
+
+    // The same entry hashed at runtime by one of the codes.
+    let hashed = format!("0x60015f35{HASH}5563deadbeef{HASH}545f5260205ff3");
+    assert_equivalent(&mut cmd, &write_then_read(ENTRY_DEADBEEF), &hashed, &args);
+}
+
+// The check stands for the account at an unknown address by an address of its own. A code that
+// names such an address means another account.
+#[forgetest]
+fn equivalence_rejects_addresses_of_symbolic_accounts(cmd: _) {
+    let reserved = str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts
+
+"#]];
+
+    // `BALANCE` of the address that stands for the sender, against that of the sender.
+    let sender = "0xfe8d3ac56db7c0fa6a7a9ad0290cee096cb3ccb2";
+    let args = ["--calldata-lengths", "0", "--value", "0"];
+    let balance = format!("0x73{}315f5260205ff3", &sender[2..]);
+    equivalence(&mut cmd, &balance, "0x33315f5260205ff3", &args)
+        .assert_failure()
+        .stderr_eq(reserved.clone());
+
+    // `EXTCODESIZE` of the address in the calldata, against a code that returns the one of the
+    // address that stands for it when both start with the same four bytes. Zeros give both codes
+    // the same size, as the address may be their own.
+    let account = "a9061eb335a66ecd3f0fb06d33eff28c";
+    let size = format!(
+        "0x73ffffffffffffffffffffffffffffffffffffffff5f35163b5f5260205ff3{}",
+        "00".repeat(43)
+    );
+    let stand_in_size = format!(
+        "0x73ffffffffffffffffffffffffffffffffffffffff5f35168060801c63fe8d3ac514602c573b5f5260205ff3\
+         5b5073fe8d3ac5{account}3b5f5260205ff3"
+    );
+    equivalence(&mut cmd, &size, &stand_in_size, &["--calldata-lengths", "32"])
+        .assert_failure()
+        .stderr_eq(reserved);
+}
+
+// Some compiler versions fold the data slot of a dynamic array, so no code hashes the array's slot.
+// An array element still differs from every mapping entry.
+#[forgetest]
+fn equivalence_folded_array_slot_is_no_mapping_entry(cmd: _) {
+    // `list[calldataload(0) & 0xff] = calldataload(32)` for the array at slot zero.
+    const WRITE_ELEMENT: &str =
+        "60203560ff5f35167f290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e5630155";
+    // The slot of `balances[calldataload(32)]` for the mapping at slot one.
+    const BALANCE_SLOT: &str = "6020355f52600160205260405f20";
+    let args = ["--calldata-lengths", "64"];
+
+    let write_then_read = format!("0x{WRITE_ELEMENT}{BALANCE_SLOT}545f5260205ff3");
+    let read_then_write = format!("0x{BALANCE_SLOT}54608052{WRITE_ELEMENT}6080515f5260205ff3");
+    assert_equivalent(&mut cmd, &write_then_read, &read_then_write, &args);
+}
+
+// The second code compares the values of two slots, which the check names after a hash of the slot.
+// These two hashes share their first 64 bits.
+#[forgetest]
+fn equivalence_tells_slots_with_similar_hashes_apart(cmd: _) {
+    let compare_slots = "0x673720926a0c2238a454676e91fb6a69d63e9354145f5260205ff3";
+    not_equivalent(&mut cmd, "0x60015f5260205ff3", compare_slots, &[]);
+}
+
+// Where the salt is zero, one code creates the contract at a fixed address and the other at that of
+// a free salt.
+#[forgetest]
+fn equivalence_matches_contracts_with_fixed_and_free_salts(prj: _, cmd: _) {
+    prj.add_source(
+        "Factories.sol",
+        r#"
+contract Wallet {
+    uint256 public limit = 7;
+
+    constructor() payable {}
+}
+
+contract Factory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+
+contract FixedSaltFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        if (salt == 0) return new Wallet{salt: 0, value: msg.value}();
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+
+contract CheckedFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet wallet) {
+        wallet = new Wallet{salt: salt, value: msg.value}();
+        if (salt == 0) {
+            bytes32 codeHash = keccak256(type(Wallet).creationCode);
+            bytes32 hash = keccak256(abi.encodePacked(hex"ff", address(this), uint256(0), codeHash));
+            require(address(wallet) == address(uint160(uint256(hash))));
+        }
+    }
+}
+
+contract HalfValueFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        if (salt == 0) return new Wallet{salt: 0, value: msg.value / 2}();
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+"#,
+    );
+    let [factory, fixed, checked, half] = deployed_bytecodes(
+        &mut cmd,
+        ["Factory", "FixedSaltFactory", "CheckedFactory", "HalfValueFactory"],
+    );
+    let args = ["--sig", "deploy(bytes32)"];
+    for other in [&fixed, &checked] {
+        assert_equivalent(&mut cmd, &factory, other, &args);
+        assert_equivalent(&mut cmd, other, &factory, &args);
+    }
+    for (code_a, code_b) in [(&factory, &half), (&half, &factory)] {
+        let out = not_equivalent(&mut cmd, code_a, code_b, &args);
+        assert!(out.contains(&format!("args:   (0x{:064x})", 0)), "{out}");
+    }
+}
+
+// The codes pay a literal address at which they created a contract if the salt is one. The check
+// learns this only from the paths that fix the salt, after the payment. It then starts again, but
+// keeps a difference that it found.
+#[forgetest]
+fn equivalence_creates_contracts_at_literal_addresses(prj: _, cmd: _) {
+    prj.add_source(
+        "Payments.sol",
+        r#"
+contract Payment {
+    constructor(address payable to) payable {
+        selfdestruct(to);
+    }
+}
+
+abstract contract Payer {
+    // The address for the salt 1.
+    address payable constant WALLET = payable(0x7296d39DA0Bd59ac780483a616c0bec29f1cb223);
+
+    // Returns whether the payment reached the contract with this salt.
+    function pay(uint256 salt) internal returns (bool) {
+        bytes memory code = hex"6003600c60003960036000f35f3556";
+        address wallet;
+        assembly {
+            wallet := create2(0, add(code, 0x20), mload(code), salt)
+        }
+        require(wallet != address(0));
+        uint256 balance = wallet.balance;
+        new Payment{value: 1}(WALLET);
+        return wallet.balance != balance;
+    }
+}
+
+contract PaidWallet is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        return pay(salt) && salt == 1;
+    }
+}
+
+contract PaidOne is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        pay(salt);
+        return salt == 1;
+    }
+}
+
+contract PaidNone is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        pay(salt);
+        return false;
+    }
+}
+
+// The code of the wallet jumps to a destination that the check does not model.
+contract OneOrSeven is Payer {
+    function g(uint256 salt, uint256 value) external payable returns (bool) {
+        pay(salt);
+        WALLET.staticcall(abi.encode(value));
+        return salt == 1 || value == 7;
+    }
+}
+
+contract OnlyOne is Payer {
+    function g(uint256 salt, uint256) external payable returns (bool) {
+        pay(salt);
+        return salt == 1;
+    }
+}
+"#,
+    );
+    let [wallet, one, none, one_or_seven, only_one] = deployed_bytecodes(
+        &mut cmd,
+        ["PaidWallet", "PaidOne", "PaidNone", "OneOrSeven", "OnlyOne"],
+    );
+    let args = ["--sig", "f(uint256)"];
+    assert_equivalent(&mut cmd, &wallet, &one, &args);
+    assert_equivalent(&mut cmd, &one, &wallet, &args);
+    for (code_a, code_b) in [(&wallet, &none), (&none, &wallet)] {
+        let out = not_equivalent(&mut cmd, code_a, code_b, &args);
+        assert!(out.contains("args:   (1)"), "{out}");
+    }
+    let args = ["--sig", "g(uint256,uint256)"];
+    let out = not_equivalent(&mut cmd, &one_or_seven, &only_one, &args);
+    assert!(out.contains(", 7)"), "{out}");
 }
 
 // An argument follows the four bytes of the selector, so loading it gives one symbol. Put together

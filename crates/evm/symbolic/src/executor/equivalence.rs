@@ -229,13 +229,14 @@ impl SymbolicExecutor {
     }
 
     /// Compares the programs on all of their paths, once more with merged loop exits when the paths
-    /// exceed the limit.
+    /// exceed the limit, and again while a pass finds out too late at which constant addresses the
+    /// programs may have created contracts.
     fn run_equivalence_pass(
         &mut self,
         input: &SymbolicEquivalenceInput<'_>,
         completed_paths: &mut usize,
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
-        match self.run_equivalence_inner(input, completed_paths) {
+        let result = match self.run_equivalence_inner(input, completed_paths) {
             Err(err)
                 if err.is_path_limit()
                     && self.loop_merge.candidate_seen()
@@ -245,7 +246,21 @@ impl SymbolicExecutor {
                 self.retry_equivalence_with_merged_loop_exits(input, err, completed_paths)
             }
             result => result,
+        };
+        if !self.cx.repeat_pass() {
+            return result;
         }
+        self.deferred_incomplete = None;
+        self.cut_loops.clear();
+        *completed_paths = 0;
+        if let Some(mode) = &mut self.equivalence {
+            mode.reset_reads();
+        }
+        let next = self.run_equivalence_pass(input, completed_paths);
+        let undecided =
+            next.is_err() || (matches!(next, Ok(None)) && self.deferred_incomplete.is_some());
+        // Replay decides whether the counterexample of a pass that started over is real.
+        if undecided && matches!(result, Ok(Some(_))) { result } else { next }
     }
 
     /// Reruns an equivalence check that exceeded the path limit with pure loop-exit merging
@@ -285,6 +300,9 @@ impl SymbolicExecutor {
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
         let code_a = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_a.clone()));
         let code_b = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_b.clone()));
+        // The key of a mapping entry whose slot the optimizer folded may be in neither code.
+        self.folded_slots = FoldedSlots::for_equivalence(&mut self.cx, [&code_a, &code_b]);
+        self.cx.unknown_slots_may_alias = true;
         let env = EquivalenceEnv::new(&mut self.cx, input);
 
         let max = self.config.max_calldata_bytes as usize;
@@ -403,8 +421,9 @@ impl SymbolicExecutor {
         Ok(None)
     }
 
-    /// Aligns symbolic `CREATE2` placeholder accounts created on side B with matching side-A
-    /// accounts when the path constraints prove their address words are equal.
+    /// Aligns contracts created on side B with matching side-A accounts when the path constraints
+    /// prove their address words are equal. A contract with a symbolic `CREATE2` address is at a
+    /// placeholder account, unless the path fixed the address before the creation.
     fn align_symbolic_created_accounts(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -420,7 +439,7 @@ impl SymbolicExecutor {
             .iter()
             .copied()
             .filter(|addr| !created_b.contains(addr))
-            .filter_map(|addr| state_a.world.placeholder_word(addr).map(|word| (addr, word)))
+            .map(|addr| (addr, state_a.world.word_for_address(&mut self.cx, addr)))
             .collect::<Vec<_>>();
         if unmatched_a.is_empty() {
             return Ok(());
@@ -429,7 +448,7 @@ impl SymbolicExecutor {
             .iter()
             .copied()
             .filter(|addr| !created_a.contains(addr))
-            .filter_map(|addr| state_b.world.placeholder_word(addr).map(|word| (addr, word)))
+            .map(|addr| (addr, state_b.world.word_for_address(&mut self.cx, addr)))
             .collect::<Vec<_>>();
         if unmatched_b.is_empty() {
             return Ok(());
@@ -453,10 +472,12 @@ impl SymbolicExecutor {
                     continue;
                 }
                 let word_a_addr = word_a.clone().address_operand(&mut self.cx);
-                let neq = SymBoolExpr::eq(&mut self.cx, word_a_addr, word_b_addr.clone())
-                    .not(&mut self.cx);
+                let same = SymBoolExpr::eq(&mut self.cx, word_a_addr, word_b_addr.clone());
+                if same.as_const() == Some(false) {
+                    continue;
+                }
                 let mut check = base_constraints.clone();
-                check.push(neq);
+                check.push(same.not(&mut self.cx));
                 if matches!(self.is_sat_with_state(state_b, &check), Ok(false)) {
                     matched = Some(idx);
                     break;

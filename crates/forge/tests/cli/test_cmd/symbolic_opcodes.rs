@@ -1692,3 +1692,187 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 "#]]);
     }
 }
+
+// A hash that `setUp` stored compares by its input, whatever its length. So does an address that a
+// cheatcode computed there.
+#[forgetest_init]
+fn symbolic_compares_with_hashes_from_setup(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSetupHashes.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSetupHashes is Test {
+    bytes32 constant PERMIT_TYPEHASH = keccak256("Permit(address owner,uint256 value)");
+    bytes32 constant DOMAIN = bytes32(uint256(5));
+    bytes32 constant CODE_HASH = bytes32(uint256(6));
+
+    bytes32 leaf;
+    bytes32 indexedLeaf;
+    bytes32 digest;
+    bytes32 initCodeHash;
+    mapping(string => uint256) limits;
+    address predicted;
+
+    function setUp() public {
+        leaf = keccak256(abi.encodePacked(address(0xA11CE), uint256(100)));
+        indexedLeaf = keccak256(abi.encodePacked(uint256(7), address(0xA11CE), uint256(100)));
+        digest = permitDigest(address(0xA11CE), 100);
+        initCodeHash = keccak256(initCode(address(0xA11CE)));
+        limits["daily"] = 5;
+        predicted = vm.computeCreate2Address(bytes32(uint256(2)), CODE_HASH, address(this));
+    }
+
+    function permitDigest(address owner, uint256 value) internal pure returns (bytes32) {
+        bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner, value));
+        return keccak256(abi.encodePacked("\x19\x01", DOMAIN, structHash));
+    }
+
+    function initCode(address owner) internal pure returns (bytes memory) {
+        return abi.encodePacked(new bytes(2000), abi.encode(owner));
+    }
+
+    function checkLeaf(address user, uint256 amount) public view {
+        require(keccak256(abi.encodePacked(user, amount)) == leaf);
+        assert(user == address(0xA11CE) && amount == 100);
+    }
+
+    function checkIndexedLeaf(uint256 index, address user, uint256 amount) public view {
+        require(keccak256(abi.encodePacked(index, user, amount)) == indexedLeaf);
+        assert(index == 7 && user == address(0xA11CE) && amount == 100);
+    }
+
+    function checkDigest(address owner, uint256 value) public view {
+        require(permitDigest(owner, value) == digest);
+        assert(owner == address(0xA11CE) && value == 100);
+    }
+
+    function checkInitCode(address owner) public view {
+        require(keccak256(initCode(owner)) == initCodeHash);
+        assert(owner == address(0xA11CE));
+    }
+
+    function checkLeafHasNoMatch(address user, uint256 amount) public view {
+        assert(keccak256(abi.encodePacked(user, amount)) != leaf);
+    }
+
+    function checkLimit(bytes5 name) public view {
+        string memory key = string(abi.encodePacked(name));
+        assert(limits[key] != 5);
+    }
+
+    function checkPredicted(bytes32 salt) public view {
+        bytes32 hash = keccak256(abi.encodePacked(hex"ff", address(this), salt, CODE_HASH));
+        require(address(uint160(uint256(hash))) == predicted);
+        assert(salt == bytes32(uint256(2)));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSetupHashes")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicSetupHashes.t.sol:SymbolicSetupHashes
+[PASS] checkDigest(address,uint256) ([METRICS])
+[PASS] checkIndexedLeaf(uint256,address,uint256) ([METRICS])
+[PASS] checkInitCode(address) ([METRICS])
+[PASS] checkLeaf(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLeafHasNoMatch(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLimit(bytes5) ([METRICS])
+[PASS] checkPredicted(bytes32) ([METRICS])
+Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A comparison with a known hash fixes the input of the other hash, which then is that known one in
+// every other comparison too. Where only the solver finds the input of another hash, the two are
+// still equal.
+#[forgetest_init]
+fn symbolic_hashes_with_fixed_input_are_known(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFixedHashInput.t.sol",
+        r#"
+contract SymbolicFixedHashInput {
+    uint256 count;
+    mapping(uint256 => uint256) shares;
+
+    function hash(uint256 value) internal pure returns (bytes32) {
+        return keccak256(abi.encode(value));
+    }
+
+    function wallet(bytes32 salt) internal view returns (address) {
+        bytes32 codeHash = bytes32(uint256(6));
+        return address(
+            uint160(
+                uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, codeHash)))
+            )
+        );
+    }
+
+    function checkHash(uint256 value, bytes32 other) public pure {
+        require(other != hash(5));
+        if (hash(value) == hash(5)) assert(other != hash(value));
+    }
+
+    function checkInput(uint256 value, bytes32 other) public pure {
+        if (value != 5) return;
+        require(other != hash(5));
+        assert(other != hash(value));
+    }
+
+    function checkWallet(bytes32 salt, address other) public view {
+        require(other != wallet(0));
+        if (wallet(salt) == wallet(0)) assert(other != wallet(salt));
+    }
+
+    // The path fixes the nonce byte by byte.
+    function checkNonce(uint96 nonce, address other) public view {
+        bytes32 salt = keccak256(abi.encode(nonce));
+        require(other != wallet(hash(7)));
+        if (salt == hash(7)) assert(other != wallet(salt));
+    }
+
+    // The wallet of this owner is elsewhere.
+    function checkOwner(address owner) public view {
+        address predicted = wallet(keccak256(abi.encode(owner)));
+        assert(predicted != address(uint160(0x123456789012345678901234567890)) || owner != address(5));
+    }
+
+    // The run knows the hash behind this address as the slot of `shares[5]`.
+    function checkAccount(uint256 id) public pure {
+        address account = address(uint160(uint256(keccak256(abi.encode(id, 1)))));
+        assert((account == 0xf1c9013E9589d260bDe6380Aba3cA7E09E4df40C) == (id == 5));
+    }
+
+    // Fails for the hash of 5.
+    function checkOther(uint256 value, bytes32 other) public pure {
+        if (hash(value) == hash(5)) assert(other != hash(value));
+    }
+
+    function checkProduct(uint256 value, uint256 factor) public pure {
+        if (value == 5 && factor < 100 && factor * 3 == 15) assert(hash(factor) >= hash(value));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFixedHashInput"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 8 tests for test/SymbolicFixedHashInput.t.sol:SymbolicFixedHashInput
+[PASS] checkAccount(uint256) ([METRICS])
+[PASS] checkHash(uint256,bytes32) ([METRICS])
+[PASS] checkInput(uint256,bytes32) ([METRICS])
+[PASS] checkNonce(uint96,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[5, 0x036b6384b5eca791c62761152d0c79bb0604c104a5fb6f4eb0703f3154bb3db0]] checkOther(uint256,bytes32) ([METRICS])
+[PASS] checkOwner(address) ([METRICS])
+[PASS] checkProduct(uint256,uint256) ([METRICS])
+[PASS] checkWallet(bytes32,address) ([METRICS])
+Suite result: FAILED. 7 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}

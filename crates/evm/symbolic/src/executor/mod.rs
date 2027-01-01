@@ -596,7 +596,7 @@ impl SymbolicExecutor {
                     None if state.mock_reverts => self.classify_revert(executor, &mut state)?,
                     None => StepOutcome::Halt,
                 };
-                if !self.completed_path_is_feasible(&mut state, outcome)? {
+                if !self.completed_path_is_feasible(executor, &mut state, outcome)? {
                     break;
                 }
                 match outcome {

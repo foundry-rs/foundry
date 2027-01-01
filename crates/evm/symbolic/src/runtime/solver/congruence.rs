@@ -312,6 +312,21 @@ impl CongruencePlan {
         Self { nodes, pairs, symbolic_len_pairs }
     }
 
+    /// Returns the hashes of the pairs in which `fixed` gives the input of one hash only.
+    pub(super) fn hashes_paired_with_open(&self, fixed: &SymbolicModel) -> HashSet<Symbol> {
+        let is_open = |idx: usize| {
+            self.nodes[idx]
+                .inputs()
+                .any(|input| input.eval_vars().iter().any(|var| !fixed.contains_key(var)))
+        };
+        self.pairs
+            .iter()
+            .chain(&self.symbolic_len_pairs)
+            .filter(|&&(a, b)| is_open(a) != is_open(b))
+            .flat_map(|&(a, b)| [self.nodes[a].symbol, self.nodes[b].symbol])
+            .collect()
+    }
+
     /// Returns the hash symbols that may participate in a congruence axiom, so isolated-hash
     /// pruning does not drop a constraint coupled through functional congruence.
     pub(super) fn coupled_hash_symbols(&self) -> HashSet<Symbol> {
