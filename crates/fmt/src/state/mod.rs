@@ -1163,6 +1163,7 @@ impl<'sess> State<'sess, '_> {
                             size += 1
                         }
                         '}' if self.config.bracket_spacing => size += 1,
+                        '!' if line.starts_with("!=") => size += 1,
                         _ => (),
                     }
                 }

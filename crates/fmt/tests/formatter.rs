@@ -4969,3 +4969,27 @@ contract D is
     assert_formatted_with(config(), source, expected);
     assert_formatted_with(config(), expected, expected);
 }
+
+#[test]
+fn wrapped_inequality_is_idempotent() {
+    let source = r#"library L {
+    function needPostInteractionCall(MakerTraits makerTraits) internal pure returns (bool) {
+        return (MakerTraits.unwrap(makerTraits) & _POST_INTERACTION_CALL_FLAG) != 0;
+    }
+}
+"#;
+    let expected = r#"library L {
+    function needPostInteractionCall(MakerTraits makerTraits)
+        internal
+        pure
+        returns (bool)
+    {
+        return (MakerTraits.unwrap(makerTraits) & _POST_INTERACTION_CALL_FLAG)
+            != 0;
+    }
+}
+"#;
+    let config = || FormatterConfig { line_length: 80, ..Default::default() };
+    assert_formatted_with(config(), source, expected);
+    assert_formatted_with(config(), expected, expected);
+}
