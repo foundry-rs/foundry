@@ -4796,3 +4796,27 @@ fn disabled_lines_keep_their_spaces_with_tabs() {
     assert_formatted_with(config(), source, expected);
     assert_formatted_with(config(), expected, expected);
 }
+
+#[test]
+fn lines_of_trailing_comments_stay_aligned() {
+    // The columns are counted in characters.
+    let source = r#"contract C {
+    string a = unicode"ééééé"; /* first
+                                  second */
+    uint256 b; /* ü */ /* third
+                          fourth */
+}
+"#;
+    assert_formatted(source, source);
+
+    // The printer gives an indented line more space than it has.
+    let source = r"contract C {
+    struct S {
+        uint256 a;
+    } /* first
+         second */
+}
+";
+    let config = FormatterConfig { line_length: 40, ..Default::default() };
+    assert_formatted_with(config, source, source);
+}

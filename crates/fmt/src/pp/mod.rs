@@ -2,6 +2,7 @@
 //! and [`prettyplease`](https://github.com/dtolnay/prettyplease/blob/8eb8c14649aea32e810732bd4d64fe519e6b752a/src/algorithm.rs).
 
 use crate::{DEBUG, DEBUG_INDENT};
+use foundry_common::comments::estimate_line_width;
 use ring::RingBuffer;
 use std::{borrow::Cow, cmp, collections::VecDeque, iter};
 
@@ -439,12 +440,20 @@ impl Printer {
                 IndentStyle::Block { offset } => {
                     usize::try_from(self.indent as isize + offset).unwrap()
                 }
-                IndentStyle::Visual if self.out.ends_with('\n') => self.pending_indentation,
-                IndentStyle::Visual => (self.margin - self.space) as usize,
+                IndentStyle::Visual => self.column(),
             };
         } else {
             self.print_stack.push(PrintFrame::Fits(token.breaks));
         }
+    }
+
+    /// Returns the column after what is printed, in characters.
+    ///
+    /// The space left on the line does not tell it: that is measured in bytes, and a deeply
+    /// indented line gets more of it than there is.
+    fn column(&self) -> usize {
+        let line = self.out.rsplit('\n').next().unwrap_or_default();
+        estimate_line_width(line, self.indent_config.unwrap_or(1)) + self.pending_indentation
     }
 
     fn print_end(&mut self) {
