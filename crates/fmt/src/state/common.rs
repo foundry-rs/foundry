@@ -912,6 +912,10 @@ impl ListFormat {
         Self { kind: ListFormatKind::Compact, ..Default::default() }
     }
 
+    pub(crate) fn prefer_compact(compact: bool) -> Self {
+        if compact { Self::compact() } else { Self::consistent() }
+    }
+
     pub(crate) fn always_break() -> Self {
         Self {
             kind: ListFormatKind::AlwaysBreak,
@@ -952,9 +956,9 @@ impl ListFormat {
         self
     }
 
-    pub(crate) const fn with_space(mut self) -> Self {
+    pub(crate) const fn with_space(mut self, with: bool) -> Self {
         if !self.is_inline() {
-            self.with_space = true;
+            self.with_space = with;
         }
         self
     }
