@@ -22,6 +22,10 @@ use foundry_evm_networks::{
     NetworkConfigs,
     celo::transfer::{CELO_TRANSFER_ADDRESS, CELO_TRANSFER_PRECOMPILE_NAME},
 };
+use std::cell::RefCell;
+
+/// The transaction handlers of [`EthEvmFactory`].
+type EthTxRegistry = TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>>;
 
 /// Gas Celo's transfer precompile charges.
 const CELO_TRANSFER_GAS_COST: u64 = 9000;
@@ -85,8 +89,20 @@ impl FoundryEvmFactory for EthEvmFactory {
         edgecov::execution_config(spec, version)
     }
 
-    fn tx_registry(&self, spec: SpecId) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
-        evm2::ethereum::ethereum_tx_registry(spec)
+    fn tx_registry(&self, spec: SpecId) -> EthTxRegistry {
+        // Each isolated call creates an EVM, and building a registry allocates every handler, while
+        // clones share them.
+        thread_local! {
+            static LAST: RefCell<Option<(SpecId, EthTxRegistry)>> = const { RefCell::new(None) };
+        }
+        LAST.with_borrow_mut(|last| {
+            if let Some((last_spec, registry)) = last
+                && *last_spec == spec
+            {
+                return registry.clone();
+            }
+            last.insert((spec, evm2::ethereum::ethereum_tx_registry(spec))).1.clone()
+        })
     }
 
     fn precompiles(

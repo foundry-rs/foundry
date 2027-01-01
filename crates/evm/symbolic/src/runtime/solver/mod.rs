@@ -2,11 +2,13 @@
 
 use super::*;
 use std::{
+    collections::BTreeSet,
     io::Read,
     ops::ControlFlow,
+    path::Path,
     process::{Child, ChildStdin},
     sync::{
-        OnceLock,
+        OnceLock, PoisonError,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
 };
@@ -35,8 +37,11 @@ use storage::{
 pub(crate) use fallback::{
     fallback_bounded_model, fallback_single_var_model, hard_arith_fallback_model,
 };
+pub(crate) use storage::{StorageRead, collect_storage_reads};
 
 const SOLVER_QUERY_END: &str = "foundry-query-complete";
+/// Up to this many models, the values of one more merged arm are joined with those of each.
+const MAX_JOINED_ARM_MODELS: usize = 1 << 6;
 
 /// Errors that arise when parsing or constructing solver commands from configuration.
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +158,11 @@ impl SolverCommand {
         self.program == "z3" && self.args == ["-in", "-smt2"]
     }
 
+    /// Returns whether this runs an executable named z3, from any directory and with any arguments.
+    fn is_z3(&self) -> bool {
+        Path::new(&self.program).file_stem().is_some_and(|name| name == "z3")
+    }
+
     /// Returns whether this is bitwuzla with standard model-producing arguments.
     fn is_plain_bitwuzla(&self) -> bool {
         self.program == "bitwuzla"
@@ -191,6 +201,8 @@ pub(crate) struct SmtLibSubprocessSolver {
     unsat_by_anchor: HashMap<SymBoolExpr, Vec<Vec<SymBoolExpr>>>,
     unsat_index_entries: usize,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
+    /// The solver's last model that only the values of real hashes refute.
+    refuted_model: Option<SymbolicModel>,
     /// Joins the models of the constraint groups that the current call finds satisfiable.
     witness: SymbolicModel,
     /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
@@ -254,6 +266,7 @@ impl SmtLibSubprocessSolver {
             unsat_by_anchor: HashMap::default(),
             unsat_index_entries: 0,
             model_cache: HashMap::default(),
+            refuted_model: None,
             witness: SymbolicModel::default(),
             hard_arith_fallback_misses: HashSet::default(),
             skip_symbolic_len_axioms: false,
@@ -386,7 +399,12 @@ impl SmtLibSubprocessSolver {
     }
 
     /// Verifies that a configured solver can be invoked before exploration starts.
+    ///
+    /// A process checks each program until it works once: every test and invariant handler makes
+    /// this call, and a program that disappears later fails its next query.
     pub(crate) fn check_available(&self) -> Result<(), SymbolicError> {
+        static AVAILABLE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let available = || AVAILABLE.lock().unwrap_or_else(PoisonError::into_inner);
         let commands = self.commands()?;
         let mut errors = Vec::new();
         // Availability must not strand a joined live worker before exploration can check its
@@ -394,6 +412,9 @@ impl SmtLibSubprocessSolver {
         let seconds = self.timeout.filter(|seconds| *seconds > 0).unwrap_or(30);
         let deadline = Instant::now() + Duration::from_secs(seconds.into());
         for command in commands {
+            if available().contains(&command.program) {
+                return Ok(());
+            }
             let mut child = match spawn_version_check(&command.program) {
                 Ok(child) => child,
                 Err(err) => {
@@ -403,7 +424,10 @@ impl SmtLibSubprocessSolver {
             };
             match child.child_mut().wait_timeout(deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) if status.success() => {
+                    available().insert(command.program.clone());
+                    return Ok(());
+                }
                 Ok(Some(_)) => errors
                     .push(format!("`{}` is not a usable SMT solver executable", command.program)),
                 Ok(None) => return Err(SymbolicError::Timeout(seconds)),
@@ -495,7 +519,7 @@ impl SmtLibSubprocessSolver {
                     // Name each variable, as a solver model does, so replay sets it.
                     model.extend(zeros);
                 } else {
-                    match self.model_normalized(cx, group, group, None) {
+                    match self.model_with_real_hashes(cx, group, group, None) {
                         Ok(assignments) => model.extend(assignments),
                         // A group can miss a concrete witness (e.g. for an opaque Keccak) that
                         // the bounded search over the original constraints would find.
@@ -504,7 +528,12 @@ impl SmtLibSubprocessSolver {
                             | SymbolicError::SolverUnknown
                             | SymbolicError::InvalidKeccakModel,
                         ) => {
-                            return self.model_normalized(cx, constraints, &normalized, congruence);
+                            return self.model_with_real_hashes(
+                                cx,
+                                constraints,
+                                &normalized,
+                                congruence,
+                            );
                         }
                         Err(err) => return Err(err),
                     }
@@ -517,7 +546,181 @@ impl SmtLibSubprocessSolver {
                 return Ok(model);
             }
         }
-        self.model_normalized(cx, constraints, &normalized, congruence.take())
+        self.model_with_real_hashes(cx, constraints, &normalized, congruence.take())
+    }
+
+    /// Returns a model like [`Self::model_normalized`].
+    ///
+    /// The solver gives a hash any value. If real hashes refute its model, this asks again with
+    /// the inputs that the model gives to the innermost hashes, which fix their values, and goes
+    /// on with the hashes of these hashes. The solver then finds the rest of the model, such as
+    /// the siblings of a Merkle proof, for hashes that exist.
+    fn model_with_real_hashes(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+        congruence: Option<CongruencePlan>,
+    ) -> Result<SymbolicModel, SymbolicError> {
+        self.refuted_model = None;
+        let result = self.model_normalized(cx, constraints, smt_constraints, congruence);
+        if !matches!(result, Err(SymbolicError::InvalidKeccakModel)) {
+            return result;
+        }
+
+        let mut hashes = Vec::new();
+        let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
+            if matches!(expr.kind(), SymExprKind::Keccak { .. }) {
+                let mut symbols = SymbolicVars::default();
+                collect_unique_eval_vars([expr], std::iter::empty(), &mut symbols);
+                hashes.push((expr.clone(), symbols));
+            }
+            ControlFlow::Continue(())
+        });
+        let mut pinned = constraints.to_vec();
+        let mut inputs = SymbolicModel::default();
+        while !hashes.is_empty() {
+            let Some(mut model) = self.refuted_model.take() else { break };
+            // Normalization can leave a pinned input out of the next model.
+            model.extend(&inputs);
+            for (hash, symbols) in &hashes {
+                let depends_on_hash = visit_unique([hash], std::iter::empty(), |expr| {
+                    if expr != hash && hashes.iter().any(|(other, _)| other == expr) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .is_break();
+                if depends_on_hash {
+                    continue;
+                }
+                for &symbol in symbols {
+                    let value = model.get(&symbol).copied().unwrap_or_default();
+                    if inputs.insert(symbol, value).is_none() {
+                        let input = SymExpr::get_var(cx, symbol);
+                        let value = SymExpr::constant(cx, value);
+                        pinned.push(SymBoolExpr::eq(cx, input, value));
+                    }
+                }
+            }
+            hashes.retain(|(hash, symbols)| {
+                let known = symbols.iter().all(|symbol| inputs.contains_key(symbol));
+                if known && let Ok(value) = hash.eval_model(&model) {
+                    // An equality with a hash that the run knows would only compare the inputs.
+                    let value = SymExpr::constant(cx, value);
+                    pinned.push(SymBoolExpr::cmp(cx, SymCmpOp::Ule, value.clone(), hash.clone()));
+                    pinned.push(SymBoolExpr::cmp(cx, SymCmpOp::Ule, hash.clone(), value));
+                }
+                !known
+            });
+            let normalized =
+                normalize_constraints_for_solver_cached(cx, &pinned, &mut self.normalization_cache);
+            if let Ok(model) = self.model_normalized(cx, &pinned, &normalized, None) {
+                return Ok(model);
+            }
+        }
+        result
+    }
+
+    /// Returns values for the symbols of `words` that satisfy those of the `constraints` which
+    /// compare no hash once they are simplified. Other ones may contradict them. Symbols without a
+    /// value are zero.
+    ///
+    /// The `arms` are the conditions of branches that the path merged. Each one that these values
+    /// do not meet adds values that do, also together with those of the arms before it, and the
+    /// last ones meet all arms if they can. An arm that multiplies symbols is not worth its query.
+    ///
+    /// The `witness` of an earlier feasibility check saves most queries.
+    pub(crate) fn models_of_words(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        arms: &[SymBoolExpr],
+        words: &HashSet<SymExpr>,
+        witness: Option<&SymbolicModel>,
+    ) -> Vec<SymbolicModel> {
+        let compares_hash = |constraint: &SymBoolExpr| {
+            constraint.contains_gasleft()
+                || constraint.contains_keccak()
+                || constraint.contains_symbolic_hash()
+        };
+        let mut constraints =
+            normalize_constraints_for_solver_cached(cx, constraints, &mut self.normalization_cache);
+        constraints.retain(|constraint| !compares_hash(constraint));
+        let groups =
+            independent_constraint_groups(&constraints, &CongruencePlan::new(&constraints))
+                .into_iter()
+                .map(|group| (collect_constraint_eval_vars(&group), group))
+                .collect::<Vec<_>>();
+        let mut vars = SymbolicVars::default();
+        for word in words {
+            word.collect_eval_vars(&mut vars);
+        }
+        let mut model = SymbolicModel::default();
+        for (group_vars, group) in &groups {
+            if group_vars.is_disjoint(&vars)
+                || eval_model_constraints(group, &SymbolicModel::default())
+            {
+                continue;
+            }
+            if let Some(witness) = witness
+                && eval_model_constraints(group, witness)
+            {
+                model.extend(group_vars.iter().filter_map(|var| Some((*var, *witness.get(var)?))));
+            } else if let Ok(values) = self.model(cx, group) {
+                model.extend(values);
+            }
+        }
+
+        let mut all_arms = model.clone();
+        let mut unmet_arms = Vec::new();
+        let mut models = vec![model];
+        for arm in arms.iter().collect::<IndexSet<_>>() {
+            let is_linear = |constraint: &SymBoolExpr| {
+                !has_nonlinear_arithmetic(std::slice::from_ref(constraint))
+            };
+            let mut group = normalize_constraints_for_solver_cached(
+                cx,
+                std::slice::from_ref(arm),
+                &mut self.normalization_cache,
+            );
+            group.retain(|constraint| !compares_hash(constraint) && is_linear(constraint));
+            let arm_vars = collect_constraint_eval_vars(&group);
+            let mut names_word = !arm_vars.is_disjoint(&vars);
+            let met = eval_model_constraints(&group, &models[0]);
+            for (group_vars, constraints) in &groups {
+                if !group_vars.is_disjoint(&arm_vars) {
+                    names_word |= !group_vars.is_disjoint(&vars);
+                    group.extend(constraints.iter().filter(|other| is_linear(other)).cloned());
+                }
+            }
+            if !met
+                && names_word
+                && let Ok(values) = self.model(cx, &group)
+            {
+                let joined = if models.len() < MAX_JOINED_ARM_MODELS { models.len() } else { 1 };
+                for index in 0..joined {
+                    let mut model = models[index].clone();
+                    model.extend(values.iter().map(|(var, value)| (*var, *value)));
+                    if !models.iter().rev().any(|known| *known == model) {
+                        models.push(model);
+                    }
+                }
+                all_arms.extend(values);
+                unmet_arms.extend(group);
+            }
+        }
+        // Arms that each fix a part of one value only meet in a model of their own.
+        if !eval_model_constraints(&unmet_arms, &all_arms)
+            && let Ok(values) = self.model(cx, &unmet_arms)
+        {
+            all_arms.extend(values);
+        }
+        if !models.contains(&all_arms) {
+            models.push(all_arms);
+        }
+        models
     }
 
     fn model_normalized(
@@ -633,7 +836,7 @@ impl SmtLibSubprocessSolver {
                     let mut model =
                         parse_model_for_plan(cx, &output, constraints, &working_smt, &plan)?;
                     plan.expand_model(&mut model);
-                    validate_parsed_model(constraints, model).inspect(|model| {
+                    self.validated_model(constraints, model).inspect(|model| {
                         self.cache_sat_model(cache_key, model.clone());
                     })
                 }
@@ -667,7 +870,7 @@ impl SmtLibSubprocessSolver {
                     plan.expand_model(&mut model);
                     let conflicts = plan.find_conflicts(&model)?;
                     if conflicts.is_empty() {
-                        let model = validate_parsed_model(constraints, model)?;
+                        let model = self.validated_model(constraints, model)?;
                         self.cache_sat_model(cache_key, model.clone());
                         return Ok(model);
                     }
@@ -703,6 +906,22 @@ impl SmtLibSubprocessSolver {
             }
         }
         Err(SymbolicError::SolverUnknown)
+    }
+
+    /// Returns `model` if it satisfies `constraints`, and keeps it if only real hashes refute it.
+    fn validated_model(
+        &mut self,
+        constraints: &[SymBoolExpr],
+        model: SymbolicModel,
+    ) -> Result<SymbolicModel, SymbolicError> {
+        match validate_parsed_model(constraints, &model) {
+            Ok(()) => Ok(model),
+            Err(err) => {
+                self.refuted_model =
+                    matches!(err, SymbolicError::InvalidKeccakModel).then_some(model);
+                Err(err)
+            }
+        }
     }
 
     /// Decides the normalized groups of `constraints` that share no variable or congruent hash one
@@ -759,7 +978,7 @@ impl SmtLibSubprocessSolver {
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
         smt_constraints: &[SymBoolExpr],
-        mut congruence: Option<CongruencePlan>,
+        congruence: Option<CongruencePlan>,
         defer_hard_arith_without_witness: bool,
         split_mode: GroupSplitMode,
     ) -> Result<BranchFeasibility, SymbolicError> {
@@ -778,29 +997,51 @@ impl SmtLibSubprocessSolver {
             self.cache_unsat_superset(cache_key);
             return Ok(BranchFeasibility::Unsat);
         }
+        // Nearly every branch is asked about before its other side was decided, so only look for
+        // the answer to that side up front when its query already ran.
         if defer_hard_arith_without_witness
+            && split_mode == GroupSplitMode::All
             && let Some((condition, base)) = constraints.split_last()
-            && {
-                let normalized_base =
-                    normalize_sat_constraints(cx, base, &mut self.normalization_cache);
-                self.sat_cache.get(&normalized_base) == Some(&true)
-            }
-            && {
-                let mut complement = Vec::with_capacity(constraints.len());
-                complement.extend(base.iter().cloned());
-                complement.push(condition.clone().not(cx));
-                let normalized_complement =
-                    normalize_sat_constraints(cx, &complement, &mut self.normalization_cache);
-                self.sat_cache.get(&normalized_complement) == Some(&false)
-                    || self.has_cached_unsat_subset(&normalized_complement)
-            }
+            && self.normalization_cache.is_normalized(&branch_complement(cx, condition, base))
+            && self.complement_is_unsat(cx, condition, base)
         {
-            self.sat_cache_hits += 1;
-            trace!("is_sat: branch complement unsat cache hit");
-            self.cache_sat_result(cache_key, true);
+            self.cache_derived_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
 
+        let feasibility = self.decide_normalized(
+            cx,
+            constraints,
+            smt_constraints,
+            congruence,
+            defer_hard_arith_without_witness,
+            split_mode,
+        );
+        // Leaving the branch undecided can drop its path, so first look for any proof that decides
+        // its other side. This includes errors such as an exhausted query budget or a timeout,
+        // which the proof answers without a query.
+        if defer_hard_arith_without_witness
+            && matches!(feasibility, Ok(BranchFeasibility::NeedsSolver) | Err(_))
+            && let Some((condition, base)) = constraints.split_last()
+            && self.complement_is_unsat(cx, condition, base)
+        {
+            self.cache_derived_sat_result(cache_key, true);
+            return Ok(BranchFeasibility::Sat);
+        }
+        feasibility
+    }
+
+    /// Decides a conjunction that no cached result answers.
+    fn decide_normalized(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+        mut congruence: Option<CongruencePlan>,
+        defer_hard_arith_without_witness: bool,
+        split_mode: GroupSplitMode,
+    ) -> Result<BranchFeasibility, SymbolicError> {
+        let cache_key = smt_constraints.to_vec();
         let zero_witness = !constraints.is_empty()
             && eval_model_constraints(constraints, &SymbolicModel::default())
             && !constraints.iter().any(SymBoolExpr::contains_gasleft);
@@ -836,6 +1077,7 @@ impl SmtLibSubprocessSolver {
                 // sub-group has a witness whose union validates/repairs to a storage-consistent
                 // model, we avoid calling the external solver on the merged component.
                 let mut all_sat = true;
+                let mut deferred = Vec::new();
                 for group in &groups {
                     match self.is_sat_normalized(
                         cx,
@@ -843,6 +1085,34 @@ impl SmtLibSubprocessSolver {
                         group,
                         None,
                         defer_hard_arith_without_witness,
+                        GroupSplitMode::None,
+                    ) {
+                        Ok(BranchFeasibility::Unsat) => {
+                            self.cache_unsat_superset(cache_key);
+                            return Ok(BranchFeasibility::Unsat);
+                        }
+                        Ok(BranchFeasibility::Sat) => {}
+                        Ok(BranchFeasibility::NeedsSolver) => deferred.push(group),
+                        Err(SymbolicError::SolverUnknown) => all_sat = false,
+                        Err(err) => return Err(err),
+                    }
+                }
+                // Unless the component is deferred too, the solver gets its deferred groups first:
+                // the answer for a group also serves the other combinations that contain it.
+                if !deferred.is_empty() {
+                    all_sat &= hard_arith_fallback_first_vars(cx, smt_constraints)
+                        .is_none_or(|vars| vars > HARD_ARITH_DEFER_MAX_VARS);
+                }
+                for group in deferred {
+                    if !all_sat {
+                        break;
+                    }
+                    match self.is_sat_normalized(
+                        cx,
+                        group,
+                        group,
+                        None,
+                        false,
                         GroupSplitMode::None,
                     ) {
                         Ok(BranchFeasibility::Unsat) => {
@@ -1098,7 +1368,7 @@ impl SmtLibSubprocessSolver {
             }
         }
         if matches!(feasibility, Ok(BranchFeasibility::Sat)) {
-            self.cache_sat_result(cache_key.to_vec(), true);
+            self.cache_derived_sat_result(cache_key.to_vec(), true);
         }
         feasibility
     }
@@ -1131,10 +1401,19 @@ impl SmtLibSubprocessSolver {
         self.cache_model_result(key, model);
     }
 
+    /// Caches the result that a witness, a refutation or a solver query gave for `key`. The cache
+    /// still takes these results after derived ones have filled it, because each later path would
+    /// have to decide them again.
     fn cache_sat_result(&mut self, key: Vec<SymBoolExpr>, result: bool) {
         if !result && self.sat_cache.get(&key) != Some(&false) {
             self.index_unsat_key(&key);
         }
+        cache_result(&mut self.sat_cache, key, result, SYMBOLIC_SOLVER_DECIDED_CACHE_MAX_ENTRIES);
+        self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
+    }
+
+    /// Caches a result for `key` that follows from the cached results of its parts.
+    fn cache_derived_sat_result(&mut self, key: Vec<SymBoolExpr>, result: bool) {
         cache_result(&mut self.sat_cache, key, result, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
         self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
     }
@@ -1142,8 +1421,7 @@ impl SmtLibSubprocessSolver {
     /// Caches an exact `sat_cache` entry for a conjunction already known to have an unsat subset,
     /// without re-indexing the redundant superset in `unsat_by_anchor`.
     fn cache_unsat_superset(&mut self, key: Vec<SymBoolExpr>) {
-        cache_result(&mut self.sat_cache, key, false, SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES);
-        self.sat_cache_generation = self.sat_cache_generation.wrapping_add(1);
+        self.cache_derived_sat_result(key, false);
     }
 
     fn index_unsat_key(&mut self, key: &[SymBoolExpr]) {
@@ -1190,6 +1468,31 @@ impl SmtLibSubprocessSolver {
             self.hard_arith_fallback_misses.insert(smt_constraints.to_vec());
         }
         None
+    }
+
+    /// Returns whether cached results prove that `base` is satisfiable, but not together with the
+    /// negation of `condition`, so that `base` and `condition` are satisfiable.
+    fn complement_is_unsat(
+        &mut self,
+        cx: &mut SymCx,
+        condition: &SymBoolExpr,
+        base: &[SymBoolExpr],
+    ) -> bool {
+        let normalized_base = normalize_sat_constraints(cx, base, &mut self.normalization_cache);
+        if self.sat_cache.get(&normalized_base) != Some(&true) {
+            return false;
+        }
+        let complement = branch_complement(cx, condition, base);
+        let normalized_complement =
+            normalize_sat_constraints(cx, &complement, &mut self.normalization_cache);
+        if self.sat_cache.get(&normalized_complement) != Some(&false)
+            && !self.has_cached_unsat_subset(&normalized_complement)
+        {
+            return false;
+        }
+        self.sat_cache_hits += 1;
+        trace!("is_sat: branch complement unsat cache hit");
+        true
     }
 
     /// Returns whether an already-proved unsat constraint set is a subset of `key`.
@@ -1335,11 +1638,7 @@ impl SmtLibSubprocessSolver {
             ordered_commands.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>();
 
         let mut body = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
-        for &var in &vars {
-            let name = cx.symbol_name(var);
-            let _ = writeln!(body, "(declare-fun {name} () (_ BitVec 256))");
-        }
-        write_smt_assertions(cx, &mut body, smt_constraints)?;
+        write_smt_assertions(cx, &mut body, &vars, smt_constraints)?;
         body.push_str("(check-sat)\n");
         if model {
             body.push_str("(get-model)\n");
@@ -1535,9 +1834,19 @@ impl SmtLibSubprocessSolver {
     }
 
     /// Returns whether the query is false under both values of the condition of its first `Ite`,
-    /// as when it compares words from both arms of one merged branch.
+    /// as when it compares words from both arms of one merged branch. An `Ite` that a constraint
+    /// compares with zero comes last, as it rarely decides another constraint.
     fn refuted_by_ite_split(&mut self, cx: &mut SymCx, smt_constraints: &[SymBoolExpr]) -> bool {
-        let Some(condition) = smt_constraints.iter().find_map(|constraint| {
+        let (zero_checks, others) = smt_constraints.iter().partition::<Vec<_>, _>(|constraint| {
+            let check = match constraint.kind() {
+                SymBoolExprKind::Not(check) => check,
+                _ => constraint,
+            };
+            check
+                .zero_check_operand()
+                .is_some_and(|word| matches!(word.kind(), SymExprKind::Ite(..)))
+        });
+        let Some(condition) = others.into_iter().chain(zero_checks).find_map(|constraint| {
             constraint
                 .visit_exprs(&mut |word| match word.kind() {
                     SymExprKind::Ite(condition, _, _) => ControlFlow::Break(condition.clone()),
@@ -1551,11 +1860,23 @@ impl SmtLibSubprocessSolver {
         [condition, negated].into_iter().all(|branch| {
             let mut split = smt_constraints.to_vec();
             split.push(branch);
-            normalize_sat_constraints(cx, &split, &mut self.normalization_cache)
+            normalize_constraints_for_solver_cached(cx, &split, &mut self.normalization_cache)
                 .iter()
                 .any(|constraint| constraint.as_const() == Some(false))
         })
     }
+}
+
+/// Returns the constraints of the other side of the branch on `condition` after `base`.
+fn branch_complement(
+    cx: &mut SymCx,
+    condition: &SymBoolExpr,
+    base: &[SymBoolExpr],
+) -> Vec<SymBoolExpr> {
+    let mut complement = Vec::with_capacity(base.len() + 1);
+    complement.extend(base.iter().cloned());
+    complement.push(condition.clone().not(cx));
+    complement
 }
 
 fn cache_result<K, V>(cache: &mut HashMap<K, V>, key: K, value: V, max_entries: usize)
@@ -1571,9 +1892,9 @@ where
 /// hash that takes its value from the model, because equal inputs could then hash differently.
 fn is_witness(cx: &SymCx, constraints: &[SymBoolExpr], model: &SymbolicModel) -> bool {
     eval_model_constraints(constraints, model)
-        && !constraints_visit_bool(constraints, |expr| {
-            matches!(expr.kind(), SymExprKind::GasLeft(_) | SymExprKind::Hash { .. })
-        })
+        && !constraints
+            .iter()
+            .any(|constraint| constraint.contains_gasleft() || constraint.contains_symbolic_hash())
         && model_storage_consistent(cx, constraints, model)
 }
 
@@ -1694,9 +2015,10 @@ fn remove_witnessed_isolated_hash_constraints(
     cx: &mut SymCx,
     constraints: Vec<SymBoolExpr>,
 ) -> (Vec<SymBoolExpr>, Option<CongruencePlan>) {
-    if !constraints_visit_bool(&constraints, |expr| {
-        matches!(expr.kind(), SymExprKind::Keccak { .. } | SymExprKind::Hash { .. })
-    }) {
+    if !constraints
+        .iter()
+        .any(|constraint| constraint.contains_keccak() || constraint.contains_symbolic_hash())
+    {
         return (constraints, Some(CongruencePlan::default()));
     }
 
@@ -1759,41 +2081,26 @@ pub(super) fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicV
     contains_hash
 }
 
-/// Returns the variables of `constraints` in the order that [`SymBoolExpr::collect_vars`] on each
-/// in turn collects them, visiting the nodes that the constraints share once.
+/// Returns the variables that [`SymBoolExpr::collect_vars`] on each of `constraints` in turn
+/// collects.
 fn collect_constraint_vars<'a>(
     constraints: impl IntoIterator<Item = &'a SymBoolExpr>,
 ) -> SymbolicVars {
     let mut vars = SymbolicVars::default();
-    let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
-        vars.extend(expr.kind().get_var());
-        ControlFlow::Continue(())
-    });
+    for constraint in constraints {
+        constraint.collect_vars(&mut vars);
+    }
     vars
 }
 
-/// Returns the evaluation variables of `constraints` in the order that
-/// [`SymBoolExpr::collect_eval_vars`] on each in turn collects them, visiting the nodes that the
-/// constraints share once.
+/// Returns the variables that [`SymBoolExpr::collect_eval_vars`] on each of `constraints` in turn
+/// collects.
 fn collect_constraint_eval_vars(constraints: &[SymBoolExpr]) -> SymbolicVars {
     let mut vars = SymbolicVars::default();
-    let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
-        vars.extend(expr.kind().get_eval_var());
-        ControlFlow::Continue(())
-    });
+    for constraint in constraints {
+        constraint.collect_eval_vars(&mut vars);
+    }
     vars
-}
-
-/// Returns whether any word node of `constraints` satisfies `visitor`, visiting the nodes that the
-/// constraints share once.
-fn constraints_visit_bool(
-    constraints: &[SymBoolExpr],
-    mut visitor: impl FnMut(&SymExpr) -> bool,
-) -> bool {
-    visit_unique(std::iter::empty(), constraints, |expr| {
-        if visitor(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-    })
-    .is_break()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2226,8 +2533,8 @@ fn run_solver_commands(
         let mut saw_unsat = false;
         let mut saw_invalid_sat_model = false;
         let mut errors = Vec::new();
-        // The first invalid model's error, and how many later ones repeated it.
-        let mut invalid_model = None::<SymbolicError>;
+        // The first invalid model's error and output, and how many later ones repeated the error.
+        let mut invalid_model = None::<(SymbolicError, String)>;
         let mut repeated_invalid_models = 0;
         let mut decisive = None;
         let mut summaries = Vec::new();
@@ -2363,11 +2670,11 @@ fn run_solver_commands(
                         saw_invalid_sat_model = true;
                         errors.push(format!("{display}: {err}"));
                         match &invalid_model {
-                            Some(first) if first.to_string() == err.to_string() => {
+                            Some((first, _)) if first.to_string() == err.to_string() => {
                                 repeated_invalid_models += 1;
                             }
                             Some(_) => {}
-                            None => invalid_model = Some(err),
+                            None => invalid_model = Some((err, output)),
                         }
                         continue;
                     }
@@ -2445,16 +2752,17 @@ fn run_solver_commands(
             // One message serves when several solvers' models failed the same check and nothing
             // else went wrong. A solver that answered unsat disagrees with a model that only
             // contradicts the Keccak heuristic, so that disagreement stays a solver error.
+            // Otherwise such a model goes to the caller, which validates it again and can use it.
             match invalid_model {
-                Some(SymbolicError::InvalidKeccakModel) if saw_unsat => {
+                Some((SymbolicError::InvalidKeccakModel, _)) if saw_unsat => {
                     Err(SymbolicError::Solver(errors.join("; ")))
                 }
-                Some(SymbolicError::InvalidKeccakModel)
+                Some((SymbolicError::InvalidKeccakModel, output))
                     if repeated_invalid_models + 1 == errors.len() =>
                 {
-                    Err(SymbolicError::InvalidKeccakModel)
+                    Ok(output)
                 }
-                Some(err)
+                Some((err, _))
                     if repeated_invalid_models > 0
                         && repeated_invalid_models + 1 == errors.len() =>
                 {
@@ -2657,22 +2965,21 @@ impl SolverSession {
             }
             if self.output.pipes[0].is_none() {
                 if self.output.pipes[1].is_some() {
-                    let _ = self.output.read(SOLVER_CANCEL_CHECK_INTERVAL);
+                    let _ = self.output.read(SOLVER_EXIT_GRACE);
                 }
                 let stdout = String::from_utf8_lossy(&self.output.bytes[0]).into_owned();
                 let stderr = String::from_utf8_lossy(&self.output.bytes[1]).into_owned();
-                let outcome =
-                    match self.child.child_mut().wait_timeout(SOLVER_CANCEL_CHECK_INTERVAL) {
-                        Ok(Some(status)) => SolverProcessOutcome::Error(solver_exit_error(
-                            command, status, &stdout, &stderr,
-                        )),
-                        Ok(None) => SolverProcessOutcome::Error(
-                            "solver stdout closed before the query completed".to_string(),
-                        ),
-                        Err(err) => SolverProcessOutcome::Error(format!(
-                            "failed to query solver process status: {err}"
-                        )),
-                    };
+                let outcome = match self.child.child_mut().wait_timeout(SOLVER_EXIT_GRACE) {
+                    Ok(Some(status)) => SolverProcessOutcome::Error(solver_exit_error(
+                        command, status, &stdout, &stderr,
+                    )),
+                    Ok(None) => SolverProcessOutcome::Error(
+                        "solver stdout closed before the query completed".to_string(),
+                    ),
+                    Err(err) => SolverProcessOutcome::Error(format!(
+                        "failed to query solver process status: {err}"
+                    )),
+                };
                 return (outcome, delivered);
             }
             let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
@@ -2862,7 +3169,7 @@ fn is_z3_model_unavailable(
     stderr: &str,
 ) -> bool {
     let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
-    command.is_plain_z3()
+    command.is_z3()
         && smt.contains("(get-model)")
         && status.code() == Some(1)
         && stderr.trim().is_empty()
@@ -3099,9 +3406,9 @@ fn parse_and_validate_model(
     cx: &SymCx,
     output: &str,
     constraints: &[SymBoolExpr],
-) -> Result<SymbolicModel, SymbolicError> {
+) -> Result<(), SymbolicError> {
     let vars = collect_constraint_vars(constraints);
-    validate_parsed_model(constraints, parse_model_for_vars(cx, output, vars)?)
+    validate_parsed_model(constraints, &parse_model_for_vars(cx, output, vars)?)
 }
 
 fn parse_model_for_plan(
@@ -3135,17 +3442,17 @@ fn parse_model_for_vars(
 
 fn validate_parsed_model(
     constraints: &[SymBoolExpr],
-    model: SymbolicModel,
-) -> Result<SymbolicModel, SymbolicError> {
-    if eval_model_constraints(constraints, &model) {
-        return Ok(model);
+    model: &SymbolicModel,
+) -> Result<(), SymbolicError> {
+    if eval_model_constraints(constraints, model) {
+        return Ok(());
     }
     // Blame the hash heuristics only when every constraint the model fails depends on them, so an
     // unrelated encoding bug on a path that also hashes still fails loudly. A SHA256 hash the model
     // leaves free evaluates to the hash of its input, which the solver does not know.
     let keccak_only = constraints
         .iter()
-        .filter(|constraint| !eval_model_constraints(std::slice::from_ref(constraint), &model))
+        .filter(|constraint| !eval_model_constraints(std::slice::from_ref(constraint), model))
         .all(|constraint| {
             constraint.visit_bool(|expr| {
                 matches!(
@@ -3193,7 +3500,8 @@ fn parse_model_values(
     Ok(())
 }
 
-/// A model S-expression: solvers print each value as `(define-fun <name> () <sort> <term>)`.
+/// A model S-expression: solvers print each value as `(define-fun <name> () <sort> <term>)`, and
+/// Yices before 2.7 as `(= <name> <term>)`.
 enum ModelSexp<'a> {
     Atom(&'a str),
     List(Vec<Self>),
@@ -3224,23 +3532,32 @@ impl<'a> ModelSexp<'a> {
         insert_value: &mut impl FnMut(&str, U256),
     ) -> Result<(), SymbolicError> {
         let Self::List(items) = self else { return Ok(()) };
-        if let [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), sort, term] =
-            items.as_slice()
-            && args.is_empty()
-        {
-            // The integer encoding bounds every word to `[0, 2^256)`, so word values are
-            // nonnegative decimals; other integers belong to helper definitions.
-            if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
-                if let Ok(value) = U256::from_str_radix(value, 10) {
+        match items.as_slice() {
+            [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), sort, term]
+                if args.is_empty() =>
+            {
+                // The integer encoding bounds every word to `[0, 2^256)`, so word values are
+                // nonnegative decimals; other integers belong to helper definitions.
+                if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
+                    if let Ok(value) = U256::from_str_radix(value, 10) {
+                        insert_value(name, value);
+                    }
+                } else if let Some(value) = term.value(&mut HashMap::default())? {
                     insert_value(name, value);
                 }
-            } else if let Some(value) = term.value(&mut HashMap::default())? {
-                insert_value(name, value);
             }
-            return Ok(());
-        }
-        for item in items {
-            item.visit_definitions(insert_value)?;
+            // The body of a helper with arguments compares terms, not a name with its value.
+            [Self::Atom("define-fun"), ..] => {}
+            [Self::Atom("="), Self::Atom(name), term] => {
+                if let Some(value) = term.value(&mut HashMap::default())? {
+                    insert_value(name, value);
+                }
+            }
+            _ => {
+                for item in items {
+                    item.visit_definitions(insert_value)?;
+                }
+            }
         }
         Ok(())
     }

@@ -9,10 +9,12 @@ use alloy_consensus::BlockBody;
 use alloy_eips::{eip4895::Withdrawals, eip7691::BLOB_GASPRICE_UPDATE_FRACTION_PECTRA};
 use alloy_network::Network;
 use alloy_primitives::{
-    Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256,
+    Address, B256, Bytes, KECCAK256_EMPTY, U256,
     map::{AddressMap, B256Map, U256Map},
 };
-use alloy_rpc_types::{BlockOverrides, TransactionRequest, state::AccountOverride};
+use alloy_rpc_types::{
+    BlockOverrides, EIP1186AccountProofResponse, TransactionRequest, state::AccountOverride,
+};
 use anvil_core::eth::{
     block::Block,
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
@@ -299,6 +301,10 @@ fn deserialize_snapshot_code<'de, D: Deserializer<'de>>(
 /// maps it to evm2's absent account where execution requires it.
 #[auto_impl::auto_impl(&, Box)]
 pub trait DatabaseRef: Debug {
+    /// Starts batched upstream reads for storage slots later blocks are likely to access, see
+    /// [`SharedBackend::prefetch`](foundry_fork_db::SharedBackend::prefetch).
+    fn prefetch_ahead(&self, _slots: &[(Address, U256)]) {}
+
     /// Starts independent upstream reads for state a block is about to access.
     fn prefetch(&self, _accounts: &[Address], _slots: &[(Address, U256)]) {}
 
@@ -399,6 +405,20 @@ impl<ExtDB> CacheDB<ExtDB> {
         if account.account_state == AccountState::NotExisting {
             account.account_state = AccountState::StorageCleared;
         }
+    }
+
+    /// Returns the slots of `slots` whose value is not cached.
+    fn uncached_slots(&self, slots: &[(Address, U256)]) -> Vec<(Address, U256)> {
+        slots
+            .iter()
+            .copied()
+            .filter(|(address, slot)| {
+                self.cache.accounts.get(address).is_none_or(|account| {
+                    !account.account_state.is_storage_cleared()
+                        && !account.storage.contains_key(slot)
+                })
+            })
+            .collect()
     }
 }
 
@@ -669,22 +689,17 @@ pub(crate) fn commit_changes(cache: &mut Cache, changes: &BlockStateAccumulator)
 }
 
 impl<ExtDB: DatabaseRef> DatabaseRef for CacheDB<ExtDB> {
+    fn prefetch_ahead(&self, slots: &[(Address, U256)]) {
+        self.db.prefetch_ahead(&self.uncached_slots(slots));
+    }
+
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         let accounts = accounts
             .iter()
             .copied()
             .filter(|address| !self.cache.accounts.contains_key(address))
             .collect::<Vec<_>>();
-        let slots = slots
-            .iter()
-            .copied()
-            .filter(|(address, slot)| {
-                self.cache.accounts.get(address).is_none_or(|account| {
-                    !account.account_state.is_storage_cleared()
-                        && !account.storage.contains_key(slot)
-                })
-            })
-            .collect::<Vec<_>>();
+        let slots = self.uncached_slots(slots);
         self.db.prefetch(&accounts, &slots);
     }
 
@@ -825,6 +840,16 @@ pub trait MaybeFullDatabase: DatabaseRef {
         false
     }
 
+    /// Proves `address` and its storage `keys` from a state trie this database keeps up to date,
+    /// or returns `None` if it keeps none.
+    fn maybe_account_proof(
+        &self,
+        _address: Address,
+        _keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        None
+    }
+
     /// Clear the state and move it into a new `StateSnapshot`.
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot;
 
@@ -855,6 +880,14 @@ impl<'a, T: 'a + MaybeFullDatabase + ?Sized> MaybeFullDatabase for &'a T {
 
     fn is_persistent(&self) -> bool {
         T::is_persistent(self)
+    }
+
+    fn maybe_account_proof(
+        &self,
+        address: Address,
+        keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        T::maybe_account_proof(self, address, keys)
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -893,6 +926,14 @@ impl<T: MaybeFullDatabase + ?Sized> MaybeFullDatabase for Box<T> {
 
     fn is_persistent(&self) -> bool {
         T::is_persistent(self)
+    }
+
+    fn maybe_account_proof(
+        &self,
+        address: Address,
+        keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        T::maybe_account_proof(self, address, keys)
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -957,8 +998,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
             info.code_hash = KECCAK256_EMPTY;
             info.code = None;
         } else {
-            info.code_hash = keccak256(&code);
-            info.code = Some(Bytecode::from_stored(code));
+            info.set_code(Bytecode::from_stored(code));
         }
         self.insert_account(address, info);
         Ok(())
@@ -1257,6 +1297,10 @@ impl StateDb {
 }
 
 impl DatabaseRef for StateDb {
+    fn prefetch_ahead(&self, slots: &[(Address, U256)]) {
+        self.0.prefetch_ahead(slots);
+    }
+
     fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
         self.0.prefetch(accounts, slots);
     }
@@ -1681,6 +1725,7 @@ mod test {
     use alloy_consensus::Header;
     use alloy_eips::eip4895::Withdrawal;
     use alloy_network::AnyNetwork;
+    use alloy_primitives::keccak256;
     use alloy_provider::ProviderBuilder;
     use alloy_transport::mock::Asserter;
     use std::fs;

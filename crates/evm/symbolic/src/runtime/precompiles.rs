@@ -13,11 +13,11 @@ const BN254_FIELD_MODULUS: U256 =
 pub(crate) const P256VERIFY_ADDRESS: Address =
     address!("0x0000000000000000000000000000000000000100");
 
-/// Returns the number of the precompile at `address` if symbolic input to it is modeled.
+/// Returns the number of the Ethereum precompile at `address`, except for `P256VERIFY`.
 pub(crate) fn precompile_number(address: Address) -> Option<u8> {
     let (zeros, number) = address.as_slice().split_at(PRECOMPILE_ADDRESS_LEADING_ZEROS);
     match number[0] {
-        number @ 1..=10 if zeros.iter().all(|byte| *byte == 0) => Some(number),
+        number @ 1..=17 if zeros.iter().all(|byte| *byte == 0) => Some(number),
         _ => None,
     }
 }
@@ -142,6 +142,18 @@ pub(crate) fn execute_symbolic_precompile(
             Ok(Some(symbolic_fixed_len_precompile_output(cx, "blake2f", &input, input_len, 64)))
         }
         Some(10) => Err(SymbolicError::Unsupported("KZG handled by execute_kzg_precompile_call")),
+        Some(11..=17) => {
+            let input_len = input_len.as_usize_or("symbolic precompile input")?;
+            if input_len > input.len() {
+                return Err(SymbolicError::Unsupported("out-of-bounds symbolic precompile input"));
+            }
+            // The BLS12-381 precompiles charge for the length alone and accept zeros of any valid
+            // length. If zeros fail, every other input of this length does as well.
+            if execute_precompile(cx, executor, address, &vec![0; input_len], gas).is_none() {
+                return Ok(None);
+            }
+            Err(SymbolicError::Unsupported("symbolic precompile input"))
+        }
         None if address == P256VERIFY_ADDRESS => {
             let input_len = input_len.as_usize_or("symbolic precompile input")?;
             if input_len != 160 {

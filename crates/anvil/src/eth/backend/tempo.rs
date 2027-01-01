@@ -177,8 +177,8 @@ pub(crate) fn initialize_tempo_precompiles_funding(
     Ok(funding)
 }
 
-/// Loads the state [`fund_fork_test_accounts`] reads for `account`, so a fork database can fetch
-/// it concurrently before the write lock serializes those reads.
+/// Loads the state `fund_fork_test_accounts_funding` reads for `account`, so a fork database
+/// can fetch it concurrently before the write lock serializes those reads.
 pub fn prefetch_fork_test_account(
     db: &dyn DatabaseRef,
     account: Address,
@@ -204,16 +204,6 @@ pub fn prefetch_fork_test_account(
 /// chain. Unlike a mint, the top-up raises the supply cap by its amount, so the account can always
 /// pay fees and the token keeps the headroom it had for real mints. A balance set explicitly in
 /// the genesis alloc is left as is.
-pub fn fund_fork_test_accounts(
-    db: &mut dyn Db,
-    env: &EvmEnv,
-    genesis: &GenesisConfig,
-    hardfork: FoundryHardfork,
-) -> Result<(), BlockchainError> {
-    fund_fork_test_accounts_funding(db, env, genesis, hardfork).map(drop)
-}
-
-/// Like [`fund_fork_test_accounts`], and returns what it funded.
 pub(crate) fn fund_fork_test_accounts_funding(
     db: &mut dyn Db,
     env: &EvmEnv,

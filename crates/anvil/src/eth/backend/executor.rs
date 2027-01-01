@@ -97,6 +97,9 @@ pub(crate) struct EthereumBlockTransitions {
 /// See <https://eips.ethereum.org/EIPS/eip-4788>.
 const BEACON_ROOTS_HISTORY_BUFFER_LENGTH: u64 = 8191;
 
+/// Blocks and seconds per lookahead window of [`system_call_prefetch_keys`].
+const SYSTEM_CALL_PREFETCH_WINDOW: u64 = 16;
+
 /// Returns the accounts and storage slots the system calls of a block at `number` and `timestamp`
 /// read, so that a fork can fetch them at once instead of one round trip per read.
 ///
@@ -104,29 +107,53 @@ const BEACON_ROOTS_HISTORY_BUFFER_LENGTH: u64 = 8191;
 /// stores the timestamp and the root in slots `timestamp % 8191` and `timestamp % 8191 + 8191`,
 /// and the EIP-7002/7251 calls read their excess, count, queue head and queue tail (slots 0 to 3)
 /// after the transactions.
+///
+/// The third value holds the ring buffer slots of later blocks, nearest first, up to the end of
+/// the [`SYSTEM_CALL_PREFETCH_WINDOW`] after the block's.
+#[allow(clippy::type_complexity)]
 pub(crate) fn system_call_prefetch_keys(
     transitions: &EthereumBlockTransitions,
     number: u64,
     timestamp: u64,
-) -> (Vec<Address>, Vec<(Address, U256)>) {
+) -> (Vec<Address>, Vec<(Address, U256)>, Vec<(Address, U256)>) {
     let mut accounts = Vec::new();
     let mut slots = Vec::new();
+    let mut ahead = Vec::new();
     if number == 0 {
-        return (accounts, slots);
+        return (accounts, slots, ahead);
     }
+    let later = |value: u64| {
+        let start = value - value % SYSTEM_CALL_PREFETCH_WINDOW;
+        value.saturating_add(1)..start.saturating_add(2 * SYSTEM_CALL_PREFETCH_WINDOW)
+    };
+    let mut history = Vec::new();
+    let mut beacon = Vec::new();
+    let history_slot = |number: u64| {
+        (HISTORY_STORAGE_ADDRESS, U256::from((number - 1) % HISTORY_SERVE_WINDOW as u64))
+    };
+    let beacon_slots = |timestamp: u64| {
+        let slot = timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH;
+        [
+            (BEACON_ROOTS_ADDRESS, U256::from(slot)),
+            (BEACON_ROOTS_ADDRESS, U256::from(slot + BEACON_ROOTS_HISTORY_BUFFER_LENGTH)),
+        ]
+    };
     if transitions.hardfork >= EthereumHardfork::Prague {
-        let slot = (number - 1) % HISTORY_SERVE_WINDOW as u64;
         accounts.push(HISTORY_STORAGE_ADDRESS);
-        slots.push((HISTORY_STORAGE_ADDRESS, U256::from(slot)));
+        slots.push(history_slot(number));
+        history.extend(later(number).map(history_slot));
     }
     if transitions.hardfork >= EthereumHardfork::Cancun
         && transitions.eip4788
         && transitions.parent_beacon_block_root.is_some()
     {
-        let slot = timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH;
         accounts.push(BEACON_ROOTS_ADDRESS);
-        slots.push((BEACON_ROOTS_ADDRESS, U256::from(slot)));
-        slots.push((BEACON_ROOTS_ADDRESS, U256::from(slot + BEACON_ROOTS_HISTORY_BUFFER_LENGTH)));
+        slots.extend(beacon_slots(timestamp));
+        beacon.extend(later(timestamp).map(beacon_slots));
+    }
+    for distance in 0..history.len().max(beacon.len()) {
+        ahead.extend(history.get(distance));
+        ahead.extend(beacon.get(distance).into_iter().flatten());
     }
     if transitions.hardfork >= EthereumHardfork::Prague
         && !transitions.history_only
@@ -137,7 +164,7 @@ pub(crate) fn system_call_prefetch_keys(
             slots.extend((0..4u64).map(|slot| (address, U256::from(slot))));
         }
     }
-    (accounts, slots)
+    (accounts, slots, ahead)
 }
 
 /// Outputs of a complete block execution.
@@ -1239,7 +1266,7 @@ mod tests {
             execution_kind,
         };
 
-        let (accounts, slots) = system_call_prefetch_keys(
+        let (accounts, slots, ahead) = system_call_prefetch_keys(
             &transitions(EthereumHardfork::Prague, BlockExecutionKind::Complete),
             100,
             8191 * 2 + 5,
@@ -1262,9 +1289,34 @@ mod tests {
             expected.extend((0..4u64).map(|slot| (address, U256::from(slot))));
         }
         assert_eq!(slots, expected);
+        assert_eq!(ahead.len(), 27 + 2 * 28);
+        assert_eq!(
+            ahead[..3],
+            [
+                (HISTORY_STORAGE_ADDRESS, U256::from(100)),
+                (BEACON_ROOTS_ADDRESS, U256::from(6)),
+                (BEACON_ROOTS_ADDRESS, U256::from(6 + 8191)),
+            ]
+        );
+        assert!(ahead.iter().all(|key| !slots.contains(key)));
+
+        let keys = |number, timestamp| {
+            let (_, slots, ahead) = system_call_prefetch_keys(
+                &transitions(EthereumHardfork::Prague, BlockExecutionKind::Complete),
+                number,
+                timestamp,
+            );
+            (slots.into_iter().collect::<HashSet<_>>(), ahead.into_iter().collect::<HashSet<_>>())
+        };
+        let (own, ahead) = keys(100, 8191 * 2 + 5);
+        let window = own.union(&ahead).copied().collect::<HashSet<_>>();
+        for later in 1..12 {
+            let (own, _) = keys(100 + later, 8191 * 2 + 5 + later);
+            assert!(own.is_subset(&window), "block {later}");
+        }
 
         // A transaction prefix does not drain the request queues.
-        let (_, slots) = system_call_prefetch_keys(
+        let (_, slots, _) = system_call_prefetch_keys(
             &transitions(EthereumHardfork::Prague, BlockExecutionKind::TransactionPrefix),
             100,
             5,
@@ -1272,20 +1324,20 @@ mod tests {
         assert_eq!(slots.len(), 3);
 
         // Before Prague there is no block hash history nor request queues.
-        let (accounts, slots) = system_call_prefetch_keys(
+        let (accounts, slots, ahead) = system_call_prefetch_keys(
             &transitions(EthereumHardfork::Cancun, BlockExecutionKind::Complete),
             100,
             5,
         );
         assert_eq!(accounts, [BEACON_ROOTS_ADDRESS]);
-        assert_eq!(slots.len(), 2);
+        assert_eq!((slots.len(), ahead.len()), (2, 2 * 26));
 
         // The genesis block runs no system calls.
-        let (accounts, slots) = system_call_prefetch_keys(
+        let (accounts, slots, ahead) = system_call_prefetch_keys(
             &transitions(EthereumHardfork::Prague, BlockExecutionKind::Complete),
             0,
             5,
         );
-        assert!(accounts.is_empty() && slots.is_empty());
+        assert!(accounts.is_empty() && slots.is_empty() && ahead.is_empty());
     }
 }

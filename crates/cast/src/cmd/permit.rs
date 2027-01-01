@@ -90,8 +90,12 @@ impl PermitRequest {
             "Configured chain does not match the RPC chain"
         );
         let (network, _, signer, access_key) =
-            tempo::resolve_transaction_network_and_signer(&self.tx.tempo, &self.send_tx.eth)
-                .await?;
+            tempo::resolve_transaction_network_and_signer_with_config(
+                &self.tx.tempo,
+                &self.send_tx.eth,
+                &config,
+            )
+            .await?;
         ensure!(
             access_key.is_none(),
             "Tempo access keys cannot sign {name}; use a root account signer"
@@ -214,9 +218,9 @@ impl PermitRequest {
         if self.broadcast {
             let send = SendTxArgs::contract_call(target.into(), calldata, self.send_tx, self.tx);
             return if let Some(browser) = browser {
-                send.run_generic_with_browser::<N>(browser).await
+                send.run_generic_with_browser::<N>(Some(config), browser).await
             } else {
-                send.run_generic::<N>(wallet, None).await
+                send.run_generic::<N>(Some(config), wallet, None).await
             };
         }
         if shell::is_json() {

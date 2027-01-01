@@ -102,7 +102,9 @@ impl SymbolicExecutor {
             return Ok(outcome);
         }
 
-        let start = state.world.has_symbolic_address_aliases().then(|| state.clone());
+        let start = (matches!(kind, CreateKind::Create2)
+            || state.world.has_symbolic_address_aliases())
+        .then(|| state.clone());
         let value = state.stack.pop()?;
         let offset = state.stack.pop()?;
         let size = state.stack.pop()?;
@@ -154,8 +156,7 @@ impl SymbolicExecutor {
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
         if creator != state.address
-            && state.constrained_word(&mut self.cx, &creator_word).map(word_to_address)
-                != Some(creator)
+            && state.decided_address(&mut self.cx, &creator_word) != Some(creator)
         {
             return Err(SymbolicError::Unsupported("symbolic CREATE prank"));
         }
@@ -220,6 +221,12 @@ impl SymbolicExecutor {
         if let Some(mut start) = start {
             // The value transfer above may have queued its failure.
             start.constraints.clone_from(&state.constraints);
+            if let Some(named) =
+                start.creation_alias_condition(&mut self.cx, executor, &created_word)
+            {
+                self.fork_current_step_on_condition(&start, worklist, named);
+                return Ok(StepOutcome::Forked);
+            }
             let parts = [AccountPart::Code, AccountPart::Nonce, AccountPart::Storage];
             if self.fork_on_late_state(executor, &start, worklist, &created_word, &parts) {
                 return Ok(StepOutcome::Forked);
@@ -254,7 +261,6 @@ impl SymbolicExecutor {
             matches!(kind, CreateKind::Create).then_some(creator),
         )?;
         let mut failures = Vec::new();
-        let mut collides = false;
         let mut success_constraints = state.constraints.clone();
         for (collision, account) in collisions {
             success_constraints.push(collision.clone().not(&mut self.cx));
@@ -269,28 +275,24 @@ impl SymbolicExecutor {
                     );
                     continue;
                 }
-                collides = true;
                 failure.world = failure_world.clone();
-                match failure.alias_collided_address(&created_word, account) {
-                    Ok(()) => {
-                        self.fail_create_before_frame(executor, &mut failure)?;
-                        failures.push(failure);
-                    }
-                    // Only this collision path is beyond the model.
-                    Err(SymbolicError::Unsupported(reason)) => self.defer_incomplete(reason),
-                    Err(err) => return Err(err),
-                }
+                failure.alias_collided_address(&created_word, account);
+                self.fail_create_before_frame(executor, &mut failure)?;
+                failures.push(failure);
             }
         }
-        if collides && !self.is_sat_with_state(state, &success_constraints)? {
-            // Every path collides, and a deferred one leaves nothing to continue.
-            let Some(failure) = failures.pop() else { return Ok(StepOutcome::Forked) };
+        // Where every path collides, none is left for the creation.
+        if !failures.is_empty()
+            && !self.is_sat_with_state(state, &success_constraints)?
+            && let Some(failure) = failures.pop()
+        {
             *state = failure;
             worklist.extend(failures);
             return Ok(StepOutcome::Continue);
         }
         worklist.extend(failures);
         state.constraints = success_constraints;
+        state.separate_created_address(&mut self.cx, executor, &created_word, created);
 
         // In an equivalence check, the address may also have code or a nonce from before the run
         // or from a call into unknown code.
@@ -320,10 +322,10 @@ impl SymbolicExecutor {
             matches!(kind, CreateKind::Create) && state.starts_isolated_transaction(executor);
         let mut child = state.child(frame);
         child.pranks = callee_pranks;
+        state.share_cheatcode_access(executor, creator, &mut child);
         child.world = failure_world.clone();
         if isolated {
-            child.world.start_isolated_transaction();
-            child.call_depth_base = child.call_depth;
+            child.start_isolated_transaction(&mut self.cx);
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);

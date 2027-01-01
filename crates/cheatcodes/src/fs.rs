@@ -399,8 +399,7 @@ impl Cheatcode for getSelectorsCall {
                     .get_mut("abi")
                     .ok_or_else(|| fmt_err!("no `abi` field in artifact JSON"))?
                     .take();
-                let abi: alloy_json_abi::JsonAbi =
-                    serde_json::from_value(abi).map_err(|e| fmt_err!("{e}"))?;
+                let abi: alloy_json_abi::JsonAbi = serde_json::from_value(abi)?;
                 abi.functions().map(|f| f.selector()).collect()
             }
         };

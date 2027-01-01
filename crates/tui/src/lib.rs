@@ -2,27 +2,16 @@
 
 use crossterm::{
     cursor::Show,
-    event::{DisableMouseCapture, EnableMouseCapture, Event, read},
+    event::DisableMouseCapture,
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
-use ratatui::{
-    Frame, Terminal,
-    backend::{Backend, CrosstermBackend},
+    terminal::{LeaveAlternateScreen, disable_raw_mode},
 };
 use std::{
     env,
-    io::{IsTerminal, Result as IoResult, Stdout, Write, stdin, stdout},
-    ops::ControlFlow,
-    panic::{PanicHookInfo, set_hook, take_hook},
+    io::{IsTerminal, stdin, stdout},
+    panic::{set_hook, take_hook},
     sync::Arc,
-    thread::panicking,
 };
-
-/// The default terminal backend used by Foundry TUIs.
-pub type CrosstermTerminal = Terminal<CrosstermBackend<Stdout>>;
-
-type PanicHandler = Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>;
 
 /// The resolved mode for a requested TUI run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,112 +90,6 @@ impl TuiEnvironment {
 /// Detects whether a requested TUI should run interactively or fall back to line output.
 pub fn tui_mode() -> TuiMode {
     TuiEnvironment::detect().mode()
-}
-
-/// An interactive terminal application.
-pub trait TuiApp {
-    /// The reason the application exited.
-    type Exit;
-
-    /// Draws one frame.
-    fn draw(&mut self, frame: &mut Frame<'_>);
-
-    /// Handles one terminal event.
-    fn handle_event(&mut self, event: Event) -> ControlFlow<Self::Exit>;
-}
-
-/// Runs an interactive terminal application with the default Foundry terminal setup.
-pub fn run_app<App: TuiApp>(app: &mut App) -> IoResult<App::Exit> {
-    with_terminal(|terminal| run_app_inner(terminal, app))?
-}
-
-/// Runs an app only when the current environment supports an interactive TUI.
-pub fn run_app_if_interactive<App: TuiApp>(app: &mut App) -> IoResult<Option<App::Exit>> {
-    match tui_mode() {
-        TuiMode::Interactive => run_app(app).map(Some),
-        TuiMode::Fallback(_) => Ok(None),
-    }
-}
-
-fn run_app_inner<App: TuiApp>(
-    terminal: &mut CrosstermTerminal,
-    app: &mut App,
-) -> IoResult<App::Exit> {
-    loop {
-        terminal.draw(|frame| app.draw(frame))?;
-        match app.handle_event(read()?) {
-            ControlFlow::Continue(()) => {}
-            ControlFlow::Break(reason) => return Ok(reason),
-        }
-    }
-}
-
-/// Handles terminal setup and teardown for interactive TUIs.
-#[must_use]
-pub struct TerminalGuard<B: Backend + Write> {
-    terminal: Terminal<B>,
-    hook: Option<Arc<PanicHandler>>,
-}
-
-impl<B: Backend + Write> TerminalGuard<B> {
-    /// Runs a closure while the terminal is in alternate-screen raw mode.
-    pub fn with<T>(terminal: Terminal<B>, mut f: impl FnMut(&mut Terminal<B>) -> T) -> T {
-        let mut guard = Self { terminal, hook: None };
-        guard.setup();
-        f(&mut guard.terminal)
-    }
-
-    fn setup(&mut self) {
-        let previous = Arc::new(take_hook());
-        self.hook = Some(previous.clone());
-        // Restore terminal state before displaying the panic message.
-        set_hook(Box::new(move |info| {
-            Self::half_restore(&mut stdout());
-            (previous)(info)
-        }));
-
-        let _ = enable_raw_mode();
-        let _ = execute!(*self.terminal.backend_mut(), EnterAlternateScreen, EnableMouseCapture);
-        let _ = self.terminal.hide_cursor();
-        let _ = self.terminal.clear();
-    }
-
-    fn restore(&mut self) {
-        // Always restore terminal state on drop, even during panic unwinding.
-        // The panic hook installed in `setup()` may be replaced by external code,
-        // so `Drop` must not rely on it as the sole cleanup path.
-        Self::half_restore(self.terminal.backend_mut());
-
-        if !panicking() {
-            let _ = take_hook();
-            let prev = self.hook.take().unwrap();
-            let Ok(prev) = Arc::try_unwrap(prev) else {
-                unreachable!("`self.hook` is not the only reference to the panic hook")
-            };
-            set_hook(prev);
-        }
-
-        let _ = self.terminal.show_cursor();
-    }
-
-    fn half_restore(w: &mut impl Write) {
-        let _ = disable_raw_mode();
-        let _ = execute!(*w, LeaveAlternateScreen, DisableMouseCapture);
-    }
-}
-
-impl<B: Backend + Write> Drop for TerminalGuard<B> {
-    #[inline]
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
-/// Runs a closure with the default Foundry terminal setup.
-pub fn with_terminal<T>(f: impl FnMut(&mut CrosstermTerminal) -> T) -> IoResult<T> {
-    let backend = CrosstermBackend::new(stdout());
-    let terminal = Terminal::new(backend)?;
-    Ok(TerminalGuard::with(terminal, f))
 }
 
 /// Runs a closure that sets up its own raw-mode alternate screen, restoring the terminal before a

@@ -17,6 +17,7 @@ use alloy_primitives::{
     Address, B256, Bytes, U256,
     map::{AddressMap, B256Map},
 };
+use alloy_rpc_types::EIP1186AccountProofResponse;
 use evm2::evm::BlockStateAccumulator;
 use imbl::HashMap as PersistentMap;
 use parking_lot::Mutex;
@@ -522,6 +523,14 @@ impl Db for StateRootDb {
 impl MaybeFullDatabase for StateRootDb {
     fn maybe_as_full_db(&self) -> Option<&AddressMap<DbAccount>> {
         MaybeFullDatabase::maybe_as_full_db(&self.inner)
+    }
+
+    fn maybe_account_proof(
+        &self,
+        address: Address,
+        keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        self.state_root.lock().prove(&self.inner.inner.cache.accounts, address, keys)
     }
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {

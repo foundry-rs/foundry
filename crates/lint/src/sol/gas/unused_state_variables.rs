@@ -1,17 +1,16 @@
 use super::UnusedStateVariables;
 use crate::{
     linter::{LateLintPass, LintContext},
-    sol::{Severity, SolLint},
+    sol::{Severity, SolLint, analysis::ExprVisitor},
 };
 use solar::{
     ast::ContractKind,
-    interface::data_structures::Never,
     sema::{
         Gcx,
         hir::{self, Visit as _},
     },
 };
-use std::{collections::HashSet, ops::ControlFlow};
+use std::collections::HashSet;
 
 declare_forge_lint!(
     UNUSED_STATE_VARIABLES,
@@ -33,7 +32,9 @@ impl<'gcx> LateLintPass<'gcx> for UnusedStateVariables {
 
         // Functions (including modifier call args) and state variable initializers cover every
         // variable reference in the contract.
-        let mut collector = UsedVarCollector { gcx, used: HashSet::new() };
+        let mut used = HashSet::new();
+        let mut collector =
+            ExprVisitor { hir: &gcx.hir, f: |expr| used.extend(gcx.resolved_variable(expr)) };
         for func_id in contract.all_functions() {
             let _ = collector.visit_nested_function(func_id);
         }
@@ -44,27 +45,9 @@ impl<'gcx> LateLintPass<'gcx> for UnusedStateVariables {
         // Constants and immutables do not occupy storage slots.
         for var_id in contract.variables() {
             let var = gcx.hir.variable(var_id);
-            if !var.is_constant() && !var.is_immutable() && !collector.used.contains(&var_id) {
+            if !var.is_constant() && !var.is_immutable() && !used.contains(&var_id) {
                 ctx.emit(&UNUSED_STATE_VARIABLES, var.span);
             }
         }
-    }
-}
-
-struct UsedVarCollector<'gcx> {
-    gcx: Gcx<'gcx>,
-    used: HashSet<hir::VariableId>,
-}
-
-impl<'gcx> hir::Visit<'gcx> for UsedVarCollector<'gcx> {
-    type BreakValue = Never;
-
-    fn hir(&self) -> &'gcx hir::Hir<'gcx> {
-        &self.gcx.hir
-    }
-
-    fn visit_expr(&mut self, expr: &'gcx hir::Expr<'gcx>) -> ControlFlow<Self::BreakValue> {
-        self.used.extend(self.gcx.resolved_variable(expr));
-        self.walk_expr(expr)
     }
 }

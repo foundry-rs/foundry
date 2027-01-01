@@ -14,4 +14,3 @@ workspace = true
 
 [dependencies]
 crossterm.workspace = true
-ratatui = { workspace = true, features = ["crossterm"] }

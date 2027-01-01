@@ -1675,8 +1675,11 @@ fn inner_revert_to_state<FEN: FoundryEvmNetwork>(
     } else {
         RevertStateSnapshotAction::RevertKeep
     };
+    let capture = ccx.state.snapshot_restores.retains_next();
     let (evm, db) = ccx.evm_db_mut();
-    let Some(replaced) = db.revert_state(snapshot_id, evm, action, ExecutionPhase::InFlight) else {
+    let Some(replaced) =
+        db.revert_state(snapshot_id, evm, action, ExecutionPhase::InFlight, capture)
+    else {
         return Ok(false.abi_encode());
     };
     let switched = ccx.active_fork_id() != fork_id;
@@ -2410,6 +2413,9 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
         ..Default::default()
     };
 
+    // Creating an identifier resolves every type of its layout, so each layout keeps one.
+    let mut identifiers = HashMap::<_, SlotIdentifier>::default();
+
     // Now process the records
     ccx.state.recorded_account_diffs().for_each(|account_access| {
         // Record account balance diffs.
@@ -2484,7 +2490,9 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
                             .and_then(|slots| slots.get(&storage_access.account));
 
                         let slot_info = layout.and_then(|layout| {
-                            let decoder = SlotIdentifier::new(layout.clone());
+                            let decoder = identifiers
+                                .entry(Arc::as_ptr(layout))
+                                .or_insert_with(|| SlotIdentifier::new(layout.clone()));
                             decoder.identify(&storage_access.slot, mapping_slots).or_else(|| {
                                 let values = current_values.get_or_insert_with(|| {
                                     raw_changes_by_slot

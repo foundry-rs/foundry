@@ -39,7 +39,6 @@ jobs:
           script: |
             const usage = [
               '**Usage:** `derek bench <subcommand> [args]` (also `decofe bench ...`).\n',
-              '- `bench invariant [compare-ref=REF] [timeout=N] [workers=N] [trials=N] [paired-seeds=true|false] [benchmark-type=property|optimization]`\n',
               '- `bench symex [compare-ref=REF] [timeout=N]`\n',
               '- `bench test [compare-ref=REF] [timeout=N] [isolate=true|false]`\n',
               '- `bench build [compare-ref=REF] [timeout=N] [cache=true|false]`\n',
@@ -87,7 +86,7 @@ jobs:
             const subcommand = subMatch ? subMatch[1].toLowerCase() : '';
             const rawArgs = (subMatch ? afterBench.slice(subMatch[0].length) : afterBench).trim();
 
-            const supported = new Set(['invariant', 'symex', 'test', 'build', 'fuzz', 'coverage', 'all']);
+            const supported = new Set(['symex', 'test', 'build', 'fuzz', 'coverage', 'all']);
             if (!subcommand) {
               await failWithComment('Missing bench subcommand.');
               return;
@@ -194,129 +193,45 @@ jobs:
               ].join(','),
             };
 
-            let payload;
-            let summary;
+            const opts = {
+              'compare-ref': 'master',
+              timeout: '600',
+            };
 
-            if (subcommand === 'invariant') {
-              const opts = {
-                'compare-ref': 'master',
-                timeout: '3600',
-                workers: '',
-                trials: '6',
-                'paired-seeds': 'false',
-                'benchmark-type': 'property',
-              };
-              const { unknown, invalid } = parseArgs(
-                opts,
-                new Set(['compare-ref']),
-                new Set(['timeout', 'workers', 'trials']),
-                {
-                  'benchmark-type': new Set(['property', 'optimization']),
-                  'paired-seeds': new Set(['true', 'false']),
-                },
-              );
-
-              const safeRef = /^[A-Za-z0-9._/-]{1,128}$/;
-              if (!safeRef.test(opts['compare-ref'])) {
-                invalid.push("`compare-ref` may only contain letters, numbers, '.', '_', '-', and '/'");
-              }
-              const timeout = Number(opts.timeout);
-              if (!Number.isInteger(timeout) || timeout < 60 || timeout > 14400) {
-                invalid.push('`timeout` must be between 60 and 14400 seconds');
-              }
-              if (opts.workers) {
-                const workers = Number(opts.workers);
-                if (!Number.isInteger(workers) || workers < 1 || workers > 256) {
-                  invalid.push('`workers` must be between 1 and 256');
-                }
-              }
-              const trials = Number(opts.trials);
-              if (!Number.isInteger(trials) || trials < 1 || trials > 20) {
-                invalid.push('`trials` must be between 1 and 20');
-              }
-
-              const errors = [];
-              if (unknown.length) errors.push(`Unknown argument(s): \`${unknown.join('`, `')}\``);
-              if (invalid.length) errors.push(`Invalid value(s): ${invalid.join(', ')}`);
-              if (errors.length) {
-                await failWithComment(`Invalid \`bench invariant\` command\n\n${errors.join('\n')}`);
-                return;
-              }
-
-              // PR identity + safe knobs only; the rest comes from server defaults.
-              payload = {
-                repository: repoFullName,
-                // Wire event matches the existing sensor/template; command is renamed.
-                event: 'scfuzzbench',
-                data: {
-                  pr_number: String(context.issue.number),
-                  head_repo: pr.head.repo.full_name,
-                  actor,
-                  foundry_git_ref: pr.head.sha,
-                  foundry_label: `pr-${context.issue.number}`,
-                  compare_foundry_git_ref: opts['compare-ref'],
-                  compare_foundry_label: opts['compare-ref'].replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 64),
-                  benchmark_type: opts['benchmark-type'],
-                  timeout_seconds: opts.timeout,
-                  workers: opts.workers,
-                  trials: opts.trials,
-                  paired_seeds: opts['paired-seeds'],
-                },
-              };
-
-              summary = [
-                `subcommand: \`invariant\``,
-                `PR SHA: \`${pr.head.sha.slice(0, 12)}\``,
-                `compare-ref: \`${opts['compare-ref']}\``,
-                `timeout: \`${opts.timeout}s\``,
-                opts.workers ? `workers: \`${opts.workers}\`` : 'workers: `default`',
-                `trials: \`${opts.trials}\``,
-                `paired-seeds: \`${opts['paired-seeds']}\``,
-                `benchmark-type: \`${opts['benchmark-type']}\``,
-              ].join(', ');
+            const boolArgs = new Set();
+            if (subcommand === 'test') {
+              opts.isolate = 'true';
+              boolArgs.add('isolate');
+            }
+            if (subcommand === 'build') {
+              opts.cache = 'false';
+              boolArgs.add('cache');
             }
 
-            if (subcommand !== 'invariant') {
-              const opts = {
-                'compare-ref': 'master',
-                timeout: '600',
-              };
+            const { unknown, invalid } = parseFoundryBenchArgs(opts, boolArgs);
 
-              const boolArgs = new Set();
-              if (subcommand === 'test') {
-                opts.isolate = 'true';
-                boolArgs.add('isolate');
-              }
-              if (subcommand === 'build') {
-                opts.cache = 'false';
-                boolArgs.add('cache');
-              }
-
-              const { unknown, invalid } = parseFoundryBenchArgs(opts, boolArgs);
-
-              let benchmarks = foundryBenchmarksBySubcommand[subcommand];
-              const extra = [];
-              if (subcommand === 'test') {
-                benchmarks = opts.isolate === 'true' ? 'forge_isolate_test' : 'forge_test';
-                extra.push(`isolate: \`${opts.isolate}\``);
-              } else if (subcommand === 'build') {
-                benchmarks = opts.cache === 'true' ? 'forge_build_with_cache' : 'forge_build_no_cache';
-                extra.push(`cache: \`${opts.cache}\``);
-              }
-
-              const errors = [];
-              if (unknown.length) errors.push(`Unknown argument(s): \`${unknown.join('`, `')}\``);
-              if (invalid.length) errors.push(`Invalid value(s): ${invalid.join(', ')}`);
-              if (errors.length) {
-                await failWithComment(`Invalid \`bench ${subcommand}\` command\n\n${errors.join('\n')}`);
-                return;
-              }
-
-              // PR identity + safe knobs only; benchmark targets and pod sizing
-              // are owned by the server-side foundry-bench workflow.
-              payload = buildFoundryBenchPayload(opts, benchmarks);
-              summary = foundryBenchSummary(opts, benchmarks, extra);
+            let benchmarks = foundryBenchmarksBySubcommand[subcommand];
+            const extra = [];
+            if (subcommand === 'test') {
+              benchmarks = opts.isolate === 'true' ? 'forge_isolate_test' : 'forge_test';
+              extra.push(`isolate: \`${opts.isolate}\``);
+            } else if (subcommand === 'build') {
+              benchmarks = opts.cache === 'true' ? 'forge_build_with_cache' : 'forge_build_no_cache';
+              extra.push(`cache: \`${opts.cache}\``);
             }
+
+            const errors = [];
+            if (unknown.length) errors.push(`Unknown argument(s): \`${unknown.join('`, `')}\``);
+            if (invalid.length) errors.push(`Invalid value(s): ${invalid.join(', ')}`);
+            if (errors.length) {
+              await failWithComment(`Invalid \`bench ${subcommand}\` command\n\n${errors.join('\n')}`);
+              return;
+            }
+
+            // PR identity + safe knobs only; benchmark targets and pod sizing
+            // are owned by the server-side foundry-bench workflow.
+            const payload = buildFoundryBenchPayload(opts, benchmarks);
+            const summary = foundryBenchSummary(opts, benchmarks, extra);
 
             core.setOutput('actor', actor);
             core.setOutput('subcommand', subcommand);

@@ -30,7 +30,10 @@ use evm2::EvmFeatures;
 use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{ChainValueParser, RpcOpts, TracingArgs, TransactionOpts},
-    utils::{TraceResult, get_chain, get_provider, load_config_from_provider, parse_ether_value},
+    utils::{
+        TraceResult, get_chain, get_provider, load_config_from_provider, parse_ether_value,
+        validate_tempo_network,
+    },
 };
 use foundry_common::{
     abi::{encode_function_args, get_func},
@@ -276,7 +279,7 @@ impl CallArgs {
         evm_opts.fork_url = Some(config.get_rpc_url_or_localhost_http()?.into_owned());
         let has_tempo_session = self.tx.tempo.session_id()?.is_some();
         let requires_tempo = self.tx.tempo.is_tempo() || has_tempo_session;
-        super::validate_tempo_network(&config, requires_tempo)?;
+        validate_tempo_network(&config, requires_tempo)?;
         if requires_tempo {
             evm_opts.networks = NetworkConfigs::with_tempo();
         } else if !evm_opts.networks.has_network_selection()
@@ -842,7 +845,7 @@ impl CallArgs {
         let figment = self.rpc.clone().into_figment(self.with_local_artifacts).merge(&self);
         let config = load_config_from_provider(figment)?;
         let has_tempo_session = self.tx.tempo.session_id()?.is_some();
-        super::validate_tempo_network(&config, self.tx.tempo.is_tempo() || has_tempo_session)?;
+        validate_tempo_network(&config, self.tx.tempo.is_tempo() || has_tempo_session)?;
         if has_tempo_session {
             eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --curl");
         }

@@ -157,10 +157,6 @@ struct AnvilNodeInfoProbe {
 }
 
 impl AnvilNodeInfoProbe {
-    const fn new(identified: bool, skip: bool) -> Self {
-        Self { identified, skip, inconclusive: false }
-    }
-
     async fn request(
         &mut self,
         provider: &RetryProvider,
@@ -541,7 +537,7 @@ Chain ID
         }
 
         if let Some(generator) = &self.account_generator {
-            let phrase = generator.get_phrase().to_string();
+            let phrase = generator.phrase.clone();
             let derivation_path = generator.get_derivation_path().to_string();
 
             wallet_description.insert("derivation_path".to_string(), derivation_path);
@@ -1277,7 +1273,7 @@ impl NodeConfig {
     }
 
     const fn node_info_probe(&self, identified: bool) -> AnvilNodeInfoProbe {
-        AnvilNodeInfoProbe::new(identified, self.no_fork_node_info)
+        AnvilNodeInfoProbe { identified, skip: self.no_fork_node_info, inconclusive: false }
     }
 
     /// Sets the `fork_headers` to use with fork RPC endpoints
@@ -1501,7 +1497,7 @@ impl NodeConfig {
             let mnemonic = self
                 .account_generator
                 .as_ref()
-                .map_or(DEFAULT_MNEMONIC, |generator| generator.get_phrase());
+                .map_or(DEFAULT_MNEMONIC, |generator| generator.phrase.as_str());
             TempoConsensus::default_seed(mnemonic)
         })
     }
@@ -2508,6 +2504,12 @@ latest block number: {latest_block}"
         } else {
             SharedBackend::new_with_anchor(backend_provider, block_chain_db.clone(), anchor)?
         };
+        if std::iter::once(&eth_rpc_url)
+            .chain(&self.fork_urls)
+            .all(|url| ProviderBuilder::<AnyNetwork>::new(url).is_http())
+        {
+            backend.enable_account_batching()?;
+        }
         // The handler gets its own thread and runtime: `SharedBackend` reads block the calling
         // thread via `block_in_place`, so under enough concurrent reads they can occupy every
         // thread of the node's runtime and leave none to poll the handler they wait on.
@@ -2829,10 +2831,6 @@ impl AccountGenerator {
         self
     }
 
-    fn get_phrase(&self) -> &str {
-        &self.phrase
-    }
-
     #[must_use]
     pub fn chain_id(mut self, chain_id: impl Into<u64>) -> Self {
         self.chain_id = chain_id.into();
@@ -3136,11 +3134,7 @@ mod tests {
             source_chain_id: 1,
             network: Some(NetworkVariant::Ethereum),
             network_profile: Some(NetworkConfigs::default()),
-            hardfork: None,
-            blob_params: None,
-            instance_id: None,
-            source_fork_block_number: None,
-            source_fork_block_hash: None,
+            ..Default::default()
         };
         let mut config =
             NodeConfig::test().with_eth_rpc_url(Some("http://localhost:8545".to_string()));
@@ -3182,10 +3176,8 @@ mod tests {
             network: Some(NetworkVariant::Ethereum),
             network_profile: Some(NetworkConfigs::default()),
             hardfork: Some(EthereumHardfork::Prague.into()),
-            blob_params: None,
             instance_id: Some(B256::with_last_byte(1)),
-            source_fork_block_number: None,
-            source_fork_block_hash: None,
+            ..Default::default()
         };
 
         let error = NodeConfig::test()

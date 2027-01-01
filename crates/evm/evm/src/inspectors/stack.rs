@@ -1211,8 +1211,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         }
 
         let stop = result.stop;
-        let backend = Some(&mut *self.backend);
-        let cheats = self.cheatcodes.as_deref_mut();
         'inspectors: {
             if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
                 transient.exit_node();
@@ -1229,8 +1227,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             if let Some(recorder) = &mut self.inner.debug_recorder {
                 Inspector::<TypesFor<FEN>>::call_end(&mut **recorder, interp, message, result);
             }
-            if let (Some(cheats), Some(backend)) = (cheats, backend)
-                && changed!(result, stop, cheats.call_end_hook(interp, message, result, backend))
+            if let Some(cheats) = self.cheatcodes.as_deref_mut()
+                && changed!(
+                    result,
+                    stop,
+                    cheats.call_end_hook(interp, message, result, self.backend)
+                )
             {
                 break 'inspectors;
             }
@@ -1265,8 +1267,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         }
 
         let stop = result.stop;
-        let backend = Some(&mut *self.backend);
-        let cheats = self.cheatcodes.as_deref_mut();
         'inspectors: {
             if let Some(line_coverage) = &mut self.inner.line_coverage
                 && changed!(
@@ -1297,8 +1297,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             if let Some(recorder) = &mut self.inner.debug_recorder {
                 Inspector::<TypesFor<FEN>>::create_end(&mut **recorder, interp, message, result);
             }
-            if let (Some(cheats), Some(backend)) = (cheats, backend)
-                && changed!(result, stop, cheats.create_end_hook(interp, message, result, backend))
+            if let Some(cheats) = self.cheatcodes.as_deref_mut()
+                && changed!(
+                    result,
+                    stop,
+                    cheats.create_end_hook(interp, message, result, self.backend)
+                )
             {
                 break 'inspectors;
             }
@@ -1837,6 +1841,41 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         outcome
     }
 
+    /// Opens a call or create frame and returns the transaction's root depth.
+    fn start_frame(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>, depth: u16) -> u16 {
+        if let Some(provenance) =
+            self.cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut())
+        {
+            provenance.enter_frame::<FEN>(usize::from(depth), interp);
+        }
+
+        // A transaction handler can run the top-level calls below the transaction, such as
+        // Tempo's for the calls of an AA transaction.
+        let root = interp.host().initial_call_depth();
+        if depth == root && !self.inner.in_inner_context {
+            self.top_level_frame_start(interp);
+        }
+        if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
+            revert_diag.frame_start();
+        }
+        root
+    }
+
+    fn finish_frame(
+        &mut self,
+        interp: &InterpreterFor<'_, '_, FEN>,
+        depth: u16,
+        result: &MessageResultFor<FEN>,
+    ) {
+        if let Some(cheatcodes) = &mut self.cheatcodes {
+            cheatcodes.finish_failure_frame(usize::from(depth), interp, result);
+        }
+        if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
+            revert_diag.frame_end();
+        }
+        self.restore_cheat_stepped();
+    }
+
     /// Invoked at the beginning of a new top-level frame, at the EVM's initial call depth.
     fn top_level_frame_start(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         warm_arbitrum_system_contract::<FEN>(interp);
@@ -2331,23 +2370,8 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             // jumps for each.
             cancellation::poll_soon();
         }
-        if let Some(provenance) =
-            self.cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut())
-        {
-            provenance.enter_frame::<FEN>(usize::from(message.depth), interp);
-        }
-
         let depth = message.depth;
-        // A transaction handler can run the top-level calls below the transaction, such as
-        // Tempo's for the calls of an AA transaction.
-        let root = interp.host().initial_call_depth();
-        if depth == root && !self.inner.in_inner_context {
-            self.top_level_frame_start(interp);
-        }
-
-        if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
-            revert_diag.frame_start();
-        }
+        let root = self.start_frame(interp, depth);
 
         // Delegate calls run inside a call that was already simulated.
         if self.inner.fork_prefetch
@@ -2530,14 +2554,7 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         }
 
         self.do_call_end(interp, message, result);
-
-        if let Some(cheatcodes) = &mut self.cheatcodes {
-            cheatcodes.finish_failure_frame(usize::from(message.depth), interp, result);
-        }
-        if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
-            revert_diag.frame_end();
-        }
-        self.restore_cheat_stepped();
+        self.finish_frame(interp, message.depth, result);
     }
 
     fn create(
@@ -2565,23 +2582,8 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             self.inner.suspended_stepped.pop();
             return self.call(interp, message);
         }
-        if let Some(provenance) =
-            self.cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut())
-        {
-            provenance.enter_frame::<FEN>(usize::from(message.depth), interp);
-        }
-
         let depth = message.depth;
-        // A transaction handler can run the top-level calls below the transaction, such as
-        // Tempo's for the calls of an AA transaction.
-        let root = interp.host().initial_call_depth();
-        if depth == root && !self.inner.in_inner_context {
-            self.top_level_frame_start(interp);
-        }
-
-        if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
-            revert_diag.frame_start();
-        }
+        let root = self.start_frame(interp, depth);
 
         if let Some(tracer) = self.inner.tracer.as_deref_mut() {
             crate::utils::cold_path();
@@ -2684,14 +2686,7 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         }
 
         self.do_create_end(interp, message, result);
-
-        if let Some(cheatcodes) = &mut self.cheatcodes {
-            cheatcodes.finish_failure_frame(usize::from(message.depth), interp, result);
-        }
-        if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
-            revert_diag.frame_end();
-        }
-        self.restore_cheat_stepped();
+        self.finish_frame(interp, message.depth, result);
     }
 
     fn selfdestruct(

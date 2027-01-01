@@ -349,16 +349,7 @@ fn submitted_tempo_fee_token(request: &SerializedRequest) -> Option<Option<Addre
 /// or the RPC (see [`resolve_sender_network`]).
 ///
 /// Also returns the chain when it is configured or was read from the RPC, so that callers do not
-/// request it again.
-pub(crate) async fn resolve_transaction_network_and_signer(
-    tempo: &TempoOpts,
-    eth: &EthereumOpts,
-) -> Result<(NetworkVariant, Option<Chain>, Option<WalletSigner>, Option<TempoAccountsWallet>)> {
-    let config = eth.load_config()?;
-    resolve_transaction_network_and_signer_with_config(tempo, eth, &config).await
-}
-
-/// Resolves the transaction network and signer using an already loaded configuration.
+/// request it again. Takes the configuration the caller loaded, so it is loaded once.
 pub(crate) async fn resolve_transaction_network_and_signer_with_config(
     tempo: &TempoOpts,
     eth: &EthereumOpts,

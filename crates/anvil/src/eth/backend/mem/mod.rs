@@ -86,8 +86,7 @@ use alloy_network::{
     UnknownTypedTransaction,
 };
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
-    address, hex, keccak256,
+    Address, B256, Bloom, Bytes, FixedBytes, Signature, TxKind, U64, U256, address, hex, keccak256,
     map::{AddressMap, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{Decodable, Encodable};
@@ -2298,10 +2297,6 @@ impl<N: Network> Backend<N> {
         self.fees.set_gas_price(price)
     }
 
-    pub fn elasticity(&self) -> f64 {
-        self.fees.elasticity()
-    }
-
     /// Returns the total difficulty of the chain until this block
     ///
     /// Note: this will always be `0` in memory mode
@@ -2872,16 +2867,19 @@ impl<N: Network> Backend<N> {
             parent_beacon_block_root,
             execution_kind,
         );
-        if self.is_fork()
+        let ahead = if self.is_fork()
             && let Some(transitions) = &transitions
         {
-            let (accounts, slots) = system_call_prefetch_keys(
+            let (accounts, slots, ahead) = system_call_prefetch_keys(
                 transitions,
                 evm_env.block_env.number.saturating_to(),
                 evm_env.block_env.timestamp.saturating_to(),
             );
             db.prefetch(&accounts, &slots);
-        }
+            ahead
+        } else {
+            Vec::new()
+        };
         let opts = self.evm_options_at(evm_env, hardfork);
         if self.is_fork() {
             prefetch_transactions(
@@ -2943,6 +2941,8 @@ impl<N: Network> Backend<N> {
             );
             let output = executor.inspector.take_deferred_output();
             let (result, state, bal) = executor.finish()?;
+            // After the block's reads, so that these requests never compete with them.
+            db.prefetch_ahead(&ahead);
             Ok(ExecutedBlock { pool, result, state, bal, output })
         })
     }
@@ -3708,6 +3708,17 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
     let proof =
         builder.take_proof_nodes().into_nodes_sorted().into_iter().map(|(_, v)| v).collect();
 
+    account_proof(db, address, keys, proof, |account| prove_storage(&account.storage, keys))
+}
+
+/// Builds the proof response of `address` and its storage `keys` from the account's trie proof.
+fn account_proof(
+    db: &AddressMap<DbAccount>,
+    address: Address,
+    keys: &[B256],
+    proof: Vec<Bytes>,
+    prove_storage: impl FnOnce(&DbAccount) -> (B256, Vec<Vec<Bytes>>),
+) -> AccountProof {
     // An account that is not in the state trie has zero code and storage hashes, and its storage
     // entries have empty proofs.
     let Some(account) =
@@ -3724,7 +3735,7 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
         };
     };
 
-    let (storage_hash, storage_proofs) = prove_storage(&account.storage, keys);
+    let (storage_hash, storage_proofs) = prove_storage(account);
 
     AccountProof {
         address,

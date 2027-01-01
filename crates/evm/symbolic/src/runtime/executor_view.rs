@@ -32,6 +32,9 @@ pub(crate) trait AcceptedState {
 
     /// Returns a block hash.
     fn block_hash(&self, number: U256) -> Result<B256, SymbolicError>;
+
+    /// Returns whether Forge runs the cheatcodes that `address` calls while a fork is active.
+    fn has_cheatcode_access(&self, address: Address) -> bool;
 }
 
 impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
@@ -59,6 +62,10 @@ impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
 
     fn block_hash(&self, number: U256) -> Result<B256, SymbolicError> {
         Self::block_hash(self, number).map_err(backend_error)
+    }
+
+    fn has_cheatcode_access(&self, address: Address) -> bool {
+        Self::has_cheatcode_access(self, &address)
     }
 }
 
@@ -131,6 +138,8 @@ pub struct ExecutorView<'a> {
     /// Whether calls to EIP-7702 delegated accounts run the delegate's code.
     pub(crate) eip7702_delegations: bool,
     pub(crate) active_fork_id: Option<U256>,
+    /// The block of the active fork, which ArbSys returns there.
+    pub(crate) fork_block_number: Option<u64>,
     /// Addresses cached by the active context, including committed-session reads.
     pub(crate) account_addresses: Vec<Address>,
     pub(crate) block: ExecutorBlock,
@@ -170,6 +179,9 @@ pub struct ExecutorView<'a> {
     pub(crate) known_contracts: Option<&'a ContractsByArtifact>,
     /// Source literals, used as candidate keys of constant-folded mapping slots.
     pub(crate) literals: Option<&'a LiteralsDictionary>,
+    /// Constants that the sources and the dependencies spell, used to tell constant-folded slots
+    /// and their keys apart from the others.
+    pub(crate) source_constants: Option<&'a SourceConstants>,
     pub(crate) expects_safe_memory: bool,
     /// Accounts the backend marks persistent across fork switches, which `vm.isPersistent` sees.
     pub(crate) persistent_accounts: Vec<Address>,
@@ -192,6 +204,8 @@ pub(crate) struct ExecutorBlock {
     pub(crate) difficulty: U256,
     pub(crate) gas_limit: U256,
     pub(crate) basefee: U256,
+    /// Whether `vm.fee` set the base fee.
+    pub(crate) basefee_set: bool,
     pub(crate) blob_basefee: U256,
     pub(crate) slot_num: U256,
 }
@@ -263,6 +277,7 @@ impl<'a> ExecutorView<'a> {
             },
             eip7702_delegations: evm_env.version.feature(EvmFeatures::EIP7702),
             active_fork_id: backend.active_fork_id(),
+            fork_block_number: backend.active_fork_block_number(),
             account_addresses,
             block: ExecutorBlock {
                 coinbase: block.beneficiary,
@@ -273,6 +288,8 @@ impl<'a> ExecutorView<'a> {
                 basefee: overrides
                     .and_then(|overrides| overrides.basefee_override())
                     .map_or(block.basefee, U256::from),
+                basefee_set: overrides
+                    .is_some_and(|overrides| overrides.basefee_override().is_some()),
                 blob_basefee: block.blob_basefee,
                 slot_num: block.slot_num,
             },
@@ -330,6 +347,7 @@ impl<'a> ExecutorView<'a> {
             recording_accesses: cheats.is_some_and(|cheats| cheats.recording_accesses),
             known_contracts: None,
             literals: None,
+            source_constants: None,
             expects_safe_memory: cheats.is_some_and(|cheats| !cheats.allowed_mem_writes.is_empty()),
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
             legacy_failed_target: None,
@@ -343,14 +361,16 @@ impl<'a> ExecutorView<'a> {
     }
 
     /// Attaches the project artifacts and source literals that register the constant-folded
-    /// mapping slots of deployed contracts before a run.
+    /// mapping slots of deployed contracts before a run, and the constants of all sources.
     pub const fn with_project(
         mut self,
         known_contracts: &'a ContractsByArtifact,
         literals: &'a LiteralsDictionary,
+        source_constants: &'a SourceConstants,
     ) -> Self {
         self.known_contracts = Some(known_contracts);
         self.literals = Some(literals);
+        self.source_constants = Some(source_constants);
         self
     }
 
@@ -363,6 +383,14 @@ impl<'a> ExecutorView<'a> {
     /// Returns whether cheatcodes reject `address` as a precompile.
     pub(crate) fn is_listed_precompile(&self, address: Address) -> bool {
         self.precompile_addresses.binary_search(&address).is_ok()
+    }
+
+    /// Returns whether Forge treats `address` as a CREATE2 deployer.
+    pub(crate) fn is_create2_deployer(&self, address: Address) -> bool {
+        address == DEFAULT_CREATE2_DEPLOYER
+            || self
+                .cheatcodes
+                .is_some_and(|cheats| cheats.config.evm_opts.create2_deployer == address)
     }
 
     /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
@@ -387,7 +415,7 @@ impl<'a> ExecutorView<'a> {
                 .is_some_and(|chain_id| !Chain::from_id(chain_id.saturating_to()).is_arbitrum())
     }
 
-    /// Returns the inputs of the 32- and 64-byte Keccak hashes setup computed, by hash.
+    /// Returns the inputs of the Keccak hashes that setup computed, by hash.
     pub(crate) fn setup_keccak_preimages(&self) -> Option<&B256HashMap<Bytes>> {
         self.cheatcodes.map(|cheats| &*cheats.setup_keccak_preimages)
     }

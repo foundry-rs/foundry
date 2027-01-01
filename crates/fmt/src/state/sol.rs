@@ -263,10 +263,9 @@ impl<'ast> State<'_, 'ast> {
     ) {
         let items_hi = items.iter().map(|item| get_span(item).hi()).max().unwrap();
         let close = self.find_uncommented_char(span.with_lo(items_hi), '}').unwrap();
-        let mut format = ListFormat::consistent().break_single(break_single);
-        if self.config.bracket_spacing {
-            format = format.with_space();
-        }
+        let format = ListFormat::consistent()
+            .break_single(break_single)
+            .with_space(self.config.bracket_spacing);
         self.word("{");
         self.commasep(items, span.lo(), close, print, get_span, format);
         self.word("}");
@@ -1015,15 +1014,8 @@ impl<'ast> State<'_, 'ast> {
         let ast::ItemError { name, parameters } = err;
         self.print_word_at(span.lo(), "error ");
         self.print_ident(name);
-        self.print_parameter_list(
-            parameters,
-            parameters.span,
-            if self.config.prefer_compact.errors() {
-                ListFormat::compact()
-            } else {
-                ListFormat::consistent()
-            },
-        );
+        let format = ListFormat::prefer_compact(self.config.prefer_compact.errors());
+        self.print_parameter_list(parameters, parameters.span, format);
         self.print_word_at(span.hi() - BytePos(1), ";");
     }
 
@@ -1031,15 +1023,8 @@ impl<'ast> State<'_, 'ast> {
         let ast::ItemEvent { name, parameters, anonymous } = event;
         self.print_word_at(span.lo(), "event ");
         self.print_ident(name);
-        self.print_parameter_list(
-            parameters,
-            parameters.span,
-            if self.config.prefer_compact.events() {
-                ListFormat::compact().break_cmnts()
-            } else {
-                ListFormat::consistent().break_cmnts()
-            },
-        );
+        let format = ListFormat::prefer_compact(self.config.prefer_compact.events());
+        self.print_parameter_list(parameters, parameters.span, format.break_cmnts());
         if *anonymous {
             let pos = self.find_uncommented_char(span.with_lo(parameters.span.hi()), 'a').unwrap();
             self.print_word_at(pos, " anonymous");
@@ -2413,12 +2398,8 @@ impl<'ast> State<'_, 'ast> {
         pos_hi: BytePos,
         without_ind: bool,
     ) {
-        let list_format = match (self.config.bracket_spacing, self.config.prefer_compact.calls()) {
-            (false, true) => ListFormat::compact(),
-            (false, false) => ListFormat::consistent(),
-            (true, true) => ListFormat::compact().with_space(),
-            (true, false) => ListFormat::consistent().with_space(),
-        };
+        let list_format = ListFormat::prefer_compact(self.config.prefer_compact.calls())
+            .with_space(self.config.bracket_spacing);
 
         let brace = self.find_opening_brace(Span::new(pos_lo, pos_hi)).unwrap();
         let args_hi = args.last().map_or(brace, |arg| arg.value.span.hi());
@@ -3381,11 +3362,7 @@ impl<'ast> State<'_, 'ast> {
         self.s.cbox(0);
         self.emit_or_revert = path.segments().len() > 1;
         self.print_path(path, false);
-        let format = if self.config.prefer_compact.calls() {
-            ListFormat::compact()
-        } else {
-            ListFormat::consistent()
-        };
+        let format = ListFormat::prefer_compact(self.config.prefer_compact.calls());
         self.print_call_args(args, format.break_cmnts(), path.to_string().len(), false);
         self.emit_or_revert = false;
         self.end();
