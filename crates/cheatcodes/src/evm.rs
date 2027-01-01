@@ -21,6 +21,7 @@ use evm2::{
     evm::{AccountHandle, DbResult, State, StorageSlotHandle},
     interpreter::Host,
     registry::HandlerError,
+    utils::num_words,
 };
 use foundry_common::{
     EIP1967_IMPLEMENTATION_SLOT, TransactionMaybeSigned,
@@ -1253,7 +1254,7 @@ impl Cheatcode for getStorageSlotsCall {
                 .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
             let data_start = solidity_dynamic_data_slot(slot);
 
-            slots.extend((0..string_chunks(length)).map(|i| data_start + U256::from(i)));
+            slots.extend((0..num_words(length)).map(|i| data_start + U256::from(i)));
         }
 
         Ok(slots.abi_encode())
@@ -2086,8 +2087,8 @@ fn cleanup_long_string_tail(
     let Some(previous_len) = long_string_length(previous) else {
         return Ok(());
     };
-    let previous_chunks = string_chunks(previous_len);
-    let new_chunks = if new_len > 31 { string_chunks(new_len) } else { 0 };
+    let previous_chunks = num_words(previous_len);
+    let new_chunks = if new_len > 31 { num_words(new_len) } else { 0 };
     if previous_chunks <= new_chunks {
         return Ok(());
     }
@@ -2123,10 +2124,6 @@ const fn is_long_string(slot_value: U256) -> bool {
 fn long_string_length(slot_value: U256) -> Option<usize> {
     let length: U256 = (slot_value - U256::ONE) >> 1;
     usize::try_from(length).ok().filter(|length| *length <= TIP20_MAX_LOGO_URI_BYTES)
-}
-
-const fn string_chunks(byte_length: usize) -> usize {
-    byte_length.div_ceil(32)
 }
 
 /// Consumes recorded account accesses and returns them as an abi encoded
