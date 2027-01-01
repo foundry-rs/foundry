@@ -8673,7 +8673,7 @@ Ran 16 tests for test/SymbolicStorageSnapshots.t.sol:SymbolicStorageSnapshots
 [PASS] checkRestoredStorageKeepsId() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorage(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorageInCall(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a write through a symbolic address] checkStoreToCreatedAccount(bytes32,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStoreToCreatedAccount(bytes32,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStoreToSnapshotAccount(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage of a symbolic address] checkSymbolicTarget(address) ([METRICS])
 [PASS] checkUnchangedStorageKeepsId(uint256) ([METRICS])

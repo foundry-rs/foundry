@@ -2087,7 +2087,7 @@ Ran 19 tests for test/SymbolicSaltedWallet.t.sol:SymbolicSaltedWallet
 [PASS] checkDealReadsBack(uint256) ([METRICS])
 [PASS] checkDealToOtherUser(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealToPredicted(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkDealToUser(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealToUser(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkDealTwice(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkEtch(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkEtchFree(uint256) ([METRICS])
