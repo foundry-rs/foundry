@@ -2056,8 +2056,10 @@ impl Config {
     ];
 
     /// Keys that `FOUNDRY_` prefixed environment variables don't set directly.
+    ///
+    /// `FOUNDRY_SYMBOLIC` sets the `--symbolic` flag of `forge test`, not the section of that name.
     pub(crate) const FOUNDRY_ENV_IGNORED: &'static [&'static str] =
-        &["PROFILE", "REMAPPINGS", "LIBRARIES", "FFI", "FS_PERMISSIONS", "ENV_FILE"];
+        &["PROFILE", "REMAPPINGS", "LIBRARIES", "FFI", "FS_PERMISSIONS", "ENV_FILE", "SYMBOLIC"];
 
     /// Keys that `DAPP_` prefixed environment variables don't set directly.
     pub(crate) const DAPP_ENV_IGNORED: &'static [&'static str] =

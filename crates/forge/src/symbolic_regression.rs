@@ -46,7 +46,7 @@ pub(crate) fn emit_symbolic_regressions(
     let mut seen_tests = HashSet::new();
     for artifact_ref in results {
         let artifact = load_artifact(&artifact_ref.path)?;
-        let (_, contract) = artifact_source_and_contract(&artifact_ref.path, &artifact)?;
+        let (source, contract) = artifact_source_and_contract(&artifact_ref.path, &artifact)?;
         if contract.ends_with("_SymbolicRegression") {
             continue;
         }
@@ -75,6 +75,16 @@ pub(crate) fn emit_symbolic_regressions(
             sh_warn!(
                 "Skipping regression test for {}: a Solidity test cannot give `svm.*` and \
                  `vm.random*` calls their recorded values; use `--replay-symbolic-artifact {}`",
+                artifact.test.test,
+                artifact_ref.path.display()
+            )?;
+            continue;
+        }
+        // String literals hold only printable ASCII, and import resolution knows no escapes.
+        if source.contains(|c| !matches!(c, ' '..='~') || matches!(c, '"' | '\\')) {
+            sh_warn!(
+                "Skipping regression test for {}: a Solidity test cannot import its file; use \
+                 `--replay-symbolic-artifact {}`",
                 artifact.test.test,
                 artifact_ref.path.display()
             )?;
@@ -262,7 +272,8 @@ fn plan_symbolic_regression(
         relative_solidity_import(path.parent().unwrap_or(&config.root), &config.root.join(source));
     let mut contents = String::new();
     writeln!(contents, "// SPDX-License-Identifier: UNLICENSED")?;
-    writeln!(contents, "pragma solidity >=0.8.0;")?;
+    // The first version with `{value: ..}`. The imported test may need an older compiler than 0.8.
+    writeln!(contents, "pragma solidity >=0.6.2;")?;
     writeln!(contents)?;
     writeln!(contents, "import \"{import_path}\";")?;
     writeln!(contents)?;

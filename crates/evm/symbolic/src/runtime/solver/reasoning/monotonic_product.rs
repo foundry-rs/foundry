@@ -9,6 +9,8 @@ struct OrderFacts<'a> {
     less_than: HashSet<(&'a SymExpr, &'a SymExpr)>,
     less_or_equal: HashSet<(&'a SymExpr, &'a SymExpr)>,
     positive: HashSet<&'a SymExpr>,
+    /// Words that differ, in both orders.
+    different: HashSet<(&'a SymExpr, &'a SymExpr)>,
     zero: HashSet<&'a SymExpr>,
     powers: Option<&'a ShiftPowers>,
     /// `expr_less_or_equal` results under these facts and the bounds of the same constraints.
@@ -20,6 +22,14 @@ impl<'a> OrderFacts<'a> {
     /// Returns `1 << n` for the shift amount `n`.
     fn power(&self, shift: &SymExpr) -> Option<&'a SymExpr> {
         self.powers?.get(shift)
+    }
+
+    /// Returns whether the constraints assert that `expr` is not zero. `normalize_cmp_for_solver`
+    /// rewrites `a - b != 0` and `a ^ b != 0` to `a != b`.
+    fn is_positive(&self, expr: &SymExpr) -> bool {
+        self.positive.contains(expr)
+            || matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::Sub | SymBinOp::Xor, a, b)
+                if self.different.contains(&(a, b)))
     }
 }
 
@@ -121,9 +131,10 @@ fn collect_order_facts<'a>(expr: &'a SymBoolExpr, facts: &mut OrderFacts<'a>) {
         }
         _ => {
             if let SymBoolExprKind::Not(value) = expr.kind()
-                && let Some(expr) = nonzero_expr(value)
+                && let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = value.kind()
             {
-                facts.positive.insert(expr);
+                facts.different.extend([(left, right), (right, left)]);
+                facts.positive.extend(nonzero_expr(value));
             }
             if let Some((small, large)) = reversed_strict_comparison(expr) {
                 facts.less_than.insert((small, large));
@@ -844,8 +855,8 @@ fn product_less_than_known(
 ) -> bool {
     [(right_a, right_b), (right_b, right_a)].into_iter().any(|(right_a, right_b)| {
         [(left_a, left_b), (left_b, left_a)].into_iter().any(|(left_a, left_b)| {
-            facts.positive.contains(left_a)
-                && facts.positive.contains(left_b)
+            facts.is_positive(left_a)
+                && facts.is_positive(left_b)
                 && facts.less_than.contains(&(left_a, right_a))
                 && facts.less_than.contains(&(left_b, right_b))
                 && bounds.mul_cannot_overflow_256(left_a, left_b)
@@ -856,7 +867,7 @@ fn product_less_than_known(
 
 /// Returns whether the facts or the context's bounds prove `expr` nonzero.
 fn is_positive(expr: &SymExpr, facts: &OrderFacts<'_>, bounds: &ConstraintContext) -> bool {
-    facts.positive.contains(expr) || bounds.word_range(expr).is_some_and(|(min, _)| !min.is_zero())
+    facts.is_positive(expr) || bounds.word_range(expr).is_some_and(|(min, _)| !min.is_zero())
 }
 
 fn mul_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
@@ -952,7 +963,7 @@ fn scaled_quotient_at_most<'a>(
     // A bare `UDiv` by zero is all ones in SMT; only the EVM's guarded `DIV` yields zero.
     let divisor_min = match bounds.word_range(divisor) {
         Some((min, _)) if !min.is_zero() => min,
-        _ if facts.positive.contains(divisor) => U256::ONE,
+        _ if facts.is_positive(divisor) => U256::ONE,
         _ => return false,
     };
     addend.is_none_or(|addend| bounds.word_range(addend).is_some_and(|(_, max)| max < divisor_min))

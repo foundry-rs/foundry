@@ -9,7 +9,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap},
 };
 use eyre::Report;
-use foundry_common::{ContractsByArtifact, get_contract_name, shell};
+use foundry_common::{ContractsByArtifact, TestFunctionKind, get_contract_name, shell};
 use foundry_config::{
     SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
 };
@@ -203,8 +203,12 @@ impl TestOutcome {
         )?;
 
         let test_word = if failures == 1 { "test" } else { "tests" };
-        // Without the flag, `check*` and `prove*` functions are not tests.
-        let rerun = if self.failures().any(|(_, result)| result.symbolic.is_some()) {
+        // Without the flag, `check*` and `prove*` functions are not tests. They have no symbolic
+        // result if an artifact was replayed.
+        let rerun = if self.failures().any(|(name, result)| {
+            result.symbolic.is_some()
+                || TestFunctionKind::classify(name, false, true).is_symbolic_test()
+        }) {
             "`forge test --symbolic --rerun`"
         } else {
             "`forge test --rerun`"
@@ -1974,6 +1978,13 @@ impl TestResult {
         format!("{status} {name}{block} {}", self.kind.report())
     }
 
+    /// Returns a warning if the test passed although its symbolic run is incomplete. The fuzz
+    /// campaign decides the status of such an invariant, so its pass would look like a proof.
+    pub(crate) fn unproven_warning(&self, name: &str) -> Option<String> {
+        let incomplete = self.symbolic.as_ref()?.incomplete.as_ref()?;
+        self.status.is_success().then(|| format!("{name} is not proven: {}", incomplete.reason))
+    }
+
     /// The number of logical tests this result stands for: skipped predicates of a campaign are
     /// counted individually.
     fn logical_count(&self) -> usize {
@@ -2417,6 +2428,35 @@ mod tests {
         let stats = serde_json::to_value(SymbolicStats::default()).unwrap();
         let mut expected = stats.as_object().unwrap().keys().collect::<Vec<_>>();
         let mut actual = result_defs["solver_stats"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
+
+        // The call schema must list exactly the serialized `SymbolicCounterexampleCall` fields.
+        let call = serde_json::to_value(SymbolicCounterexampleCall {
+            warp: None,
+            roll: None,
+            sender: Address::ZERO,
+            target: Address::ZERO,
+            calldata: Bytes::new(),
+            value: None,
+            gas_price: Some(1),
+            gas_starvation: Some(GasStarvation { call: 0, gas: 0, random: false }),
+            contract_name: None,
+            function_name: None,
+            signature: None,
+            args: None,
+            raw_args: None,
+            svm_returns: vec![Bytes::new()],
+            random_returns: vec![Bytes::new()],
+        })
+        .unwrap();
+        let mut expected = call.as_object().unwrap().keys().collect::<Vec<_>>();
+        let mut actual = counterexample_defs["call"]["properties"]
             .as_object()
             .unwrap()
             .keys()
