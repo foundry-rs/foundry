@@ -86,14 +86,21 @@ impl InlineConfig {
         if let Some(data) = parse_config_values(natspec, natspec.halmos_config_values()?)? {
             extend_data_map(map, &data);
         }
-        if let Some(data) = parse_config_values(natspec, natspec.config_values())? {
-            for symbolic in data.values().filter_map(|dict| dict.get("symbolic")?.as_dict()) {
+        if let Some(mut data) = parse_config_values(natspec, natspec.config_values())? {
+            for value in data.values_mut().filter_map(|dict| dict.get_mut("symbolic")) {
+                let Value::Dict(_, symbolic) = value else { continue };
                 for key in symbolic.keys().filter(|key| !SYMBOLIC_KEYS.contains(&key.as_str())) {
                     self.warnings.push(Warning::UnknownSectionKey {
                         key: key.clone(),
                         section: "symbolic".to_string(),
                         source: natspec.location_string(),
                     });
+                }
+                // The Halmos aliases of these limits take precedence, so set them as well.
+                for (native, alias) in [("max_paths", "width"), ("max_depth", "depth")] {
+                    if let Some(limit) = symbolic.get(native).cloned() {
+                        symbolic.entry(alias.to_string()).or_insert(limit);
+                    }
                 }
             }
             extend_data_map(map, &data);
@@ -368,9 +375,11 @@ mod tests {
         inline
             .insert(&natspec(
                 r#"
-@custom:halmos --array-lengths 2
+@custom:halmos --array-lengths 2 --width 1 --depth 10
 forge-config: default.symbolic.array_lengths = [3]
 forge-config: default.symbolic.default_dynamic_length = 4
+forge-config: default.symbolic.max_paths = 100
+forge-config: default.symbolic.max_depth = 1000
 "#,
             ))
             .unwrap();
@@ -381,6 +390,8 @@ forge-config: default.symbolic.default_dynamic_length = 4
 
         assert_eq!(config.symbolic.array_lengths, vec![3]);
         assert_eq!(config.symbolic.default_dynamic_length, 4);
+        assert_eq!(config.symbolic.path_width(), 100);
+        assert_eq!(config.symbolic.execution_depth(), 1000);
     }
 
     #[test]
