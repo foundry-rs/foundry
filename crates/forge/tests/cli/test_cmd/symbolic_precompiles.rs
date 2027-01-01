@@ -1379,6 +1379,68 @@ contract CeloInvariant is Test {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// The BLS12-381 precompiles fail for an input of any other length than they expect, whatever it
+// holds, so they do not stand in the way of a call with a selector and one word to any address.
+#[forgetest_init]
+fn symbolic_bls_precompiles_reject_other_lengths(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicBlsLength.t.sol",
+        r#"
+interface IReceiver {
+    function onReceived(uint256 amount) external;
+}
+
+contract SymbolicBlsLength {
+    uint256 kept = 1;
+
+    function checkOtherLength(uint256 x) public {
+        for (uint160 i = 0x0b; i <= 0x11; ++i) {
+            (bool ok, bytes memory out) = address(i).call(abi.encodeCall(IReceiver.onReceived, (x)));
+            assert(!ok && out.length == 0);
+        }
+    }
+
+    function checkNoMultiple(uint256 x) public view {
+        (bool ok,) = address(0x0c).staticcall(abi.encode(x, x, x, x, x, x));
+        assert(!ok);
+    }
+
+    // The call of a smart account, whose target may be any address, except for the CREATE2 factory,
+    // which would run the end of the word as init code.
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkAnyTarget(address target, uint256 x) public {
+        if (target == 0x4e59b44847b379578588920cA78FbF26c0B4956C) return;
+        target.call(abi.encodeCall(IReceiver.onReceived, (x)));
+        assert(kept == 1);
+    }
+
+    // Must stay incomplete: whether these calls succeed depends on the words.
+    function checkMultiple(uint256 x) public view {
+        (bool ok,) = address(0x0c).staticcall(abi.encode(x, x, x, x, x, x, x, x, x, x));
+        assert(!ok);
+    }
+
+    function checkFieldElement(uint256 x) public view {
+        (bool ok,) = address(0x10).staticcall(abi.encode(x, x));
+        assert(!ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_test("^check"))).failure().stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicBlsLength.t.sol:SymbolicBlsLength
+[PASS] checkAnyTarget(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic precompile input] checkFieldElement(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic precompile input] checkMultiple(uint256) ([METRICS])
+[PASS] checkNoMultiple(uint256) ([METRICS])
+[PASS] checkOtherLength(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Base runs Ethereum's precompiles as well, and one for each token address, which it does not list.
 #[cfg(feature = "base")]
 #[forgetest_init]

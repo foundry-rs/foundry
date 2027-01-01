@@ -7,6 +7,10 @@ use std::{ops::Range, sync::OnceLock};
 const MAX_BITWISE_BOOL_WORD_VISITS: usize = 256;
 const MAX_CONSTANT_DIFFERENCE_VISITS: usize = 256;
 const MAX_KNOWN_LOW_BITS_VISITS: usize = 256;
+/// Maximum number of conditions that a comparison of two storage keys splits.
+const MAX_STORAGE_KEY_SPLITS: usize = 16;
+/// Maximum number of nodes visited to take a storage key apart.
+const MAX_STORAGE_KEY_VISITS: usize = 64;
 // Storage layout keys `keccak(..) + offset` are assumed not to alias fixed slots or other hash
 // bases only while the offset stays below `2^64`, the bound Solidity's `push` enforces on
 // dynamic array lengths.
@@ -55,7 +59,106 @@ impl SymExpr {
         self.select_storage_write(cx, slot, value, base)
     }
 
+    /// Returns the condition under which two storage keys name the same slot.
     pub(crate) fn storage_key_eq(&self, cx: &mut SymCx, write_key: &Self) -> SymBoolExpr {
+        let mut splits_left = MAX_STORAGE_KEY_SPLITS;
+        self.storage_key_eq_by_cases(cx, write_key, &mut splits_left)
+    }
+
+    /// Compares a key that a condition selects, such as the slot of a member of `flip ? a : b`,
+    /// for each value of the condition, as only the keys that it selects are layout keys.
+    fn storage_key_eq_by_cases(
+        &self,
+        cx: &mut SymCx,
+        other: &Self,
+        splits_left: &mut usize,
+    ) -> SymBoolExpr {
+        if self == other {
+            return SymBoolExpr::constant(cx, true);
+        }
+        let cases = match (self.storage_key_cases(cx, other), other.storage_key_cases(cx, self)) {
+            (Some((condition, a, b)), Some((other_condition, c, d)))
+                if condition == other_condition =>
+            {
+                Some((condition, [a, c], [b, d]))
+            }
+            (Some((condition, a, b)), _) => {
+                Some((condition, [a, other.clone()], [b, other.clone()]))
+            }
+            (None, Some((condition, c, d))) => {
+                Some((condition, [self.clone(), c], [self.clone(), d]))
+            }
+            (None, None) => None,
+        };
+        let Some((condition, then_keys, else_keys)) = cases.filter(|_| *splits_left > 0) else {
+            return self.storage_layout_key_eq(cx, other);
+        };
+        *splits_left -= 1;
+        let negated = condition.clone().not(cx);
+        let cases = [(condition, then_keys), (negated, else_keys)]
+            .into_iter()
+            .map(|(condition, [key, other])| {
+                let same_slot = ensure_sufficient_stack(|| {
+                    key.storage_key_eq_by_cases(cx, &other, splits_left)
+                });
+                SymBoolExpr::and(cx, vec![condition, same_slot])
+            })
+            .collect();
+        SymBoolExpr::or(cx, cases)
+    }
+
+    /// Returns the condition that selects a storage key and the keys for its two values, if one of
+    /// them is a layout key or selects one. If one of them may be an entry of the mapping of
+    /// `other` that the optimizer folded for an unknown key, the words decide instead.
+    fn storage_key_cases(&self, cx: &mut SymCx, other: &Self) -> Option<(SymBoolExpr, Self, Self)> {
+        let mut visits_left = MAX_STORAGE_KEY_VISITS;
+        self.storage_key_cases_bounded(cx, other, &mut visits_left)
+    }
+
+    fn storage_key_cases_bounded(
+        &self,
+        cx: &mut SymCx,
+        other: &Self,
+        visits_left: &mut usize,
+    ) -> Option<(SymBoolExpr, Self, Self)> {
+        if !self.contains_ite() {
+            return None;
+        }
+        *visits_left = visits_left.checked_sub(1)?;
+        match self.kind() {
+            SymExprKind::Ite(condition, then_key, else_key) => {
+                let keys = [then_key, else_key];
+                let is_unresolved = keys.iter().any(|key| {
+                    let root = key.storage_mapping_root(cx);
+                    let root =
+                        root.map_or_else(|| (*key).clone(), |(root, _)| Self::constant(cx, root));
+                    is_unresolved_slot(cx, &root, other)
+                });
+                let selects_layout_key = keys.into_iter().any(|key| {
+                    key.storage_layout_key(cx).is_some()
+                        || ensure_sufficient_stack(|| {
+                            key.storage_key_cases_bounded(cx, other, visits_left)
+                        })
+                        .is_some()
+                });
+                (selects_layout_key && !is_unresolved)
+                    .then(|| (condition.clone(), then_key.clone(), else_key.clone()))
+            }
+            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                [(left, right), (right, left)].into_iter().find_map(|(key, term)| {
+                    let (condition, then_key, else_key) = ensure_sufficient_stack(|| {
+                        key.storage_key_cases_bounded(cx, other, visits_left)
+                    })?;
+                    let then_key = Self::binop(cx, SymBinOp::Add, then_key, term.clone());
+                    let else_key = Self::binop(cx, SymBinOp::Add, else_key, term.clone());
+                    Some((condition, then_key, else_key))
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn storage_layout_key_eq(&self, cx: &mut SymCx, write_key: &Self) -> SymBoolExpr {
         if let (Some(read), Some(write)) = (self.as_const(), write_key.as_const()) {
             return SymBoolExpr::constant(cx, read == write);
         }
@@ -67,7 +170,9 @@ impl SymExpr {
         }
         // The hash assumption only rules out aliasing for small offsets: an offset chosen as
         // `slot - keccak(..)` reaches any slot, so large offsets keep real word equality.
-        match (self.storage_layout_key(cx), write_key.storage_layout_key(cx)) {
+        let layout_keys = (self.storage_layout_key(cx), write_key.storage_layout_key(cx));
+        let other_key = if layout_keys.0.is_none() { self } else { write_key };
+        match layout_keys {
             (Some((read_base, read_offset)), Some((write_base, write_offset))) => {
                 // On one base, `base + i == base + j` iff `i == j`, so only distinct bases alias.
                 if read_base == write_base {
@@ -76,10 +181,12 @@ impl SymExpr {
                 let large_read_offset = storage_offset_is_large(cx, &read_offset);
                 let large_write_offset = storage_offset_is_large(cx, &write_offset);
                 let large_offset = SymBoolExpr::or(cx, vec![large_read_offset, large_write_offset]);
-                // Large offsets on two concrete hash bases are compared exactly.
-                if large_offset.as_const() != Some(false)
-                    && read_base.as_const().is_some()
-                    && write_base.as_const().is_some()
+                // Large offsets on two concrete hash bases are compared exactly, and so is an
+                // offset that is always large, such as another hash.
+                if large_offset.as_const() == Some(true)
+                    || (large_offset.as_const() != Some(false)
+                        && read_base.as_const().is_some()
+                        && write_base.as_const().is_some())
                 {
                     return SymBoolExpr::eq(cx, self.clone(), write_key.clone());
                 }
@@ -107,8 +214,50 @@ impl SymExpr {
                 let words_eq = SymBoolExpr::eq(cx, self.clone(), write_key.clone());
                 SymBoolExpr::and(cx, vec![large_offset, words_eq])
             }
+            // So is a slot at an index below `2^64` from a fixed slot, such as an element of a
+            // fixed-size array.
+            (Some((base, offset)), None) | (None, Some((base, offset)))
+                if base.as_const().is_none()
+                    && let Some(index) = other_key.fixed_slot_index(cx) =>
+            {
+                let large_offset = storage_offset_is_large(cx, &offset);
+                let large_index = storage_offset_is_large(cx, &index);
+                let words_eq = SymBoolExpr::eq(cx, self.clone(), write_key.clone());
+                let large = SymBoolExpr::or(cx, vec![large_offset, large_index]);
+                SymBoolExpr::and(cx, vec![large, words_eq])
+            }
             _ => SymBoolExpr::eq(cx, self.clone(), write_key.clone()),
         }
+    }
+
+    /// Returns `index` for a storage key `slot + index` whose constant part, or zero without one,
+    /// is a fixed slot.
+    fn fixed_slot_index(&self, cx: &mut SymCx) -> Option<Self> {
+        let mut visits_left = MAX_STORAGE_KEY_VISITS;
+        self.fixed_slot_index_bounded(cx, &mut visits_left)
+    }
+
+    fn fixed_slot_index_bounded(&self, cx: &mut SymCx, visits_left: &mut usize) -> Option<Self> {
+        if let SymExprKind::Ite(condition, then_key, else_key) = self.kind() {
+            *visits_left = visits_left.checked_sub(1)?;
+            let mut index = |key: &Self| {
+                ensure_sufficient_stack(|| key.fixed_slot_index_bounded(cx, visits_left))
+            };
+            let (then_index, else_index) = (index(then_key)?, index(else_key)?);
+            return Some(Self::ite(cx, condition.clone(), then_index, else_index));
+        }
+        let mut slot = U256::ZERO;
+        let mut index = Self::zero(cx);
+        let mut terms = vec![self];
+        while let Some(term) = terms.pop() {
+            *visits_left = visits_left.checked_sub(1)?;
+            match term.kind() {
+                SymExprKind::Const(value) => slot = slot.wrapping_add(*value),
+                SymExprKind::BinOp(SymBinOp::Add, left, right) => terms.extend([left, right]),
+                _ => index = Self::binop(cx, SymBinOp::Add, index, term.clone()),
+            }
+        }
+        is_fixed_slot(cx, slot).then_some(index)
     }
 
     /// Compares two storage hash bases, assuming different Keccak preimages never collide.
@@ -229,8 +378,7 @@ impl SymExpr {
                 let orders = if left == right { 1 } else { 2 };
                 [(left, right), (right, left)].into_iter().take(orders).find_map(|(key, term)| {
                     let (base, offset) = ensure_sufficient_stack(|| key.storage_layout_key(cx))?;
-                    (!term.contains_keccak())
-                        .then(|| (base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
+                    Some((base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
                 })
             }
             _ => None,
@@ -857,6 +1005,18 @@ impl SymExpr {
                 }
                 // `a / 1 => a`.
                 (_, SymExprKind::Const(value)) if *value == U256::ONE => left,
+                // `(a * -1) s/ -1 => a` and `(0 - a) s/ -1 => a`, the guard of a checked negation.
+                (
+                    SymExprKind::BinOp(SymBinOp::Mul, value, factor),
+                    SymExprKind::Const(U256::MAX),
+                ) if binop == SymBinOp::SDiv && factor.as_const() == Some(U256::MAX) => {
+                    value.clone()
+                }
+                (SymExprKind::BinOp(SymBinOp::Sub, zero, value), SymExprKind::Const(U256::MAX))
+                    if binop == SymBinOp::SDiv && zero.as_const() == Some(U256::ZERO) =>
+                {
+                    value.clone()
+                }
                 // `(a - (a & (2**n - 1))) u/ 2**n => a >> n`.
                 (
                     SymExprKind::BinOp(SymBinOp::Sub, value, low_bits),
@@ -1386,6 +1546,16 @@ impl SymExpr {
             // `a & MAX => a`.
             return expr;
         }
+        if let Some(value) = expr.known_masked(mask) {
+            // `a & mask => c` when every byte that `mask` keeps is known, as for a field of a
+            // packed slot that a later write cleared.
+            return Self::constant(cx, value);
+        }
+        if !matches!(expr.kind(), SymExprKind::Ite(..)) && expr.keeps_masked(mask) {
+            // `a & mask => a` when every bit that `mask` clears is already zero. A mask around a
+            // choice stays, as it saves the solver from proving those bits for each arm.
+            return expr;
+        }
 
         match expr.kind() {
             // `const & mask => const`.
@@ -1423,18 +1593,22 @@ impl SymExpr {
                     && let Some(shift) =
                         shift.as_const().and_then(|shift| usize::try_from(shift).ok())
                     && shift < 256
-                    && let Some(bits) = Self::and_const_probing(
+                    && let field = Self::and_const_probing(
                         cx,
                         value.clone(),
                         mask << shift,
                         false,
                         masked_ors,
                     )
-                    .as_const() =>
+                    && (field.as_const().is_some()
+                        || matches!(value.kind(), SymExprKind::BinOp(SymBinOp::Or, ..))
+                            && !matches!(field.kind(), SymExprKind::BinOp(SymBinOp::Or, ..))) =>
             {
-                // `(a >> n) & mask => c >> n` when `a & (mask << n)` is the constant `c`, as when
-                // reading the length of a short `bytes` that shares its slot with symbolic data.
-                Self::constant(cx, bits >> shift)
+                // `(a >> n) & mask => (a & (mask << n)) >> n` when that leaves a constant, as when
+                // reading the length of a short `bytes` that shares its slot with symbolic data, or
+                // a single term of the OR `a`, as when reading a field of a packed slot.
+                let shift = Self::constant(cx, U256::from(shift));
+                Self::binop(cx, SymBinOp::Shr, field, shift)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
                 let inner = right.as_const();
@@ -1918,6 +2092,31 @@ impl SymExpr {
         Some(U256::from_be_bytes(word))
     }
 
+    /// Returns `self & mask` when it is the same under every assignment.
+    fn known_masked(&self, mask: U256) -> Option<U256> {
+        let mut masked = mask.to_be_bytes::<32>();
+        for (byte, known) in masked.iter_mut().zip(self.known_bytes()) {
+            if *byte != 0 {
+                *byte &= known?;
+            }
+        }
+        Some(U256::from_be_bytes(masked))
+    }
+
+    /// Returns whether every bit that `mask` clears is zero in this word under every assignment.
+    fn keeps_masked(&self, mask: U256) -> bool {
+        mask.to_be_bytes::<32>()
+            .into_iter()
+            .zip(self.known_bytes())
+            .all(|(mask, known)| mask == u8::MAX || known.is_some_and(|byte| byte & !mask == 0))
+    }
+
+    /// Returns an upper bound of this word from its known bytes. It is at most each mask that
+    /// [`Self::keeps_masked`] makes redundant, whose bound the word would otherwise lose.
+    pub(crate) fn known_max(&self) -> U256 {
+        U256::from_be_bytes(self.known_bytes().map(|byte| byte.unwrap_or(u8::MAX)))
+    }
+
     /// Returns the bytes of this word that are the same under every assignment. Each node
     /// computes them once, so walks over shared subexpressions do not repeat.
     fn known_bytes(&self) -> [Option<u8>; 32] {
@@ -2111,12 +2310,10 @@ impl SymExpr {
 
             let bits = match expr.kind() {
                 SymExprKind::Const(value) => value.bit_len().max(1),
-                SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                    if let Some(mask) = right.as_const() {
-                        bit_widths[left].min(mask.bit_len())
-                    } else {
-                        256
-                    }
+                SymExprKind::BinOp(SymBinOp::And, left, right)
+                    if let Some(mask) = right.as_const() =>
+                {
+                    bit_widths[left].min(mask.bit_len())
                 }
                 SymExprKind::BinOp(SymBinOp::Add, left, right) => {
                     bit_widths[left].max(bit_widths[right]).saturating_add(1).min(256)
@@ -2156,12 +2353,19 @@ impl SymExpr {
                     bit_widths[modulus]
                 }
                 SymExprKind::Ite(_, left, right) => bit_widths[left].max(bit_widths[right]),
-                _ => 256,
+                _ => expr.known_max().bit_len().max(1),
             };
             let _ = expr.kind.memo().unsigned_bits.set(bits as u16);
             bit_widths.insert(expr, bits);
         }
         bit_widths.get(self).copied()
+    }
+
+    /// Returns how many of the lowest bits of this word are zero under every assignment.
+    pub(crate) fn known_trailing_zeros(&self) -> usize {
+        let mut remaining = MAX_KNOWN_LOW_BITS_VISITS;
+        let (bits, low) = self.known_low_bits(&mut remaining);
+        if low.is_zero() { bits } else { low.trailing_zeros() }
     }
 
     /// Returns `(bits, low)` such that this word equals `low` modulo `2^bits` under every

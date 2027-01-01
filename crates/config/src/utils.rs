@@ -6,11 +6,15 @@ use figment::value::Value;
 use foundry_compilers::artifacts::remappings::{Remapping, RemappingError};
 use serde::{
     Deserialize, Deserializer, Serializer,
-    de::{DeserializeOwned, Error, IgnoredAny, MapAccess, Visitor},
+    de::{
+        DeserializeOwned, Error, IgnoredAny, MapAccess, SeqAccess, Visitor,
+        value::SeqAccessDeserializer,
+    },
 };
 use std::{
     fmt, fs,
     io::{self, BufReader},
+    marker::PhantomData,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -231,6 +235,42 @@ where
     } else {
         serializer.serialize_u64(*value as u64)
     }
+}
+
+/// Deserialize a list. Like the command line, environment variables can also give it as a
+/// comma-separated string, or as one value.
+pub(crate) fn deserialize_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + FromStr<Err: fmt::Display>,
+{
+    struct List<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de> + FromStr<Err: fmt::Display>> Visitor<'de> for List<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            Vec::deserialize(SeqAccessDeserializer::new(seq))
+        }
+
+        fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+            self.visit_str(&value.to_string())
+        }
+
+        fn visit_str<E: Error>(self, list: &str) -> Result<Self::Value, E> {
+            list.split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.parse().map_err(E::custom))
+                .collect()
+        }
+    }
+
+    deserializer.deserialize_any(List(PhantomData))
 }
 
 /// Deserialize into `U256` from either a `u64`, a `U256` hex string, or a decimal string.

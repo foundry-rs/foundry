@@ -6,6 +6,9 @@ use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
 const ADD_ONE: &str = "0x60043560010160005260206000f3";
 const ADD_ONE_COMMUTED: &str = "0x60016004350160005260206000f3";
@@ -1752,7 +1755,7 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
     // `target == msg.sender` must record `env_caller`.
     equivalence(&mut cmd, &hardcoded_default, &symbolic_caller, &ping).assert_failure().stderr_eq(
         str![[r#"
-Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS, needs tx.origin to differ from the sender
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS
 
 "#]],
     );
@@ -6146,4 +6149,87 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
+}
+
+// An argument follows the four bytes of the selector, so loading it gives one symbol. Put together
+// from two symbols, it kept the overflow check of a product from being decided.
+#[forgetest]
+fn equivalence_decides_checked_products_of_arguments(prj: _, cmd: _) {
+    prj.add_source(
+        "Products.sol",
+        r#"
+contract Product {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+}
+
+contract SwappedProduct {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return b * a;
+    }
+}
+
+contract SkippedProduct {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return a == 77 ? 0 : a * b;
+    }
+}
+"#,
+    );
+    let contracts = ["Product", "SwappedProduct", "SkippedProduct"];
+    let [product, swapped, skipped] = deployed_bytecodes(&mut cmd, contracts);
+    for args in [&["--timeout", "10"][..], &["--timeout", "10", "--calldata-lengths", "68"]] {
+        assert_equivalent(&mut cmd, &product, &swapped, args);
+        not_equivalent(&mut cmd, &product, &skipped, args);
+    }
+
+    // `f(calldataload(0), calldataload(32))` without a selector.
+    assert_equivalent(
+        &mut cmd,
+        "0x5f3560203590818102918183041490151715601b575f5260205ff35b5f80fd",
+        "0x6020355f35808202918183041490151715601c5760405260206040f35b5f80fd",
+        &["--timeout", "10", "--calldata-lengths", "64"],
+    );
+}
+
+// Each code stores a length at `0x80` and writes to the free memory pointer behind its data. The
+// ranges of the length and of the rounded pointer show that the write keeps the length, so the
+// check needs no answer from the solver.
+#[cfg(unix)]
+#[forgetest]
+fn equivalence_bounds_free_memory_pointers(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(&solver, "#!/bin/sh\ncat >/dev/null\nprintf 'unknown\\n'\n").unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+
+    let mask = format!("{}e0", "ff".repeat(31));
+    for code in [
+        // `length = sload(0) >> 1` and `pointer = 0xa0 + (((length + 31) >> 5) << 5)`.
+        "5f5460011c8060805280601f0160051c60051b60a001",
+        // `length` is the size of returned data and `pointer = 0x80 + ((length + 63) & ~31)`.
+        &format!("5f5f5f5f6412345678905afa503d8060805280603f017f{mask}16608001"),
+    ] {
+        // `mstore(pointer, 32)`, then `return mload(0x80) == length` or `return 1`.
+        let [code_a, code_b] = ["608051145f5260205ff3", "5060015f5260205ff3"]
+            .map(|end| format!("0x{code}60209052{end}"));
+        assert_equivalent(&mut cmd, &code_a, &code_b, &[]);
+    }
+}
+
+// The same lengths, which may wrap in the first code, with pointers that can reach the length.
+#[forgetest]
+fn equivalence_keeps_writes_that_reach_a_length(cmd: _) {
+    for code in [
+        "5f54806080528060a001",
+        "5f5460011c8060805280603f16608001",
+        "5f5460011c8060805280601f0160051c60051b606001",
+    ] {
+        let [code_a, code_b] = ["608051145f5260205ff3", "5060015f5260205ff3"]
+            .map(|end| format!("0x{code}60209052{end}"));
+        not_equivalent(&mut cmd, &code_a, &code_b, &[]);
+    }
 }

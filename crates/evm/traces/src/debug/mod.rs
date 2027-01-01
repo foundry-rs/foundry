@@ -349,32 +349,21 @@ fn decode_parameter(
         (DynSolType::Uint(8), Some(Storage::Memory | Storage::Storage | Storage::Calldata)) => None,
         (_, Some(Storage::Storage)) => None,
         (_, Some(Storage::Memory)) => decode_from_memory(ty, memory?, input.try_into().ok()?),
-        (_, Some(Storage::Calldata)) => decode_from_calldata(ty, calldata?, stack_words),
+        // Calldata keeps both the byte offset and length on the stack.
+        (_, Some(Storage::Calldata)) => {
+            let offset = input.try_into().ok()?;
+            let length = stack_words.get(1)?.try_into().ok()?;
+            decode_bytes(ty, memory_range(calldata?, offset, length)?)
+        }
         // Read other types from stack
         _ => ty.abi_decode(&input.to_be_bytes::<32>()).ok(),
     }
 }
 
-fn decode_from_calldata(
-    ty: &DynSolType,
-    calldata: &[u8],
-    stack_words: &[U256],
-) -> Option<DynSolValue> {
-    let offset: usize = stack_words.first()?.try_into().ok()?;
-
+fn decode_bytes(ty: &DynSolType, data: &[u8]) -> Option<DynSolValue> {
     match ty {
-        // For calldata `string` and `bytes`, Solidity keeps the byte offset and length on stack.
-        DynSolType::String | DynSolType::Bytes => {
-            let length: usize = stack_words.get(1)?.try_into().ok()?;
-            let data = memory_range(calldata, offset, length)?;
-
-            Some(match ty {
-                DynSolType::String => {
-                    DynSolValue::String(String::from_utf8_lossy(data).into_owned())
-                }
-                _ => DynSolValue::Bytes(data.to_vec()),
-            })
-        }
+        DynSolType::String => Some(DynSolValue::String(String::from_utf8_lossy(data).into_owned())),
+        DynSolType::Bytes => Some(DynSolValue::Bytes(data.to_vec())),
         _ => None,
     }
 }
@@ -387,14 +376,7 @@ fn decode_from_memory(ty: &DynSolType, memory: &[u8], location: usize) -> Option
         // For `string` and `bytes` layout is a word with length followed by the data
         DynSolType::String | DynSolType::Bytes => {
             let length: usize = U256::from_be_slice(first_word).try_into().ok()?;
-            let data = memory_range(memory, location.checked_add(32)?, length)?;
-
-            Some(match ty {
-                DynSolType::String => {
-                    DynSolValue::String(String::from_utf8_lossy(data).into_owned())
-                }
-                _ => DynSolValue::Bytes(data.to_vec()),
-            })
+            decode_bytes(ty, memory_range(memory, location.checked_add(32)?, length)?)
         }
         // Dynamic arrays are encoded as a word with length followed by words with elements
         // Fixed arrays are encoded as words with elements

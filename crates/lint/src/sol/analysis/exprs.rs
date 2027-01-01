@@ -2,7 +2,7 @@
 
 use solar::{
     ast::{self, LitKind, UnOpKind},
-    interface::{Symbol, kw, sym},
+    interface::{Symbol, data_structures::Never, kw, sym},
     sema::{
         Gcx,
         builtins::Builtin,
@@ -14,6 +14,25 @@ use solar::{
     },
 };
 use std::ops::ControlFlow;
+
+/// Runs `f` on every expression in pre-order, starting at the caller's chosen HIR roots.
+pub(crate) struct ExprVisitor<'gcx, F: FnMut(&'gcx Expr<'gcx>)> {
+    pub(crate) hir: &'gcx hir::Hir<'gcx>,
+    pub(crate) f: F,
+}
+
+impl<'gcx, F: FnMut(&'gcx Expr<'gcx>)> hir::Visit<'gcx> for ExprVisitor<'gcx, F> {
+    type BreakValue = Never;
+
+    fn hir(&self) -> &'gcx hir::Hir<'gcx> {
+        self.hir
+    }
+
+    fn visit_expr(&mut self, expr: &'gcx Expr<'gcx>) -> ControlFlow<Self::BreakValue> {
+        (self.f)(expr);
+        self.walk_expr(expr)
+    }
+}
 
 /// True if `expr` resolves to the given builtin name.
 pub fn is_builtin(gcx: Gcx<'_>, expr: &Expr<'_>, name: Symbol) -> bool {
