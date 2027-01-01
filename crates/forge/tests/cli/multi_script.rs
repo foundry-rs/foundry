@@ -583,8 +583,8 @@ Warning: Multi chain deployment is still under development. Use with caution.
 Warning: Some transactions were discarded by the RPC node. Use `--resume` to retry these transactions.
 Warning: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
 chain 1111: 0x[..]
-Unsent operations: 1
 Add `--resume` to your command to check them again and replay dropped signed transactions.
+On resume, Forge sends the 1 unsent operation once the listed transactions succeed.
 
 "#]]);
     assert!(submissions.lock().unwrap().is_empty());

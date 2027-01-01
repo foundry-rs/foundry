@@ -2397,8 +2397,8 @@ async fn resume_waits_for_receipt_across_senders(prj: _, cmd: _) {
 Warning: Some transactions were discarded by the RPC node. Use `--resume` to retry these transactions.
 Warning: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
 chain 31337: 0x[..]
-Unsent operations: 2
 Add `--resume` to your command to check them again and replay dropped signed transactions.
+On resume, Forge sends the 2 unsent operations once the listed transactions succeed.
 
 "#]]);
 

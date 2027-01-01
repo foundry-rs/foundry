@@ -1764,11 +1764,16 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             })
             .collect::<Vec<_>>();
         if !unresolved.is_empty() {
-            if unsent > 0 {
-                unresolved.push(format!("Unsent operations: {unsent}"));
-            }
+            let unsent_note = if unsent > 0 {
+                let s = if unsent == 1 { "" } else { "s" };
+                format!(
+                    "\nOn resume, Forge sends the {unsent} unsent operation{s} once the listed transactions succeed."
+                )
+            } else {
+                String::new()
+            };
             sh_warn!(
-                "ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:\n{}\nAdd `--resume` to your command to check them again and replay dropped signed transactions.",
+                "ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:\n{}\nAdd `--resume` to your command to check them again and replay dropped signed transactions.{unsent_note}",
                 unresolved.join("\n")
             )?;
         } else if !reverted.is_empty() {
