@@ -333,15 +333,17 @@ impl<'ast> CommentGatherer<'ast> {
             if is_doc && let Some((_, second)) = line.split_once("/**") {
                 res.push("/**".to_string());
                 if !second.trim().is_empty() {
-                    let line = normalize_block_comment_ws(second, col).trim_end();
                     // Ensure last line of a doc comment only has the `*/` decorator
-                    if let Some((first, _)) = line.split_once("*/") {
-                        if !first.trim().is_empty() {
-                            res.push(format_doc_block_comment(first.trim_end(), self.tab_width));
+                    if let Some((first, _)) = second.split_once("*/") {
+                        // The spaces beside the decorators do not indent the text.
+                        let first = first.trim();
+                        if !first.is_empty() {
+                            res.push(format_doc_block_comment(first, self.tab_width));
                         }
                         res.push(" */".to_string());
                     } else {
-                        res.push(format_doc_block_comment(line.trim_end(), self.tab_width));
+                        let line = normalize_block_comment_ws(second, col).trim_end();
+                        res.push(format_doc_block_comment(line, self.tab_width));
                     }
                 }
             } else {

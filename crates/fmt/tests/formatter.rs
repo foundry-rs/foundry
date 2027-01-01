@@ -4427,3 +4427,22 @@ fn block_comments_may_end_the_file() {
         assert_formatted(&format!("{source}\n"), expected);
     }
 }
+
+#[test]
+fn one_line_doc_blocks_are_not_indented() {
+    for (comment, style, expected) in [
+        ("/** a */", DocCommentStyle::Preserve, "/**\n * a\n */"),
+        ("/**  a  b  */", DocCommentStyle::Preserve, "/**\n * a  b\n */"),
+        ("/** * a */", DocCommentStyle::Preserve, "/**\n * a\n */"),
+        ("/** a */", DocCommentStyle::Line, "/// a"),
+    ] {
+        assert_formatted_with(
+            FormatterConfig { docs_style: style, ..Default::default() },
+            &format!("{comment}\ncontract C {{\n    {comment}\n    uint256 a;\n}}\n"),
+            &format!(
+                "{expected}\ncontract C {{\n    {}\n    uint256 a;\n}}\n",
+                expected.replace('\n', "\n    ")
+            ),
+        );
+    }
+}
