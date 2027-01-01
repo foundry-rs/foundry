@@ -1329,6 +1329,14 @@ impl<'ast> State<'_, 'ast> {
         } else {
             self.print_ty(ty);
 
+            // Comments before the last word stay there if it is not a name.
+            if name.is_none() {
+                self.print_comments(
+                    span.hi(),
+                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+                );
+            }
+
             self.print_attribute(visibility.map(|v| v.to_str()), is_var_def, &mut pre_init_size);
             self.print_attribute(mutability.map(|m| m.to_str()), is_var_def, &mut pre_init_size);
             self.print_attribute(data_location.map(|d| d.to_str()), is_var_def, &mut pre_init_size);
@@ -1393,7 +1401,9 @@ impl<'ast> State<'_, 'ast> {
         size: &mut usize,
     ) {
         if let Some(s) = attribute {
-            self.print_sep(Separator::SpaceOrNbsp(is_var_def));
+            if !self.is_bol_or_only_ind() {
+                self.print_sep(Separator::SpaceOrNbsp(is_var_def));
+            }
             self.print_word(s);
             *size += s.len() + 1;
         }
@@ -1470,7 +1480,8 @@ impl<'ast> State<'_, 'ast> {
                     .find_uncommented_char(Span::new(element.span.hi(), ty.span.hi()), '[')
                     .unwrap();
                 self.print_comments(
-                    open_bracket,
+                    // Comments inside empty brackets go before them.
+                    if size.is_some() { open_bracket } else { ty.span.hi() },
                     CommentConfig::skip_ws().mixed_prev_space().mixed_post_nbsp(),
                 );
                 if let Some(size) = size {

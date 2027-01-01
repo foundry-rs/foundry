@@ -5125,3 +5125,25 @@ fn comments_that_end_a_list_are_idempotent() {
     assert_formatted(source, expected);
     assert_formatted(expected, expected);
 }
+
+#[test]
+fn comments_beside_type_words_stay_in_place() {
+    let source = r#"contract C {
+    function f(bytes /* unused */ calldata, address[] /* owners */ memory)
+        external returns (bytes /* data */ memory)
+    {
+        uint256[] memory a = new uint256[/* length */ ](3);
+        uint256[/* rows */ ][2] memory b;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(bytes /* unused */ calldata, address[] /* owners */ memory) external returns (bytes /* data */ memory) {
+        uint256[] memory a = new uint256 /* length */ [](3);
+        uint256 /* rows */ [][2] memory b;
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+}
