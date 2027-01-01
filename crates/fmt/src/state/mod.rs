@@ -2017,7 +2017,8 @@ impl<'sess> State<'sess, '_> {
         let is_operator = code
             .starts_with(['&', '|', '=', '>', '<', '+', '-', '*', '%', '^', '!', '?', ':'])
             || code.strip_prefix('/').is_some_and(|rest| !rest.starts_with(['/', '*']));
-        ends_line && !is_operator || after.starts_with([')', '}']) && !before.ends_with(['(', '{'])
+        let ends_list = after.starts_with([')', '}']) && !before.ends_with(['(', '{']);
+        ends_line && !is_operator || ends_list
     }
 
     fn peek_comment_between<'b>(&'b self, pos_lo: BytePos, pos_hi: BytePos) -> Option<&'b Comment>
