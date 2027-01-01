@@ -5730,3 +5730,25 @@ fn wrapped_multi_line_comments_settle_in_one_run() {
     assert_formatted_with(config.clone(), source, &expected);
     assert_formatted_with(config, &expected, &expected);
 }
+
+#[test]
+fn comments_in_address_payable_count_like_those_behind_types() {
+    let source = r#"contract C {
+    function f() external {
+        address /* note */ payable account = payable(receiver);
+        uint256 /* some note */ amount = balanceOf(receiver);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        address payable /* note */ account = payable(receiver);
+        uint256 /* some note */ amount = balanceOf(receiver);
+    }
+}
+"#;
+    // The declarations only fit without their comments.
+    let config = FormatterConfig { line_length: 60, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}

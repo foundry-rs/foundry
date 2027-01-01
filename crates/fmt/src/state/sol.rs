@@ -1357,13 +1357,18 @@ impl<'ast> State<'_, 'ast> {
         // Alternatively, we could achieve the same behavior with a new box group that supports
         // "continuation" which would only increase indentation if its parent box broke.
         let init_space_left = self.space_left();
-        let mut pre_init_size = if matches!(ty.kind, ast::TypeKind::Function(_)) {
-            // The estimate misses the spaces between attributes on lines of their own.
-            let mut state = self.statement_sizing_state();
-            state.print_ty(ty);
-            state.s.eof().len() + self.estimate_comments_size(ty.span)
-        } else {
-            self.estimate_type_size(ty)
+        let mut pre_init_size = match ty.kind {
+            ast::TypeKind::Function(_) => {
+                // The estimate misses the spaces between attributes on lines of their own.
+                let mut state = self.statement_sizing_state();
+                state.print_ty(ty);
+                state.s.eof().len() + self.estimate_comments_size(ty.span)
+            }
+            // Comments between the words go behind them, where they do not count.
+            ast::TypeKind::Elementary(ast::ElementaryType::Address(true)) => {
+                "address payable".len()
+            }
+            _ => self.estimate_type_size(ty),
         };
 
         // Non-elementary types use commasep which has its own padding.
