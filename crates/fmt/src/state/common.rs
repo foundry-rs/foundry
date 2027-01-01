@@ -376,7 +376,6 @@ impl<'ast> State<'_, 'ast> {
             // A lone own-line comment is printed without breaks, so it also needs the opening
             // break that a run of comments gets.
             if !format.with_delimiters
-                && self.call_with_opts_and_args
                 && cmnt_style.is_isolated()
                 && !cmnt_disabled
                 && self

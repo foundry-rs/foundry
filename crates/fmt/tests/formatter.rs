@@ -5597,7 +5597,7 @@ fn comments_before_returns_are_separated() {
     let expected = r#"contract C {
     function f() external {
         try a.b() /* c */ returns (uint256 d) {} catch {}
-        try a.b() /* c */ returns (uint256 d) {} catch {}
+        try a.b() returns ( /* c */ uint256 d) {} catch {}
         try someContract.someFunction(
             firstArgument, second
         ) /* c */ returns (
@@ -6204,4 +6204,102 @@ fn comments_behind_catch_parameters_stay_in_the_list() {
 "#;
     assert_formatted(source, expected);
     assert_formatted(expected, expected);
+}
+
+#[test]
+fn comments_before_the_first_return_value_stay_in_the_list() {
+    let source = r#"contract C {
+    function f() external {
+        try a.b() returns (
+            // slither-disable-next-line uninitialized-local
+            uint256 c,
+            // The second value.
+            uint256 d
+        ) {
+            e();
+        } catch {}
+        try a.b() returns ( // Behind the parenthesis.
+            // Before the value.
+            uint256 c
+        ) {
+            e();
+        } catch {}
+        try a.b() returns (
+            /* First. */
+            /* Second. */ uint256 c
+        ) {
+            e();
+        } catch {}
+        try a.b() /* a */ returns /* b */ (/* c */ uint256 c, /* d */ uint256 d) {
+            e();
+        } catch {}
+        try a.b()
+            // Before the list.
+            returns (uint256 c)
+        {
+            e();
+        } catch {}
+        try a.b() returns (
+            // Before a disabled line.
+            uint256   c, // forgefmt: disable-line
+            uint256   d
+        ) {
+            e();
+        } catch {}
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        try a.b() returns (
+            // slither-disable-next-line uninitialized-local
+            uint256 c,
+            // The second value.
+            uint256 d
+        ) {
+            e();
+        } catch {}
+        try a.b() returns ( // Behind the parenthesis.
+            // Before the value.
+            uint256 c
+        ) {
+            e();
+        } catch {}
+        try a.b() returns (
+            /* First. */
+            /* Second. */ uint256 c
+        ) {
+            e();
+        } catch {}
+        try a.b() /* a */ /* b */ returns ( /* c */ uint256 c, /* d */ uint256 d) {
+            e();
+        } catch {}
+        try a.b()
+        // Before the list.
+        returns (
+            uint256 c
+        ) {
+            e();
+        } catch {}
+        try a.b() returns (
+            // Before a disabled line.
+            uint256   c, // forgefmt: disable-line
+            uint256   d
+        ) {
+            e();
+        } catch {}
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for wrap_comments in [false, true] {
+            let config = FormatterConfig { line_length, wrap_comments, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
+    }
 }

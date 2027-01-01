@@ -3101,11 +3101,13 @@ impl<'ast> State<'_, 'ast> {
                 self.print_comments(expr.span.lo(), CommentConfig::skip_ws());
                 self.print_expr(expr);
 
-                // Print comments.
-                self.print_comments(
-                    args.first().map(|p| p.span.lo()).unwrap_or_else(|| expr.span.lo()),
-                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
-                );
+                // Print the comments before the list, as it keeps its own ones.
+                if !args.is_empty() {
+                    self.print_comments(
+                        args.span.lo(),
+                        CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+                    );
+                }
             }
             if is_copied || args.is_empty() {
                 self.print_space_before_block(head_hi, block);
