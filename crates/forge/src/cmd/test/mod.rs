@@ -80,6 +80,7 @@ use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
 use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
+use rayon::prelude::*;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
@@ -3451,11 +3452,11 @@ fn may_run_symbolically(config: &Config) -> bool {
         || [&config.src, &config.test, &config.script]
             .into_iter()
             .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
+            .par_bridge()
             .any(|file| {
                 fs::read_to_string(file).is_ok_and(|source| {
-                    source.lines().any(|line| {
-                        line.split_once("forge-config:")
-                            .is_some_and(|(_, entry)| entry.contains("symbolic"))
+                    source.split("forge-config:").skip(1).any(|entry| {
+                        entry.lines().next().is_some_and(|entry| entry.contains("symbolic"))
                     })
                 })
             })
