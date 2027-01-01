@@ -807,14 +807,34 @@ struct Compilation {
     #[serde(default)]
     compiler_version: String,
     #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
     name: String,
 }
 
 impl From<SourcifyMetadata> for Metadata {
     fn from(metadata: SourcifyMetadata) -> Self {
         let SourcifyMetadata { abi, compilation } = metadata;
-        let (contract_name, compiler_version) =
-            compilation.map(|c| (c.name, c.compiler_version)).unwrap_or_default();
+        let (contract_name, compiler_version) = compilation
+            .map(|c| {
+                let compiler_version = if c
+                    .language
+                    .as_deref()
+                    .is_some_and(|language| language.eq_ignore_ascii_case("vyper"))
+                {
+                    match c.compiler_version.split_at_checked(6) {
+                        Some(("vyper:", _)) => c.compiler_version,
+                        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("vyper:") => {
+                            format!("vyper:{rest}")
+                        }
+                        _ => format!("vyper:{}", c.compiler_version),
+                    }
+                } else {
+                    c.compiler_version
+                };
+                (c.name, compiler_version)
+            })
+            .unwrap_or_default();
         // Defaulted fields may be fetched from sourcify but we don't make use of them.
         Self {
             source_code: foundry_block_explorers::contract::SourceCodeMetadata::Sources(
@@ -1032,6 +1052,7 @@ mod tests {
             abi: None,
             compilation: Some(Compilation {
                 compiler_version: String::new(),
+                language: None,
                 name: contract_name.to_string(),
             }),
         }
@@ -1471,6 +1492,56 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(metadata.contract_name, "BeaconRootsPredeploy");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sourcify_vyper_metadata_is_skipped_by_get_compiled_contracts() {
+        let metadata = sourcify_response(
+            "200 OK",
+            r#"{"abi":null,"compilation":{"language":"Vyper","compilerVersion":"0.2.4+commit.7949850","name":"Vyper_contract"},"match":"match"}"#,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(metadata.compiler_version().unwrap().to_string(), "0.2.4+commit.7949850");
+        let mut identifier = test_identifier(Vec::new(), Duration::from_secs(1));
+        identifier
+            .cache_fetched(Address::with_last_byte(1), (FetcherKind::Sourcify, Some(metadata)));
+
+        let sources = identifier.get_compiled_contracts().await.unwrap();
+        assert!(sources.sources_by_id.is_empty());
+    }
+
+    #[test]
+    fn sourcify_language_normalizes_vyper_compiler_version() {
+        let cases = [
+            (Some("Vyper"), "0.2.4+commit.7949850", "vyper:0.2.4+commit.7949850", true),
+            (Some("vyper"), "vyper:0.3.10", "vyper:0.3.10", true),
+            (Some("VYPER"), "Vyper:0.3.10", "vyper:0.3.10", true),
+            (Some("Vyper"), "", "vyper:", true),
+            (Some("Solidity"), "0.8.26+commit.8a97fa7a", "0.8.26+commit.8a97fa7a", false),
+            (None, "0.4.19+commit.c4cbbb05", "0.4.19+commit.c4cbbb05", false),
+            (None, "vyper:0.2.4", "vyper:0.2.4", true),
+        ];
+
+        for (language, version, expected_version, expected_vyper) in cases {
+            let body = serde_json::json!({
+                "compilation": { "language": language, "compilerVersion": version }
+            });
+            let metadata =
+                Metadata::from(serde_json::from_value::<SourcifyMetadata>(body).unwrap());
+            assert_eq!(metadata.compiler_version, expected_version);
+            assert_eq!(metadata.is_vyper(), expected_vyper);
+        }
+
+        let missing_lang = Metadata::from(
+            serde_json::from_str::<SourcifyMetadata>(
+                r#"{"compilation":{"compilerVersion":"0.4.19+commit.c4cbbb05"}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(missing_lang.compiler_version, "0.4.19+commit.c4cbbb05");
+        assert!(!missing_lang.is_vyper());
     }
 
     #[tokio::test]
