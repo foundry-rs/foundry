@@ -1,11 +1,4 @@
-use super::{
-    contracts::{
-        COMPATIBILITY_FALLBACK_HANDLER_V1_4_1, ISafe, ISafeProxyFactory, PREDETERMINED_SALT_NONCE,
-        SAFE_L2_V1_4_1, SAFE_PROXY_FACTORY_V1_4_1, SAFE_V1_4_1, SENTINEL_OWNER,
-    },
-    rpc_provider,
-    transaction::SafeSendOpts,
-};
+use super::{rpc_provider, transaction::SafeSendOpts};
 use crate::tx::poll_interval_parser;
 use alloy_network::Ethereum;
 use alloy_primitives::{Address, Bytes, U256, keccak256, map::AddressHashSet};
@@ -14,7 +7,13 @@ use alloy_sol_types::{SolCall, SolEvent};
 use clap::Args;
 use eyre::{Context, Result, ensure};
 use foundry_cli::{json::print_scalar, utils::parse_uint};
-use foundry_common::sh_status;
+use foundry_common::{
+    safe::contracts::{
+        COMPATIBILITY_FALLBACK_HANDLER_V1_4_1, ISafe, ISafeProxyFactory, PREDETERMINED_SALT_NONCE,
+        SAFE_L2_V1_4_1, SAFE_PROXY_FACTORY_V1_4_1, SAFE_V1_4_1, SENTINEL_OWNER,
+    },
+    sh_status,
+};
 
 /// CLI arguments for `cast safe create`.
 #[derive(Args, Debug)]

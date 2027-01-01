@@ -1,9 +1,4 @@
-use super::{
-    contracts::{ISafe, ISafeLegacy},
-    rpc_provider,
-    service::SafeServiceOpts,
-    transaction::SafeSendOpts,
-};
+use super::{rpc_provider, transaction::SafeSendOpts};
 use crate::tx::poll_interval_parser;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types::Log;
@@ -11,7 +6,13 @@ use alloy_sol_types::{SolCall, SolEvent};
 use clap::Args;
 use eyre::{Context, Result, ensure};
 use foundry_cli::json::print_scalar;
-use foundry_common::sh_status;
+use foundry_common::{
+    safe::{
+        contracts::{ISafe, ISafeLegacy},
+        service::SafeServiceOpts,
+    },
+    sh_status,
+};
 
 /// CLI arguments for `cast safe execute`.
 #[derive(Args, Debug)]
