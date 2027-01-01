@@ -1689,7 +1689,10 @@ impl<'sess> State<'sess, '_> {
                     config.hardbreak(&mut self.s);
                 } else if !self.is_bol_or_only_ind() && !keeps_gap {
                     let no_break = never_break || config.mixed_no_break_prev || glue;
-                    if (no_break || after_nbsp) && !starts_line && self.breaks_line(&cmnt) {
+                    if (no_break || after_nbsp)
+                        && !starts_line
+                        && (config.mixed_ends_line || self.breaks_line(&cmnt))
+                    {
                         self.neverbreak(); // the line breaks at the comment, not before it
                     }
                     match (no_break, config.mixed_prev_space) {
@@ -1966,22 +1969,34 @@ impl<'sess> State<'sess, '_> {
         self.comments.iter().take_while(|c| c.pos() < pos).any(f)
     }
 
-    /// Returns whether the line breaks at the comment, as it ends its line, has several lines or
-    /// follows the last item of a list, which breaks the list.
+    /// Returns whether the line breaks at the comment, as no code follows it on its line, it has
+    /// several lines or it follows the last item of a list, which breaks the list.
     fn breaks_line(&self, cmnt: &Comment) -> bool {
         // `docs_style = "line"` keeps a doc comment beside code on its line.
         let has_several_lines = cmnt.lines.len() > 1
             && (self.config.docs_style != DocCommentStyle::Line
                 || !self.same_source_line(cmnt.span.lo(), cmnt.span.hi()));
-        let before = &self.file.src[..(cmnt.pos().0 - self.file.start_pos.0) as usize];
-        let after = self.src_from(cmnt.span.hi()).trim_start();
-        let ends_list = after.starts_with(')')
-            || after
-                .strip_prefix('}')
-                .is_some_and(|rest| rest.trim_start().starts_with(['(', ')']));
-        cmnt.style.ends_line()
-            || has_several_lines
-            || ends_list && !before.trim_end().ends_with(['(', '{'])
+        if cmnt.style.ends_line() || has_several_lines {
+            return true;
+        }
+        // Skip the other block comments beside this one.
+        let pos = (cmnt.pos().0 - self.file.start_pos.0) as usize;
+        let mut before = self.file.src[..pos].trim_end();
+        while let Some(rest) = before.strip_suffix("*/") {
+            before = rest.rfind("/*").map_or("", |start| rest[..start].trim_end());
+        }
+        let mut after = self.src_from(cmnt.span.hi()).trim_start_matches([' ', '\t', '\r']);
+        while let Some((_, rest)) = after.strip_prefix("/*").and_then(|rest| rest.split_once("*/"))
+        {
+            after = rest.trim_start_matches([' ', '\t', '\r']);
+        }
+        let ends_line = after.is_empty() || after.starts_with('\n') || after.starts_with("//");
+        // An operator only starts a line if its operands do not fit on one.
+        let code = after.trim_start();
+        let is_operator = code
+            .starts_with(['&', '|', '=', '>', '<', '+', '-', '*', '%', '^', '!', '?', ':'])
+            || code.strip_prefix('/').is_some_and(|rest| !rest.starts_with(['/', '*']));
+        ends_line && !is_operator || after.starts_with([')', '}']) && !before.ends_with(['(', '{'])
     }
 
     fn peek_comment_between<'b>(&'b self, pos_lo: BytePos, pos_hi: BytePos) -> Option<&'b Comment>
@@ -2152,6 +2167,9 @@ pub(crate) struct CommentConfig {
     mixed_post_glued: bool,
     mixed_no_break_prev: bool,
     mixed_no_break_post: bool,
+    /// Whether the line breaks behind the comment if the box around it breaks. As with trailing
+    /// comments, the code before the comment is then measured without it.
+    mixed_ends_line: bool,
 }
 
 impl CommentConfig {
@@ -2215,6 +2233,11 @@ impl CommentConfig {
     pub(crate) const fn mixed_post_glued(mut self) -> Self {
         self.mixed_post_nbsp = true;
         self.mixed_post_glued = true;
+        self
+    }
+
+    pub(crate) const fn mixed_ends_line(mut self) -> Self {
+        self.mixed_ends_line = true;
         self
     }
 

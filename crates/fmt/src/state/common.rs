@@ -389,11 +389,12 @@ impl<'ast> State<'_, 'ast> {
             }
 
             let cmnt_config = if format.with_delimiters {
-                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space()
+                CommentConfig::skip_ws().mixed_no_break()
             } else {
-                CommentConfig::skip_ws().no_breaks().mixed_prev_space().offset(self.ind)
+                CommentConfig::skip_ws().no_breaks().offset(self.ind)
             };
-            let last_style = self.print_comments(span.lo(), cmnt_config);
+            let last_style =
+                self.print_comments(span.lo(), cmnt_config.mixed_prev_space().mixed_ends_line());
             // The first item stays on the disabled line of the comment before it.
             if !self.cursor.enabled && self.print_span_if_disabled(self.cursor.span(span.lo())) {
                 return true;
@@ -452,7 +453,7 @@ impl<'ast> State<'_, 'ast> {
     ///     /* USDT */ [LOW, HIGH]
     /// ]
     /// ```
-    fn find_label(&self, item: Span, format: ListFormat) -> Option<BytePos> {
+    pub(super) fn find_label(&self, item: Span, format: ListFormat) -> Option<BytePos> {
         if format.breaks_with_comments() || format.is_inline() || item.is_dummy() {
             return None;
         }
@@ -627,7 +628,8 @@ impl<'ast> State<'_, 'ast> {
             }
 
             // Print trailing comments. A label is printed with its item.
-            let comment_config = CommentConfig::skip_ws().mixed_no_break().mixed_prev_space();
+            let comment_config =
+                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_ends_line();
             let next_line_pos = next_span
                 .and_then(|next_span| self.find_label(next_span, format))
                 .unwrap_or(next_pos);

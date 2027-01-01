@@ -5518,3 +5518,37 @@ fn only_colons_of_ternaries_are_padded() {
         assert_formatted_with(config, expected, expected);
     }
 }
+
+#[test]
+fn code_is_measured_without_the_comments_behind_it() {
+    let source = r#"contract C {
+    function f() external {
+        if (firstCondition || secondCondition) /* c */ { someFunction(); }
+        firstObject.someMethod{value: someValue}( /* c */ someArgument);
+        (accountBalance, beneficiaryList) = (collateralFactor, /* c */ debtTokenAmount);
+        assembly { let firstValue := secondVal } /* c */ /* d */
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (
+            firstCondition || secondCondition /* c */
+        ) {
+            someFunction();
+        }
+        firstObject.someMethod{value: someValue}( /* c */
+            someArgument
+        );
+        (accountBalance, beneficiaryList) = (
+            collateralFactor, /* c */
+            debtTokenAmount
+        );
+        assembly { let firstValue := secondVal } /* c */ /* d */
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 50, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}

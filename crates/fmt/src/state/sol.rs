@@ -1217,7 +1217,9 @@ impl<'ast> State<'_, 'ast> {
                     ast::ExprKind::Member(..) => {
                         self.has_comment_before_with(rhs.span.hi(), |cmnt| self.breaks_line(cmnt))
                     }
-                    ast::ExprKind::Tuple(items) => self.has_comment_breaking_tuple(items, rhs.span),
+                    ast::ExprKind::Tuple(items) => {
+                        self.has_comment_breaking_tuple(items, rhs.span, fits_alone)
+                    }
                     kind => has_complex_successor(kind, true),
                 };
                 let needs_offset = !callee_doesnt_fit
@@ -1288,24 +1290,31 @@ impl<'ast> State<'_, 'ast> {
     }
 
     /// Whether a comment beside the items of a tuple breaks its parentheses, as every comment does
-    /// that ends its line or follows the last item.
+    /// that ends its line or follows the last item. If the tuple does not fit on a line, all
+    /// comments but the labels of items end theirs.
     fn has_comment_breaking_tuple(
         &self,
         items: &[SpannedOption<ast::Box<'ast, ast::Expr<'ast>>>],
         span: Span,
+        fits_alone: bool,
     ) -> bool {
         let items = items.iter().filter_map(|item| item.as_deref().unspan()).map(|expr| expr.span);
         self.has_comment_before_with(span.hi(), |cmnt| {
             if items.clone().any(|item| item.contains(cmnt.span)) {
                 return false;
             }
-            let is_first = items.clone().all(|item| cmnt.pos() < item.lo());
-            let is_last = items.clone().all(|item| item.hi() <= cmnt.pos());
+            let Some(next) = items.clone().find(|item| cmnt.pos() < item.lo()) else {
+                return true;
+            };
+            let is_first = items.clone().next() == Some(next);
+            let is_label = self
+                .find_label(next, ListFormat::compact())
+                .is_some_and(|label| label <= cmnt.pos());
             // Another break moves the first item off the line of a block comment before it.
             let is_moved = is_first
                 && !cmnt.style.is_isolated()
                 && matches!(cmnt.kind, ast::CommentKind::Block);
-            is_last || self.breaks_line(cmnt) && !is_moved
+            (self.breaks_line(cmnt) || !fits_alone && !is_label) && !is_moved
         })
     }
 
@@ -1823,7 +1832,10 @@ impl<'ast> State<'_, 'ast> {
                         {
                             s.print_comments(
                                 ident.span.lo(),
-                                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+                                CommentConfig::skip_ws()
+                                    .mixed_no_break()
+                                    .mixed_prev_space()
+                                    .mixed_ends_line(),
                             )
                             .is_some_and(|cmnt| cmnt.is_mixed())
                         } else {
