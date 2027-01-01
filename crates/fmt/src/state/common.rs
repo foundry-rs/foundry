@@ -471,6 +471,39 @@ impl<'ast> State<'_, 'ast> {
         .then_some(label)
     }
 
+    /// Prints the comments between an item and its comma, so that they stay with their item. A
+    /// comment that ends its line has to go behind the comma, like the ones after it. Returns
+    /// whether a comment was printed.
+    pub(super) fn print_comments_before_comma(
+        &mut self,
+        item_hi: BytePos,
+        list_hi: BytePos,
+    ) -> bool {
+        if self.peek_comment().is_none_or(|cmnt| !cmnt.style.is_mixed()) {
+            return false;
+        }
+        let Some(comma) = self.find_uncommented_char(Span::new(item_hi, list_hi), ',') else {
+            return false;
+        };
+        let cmnts_hi = self
+            .comments
+            .iter()
+            .take_while(|cmnt| {
+                cmnt.pos() < comma
+                    && cmnt.style.is_mixed()
+                    && !self.inline_config.is_disabled(cmnt.span)
+            })
+            .last()
+            .map(|cmnt| cmnt.span.hi());
+        cmnts_hi.is_some_and(|cmnts_hi| {
+            self.print_comments(
+                cmnts_hi,
+                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+            )
+            .is_some()
+        })
+    }
+
     pub(super) fn commasep<'a, T, P, S>(
         &mut self,
         values: &'a [T],
@@ -586,6 +619,9 @@ impl<'ast> State<'_, 'ast> {
                 }
             }
 
+            let has_cmnt_before_comma = !is_last
+                && disabled_comma.is_none()
+                && self.print_comments_before_comma(value_hi, pos_hi);
             let cmnt_before_next =
                 self.peek_comment_before(next_pos).map(|cmnt| (cmnt.span, cmnt.style));
 
@@ -677,7 +713,9 @@ impl<'ast> State<'_, 'ast> {
                 {
                     continue;
                 }
-                if self.is_behind_copied_line(next_line_pos) {
+                if self.is_behind_copied_line(next_line_pos)
+                    || has_cmnt_before_comma && format.breaks_with_comments()
+                {
                     self.hardbreak();
                 } else {
                     format.print_break(false, values.len(), &mut self.s);

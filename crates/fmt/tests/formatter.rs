@@ -2383,7 +2383,7 @@ fn yul_variable_lists_that_exceed_the_line_are_broken() {
                 lastVariable
             let a, // after a
                 b := g(1)
-            let a, /* after a */
+            let a /* after a */,
                 b,
                 // before c
                 c := g(1)
@@ -3544,8 +3544,8 @@ using { // opening
     // last
 } for T global;
 using {
-    L.b, /* one
-         two */
+    L.b /* one
+        two */,
     c
 } for T;
 "#;
@@ -3709,8 +3709,8 @@ fn multiline_comments_do_not_break_the_item_before_them() {
                            d */
         ) = c.call{value: d}("");
         a = [
-            b + c, /* d */ /* e
-                           f */
+            b + c /* d */ /* e
+                          f */,
             g
         ];
         a{value: b}( /* c
@@ -4836,12 +4836,12 @@ fn comments_stay_beside_items_of_broken_lists() {
 using { f /* f1 */ /* f2 */ as + , L.g , h } for T global ;
 "#;
     let expected = r#"import {
-    A, /* a1 */ /* a2 */
+    A /* a1 */ /* a2 */,
     B as C, /* c1 */ /* c2 */
     D
 } from "x.sol";
 using {
-    f as +, /* f1 */ /* f2 */
+    f as + /* f1 */ /* f2 */,
     L.g,
     h
 } for T global;
@@ -5094,9 +5094,9 @@ fn comments_that_end_a_list_are_idempotent() {
             )
             .d;
         (a, b) = (
-            c, /**
-                * doc
-                */
+            c /**
+               * doc
+               */,
             d
         );
         assembly {
@@ -5709,9 +5709,8 @@ fn wrapped_multi_line_comments_settle_in_one_run() {
             f();
         }
         g(
-            firstValue,
-            /* some words
-            and more */
+            firstValue /* some words
+                and more */,
             secondValue
         );
         try /* some words
@@ -5950,8 +5949,7 @@ fn commented_values_stay_beside_return() {
             thirdField: thirdValue
         });
         return someFunction{
-            value: someValue,
-            /* c */
+            value: someValue /* c */,
             gas: someGas
         }(
             firstArgument, secondArgument, thirdArgument
@@ -6007,6 +6005,150 @@ fn comments_are_measured_as_printed() {
     for line_length in 40..=110 {
         for bracket_spacing in [false, true] {
             let config = FormatterConfig { line_length, bracket_spacing, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
+    }
+}
+
+// <https://github.com/foundry-rs/foundry/issues/4164>
+// <https://github.com/foundry-rs/foundry/issues/4451>
+#[test]
+fn comments_before_a_comma_stay_with_their_item() {
+    let source = r#"import {A /* a */, B as C /* c */, D} from "x.sol";
+
+contract E is A /* a */, B {
+    using {f /* f */, g} for uint256;
+
+    event F(address /* a */, address b);
+    error G(address /* a */, address b);
+    enum H { A /* a */, B /* b */, C }
+
+    function transferFrom(address /* from */, address /* to */, uint256 /* value */ ) public {
+        revert("locked");
+    }
+
+    function approve(address /*owner*/, uint256 /*amount*/ ) public override(A /* a */, B) m(a /* a */, b) {}
+
+    function f() external returns (uint256 /* a */, uint256 /* b */) {
+        g(a /* a */, b);
+        g({a: 1 /* a */, b: 2});
+        g{value: 1 /* a */, gas: 2}();
+        emit F(a /* a */ /* b, */, b);
+        (uint256 a /* a */, uint256 b) = h();
+        (a /* a */, , b) = h();
+        uint256[2] memory c = [a /* a */, b];
+        g(a // a
+            , b);
+        g(a /* a */ // b
+            , /* c */ c);
+        return (a /* a */, b);
+    }
+
+    function h() external {
+        assembly {
+            function i(a /* a */, b) -> c /* c */, d {}
+            let x /* x */, y := i(a /* a */, b)
+            x /* x */, y := i(a, b)
+        }
+    }
+}
+"#;
+    let expected = r#"import {A /* a */, B as C /* c */, D} from "x.sol";
+
+contract E is A /* a */, B {
+    using {f /* f */, g} for uint256;
+
+    event F(
+        address /* a */,
+        address b
+    );
+    error G(address /* a */, address b);
+    enum H {
+        A /* a */,
+        B /* b */,
+        C
+    }
+
+    function transferFrom(
+        address /* from */,
+        address /* to */,
+        uint256 /* value */
+    )
+        public
+    {
+        revert("locked");
+    }
+
+    function approve(
+        address /*owner*/,
+        uint256 /*amount*/
+    )
+        public
+        override(A /* a */, B)
+        m(
+            a /* a */,
+            b
+        )
+    {}
+
+    function f()
+        external
+        returns (
+            uint256 /* a */,
+            uint256 /* b */
+        )
+    {
+        g(
+            a /* a */,
+            b
+        );
+        g({
+            a: 1 /* a */,
+            b: 2
+        });
+        g{
+            value: 1 /* a */,
+            gas: 2
+        }();
+        emit F(
+            a /* a */ /* b, */,
+            b
+        );
+        (uint256 a /* a */, uint256 b) = h();
+        (a /* a */,, b) = h();
+        uint256[2] memory c = [a /* a */, b];
+        g(
+            a, // a
+            b
+        );
+        g(
+            a /* a */, // b
+            /* c */
+            c
+        );
+        return (a /* a */, b);
+    }
+
+    function h() external {
+        assembly {
+            function i(a /* a */, b) ->
+                c /* c */,
+                d
+            {}
+            let x /* x */, y := i(a /* a */, b)
+            x /* x */, y := i(a, b)
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for wrap_comments in [false, true] {
+            let config = FormatterConfig { line_length, wrap_comments, ..Default::default() };
             // This also checks the next run.
             let formatted = format(source, Path::new("test.sol"), Arc::new(config));
             assert_eof(&formatted);

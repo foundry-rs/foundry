@@ -531,6 +531,10 @@ impl<'ast> State<'_, 'ast> {
                 if !self.handle_span(base.span(), false) {
                     self.print_modifier_call(base, false);
                     if i != last {
+                        self.print_comments_before_comma(
+                            base.span().hi(),
+                            bases[i + 1].span().lo(),
+                        );
                         self.word(",");
                         if self
                             .print_comments(
@@ -653,6 +657,7 @@ impl<'ast> State<'_, 'ast> {
             if !self.print_span_if_partially_disabled(variant) {
                 self.print_ident(ident);
                 if !pos.is_last {
+                    self.print_comments_before_comma(ident.span.hi(), variant.hi());
                     self.word(",");
                 }
             }

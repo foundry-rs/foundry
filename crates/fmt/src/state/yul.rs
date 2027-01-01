@@ -4,7 +4,6 @@ use super::{
     CommentConfig, Separator, State,
     common::{BlockFormat, ListFormat},
 };
-use foundry_common::iter::IterDelimited;
 use solar::{
     interface::BytePos,
     parse::ast::{self, Span, yul},
@@ -218,17 +217,20 @@ impl<'ast> State<'_, 'ast> {
         mut get_span: impl FnMut(&T) -> Span,
     ) {
         self.s.cbox(0);
-        for (pos, var) in vars.iter().delimited() {
+        for (i, var) in vars.iter().enumerate() {
             let mut config = CommentConfig::skip_ws().mixed_prev_space();
-            if !pos.is_first {
-                self.word(",");
+            if i > 0 {
                 config = config.mixed_no_break();
             }
             self.print_comments(get_span(var).lo(), config);
-            if !pos.is_first && !self.is_bol_or_only_ind() {
+            if i > 0 && !self.is_bol_or_only_ind() {
                 self.space();
             }
             print(self, var);
+            if let Some(next) = vars.get(i + 1) {
+                self.print_comments_before_comma(get_span(var).hi(), get_span(next).lo());
+                self.word(",");
+            }
         }
         self.end();
     }
