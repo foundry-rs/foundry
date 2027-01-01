@@ -4601,3 +4601,44 @@ fn partly_disabled_comments_are_copied() {
 ";
     assert_formatted(source, source);
 }
+
+#[test]
+fn disabled_comments_keep_the_spaces_beside_them() {
+    let source = r"contract C {
+    struct S { uint256 a;
+        /*  a */} // forgefmt: disable-line
+
+    enum E { A
+        /*  b */   } // forgefmt: disable-line
+
+    function f() public {
+        unchecked   /* c */ // forgefmt: disable-line
+        { g(  ); }
+        if (a) { g(  ); } else/* d */ // forgefmt: disable-line
+        { g(  ); }
+    }
+    /*  e */} // forgefmt: disable-line
+";
+    let expected = r"contract C {
+    struct S {
+        uint256 a;
+        /*  a */} // forgefmt: disable-line
+
+    enum E {
+        A
+        /*  b */   } // forgefmt: disable-line
+
+    function f() public {
+        unchecked   /* c */ // forgefmt: disable-line
+        {
+            g();
+        }
+        if (a) { g(  ); } else/* d */ // forgefmt: disable-line
+        {
+            g();
+        }
+    }
+    /*  e */} // forgefmt: disable-line
+";
+    assert_formatted(source, expected);
+}

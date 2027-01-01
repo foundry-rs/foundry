@@ -1240,12 +1240,13 @@ impl<'sess> State<'sess, '_> {
                     CommentConfig::default()
                         .offset(offset)
                         .hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);
-                } else if cmnt.style.is_trailing() {
-                    if self.is_glued_on_disabled_line(cmnt.pos()) {
-                        self.s.trim_trailing_space();
-                    } else if !self.is_after_space() && !self.print_disabled_spaces(cmnt.pos()) {
-                        self.nbsp();
-                    }
+                } else if self.is_glued_on_disabled_line(cmnt.pos()) {
+                    self.s.trim_trailing_space();
+                } else if !self.is_after_space()
+                    && !self.print_disabled_spaces(cmnt.pos())
+                    && cmnt.style.is_trailing()
+                {
+                    self.nbsp();
                 }
                 self.print_span_cold(cmnt.span);
                 if !skip_break && (cmnt.style.is_isolated() || cmnt.style.is_trailing()) {

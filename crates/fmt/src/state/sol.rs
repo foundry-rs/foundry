@@ -463,7 +463,7 @@ impl<'ast> State<'_, 'ast> {
             if self.last_token_is_break() {
                 self.s.offset(-self.ind);
             } else {
-                glued = self.glue_brace_to_trailing_comments(cmnt.is_some());
+                glued = self.glue_brace_to_trailing_comments(cmnt.is_some(), span.hi());
             }
             self.end();
             if has_new_line && !glued {
@@ -484,14 +484,16 @@ impl<'ast> State<'_, 'ast> {
     /// Bodies that end with a pending break (the caller adjusts its offset instead), an existing
     /// space, or verbatim source that already broke the line are left unchanged.
     ///
-    /// Returns `true` if the brace was glued.
-    fn glue_brace_to_trailing_comments(&mut self, printed: bool) -> bool {
+    /// Returns `true` if the brace, which ends at `hi`, was glued.
+    fn glue_brace_to_trailing_comments(&mut self, printed: bool, hi: BytePos) -> bool {
         if printed
             && !self.last_token_is_break()
             && !self.last_token_is_space()
             && !self.is_beginning_of_line()
         {
-            self.nbsp();
+            if !self.print_disabled_spaces(hi - BytePos(1)) {
+                self.nbsp();
+            }
             return true;
         }
         false
@@ -615,7 +617,7 @@ impl<'ast> State<'_, 'ast> {
                 self.s.offset(-self.ind);
             }
         } else {
-            self.glue_brace_to_trailing_comments(printed);
+            self.glue_brace_to_trailing_comments(printed, span.hi());
         }
         self.end();
         self.end();
@@ -664,7 +666,7 @@ impl<'ast> State<'_, 'ast> {
         if self.last_token_is_break() {
             self.s.offset(-self.ind);
         } else {
-            self.glue_brace_to_trailing_comments(printed);
+            self.glue_brace_to_trailing_comments(printed, span.hi());
         }
         self.end();
         self.print_word_at(span.hi() - BytePos(1), "}");
