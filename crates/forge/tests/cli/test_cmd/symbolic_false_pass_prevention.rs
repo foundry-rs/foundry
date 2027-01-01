@@ -1491,6 +1491,90 @@ Suite result: FAILED. 5 passed; 8 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Forge does not give access to the target of an invariant either, so a handler that catches the
+// rejection breaks the invariant.
+#[forgetest_init]
+async fn symbolic_fork_invariant_targets_need_access(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    prj.add_test(
+        "SymbolicForkTargets.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Clock {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    bool public rejected;
+
+    function set(uint256 time) external {
+        try vm.warp(time) {}
+        catch {
+            rejected = true;
+        }
+    }
+}
+
+contract Factory {
+    function create() external returns (Clock) {
+        return new Clock();
+    }
+}
+
+contract SymbolicForkTargets is Test {
+    Clock constant ETCHED = Clock(address(0x70));
+    Factory constant ETCHED_FACTORY = Factory(address(0x71));
+    Clock created;
+
+    function setUp() public {
+        vm.etch(address(ETCHED), type(Clock).runtimeCode);
+        vm.etch(address(ETCHED_FACTORY), type(Factory).runtimeCode);
+        created = ETCHED_FACTORY.create();
+        targetContract(address(created));
+        string[] memory artifacts = new string[](1);
+        artifacts[0] = "Clock";
+        targetInterface(FuzzInterface(address(ETCHED), artifacts));
+    }
+
+    function invariantCreatedHasAccess() public view {
+        assert(!created.rejected());
+    }
+
+    function invariantEtchedHasAccess() public view {
+        assert(!ETCHED.rejected());
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    prj.update_config(|config| config.invariant.runs = 10);
+    assert_symbolic_witness(cmd.arg("test").args(args)).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicForkTargets.t.sol:SymbolicForkTargets
+[FAIL: panic: assertion failed (0x01)] invariantCreatedHasAccess
+	[Sequence] (original: [..], shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+
+[FAIL: panic: assertion failed (0x01)] invariantEtchedHasAccess
+	[Sequence] (original: [..], shrunk: 1)
+		[SENDER] [SENDER] [CALLDATA] [ARGS]
+
+SymbolicForkTargets invariants: 2/2 invariants broken
+...
+"#]]);
+
+    // Without a campaign, only the symbolic search runs.
+    std::fs::remove_dir_all(prj.root().join("cache/invariant")).unwrap();
+    prj.update_config(|config| config.invariant.runs = 0);
+    cmd.forge_fuse().args(symbolic_contract("SymbolicForkTargets")).args(args);
+    cmd.assert_success().stderr_eq(str![[r#"
+Warning: invariantCreatedHasAccess() is not proven: unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)
+Warning: invariantEtchedHasAccess() is not proven: unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)
+
+"#]]);
+}
+
 // Forge runs an isolated call without the base fee of the block, but with one from `vm.fee`.
 #[forgetest_init]
 fn symbolic_isolated_call_has_no_base_fee(prj: _, cmd: _) {
