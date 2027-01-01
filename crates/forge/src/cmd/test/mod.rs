@@ -87,7 +87,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fmt::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Once, mpsc::channel},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc::channel,
+    },
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -2829,6 +2833,20 @@ impl TestArgs {
             // Process individual test results, printing logs and traces when necessary.
             for (name, result) in tests {
                 let test_failed = result.status.is_failure();
+                // A run without a network selection has no Tempo precompiles, so explain a failure
+                // that called one, once per run.
+                static TEMPO_HINTED: AtomicBool = AtomicBool::new(false);
+                if !silent
+                    && test_failed
+                    && !networks.has_network_selection()
+                    && let Some(address) = result.missing_tempo_precompile
+                    && !TEMPO_HINTED.swap(true, Ordering::Relaxed)
+                {
+                    let selected = networks.execution_family_name();
+                    sh_warn!(
+                        "a failed test called Tempo precompile {address}, but the selected network is `{selected}`, so it is unavailable. Set `network = \"tempo\"` in foundry.toml or pass `--network tempo`"
+                    )?;
+                }
                 let show_traces = !self.suppress_successful_traces || test_failed;
                 // Trace verbosity.
                 // - 0..3: nothing.

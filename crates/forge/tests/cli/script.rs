@@ -2393,9 +2393,9 @@ async fn resume_waits_for_receipt_across_senders(prj: _, cmd: _) {
     // The second sender's nonce is already valid even though the first deployment is unconfirmed.
     let output = tester.cmd.assert();
     assert_eq!(submissions.lock().unwrap().len(), 1);
-    output.success().stderr_eq(str![[r#"
+    output.failure().stderr_eq(str![[r#"
 Warning: Some transactions were discarded by the RPC node. Use `--resume` to retry these transactions.
-Warning: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
+Error: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
 chain 31337: 0x[..]
 Add `--resume` to your command to check them again and replay dropped signed transactions.
 On resume, Forge sends the 2 unsent operations once the listed transactions succeed.

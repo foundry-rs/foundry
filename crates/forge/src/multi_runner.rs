@@ -38,6 +38,7 @@ use foundry_evm::{
     traces::{InternalTraceMode, TraceRequirements},
 };
 use foundry_evm_networks::NetworkVariant;
+use foundry_evm_symbolic::SourceConstants;
 
 use foundry_linking::{DetailedLinkOutput, LinkOutput, Linker, LinkerError, Resolver};
 use rayon::prelude::*;
@@ -84,6 +85,8 @@ pub struct MultiContractRunner<FEN: FoundryEvmNetwork> {
     pub fuzz_literals: LiteralsDictionary,
     /// Literals dictionary for invariant fuzzing.
     pub invariant_literals: LiteralsDictionary,
+    /// Constants that the sources and the dependencies spell, for symbolic tests.
+    pub source_constants: SourceConstants,
     /// Variant counts for project enums, used to constrain fuzzed enum inputs.
     pub enum_bounds: EnumBounds,
 
@@ -960,6 +963,9 @@ impl MultiContractRunnerBuilder {
         } else {
             literals(invariant_max_literals)
         };
+        let graph = output.graph();
+        let source_constants =
+            SourceConstants::new(graph.files().map(|file| graph.node_path(file).to_path_buf()));
 
         let fork_context = backend.fork().map(|fork| fork.context());
         let fork_chain_id = fork_context.map(|context| context.source_chain_id);
@@ -984,6 +990,7 @@ impl MultiContractRunnerBuilder {
             analysis,
             fuzz_literals,
             invariant_literals,
+            source_constants,
             enum_bounds,
 
             tcfg: TestRunnerConfig {

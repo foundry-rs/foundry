@@ -6924,6 +6924,454 @@ Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A symbolic address that already has state of its own still shows the code and storage of an
+// account that the run comes to know only later where it names that account.
+#[forgetest_init]
+fn symbolic_free_address_with_state_reads_late_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLateRead.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Bank {
+    mapping(address => uint256) public balanceOf;
+}
+
+contract Runner {
+    uint256 public value = 7;
+}
+
+contract SymbolicLateRead is Test {
+    address constant LATE = address(0xBEEF);
+    Bank bank = new Bank();
+
+    // Fails: the user may be the contract deployed after the call.
+    function checkCodeOfUser(address user) public {
+        vm.deal(user, 5);
+        vm.prank(user);
+        bank.balanceOf(user);
+        address runner = address(new Runner());
+        uint256 size = user.code.length;
+        assert(user != runner || size == 0);
+    }
+
+    // Fails: `who` may be `LATE`.
+    function checkCodeSize(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.etch(LATE, hex"00");
+        uint256 size = who.code.length;
+        assert(who != LATE || size == 0);
+    }
+
+    // Fails: `who` may be `LATE`.
+    function checkCodeCopy(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.etch(LATE, hex"11");
+        bytes32 code;
+        assembly {
+            extcodecopy(who, 0, 0, 32)
+            code := mload(0)
+        }
+        assert(who != LATE || code == 0);
+    }
+
+    // Must not pass: both addresses may be `LATE`.
+    function checkCodeThroughOtherAddress(address who, address other) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"00");
+        vm.deal(LATE, 1);
+        uint256 size = other.code.length;
+        assert(who != LATE || other != LATE || size == 0);
+    }
+
+    // Fails: `who` may be `LATE`.
+    function checkLoad(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.store(LATE, 0, bytes32(uint256(7)));
+        bytes32 value = vm.load(who, 0);
+        assert(who != LATE || value == 0);
+    }
+
+    function checkLoadShowsOnlyTheNamedAccount(address who) public {
+        vm.assume(who.code.length == 0);
+        vm.setNonceUnsafe(who, 4);
+        vm.store(LATE, 0, bytes32(uint256(7)));
+        assert((vm.load(who, 0) == 0) == (who != LATE));
+    }
+
+    // Must not pass: both addresses may be `LATE`.
+    function checkLoadThroughOtherAddress(address who, address other) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.store(who, 0, bytes32(uint256(7)));
+        vm.deal(LATE, 1);
+        bytes32 value = vm.load(other, 0);
+        assert(who != LATE || other != LATE || value == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLateRead"))).failure().stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicLateRead.t.sol:SymbolicLateRead
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodeCopy(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x2e234DAe75C793f67A35089C9d99245E1C58470b]] checkCodeOfUser(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodeSize(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeThroughOtherAddress(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkLoad(address) ([METRICS])
+[PASS] checkLoadShowsOnlyTheNamedAccount(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkLoadThroughOtherAddress(address,address) ([METRICS])
+...
+"#]]);
+}
+
+// A symbolic address reads storage that became arbitrary after it got state of its own.
+#[forgetest_init]
+fn symbolic_free_address_reads_arbitrary_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArbitraryLateStorage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function enableSymbolicStorage(address) external;
+}
+
+contract SymbolicArbitraryLateStorage is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    address constant LATE = address(0xBEEF);
+
+    // Fails: `who` may be `LATE`, whose storage is arbitrary.
+    function checkArbitraryStorage(address who) public {
+        vm.setNonceUnsafe(who, 4);
+        vm.setArbitraryStorage(LATE);
+        bytes32 value = vm.load(who, 0);
+        assert(who != LATE || value == 0);
+    }
+
+    // Fails: both addresses may be the same.
+    function checkArbitraryStorageThroughOtherAddress(address who, address other) public {
+        vm.assume(uint160(who) > 0xffff);
+        svm.enableSymbolicStorage(who);
+        bytes32 value = vm.load(other, 0);
+        assert(who != other || value == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicArbitraryLateStorage"))).failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicArbitraryLateStorage.t.sol:SymbolicArbitraryLateStorage
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkArbitraryStorage(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000F90827F1C53a10cb7A02335B175320002935, 0x0000F90827F1C53a10cb7A02335B175320002935]] checkArbitraryStorageThroughOtherAddress(address,address) ([METRICS])
+...
+"#]]);
+}
+
+// The `svm` helper for symbolic storage takes a symbolic address for each account that it may name,
+// so what the account already has stays visible through it.
+#[forgetest_init]
+fn symbolic_storage_helper_keeps_known_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageOfKnownAccount.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function enableSymbolicStorage(address) external;
+}
+
+contract Item {}
+
+contract SymbolicStorageOfKnownAccount is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    address constant USER = address(0xBEEF01);
+
+    function setUp() public {
+        vm.deal(USER, 5);
+    }
+
+    // Both fail for `USER`: symbolic storage says nothing about the rest of the account.
+    function checkBalanceWithSymbolicStorage(address who) public {
+        vm.assume(uint160(who) > 0xffff);
+        svm.enableSymbolicStorage(who);
+        assert(who.balance != 5);
+    }
+
+    function checkCodeHashWithSymbolicStorage(address who) public {
+        vm.assume(uint160(who) > 0xffff);
+        svm.enableSymbolicStorage(who);
+        bytes32 hash = who.codehash;
+        assert(who != USER || hash == 0);
+    }
+
+    // Holds: no call changes the code, also where an address names the `svm` helper.
+    function checkCodeAfterCalls(address who, address other) public {
+        vm.assume(uint160(who) > 0xffff && uint160(other) > 0xffff);
+        vm.assume(other != address(vm) && other != address(this));
+        vm.etch(other, hex"00");
+        (bool success,) = who.call("");
+        (success,) = other.call("");
+        assert(other.code.length == 1);
+    }
+
+    // Fails for the label whose hash is the address of the helper.
+    function checkCallAfterCodeAtHash(bytes14 label) public {
+        vm.etch(address(uint160(uint256(keccak256(abi.encodePacked(label))))), hex"fe");
+        (bool success,) = address(uint160(uint256(keccak256("svm cheat code")))).call("");
+        assert(success);
+    }
+
+    // Holds: a contract is only at the address of its own salt.
+    function checkCreationBesideCode(bytes32 salt, bytes32 other) public {
+        vm.assume(salt != other);
+        bytes memory code = type(Item).creationCode;
+        vm.etch(vm.computeCreate2Address(other, keccak256(code), address(this)), hex"00");
+        address item;
+        assembly {
+            item := create2(0, add(code, 32), mload(code), salt)
+        }
+        assert(item != address(0));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicStorageOfKnownAccount")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicStorageOfKnownAccount.t.sol:SymbolicStorageOfKnownAccount
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000Beef01]] checkBalanceWithSymbolicStorage(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x73766d20636865617420636f6465]] checkCallAfterCodeAtHash(bytes14) ([METRICS])
+[PASS] checkCodeAfterCalls(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000Beef01]] checkCodeHashWithSymbolicStorage(address) ([METRICS])
+[PASS] checkCreationBesideCode(bytes32,bytes32) ([METRICS])
+Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A delegation or a mock runs the code of another account, which a symbolic address may hold.
+#[forgetest_init]
+fn symbolic_code_of_late_account_for_other_target_is_incomplete(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLateDelegate.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Bank {
+    mapping(address => uint256) public balanceOf;
+}
+
+contract SymbolicLateDelegate is Test {
+    address constant LATE = address(0xBEEF);
+    address constant OTHER = address(0xCAFE);
+    Bank bank = new Bank();
+
+    // Must not pass: `OTHER` delegates to `LATE`, which has the code where `who` is `LATE`.
+    function checkDelegatedCode(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"60206000f3");
+        vm.etch(OTHER, abi.encodePacked(hex"ef0100", LATE));
+        (, bytes memory data) = OTHER.call("");
+        assert(data.length == 0);
+    }
+
+    // Must not pass: the mock runs the code of `LATE`, which `who` may name.
+    function checkMockedCode(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"60206000f3");
+        vm.mockFunction(address(bank), LATE, abi.encodeCall(bank.balanceOf, (who)));
+        (, bytes memory data) = address(bank).call(abi.encodeCall(bank.balanceOf, (who)));
+        assert(data.length == 0 || who != LATE);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLateDelegate"))).failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLateDelegate.t.sol:SymbolicLateDelegate
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: EIP-7702 delegation to an account whose code a symbolic address may hold] checkDelegatedCode(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: vm.mockFunction target whose code a symbolic address may hold] checkMockedCode(address) ([METRICS])
+...
+"#]]);
+}
+
+// `vm.deal` for a contract created with a symbolic salt does not hide its code from an account that
+// the run read before.
+#[forgetest_init]
+fn symbolic_salted_contract_keeps_its_code_after_deal(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSaltedDeal.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Runner {
+    uint256 public value = 7;
+}
+
+contract SymbolicSaltedDeal is Test {
+    address salted;
+
+    function setUp() public {
+        salted = vm.computeCreate2Address(
+            bytes32(uint256(2)), keccak256(type(Runner).creationCode), address(this)
+        );
+        require(salted.balance == 0);
+    }
+
+    // Fails for `salt == 2`: the contract is at `salted`, an account that `setUp` read.
+    function checkSaltedCodeAfterDeal(uint8 salt) public {
+        address created = address(new Runner{salt: bytes32(uint256(salt))}());
+        vm.deal(created, 5);
+        if (salt == 2) assert(created.code.length == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSaltedDeal"))).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicSaltedDeal.t.sol:SymbolicSaltedDeal
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkSaltedCodeAfterDeal(uint8) ([METRICS])
+...
+"#]]);
+}
+
+// A symbolic address may name the beneficiary of its own `SELFDESTRUCT`.
+#[forgetest_init]
+fn symbolic_selfdestruct_to_itself_keeps_balance(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSelfdestructToItself.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Killable {
+    function die(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+contract SymbolicSelfdestructToItself is Test {
+    address constant LATE = address(0xBEEF);
+
+    // Fails: a contract that names itself as beneficiary keeps its balance.
+    function checkSelfdestructToItself(address who) public {
+        vm.assume(uint160(who) > 0x100 && who.code.length == 0);
+        vm.etch(who, type(Killable).runtimeCode);
+        vm.deal(who, 5);
+        Killable(who).die(payable(LATE));
+        uint256 balance = LATE.balance;
+        assert(who != LATE || balance != 5);
+    }
+}
+
+contract SymbolicSelfdestructToItselfLogs is Test {
+    address constant LATE = address(0xBEEF);
+
+    // Must not pass: a contract that names itself as beneficiary logs no transfer.
+    function checkSelfdestructToItselfLogs(address who) public {
+        vm.assume(uint160(who) > 0x100 && who.code.length == 0);
+        vm.etch(who, type(Killable).runtimeCode);
+        vm.deal(who, 5);
+        vm.recordLogs();
+        Killable(who).die(payable(LATE));
+        assert(vm.getRecordedLogs().length == 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicSelfdestructToItself$"))).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicSelfdestructToItself.t.sol:SymbolicSelfdestructToItself
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkSelfdestructToItself(address) ([METRICS])
+...
+"#]]);
+    // Transfers are logged from Amsterdam on.
+    assert_symbolic(
+        cmd.forge_fuse()
+            .args(symbolic_contract("SymbolicSelfdestructToItselfLogs"))
+            .args(["--hardfork", "amsterdam"]),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicSelfdestructToItself.t.sol:SymbolicSelfdestructToItselfLogs
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address with code fixed below the root frame] checkSelfdestructToItselfLogs(address) ([METRICS])
+...
+"#]]);
+}
+
+// A balance and a nonce that a failed call sets through a symbolic address survive the revert.
+#[forgetest_init]
+fn symbolic_failed_call_keeps_writes_through_free_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicWritesInFailedCall.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicWritesInFailedCall is Test {
+    address constant LATE = address(0xBEEF);
+
+    function lowerNonceAndRevert(address who) external {
+        LATE.call("");
+        vm.setNonceUnsafe(who, 5);
+        revert();
+    }
+
+    // Fails: the nonce that the failed call sets once it fixed the address survives the revert.
+    function checkNonceInFixingCall(address who) public {
+        vm.setNonceUnsafe(who, 10);
+        try this.lowerNonceAndRevert(who) {} catch {}
+        assert(who != LATE || vm.getNonce(who) == 10);
+    }
+
+    function writeAndFail(address who) external {
+        vm.deal(who, 7);
+        vm.setNonceUnsafe(who, 4);
+        require(who != LATE);
+    }
+
+    // Fails: what the failed call wrote through the address survives the revert, also where only
+    // its last comparison fixes the address.
+    function checkWritesInFailedCall(address who) public {
+        try this.writeAndFail(who) {} catch {}
+        assert(vm.getNonce(LATE) != 4 || LATE.balance != 7);
+    }
+
+    function requireOther(address who) external pure {
+        require(who != LATE);
+    }
+
+    function catchLate(address who) external {
+        try this.requireOther(who) {} catch {}
+    }
+
+    // Holds: a failed call that only compares the address writes nothing.
+    function checkComparedInFailedCall(address who) public {
+        vm.deal(who, 5);
+        vm.deal(LATE, 9);
+        this.catchLate(who);
+        assert(LATE.balance == 9);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicWritesInFailedCall"))).failure().stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicWritesInFailedCall.t.sol:SymbolicWritesInFailedCall
+[PASS] checkComparedInFailedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkNonceInFixingCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkWritesInFailedCall(address) ([METRICS])
+...
+"#]]);
+}
+
 // Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
 #[forgetest_init]
 fn symbolic_vm_call_and_emit_expectations(prj: _, cmd: _) {
@@ -8382,7 +8830,7 @@ Ran 16 tests for test/SymbolicStorageSnapshots.t.sol:SymbolicStorageSnapshots
 [PASS] checkRestoredStorageKeepsId() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorage(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorageInCall(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a write through a symbolic address] checkStoreToCreatedAccount(bytes32,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStoreToCreatedAccount(bytes32,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStoreToSnapshotAccount(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage of a symbolic address] checkSymbolicTarget(address) ([METRICS])
 [PASS] checkUnchangedStorageKeepsId(uint256) ([METRICS])
@@ -12468,6 +12916,331 @@ contract SymbolicMappingStorageHooksSymbolicSize is Test {
     );
 }
 
+// The optimizer folds the slots of `balances[FEE]` and the root `allowance[FEE]`. A mapping hook
+// runs for them once the call hashed the same entry for a symbolic key.
+#[forgetest_init]
+fn symbolic_mapping_storage_hook_runs_for_folded_entries(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicFoldedMappingHook.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract FeeToken {
+    address constant FEE = address(0xFEE);
+    mapping(address => uint256) balances;
+    mapping(address => mapping(address => uint256)) allowance;
+
+    function pay(address to, uint128 amount) external {
+        balances[to] += amount;
+        balances[FEE] += 1;
+    }
+
+    function approve(address owner, address spender, uint256 amount) external {
+        allowance[owner][spender] = amount;
+        allowance[FEE][spender] = amount;
+    }
+}
+
+contract SymbolicFoldedMappingHook is Test {
+    FeeToken token;
+    uint256 writes;
+    bytes32 firstKey;
+
+    function setUp() public {
+        token = new FeeToken();
+    }
+
+    function onWrite(address, bytes32, bytes32, bytes32[] calldata keys, bytes32, bytes32) external {
+        require(msg.sender == address(vm));
+        writes++;
+        firstKey = keys[0];
+    }
+
+    function checkPay(address to, uint128 amount) public {
+        vm.registerMappingSstoreHook(address(token), 0, this.onWrite.selector);
+        token.pay(to, amount);
+        assert(writes == 1);
+    }
+
+    function checkApprove(address owner, address spender, uint256 amount) public {
+        vm.registerMappingSstoreHook(address(token), bytes32(uint256(1)), this.onWrite.selector);
+        token.approve(owner, spender, amount);
+        assert(writes == 1);
+    }
+
+    function checkWrites(address owner, address spender, uint128 amount) public {
+        vm.registerMappingSstoreHook(address(token), 0, this.onWrite.selector);
+        vm.registerMappingSstoreHook(address(token), bytes32(uint256(1)), this.onWrite.selector);
+        token.pay(owner, amount);
+        token.approve(owner, spender, amount);
+        assert(writes == (owner == address(0xFEE) ? 4 : 2));
+        assert(firstKey == bytes32(uint256(uint160(owner))));
+    }
+
+    // The hook is registered at the root of `allowance[FEE]`.
+    function checkApproveAtFoldedRoot(address owner, address spender, uint256 amount) public {
+        vm.registerMappingSstoreHook(
+            address(token), keccak256(abi.encode(address(0xFEE), uint256(1))), this.onWrite.selector
+        );
+        token.approve(owner, spender, amount);
+        assert(writes == 1);
+    }
+
+    function testPay() public {
+        checkPay(address(0xFEE), 5);
+    }
+
+    function testApprove() public {
+        checkApprove(address(0xFEE), address(1), 5);
+    }
+
+    function testApproveAtFoldedRoot() public {
+        checkApproveAtFoldedRoot(address(0xFEE), address(1), 5);
+    }
+
+    function testWrites() public {
+        checkWrites(address(0xFEE), address(1), 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicFoldedMappingHook")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicFoldedMappingHook.t.sol:SymbolicFoldedMappingHook
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkApprove(address,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkApproveAtFoldedRoot(address,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPay(address,uint128) ([METRICS])
+[PASS] checkWrites(address,address,uint128) ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testApprove() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testApproveAtFoldedRoot() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testPay() ([GAS])
+[PASS] testWrites() ([GAS])
+Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A mapping hook compares the written slot with every entry as storage does. An unchecked index
+// that starts at another entry can reach a hooked one, while the elements of a list in the hooked
+// mapping are no entries.
+#[forgetest_init]
+fn symbolic_mapping_storage_hook_compares_slots_as_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMappingHookSlots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Vault {
+    mapping(address => uint256) balances;
+    mapping(address => uint256[4]) marks;
+    mapping(address => uint256[]) lists;
+
+    function deposit(uint256 amount) external {
+        balances[msg.sender] = amount;
+    }
+
+    function mark(uint256 index, uint256 value) external {
+        uint256[4] storage own = marks[msg.sender];
+        assembly {
+            sstore(add(own.slot, index), value)
+        }
+    }
+
+    function push(uint256 value) external {
+        lists[msg.sender].push(value);
+    }
+}
+
+contract SymbolicMappingHookSlots is Test {
+    Vault vault;
+    uint256 writes;
+
+    function setUp() public {
+        vault = new Vault();
+    }
+
+    function onWrite(address, bytes32, bytes32, bytes32[] calldata, bytes32, bytes32) external {
+        require(msg.sender == address(vm));
+        writes++;
+    }
+
+    function countWrites(uint256 index) internal returns (uint256) {
+        vm.registerMappingSstoreHook(address(vault), 0, this.onWrite.selector);
+        vault.deposit(5);
+        vm.prank(address(0xB0B));
+        vault.mark(index, 1000);
+        return writes;
+    }
+
+    function checkMark(uint256 index) public {
+        assert(countWrites(index) == 1);
+    }
+
+    function checkMarkInBounds(uint256 index) public {
+        vm.assume(index < 4);
+        assert(countWrites(index) == 1);
+    }
+
+    function checkPush(uint256 first, uint256 second) public {
+        vm.registerMappingSstoreHook(address(vault), bytes32(uint256(2)), this.onWrite.selector);
+        vault.push(first);
+        vault.push(second);
+        assert(writes == 2);
+    }
+
+    function testMark() public {
+        uint256 balance = uint256(keccak256(abi.encode(address(this), 0)));
+        uint256 marks = uint256(keccak256(abi.encode(address(0xB0B), 1)));
+        unchecked {
+            checkMark(balance - marks);
+        }
+    }
+
+    function testPush() public {
+        checkPush(1, 2);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMappingHookSlots")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicMappingHookSlots.t.sol:SymbolicMappingHookSlots
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMark(uint256) ([METRICS])
+[PASS] checkMarkInBounds(uint256) ([METRICS])
+[PASS] checkPush(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testMark() ([GAS])
+[PASS] testPush() ([GAS])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A mapping hook follows a slot from hash to hash, also through a parent slot that the caller
+// passes. The members of an entry, such as a list or another mapping, are entries of their own.
+#[forgetest_init]
+fn symbolic_mapping_storage_hook_follows_observed_hashes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMappingHookChains.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Ledger {
+    struct Account {
+        uint256 balance;
+        uint256[] ids;
+        mapping(address => uint256) allowance;
+    }
+
+    mapping(address => Account) accounts;
+    mapping(uint256 => mapping(uint256 => uint256)) table;
+
+    function deposit(address owner, uint256 id, uint128 amount) external {
+        Account storage account = accounts[owner];
+        account.balance += amount;
+        account.ids.push(id);
+    }
+
+    function approve(address owner, address spender, uint256 amount) external {
+        accounts[owner].allowance[spender] = amount;
+    }
+
+    function set(uint256 row, uint256 column, uint256 value) external {
+        table[row][column] = value;
+    }
+
+    function setAt(bytes32 row, uint256 column, uint256 value) external {
+        assembly {
+            mstore(0, column)
+            mstore(32, row)
+            sstore(keccak256(0, 64), value)
+        }
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicMappingHookChains is Test {
+    Ledger ledger;
+    uint256 total;
+    uint256 writes;
+
+    function setUp() public {
+        ledger = new Ledger();
+    }
+
+    function onWrite(
+        address,
+        bytes32,
+        bytes32,
+        bytes32[] calldata,
+        bytes32 oldValue,
+        bytes32 newValue
+    ) external {
+        require(msg.sender == address(vm));
+        writes++;
+        total = total + uint256(newValue) - uint256(oldValue);
+    }
+
+    function checkDeposits(address owner, uint256 id, uint128 a, uint128 b) public {
+        vm.registerMappingSstoreHook(address(ledger), 0, this.onWrite.selector);
+        ledger.deposit(owner, id, a);
+        ledger.deposit(owner, id, b);
+        assert(writes == 2);
+        assert(total == uint256(a) + b);
+    }
+
+    function checkApprove(address owner, address spender, uint256 amount) public {
+        vm.registerMappingSstoreHook(address(ledger), 0, this.onWrite.selector);
+        ledger.approve(owner, spender, amount);
+        assert(writes == 0);
+    }
+
+    function checkParent(bytes32 row, uint256 value) public {
+        vm.registerMappingSstoreHook(
+            address(ledger), bytes32(uint256(1)), this.onWrite.selector
+        );
+        ledger.set(1, 2, value);
+        ledger.setAt(row, 3, value);
+        assert(writes == 1);
+    }
+
+    function testDeposits() public {
+        checkDeposits(address(1), 2, 3, 4);
+    }
+
+    function testApprove() public {
+        checkApprove(address(1), address(2), 3);
+    }
+
+    function testParent() public {
+        checkParent(keccak256(abi.encode(1, 1)), 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMappingHookChains")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicMappingHookChains.t.sol:SymbolicMappingHookChains
+[PASS] checkApprove(address,address,uint256) ([METRICS])
+[PASS] checkDeposits(address,uint256,uint128,uint128) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkParent(bytes32,uint256) ([METRICS])
+[PASS] testApprove() ([GAS])
+[PASS] testDeposits() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testParent() ([GAS])
+Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Like Forge, `vm.stopRecord` pauses recording but keeps the accesses for `vm.accesses`,
 // `vm.expectEmit(emitter, 0)` reverts the frame that emits a matching log, a log without
 // topics cannot fill the template of a non-anonymous `vm.expectEmit`, and the next non-static
@@ -13133,7 +13906,7 @@ Ran 27 tests for test/SymbolicActor.t.sol:SymbolicActor
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.assumeNoRevert match] checkAssumedReverter(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xb8a9ccdc0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAssumedReverterFixedLater(address) ([METRICS])
 [PASS] checkCreate(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: created address that may equal an account's address without a hashed preimage] checkCreate2Known(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xc23404990000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkCreate2Known(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x59c31a080000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkCreateKnown(address) ([METRICS])
 [PASS] checkCreatedEmitter(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode creator] checkDeployCodeKnown(address) ([METRICS])
@@ -13145,7 +13918,7 @@ Ran 27 tests for test/SymbolicActor.t.sol:SymbolicActor
 [PASS] checkExpectedReverter(address) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xd91f9d7e0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkForbiddenEmitter(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkForbiddenPredictedEmitter(bytes32) ([METRICS])
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xfc1969490000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenPredictedEmitter(bytes32) ([METRICS])
 [PASS] checkHookCallback(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkLoadHookKnown(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkMappingStoreHookKnown(address) ([METRICS])
@@ -13158,6 +13931,55 @@ Ran 27 tests for test/SymbolicActor.t.sol:SymbolicActor
 Suite result: FAILED. 11 passed; 16 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// The run keeps the state of a symbolic address at an address of its own. A cheatcode that takes
+// that address means another account, so it must not read or change this state.
+#[forgetest_init]
+fn symbolic_cheatcodes_reject_addresses_of_symbolic_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReservedAddress.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicReservedAddress is Test {
+    // The address of the state of `user`.
+    address constant RESERVED = 0xfe8d3Ac56db7C0Fa6A7A9AD0290Cee096CB3CcB2;
+
+    function checkLoad(address user) public {
+        vm.assume(user.code.length == 0 && uint160(user) > type(uint16).max);
+        vm.store(user, 0, bytes32(uint256(1)));
+        assert(vm.load(RESERVED, 0) == bytes32(uint256(1)));
+    }
+
+    function checkDeal(address user) public {
+        vm.deal(user, 1);
+        vm.deal(RESERVED, 2);
+        assert(user.balance == 2);
+    }
+
+    function checkMakePersistent(address user) public {
+        vm.deal(user, 1);
+        address[] memory accounts = new address[](1);
+        accounts[0] = RESERVED;
+        vm.makePersistent(accounts);
+        assert(vm.isPersistent(user));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicReservedAddress"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 3 tests for test/SymbolicReservedAddress.t.sol:SymbolicReservedAddress
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts] checkDeal(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts] checkLoad(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts] checkMakePersistent(address) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
 }
 
 // `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
@@ -14180,7 +15002,7 @@ contract SymbolicStartPrankStatefulFollowup is Test {
 ...
 Ran 29 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: vm.expectCall: counted expected calls can only bet set once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedExpectCallsOnOneAccountConflict(address,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkCreatedContractReachesExpectCallOnComputedAddress(bytes32) ([METRICS])
+[FAIL: expected call to 0x194bBc8a6C8AbB6E12BcecA3F844dEB325307bC2 with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreatedContractReachesExpectCallOnComputedAddress(bytes32) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 3 times, but was called 2 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallsOnOneAccountAdd(address) ([METRICS])

@@ -38,8 +38,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fmt::{self, Write as _},
+    fs,
     io::Write,
     ops::{ControlFlow, Deref, DerefMut},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -58,7 +60,9 @@ mod runtime;
 
 pub use consts::SYMBOLIC_VM_COMPAT_ADDRESS;
 pub(crate) use consts::*;
-pub use runtime::{ExecutorView, SymbolicBranchTarget, SymbolicError, SymbolicRunInput};
+pub use runtime::{
+    ExecutorView, SourceConstants, SymbolicBranchTarget, SymbolicError, SymbolicRunInput,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SymbolicVmCheatcode {

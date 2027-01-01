@@ -9,6 +9,17 @@ use foundry_evm_networks::{
 use std::collections::BTreeSet;
 
 impl SymbolicExecutor {
+    pub(super) fn targets_cheatcode(&mut self, state: &PathState) -> bool {
+        self.equivalence.is_none()
+            && state.stack.peek(1).is_ok_and(|word| {
+                let target = word.clone().address_operand(&mut self.cx);
+                state
+                    .constrained_word(&mut self.cx, &target)
+                    .map(word_to_address)
+                    .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS)
+            })
+    }
+
     pub(super) fn call(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -17,17 +28,25 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
+        let target = state.stack.peek(1).ok().and_then(|word| {
+            let target = word.clone().address_operand(&mut self.cx);
+            state.constrained_word(&mut self.cx, &target).map(word_to_address)
+        });
         let is_cheatcode_call = self.equivalence.is_none()
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
-            && state
-                .stack
-                .peek(1)
-                .ok()
-                .and_then(|word| {
-                    let target = word.clone().address_operand(&mut self.cx);
-                    state.constrained_word(&mut self.cx, &target).map(word_to_address)
-                })
-                .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS);
+            && match target {
+                Some(CHEATCODE_ADDRESS) => true,
+                Some(SYMBOLIC_VM_COMPAT_ADDRESS) => {
+                    let input = if matches!(kind, CallKind::Call) { 3 } else { 2 };
+                    let offset = state.stack.peek(input)?.clone();
+                    let size = state.stack.peek(input + 1)?.clone();
+                    let max_size = state.constrained_usize(&mut self.cx, &size);
+                    // A selector that is not known stops the call below.
+                    self.is_symbolic_vm_input(state, &offset, max_size.unwrap_or(usize::MAX))
+                        .unwrap_or(false)
+                }
+                _ => false,
+            };
         let delegates = matches!(kind, CallKind::DelegateCall);
         // Whether the frame's own caller set the prank decides who calls the delegate.
         if delegates && let Some(pranked) = state.next_call_prank_condition(&mut self.cx, delegates)
@@ -55,7 +74,7 @@ impl SymbolicExecutor {
         });
         let free_write_targets = if is_cheatcode_call {
             self.cx.start_recording_concrete_ite_split();
-            let result = self.free_address_write_targets(executor, state, kind, prank_writes);
+            let result = self.free_address_write_targets(executor, state, kind, true, prank_writes);
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
             if let Some(cond) = recorded_split
                 && state.constrained_bool(&mut self.cx, &cond).is_none()
@@ -65,7 +84,7 @@ impl SymbolicExecutor {
             }
             result?
         } else {
-            self.free_address_write_targets(executor, state, kind, prank_writes)?
+            self.free_address_write_targets(executor, state, kind, false, prank_writes)?
         };
         self.guard_free_address_words(state, &free_write_targets);
         let pre_call_state = (!state.function_mocks.is_empty()
@@ -215,7 +234,7 @@ impl SymbolicExecutor {
                 )? {
                     return Ok(StepOutcome::Forked);
                 }
-                self.function_mock_target(state, callee, &call_input)?.unwrap_or(to)
+                self.function_mock_target(executor, state, callee, &call_input)?.unwrap_or(to)
             } else {
                 to
             };
@@ -440,16 +459,13 @@ impl SymbolicExecutor {
         callee: Address,
         value: Option<U256>,
         calldata: &SymCalldata,
-    ) -> Result<Option<CallMockOutcome>, SymbolicError> {
+    ) -> Result<Option<(SymReturnData, bool)>, SymbolicError> {
         let Some((idx, constraints)) = self.select_call_mock(state, callee, value, calldata)?
         else {
             return Ok(None);
         };
         state.constraints = constraints;
-        if !state.call_mocks[idx].answers() {
-            return Ok(None);
-        }
-        Ok(Some(state.call_mocks[idx].next_outcome(&mut self.cx)))
+        Ok(state.call_mocks[idx].next_outcome())
     }
 
     /// Selects the most specific `vm.mockCall` matching this call, the latest of equally specific
@@ -506,6 +522,7 @@ impl SymbolicExecutor {
 
     fn function_mock_target(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         callee: Address,
         calldata: &SymCalldata,
@@ -523,7 +540,14 @@ impl SymbolicExecutor {
                 if state.world.stands_for_free_address(callee) {
                     self.defer_incomplete("symbolic vm.mockFunction callee");
                 }
-                return Ok(Some(state.function_mocks[idx].target()));
+                let target = state.function_mocks[idx].target();
+                self.ensure_own_code(
+                    executor,
+                    state,
+                    target,
+                    "vm.mockFunction target whose code a symbolic address may hold",
+                )?;
+                return Ok(Some(target));
             }
         }
         Ok(None)
@@ -541,7 +565,7 @@ impl SymbolicExecutor {
             return Ok(None);
         }
         let callee = self.call_code_account(executor, state, to)?;
-        self.function_mock_target(state, callee, calldata)
+        self.function_mock_target(executor, state, callee, calldata)
     }
 
     /// Whether a function mock can match a call to `to` with `calldata` on this path, so its key,
@@ -583,9 +607,37 @@ impl SymbolicExecutor {
             && let Some(delegate) =
                 state.world.extcode(&mut self.cx, executor, to)?.eip7702_delegate(&mut self.cx)?
         {
-            return Ok(delegate.right_aligned_word(&mut self.cx, 0, 20));
+            let delegate = delegate.right_aligned_word(&mut self.cx, 0, 20);
+            if let Some(address) = delegate.as_const() {
+                self.ensure_own_code(
+                    executor,
+                    state,
+                    word_to_address(address),
+                    "EIP-7702 delegation to an account whose code a symbolic address may hold",
+                )?;
+            }
+            return Ok(delegate);
         }
         Ok(SymExpr::constant(&mut self.cx, address_word(to)))
+    }
+
+    /// Fails with `reason` where the run may have written code through a symbolic address that
+    /// names `account` before it came to know the account, or created a contract there. A call that
+    /// runs the code of another account than its target finds out too late to fork on it.
+    fn ensure_own_code(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        account: Address,
+        reason: &'static str,
+    ) -> Result<(), SymbolicError> {
+        let word = state.world.word_for_address(&mut self.cx, account);
+        let named = state.late_state_condition(&mut self.cx, executor, &word, &[AccountPart::Code]);
+        let created = state.created_contract_word(&mut self.cx, &word);
+        if named.is_some() || created.is_some_and(|created| created != word) {
+            return Err(SymbolicError::Unsupported(reason));
+        }
+        Ok(())
     }
 
     /// Returns the code address of a call to `to`, whose code runs unless a mock redirects it.
@@ -963,6 +1015,7 @@ impl SymbolicExecutor {
             }
             outcome => outcome?,
         };
+        self.defer_missed_created_address();
         let Some(bound) = self.config.loop_bound else { return Ok(outcome) };
 
         // A branch that can go only one way, such as an overflow check that never fails, unrolls
@@ -1336,6 +1389,30 @@ impl SymbolicExecutor {
         self.classify_revert(executor, state)
     }
 
+    /// Returns whether a CALL or STATICCALL of [`SYMBOLIC_VM_COMPAT_ADDRESS`] with this input runs
+    /// a symbolic-VM operation. Any other input runs the code there, as Forge treats the address as
+    /// an ordinary account.
+    fn is_symbolic_vm_input(
+        &mut self,
+        state: &PathState,
+        offset: &SymExpr,
+        max_size: usize,
+    ) -> Result<bool, SymbolicError> {
+        if max_size < 4 {
+            return Ok(false);
+        }
+        // The existing symbolic-offset path checks whether the selector is pinned.
+        let Some(offset) = offset.as_const() else { return Ok(true) };
+        let offset = usize::try_from(offset)
+            .map_err(|_| SymbolicError::Unsupported("symbolic compatibility CALL input offset"))?;
+        let selector: [u8; 4] = state
+            .memory
+            .read_concrete(&mut self.cx, offset, 4)?
+            .try_into()
+            .map_err(|_| SymbolicError::Unsupported("symbolic compatibility selector"))?;
+        Ok(SymbolicVmCheatcode::from_selector(selector).is_some())
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn call_concrete_target(
         &mut self,
@@ -1358,24 +1435,11 @@ impl SymbolicExecutor {
         // runs the cheatcode account's one-byte code instead.
         let reaches_cheatcodes =
             self.equivalence.is_none() && matches!(kind, CallKind::Call | CallKind::StaticCall);
-        let calls_compatibility_address = reaches_cheatcodes
-            && to == SYMBOLIC_VM_COMPAT_ADDRESS
-            && in_size.parts(&mut self.cx).1 >= 4;
+        let max_in_size = in_size.parts(&mut self.cx).1;
+        let calls_compatibility_address =
+            reaches_cheatcodes && to == SYMBOLIC_VM_COMPAT_ADDRESS && max_in_size >= 4;
         let compatibility_cheatcode = calls_compatibility_address
-            && match in_offset.as_const() {
-                Some(offset) => {
-                    let offset = usize::try_from(offset).map_err(|_| {
-                        SymbolicError::Unsupported("symbolic compatibility CALL input offset")
-                    })?;
-                    let selector: [u8; 4] =
-                        state.memory.read_concrete(&mut self.cx, offset, 4)?.try_into().map_err(
-                            |_| SymbolicError::Unsupported("symbolic compatibility selector"),
-                        )?;
-                    SymbolicVmCheatcode::from_selector(selector).is_some()
-                }
-                // The existing symbolic-offset path checks whether the selector is pinned.
-                None => true,
-            };
+            && self.is_symbolic_vm_input(state, &in_offset, max_in_size)?;
         if (reaches_cheatcodes && to == CHEATCODE_ADDRESS) || compatibility_cheatcode {
             // Forge rejects the call if the account or the one whose code runs has no access.
             if to == CHEATCODE_ADDRESS
@@ -1854,10 +1918,9 @@ impl SymbolicExecutor {
         }
         if !state.call_mocks.is_empty() {
             let concrete_value = self.transfer_value(state, kind, &value);
-            if let Some(mock) =
+            if let Some((return_data, reverts)) =
                 self.take_call_mock(state, code_address, concrete_value, &calldata)?
             {
-                let (return_data, reverts) = mock.into_parts();
                 // Unlike the EVM, Forge emits no log for the ether it moves in a mocked call.
                 if !reverts && matches!(kind, CallKind::Call | CallKind::CallCode) {
                     let value = state.moved_value(&mut self.cx, call_caller, transfer_to, value);
@@ -3164,9 +3227,9 @@ impl SymbolicExecutor {
         let mut out = Vec::new();
         for mut branch in branches {
             let code_address = match callee {
-                Some(callee) => {
-                    self.function_mock_target(&mut branch, callee, call_input)?.unwrap_or(to)
-                }
+                Some(callee) => self
+                    .function_mock_target(executor, &mut branch, callee, call_input)?
+                    .unwrap_or(to),
                 None => to,
             };
 
@@ -3384,7 +3447,7 @@ impl SymbolicExecutor {
             // A call that exceeds an exact count fails when it ends.
             self.observe_expected_call(&mut state, code_address, value, &gas, &calldata)?;
             if let Some(mock) = self.take_call_mock(&mut state, code_address, value, &calldata)? {
-                (state.return_data, state.mock_reverts) = mock.into_parts();
+                (state.return_data, state.mock_reverts) = mock;
                 state.mocked_code = Some(SymCode::empty(&mut self.cx));
             } else if executor.precompiles.contains(code_address) {
                 // Only this path ends, as other targets may still have a counterexample.

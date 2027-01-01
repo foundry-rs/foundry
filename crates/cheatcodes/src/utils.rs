@@ -6,8 +6,10 @@ use crate::{
 };
 use alloy_dyn_abi::{DynSolType, DynSolValue, Resolver, TypedData, eip712_parser::EncodeType};
 use alloy_ens::namehash;
-use alloy_primitives::{Address, B64, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap};
-use alloy_rlp::decode_exact;
+use alloy_primitives::{
+    Address, B64, B256, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap,
+};
+use alloy_rlp::{Encodable, decode_exact, encode_list};
 use alloy_sol_types::SolValue;
 use foundry_common::{TYPE_BINDING_PREFIX, fs};
 use foundry_config::fs_permissions::FsAccessKind;
@@ -56,24 +58,27 @@ impl Cheatcode for getLabelCall {
 }
 
 impl Cheatcode for computeCreateAddressCall {
-    fn apply_context_free(&self) -> Result {
+    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { nonce, deployer } = self;
         ensure!(*nonce <= U256::from(u64::MAX), "nonce must be less than 2^64");
-        Ok(deployer.create(nonce.to()).abi_encode())
+        let mut input = Vec::new();
+        encode_list::<&dyn Encodable, dyn Encodable>(&[deployer, &nonce.to::<u64>()], &mut input);
+        Ok(hashed_address(state, &input).abi_encode())
     }
 }
 
 impl Cheatcode for computeCreate2Address_0Call {
-    fn apply_context_free(&self) -> Result {
+    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { salt, initCodeHash, deployer } = self;
-        Ok(deployer.create2(salt, initCodeHash).abi_encode())
+        Ok(create2_address(state, deployer, salt, initCodeHash).abi_encode())
     }
 }
 
 impl Cheatcode for computeCreate2Address_1Call {
-    fn apply_context_free(&self) -> Result {
+    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { salt, initCodeHash } = self;
-        Ok(DEFAULT_CREATE2_DEPLOYER.create2(salt, initCodeHash).abi_encode())
+        let deployer = &DEFAULT_CREATE2_DEPLOYER;
+        Ok(create2_address(state, deployer, salt, initCodeHash).abi_encode())
     }
 }
 
@@ -520,4 +525,23 @@ impl Cheatcode for fromRlpCall {
 
         Ok(decoded.abi_encode())
     }
+}
+
+/// Returns the address of the contract that `deployer` creates with CREATE2.
+fn create2_address(
+    state: &mut CheatcodesCore,
+    deployer: &Address,
+    salt: &B256,
+    init_code_hash: &B256,
+) -> Address {
+    let input = [&[0xff], deployer.as_slice(), salt.as_slice(), init_code_hash.as_slice()].concat();
+    hashed_address(state, &input)
+}
+
+/// Returns the address that the Keccak hash of `input` ends with, and keeps the input for the
+/// symbolic tests that compare the address with others.
+fn hashed_address(state: &mut CheatcodesCore, input: &[u8]) -> Address {
+    let hash = keccak256(input);
+    state.record_setup_keccak(hash, input);
+    Address::from_word(hash)
 }

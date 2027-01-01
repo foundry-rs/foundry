@@ -90,8 +90,9 @@ impl SymbolicExecutor {
         };
 
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
+        let not_taken = taken.clone().not(&mut self.cx);
+        state.merged_conditions.extend([taken.clone(), not_taken.clone()]);
         if self.config.loop_bound.is_some() {
-            let not_taken = taken.clone().not(&mut self.cx);
             for (jumped, condition, arm) in
                 [(true, taken.clone(), &mut taken_arm), (false, not_taken, &mut fallthrough_arm)]
             {
@@ -331,19 +332,9 @@ impl SymbolicExecutor {
             opcode::CALL | opcode::CALLCODE => self
                 .stack_concrete_ite_split(state, 1, true)
                 .or_else(|| {
-                    let is_cheatcode = self.equivalence.is_none()
-                        && state
-                            .stack
-                            .peek(1)
-                            .ok()
-                            .and_then(|word| {
-                                let target = word.clone().address_operand(&mut self.cx);
-                                state.constrained_word(&mut self.cx, &target).map(word_to_address)
-                            })
-                            .is_some_and(|to| {
-                                to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
-                            });
-                    is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
+                    self.targets_cheatcode(state)
+                        .then(|| self.stack_concrete_ite_split(state, 2, false))
+                        .flatten()
                 })
                 .or_else(|| self.stack_range_ite_split(state, 4, &[3]))
                 .or_else(|| self.stack_range_ite_split(state, 6, &[5]))
@@ -499,7 +490,7 @@ impl SymbolicExecutor {
     }
 
     /// Forks the current opcode step in one multi-way fan-out across every undecided existing
-    /// non-created symbolic address alias (`addr == existing_i` for each `i`, plus one
+    /// symbolic address alias (`addr == existing_i` for each `i`, plus one
     /// all-distinct leaf `addr != existing_0 && ... && addr != existing_{m-1}`).
     pub(super) fn fork_current_step_on_address_aliases(
         &mut self,

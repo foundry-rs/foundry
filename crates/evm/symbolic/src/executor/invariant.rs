@@ -412,7 +412,8 @@ impl SymbolicExecutor {
             kind,
             sequence,
             storage,
-            needs_unwritten_storage,
+            needs_unwritten_storage: needs_unwritten_storage
+                && !self.folded_slots.may_miss_alias(&self.cx),
             stats: self.stats_with_paths(completed_paths),
         };
         if needs_unwritten_storage {

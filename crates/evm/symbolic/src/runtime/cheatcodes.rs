@@ -559,7 +559,8 @@ pub(crate) fn read_abi_address_or_symbolic_slot_arg(
     Ok(state.address_or_symbolic_slot(cx, word))
 }
 
-/// Reads an address argument as a word, pinned to its constant when path constraints force one.
+/// Reads an address argument as a word, pinned to its constant when path constraints force one, or
+/// to the symbolic address of the contract that the run created there.
 pub(crate) fn read_abi_address_word_arg(
     cx: &mut SymCx,
     state: &PathState,
@@ -567,6 +568,9 @@ pub(crate) fn read_abi_address_word_arg(
     index: usize,
 ) -> Result<SymExpr, SymbolicError> {
     let word = read_abi_word_arg(cx, &state.memory, args_offset, index)?;
+    if let Some(created) = state.created_contract_word(cx, &word) {
+        return Ok(created);
+    }
     Ok(state.constrained_word(cx, &word).map_or(word, |value| SymExpr::constant(cx, value)))
 }
 
@@ -579,6 +583,21 @@ pub(crate) fn read_abi_address_word_or_symbolic_slot_arg(
     let word = read_abi_word_arg(cx, &state.memory, args_offset, index)?.address_operand(cx);
     let address = state.address_or_symbolic_slot(cx, word.clone());
     Ok((address, word))
+}
+
+/// Reads an address argument that the path fixes as the account that is there, which may be a
+/// contract that the run created at a symbolic address. Records a split while the path leaves that
+/// open.
+pub(crate) fn read_abi_account_arg(
+    cx: &mut SymCx,
+    state: &PathState,
+    args_offset: usize,
+    index: usize,
+    reason: &'static str,
+) -> Result<Address, SymbolicError> {
+    let address = read_abi_constrained_address_arg(cx, state, args_offset, index, reason)?;
+    let word = SymExpr::constant(cx, address_word(address));
+    Ok(state.account_at(cx, &word).unwrap_or(address))
 }
 
 pub(crate) fn read_abi_bool_arg(
@@ -831,9 +850,9 @@ pub(crate) const fn dyn_bool(value: &DynSolValue) -> Result<bool, SymbolicError>
     }
 }
 
-pub(crate) const fn dyn_address(value: &DynSolValue) -> Result<Address, SymbolicError> {
+pub(crate) fn dyn_address(value: &DynSolValue) -> Result<Address, SymbolicError> {
     match value {
-        DynSolValue::Address(value) => Ok(*value),
+        DynSolValue::Address(value) => ensure_no_representative(*value).map(|()| *value),
         _ => Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode")),
     }
 }
