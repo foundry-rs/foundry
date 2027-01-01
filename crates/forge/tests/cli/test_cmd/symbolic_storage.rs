@@ -10,8 +10,8 @@ use foundry_test_utils::{
 };
 
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
-    symbolic_contract, symbolic_contract_json, symbolic_test_json,
+    assert_symbolic, assert_symbolic_engine, assert_symbolic_witness, json_test_result,
+    read_artifact_ref, symbolic_contract, symbolic_contract_json, symbolic_test_json,
 };
 
 /// Legacy unsupported-feature messages that storage symbolic execution no longer reports.
@@ -2185,7 +2185,7 @@ contract SymbolicSLoadUnwrittenMapping {
 Failing tests:
 Encountered 3 failing tests in test/SymbolicSLoadUnwrittenMapping.t.sol:SymbolicSLoadUnwrittenMapping
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: rejected by `vm.assume`] checkAssumedAdminIsUnreachable(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkNoUserIsAdmin(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: it needs a nonzero value in storage that was never written, which `symbolic.storage_layout = "zero_init"` reads as zero] checkNoUserIsAdmin(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetUpHolderKeepsBalance(address,uint256) ([METRICS])
 
 Encountered a total of 3 failing tests, 1 tests succeeded
@@ -3363,6 +3363,59 @@ Ran 1 test for test/SymbolicStaleLayout.t.sol:SymbolicStaleLayout
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFoldedSlotAliases(uint256) ([METRICS])
 ...
 "#]]);
+}
+
+// Tests that inline config makes symbolic need the storage layouts as much as `--symbolic` runs, in
+// either spelling of a key: a layout tells that the folded slot is an entry of `limits`, which a
+// write through a symbolic key reaches.
+#[forgetest_init]
+fn symbolic_inline_config_requests_storage_layouts(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_source(
+        "Accounts.sol",
+        r#"
+contract Accounts {
+    mapping(uint256 => uint256) limits;
+
+    function setLimit(uint256 account, uint256 amount) external {
+        limits[account] = amount;
+    }
+
+    function fixedLimit() external view returns (uint256) {
+        return limits[62837400007];
+    }
+}
+"#,
+    );
+
+    for (key, test) in [("enabled", "checkLimit"), ("use-fuzz-corpus", "testFuzz_checkLimit")] {
+        prj.add_test(
+            "SymbolicInlineLayout.t.sol",
+            &format!(
+                r#"
+import {{Accounts}} from "../src/Accounts.sol";
+
+/// forge-config: default.symbolic.{key} = true
+contract SymbolicInlineLayout {{
+    Accounts accounts = new Accounts();
+
+    function {test}(uint256 account) public {{
+        accounts.setLimit(account, 1);
+        assert(accounts.fixedLimit() == 0);
+    }}
+}}
+"#
+            ),
+        );
+
+        assert_symbolic_engine(cmd.forge_fuse().arg("test")).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicInlineLayout.t.sol:SymbolicInlineLayout
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[62837400007 [6.283e10]]] [..]checkLimit(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
 }
 
 // A filtered symbolic run must only recompile the artifacts of the compiler profiles it uses, or
@@ -6257,9 +6310,65 @@ Ran 8 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRealFailureBesideUnwritten(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: it needs a nonzero value in storage that was never written, which `symbolic.storage_layout = "zero_init"` reads as zero] checkValueIsNotSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A contract that the test deploys on a fork has no storage on the chain, so counterexamples prefer
+// zero there as well. Another contract's slot may hold any value, so the reason does not suggest to
+// read it as zero.
+#[forgetest_init]
+async fn symbolic_counterexample_prefers_zero_storage_on_fork(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    prj.add_test(
+        "SymbolicForkStorage.t.sol",
+        r#"
+contract Coin {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    // A transfer to the sender adds the amount.
+    function transfer(address to, uint256 amount) external {
+        uint256 sent = balanceOf[msg.sender];
+        uint256 received = balanceOf[to];
+        require(sent >= amount);
+        balanceOf[msg.sender] = sent - amount;
+        balanceOf[to] = received + amount;
+    }
+}
+
+contract SymbolicForkStorage {
+    Coin coin = new Coin();
+
+    function checkBalance(address to, uint256 amount) public {
+        coin.mint(address(this), 100);
+        coin.transfer(to, amount);
+        assert(coin.balanceOf(to) <= 100);
+    }
+
+    function checkBalanceIsNotSeven(address account) public view {
+        assert(coin.balanceOf(account) != 7);
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicForkStorage")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicForkStorage.t.sol:SymbolicForkStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkBalance(address,uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkBalanceIsNotSeven(address) (block: 0) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

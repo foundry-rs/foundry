@@ -56,10 +56,10 @@ use foundry_evm::{
         fuzz::{FuzzedExecutor, comparison_result},
         invariant::{
             CandidateReplay, CheckSequenceFailureSite, CheckSequenceOptions, CheckSequenceOutcome,
-            HandlerAssertionFailure, InvariantExecutor, InvariantFuzzError, LiveInvariantSolution,
-            LiveInvariantSolver, ReplayErrorResult, apply_invariant_call_delay,
-            candidates_cancelled, check_sequence, deadline_passed, did_fail_on_assert,
-            execute_and_commit_tx, execute_tx, execute_tx_and_register_created,
+            HandlerAssertionFailure, IInvariantTest, InvariantExecutor, InvariantFuzzError,
+            LiveInvariantSolution, LiveInvariantSolver, ReplayErrorResult,
+            apply_invariant_call_delay, candidates_cancelled, check_sequence, deadline_passed,
+            did_fail_on_assert, execute_and_commit_tx, execute_tx, execute_tx_and_register_created,
             handler_edge_fingerprint, replay_error, replay_handler_failure_sequence, replay_run,
             reset_shrink_progress,
         },
@@ -2947,6 +2947,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             memory_halt_pc,
             mut storage,
             test_frame_failure,
+            needs_unwritten_storage,
             stats,
             ..
         } = counterexample
@@ -3083,6 +3084,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 "symbolic counterexample did not replay: ran out of gas"
             } else if pruned_revert {
                 "symbolic counterexample did not replay: reverted outside the modeled failure"
+            } else if needs_unwritten_storage && self.executor.backend().active_fork_id().is_none()
+            {
+                "symbolic counterexample did not replay: it needs a nonzero value in storage that \
+                 was never written, which `symbolic.storage_layout = \"zero_init\"` reads as zero"
             } else {
                 "symbolic counterexample did not replay"
             }
@@ -3582,27 +3587,31 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         Ok(())
     }
 
-    fn try_seed_fuzz_corpus_from_frontiers(&self, func: &Function, fuzz_config: &FuzzConfig) {
+    /// Solves the recorded branch frontiers of a fuzz test and writes the inputs that flip them to
+    /// the corpus. Returns the calldata of the first input that the test fails with.
+    fn try_seed_fuzz_corpus_from_frontiers(
+        &self,
+        func: &Function,
+        fuzz_config: &FuzzConfig,
+    ) -> Option<Bytes> {
         if !self.config.symbolic.use_fuzz_frontiers || !func.test_function_kind().is_fuzz_test() {
-            return;
+            return None;
         }
         if fuzz_config.corpus.corpus_dir.is_none() {
             let _ = sh_warn!(
                 "`--symbolic-use-fuzz-frontiers` requires `--fuzz-corpus-dir` or \
                  `fuzz.corpus_dir`; skipping targeted frontier seeding"
             );
-            return;
+            return None;
         }
 
+        let mut failure = None;
         for (id, sender, target, input) in self.import_symbolic_fuzz_frontiers(func, fuzz_config) {
             let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
-            let result = symbolic.run(self.symbolic_run_input(
-                func,
-                sender,
-                true,
-                vec![input],
-                Some(target),
-            ));
+            let result = symbolic.run(SymbolicRunInput {
+                fuzz_fail_on_revert: Some(fuzz_config.fail_on_revert),
+                ..self.symbolic_run_input(func, sender, true, vec![input], Some(target))
+            });
 
             let (inputs, expect_failure) = match result {
                 SymbolicRunResult::Safe { success_input: Some(input), .. } => (vec![input], false),
@@ -3643,6 +3652,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 );
                 continue;
             };
+            // The fuzz run replays the failure with its own sender.
+            if expect_failure
+                && (sender == self.sender
+                    || self.symbolic_fuzz_seed_replay(self.sender, &input, fuzz_config)
+                        == Some(false))
+            {
+                failure.get_or_insert_with(|| input.calldata.clone());
+            }
 
             match self.persist_symbolic_fuzz_seed(&fuzz_config.corpus, sender, input.calldata) {
                 Ok(Some(path)) => {
@@ -3664,6 +3681,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 }
             }
         }
+        failure
     }
 
     fn replay_invariant_sequence(
@@ -4216,8 +4234,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
 
         let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
-        let result =
-            symbolic.run(self.symbolic_run_input(func, self.sender, true, Vec::new(), None));
+        let result = symbolic.run(SymbolicRunInput {
+            fuzz_fail_on_revert: Some(fuzz_config.fail_on_revert),
+            ..self.symbolic_run_input(func, self.sender, true, Vec::new(), None)
+        });
 
         let (inputs, expect_failure) = match result {
             SymbolicRunResult::Safe { success_input: Some(input), .. } => (vec![input], false),
@@ -4558,6 +4578,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 max_workers: Some(rayon::current_num_threads()),
                 should_stop: Some(&should_stop),
                 dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
+                excluded_targets: targeted.targets().excluded.clone(),
             });
             if should_stop() {
                 return Mutex::new(results);
@@ -5080,9 +5101,33 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     })
                 })
                 .collect::<Vec<_>>();
+            // `targetContract` only selects from the contracts that Forge identified in `setUp`,
+            // and of these only the ones with a function that changes state.
+            let drops_target = self
+                .executor
+                .call_sol_default(self.address, &IInvariantTest::targetContractsCall {})
+                .iter()
+                .any(|address| {
+                    let targets = targeted.targets();
+                    !targets.contains_key(address)
+                        && !targets.excluded.contains(address)
+                        && identified_contracts.get(address).map_or_else(
+                            || !matches!(self.executor.is_empty_code(*address), Ok(true)),
+                            |(_, abi)| {
+                                abi.fallback.is_some()
+                                    && abi.functions().all(|function| {
+                                        matches!(
+                                            function.state_mutability,
+                                            StateMutability::Pure | StateMutability::View
+                                        )
+                                    })
+                            },
+                        )
+                });
             let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
                 invariant_config,
                 &symbolic_targets,
+                drops_target,
                 evm.executor.legacy_assertions(),
             );
 
@@ -5153,6 +5198,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         fail_on_revert: anchor_fail_on_revert,
                         ffi_enabled: self.config.ffi,
                         dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
+                        excluded_targets: targeted.targets().excluded.clone(),
                     }),
                     None,
                 ),
@@ -5190,6 +5236,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     kind,
                     sequence,
                     storage,
+                    needs_unwritten_storage,
                     stats,
                 } => 'counterexample: {
                     let is_handler = matches!(kind, SymbolicInvariantCounterexampleKind::Handler);
@@ -5208,9 +5255,16 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         unchecked_invariants: &[],
                         shrink_deadline: None,
                     };
+                    let on_fork = self.executor.backend().active_fork_id().is_some();
                     let replayed = self
                         .symbolic_sequence_failure(check, &symbolic_calls)
-                        .ok_or("symbolic invariant counterexample did not replay")
+                        .ok_or(if needs_unwritten_storage && !on_fork {
+                            "symbolic invariant counterexample did not replay: it needs a nonzero \
+                             value in storage that was never written, which \
+                             `symbolic.storage_layout = \"zero_init\"` reads as zero"
+                        } else {
+                            "symbolic invariant counterexample did not replay"
+                        })
                         .and_then(|failure| {
                             let handler_site = match failure.failure_site {
                                 Some(CheckSequenceFailureSite::SequenceCall {
@@ -6050,8 +6104,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             fuzz_config.corpus.corpus_dir = None;
         }
 
-        self.try_seed_fuzz_corpus_from_frontiers(func, &fuzz_config);
-        if let Some(calldata) = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config)
+        let frontier_failure = self.try_seed_fuzz_corpus_from_frontiers(func, &fuzz_config);
+        let seeded_failure = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config);
+        if let Some(calldata) = seeded_failure.or(frontier_failure)
             && !is_explicit_target
             && !persisted_failure.as_ref().is_some_and(|failure| {
                 let input =
@@ -7136,6 +7191,7 @@ pub(crate) fn effective_test_function_kind(
 fn symbolic_invariant_unsupported_domain_reason(
     invariant_config: &InvariantConfig,
     symbolic_targets: &[SymbolicInvariantTarget],
+    drops_target: bool,
     legacy_assertions: bool,
 ) -> Option<&'static str> {
     if legacy_assertions {
@@ -7159,6 +7215,12 @@ fn symbolic_invariant_unsupported_domain_reason(
             .any(|target| target.function.state_mutability == StateMutability::Payable)
     {
         return Some("symbolic invariant execution does not model payable call values");
+    }
+    if drops_target {
+        return Some(
+            "Forge calls no state-changing function of a `targetContract` address; name them with \
+             `targetInterface`",
+        );
     }
     None
 }

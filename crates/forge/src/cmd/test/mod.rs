@@ -80,6 +80,7 @@ use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
 use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
+use rayon::prelude::*;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
@@ -1312,8 +1313,8 @@ impl TestArgs {
         }
         // The debugger labels slots from the layout, and symbolic execution learns the mapping
         // roots behind constant-folded slots from it.
-        if (self.debug || config.symbolic.enabled)
-            && !config.extra_output.contains(&ContractOutputSelection::StorageLayout)
+        if !config.extra_output.contains(&ContractOutputSelection::StorageLayout)
+            && (self.debug || may_run_symbolically(config))
         {
             config.extra_output.push(ContractOutputSelection::StorageLayout);
         }
@@ -3449,6 +3450,29 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
     if let Some(via_ir) = config.mutation.via_ir {
         config.via_ir = via_ir;
     }
+}
+
+/// Returns whether tests may run symbolically under `config` or an inline config. Inline configs
+/// are only parsed from the compiled project, so this looks for their text in the sources.
+fn may_run_symbolically(config: &Config) -> bool {
+    let symbolic = &config.symbolic;
+    symbolic.enabled
+        || symbolic.seed_corpus
+        || symbolic.use_fuzz_corpus
+        || symbolic.use_fuzz_frontiers
+        || symbolic.check_invariant_frontiers
+        || symbolic.live
+        || [&config.src, &config.test, &config.script]
+            .into_iter()
+            .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
+            .par_bridge()
+            .any(|file| {
+                fs::read_to_string(file).is_ok_and(|source| {
+                    source.split("forge-config:").skip(1).any(|entry| {
+                        entry.lines().next().is_some_and(|entry| entry.contains("symbolic"))
+                    })
+                })
+            })
 }
 
 /// Returns whether an ABI-discovered contract could be included in the test runner.

@@ -872,6 +872,8 @@ pub(crate) struct PathState {
     pub(crate) call_mocks: Vec<CallMock>,
     pub(crate) function_mocks: Vec<FunctionMock>,
     pub(crate) persistent_accounts: HashSet<Address>,
+    /// Accounts that got cheatcode access on this path of a fork, besides those of the backend.
+    pub(crate) cheatcode_access: HashSet<Address>,
     pub(crate) wallets: IndexSet<Address>,
     pub(crate) labels: HashMap<Address, String>,
     /// Addresses labeled while symbolic, or with a symbolic label, whose labels are not modeled.
@@ -970,6 +972,7 @@ impl PathState {
             call_mocks: Vec::new(),
             function_mocks: Vec::new(),
             persistent_accounts: HashSet::default(),
+            cheatcode_access: HashSet::default(),
             wallets: IndexSet::default(),
             labels: HashMap::default(),
             symbolic_labels: Vec::new(),
@@ -991,6 +994,7 @@ impl PathState {
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
     ) -> Result<(), SymbolicError> {
+        self.allow_cheatcodes(executor, [self.address, self.caller]);
         self.block = SymbolicBlock::from_executor(cx, executor);
         self.gas_price = SymExpr::constant(cx, U256::from(executor.gas_price));
         for &(target, overwrite) in &executor.arbitrary_storage_targets {
@@ -1147,28 +1151,141 @@ impl PathState {
         executor.isolate && self.call_depth == 0
     }
 
+    /// Makes this frame the first one of a new transaction, as an isolated call is. The base fee is
+    /// zero there unless `vm.fee` set one.
+    pub(crate) fn start_isolated_transaction(&mut self, cx: &mut SymCx) {
+        self.world.start_isolated_transaction();
+        self.call_depth_base = self.call_depth;
+        if !self.block.basefee_set {
+            self.block.basefee = SymExpr::zero(cx);
+        }
+    }
+
     /// Returns whether a CALL or CREATE issued by this frame exceeds the call depth limit.
     pub(crate) const fn at_call_depth_limit(&self) -> bool {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
     }
 
-    /// Returns the program counter and then the return addresses on the stack, so an internal
-    /// function called from different sites does not count as one loop. Each address counts once,
-    /// so the return address a recursive call pushes again keeps the key and recursion stays
-    /// bounded.
-    pub(crate) fn loop_key(&self, code: &SymCode) -> Vec<usize> {
-        let mut key = vec![self.pc];
-        for pc in self
-            .stack
-            .iter()
-            .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
-            .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
-        {
-            if !key[1..].contains(&pc) {
-                key.push(pc);
+    /// Gives `accounts` cheatcode access, which Forge only checks on a fork.
+    pub(crate) fn allow_cheatcodes<const N: usize>(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        accounts: [Address; N],
+    ) {
+        if executor.active_fork_id.is_some() {
+            self.cheatcode_access.extend(accounts);
+        }
+    }
+
+    /// Returns whether `account` is known to have cheatcode access or needs none.
+    pub(crate) fn has_cheatcode_access(
+        &self,
+        executor: &ExecutorView<'_>,
+        account: Address,
+    ) -> bool {
+        executor.active_fork_id.is_none()
+            || self.cheatcode_access.contains(&account)
+            || executor.backend.has_cheatcode_access(account)
+    }
+
+    /// Returns whether Forge gives cheatcode access to a contract that this frame creates for
+    /// `creator`: the code that creates it needs access, and so does `creator` below the test.
+    pub(crate) fn grants_cheatcode_access(
+        &self,
+        executor: &ExecutorView<'_>,
+        creator: Address,
+    ) -> bool {
+        self.has_cheatcode_access(executor, self.code_address)
+            && (self.call_depth == 0 || self.has_cheatcode_access(executor, creator))
+    }
+
+    /// Gives the contract of `child`, which this frame creates for `creator`, cheatcode access if
+    /// Forge does. For the CREATE2 deployer, the call to it decides.
+    pub(crate) fn share_cheatcode_access(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        creator: Address,
+        child: &mut Self,
+    ) {
+        let shares = if executor.is_create2_deployer(self.code_address) {
+            std::mem::take(&mut self.shares_access)
+        } else {
+            self.grants_cheatcode_access(executor, creator)
+        };
+        if shares {
+            child.allow_cheatcodes(executor, [child.address]);
+        }
+    }
+
+    /// Returns the program counter and then the return addresses on the stack, the outermost first.
+    /// The nested calls of a recursion repeat them, so each call has places of its own.
+    pub(crate) fn place(&self, code: &SymCode) -> Vec<usize> {
+        std::iter::once(self.pc).chain(self.stack_labels(code).map(|(_, pc)| pc)).collect()
+    }
+
+    /// Returns the program counter and then the return addresses of a [`Self::place`], so an
+    /// internal function called from different sites does not count as one loop. Each address
+    /// counts once, so the return address a recursive call pushes again keeps the key and recursion
+    /// stays bounded.
+    pub(crate) fn loop_key(place: &[usize]) -> Vec<usize> {
+        let mut key = vec![place[0]];
+        for pc in &place[1..] {
+            if !key[1..].contains(pc) {
+                key.push(*pc);
             }
         }
         key
+    }
+
+    /// Returns the arm of the `JUMPI` that the path just ran.
+    pub(crate) fn branch_arm(&self, code: &SymCode, jumped: bool) -> BranchArm {
+        BranchArm { pc: self.pc, jumped, labels: self.stack_labels(code).collect() }
+    }
+
+    /// Returns the return addresses on the stack, the outermost first, each with its distance from
+    /// the top. Data that equals the offset of a `JUMPDEST` is among them.
+    fn stack_labels(&self, code: &SymCode) -> impl Iterator<Item = (usize, usize)> {
+        let top = self.stack.len().saturating_sub(1);
+        self.stack
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, word)| {
+                let pc = word.as_const().and_then(|word| usize::try_from(word).ok())?;
+                Some((top - index, pc))
+            })
+            .filter(|(_, pc)| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
+    }
+
+    /// Records for the paths that parted from this one in its call what it ran since and, if it
+    /// `completed` the call, that it did. A loop that it ran past `symbolic.loop` shows nothing
+    /// about the paths that parted from it in that loop.
+    pub(crate) fn leave_loops(&self, completed: bool) {
+        let loops = &self.loops;
+        let past_bound = loops
+            .jumps
+            .values()
+            .map(|jumps| jumps.first_forks.end..jumps.forks_past_bound)
+            .filter(|forks| !forks.is_empty())
+            .collect::<Vec<_>>();
+        let recursions = loops.recursions();
+        let merged = (!loops.forks.is_empty() && !loops.merged_arms.is_empty()).then(|| {
+            Arc::new(MergedPath {
+                merged_arms: loops.merged_arms.clone(),
+                constraints: self.constraints.clone(),
+                replayable_storage: self.world.replay_storage_symbols(),
+                witness: self.witness.clone(),
+            })
+        });
+        for (index, fork) in loops.forks.iter().enumerate() {
+            if past_bound.iter().any(|forks| forks.contains(&index)) {
+                continue;
+            }
+            let mut fork = fork.lock().unwrap();
+            fork.completed |= completed;
+            fork.arms.extend(&loops.arms);
+            fork.recursions.extend(recursions.iter().cloned());
+            fork.merged.extend(merged.clone());
+        }
     }
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
@@ -1482,6 +1599,15 @@ impl PathState {
         self.world.merge_check_metadata_from(&check.world);
     }
 
+    /// Returns whether this path of a check that started from `base` recorded something that the
+    /// replay needs. The steps after the check then have to keep it, with the path's constraints.
+    pub(crate) fn check_binds_later_steps(&self, base: &Self, executor: &ExecutorView<'_>) -> bool {
+        self.svm_returns.len() > base.svm_returns.len()
+            || self.random_returns.len() > base.random_returns.len()
+            || self.witness_preferences.len() > base.witness_preferences.len()
+            || self.world.check_metadata_changed_from(&base.world, executor)
+    }
+
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
         self.constraints = std::mem::take(&mut child.constraints);
         self.merged_conditions = std::mem::take(&mut child.merged_conditions);
@@ -1517,6 +1643,7 @@ impl PathState {
         self.labels = std::mem::take(&mut other.labels);
         self.symbolic_labels = std::mem::take(&mut other.symbolic_labels);
         self.persistent_accounts = std::mem::take(&mut other.persistent_accounts);
+        self.cheatcode_access = std::mem::take(&mut other.cheatcode_access);
         self.expected_calls = std::mem::take(&mut other.expected_calls);
         self.expected_creates = std::mem::take(&mut other.expected_creates);
         self.call_mocks = std::mem::take(&mut other.call_mocks);
@@ -1524,6 +1651,27 @@ impl PathState {
         self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
         self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
         self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
+    }
+
+    /// Sets the block hashes that the caller sees after a call it made from `outer` ended.
+    ///
+    /// Forge keeps the hashes of `vm.setBlockhash` in the running state, outside the journal, so a
+    /// failed call leaves the ones it set. If it restored a snapshot, it leaves the ones set before
+    /// the first restore. An `isolated` call runs as its own transaction, whose hashes end with it,
+    /// unless a snapshot it restored replaced the running state.
+    pub(crate) fn settle_block_hashes(&mut self, outer: &Self, succeeded: bool, isolated: bool) {
+        let writes = &self.persistent_writes[outer.persistent_writes.len()..];
+        let replaced = writes.iter().find_map(|write| match write {
+            PersistentWrite::Restore { block_hashes, .. } => Some(block_hashes),
+            _ => None,
+        });
+        let block_hashes = match replaced {
+            Some(_) if succeeded => return,
+            _ if isolated => &outer.block.block_hashes,
+            Some(block_hashes) => block_hashes,
+            None => return,
+        };
+        self.block.block_hashes = block_hashes.clone();
     }
 
     /// Drops logs recorded by a failed call that started with `len` logs in `generation`.
@@ -1556,6 +1704,7 @@ impl PathState {
         let recorded_logs_generation = self.recorded_logs_generation;
         self.take_noncommitting_check_state(&mut reverted);
         self.world.keep_cached_slots_from(&reverted.world);
+        reverted.settle_block_hashes(self, false, false);
         self.take_inspector_state(&mut reverted);
         self.world.take_snapshots_from(&mut reverted.world);
         self.recorded_logs = reverted.recorded_logs;
@@ -1634,6 +1783,8 @@ impl PathState {
             skip_payloads: _,
             memory_halt_pc: _,
             mapping_hook_keccak_preimages: _,
+            // A later call that lacks this access reports incomplete.
+            cheatcode_access: _,
             // Only fuzz tests and equivalence checks use these.
             reverter: _,
             unknown_calls: _,
@@ -1643,7 +1794,7 @@ impl PathState {
             || assume_no_revert_next_call.is_some()
             || before.expected_revert.is_some()
             || before.assume_no_revert_next_call.is_some()
-            || block.changed_for_next_call(&before.block)
+            || *block != before.block
             || *gas_price != before.gas_price
             || *pranks != before.pranks
             || *recorded_logs != before.recorded_logs
@@ -2079,11 +2230,11 @@ impl PathState {
             .ok_or(SymbolicError::Unsupported("svm.snapshotStorage of a symbolic address"))?;
         self.world.record_state_read(address);
         let new_id = self.world.snapshot_state(&self.block, &self.gas_price);
-        let snapshots = self.world.storage_snapshots.clone();
-        self.world.storage_snapshots.push((address, new_id, Arc::clone(&self.world.state)));
+        let snapshots = self.world.svm_snapshots.clone();
+        self.world.svm_snapshots.push((Some(address), new_id, Arc::clone(&self.world.state)));
         let mut id = SymExpr::constant(cx, new_id);
         for (_, earlier_id, earlier) in
-            snapshots.iter().rev().filter(|(account, ..)| *account == address)
+            snapshots.iter().rev().filter(|(account, ..)| *account == Some(address))
         {
             let same = self.has_storage_of(cx, executor, address, earlier)?;
             let earlier_id = SymExpr::constant(cx, *earlier_id);
@@ -2152,6 +2303,92 @@ impl PathState {
             same.push(SymBoolExpr::eq(cx, now, then));
         }
         Ok(SymBoolExpr::and(cx, same))
+    }
+
+    /// Takes a snapshot of the state of all accounts and returns its id: that of the first such
+    /// snapshot with the same state, or a new one.
+    pub(crate) fn snapshot_accounts(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<SymExpr, SymbolicError> {
+        let new_id = self.world.snapshot_state(&self.block, &self.gas_price);
+        let snapshots = self.world.svm_snapshots.clone();
+        self.world.svm_snapshots.push((None, new_id, Arc::clone(&self.world.state)));
+        let mut matches = Vec::new();
+        for (_, earlier_id, earlier) in snapshots.iter().filter(|(account, ..)| account.is_none()) {
+            let same = self.has_accounts_of(cx, executor, earlier)?;
+            let decided = same.as_const();
+            matches.push((same, *earlier_id));
+            if decided == Some(true) {
+                break;
+            }
+        }
+        let mut id = SymExpr::constant(cx, new_id);
+        for (same, earlier_id) in matches.into_iter().rev() {
+            let earlier_id = SymExpr::constant(cx, earlier_id);
+            id = SymExpr::ite(cx, same, earlier_id, id);
+        }
+        Ok(id)
+    }
+
+    /// Returns the condition under which every account has the balance, code, and storage it had in
+    /// `earlier`, an earlier state of this path. Nonces do not count, as in Halmos, since every
+    /// isolated call raises one.
+    fn has_accounts_of(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        earlier: &Arc<SymbolicWorldState>,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        if Arc::ptr_eq(&self.world.state, earlier) {
+            return Ok(SymBoolExpr::constant(cx, true));
+        }
+        // Compare copies, since the comparison is no read of the program.
+        let mut now = self.clone();
+        let mut then = self.world.clone();
+        then.state = Arc::clone(earlier);
+        let mut accounts = now.world.reached_accounts();
+        accounts.extend(then.reached_accounts());
+        accounts.extend(now.world.arbitrary_storage_accounts.keys());
+        accounts.extend(now.world.arbitrary_storage_copies.keys());
+        let mut comparable = now.world.arbitrary_storage_all == then.arbitrary_storage_all
+            && !now.world.eip2935_history_unknown;
+        let mut conditions = Vec::new();
+        for account in accounts {
+            let code = now.world.extcode(cx, executor, account)?;
+            let earlier_code = then.extcode(cx, executor, account)?;
+            let same_code = code.is_same(&earlier_code).map(|same| SymBoolExpr::constant(cx, same));
+            let balance = now.world.balance_word_for_address(cx, executor, account)?;
+            let earlier_balance = then.balance_word_for_address(cx, executor, account)?;
+            let same_balance = SymBoolExpr::eq(cx, balance, earlier_balance);
+            let same_storage = match now.has_storage_of(cx, executor, account, earlier) {
+                Ok(same) => Some(same),
+                Err(SymbolicError::Unsupported(_)) => None,
+                Err(err) => return Err(err),
+            };
+            // A free address may name an account that already had what was written through it.
+            let is_free = now.world.stands_for_free_address(account);
+            for same in [same_code, Some(same_balance), same_storage] {
+                let Some(same) = same else {
+                    comparable = false;
+                    continue;
+                };
+                match now.constrained_bool(cx, &same) {
+                    Some(true) => {}
+                    _ if is_free => comparable = false,
+                    Some(false) => return Ok(SymBoolExpr::constant(cx, false)),
+                    None => conditions.push(same),
+                }
+            }
+        }
+        if comparable {
+            Ok(SymBoolExpr::and(cx, conditions))
+        } else {
+            Err(SymbolicError::Unsupported(
+                "svm.snapshotState after a change that may keep the state",
+            ))
+        }
     }
 
     pub(crate) fn balance(
@@ -2354,6 +2591,9 @@ impl PathState {
             }
             if let Some(record) = &mut self.access_record {
                 record.move_account(representative, account);
+            }
+            if self.cheatcode_access.remove(&representative) {
+                self.cheatcode_access.insert(account);
             }
             let hooks = self
                 .storage_load_hooks
@@ -3188,6 +3428,7 @@ impl PathState {
         let (caller, origin) = self.next_call_prank_words(cx, delegates);
         if let Some(word) = caller {
             let address = self.resolve_pranked_word(cx, executor, word, writes_caller);
+            self.record_pranked_account(executor, address);
             let depth = self.next_call_depth();
             if let Some(prank) = self.pranks.by_depth.get_mut(&depth) {
                 prank.new_caller.0 = address;
@@ -3214,6 +3455,33 @@ impl PathState {
             self.world.record_pranked_address(word);
             address
         }
+    }
+
+    /// Records that Forge touches the account of a pranked sender, which makes a contract there a
+    /// target of later handler calls.
+    pub(crate) fn record_pranked_account(&mut self, executor: &ExecutorView<'_>, address: Address) {
+        if executor.account_addresses.contains(&address) {
+            self.world.record_state_read(address);
+        }
+    }
+
+    /// Returns the accounts that Forge may have touched in a handler call of `sender` that ended in
+    /// this state.
+    pub(crate) fn touched_accounts(
+        &self,
+        executor: &ExecutorView<'_>,
+        sender: Address,
+    ) -> HashSet<Address> {
+        let mut accounts = self.world.reached_accounts();
+        accounts.extend([sender, self.block.coinbase]);
+        // A symbolic address may be any of the known ones.
+        if self.block.coinbase_word.is_some()
+            || self.world.has_pranked_addresses()
+            || self.pranks.by_depth.values().any(|prank| prank.new_caller.1.as_const().is_none())
+        {
+            accounts.extend(&executor.account_addresses);
+        }
+        accounts
     }
 
     /// Returns the caller mode, sender, and origin of the nearest prank at or above this frame, as
@@ -3574,7 +3842,7 @@ impl PathState {
         };
         let aliases = self.world.non_created_symbolic_address_aliases();
         let forgotten = writes.iter().flat_map(|write| match write {
-            PersistentWrite::Restore { forgotten } => forgotten.as_slice(),
+            PersistentWrite::Restore { forgotten, .. } => forgotten.as_slice(),
             _ => &[],
         });
         for &account in forgotten {
@@ -3639,6 +3907,8 @@ pub(crate) struct UnknownCall {
     pub(crate) world: SymExpr,
     pub(crate) target: SymExpr,
     pub(crate) value: SymExpr,
+    /// Explicit gas limit, unless the check compares the programs modulo gas.
+    pub(crate) gas_limit: Option<SymExpr>,
     pub(crate) input_len: SymExpr,
     pub(crate) input: SymBytes,
     /// The accounts the program changed before the call, which the callee may read.
@@ -4448,6 +4718,9 @@ pub(crate) struct CallFrame {
     /// Whether this root frame returned with an expectation unmet, for which Forge reverts the
     /// call but keeps its writes.
     pub(crate) returned_unmet: bool,
+    /// Whether the next contract that this call to the CREATE2 deployer creates gets cheatcode
+    /// access.
+    pub(crate) shares_access: bool,
 }
 
 impl CallFrame {
@@ -4479,6 +4752,7 @@ impl CallFrame {
             mocked_code: None,
             mock_reverts: false,
             returned_unmet: false,
+            shares_access: false,
         }
     }
 }
@@ -4492,48 +4766,140 @@ pub(crate) struct PathLoops {
     /// Jumps that repeated a loop per [`PathState::loop_key`] of the destination.
     pub(crate) jumps: HashMap<Vec<usize>, LoopJumps>,
     /// The step at which the path first passed each `JUMPDEST` in the current iterations of its
-    /// loops and the number of `forks` before it, per [`PathState::loop_key`] and in the order it
+    /// loops and the number of `forks` before it, per [`PathState::place`] and in the order it
     /// passed them.
     pub(crate) passed: IndexMap<Vec<usize>, (usize, usize)>,
-    /// The last step at which the path took each arm of a `JUMPI`, by its program counter and
-    /// whether it jumped, and the program counter of the arm. The step is zero for an arm that
-    /// the path did not take.
-    pub(crate) arms: HashMap<(usize, bool), (usize, usize)>,
+    /// The arms that the path took.
+    pub(crate) arms: BranchArms,
+    /// The arms of the branches that the path merged.
+    pub(crate) merged_arms: Vec<Arc<MergedArm>>,
+    /// The arms that the path only ran to see whether those of a branch meet again, such as the
+    /// ones behind a loop in which it stays.
+    pub(crate) tried_arms: BranchArms,
 }
 
 impl PathLoops {
-    /// Records that the `JUMPI` at `pc` took one of its arms, which start at `dest` and after it.
-    pub(crate) fn take_arm(&mut self, step: usize, pc: usize, dest: usize, jumped: bool) {
-        for (arm, start) in [(true, dest), (false, pc + 1)] {
-            let (last, _) = self.arms.entry((pc, arm)).or_insert((0, start));
-            if arm == jumped {
-                *last = step;
-            }
+    /// Returns the recursions that the path ran.
+    pub(crate) fn recursions(&self) -> Vec<Arc<Recursion>> {
+        self.jumps
+            .values()
+            .filter_map(|jumps| {
+                let (outermost, first_step) = jumps.recursion.clone()?;
+                // The key of a call can also start with that of another outermost call, as via-IR
+                // pushes the return address of a later call before it makes an earlier one.
+                let calls = self.jumps.iter().filter(|(_, jumps)| {
+                    jumps.recursion.as_ref().is_some_and(|(other, _)| *other == outermost)
+                });
+                let addresses = calls.flat_map(|(call, _)| &call[1..]).copied().collect();
+                Some(Arc::new(Recursion { first_step, outermost, addresses }))
+            })
+            .collect()
+    }
+}
+
+/// An arm of a `JUMPI`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BranchArm {
+    /// The program counter after the `JUMPI`.
+    pc: usize,
+    jumped: bool,
+    /// The [`PathState::stack_labels`] after the `JUMPI`.
+    labels: Vec<(usize, usize)>,
+}
+
+impl BranchArm {
+    fn other(&self) -> Self {
+        Self { jumped: !self.jumped, ..self.clone() }
+    }
+
+    /// Returns whether both arms of `JUMPI`s with the same program counter and direction belong to
+    /// the same code, as other calls of an internal function are other code of a loop.
+    ///
+    /// The code at a program counter finds its return address at one distance from the top of the
+    /// stack, and the code at this address the next one. So while the addresses are the same, both
+    /// stacks have one at the same distances, and where only one of them has a label, it is data.
+    /// In one of the `recursions`, the first address that differs is that of its function if this
+    /// arm has one of the recursion there, and each call in the outermost one is the same code. So
+    /// every other address of this arm is on the other stack too. The calls that only repeat the
+    /// same addresses are also one loop for [`PathState::loop_key`].
+    fn is_same_code(&self, other: &Self, recursions: &HashSet<Arc<Recursion>>) -> bool {
+        let differing = self.labels.iter().rev().find_map(|&(distance, label)| {
+            let index = other.labels.binary_search_by(|(other, _)| distance.cmp(other)).ok()?;
+            (other.labels[index].1 != label).then_some(label)
+        });
+        let Some(label) = differing else { return true };
+        let (addresses, others) = (self.addresses(), other.addresses());
+        addresses.iter().eq(&others)
+            || recursions.iter().any(|recursion| {
+                let outer = &recursion.outermost[1..];
+                recursion.addresses.contains(&label)
+                    && others.iter().take(outer.len()).eq(outer)
+                    && addresses.iter().all(|address| {
+                        recursion.addresses.contains(address) || others.contains(address)
+                    })
+            })
+    }
+
+    /// Returns the return addresses on the stack, each once.
+    fn addresses(&self) -> IndexSet<usize> {
+        self.labels.iter().map(|&(_, label)| label).collect()
+    }
+}
+
+/// The last step at which a path took each arm of a `JUMPI`, and the program counter of the arm.
+/// The step is zero for an arm that it did not take.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BranchArms(BTreeMap<BranchArm, (usize, usize)>);
+
+impl BranchArms {
+    /// Records that the path took `arm` of a `JUMPI` with the destination `dest` at `step`.
+    pub(crate) fn take(&mut self, step: usize, arm: BranchArm, dest: usize) {
+        let (start, other_start) = if arm.jumped { (dest, arm.pc) } else { (arm.pc, dest) };
+        self.0.entry(arm.other()).or_insert((0, other_start));
+        self.0.entry(arm).or_insert((0, start)).0 = step;
+    }
+
+    /// Adds the arms in `other`.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for (arm, &(step, start)) in &other.0 {
+            let (last, _) = self.0.entry(arm.clone()).or_insert((0, start));
+            *last = step.max(*last);
         }
     }
 
-    /// Records for the paths that parted from this one which arms it took and, if it `completed`
-    /// its call, that it did. A loop that it ran past `symbolic.loop` shows nothing about the
-    /// paths that parted from it in that loop.
-    pub(crate) fn leave(&self, completed: bool) {
-        let past_bound = self
-            .jumps
-            .values()
-            .map(|jumps| jumps.first_forks..jumps.forks_past_bound)
-            .filter(|forks| !forks.is_empty())
-            .collect::<Vec<_>>();
-        for (index, fork) in self.forks.iter().enumerate() {
-            if past_bound.iter().any(|forks| forks.contains(&index)) {
-                continue;
-            }
-            let mut fork = fork.lock().unwrap();
-            fork.completed |= completed;
-            for (&arm, &(step, _)) in &self.arms {
-                let last = fork.arms.entry(arm).or_default();
-                *last = step.max(*last);
-            }
-        }
+    /// Returns both arms of each branch that the path ran after `step`, with the program counter of
+    /// the arm.
+    pub(crate) fn since(&self, step: usize) -> Vec<(BranchArm, usize)> {
+        let took = |arm: &BranchArm| self.0.get(arm).is_some_and(|&(last, _)| last > step);
+        self.0
+            .iter()
+            .filter(|(arm, _)| took(arm) || took(&arm.other()))
+            .map(|(arm, &(_, start))| (arm.clone(), start))
+            .collect()
     }
+
+    /// Returns whether the path took `arm` after `step`, in one of the `recursions` at any depth.
+    fn took_after(
+        &self,
+        arm: &BranchArm,
+        step: usize,
+        recursions: &HashSet<Arc<Recursion>>,
+    ) -> bool {
+        let first = BranchArm { pc: arm.pc, jumped: arm.jumped, labels: Vec::new() };
+        self.0
+            .range(first..)
+            .take_while(|(other, _)| (other.pc, other.jumped) == (arm.pc, arm.jumped))
+            .any(|(other, &(last, _))| last > step && arm.is_same_code(other, recursions))
+    }
+}
+
+/// An arm of a merged branch.
+#[derive(Debug)]
+pub(crate) struct MergedArm {
+    /// The condition under which the path took the arm.
+    pub(crate) condition: SymBoolExpr,
+    /// The arm and those that it ran before it met the other one.
+    pub(crate) arms: BranchArms,
 }
 
 /// What the paths that went on from a fork ran before their call ended.
@@ -4545,8 +4911,12 @@ pub(crate) struct ForkCoverage {
     pub(crate) undecided: Vec<Vec<SymBoolExpr>>,
     /// Whether one of them completed the call without reverting.
     completed: bool,
-    /// The last step at which one of them took each arm of a `JUMPI`.
-    arms: HashMap<(usize, bool), usize>,
+    /// The arms that one of them took.
+    arms: BranchArms,
+    /// The recursions that one of them ran.
+    recursions: HashSet<Arc<Recursion>>,
+    /// The ones that merged branches.
+    merged: Vec<Arc<MergedPath>>,
 }
 
 impl ForkCoverage {
@@ -4555,27 +4925,89 @@ impl ForkCoverage {
     }
 }
 
+/// A path that merged branches, when its call ended.
+#[derive(Debug)]
+pub(crate) struct MergedPath {
+    merged_arms: Vec<Arc<MergedArm>>,
+    pub(crate) constraints: Vec<SymBoolExpr>,
+    pub(crate) replayable_storage: SymbolicVars,
+    pub(crate) witness: Option<Arc<SymbolicModel>>,
+}
+
+/// The calls of a recursive function.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Recursion {
+    /// The step of the outermost call.
+    pub(crate) first_step: usize,
+    /// The [`PathState::loop_key`] of this call.
+    pub(crate) outermost: Vec<usize>,
+    /// The return addresses on the stack in any of the calls, also in the ones that returned.
+    addresses: BTreeSet<usize>,
+}
+
 /// A path that `symbolic.loop` dropped.
 #[derive(Debug)]
 pub(crate) struct CutLoop {
-    /// Its forks since the first iteration of the loop.
+    /// Its forks since it entered the loop.
     pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
+    /// The number of those in the first iteration.
+    pub(crate) first_forks: usize,
     /// The step at which it entered the loop.
     pub(crate) first_step: usize,
-    /// The arms of the `JUMPI`s in the loop that it did not take, without those that only revert.
-    pub(crate) untaken_arms: Vec<(usize, bool)>,
+    /// The same, or that of the outermost call if the loop is a recursion.
+    pub(crate) outermost_step: usize,
+    /// The recursions that it ran.
+    pub(crate) recursions: Vec<Arc<Recursion>>,
+    /// The arms of the `JUMPI`s that it ran or merged in the loop, without those that only revert.
+    pub(crate) arms: Vec<BranchArm>,
+    /// The same for those that it only tried, most of them behind the loop.
+    pub(crate) tried_arms: Vec<BranchArm>,
 }
 
 impl CutLoop {
-    /// Returns whether paths that parted from the dropped one in the loop completed the call and
-    /// took every arm that it did not, so that all code in and behind the loop ran.
-    pub(crate) fn is_covered(&self) -> bool {
-        self.forks.iter().any(|fork| fork.lock().unwrap().completed)
-            && self.untaken_arms.iter().all(|arm| {
-                self.forks.iter().any(|fork| {
-                    fork.lock().unwrap().arms.get(arm).is_some_and(|&step| step > self.first_step)
+    /// Returns whether paths that parted from the dropped one after the first iteration completed
+    /// the call and took every arm of the branches that it ran, so that all code in the loop ran
+    /// along with the code behind it. Of the branches that it only tried, a path that left the loop
+    /// before may have taken the arm, such as one for an empty list. `can_take` tells whether a
+    /// path can meet the condition of an arm that it merged.
+    pub(crate) fn is_covered(
+        &self,
+        mut can_take: impl FnMut(&MergedPath, &SymBoolExpr) -> bool,
+    ) -> bool {
+        // All calls of a recursion in the loop are the same code, whichever of the paths ran it.
+        let mut recursions = self.recursions.iter().cloned().collect::<HashSet<_>>();
+        for fork in &self.forks {
+            recursions.extend(fork.lock().unwrap().recursions.iter().cloned());
+        }
+        recursions.retain(|recursion| recursion.first_step >= self.outermost_step);
+        let took =
+            |arms: &BranchArms, arm: &BranchArm| arms.took_after(arm, self.first_step, &recursions);
+        let mut all_taken = |forks: &[Arc<Mutex<ForkCoverage>>], arms: &[BranchArm]| {
+            let mut untaken = arms.to_vec();
+            for fork in forks {
+                let fork = fork.lock().unwrap();
+                untaken.retain(|arm| !took(&fork.arms, arm));
+            }
+            if untaken.is_empty() {
+                return true;
+            }
+            let merged = forks
+                .iter()
+                .flat_map(|fork| fork.lock().unwrap().merged.clone())
+                .map(|path| (Arc::as_ptr(&path), path))
+                .collect::<IndexMap<_, _>>();
+            untaken.iter().all(|arm| {
+                merged.values().any(|path| {
+                    path.merged_arms
+                        .iter()
+                        .any(|merged| took(&merged.arms, arm) && can_take(path, &merged.condition))
                 })
             })
+        };
+        let later_forks = &self.forks[self.first_forks..];
+        later_forks.iter().any(|fork| fork.lock().unwrap().completed)
+            && all_taken(later_forks, &self.arms)
+            && all_taken(&self.forks, &self.tried_arms)
     }
 }
 
@@ -4584,11 +5016,14 @@ impl CutLoop {
 pub(crate) struct LoopJumps {
     /// The step at which the path entered the loop.
     pub(crate) first_step: usize,
+    /// If the loop is a recursion, the [`PathState::loop_key`] of its outermost call and the step
+    /// of this call.
+    pub(crate) recursion: Option<(Vec<usize>, usize)>,
     pub(crate) total: u32,
     /// The path's `forks` in each iteration that counts against `symbolic.loop`.
     pub(crate) counted: Vec<Range<usize>>,
-    /// Number of the path's `forks` at the first jump.
-    pub(crate) first_forks: usize,
+    /// The path's `forks` in the first iteration.
+    pub(crate) first_forks: Range<usize>,
     /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.
     pub(crate) forks_past_bound: usize,
 }
@@ -4909,8 +5344,9 @@ pub(crate) struct SymbolicWorld {
     next_snapshot_id: u64,
     /// Snapshots the backend held when the run started, whose state the world cannot restore.
     backend_snapshots: HashSet<U256>,
-    /// `svm.snapshotStorage` entries in call order: the account, the id, and the state then.
-    storage_snapshots: Vec<(Address, U256, Arc<SymbolicWorldState>)>,
+    /// `svm.snapshotStorage` and `svm.snapshotState` entries in call order: the account, or `None`
+    /// for all of them, the id, and the state then.
+    svm_snapshots: Vec<(Option<Address>, U256, Arc<SymbolicWorldState>)>,
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
     /// its slot, for the path to add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
@@ -6230,7 +6666,7 @@ impl SymbolicWorld {
         self.snapshots = std::mem::take(&mut other.snapshots);
         self.next_snapshot_id = other.next_snapshot_id;
         self.backend_snapshots = std::mem::take(&mut other.backend_snapshots);
-        self.storage_snapshots = std::mem::take(&mut other.storage_snapshots);
+        self.svm_snapshots = std::mem::take(&mut other.svm_snapshots);
     }
 
     /// Returns whether the top-level call that led from `before` to this world left anything
@@ -6241,7 +6677,7 @@ impl SymbolicWorld {
             snapshots,
             next_snapshot_id,
             backend_snapshots,
-            storage_snapshots,
+            svm_snapshots,
             // Numbers of transactions, which end with the call.
             transaction: _,
             caller_transaction: _,
@@ -6311,7 +6747,7 @@ impl SymbolicWorld {
         *next_snapshot_id != before.next_snapshot_id
             || snapshots.len() != before.snapshots.len()
             || *backend_snapshots != before.backend_snapshots
-            || storage_snapshots.len() != before.storage_snapshots.len()
+            || svm_snapshots.len() != before.svm_snapshots.len()
             || *storage != before.storage
             || *transient_storage != before.transient_storage
             || *created_accounts != before.created_accounts
@@ -6387,11 +6823,9 @@ impl SymbolicWorld {
             } else {
                 symbolic_storage_symbol(cx, address, key)
             };
-            // Without a fork the backend holds all storage, so the slot holds zero, unless the
-            // account is a symbolic address's representative, which stands for another account.
-            if executor.active_fork_id.is_none()
-                && self.symbolic_word_for_address(address).is_none()
-            {
+            // Without a fork the backend holds all storage, so the slot holds zero, as most slots
+            // do on a fork. A symbolic address's representative stands for another account.
+            if self.symbolic_word_for_address(address).is_none() {
                 cx.record_unloaded_storage(name);
             }
             SymExpr::get_var(cx, name)
@@ -7834,6 +8268,11 @@ impl SymbolicWorld {
         let zero = SymExpr::zero(cx);
         let own = if burns_own { zero.clone() } else { balance.clone() };
         if beneficiary == address || balance.as_const().is_some_and(|value| value.is_zero()) {
+            // Forge touches the beneficiary even if it gets nothing, but an isolated call only
+            // keeps the accounts that it changed.
+            if self.caller_transaction.is_none() {
+                self.record_state_read(beneficiary);
+            }
             self.set_balance_word(address, own);
             return Ok(());
         }
@@ -8338,18 +8777,13 @@ impl SymbolicWorld {
         }
 
         let address_expr = address_expr.address_operand(cx);
+        // A fixed address without known code may name a contract that the run created at a symbolic
+        // address, so it goes through the accounts below like a symbolic one.
         if let Some(word) = address_expr.as_const() {
             let address = word_to_address(word);
-            if self.is_unknown_account(cx, executor, address)? {
-                return self.unknown_code_value(
-                    cx,
-                    executor,
-                    address_expr,
-                    address,
-                    unknown_raw_for,
-                );
+            if !self.is_unknown_account(cx, executor, address)? {
+                return known_for(self, cx, executor, address);
             }
-            return known_for(self, cx, executor, address);
         }
         if self.alias_has_code(&address_expr)
             && let Some(address) = self.resolve_address(&address_expr)
@@ -8716,7 +9150,7 @@ impl SymbolicWorld {
                 .chain(self.storage.iter().map(|write| &write.address))
                 .chain(self.arbitrary_storage_accounts.keys())
                 .chain(self.arbitrary_storage_copies.keys())
-                .chain(self.storage_snapshots.iter().map(|(address, ..)| address))
+                .chain(self.svm_snapshots.iter().filter_map(|(address, ..)| address.as_ref()))
                 .copied()
                 .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))
                 .filter(|address| {
@@ -8859,6 +9293,8 @@ pub(crate) struct SymbolicBlock {
     pub(crate) difficulty: SymExpr,
     pub(crate) gaslimit: SymExpr,
     pub(crate) basefee: SymExpr,
+    /// Whether `vm.fee` set the base fee. Forge runs an isolated call without any other one.
+    pub(crate) basefee_set: bool,
     pub(crate) blob_basefee: SymExpr,
     pub(crate) slot_num: SymExpr,
     pub(crate) block_hashes: HashMap<U256, SymExpr>,
@@ -8869,12 +9305,6 @@ pub(crate) struct SymbolicBlock {
 }
 
 impl SymbolicBlock {
-    /// Returns whether a call that starts here runs in another environment than one that starts in
-    /// `before`. Each call starts without the block hashes set in an earlier one.
-    fn changed_for_next_call(&self, before: &Self) -> bool {
-        Self { block_hashes: before.block_hashes.clone(), ..self.clone() } != *before
-    }
-
     pub(crate) fn new(cx: &mut SymCx) -> Self {
         Self {
             chain_id: SymExpr::one(cx),
@@ -8885,6 +9315,7 @@ impl SymbolicBlock {
             difficulty: SymExpr::zero(cx),
             gaslimit: SymExpr::zero(cx),
             basefee: SymExpr::zero(cx),
+            basefee_set: false,
             blob_basefee: SymExpr::zero(cx),
             slot_num: SymExpr::zero(cx),
             block_hashes: HashMap::default(),
@@ -8904,6 +9335,7 @@ impl SymbolicBlock {
             difficulty: SymExpr::constant(cx, block.difficulty),
             gaslimit: SymExpr::constant(cx, block.gas_limit),
             basefee: SymExpr::constant(cx, block.basefee),
+            basefee_set: block.basefee_set,
             blob_basefee: SymExpr::constant(cx, block.blob_basefee),
             slot_num: SymExpr::constant(cx, block.slot_num),
             block_hashes: HashMap::default(),
@@ -9051,6 +9483,8 @@ pub(crate) enum PersistentWrite {
     Restore {
         /// Representative accounts of the address words that the snapshot does not know.
         forgotten: Vec<Address>,
+        /// The block hashes that were set before the restore.
+        block_hashes: HashMap<U256, SymExpr>,
     },
     /// Stands in for a write that [`PathState::settle_fixed_addresses`] dropped.
     Dropped,

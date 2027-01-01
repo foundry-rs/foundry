@@ -2,10 +2,11 @@ use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract,
     symbolic_contract_json,
 };
+use alloy_chains::NamedChain;
 use alloy_primitives::{Address, B256, U256, bytes};
 use anvil::{NodeConfig, spawn};
-use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
-use serde_json::Value;
+use foundry_test_utils::{forgetest_init, rpc, snapbox::IntoData, str, util::OutputExt};
+use serde_json::{Value, json};
 
 #[forgetest_init]
 fn symbolic_false_pass_prevention(prj: _, cmd: _) {
@@ -1040,6 +1041,647 @@ contract StaleExpectRevertInvalid is SelfTarget {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], "pass", "{result}");
     }
+}
+
+// Forge rebuilds a fork that a test rolls, also to its current block, so what the test changed on
+// the fork is gone. Selecting the active fork keeps it. Both make the caller persistent, even a
+// roll that fails without a fork.
+#[forgetest_init]
+async fn symbolic_fork_roll_to_current_block_is_incomplete(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    api.anvil_set_code(Address::repeat_byte(0x70), bytes!("00")).await.unwrap();
+    prj.add_test(
+        "SymbolicForkRoll.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Selector {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function select() external {
+        vm.selectFork(vm.activeFork());
+    }
+
+    function roll() external {
+        vm.rollFork(1);
+    }
+}
+
+contract SymbolicForkRoll is Test {
+    address constant TOKEN = 0x7070707070707070707070707070707070707070;
+
+    function checkRoll(uint256 value) public {
+        vm.store(TOKEN, 0, bytes32(value));
+        vm.rollFork(block.number);
+        assert(uint256(vm.load(TOKEN, 0)) == value);
+    }
+
+    function testRoll() public {
+        checkRoll(1);
+    }
+
+    function checkRollById(uint256 value) public {
+        vm.store(TOKEN, 0, bytes32(value));
+        vm.rollFork(vm.activeFork(), block.number);
+        assert(uint256(vm.load(TOKEN, 0)) == value);
+    }
+
+    function testRollById() public {
+        checkRollById(1);
+    }
+
+    function checkSelect(uint256 value) public {
+        vm.store(TOKEN, 0, bytes32(value));
+        vm.selectFork(vm.activeFork());
+        assert(uint256(vm.load(TOKEN, 0)) == value);
+    }
+
+    function checkSelectingContractPersists() public {
+        Selector selector = new Selector();
+        assert(!vm.isPersistent(address(selector)));
+        selector.select();
+        assert(vm.isPersistent(address(selector)));
+    }
+
+    function testSelectingContractPersists() public {
+        checkSelectingContractPersists();
+    }
+}
+
+// Runs without a fork.
+contract SymbolicFailedForkRoll is Test {
+    function rollPersists() internal returns (bool) {
+        Selector selector = new Selector();
+        (bool success,) = address(selector).call(abi.encodeCall(Selector.roll, ()));
+        assert(!success);
+        return vm.isPersistent(address(selector));
+    }
+
+    function checkPersists() public {
+        assert(rollPersists());
+    }
+
+    function checkPersistsNot() public {
+        assert(!rollPersists());
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkRoll")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicForkRoll.t.sol:SymbolicForkRoll
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic fork creation and fork block mutation must happen before symbolic execution] checkRoll(uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic fork creation and fork block mutation must happen before symbolic execution] checkRollById(uint256) (block: 0) ([METRICS])
+[PASS] checkSelect(uint256) ([METRICS])
+[PASS] checkSelectingContractPersists() ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testRoll() (block: 0) ([GAS])
+[FAIL: panic: assertion failed (0x01)] testRollById() (block: 0) ([GAS])
+[PASS] testSelectingContractPersists() ([GAS])
+Suite result: FAILED. 3 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicFailedForkRoll")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicForkRoll.t.sol:SymbolicFailedForkRoll
+[PASS] checkPersists() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkPersistsNot() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Forge answers ArbSys itself on Arbitrum chains, on a fork with the number of its L2 block.
+#[forgetest_init]
+async fn symbolic_arb_sys_answers_block_number(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArbSys.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface ArbSys {
+    function arbBlockNumber() external view returns (uint256);
+}
+
+contract Seven {
+    function arbBlockNumber() external pure returns (uint256) {
+        return 7;
+    }
+}
+
+contract SymbolicArbSys is Test {
+    address constant ARB_SYS = address(100);
+
+    function answer(bytes memory data) internal view returns (uint256) {
+        (bool success, bytes memory result) = ARB_SYS.staticcall(data);
+        return success && result.length == 32 ? abi.decode(result, (uint256)) : 0;
+    }
+
+    function blockNumber() internal view returns (uint256) {
+        return answer(abi.encodeCall(ArbSys.arbBlockNumber, ()));
+    }
+
+    function checkNoAnswer(uint64 number) public {
+        vm.roll(number);
+        assert(blockNumber() == 0);
+    }
+
+    function checkAnswerIsBlockNumber(uint64 number) public {
+        vm.roll(number);
+        assert(blockNumber() == number);
+    }
+
+    function checkOtherChain(uint64 number) public {
+        vm.roll(number);
+        vm.chainId(1);
+        assert(blockNumber() == 0);
+    }
+
+    function checkMock(uint64 number) public {
+        vm.roll(number);
+        vm.mockCall(ARB_SYS, abi.encodeCall(ArbSys.arbBlockNumber, ()), abi.encode(7));
+        assert(blockNumber() == 7);
+    }
+
+    function checkDelegation(uint64 number) public {
+        vm.roll(number);
+        vm.etch(ARB_SYS, abi.encodePacked(hex"ef0100", address(new Seven())));
+        assert(blockNumber() == 7);
+    }
+
+    function checkAnyFunction(bytes4 selector) public view {
+        assert(answer(abi.encodePacked(selector)) == 0);
+    }
+
+    function checkCallerKeepsNonceAndEther(uint256 value) public {
+        vm.deal(address(this), 1);
+        uint64 nonce = vm.getNonce(address(this));
+        (bool success,) = ARB_SYS.call{value: value}(abi.encodeCall(ArbSys.arbBlockNumber, ()));
+        assert(success);
+        assert(vm.getNonce(address(this)) == nonce);
+        assert(address(this).balance == 1);
+    }
+}
+"#,
+    );
+
+    // Without a fork, the block number of the test counts.
+    let arbitrum = NamedChain::Arbitrum as u64;
+    let chain_id = arbitrum.to_string();
+    let args = ["--chain-id", &chain_id, "--block-number", "5"];
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicArbSys")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicArbSys.t.sol:SymbolicArbSys
+[PASS] checkAnswerIsBlockNumber(uint64) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkAnyFunction(bytes4) ([METRICS])
+[PASS] checkCallerKeepsNonceAndEther(uint256) ([METRICS])
+[PASS] checkDelegation(uint64) ([METRICS])
+[PASS] checkMock(uint64) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoAnswer(uint64) ([METRICS])
+[PASS] checkOtherChain(uint64) ([METRICS])
+Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // The contract on the chain has one invalid opcode as code.
+    let (api, handle) = spawn(NodeConfig::test().with_chain_id(Some(arbitrum))).await;
+    api.anvil_set_code(Address::with_last_byte(100), bytes!("fe")).await.unwrap();
+    api.anvil_mine(Some(U256::from(3)), None).await.unwrap();
+    let endpoint = handle.http_endpoint();
+    cmd.forge_fuse().args(symbolic_contract("SymbolicArbSys")).args(["--fork-url", &endpoint]);
+    assert_symbolic_witness(&mut cmd).failure().stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicArbSys.t.sol:SymbolicArbSys
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAnswerIsBlockNumber(uint64) (block: 3) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkAnyFunction(bytes4) (block: 3) ([METRICS])
+[PASS] checkCallerKeepsNonceAndEther(uint256) ([METRICS])
+[PASS] checkDelegation(uint64) ([METRICS])
+[PASS] checkMock(uint64) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoAnswer(uint64) (block: 3) ([METRICS])
+[PASS] checkOtherChain(uint64) ([METRICS])
+Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The endpoint of a HyperEVM fork answers the read precompiles, which have no code.
+#[forgetest_init]
+async fn symbolic_hyperevm_read_precompile_is_incomplete(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let price = json!(B256::from(U256::from(1234)));
+    let (endpoint, _calls) =
+        rpc::spawn_rpc_proxy_canned_method(handle.http_endpoint(), "eth_call", price).await;
+    prj.add_test(
+        "SymbolicHyperEvm.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Oracle {
+    function price(uint32) external pure returns (uint256) {
+        return 5;
+    }
+}
+
+contract SymbolicHyperEvm is Test {
+    address constant ORACLE_PX = 0x0000000000000000000000000000000000000807;
+
+    function price(uint32 index) internal view returns (uint256) {
+        (bool success, bytes memory result) = ORACLE_PX.staticcall(abi.encode(index));
+        return success && result.length == 32 ? abi.decode(result, (uint256)) : 0;
+    }
+
+    function checkNoPrice(uint32 index) public view {
+        assert(price(index) == 0);
+    }
+
+    function testNoPrice() public view {
+        checkNoPrice(1);
+    }
+
+    function checkMockedPrice(uint32 index) public {
+        vm.mockCall(ORACLE_PX, bytes(""), abi.encode(7));
+        assert(price(index) == 7);
+    }
+
+    function checkOtherMock(uint32 index) public {
+        vm.assume(index != 1);
+        vm.mockCall(ORACLE_PX, abi.encode(1), abi.encode(7));
+        assert(price(index) == 0);
+    }
+
+    function checkRedirectedPrice(uint32 index) public {
+        address oracle = address(new Oracle());
+        bytes memory data = abi.encodeCall(Oracle.price, (index));
+        vm.mockFunction(oracle, ORACLE_PX, data);
+        (, bytes memory result) = oracle.staticcall(data);
+        assert(result.length == 0);
+    }
+}
+"#,
+    );
+
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicHyperEvm")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicHyperEvm.t.sol:SymbolicHyperEvm
+[PASS] checkMockedPrice(uint32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkNoPrice(uint32) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkOtherMock(uint32) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkRedirectedPrice(uint32) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testNoPrice() (block: 0) ([GAS])
+Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// On a fork, Forge rejects the cheatcodes of a contract without access, which the test and the
+// contracts it creates have.
+#[forgetest_init]
+async fn symbolic_fork_cheatcodes_need_access(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    prj.add_test(
+        "SymbolicForkAccess.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Clock {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 public last;
+
+    function set(uint256 time) external {
+        vm.warp(time);
+        last = time;
+    }
+}
+
+contract Factory {
+    function create() external returns (Clock) {
+        return new Clock();
+    }
+
+    function deploy() external returns (Clock) {
+        address deployer = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+        bytes memory data = abi.encodePacked(bytes32(0), type(Clock).creationCode);
+        (, bytes memory result) = deployer.call(data);
+        return Clock(address(bytes20(result)));
+    }
+}
+
+contract SymbolicForkAccess is Test {
+    Clock constant ETCHED = Clock(address(0x70));
+    Factory constant ETCHED_FACTORY = Factory(address(0x71));
+    Clock clock;
+    Factory factory;
+
+    function setUp() public {
+        vm.etch(address(ETCHED), type(Clock).runtimeCode);
+        vm.etch(address(ETCHED_FACTORY), type(Factory).runtimeCode);
+        clock = new Clock();
+        factory = new Factory();
+        targetContract(address(clock));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = Clock.set.selector;
+        targetSelector(FuzzSelector(address(clock), selectors));
+    }
+
+    function checkEtched(uint256 time) public {
+        ETCHED.set(time);
+        assert(block.timestamp == time);
+    }
+
+    function testEtched() public {
+        checkEtched(5);
+    }
+
+    function checkDelegated(uint256 time) public {
+        (bool success,) = address(ETCHED).delegatecall(abi.encodeCall(Clock.set, (time)));
+        assert(success);
+    }
+
+    function testDelegated() public {
+        checkDelegated(5);
+    }
+
+    function checkCreatedByEtched(uint256 time) public {
+        ETCHED_FACTORY.create().set(time);
+        assert(block.timestamp == time);
+    }
+
+    function testCreatedByEtched() public {
+        checkCreatedByEtched(5);
+    }
+
+    function checkDeployedByEtched(uint256 time) public {
+        ETCHED_FACTORY.deploy().set(time);
+        assert(block.timestamp == time);
+    }
+
+    function testDeployedByEtched() public {
+        checkDeployedByEtched(5);
+    }
+
+    function checkAllowed(uint256 time) public {
+        vm.allowCheatcodes(address(ETCHED));
+        ETCHED.set(time);
+        assert(block.timestamp == time);
+    }
+
+    // The access follows the symbolic address to the account that the path gives it.
+    function checkAllowedUser(address user, uint256 time) public {
+        vm.allowCheatcodes(user);
+        vm.assume(user == address(ETCHED));
+        ETCHED.set(time);
+        assert(block.timestamp == time);
+    }
+
+    function checkCreated(uint256 time) public {
+        factory.create().set(time);
+        assert(block.timestamp == time);
+    }
+
+    function checkDeployed(uint256 time) public {
+        factory.deploy().set(time);
+        assert(block.timestamp == time);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    /// forge-config: default.invariant.runs = 0
+    function invariantHandlerSetsTime() public view {
+        assert(clock.last() == 0 || clock.last() == block.timestamp);
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkAccess")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 13 tests for test/SymbolicForkAccess.t.sol:SymbolicForkAccess
+[PASS] checkAllowed(uint256) ([METRICS])
+[PASS] checkAllowedUser(address,uint256) ([METRICS])
+[PASS] checkCreated(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkCreatedByEtched(uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkDelegated(uint256) (block: 0) ([METRICS])
+[PASS] checkDeployed(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkDeployedByEtched(uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)] checkEtched(uint256) (block: 0) ([METRICS])
+[PASS] invariantHandlerSetsTime() ([METRICS])
+[FAIL: cheatcodes are not enabled for 0x1811C1F0e2483dA41140Dd4fD87cFbCE68306563; see `vm.allowCheatcodes(address)`] testCreatedByEtched() (block: 0) ([GAS])
+[FAIL: panic: assertion failed (0x01)] testDelegated() (block: 0) ([GAS])
+[FAIL: cheatcodes are not enabled for 0x[..]; see `vm.allowCheatcodes(address)`] testDeployedByEtched() (block: 0) ([GAS])
+[FAIL: cheatcodes are not enabled for 0x0000000000000000000000000000000000000070; see `vm.allowCheatcodes(address)`] testEtched() (block: 0) ([GAS])
+Suite result: FAILED. 5 passed; 8 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Forge does not give access to the target of an invariant either, so a handler that catches the
+// rejection breaks the invariant.
+#[forgetest_init]
+async fn symbolic_fork_invariant_targets_need_access(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    prj.add_test(
+        "SymbolicForkTargets.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Clock {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    bool public rejected;
+
+    function set(uint256 time) external {
+        try vm.warp(time) {}
+        catch {
+            rejected = true;
+        }
+    }
+}
+
+contract Factory {
+    function create() external returns (Clock) {
+        return new Clock();
+    }
+}
+
+contract SymbolicForkTargets is Test {
+    Clock constant ETCHED = Clock(address(0x70));
+    Factory constant ETCHED_FACTORY = Factory(address(0x71));
+    Clock created;
+
+    function setUp() public {
+        vm.etch(address(ETCHED), type(Clock).runtimeCode);
+        vm.etch(address(ETCHED_FACTORY), type(Factory).runtimeCode);
+        created = ETCHED_FACTORY.create();
+        targetContract(address(created));
+        string[] memory artifacts = new string[](1);
+        artifacts[0] = "Clock";
+        targetInterface(FuzzInterface(address(ETCHED), artifacts));
+    }
+
+    function invariantCreatedHasAccess() public view {
+        assert(!created.rejected());
+    }
+
+    function invariantEtchedHasAccess() public view {
+        assert(!ETCHED.rejected());
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    prj.update_config(|config| config.invariant.runs = 10);
+    assert_symbolic_witness(cmd.arg("test").args(args)).failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicForkTargets.t.sol:SymbolicForkTargets
+[FAIL: panic: assertion failed (0x01)] invariantCreatedHasAccess
+	[Sequence] (original: [..], shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+
+[FAIL: panic: assertion failed (0x01)] invariantEtchedHasAccess
+	[Sequence] (original: [..], shrunk: 1)
+		[SENDER] [SENDER] [CALLDATA] [ARGS]
+
+SymbolicForkTargets invariants: 2/2 invariants broken
+...
+"#]]);
+
+    // Without a campaign, only the symbolic search runs.
+    std::fs::remove_dir_all(prj.root().join("cache/invariant")).unwrap();
+    prj.update_config(|config| config.invariant.runs = 0);
+    cmd.forge_fuse().args(symbolic_contract("SymbolicForkTargets")).args(args);
+    cmd.assert_success().stderr_eq(str![[r#"
+Warning: invariantCreatedHasAccess() is not proven: unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)
+Warning: invariantEtchedHasAccess() is not proven: unsupported symbolic execution feature: cheatcode call on a fork without access (see vm.allowCheatcodes)
+
+"#]]);
+}
+
+// Forge runs an isolated call without the base fee of the block, but with one from `vm.fee`.
+#[forgetest_init]
+fn symbolic_isolated_call_has_no_base_fee(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicIsolatedBaseFee.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Meter {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 public fee;
+
+    constructor() {
+        fee = block.basefee;
+    }
+
+    function update() external {
+        fee = block.basefee;
+    }
+
+    function current() external view returns (uint256) {
+        return block.basefee;
+    }
+
+    function set(uint256 value) external {
+        vm.fee(value);
+    }
+
+    function restore(uint256 id) external {
+        vm.revertToState(id);
+        fee = block.basefee;
+    }
+}
+
+contract SymbolicIsolatedBaseFee is Test {
+    Meter meter;
+
+    function setUp() public {
+        meter = new Meter();
+    }
+
+    function checkCallReadsFee() public {
+        meter.update();
+        assert(meter.fee() == block.basefee);
+    }
+
+    function testCallReadsFee() public {
+        checkCallReadsFee();
+    }
+
+    function checkCreationReadsFee() public {
+        assert(new Meter().fee() == block.basefee);
+    }
+
+    function testCreationReadsFee() public {
+        checkCreationReadsFee();
+    }
+
+    function checkFeeAfterCalls(uint256 value) public {
+        // The static call is no transaction of its own.
+        assert(block.basefee == 7 && meter.current() == 7);
+        meter.update();
+        assert(meter.fee() == 0 && block.basefee == 7);
+        value = bound(value, 0, type(uint64).max);
+        meter.set(value);
+        assert(block.basefee == value);
+        meter.update();
+        assert(meter.fee() == value);
+    }
+
+    function testFeeAfterCalls(uint256 value) public {
+        checkFeeAfterCalls(value);
+    }
+
+    // A fee restored in an isolated call stays visible in later ones.
+    function checkRestoredFee() public {
+        meter.restore(vm.snapshotState());
+        assert(meter.fee() == 7);
+        meter.update();
+        assert(meter.fee() == 7 && block.basefee == 7);
+    }
+
+    function testRestoredFee() public {
+        checkRestoredFee();
+    }
+}
+"#,
+    );
+
+    let args = ["--block-base-fee-per-gas", "7"];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicIsolatedBaseFee")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicIsolatedBaseFee.t.sol:SymbolicIsolatedBaseFee
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkCallReadsFee() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkCreationReadsFee() ([METRICS])
+[PASS] checkFeeAfterCalls(uint256) ([METRICS])
+[PASS] checkRestoredFee() ([METRICS])
+[FAIL: panic: assertion failed (0x01)] testCallReadsFee() ([GAS])
+[FAIL: panic: assertion failed (0x01)] testCreationReadsFee() ([GAS])
+[PASS] testFeeAfterCalls(uint256) (runs: 256, [AVG_GAS])
+[PASS] testRestoredFee() ([GAS])
+Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 // On a fork, an address that the path does not fix may name an account that the run has not seen,

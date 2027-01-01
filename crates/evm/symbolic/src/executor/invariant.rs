@@ -17,70 +17,101 @@ fn record_candidate_limitation(
 }
 
 impl SymbolicExecutor {
+    /// Checks `invariant`, and then `after_invariant`, on `state`, which the sequence `steps`
+    /// reached.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn execute_invariant_check(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
+        steps: &[SequenceStepTemplate],
         invariant_address: Address,
         invariant: &Function,
         after_invariant: Option<&Function>,
         completed_paths: &mut usize,
-    ) -> Result<Vec<InvariantCheckOutcome>, SymbolicError> {
+    ) -> Result<InvariantCheckOutcome, SymbolicError> {
+        let kind = SymbolicInvariantCounterexampleKind::Predicate;
         let mut call =
             self.prepare_invariant_call(executor, state.clone(), invariant_address, invariant)?;
 
-        let mut checked = Vec::new();
+        let cut_loops = self.cut_loops.len();
+        let mut checks = Vec::new();
+        let mut refuted = false;
         while let Some(mut outcome) =
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
-            if outcome.failed() {
-                let failed = self.base_reads_agree(executor, &mut outcome.state)?;
-                let outcome =
-                    InvariantCheckOutcome { failed, refuted: !failed, state: outcome.state };
-                if failed {
-                    return Ok(vec![outcome]);
-                }
-                checked.push(outcome);
-                continue;
+            if !outcome.failed() {
+                checks.push(outcome.state);
+            } else if !self.base_reads_agree(executor, &mut outcome.state)? {
+                refuted = true;
+            } else if let Some(counterexample) =
+                self.invariant_counterexample(kind, steps, &outcome.state, *completed_paths)?
+            {
+                return Ok(InvariantCheckOutcome::Failed(counterexample));
             }
+        }
+        let Some(after_invariant) = after_invariant.filter(|_| !checks.is_empty()) else {
+            return Ok(InvariantCheckOutcome::Completed { checks, refuted });
+        };
 
-            let Some(after_invariant) = after_invariant else {
-                checked.push(InvariantCheckOutcome {
-                    failed: false,
-                    refuted: false,
-                    state: outcome.state,
-                });
-                continue;
-            };
-
-            // Concrete invariant checks do not commit predicate state before invoking
-            // `afterInvariant`. Retain the predicate's path state while restoring the unchanged
-            // post-handler world.
-            let mut after_state = state.clone();
-            after_state.take_noncommitting_check_state(&mut outcome.state);
+        let mut after_checks = Vec::new();
+        for after_state in self.states_after_check(executor, state, checks, cut_loops) {
             let mut after_call = self.prepare_invariant_call(
                 executor,
                 after_state,
                 invariant_address,
                 after_invariant,
             )?;
-            while let Some(mut after_outcome) =
+            while let Some(mut outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
-                let fails = after_outcome.failed();
-                let failed = fails && self.base_reads_agree(executor, &mut after_outcome.state)?;
-                let checked_outcome = InvariantCheckOutcome {
-                    failed,
-                    refuted: fails && !failed,
-                    state: after_outcome.state,
-                };
-                if failed {
-                    return Ok(vec![checked_outcome]);
+                if !outcome.failed() {
+                    after_checks.push(outcome.state);
+                } else if !self.base_reads_agree(executor, &mut outcome.state)? {
+                    refuted = true;
+                } else if let Some(counterexample) =
+                    self.invariant_counterexample(kind, steps, &outcome.state, *completed_paths)?
+                {
+                    return Ok(InvariantCheckOutcome::Failed(counterexample));
                 }
-                checked.push(checked_outcome);
             }
         }
-        Ok(checked)
+        Ok(InvariantCheckOutcome::Completed { checks: after_checks, refuted })
+    }
+
+    /// Returns the states from which a run goes on after a check of `state` whose paths passed in
+    /// the states `checks`. The check started when `cut_loops` loops had been cut.
+    ///
+    /// Concrete invariant checks do not commit what they change, so the run goes on from `state`
+    /// itself. If a path of the check recorded something that the replay needs, it goes on from
+    /// each of these paths instead. They miss the part of `state` in which `symbolic.loop` dropped
+    /// a path of the check, so the run then goes on from `state` as well.
+    pub(super) fn states_after_check(
+        &self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        mut checks: Vec<PathState>,
+        cut_loops: usize,
+    ) -> Vec<PathState> {
+        if !checks.iter().any(|check| check.check_binds_later_steps(state, executor)) {
+            return vec![state.clone()];
+        }
+        let rest = (self.cut_loops.len() > cut_loops).then(|| {
+            let mut rest = state.clone();
+            // The replay of a sequence whose checks use these values is not supported.
+            for check in &checks {
+                if check.svm_returns.len() > rest.svm_returns.len() {
+                    rest.svm_returns.clone_from(&check.svm_returns);
+                }
+            }
+            rest
+        });
+        let bound = checks.iter_mut().map(|check| {
+            let mut next = state.clone();
+            next.take_noncommitting_check_state(check);
+            next
+        });
+        bound.chain(rest).collect()
     }
 
     fn prepare_invariant_call(
@@ -262,8 +293,9 @@ impl SymbolicExecutor {
                     }
 
                     for state in candidate_states {
-                        match self.materialize_sequence(std::slice::from_ref(&step), &state, false)
-                        {
+                        match self.witness_model(&state, false).and_then(|model| {
+                            self.materialize_sequence(std::slice::from_ref(&step), &state, &model)
+                        }) {
                             Ok((mut sequence, storage)) => {
                                 let step =
                                     sequence.pop().expect("one handler template produces one step");
@@ -314,8 +346,6 @@ impl SymbolicExecutor {
         state.state_snapshot_failure = false;
         // Like Forge, a `vm.assumeNoRevert` ends with the root call.
         state.assume_no_revert_next_call = None;
-        // Each sequence call runs with a fresh block hash overlay.
-        state.block.block_hashes.clear();
         // Forge drops an origin that equals the one of the transaction that ran, so whether a
         // symbolic one still replaces the origin of this call stays open.
         if state.pranks.origin_override.as_ref().is_some_and(|origin| origin.as_const().is_none()) {
@@ -355,37 +385,58 @@ impl SymbolicExecutor {
     }
 
     /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    ///
+    /// Returns `None` if the model of `state` breaks a constraint with real hashes, which leaves
+    /// the run incomplete, or if it needs unwritten storage, which the replay reads as zero. The
+    /// run then looks for another one, and reports the first that needs unwritten storage only if
+    /// it finds none.
     pub(super) fn invariant_counterexample(
         &mut self,
         kind: SymbolicInvariantCounterexampleKind,
         steps: &[SequenceStepTemplate],
         state: &PathState,
         completed_paths: usize,
-    ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
-        let (sequence, storage) = self.materialize_sequence(steps, state, true)?;
-        Ok(SymbolicInvariantRunResult::Counterexample {
+    ) -> Result<Option<SymbolicInvariantRunResult>, SymbolicError> {
+        let model = match self.witness_model(state, true) {
+            Ok(model) => model,
+            // Other sequences may still fail with a model that validates.
+            Err(SymbolicError::InvalidKeccakModel) => {
+                self.defer_over_hard_arithmetic(DeferredIncomplete::InvalidKeccakModel);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let (sequence, storage) = self.materialize_sequence(steps, state, &model)?;
+        let needs_unwritten_storage = self.model_needs_unwritten_storage(state, &model);
+        let counterexample = SymbolicInvariantRunResult::Counterexample {
             kind,
             sequence,
             storage,
+            needs_unwritten_storage: needs_unwritten_storage
+                && !self.folded_slots.may_miss_alias(&self.cx),
             stats: self.stats_with_paths(completed_paths),
-        })
+        };
+        if needs_unwritten_storage {
+            self.unwritten_storage_sequence.get_or_insert(counterexample);
+            return Ok(None);
+        }
+        Ok(Some(counterexample))
     }
 
     pub(super) fn materialize_sequence(
         &mut self,
         steps: &[SequenceStepTemplate],
         state: &PathState,
-        counterexample: bool,
+        model: &SymbolicModel,
     ) -> Result<(Vec<SymbolicInvariantStep>, Vec<SymbolicStorageAssignment>), SymbolicError> {
         // Invariant replay does not answer `svm.*` calls, so it cannot reproduce such a sequence.
         if !state.svm_returns.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant replay of svm values"));
         }
-        let model = self.witness_model(state, counterexample)?;
         let sequence = steps
             .iter()
             .map(|step| {
-                let args = step.calldata.model_to_args(&mut self.cx, &model)?;
+                let args = step.calldata.model_to_args(&mut self.cx, model)?;
                 let calldata = Bytes::from(step.function.abi_encode_input(&args)?);
                 Ok(SymbolicInvariantStep {
                     sender: step.sender,
@@ -398,7 +449,7 @@ impl SymbolicExecutor {
                 })
             })
             .collect::<Result<Vec<_>, SymbolicError>>()?;
-        let storage = state.world.replay_storage_assignments(&self.cx, &model, false)?;
+        let storage = state.world.replay_storage_assignments(&self.cx, model, false)?;
         Ok((sequence, storage))
     }
 

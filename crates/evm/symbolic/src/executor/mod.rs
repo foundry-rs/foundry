@@ -22,6 +22,8 @@ pub(crate) use loop_merge::LoopMerge;
 const LEGACY_FAILED_UNMODELED: &str =
     "legacy_assertions failed() touches state Forge does not give it";
 const NETWORK_PRECOMPILE_REASON: &str = "network precompile not modeled";
+const KNOWN_CODE_GAS_LIMIT_REASON: &str =
+    "explicit gas limit of a call into known code (pass --ignore-out-of-gas to ignore gas)";
 const EXPECT_REVERT_MISMATCH_REASON: &str = "symbolic vm.expectRevert mismatch data";
 
 #[derive(Debug)]
@@ -130,12 +132,18 @@ struct SequenceStepTemplate {
 }
 
 #[derive(Debug)]
-struct InvariantCheckOutcome {
-    failed: bool,
-    /// Whether the check would fail if its reads of unwritten storage could differ. No run takes
-    /// such a path, so the check holds there, but no later call continues it.
-    refuted: bool,
-    state: PathState,
+enum InvariantCheckOutcome {
+    /// A path failed.
+    Failed(SymbolicInvariantRunResult),
+    /// No path failed, unless its counterexample was set aside because it needs unwritten storage
+    /// or because real hashes refute its model.
+    Completed {
+        /// The states of the paths that passed.
+        checks: Vec<PathState>,
+        /// Whether a path would fail if its reads of unwritten storage could differ. No run takes
+        /// such a path, so the check holds there.
+        refuted: bool,
+    },
 }
 
 impl SymbolicExecutor {
@@ -204,10 +212,17 @@ impl SymbolicExecutor {
         parent.first_reverted_callee =
             parent.first_reverted_callee.or_else(|| outcome.state.first_reverted_callee.clone());
         parent.take_call_outcome_state(&mut outcome.state);
-        // An isolated call is its own transaction, so the origin it left ends with it.
-        if state.starts_isolated_transaction(executor) && outcome.state.call_depth_base > 0 {
+        let isolated =
+            state.starts_isolated_transaction(executor) && outcome.state.call_depth_base > 0;
+        // An isolated call is its own transaction, so the origin it left ends with it, as does the
+        // base fee that it ran without.
+        if isolated {
             parent.pranks.origin_override = state.pranks.origin_override.clone();
+            if !parent.block.basefee_set {
+                parent.block.basefee = state.block.basefee.clone();
+            }
         }
+        parent.settle_block_hashes(state, outcome.status == CallStatus::Success, isolated);
         parent.end_call_prank();
         // Like Forge's `call_end`, a frame that ends with its own `vm.expectRevert` still pending
         // reverts. If a deeper revert already matched a counted expectation, Forge's depth check
@@ -615,11 +630,11 @@ impl SymbolicExecutor {
                                 self.successful_call_status(executor, sequence, &mut state)?
                             }
                             StepOutcome::Revert => {
-                                state.loops.leave(false);
+                                state.leave_loops(false);
                                 Self::failed_call_status(sequence, &state, CallStatus::Revert)
                             }
                             StepOutcome::ExceptionalHalt => {
-                                state.loops.leave(false);
+                                state.leave_loops(false);
                                 // An exceptional halt returns no output.
                                 state.return_data = SymReturnData::empty(&mut self.cx);
                                 self.halted_call_status(executor, sequence, &mut state, op)?
@@ -672,7 +687,7 @@ impl SymbolicExecutor {
         sequence: bool,
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
-        state.loops.leave(true);
+        state.leave_loops(true);
         if self.equivalence.is_some()
             || !sequence
             // Forge decodes any normal return from `failed()`, even after a caught assertion.

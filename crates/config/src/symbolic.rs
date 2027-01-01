@@ -73,10 +73,10 @@ pub struct SymbolicConfig {
     /// For a fuzz test, Forge imports frontiers from `fuzz.frontier_dir`, replays each recorded
     /// one-call seed as a path-priority hint, constrains symbolic execution to flip the captured
     /// comparison, and writes to `fuzz.corpus_dir` only candidates that replay with the expected
-    /// concrete outcome. For an invariant test, it imports frontiers from
-    /// `invariant.frontier_dir`, replays each recorded call prefix, symbolically solves only the
-    /// call that reached the comparison, and writes candidates to `invariant.corpus_dir`. Missing
-    /// directories skip the seeding with a warning.
+    /// concrete outcome. The test fails with the first of them that fails it. For an invariant
+    /// test, it imports frontiers from `invariant.frontier_dir`, replays each recorded call
+    /// prefix, symbolically solves only the call that reached the comparison, and writes
+    /// candidates to `invariant.corpus_dir`. Missing directories skip the seeding with a warning.
     ///
     /// This is an explicit follow-up to a concrete campaign that captured frontiers, not symbolic
     /// work in every fuzz run. Keep `timeout` short to bound iteration, and use `frontier_ids`,
@@ -245,15 +245,14 @@ pub struct SymbolicConfig {
     /// Solver timeout in seconds.
     ///
     /// It bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless
-    /// tests, all their checks of whether an iteration counts for `loop`, frontier solving, and
-    /// the whole wall-clock exploration of a symbolic invariant test before it falls back to
-    /// fuzzing. Once the solver leaves a branch of a stateless test undecided, which makes the
-    /// test incomplete, it also bounds the rest of that test, starting from the first undecided
-    /// query, or once a path reaches `max_depth`, starting there. When a stateless test reaches
-    /// `max_paths` and is rerun with merged loop exits, the rerun takes one more timeout, or what
-    /// is left of the running one; in `forge equivalence`, both passes share the configured
-    /// timeout. A timeout makes the result incomplete. `0` removes these limits, except for
-    /// `live`, where it disables assistance.
+    /// tests, all their checks for `loop`, frontier solving, and the whole wall-clock exploration
+    /// of a symbolic invariant test before it falls back to fuzzing. Once the solver leaves a
+    /// branch of a stateless test undecided, which makes the test incomplete, it also bounds the
+    /// rest of that test, starting from the first undecided query, or once a path reaches
+    /// `max_depth`, starting there. When a stateless test reaches `max_paths` and is rerun with
+    /// merged loop exits, the rerun takes one more timeout, or what is left of the running one; in
+    /// `forge equivalence`, both passes share the configured timeout. A timeout makes the result
+    /// incomplete. `0` removes these limits, except for `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
@@ -261,10 +260,10 @@ pub struct SymbolicConfig {
     /// the count starts over in each nested call and in each call of an invariant sequence,
     /// including the invariant checks. Only iterations in which the path forks count, so a loop
     /// with a constant number of iterations is not bounded unless its body branches on symbolic
-    /// values. Paths that would iterate further are dropped, which makes the result incomplete if
-    /// no path runs the code behind the loop. Otherwise, a `PASS` covers only the explored
-    /// iterations. When unset, loops are bounded only by `max_depth`. Setting it disables the
-    /// merged-loop-exit rerun described under `max_paths`.
+    /// values. Paths that would iterate further are dropped, which makes the result incomplete
+    /// unless other paths run the code behind the loop and both arms of the branches in it. A
+    /// `PASS` then covers only the explored iterations. When unset, loops are bounded only by
+    /// `max_depth`. Setting it disables the merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set, unless the test sets

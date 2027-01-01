@@ -4696,6 +4696,163 @@ contract SymbolicEip2935 is Test {
     );
 }
 
+// Like in Forge, a hash that `vm.setBlockhash` set outlives reverts and handler calls, but not the
+// isolated call that set it.
+#[forgetest_init]
+fn symbolic_set_blockhash_lifetime(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 3;
+    });
+
+    prj.add_test(
+        "SymbolicSetBlockhash.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSetBlockhash is Test {
+    bytes32 constant HASH = bytes32(uint256(7));
+    uint256 snapshot;
+
+    function setHash() external {
+        vm.setBlockhash(99, HASH);
+    }
+
+    function setHashAndRestore() external {
+        vm.setBlockhash(99, HASH);
+        vm.revertToState(vm.snapshotState());
+    }
+
+    function restoreAndRevert() external {
+        vm.revertToState(snapshot);
+        revert();
+    }
+
+    function checkIsolatedCall(uint256) public {
+        vm.roll(100);
+        this.setHash();
+        assertEq(blockhash(99), HASH);
+    }
+
+    function checkDelegatecall(uint256) public {
+        vm.roll(100);
+        (bool success,) = address(this).delegatecall(abi.encodeCall(this.setHash, ()));
+        assertTrue(success);
+        assertEq(blockhash(99), HASH);
+    }
+
+    function checkIsolatedRestore(uint256) public {
+        vm.roll(100);
+        this.setHashAndRestore();
+        assertEq(blockhash(99), HASH);
+    }
+
+    function checkRevertedRestore(uint256) public {
+        vm.roll(100);
+        snapshot = vm.snapshotState();
+        vm.setBlockhash(99, HASH);
+        try this.restoreAndRevert() {} catch {}
+        assertEq(blockhash(99), HASH);
+        (bool success,) = address(this).delegatecall(abi.encodeCall(this.restoreAndRevert, ()));
+        assertFalse(success);
+        assertEq(blockhash(99), HASH);
+    }
+}
+
+contract BlockhashHandler is Test {
+    bytes32 constant HASH = bytes32(uint256(7));
+    uint256 snapshot;
+    bool public seen;
+    bool public seenAfterRestore;
+
+    function setHash() external {
+        vm.setBlockhash(99, HASH);
+    }
+
+    function look() external {
+        seen = blockhash(99) == HASH;
+    }
+
+    // Takes one step per block, since a revert undoes the storage but not `vm.roll`.
+    function step() external {
+        if (block.number == 100) {
+            snapshot = vm.snapshotState();
+            vm.setBlockhash(99, HASH);
+            vm.roll(101);
+        } else if (block.number == 101) {
+            vm.revertToState(snapshot);
+            vm.roll(102);
+            revert();
+        } else {
+            seenAfterRestore = blockhash(99) == HASH;
+        }
+    }
+}
+
+contract SymbolicSetBlockhashInvariant is Test {
+    BlockhashHandler handler;
+
+    function setUp() public {
+        vm.roll(100);
+        handler = new BlockhashHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_unseen() public view {
+        assertFalse(handler.seen());
+    }
+
+    function invariant_unseenAfterRestore() public view {
+        assertFalse(handler.seenAfterRestore());
+    }
+
+    function invariant_unset() public view {
+        assertTrue(blockhash(99) != bytes32(uint256(7)));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSetBlockhash$"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 4 tests for test/SymbolicSetBlockhash.t.sol:SymbolicSetBlockhash
+[PASS] checkDelegatecall(uint256) ([METRICS])
+[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [..]] checkIsolatedCall(uint256) ([METRICS])
+[PASS] checkIsolatedRestore(uint256) ([METRICS])
+[PASS] checkRevertedRestore(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+
+    cmd.forge_fuse();
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSetBlockhashInvariant")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicSetBlockhash.t.sol:SymbolicSetBlockhashInvariant
+[FAIL: assertion failed]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=setHash() args=[]
+		[SENDER] [SENDER] calldata=look() args=[]
+ invariant_unseen() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 3, shrunk: 3)
+		[SENDER] [SENDER] calldata=step() args=[]
+		[SENDER] [SENDER] calldata=step() args=[]
+		[SENDER] [SENDER] calldata=step() args=[]
+ invariant_unseenAfterRestore() ([METRICS])
+[FAIL: assertion failed]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=setHash() args=[]
+ invariant_unset() ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Block environment cheatcodes and the prepared executor environment.
 
 #[forgetest_init]
@@ -8701,6 +8858,190 @@ Suite result: FAILED. 4 passed; 12 failed; 0 skipped; [ELAPSED]
         let symbolic = &json_test_result(&output, test)["symbolic"];
         assert_eq!(symbolic["counterexample"]["args"], args, "{test}");
     }
+}
+
+// Two ids of `svm.snapshotState` are equal exactly when the balance, code, and storage of every
+// account are. The calls of the test raise its nonce.
+#[forgetest_init]
+fn symbolic_state_snapshot_ids(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStateSnapshots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function snapshotStorage(address target) external returns (uint256);
+    function snapshotState() external returns (uint256);
+}
+
+contract Bank {
+    uint256 public total;
+
+    function deposit(uint256 amount) external payable {
+        // A deposit of whole tokens is not recorded.
+        if (amount % 1e18 == 0) return;
+        total += amount;
+    }
+
+    function setTotal(uint256 value) external {
+        total = value;
+    }
+
+    function preview(uint256 amount) external pure returns (uint256) {
+        return amount / 2;
+    }
+}
+
+contract SymbolicStateSnapshots is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    Bank bank;
+
+    function setUp() public {
+        bank = new Bank();
+    }
+
+    function checkDepositChangesState() public {
+        uint256 before = svm.snapshotState();
+        bank.deposit(5e18);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkPreviewKeepsState(uint256 amount) public {
+        uint256 before = svm.snapshotState();
+        bank.preview(amount);
+        assert(svm.snapshotState() == before);
+    }
+
+    function checkRestoredStateKeepsId() public {
+        uint256 first = svm.snapshotState();
+        bank.setTotal(5);
+        uint256 second = svm.snapshotState();
+        assert(second != first);
+        assert(svm.snapshotStorage(address(bank)) != second);
+        bank.setTotal(0);
+        assert(svm.snapshotState() == first);
+        bank.setTotal(5);
+        assert(svm.snapshotState() == second);
+    }
+
+    function checkPaymentChangesState() public {
+        uint256 before = svm.snapshotState();
+        bank.deposit{value: 1}(5e18);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkNewCodeChangesState() public {
+        uint256 before = svm.snapshotState();
+        vm.etch(address(0xBEEF), hex"00");
+        uint256 etched = svm.snapshotState();
+        assert(etched != before);
+        new Bank();
+        assert(svm.snapshotState() != etched);
+    }
+
+    // Holds for all values but the one that the bank already had.
+    function checkSetChangesState(uint256 value) public {
+        uint256 before = svm.snapshotState();
+        bank.setTotal(value);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkLargeTotalChangesState(uint256 value) public {
+        vm.assume(value > 5);
+        uint256 before = svm.snapshotState();
+        bank.setTotal(value);
+        assert(svm.snapshotState() != before);
+    }
+
+    function checkSameCodeKeepsState() public {
+        uint256 before = svm.snapshotState();
+        vm.etch(address(bank), address(bank).code);
+        assert(svm.snapshotState() == before);
+    }
+
+    function checkDealChangesState(address user) public {
+        uint256 before = svm.snapshotState();
+        vm.deal(user, 1);
+        assert(svm.snapshotState() != before);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--mc", "SymbolicStateSnapshots"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicStateSnapshots.t.sol:SymbolicStateSnapshots
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotState after a change that may keep the state] checkDealChangesState(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDepositChangesState() ([METRICS])
+[PASS] checkLargeTotalChangesState(uint256) ([METRICS])
+[PASS] checkNewCodeChangesState() ([METRICS])
+[PASS] checkPaymentChangesState() ([METRICS])
+[PASS] checkPreviewKeepsState(uint256) ([METRICS])
+[PASS] checkRestoredStateKeepsId() ([METRICS])
+[PASS] checkSameCodeKeepsState() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetChangesState(uint256) ([METRICS])
+Suite result: FAILED. 6 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A call that names the helper address but no known helper must not silently do nothing.
+#[forgetest_init]
+fn symbolic_unknown_svm_helper_is_incomplete(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnknownSvmHelper.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    // The arguments are swapped.
+    function createUint(string calldata name, uint256 bits) external returns (uint256);
+    // The name is misspelled.
+    function enableSymbolicStorages(address target) external;
+}
+
+contract SymbolicUnknownSvmHelper is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 total;
+
+    function checkSwappedArguments() public {
+        uint256 value = svm.createUint("value", 8);
+        assert(value != 5);
+    }
+
+    function checkMisspelledName() public {
+        svm.enableSymbolicStorages(address(this));
+        assert(total == 0);
+    }
+
+    // Without a selector, or with code there, the address is an ordinary account as in Forge.
+    function checkPayment() public {
+        (bool ok,) = address(svm).call{value: 1}("");
+        assert(ok && address(svm).balance == 1);
+    }
+
+    function checkEtchedCode() public {
+        vm.etch(address(svm), hex"60075f5260205ff3");
+        assert(svm.createUint("value", 8) == 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--mc", "SymbolicUnknownSvmHelper"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicUnknownSvmHelper.t.sol:SymbolicUnknownSvmHelper
+[PASS] checkEtchedCode() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unknown svm.* helper] checkMisspelledName() ([METRICS])
+[PASS] checkPayment() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unknown svm.* helper] checkSwappedArguments() ([METRICS])
+Suite result: FAILED. 2 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 // Like Forge, a pending `vm.expectRevert` stays pending during the next call, so frames below it

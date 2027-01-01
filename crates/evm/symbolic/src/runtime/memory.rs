@@ -1062,6 +1062,14 @@ impl SymCode {
         &self.bytes
     }
 
+    /// Returns whether this is the same code as `other`, if it does not depend on symbolic bytes.
+    pub(crate) fn is_same(&self, other: &Self) -> Option<bool> {
+        if self.bytes == other.bytes && self.size_word == other.size_word {
+            return Some(true);
+        }
+        Some(self.bytes.as_concrete_slice()? == other.bytes.as_concrete_slice()?)
+    }
+
     /// Returns whether `dest` is a valid jump destination.
     ///
     /// Fails when a symbolic code byte at or before `dest` can change the jump table.
@@ -1152,6 +1160,28 @@ impl SymCode {
                     stack.truncate(stack.len().saturating_sub(op.inputs() as usize));
                     stack.resize(stack.len() + op.outputs() as usize, None);
                 }
+            }
+        }
+        false
+    }
+
+    /// Returns whether this code may do anything else than halt when it gets less gas than it
+    /// needs: it reads the gas that is left, or goes on after a call or creation ran out of gas.
+    pub(crate) fn observes_gas(&self) -> bool {
+        let Some(bytes) = self.bytes.as_concrete_slice() else { return true };
+        let mut pc = 0;
+        while let Some(&op) = bytes.get(pc) {
+            pc += 1;
+            match op {
+                opcode::GAS
+                | opcode::CREATE
+                | opcode::CREATE2
+                | opcode::CALL
+                | opcode::CALLCODE
+                | opcode::DELEGATECALL
+                | opcode::STATICCALL => return true,
+                opcode::PUSH1..=opcode::PUSH32 => pc += usize::from(op - opcode::PUSH0),
+                _ => {}
             }
         }
         false

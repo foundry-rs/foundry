@@ -660,13 +660,14 @@ impl SymbolicExecutor {
         let isolated = state.starts_isolated_transaction(executor);
         let mut child = state.child(frame);
         child.pranks = callee_pranks;
+        state.share_cheatcode_access(executor, creator, &mut child);
         // Forge runs the constructor below the cheatcode call, one depth deeper than for a native
         // CREATE, in a nested EVM, so its call depth limit starts over even without isolation.
         child.call_depth += 1;
         child.call_depth_base = child.call_depth;
         child.world = failure_world.clone();
         if isolated {
-            child.world.start_isolated_transaction();
+            child.start_isolated_transaction(&mut self.cx);
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);
@@ -1146,6 +1147,7 @@ impl SymbolicExecutor {
                 revokePersistent_0Call::SELECTOR,
             ]
             .contains(&selector)
+                || (selector == allowCheatcodesCall::SELECTOR && executor.active_fork_id.is_some())
             {
                 let count = vm_params(selector)
                     .iter()
@@ -2192,6 +2194,7 @@ impl SymbolicExecutor {
                         &format!("vm.{name}: {error}"),
                     )));
                 }
+                state.record_pranked_account(executor, caller.0);
                 state.set_prank(caller, origin.map(|(_, word)| word), !persistent);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -2579,7 +2582,15 @@ impl SymbolicExecutor {
                 state.set_persistent_nonce(executor, target, nonce)?;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
-            allowCheatcodesCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),
+            allowCheatcodesCall::SELECTOR => {
+                // Without a fork, each account may call cheatcodes.
+                if executor.active_fork_id.is_some() {
+                    let account =
+                        read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
+                    state.allow_cheatcodes(executor, [account]);
+                }
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
             makePersistent_0Call::SELECTOR
             | makePersistent_1Call::SELECTOR
             | makePersistent_2Call::SELECTOR
@@ -2651,9 +2662,12 @@ impl SymbolicExecutor {
                 let id = SymExpr::constant(&mut self.cx, id);
                 Ok(CheatcodeOutcome::Continue(vec![id]))
             }
+            // Like in Forge, a contract that selects or rolls a fork persists, even if that fails.
             selectForkCall::SELECTOR => {
                 let id = read_constrained_word(&mut self.cx, 0, "symbolic vm.selectFork id")?;
                 if executor.active_fork_id == Some(id) {
+                    let caller = state.address;
+                    state.persistent_accounts.insert(caller);
                     return Ok(CheatcodeOutcome::Continue(Vec::new()));
                 }
                 Err(SymbolicError::Unsupported(
@@ -2661,37 +2675,24 @@ impl SymbolicExecutor {
                 ))
             }
             rollFork_0Call::SELECTOR if executor.active_fork_id.is_none() => {
+                let caller = state.address;
+                state.persistent_accounts.insert(caller);
                 Ok(CheatcodeOutcome::Revert(error_string_return_data(
                     &mut self.cx,
                     "vm.rollFork: No fork active",
                 )))
             }
-            rollFork_0Call::SELECTOR | rollFork_2Call::SELECTOR => {
-                let with_id = selector == rollFork_2Call::SELECTOR;
-                let active_fork = !with_id
-                    || executor.active_fork_id
-                        == Some(read_constrained_word(&mut self.cx, 0, "symbolic vm.rollFork id")?);
-                let block_number = read_constrained_word(
-                    &mut self.cx,
-                    usize::from(with_id),
-                    "symbolic vm.rollFork block number",
-                )?;
-                let current =
-                    state.block.number.as_const_or("symbolic vm.rollFork current block")?;
-                if active_fork && block_number == current {
-                    return Ok(CheatcodeOutcome::Continue(Vec::new()));
-                }
-                Err(SymbolicError::Unsupported(
-                    "symbolic vm.rollFork cannot change the active fork block during symbolic execution",
-                ))
-            }
+            // Forge drops the changes that the test made to a fork that it rolls, also to the
+            // current block.
             createFork_0Call::SELECTOR
             | createFork_1Call::SELECTOR
             | createFork_2Call::SELECTOR
             | createSelectFork_0Call::SELECTOR
             | createSelectFork_1Call::SELECTOR
             | createSelectFork_2Call::SELECTOR
+            | rollFork_0Call::SELECTOR
             | rollFork_1Call::SELECTOR
+            | rollFork_2Call::SELECTOR
             | rollFork_3Call::SELECTOR => Err(SymbolicError::Unsupported(
                 "symbolic fork creation and fork block mutation must happen before symbolic execution",
             )),
@@ -2747,14 +2748,19 @@ impl SymbolicExecutor {
                         }
                     }
                     block.p256_changed |= state.block.p256_changed;
-                    state.block = block;
+                    // An isolated call reads the base fee that Forge restores.
+                    block.basefee_set |= executor.isolate
+                        && state.call_depth_base > 0
+                        && block.basefee.as_const() != Some(U256::ZERO);
+                    let block_hashes = std::mem::replace(&mut state.block, block).block_hashes;
                     state.gas_price = gas_price;
                     let forgotten = aliases
                         .into_iter()
                         .filter(|(word, _)| !state.world.has_alias(word))
                         .map(|(_, account)| account)
                         .collect();
-                    state.persistent_writes.push(PersistentWrite::Restore { forgotten });
+                    let restore = PersistentWrite::Restore { forgotten, block_hashes };
+                    state.persistent_writes.push(restore);
                 }
                 if success
                     && (selector == revertToAndDeleteCall::SELECTOR
@@ -2941,6 +2947,7 @@ impl SymbolicExecutor {
                     txGasPriceCall::SELECTOR => &mut state.gas_price,
                     _ => &mut state.block.difficulty,
                 } = value;
+                state.block.basefee_set |= selector == feeCall::SELECTOR;
                 state.block.track_p256_rules(executor);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -3795,8 +3802,7 @@ impl SymbolicExecutor {
                 Ok(SymReturnData::from_words(&mut self.cx, vec![id]))
             }
             SymbolicVmCheatcode::SnapshotState => {
-                let id = state.world.snapshot_state(&state.block, &state.gas_price);
-                let id = SymExpr::constant(&mut self.cx, id);
+                let id = state.snapshot_accounts(&mut self.cx, executor)?;
                 Ok(SymReturnData::from_words(&mut self.cx, vec![id]))
             }
         }

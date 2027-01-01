@@ -280,6 +280,7 @@ impl SymbolicExecutor {
         for mut outcome in outcomes {
             let mut parent = state.clone();
             parent.take_call_outcome_state(&mut outcome.state);
+            parent.settle_block_hashes(state, outcome.status == CallStatus::Success, false);
             parent.restore_storage_hook_state(state);
 
             if outcome.status == CallStatus::Success {
@@ -1269,7 +1270,8 @@ impl SymbolicExecutor {
                     && let Some(jumped) = decided
                     && let Some(dest) = dest.as_const().and_then(|dest| usize::try_from(dest).ok())
                 {
-                    state.loops.take_arm(state.depth, op_pc, dest, jumped);
+                    let arm = state.branch_arm(code, jumped);
+                    state.loops.arms.take(state.depth, arm, dest);
                 }
                 match decided {
                     Some(true) => {
@@ -1345,10 +1347,6 @@ impl SymbolicExecutor {
                                 executor, code, state, used_paths, &true_cond, dest,
                             )
                         {
-                            if self.config.loop_bound.is_some() {
-                                state.loops.take_arm(state.depth, op_pc, dest, true);
-                                state.loops.take_arm(state.depth, op_pc, dest, false);
-                            }
                             return Ok(StepOutcome::Continue);
                         }
                         let false_cond = true_cond.clone().not(&mut self.cx);
@@ -1362,8 +1360,12 @@ impl SymbolicExecutor {
                         false_state.constraints.push(false_cond);
                         false_state.set_corpus_seed_models(false_seed_models);
                         if self.config.loop_bound.is_some() {
-                            true_state.loops.take_arm(state.depth, op_pc, dest, true);
-                            false_state.loops.take_arm(state.depth, op_pc, dest, false);
+                            for (arm_state, jumped) in
+                                [(&mut true_state, true), (&mut false_state, false)]
+                            {
+                                let arm = state.branch_arm(code, jumped);
+                                arm_state.loops.arms.take(state.depth, arm, dest);
+                            }
                         }
 
                         true_state.defer_feasibility_check();

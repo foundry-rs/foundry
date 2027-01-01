@@ -2696,6 +2696,61 @@ Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Before EIP-150 a call that asks for more gas than is left halts its caller, as one that passes
+// `gas()` always does.
+#[forgetest_init]
+fn symbolic_call_with_all_gas_before_eip150_is_incomplete(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Homestead);
+    prj.add_test(
+        "SymbolicOldCallGas.t.sol",
+        r#"
+contract Callee {
+    function f() external pure {}
+}
+
+contract SymbolicOldCallGas {
+    Callee callee = new Callee();
+
+    function call(address target) internal returns (bool ok) {
+        assembly {
+            mstore(0, 0x26121ff000000000000000000000000000000000000000000000000000000000)
+            ok := call(gas(), target, 0, 0, 4, 0, 0)
+        }
+    }
+
+    function checkAccount(uint256) public {
+        assert(call(address(0xBEEF)));
+    }
+
+    function checkContract(uint256) public {
+        assert(call(address(callee)));
+    }
+
+    function testAccount() public {
+        checkAccount(1);
+    }
+
+    function testContract() public {
+        checkContract(1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicOldCallGas"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 4 tests for test/SymbolicOldCallGas.t.sol:SymbolicOldCallGas
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: call with all of the gas left before EIP-150] checkAccount(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: call with all of the gas left before EIP-150] checkContract(uint256) ([METRICS])
+[FAIL: EvmError: OutOfGas] testAccount() ([GAS])
+[FAIL: EvmError: OutOfGas] testContract() ([GAS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+}
+
 // Only code and precompiles use the gas that a call forwards, so a limit such as the one of
 // `transfer` does not matter for an account without code or a mocked call.
 #[forgetest_init]
