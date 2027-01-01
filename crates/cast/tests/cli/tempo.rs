@@ -1324,8 +1324,13 @@ async fn send_sponsored_memo_transfer_from_capped_access_key(cmd: _) {
     {
       "level": "error",
       "code": "cast.revert",
-      "message": "Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x8a9e71ea, data: \"0x8a9e71ea\": SpendingLimitExceeded",
+      "message": "a call in the transaction spends more of a token than the Tempo access key's remaining spending limit allows",
       "details": { "data": "0x8a9e71ea", "reason": "SpendingLimitExceeded" }
+    },
+    {
+      "level": "error",
+      "code": "cast.error.context",
+      "message": "Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x8a9e71ea, data: \"0x8a9e71ea\": SpendingLimitExceeded"
     },
     {
       "level": "error",

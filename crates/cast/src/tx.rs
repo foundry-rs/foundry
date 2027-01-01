@@ -25,8 +25,9 @@ use foundry_common::{
     provider::{fee::fill_transaction_gas_fees, set_chain_poll_interval},
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, explain_fee_allowance_error,
-        inferred_fee_token, is_tempo_hardfork_active, lane_nonce, resolve_and_set_fee_token,
+        ensure_expiring_nonce_discriminator_active, explain_access_key_error,
+        explain_fee_allowance_error, inferred_fee_token, is_tempo_hardfork_active, lane_nonce,
+        resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
@@ -1033,17 +1034,17 @@ where
         }
         // If execution reverted with code 3 during provider gas estimation then try to decode
         // custom errors and append it to the error message.
+        let mut message = format!("Failed to estimate gas: {err}");
         if let TransportError::ErrorResp(payload) = &err
             && payload.code == 3
             && let Some(data) = &payload.data
             && let Ok(data) = serde_json::from_str::<Bytes>(data.get())
             && let Ok(Some(decoded_error)) = decode_custom_error(&data, false).await
         {
-            let message = format!("Failed to estimate gas: {err}: {decoded_error}");
-            return Err(err).wrap_err(message);
+            write!(message, ": {decoded_error}")?;
         }
-        let message = format!("Failed to estimate gas: {err}");
-        Err(err).wrap_err(message)
+        let err = eyre::Report::new(err).wrap_err(message);
+        Err(if request.key_id().is_some() { explain_access_key_error(err) } else { err })
     }
 }
 

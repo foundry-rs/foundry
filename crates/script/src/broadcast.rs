@@ -55,8 +55,9 @@ use foundry_common::{
             ConfigurableAccountSigner, detect_configurable_account, largest_quorum_spec,
             select_owners,
         },
-        estimate_sponsored_gas, explain_fee_allowance_error, inferred_fee_token, is_lane_nonce_key,
-        lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
+        estimate_sponsored_gas, explain_access_key_error, explain_fee_allowance_error,
+        inferred_fee_token, is_lane_nonce_key, lane_nonce, maybe_print_fee_token,
+        resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
 use foundry_config::{Config, Eip1559FeeEstimatePreset};
@@ -1626,7 +1627,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     } else {
                                         "Failed to send transaction".to_string()
                                     }
-                                })?;
+                                }).map_err(explain_access_key_error)?;
                             if let PreparedTransaction::Raw(_, expected) = kind
                                 && expected != tx_hash
                             {
@@ -2419,7 +2420,7 @@ async fn send_tempo_batch_payload(
             {
                 Ok(())
             } else {
-                Err(error.into())
+                Err(explain_access_key_error(error.into()))
             }
         }
     }
@@ -2472,18 +2473,25 @@ where
     let request = tx.clone();
     // The marker's lookup also caps the margin when the caller has no hardfork.
     let (estimate, resolved) = if sponsored {
+        let key_id = request.key_id();
         estimate_sponsored_gas(provider, request, sponsor, None)
             .await
-            .wrap_err("Failed to estimate gas for tx")?
+            .wrap_err("Failed to estimate gas for tx")
+            .map_err(|err| if key_id.is_some() { explain_access_key_error(err) } else { err })?
     } else {
         match provider.estimate_gas(request.clone()).await {
             Ok(estimate) => (estimate, None),
             Err(err) => {
                 let explanation = explain_fee_allowance_error(provider, &request, &err).await;
-                return Err(eyre::Report::new(err).wrap_err(explanation.map_or_else(
+                let err = eyre::Report::new(err).wrap_err(explanation.map_or_else(
                     || "Failed to estimate gas for tx".to_string(),
                     |explanation| format!("Failed to estimate gas for tx: {explanation}"),
-                )));
+                ));
+                return Err(if request.key_id().is_some() {
+                    explain_access_key_error(err)
+                } else {
+                    err
+                });
             }
         }
     };

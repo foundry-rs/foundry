@@ -26,7 +26,8 @@ use foundry_common::{
     fmt::{UIfmt, UIfmtReceiptExt},
     provider::ProviderBuilder,
     tempo::{
-        PATH_USD_ADDRESS, TempoAccountSigner, maybe_print_fee_token, resolve_and_set_fee_token,
+        PATH_USD_ADDRESS, TempoAccountSigner, explain_access_key_error, maybe_print_fee_token,
+        resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config};
@@ -815,7 +816,8 @@ where
 {
     opts.resolve_and_print_fee_token(provider, &mut tx).await?;
     let raw_tx = tx.sign_with_tempo_wallet(wallet).await?;
-    let (tx_hash, receipt) = cast_send_raw(provider, &raw_tx, opts.sync).await?;
+    let (tx_hash, receipt) =
+        cast_send_raw(provider, &raw_tx, opts.sync).await.map_err(explain_access_key_error)?;
     opts.print_send_result(provider, tx_hash, receipt).await
 }
 
@@ -832,8 +834,11 @@ where
     N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
 {
     opts.resolve_and_print_fee_token(provider, &mut tx).await?;
+    let access_key = tx.key_id().is_some();
     let raw_tx = tx.sign_with_tempo_account(account).await?;
-    let (tx_hash, receipt) = cast_send_raw(provider, &raw_tx, opts.sync).await?;
+    let (tx_hash, receipt) = cast_send_raw(provider, &raw_tx, opts.sync)
+        .await
+        .map_err(|err| if access_key { explain_access_key_error(err) } else { err })?;
     opts.print_send_result(provider, tx_hash, receipt).await
 }
 

@@ -9,11 +9,11 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumberOrTag;
 use alloy_network::{BlockResponse, Network, TransactionBuilder};
 use alloy_primitives::{
-    Address, B256, Signature, TxKind, U256, address, uint, utils::format_units,
+    Address, B256, Signature, TxKind, U256, address, hex, uint, utils::format_units,
 };
 use alloy_provider::Provider;
 use alloy_signer::Signer;
-use alloy_sol_types::SolCall;
+use alloy_sol_types::{SolCall, SolError};
 use configurable_account::ConfigurableAccountOwnerKey;
 use eyre::{Context, Result};
 use foundry_wallets::{RawWalletOpts, TempoWalletSpec, WalletOpts, WalletSigner};
@@ -24,8 +24,8 @@ use tempo_alloy::{
     TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
-        DEFAULT_FEE_TOKEN, IFeeManager, INonce, IStablecoinDEX, ITIP20, ITIPFeeAMM,
-        NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        DEFAULT_FEE_TOKEN, IAccountKeychain, IFeeManager, INonce, IStablecoinDEX, ITIP20,
+        ITIPFeeAMM, NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     },
     provider::TempoProviderExt,
 };
@@ -764,6 +764,45 @@ where
         ));
     }
     Some(message)
+}
+
+/// Explains a Tempo node's `CallNotAllowed` or `SpendingLimitExceeded` error for a transaction an
+/// access key signs, or returns `error` unchanged.
+///
+/// Gas estimation returns the error as revert data of the call that failed it. The node names the
+/// error when it rejects the transaction, which includes a fee over the key's spending limit: fees
+/// the sender pays count against the limit for the fee token, so a key limited in one token fails
+/// when the fee is charged in another. A contract can revert with an error of the same signature,
+/// so callers pass only errors for access-key transactions.
+pub fn explain_access_key_error(error: eyre::Report) -> eyre::Report {
+    let message = format!("{error:#}");
+    let reverted = |selector: [u8; 4]| message.contains(&hex::encode_prefixed(selector));
+    // A revert names the error only when it is decoded, and the node reverts with the selector,
+    // so a name in a revert is a contract's own error. Names within longer names, such as
+    // `DelegateCallNotAllowed`, are other errors.
+    let rejected = !message.contains("execution reverted");
+    let named = |name: &str| {
+        let in_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        rejected
+            && message.match_indices(name).any(|(at, _)| {
+                !message[..at].ends_with(in_word)
+                    && !message[at + name.len()..].starts_with(in_word)
+            })
+    };
+    let hint = if reverted(IAccountKeychain::CallNotAllowed::SELECTOR) || named("CallNotAllowed") {
+        "the Tempo access key's scopes do not allow this call; send it with the owner key or a key \
+         whose scopes allow it"
+    } else if reverted(IAccountKeychain::SpendingLimitExceeded::SELECTOR) {
+        "a call in the transaction spends more of a token than the Tempo access key's remaining \
+         spending limit allows"
+    } else if named("SpendingLimitExceeded") {
+        "the transaction exceeds the Tempo access key's spending limit. Fees the sender pays count \
+         against the limit for the fee token, so pass --tempo.fee-token with a token the key may \
+         spend"
+    } else {
+        return error;
+    };
+    error.wrap_err(hint)
 }
 
 /// Resolves the signer and Tempo Accounts wallet selected by `wallet`, pinning the Tempo wallet
