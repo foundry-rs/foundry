@@ -166,13 +166,9 @@ fn test_endpoint_identity(
     super::ForkEndpointIdentity {
         execution_chain_id: 1,
         source_chain_id: 1,
-        network: None,
-        network_profile: None,
         hardfork,
-        blob_params: None,
         instance_id,
-        source_fork_block_number: None,
-        source_fork_block_hash: None,
+        ..Default::default()
     }
 }
 
