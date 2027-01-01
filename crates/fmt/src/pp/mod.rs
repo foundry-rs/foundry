@@ -189,7 +189,15 @@ impl Printer {
             match &self.buf[i].token {
                 Token::Begin(_) => is_outer |= last_lines.pop().is_none(),
                 Token::End => last_lines.push(None),
-                Token::String(text) => width += text.len(),
+                Token::String(text) => {
+                    // Source that is copied can contain the start of the line.
+                    if let Some((_, last_line)) = text.rsplit_once('\n') {
+                        width += last_line.len();
+                        space = self.margin as usize;
+                        break;
+                    }
+                    width += text.len();
+                }
                 Token::Break(token) if token.never_break => width += token.blank_space,
                 Token::Break(token) => {
                     let last_line = last_lines.last_mut();

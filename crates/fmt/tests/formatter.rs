@@ -5792,3 +5792,47 @@ fn values_stay_beside_the_last_line_of_a_comment() {
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
 }
+
+#[test]
+fn yul_blocks_behind_copied_lines_use_the_space_of_the_last_one() {
+    let source = r#"contract C {
+    function f() external {
+        // forgefmt: disable-next-line
+        assembly { for // some words
+        { let i := 0 } lt(i, n) { i := add(i, 1) } { mstore(add(output, mul(i, 0x20)), keccak256(add(input, i), 0x20)) } }
+        // forgefmt: disable-next-line
+        assembly { for // some words
+        { let i := 0 } lt(i, n) { i := add(i, 1) } { mstore(add(outputs, mul(i, 0x20)), keccak256(add(input, i), 0x20)) } }
+        // forgefmt: disable-next-line
+        assembly   /* some
+        words */   { function g(a, b) -> c { c := add(a, b) } }
+        assembly { function g(a,   /* some words */ // forgefmt: disable-line
+        b) -> c { c := add(a, b) } }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        // forgefmt: disable-next-line
+        assembly { for // some words
+        { let i := 0 } lt(i, n) { i := add(i, 1) } { mstore(add(output, mul(i, 0x20)), keccak256(add(input, i), 0x20)) }
+        }
+        // forgefmt: disable-next-line
+        assembly { for // some words
+        { let i := 0 } lt(i, n) { i := add(i, 1) } {
+                mstore(add(outputs, mul(i, 0x20)), keccak256(add(input, i), 0x20))
+            }
+        }
+        // forgefmt: disable-next-line
+        assembly   /* some
+        words */
+        { function g(a, b) -> c { c := add(a, b) } }
+        assembly { function g(a,   /* some words */ // forgefmt: disable-line
+        b) -> c { c := add(a, b) }
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+}
