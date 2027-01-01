@@ -122,7 +122,166 @@ fn normalize_constraints_for_solver_uncached(
         }),
         constraints.len(),
     );
-    normalize_contextually(cx, normalized, &changed_conjuncts, cache)
+    let mut normalized = normalize_contextually(cx, normalized, &changed_conjuncts, cache);
+    // The value of a hash may fix a symbol in the input of another one, for each constraint once.
+    for _ in 0..=normalized.len() {
+        let Some((evaluated, changed_conjuncts)) = evaluate_fixed_hashes(cx, &normalized) else {
+            break;
+        };
+        normalized = normalize_contextually(cx, evaluated, &changed_conjuncts, cache);
+    }
+    normalized
+}
+
+/// Replaces each `Keccak` hash whose input the equalities among the normalized `constraints` fix,
+/// such as that of a CREATE2 address with a fixed salt, by its value, which the solver does not
+/// know. Returns the new constraints with the changed conjuncts, or `None` without such a hash.
+///
+/// A hash stays where only the solver can find that another one has the same input, since it takes
+/// the two for equal then, but not the other one and a value.
+fn evaluate_fixed_hashes(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+) -> Option<(Vec<SymBoolExpr>, HashSet<SymBoolExpr>)> {
+    if !constraints.iter().any(SymBoolExpr::contains_keccak) {
+        return None;
+    }
+    let fixed = fixed_symbols(constraints);
+    // The contextual rewrites may have put the values into the input already.
+    let has_input = |node: &SymExpr| {
+        matches!(node.kind(), SymExprKind::Keccak { .. })
+            && node.eval_vars().iter().all(|input| fixed.contains_key(input))
+    };
+    if !constraints
+        .iter()
+        .any(|constraint| constraint.contains_keccak() && constraint.visit_bool(has_input))
+    {
+        return None;
+    }
+    let paired = CongruencePlan::new(constraints).hashes_paired_with_open(&fixed);
+    let has_value = |node: &SymExpr| {
+        has_input(node)
+            && matches!(node.kind(), SymExprKind::Keccak { name, .. } if !paired.contains(name))
+    };
+    let mut evaluated = Vec::with_capacity(constraints.len());
+    let mut changed_conjuncts = HashSet::default();
+    for constraint in constraints {
+        if !constraint.contains_keccak() || !constraint.visit_bool(has_value) {
+            evaluated.push(constraint.clone());
+            continue;
+        }
+        let mut folded = constraint.fold_exprs(cx, &mut |cx, node| {
+            if !has_value(&node) {
+                return node;
+            }
+            node.eval_model_recording_keccak_preimages(cx, &fixed)
+                .map_or(node, |value| SymExpr::constant(cx, value))
+        });
+        if folded != *constraint {
+            folded = normalize_bool_for_solver(cx, folded);
+            mark_conjuncts(&folded, &mut changed_conjuncts);
+        }
+        evaluated.push(folded);
+    }
+    (!changed_conjuncts.is_empty())
+        .then(|| (normalize_constraint_batch(evaluated, constraints.len()), changed_conjuncts))
+}
+
+/// Returns the values that the equalities and bounds among `constraints` give to symbols, at once
+/// or in parts, as the comparison of two hash inputs does.
+fn fixed_symbols(constraints: &[SymBoolExpr]) -> SymbolicModel {
+    // The known bits of each symbol, and their values.
+    let mut known = HashMap::<_, (U256, U256)>::default();
+    for constraint in constraints {
+        if let Some((word, bound, strict)) = literal_order(constraint)
+            && let Some(symbol) = word.kind().get_eval_var()
+            && let Some(bound) = bound.as_const()
+        {
+            let bits = bound.saturating_sub(U256::from(strict)).bit_len();
+            known.entry(symbol).or_default().0 |= U256::MAX << bits;
+        }
+    }
+    for constraint in constraints {
+        let SymBoolExprKind::Cmp(SymCmpOp::Eq, word, value) = constraint.kind() else { continue };
+        let Some(value) = value.as_const() else { continue };
+        let parts = word_parts(word, &known);
+        let mut covered = U256::ZERO;
+        let mut shared = U256::ZERO;
+        for part in &parts {
+            shared |= covered & part.bits;
+            covered |= part.bits;
+        }
+        for part in parts {
+            if let Some(symbol) = part.symbol {
+                // A one that several parts may set tells nothing about each of them.
+                let bits = part.bits & !(shared & value);
+                let (known_bits, known_value) = known.entry(symbol).or_default();
+                *known_bits |= shifted_up(bits, -part.shift);
+                *known_value |= shifted_up(bits & value, -part.shift);
+            }
+        }
+    }
+    known
+        .into_iter()
+        .filter(|(_, (bits, _))| *bits == U256::MAX)
+        .map(|(symbol, (_, value))| (symbol, value))
+        .collect()
+}
+
+/// A part of an OR.
+struct WordPart {
+    /// The symbol whose bits it holds, if it is a slice of one.
+    symbol: Option<Symbol>,
+    /// How many bits the slice is shifted up.
+    shift: isize,
+    /// The bits of the word that the part may set.
+    bits: U256,
+}
+
+/// Splits `word` into the parts whose OR it is, or returns none if they are too many. `known` holds
+/// the known bits of symbols, and their values.
+fn word_parts(word: &SymExpr, known: &HashMap<Symbol, (U256, U256)>) -> Vec<WordPart> {
+    let small = |shift: &SymExpr| {
+        let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?;
+        Some(shift.to::<usize>())
+    };
+    let mut parts = Vec::new();
+    let mut pending = vec![(word, 0, U256::MAX)];
+    for _ in 0..MAX_LOCAL_ANALYSIS_NODES {
+        let Some((word, shift, bits)) = pending.pop() else { return parts };
+        match word.kind() {
+            _ if bits.is_zero() => {}
+            SymExprKind::BinOp(SymBinOp::Or, left, right) => {
+                pending.extend([(left, shift, bits), (right, shift, bits)]);
+            }
+            SymExprKind::BinOp(SymBinOp::And, value, mask) if let Some(mask) = mask.as_const() => {
+                pending.push((value, shift, bits & shifted_up(mask, shift)));
+            }
+            SymExprKind::BinOp(SymBinOp::Shl, value, by) if let Some(by) = small(by) => {
+                let kept = shifted_up(U256::MAX << by, shift);
+                pending.push((value, shift + by as isize, bits & kept));
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, value, by) if let Some(by) = small(by) => {
+                let kept = shifted_up(U256::MAX >> by, shift);
+                pending.push((value, shift - by as isize, bits & kept));
+            }
+            kind => {
+                let symbol = kind.get_eval_var();
+                let set = word.as_const().or_else(|| {
+                    let (known_bits, value) = known.get(&symbol?)?;
+                    Some(!known_bits | value)
+                });
+                let bits = bits & shifted_up(set.unwrap_or(U256::MAX), shift);
+                parts.push(WordPart { symbol, shift, bits });
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Returns `value << shift`, or `value >> -shift` for a negative shift.
+fn shifted_up(value: U256, shift: isize) -> U256 {
+    if shift < 0 { value >> shift.unsigned_abs() } else { value << shift.unsigned_abs() }
 }
 
 /// Applies context-dependent rewrites to an already context-free-normalized conjunction.

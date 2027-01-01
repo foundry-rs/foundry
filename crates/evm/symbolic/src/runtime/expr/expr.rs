@@ -1881,7 +1881,7 @@ impl SymExpr {
 
     /// Returns the variables that evaluating this expression reads, in the order of
     /// [`visit_unique`].
-    pub(in crate::runtime::expr) fn eval_vars(&self) -> &[Symbol] {
+    pub(in crate::runtime) fn eval_vars(&self) -> &[Symbol] {
         self.kind.memo().eval_vars.get_or_init(|| {
             let mut vars = SymbolicVars::default();
             collect_unique_eval_vars(std::iter::once(self), std::iter::empty(), &mut vars);

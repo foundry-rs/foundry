@@ -1,5 +1,5 @@
 use super::symbolic_helpers::{
-    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
+    assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
 };
 use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
 
@@ -1471,4 +1471,84 @@ Ran 7 tests for test/SymbolicSetupHashes.t.sol:SymbolicSetupHashes
 Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// A comparison with a known hash fixes the input of the other hash, which then is that known one in
+// every other comparison too. Where only the solver finds the input of another hash, the two are
+// still equal.
+#[forgetest_init]
+fn symbolic_hashes_with_fixed_input_are_known(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFixedHashInput.t.sol",
+        r#"
+contract SymbolicFixedHashInput {
+    function hash(uint256 value) internal pure returns (bytes32) {
+        return keccak256(abi.encode(value));
+    }
+
+    function wallet(bytes32 salt) internal view returns (address) {
+        bytes32 codeHash = bytes32(uint256(6));
+        return address(
+            uint160(
+                uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, codeHash)))
+            )
+        );
+    }
+
+    function checkHash(uint256 value, bytes32 other) public pure {
+        require(other != hash(5));
+        if (hash(value) == hash(5)) assert(other != hash(value));
+    }
+
+    function checkInput(uint256 value, bytes32 other) public pure {
+        if (value != 5) return;
+        require(other != hash(5));
+        assert(other != hash(value));
+    }
+
+    function checkWallet(bytes32 salt, address other) public view {
+        require(other != wallet(0));
+        if (wallet(salt) == wallet(0)) assert(other != wallet(salt));
+    }
+
+    // The path fixes the nonce byte by byte.
+    function checkNonce(uint96 nonce, address other) public view {
+        bytes32 salt = keccak256(abi.encode(nonce));
+        require(other != wallet(hash(7)));
+        if (salt == hash(7)) assert(other != wallet(salt));
+    }
+
+    // The wallet of this owner is elsewhere.
+    function checkOwner(address owner) public view {
+        address predicted = wallet(keccak256(abi.encode(owner)));
+        assert(predicted != address(uint160(0x123456789012345678901234567890)) || owner != address(5));
+    }
+
+    // Fails for the hash of 5.
+    function checkOther(uint256 value, bytes32 other) public pure {
+        if (hash(value) == hash(5)) assert(other != hash(value));
+    }
+
+    function checkProduct(uint256 value, uint256 factor) public pure {
+        if (value == 5 && factor < 100 && factor * 3 == 15) assert(hash(factor) >= hash(value));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFixedHashInput"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 7 tests for test/SymbolicFixedHashInput.t.sol:SymbolicFixedHashInput
+[PASS] checkHash(uint256,bytes32) ([METRICS])
+[PASS] checkInput(uint256,bytes32) ([METRICS])
+[PASS] checkNonce(uint96,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[5, 0x036b6384b5eca791c62761152d0c79bb0604c104a5fb6f4eb0703f3154bb3db0]] checkOther(uint256,bytes32) ([METRICS])
+[PASS] checkOwner(address) ([METRICS])
+[PASS] checkProduct(uint256,uint256) ([METRICS])
+[PASS] checkWallet(bytes32,address) ([METRICS])
+Suite result: FAILED. 6 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
 }
