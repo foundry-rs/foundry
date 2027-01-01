@@ -263,15 +263,6 @@ impl<'ast> State<'_, 'ast> {
         let items_hi = items.iter().map(|item| get_span(item).hi()).max().unwrap();
         let close = self.find_uncommented_char(span.with_lo(items_hi), '}').unwrap();
         let mut format = ListFormat::consistent().break_single(break_single);
-        // If a comment breaks the list, the other ones also stay with the next item. A block
-        // comment that only ends its line because the list is broken stays with the item before it.
-        if self.has_comment_before_with(close, |cmnt| {
-            cmnt.style.is_isolated()
-                || cmnt.style.is_trailing() && cmnt.kind == ast::CommentKind::Line
-                || cmnt.lines.len() > 1
-        }) {
-            format = format.break_cmnts();
-        }
         if self.config.bracket_spacing {
             format = format.with_space();
         }

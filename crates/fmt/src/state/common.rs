@@ -340,6 +340,15 @@ impl<'ast> State<'_, 'ast> {
             return true;
         }
 
+        // A label goes to the next line with its item.
+        if format.with_delimiters
+            && let Some(label) = self.find_label(span, format)
+            && self.peek_comment().is_some_and(|cmnt| cmnt.pos() == label)
+        {
+            self.space();
+            return true;
+        }
+
         // Check for comments before the first item.
         if let Some((cmnt_span, cmnt_style)) =
             self.peek_comment_before(span.lo()).map(|c| (c.span, c.style))
@@ -442,6 +451,33 @@ impl<'ast> State<'_, 'ast> {
         false
     }
 
+    /// Returns the start of the comments that label an item of a list. They start its source line
+    /// and only spaces follow them before the item, so the list breaks before them:
+    /// ```solidity
+    /// [
+    ///     /* USDC */ [HIGH, LOW],
+    ///     /* USDT */ [LOW, HIGH]
+    /// ]
+    /// ```
+    fn find_label(&self, item: Span, format: ListFormat) -> Option<BytePos> {
+        if format.breaks_with_comments() || format.is_inline() || item.is_dummy() {
+            return None;
+        }
+        let mut cmnts = self
+            .comments
+            .iter()
+            .take_while(|cmnt| cmnt.pos() < item.lo())
+            .skip_while(|cmnt| !self.same_source_line(cmnt.pos(), item.lo()))
+            .peekable();
+        let label = cmnts.peek()?.pos();
+        (self.starts_source_line(label)
+            && self.find_uncommented_char(Span::new(label, item.lo()), ',').is_none()
+            && !self.is_disabled_at(label)
+            && !self.inline_config.is_disabled(item)
+            && cmnts.all(|cmnt| cmnt.lines.len() == 1))
+        .then_some(label)
+    }
+
     pub(super) fn commasep<'a, T, P, S>(
         &mut self,
         values: &'a [T],
@@ -518,8 +554,13 @@ impl<'ast> State<'_, 'ast> {
         let mut force_last_break = false;
         for (i, value) in values.iter().enumerate() {
             let is_last = i == values.len() - 1;
+            let cmnt_config = if self.find_label(get_span(value), format).is_some() {
+                CommentConfig::skip_ws().mixed_no_break().mixed_post_glued()
+            } else {
+                CommentConfig::skip_ws().mixed_prev_space()
+            };
             if self
-                .print_comments(get_span(value).lo(), CommentConfig::skip_ws().mixed_prev_space())
+                .print_comments(get_span(value).lo(), cmnt_config)
                 .is_some_and(|cmnt| cmnt.is_mixed())
                 && format.breaks_with_comments()
             {
@@ -599,9 +640,12 @@ impl<'ast> State<'_, 'ast> {
                 self.neverbreak();
             }
 
-            // Print trailing comments.
+            // Print trailing comments. A label is printed with its item.
             let comment_config = CommentConfig::skip_ws().mixed_no_break().mixed_prev_space();
-            let with_trailing = self.print_comments(next_pos, comment_config).is_some();
+            let next_line_pos = next_span
+                .and_then(|next_span| self.find_label(next_span, format))
+                .unwrap_or(next_pos);
+            let with_trailing = self.print_comments(next_line_pos, comment_config).is_some();
 
             if is_last
                 && !self.cursor.enabled
@@ -641,12 +685,12 @@ impl<'ast> State<'_, 'ast> {
                 && !self.is_bol_or_only_ind()
                 && !next_span.is_dummy()
             {
-                if self.print_disabled_gap(value_hi, next_span.lo())
+                if self.print_disabled_gap(value_hi, next_line_pos)
                     || self.inline_config.is_disabled(next_span)
                 {
                     continue;
                 }
-                if self.is_behind_copied_line(next_span.lo()) {
+                if self.is_behind_copied_line(next_line_pos) {
                     self.hardbreak();
                 } else {
                     format.print_break(false, values.len(), &mut self.s);

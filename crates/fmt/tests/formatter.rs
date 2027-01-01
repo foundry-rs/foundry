@@ -3528,8 +3528,7 @@ two */, c} for T;
     B, // trailing b
     // third
     C as D,
-    /* mixed */
-    E
+    /* mixed */ E
     // last
 } from "x.sol";
 import {
@@ -3547,9 +3546,8 @@ using { // opening
     // last
 } for T global;
 using {
-    L.b,
-    /* one
-    two */
+    L.b, /* one
+         two */
     c
 } for T;
 "#;
@@ -4851,6 +4849,99 @@ using {
 } for T global;
 "#;
     let config = || FormatterConfig { line_length: 40, ..Default::default() };
+    assert_formatted_with(config(), source, expected);
+    assert_formatted_with(config(), expected, expected);
+}
+
+#[test]
+fn labels_stay_beside_their_list_items() {
+    let source = r#"import {
+    /* token */ Token,
+  /* vault */   Vault, // both
+    /* oracle */ Oracle } from "x.sol";
+using {
+    /* equals */ equals as ==,
+    /* add */ add as + } for T global;
+
+contract C {
+    uint256[3][3] ltvs = [
+        //             0         1         2
+        //             USDC      USDT      DAI
+        /* 0  USDC */ [LTV_ZERO, LTV_HIGH, LTV_LOW],
+        /* 1  USDT */ [LTV_HIGH, LTV_ZERO, LTV_LOW],
+        /* 2  DAI  */ [LTV_HIGH, LTV_HIGH, LTV_ZERO]
+    ];
+
+    function f() external override(
+        /* lending */ ILendingPool,
+        /* rewards */ IRewardsController
+    ) returns (uint256 amount, uint256 price) {
+        (
+            /* amount */ amount,
+            /* unused */ ,
+            /* price */ /* in wei */ price
+        ) = oracle.getAmountAndPrice();
+        assembly {
+            result := staticcall(
+                /* gas */ gas(),
+                /* to */ target, 0, 0, 0, 0)
+        }
+        return (
+            /* amount */ amount * 2,
+            /* price */ price - anotherLongVariableName);
+    }
+}
+"#;
+    let expected = r#"import {
+    /* token */ Token,
+    /* vault */ Vault, // both
+    /* oracle */ Oracle
+} from "x.sol";
+using {
+    /* equals */ equals as ==,
+    /* add */ add as +
+} for T global;
+
+contract C {
+    uint256[3][3] ltvs = [
+        //             0         1         2
+        //             USDC      USDT      DAI
+        /* 0  USDC */ [LTV_ZERO, LTV_HIGH, LTV_LOW],
+        /* 1  USDT */ [LTV_HIGH, LTV_ZERO, LTV_LOW],
+        /* 2  DAI  */ [LTV_HIGH, LTV_HIGH, LTV_ZERO]
+    ];
+
+    function f()
+        external
+        override(
+            /* lending */ ILendingPool,
+            /* rewards */ IRewardsController
+        )
+        returns (uint256 amount, uint256 price)
+    {
+        (
+            /* amount */ amount,
+            /* unused */,
+            /* price */ /* in wei */ price
+        ) = oracle.getAmountAndPrice();
+        assembly {
+            result := staticcall(
+                /* gas */ gas(),
+                /* to */ target,
+                0,
+                0,
+                0,
+                0
+            )
+        }
+        return (
+            /* amount */ amount * 2,
+            /* price */ price - anotherLongVariableName
+        );
+    }
+}
+"#;
+    let config = || FormatterConfig { line_length: 62, ..Default::default() };
     assert_formatted_with(config(), source, expected);
     assert_formatted_with(config(), expected, expected);
 }
