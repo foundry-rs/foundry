@@ -3085,7 +3085,7 @@ impl<'ast> State<'_, 'ast> {
                 // Print comments.
                 self.print_comments(
                     args.first().map(|p| p.span.lo()).unwrap_or_else(|| expr.span.lo()),
-                    CommentConfig::skip_ws(),
+                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
                 );
             }
             if is_copied || args.is_empty() {

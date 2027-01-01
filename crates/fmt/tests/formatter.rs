@@ -5585,3 +5585,31 @@ fn comments_in_paths_stay_before_the_dot() {
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
 }
+
+#[test]
+fn comments_before_returns_are_separated() {
+    let source = r#"contract C {
+    function f() external {
+        try a.b() /* c */ returns (uint256 d) {} catch {}
+        try a.b() returns ( /* c */ uint256 d) {} catch {}
+        try someContract.someFunction(firstArgument, second) /* c */ returns (uint256 d) {} catch {}
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        try a.b() /* c */ returns (uint256 d) {} catch {}
+        try a.b() /* c */ returns (uint256 d) {} catch {}
+        try someContract.someFunction(
+            firstArgument, second
+        ) /* c */ returns (
+            uint256 d
+        ) {}
+            catch {}
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 70, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}
