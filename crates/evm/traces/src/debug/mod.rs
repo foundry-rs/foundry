@@ -36,15 +36,7 @@ impl DebugTraceIdentifier {
     ///
     /// Accepts the node itself and identified name of the contract which node corresponds to.
     pub fn identify_node_steps(&self, node: &mut CallTraceNode, contract_name: &str) {
-        Self::identify_node_steps_with_sources(node, &self.contracts_sources, contract_name);
-    }
-
-    /// Identifies internal function invocations without taking ownership of source metadata.
-    pub fn identify_node_steps_with_sources(
-        node: &mut CallTraceNode,
-        sources: &ContractSources,
-        contract_name: &str,
-    ) {
+        let sources = &self.contracts_sources;
         let is_create = node.trace.kind.is_any_create();
         // The code ran if it has every jump destination that the call executed.
         let ran = |artifact: &ArtifactData| {
