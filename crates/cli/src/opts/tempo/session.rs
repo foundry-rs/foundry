@@ -303,24 +303,9 @@ mod tests {
     }
 
     #[test]
-    fn tempo_session_rejects_explicit_wallet_signers() {
-        let opts = TempoOpts { session: Some(session_id(0x55)), ..Default::default() };
-        let wallet = WalletOpts {
-            raw: foundry_wallets::RawWalletOpts {
-                private_key: Some("0xdead".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let err = opts.session_signer_for_wallet(&wallet, 4217).unwrap_err();
-        assert!(err.to_string().contains("explicit wallet signer"), "{err}");
-    }
-
-    #[test]
-    fn absent_tempo_session_does_not_reject_explicit_wallet_signers() {
+    fn only_selected_sessions_reject_explicit_signers() {
         with_clean_session_env(|| {
-            let opts = TempoOpts::default();
+            let mut opts = TempoOpts::default();
             let wallet = WalletOpts {
                 raw: foundry_wallets::RawWalletOpts {
                     private_key: Some("0xdead".to_string()),
@@ -329,28 +314,23 @@ mod tests {
                 ..Default::default()
             };
 
-            assert!(opts.session_signer_for_wallet(&wallet, 4217).unwrap().is_none());
-        });
-    }
-
-    #[test]
-    fn tempo_session_rejects_explicit_multi_wallet_signers() {
-        let opts = TempoOpts { session: Some(session_id(0x66)), ..Default::default() };
-        let wallets =
-            MultiWalletOpts { private_key: Some("0xdead".to_string()), ..Default::default() };
-
-        let err = opts.session_signer_for_multi_wallet(&wallets, None, 4217).unwrap_err();
-        assert!(err.to_string().contains("explicit wallet signer"), "{err}");
-    }
-
-    #[test]
-    fn absent_tempo_session_does_not_reject_explicit_multi_wallet_signers() {
-        with_clean_session_env(|| {
-            let opts = TempoOpts::default();
             let wallets =
                 MultiWalletOpts { private_key: Some("0xdead".to_string()), ..Default::default() };
 
+            assert!(opts.session_signer_for_wallet(&wallet, 4217).unwrap().is_none());
             assert!(opts.session_signer_for_multi_wallet(&wallets, None, 4217).unwrap().is_none());
+
+            opts.session = Some(session_id(0x55));
+            for result in [
+                opts.session_signer_for_wallet(&wallet, 4217),
+                opts.session_signer_for_multi_wallet(&wallets, None, 4217),
+                opts.session_signer_for_multi_wallet_any_chain(&wallets, None),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "--tempo.session/TEMPO_SESSION_ID cannot be combined with explicit wallet signer options"
+                );
+            }
         });
     }
 
