@@ -4248,3 +4248,29 @@ contract D {
 ";
     assert_formatted_with(config, source, expected);
 }
+
+#[test]
+fn disabled_imports_are_not_sorted() {
+    let config = FormatterConfig { sort_imports: true, ..Default::default() };
+    let source = r#"import {D} from "d.sol";
+import {C,   B} from "c.sol";
+// forgefmt: disable-next-line
+import {Z,   Y} from "z.sol";
+import {F} from "f.sol";
+import {E} from "e.sol";
+import {B,   A} from "b.sol"; // forgefmt: disable-line
+import {H} from "h.sol";
+import {G} from "g.sol";
+"#;
+    let expected = r#"import {B, C} from "c.sol";
+import {D} from "d.sol";
+// forgefmt: disable-next-line
+import {Z,   Y} from "z.sol";
+import {E} from "e.sol";
+import {F} from "f.sol";
+import {B,   A} from "b.sol"; // forgefmt: disable-line
+import {G} from "g.sol";
+import {H} from "h.sol";
+"#;
+    assert_formatted_with(config, source, expected);
+}

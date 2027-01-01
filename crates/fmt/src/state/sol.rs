@@ -35,7 +35,7 @@ impl<'ast> State<'_, 'ast> {
         let mut is_first = true;
         while let Some(item) = items.next() {
             // If imports shouldn't be sorted, or if the item is not an import, print it directly.
-            if !self.config.sort_imports || !matches!(item.kind, ast::ItemKind::Import(_)) {
+            if !self.config.sort_imports || !self.is_sortable_import(item) {
                 self.print_item(item, is_first);
                 is_first = false;
                 if let Some(next_item) = items.peek() {
@@ -47,8 +47,8 @@ impl<'ast> State<'_, 'ast> {
             // Otherwise, collect a group of consecutive imports and sort them before printing.
             let mut import_group = vec![item];
             while let Some(next_item) = items.peek() {
-                // Groups end when the next item is not an import or when there is a blank line.
-                if !matches!(next_item.kind, ast::ItemKind::Import(_))
+                // Groups end when the next item can't be sorted or when there is a blank line.
+                if !self.is_sortable_import(next_item)
                     || self.has_comment_between(item.span.hi(), next_item.span.lo())
                 {
                     break;
@@ -78,6 +78,13 @@ impl<'ast> State<'_, 'ast> {
         }
 
         self.print_remaining_comments(is_first);
+    }
+
+    /// Returns whether the item is an import that may move. The directive of a disabled one would
+    /// not move with it.
+    fn is_sortable_import(&self, item: &ast::Item<'_>) -> bool {
+        matches!(item.kind, ast::ItemKind::Import(_))
+            && !self.inline_config.is_partially_disabled(item.span)
     }
 
     /// Prints a hardbreak if the item needs an isolated line break.
