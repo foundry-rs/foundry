@@ -1215,6 +1215,7 @@ impl ConstraintContext {
             .enumerate()
             .filter_map(|(i, constraint)| (i != index).then_some(constraint));
         let mut context = Self::from_constraints(supporting.clone(), constraints.len() - 1);
+        context.record_nonzero_divisors(cx, &constraints[index]);
         context.record_non_wrapping_products(cx, supporting.clone());
         // Product bounds can then turn scaled zero checks into exact operand facts.
         for constraint in supporting {
@@ -1597,16 +1598,12 @@ impl ConstraintContext {
             return SymExpr::constant(cx, value);
         }
         if let SymExprKind::Ite(condition, then_value, else_value) = expr.kind() {
-            if let Some(value) = self.bounded_bool_value(condition).or_else(|| {
-                if self.facts.contains(condition) {
-                    return Some(true);
-                }
-                // The context asserts the canonical negation, such as `b <= ~a` for `~a < b`.
-                let negated = condition.clone().not(cx);
-                let negated = normalize_bool_node_for_solver(cx, negated);
-                self.facts.contains(&negated).then_some(false)
-            }) {
-                return if value { then_value.clone() } else { else_value.clone() };
+            if let Some(condition) = self.reduce_condition(cx, condition) {
+                return match condition.as_const() {
+                    Some(true) => then_value.clone(),
+                    Some(false) => else_value.clone(),
+                    None => SymExpr::ite(cx, condition, then_value.clone(), else_value.clone()),
+                };
             }
             if let Some(condition) = self.normalize_signed_add_comparison(cx, condition) {
                 return SymExpr::ite(cx, condition, then_value.clone(), else_value.clone());
@@ -1696,6 +1693,50 @@ impl ConstraintContext {
             }
         }
         expr
+    }
+
+    /// Returns `condition` without the parts that the context decides, or `None` if there are none.
+    /// The path holds the zero check of a choice as one part for each arm, and other conditions can
+    /// contain these parts again.
+    fn reduce_condition(&self, cx: &mut SymCx, condition: &SymBoolExpr) -> Option<SymBoolExpr> {
+        if let Some(value) = self.condition_value(cx, condition) {
+            return Some(SymBoolExpr::constant(cx, value));
+        }
+        let (inner, negated) = match condition.kind() {
+            SymBoolExprKind::Not(inner) => (inner, true),
+            _ => (condition, false),
+        };
+        let SymBoolExprKind::And(parts) = inner.kind() else { return None };
+        let mut changed = false;
+        let parts = parts
+            .iter()
+            .map(|part| match self.condition_value(cx, part) {
+                Some(value) => {
+                    changed = true;
+                    SymBoolExpr::constant(cx, value)
+                }
+                None => part.clone(),
+            })
+            .collect();
+        if !changed {
+            return None;
+        }
+        let reduced = SymBoolExpr::and(cx, parts);
+        Some(if negated { reduced.not(cx) } else { reduced })
+    }
+
+    /// Returns the value of a condition that the context bounds, asserts or denies.
+    fn condition_value(&self, cx: &mut SymCx, condition: &SymBoolExpr) -> Option<bool> {
+        if let Some(value) = self.bounded_bool_value(condition) {
+            return Some(value);
+        }
+        if self.facts.contains(condition) {
+            return Some(true);
+        }
+        // The context asserts the canonical negation, such as `b <= ~a` for `~a < b`.
+        let negated = condition.clone().not(cx);
+        let negated = normalize_bool_node_for_solver(cx, negated);
+        self.facts.contains(&negated).then_some(false)
     }
 
     fn bounded_bool_value(&self, expr: &SymBoolExpr) -> Option<bool> {
@@ -3264,38 +3305,39 @@ impl SymExpr {
             return Some(if nonzero { zero_check.not(cx) } else { zero_check });
         }
         let SymExprKind::Ite(condition, then_expr, else_expr) = self.kind() else { return None };
+        // `a != 0` and `a > 0` must have the same form, as the path can hold one of them and a
+        // later check the other.
+        if nonzero {
+            return self.normalize_zero_check_for_solver(cx, false).map(|check| check.not(cx));
+        }
         // Arms can share `ite`s, such as when each word is a choice between all earlier ones.
-        if let Some(check) = cx.solver_zero_check(self, nonzero) {
+        if let Some(check) = cx.solver_zero_check(self) {
             return check;
         }
         if cx.timed_out() {
             return None;
         }
         let branch = |cx: &mut SymCx, expr: &Self| {
-            ensure_sufficient_stack(|| expr.normalize_zero_check_for_solver(cx, nonzero))
+            ensure_sufficient_stack(|| expr.normalize_zero_check_for_solver(cx, false))
                 .unwrap_or_else(|| {
                     let expr = normalize_expr_for_solver(cx, expr.clone());
                     let zero = Self::zero(cx);
-                    let zero_check = SymBoolExpr::eq(cx, expr, zero);
-                    if nonzero { zero_check.not(cx) } else { zero_check }
+                    SymBoolExpr::eq(cx, expr, zero)
                 })
         };
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
-        // Unless the check decides an arm, its parts only hide from the rules that the path knows
-        // the choice to be nonzero.
-        let decides_arm = then_check.as_const().is_some() || else_check.as_const().is_some();
-        if !decides_arm || then_check.contains_udiv() || else_check.contains_udiv() {
-            cx.record_solver_zero_check(self.clone(), nonzero, None);
+        if then_check.contains_udiv() || else_check.contains_udiv() {
+            cx.record_solver_zero_check(self.clone(), None);
             return None;
         }
-        // `ite(c, a, b) == 0 => (c && a == 0) || (!c && b == 0)`, and likewise for `!= 0`.
+        // `ite(c, a, b) == 0 => (c && a == 0) || (!c && b == 0)`.
         let condition = normalize_bool_for_solver(cx, condition.clone());
         let then_condition = SymBoolExpr::and(cx, vec![condition.clone(), then_check]);
         let not_condition = condition.not(cx);
         let else_condition = SymBoolExpr::and(cx, vec![not_condition, else_check]);
         let check = SymBoolExpr::or(cx, vec![then_condition, else_condition]);
-        cx.record_solver_zero_check(self.clone(), nonzero, Some(check.clone()));
+        cx.record_solver_zero_check(self.clone(), Some(check.clone()));
         Some(check)
     }
 }
@@ -3328,6 +3370,49 @@ impl ConstraintContext {
             }
         }
         false
+    }
+
+    /// Records which choices and differences in the divisors of `constraint` the context asserts to
+    /// be nonzero. The zero check of a choice, such as the larger of two prices, has one part for
+    /// each arm, and that of `a ^ b` is `a == b`, so neither bounds the word itself. A choice with
+    /// a zero arm, such as EVM's `div(n, d)`, is left out: a nonzero one decides its condition.
+    fn record_nonzero_divisors(&mut self, cx: &mut SymCx, constraint: &SymBoolExpr) {
+        if !constraint.contains_hard_arith() {
+            return;
+        }
+        let mut divisors = Vec::new();
+        let _ = constraint.visit_exprs::<()>(&mut |word| {
+            if let SymExprKind::BinOp(
+                SymBinOp::UDiv | SymBinOp::URem | SymBinOp::SDiv | SymBinOp::SRem,
+                _,
+                divisor,
+            )
+            | SymExprKind::TernOp(_, _, _, divisor) = word.kind()
+            {
+                divisors.push(divisor.clone());
+            }
+            ControlFlow::Continue(())
+        });
+        // Divisors can contain each other, as in the steps of a square root.
+        let _ = visit_unique::<()>(&divisors, std::iter::empty(), |word| {
+            let has_other_zero_check = match word.kind() {
+                SymExprKind::Ite(_, then_value, else_value) => [then_value, else_value]
+                    .into_iter()
+                    .all(|value| value.as_const() != Some(U256::ZERO)),
+                SymExprKind::BinOp(op, _, _) => matches!(op, SymBinOp::Xor | SymBinOp::Sub),
+                _ => false,
+            };
+            if has_other_zero_check {
+                let zero_check = SymBoolExpr::eq_word_const(cx, word, U256::ZERO);
+                let zero_check = normalize_bool_for_solver(cx, zero_check);
+                if let Some(zero_check) = self.reduce_condition(cx, &zero_check)
+                    && zero_check.as_const() == Some(false)
+                {
+                    self.record_lower_bound(word.clone(), U256::ONE);
+                }
+            }
+            ControlFlow::Continue(())
+        });
     }
 
     /// Records operand facts from independently justified, non-wrapping scaled zero checks.
@@ -3374,13 +3459,14 @@ impl ConstraintContext {
         {
             return true;
         }
-        // For a positive constant d, n / d == 0 iff n < d. Normalization
-        // exposes this comparison before the Solidity multiplication guard.
+        // For a nonzero d, n / d == 0 iff n < d. Normalization exposes this comparison before the
+        // Solidity multiplication guard.
         if let Some((numerator, denominator)) = operand.udiv_operands()
-            && denominator.as_const().is_some_and(|d| !d.is_zero())
             && let SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) = condition.kind()
+            && left == numerator
+            && right == denominator
         {
-            return left == numerator && right == denominator;
+            return self.interval(denominator).is_some_and(|range| !range.min.is_zero());
         }
         // For a symbolic d, normalization rewrites the zero check of EVM's `div(n, d)` to
         // `d == 0 || n < d`, possibly with repeated terms.
