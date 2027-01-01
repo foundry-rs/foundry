@@ -37,6 +37,7 @@ use evm2::{
         Gas, GasTracker, Host, InstrStop, Interpreter, MessageExt, MessageKind, MessageResultExt,
         derive_create_destination, op,
     },
+    utils::WordExt,
 };
 use foundry_common::{
     FoundryTransactionBuilder, SELECTOR_LEN, TransactionMaybeSigned,
@@ -3755,8 +3756,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 let Some(last) = account_accesses.last_mut() else { return };
 
                 // get previous balance, nonce and initialized status of the target account
-                let target = try_or_return!(interp.stack().peek(0));
-                let target = Address::from_word(B256::from(target));
+                let target = try_or_return!(interp.stack().peek(0)).to_address();
                 let state = interp.host().state_mut();
                 let (initialized, old_balance, old_nonce) = account_state(state, target, true);
 
@@ -3821,8 +3821,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     op::BALANCE => crate::Vm::AccountAccessKind::Balance,
                     _ => unreachable!(),
                 };
-                let address =
-                    Address::from_word(B256::from(try_or_return!(interp.stack().peek(0))));
+                let address = try_or_return!(interp.stack().peek(0)).to_address();
                 let (initialized, balance, nonce) = interp
                     .host()
                     .state_mut()
@@ -3938,9 +3937,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
         // Allow the call to stopExpectSafeMemory itself. CALL has not expanded input memory yet.
         if opcode == op::CALL {
-            let to = Address::from_word(
-                try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>().into(),
-            );
+            let to = try_or_return!(interpreter.stack().peek(1)).to_address();
             if to == CHEATCODE_ADDRESS {
                 let args_offset =
                     try_or_return!(interpreter.stack().peek(3)).saturating_to::<usize>();
