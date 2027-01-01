@@ -2439,7 +2439,10 @@ impl<'ast> State<'_, 'ast> {
                     self.find_uncommented_char(body.span.between(cond.span), 'w').unwrap();
                 let close = self.find_uncommented_char(span.with_lo(cond.span.hi()), ')').unwrap();
                 self.print_word_at(span.lo(), "do");
-                if !self.print_disabled_gap(self.cursor.pos, body.span.lo()) {
+                let gap_hi = self
+                    .peek_comment_before(body.span.lo())
+                    .map_or(body.span.lo(), |cmnt| cmnt.pos());
+                if !self.print_disabled_gap(self.cursor.pos, gap_hi) {
                     self.nbsp();
                 }
                 let tail_lo = self.skip_trailing_spaces(body.span.hi());
@@ -2475,7 +2478,7 @@ impl<'ast> State<'_, 'ast> {
                 if self.print_disabled_gap(self.cursor.pos, brace_pos) {
                     // The space before the brace has been copied.
                 } else if self.peek_comment_before(brace_pos).is_some_and(|cmnt| {
-                    self.inline_config.is_disabled(cmnt.span)
+                    self.inline_config.is_partially_disabled(cmnt.span)
                         || self.inline_config.is_disabled(brace)
                 }) {
                     // The brace's line is copied from the brace, so its comments go before it.
@@ -2865,13 +2868,14 @@ impl<'ast> State<'_, 'ast> {
                 // The comment behind a disabled body is copied with it.
                 if self
                     .peek_comment()
-                    .is_none_or(|cmnt| !self.continues_disabled_region(cmnt.span.hi()))
+                    .is_none_or(|cmnt| !self.continues_disabled_region(cmnt.pos() + BytePos(1)))
                 {
                     self.hardbreak_if_not_bol();
                 }
                 if self
                     .print_comments(cmnts_hi, CommentConfig::skip_ws().mixed_no_break())
                     .is_some_and(|cmnt| cmnt.is_mixed())
+                    && self.cursor.enabled
                 {
                     self.hardbreak();
                 };
@@ -3062,10 +3066,11 @@ impl<'ast> State<'_, 'ast> {
                 let ind = if current_block_multiline { 0 } else { self.ind };
                 let mut config =
                     CommentConfig::skip_ws().offset(ind).mixed_no_break().mixed_post_nbsp();
-                if self.peek_comment_before(catch_span.lo()).is_none()
-                    && self.print_disabled_gap(prev_hi, catch_span.lo())
-                {
-                    // The clause stays on the disabled line.
+                let gap_hi = self
+                    .peek_comment_before(catch_span.lo())
+                    .map_or(catch_span.lo(), |cmnt| cmnt.pos());
+                if self.print_disabled_gap(prev_hi, gap_hi) {
+                    // The clause, or the comment before it, stays on the disabled line.
                 } else if self.peek_comment_before(catch_span.lo()).is_none()
                     && self.is_behind_copied_line(catch_span.lo())
                 {

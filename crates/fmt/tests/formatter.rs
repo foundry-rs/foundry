@@ -4710,3 +4710,54 @@ fn enabled_lines_of_copied_code_lose_trailing_spaces() {
         .collect::<String>();
     assert_formatted(&source, expected);
 }
+
+#[test]
+fn partly_disabled_comments_stay_beside_keywords() {
+    let source = r"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        if (a  ) return;/* a
+ a */else   g(  ); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        do   /* b
+ b */ { g(  ); } while (a);
+        // forgefmt: disable-next-line
+        unchecked   /* c
+ c */ { g(  ); }
+        // forgefmt: disable-next-line
+        unchecked {/* d
+ d */g(  ); } // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        try c.f(  ) {   g(  ); }/* e
+ e */catch { g(  ); } // forgefmt: disable-line
+    }
+}
+";
+    let expected = r"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        if (a  ) return;/* a
+ a */else   g(  ); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        do   /* b
+ b */
+        {
+            g();
+        } while (a);
+        // forgefmt: disable-next-line
+        unchecked   /* c
+ c */
+        {
+            g();
+        }
+        // forgefmt: disable-next-line
+        unchecked {/* d
+ d */g(  ); } // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        try c.f(  ) {   g(  ); }/* e
+ e */catch { g(  ); } // forgefmt: disable-line
+    }
+}
+";
+    assert_formatted(source, expected);
+}

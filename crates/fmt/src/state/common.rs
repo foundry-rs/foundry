@@ -832,7 +832,10 @@ impl<'ast> State<'_, 'ast> {
                                 .is_some_and(|c| c.style.is_mixed());
                     // The rest of a disabled line stays beside the brace.
                     let is_line_disabled = self.peek_comment().is_some_and(|cmnt| {
-                        cmnt.style.is_trailing() && self.inline_config.is_disabled(cmnt.span)
+                        !self.starts_source_line(cmnt.pos())
+                            && self
+                                .inline_config
+                                .is_disabled(cmnt.span.with_hi(cmnt.pos() + BytePos(1)))
                     });
                     // A doc comment printed as `///` starts its own line, so that it is not
                     // glued to the brace.
