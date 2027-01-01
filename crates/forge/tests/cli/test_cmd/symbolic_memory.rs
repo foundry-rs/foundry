@@ -1294,6 +1294,21 @@ contract SymbolicSharedOperands {
         }
     }
 
+    // Solady's branch-free `LibBit.or`.
+    function or(bool x, bool y) internal pure returns (bool z) {
+        assembly {
+            z := or(iszero(iszero(x)), iszero(iszero(y)))
+        }
+    }
+
+    function checkFlags(uint256[40] calldata values, uint256 cap) external pure {
+        bool exceeded;
+        for (uint256 i; i < 40; ++i) {
+            exceeded = or(exceeded, values[i] > cap);
+        }
+        if (!exceeded) assert(values[39] <= cap);
+    }
+
     function checkMappingKey(uint256 x, uint256 y, uint256 z) external {
         uint256 key = x;
         for (uint256 i; i < 40; ++i) {
@@ -1340,14 +1355,15 @@ contract SymbolicSharedOperands {
     assert_symbolic(cmd.args(symbolic_contract("SymbolicSharedOperands"))).success().stdout_eq(
         str![[r#"
 ...
-Ran 6 tests for test/SymbolicSharedOperands.t.sol:SymbolicSharedOperands
+Ran 7 tests for test/SymbolicSharedOperands.t.sol:SymbolicSharedOperands
+[PASS] checkFlags(uint256[40],uint256) ([METRICS])
 [PASS] checkMappingKey(uint256,uint256,uint256) ([METRICS])
 [PASS] checkMaskedOr(uint256,uint256) ([METRICS])
 [PASS] checkMax(uint256,uint256) ([METRICS])
 [PASS] checkShiftedOr(uint256,uint256) ([METRICS])
 [PASS] checkSlices(uint256) ([METRICS])
 [PASS] checkZeroOr(uint256,uint256) ([METRICS])
-Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]],
     );
@@ -1537,6 +1553,214 @@ contract SymbolicMemoryRead {
 [PASS] checkStructs(uint256,uint256) ([..])
 [PASS] checkSymbolicWrites(uint8[4]) ([..] smt: 0, [..])
 [PASS] checkUnaligned(uint256,uint256) ([..])
+...
+"#]]);
+}
+
+// Each copy from a symbolic offset selects among bytes that the copy before it selected, so the
+// selections share their arms. Checking which of them an outer selection decides must visit each
+// once; walking them as a tree took hours, outside the solver, where no timeout applies.
+#[forgetest_init]
+fn symbolic_nested_copies_stay_linear(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNestedCopies.t.sol",
+        r#"
+contract SymbolicNestedCopies {
+    // Copies a word `count` times, each time from up to 7 bytes behind the previous copy.
+    function firstByte(uint8[12] memory offsets, uint256 count) internal pure returns (uint256 value) {
+        for (uint256 i; i < count; ++i) {
+            require(offsets[i] < 8);
+        }
+        assembly {
+            let from := mload(0x40)
+            mstore(0x40, add(from, 0x400))
+            mstore(from, 0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f)
+            mstore(add(from, 32), 0x202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f)
+            for { let i := 0 } lt(i, count) { i := add(i, 1) } {
+                let to := add(from, 64)
+                mcopy(to, add(from, mload(add(offsets, mul(32, i)))), 32)
+                from := to
+            }
+            value := byte(0, mload(from))
+        }
+    }
+
+    function checkFirstByte(uint8[12] memory offsets) public pure {
+        assert(firstByte(offsets, 12) < 64);
+    }
+
+    function checkFirstByteIsNotNine(uint8[12] memory offsets) public pure {
+        assert(firstByte(offsets, 3) != 9);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicNestedCopies")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicNestedCopies.t.sol:SymbolicNestedCopies
+[PASS] checkFirstByte(uint8[12]) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFirstByteIsNotNine(uint8[12]) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// An element of a memory array is one word. Put together from 32 selected bytes, symbolic elements
+// are too large for the integer encoding, without which the solver does not decide an index such as
+// `i % 3`.
+#[forgetest_init]
+fn symbolic_memory_array_elements_are_selected_as_words(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMemoryArray.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract SymbolicMemoryArray is Test {
+    function checkActor(uint256 i) public pure {
+        address[3] memory actors = [address(0x1001), address(0x1002), address(0x1003)];
+        assert(actors[i % 3] != address(0));
+    }
+
+    function checkBoundIndex(uint256 i) public pure {
+        address[3] memory actors = [address(0x1001), address(0x1002), address(0x1003)];
+        assert(actors[bound(i, 0, 2)] != address(0));
+    }
+
+    function checkSymbolicElements(uint256 i, address x, address y, address z) public pure {
+        address[] memory actors = new address[](3);
+        (actors[0], actors[1], actors[2]) = (x, y, z);
+        address actor = actors[i % actors.length];
+        assert(actor == x || actor == y || actor == z);
+    }
+
+    // `i % 3 == 1`.
+    function checkSecondActorIsUnused(uint256 i) public pure {
+        address[3] memory actors = [address(0x1001), address(0x1002), address(0x1003)];
+        assert(actors[i % 3] != address(0x1002));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMemoryArray")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicMemoryArray.t.sol:SymbolicMemoryArray
+[PASS] checkActor(uint256) ([METRICS])
+[PASS] checkBoundIndex(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSecondActorIsUnused(uint256) ([METRICS])
+[PASS] checkSymbolicElements(uint256,address,address,address) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The path conditions bound a size or an offset without queries, also where the bound is that of a
+// difference, or is only one of several checks that assembly joins with `or`. The query limits are
+// far below the 13 queries that the search for one bound takes.
+#[forgetest_init]
+fn symbolic_bounds_sizes_from_path_conditions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPathBounds.t.sol",
+        r#"
+contract SymbolicPathBounds {
+    /// forge-config: default.symbolic.max_solver_queries = 2
+    function checkDifference(uint256 y) public pure {
+        if (y > 3) return;
+        assembly { mstore(sub(0x4c8, y), 0) }
+        assert(new bytes(1).length == 1);
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 2
+    function checkOrderedDifference(uint256 a, uint256 b) public pure {
+        if (a > b || b > 63) return;
+        assembly { mstore(add(0x4c0, sub(b, a)), 0) }
+        assert(new bytes(1).length == 1);
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 5
+    function checkJoinedUpperBound(uint256 a, uint256 b, uint256 size) public pure {
+        assembly {
+            if iszero(or(xor(a, b), gt(size, 20))) { pop(keccak256(0, size)) }
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 5
+    function checkJoinedDifference(uint256 a, uint256 b, uint256 word) public pure {
+        assembly {
+            let size := shr(240, word)
+            if iszero(or(xor(a, b), or(iszero(size), gt(size, 20)))) {
+                pop(keccak256(0, sub(size, 1)))
+            }
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 5
+    function checkSumBound(uint256 word) public pure {
+        assembly {
+            let size := shr(240, word)
+            if iszero(gt(add(size, 0x42), 67)) { pop(keccak256(0, size)) }
+        }
+    }
+
+    /// forge-config: default.symbolic.default_bytes_lengths = [2]
+    /// forge-config: default.symbolic.max_solver_queries = 8
+    function checkSlice(bytes calldata data, uint256 from, uint256 to, uint256 value) public view {
+        if (from > to || to > data.length) return;
+        (bool ok, bytes memory part) = address(4).staticcall(data[from:to]);
+        uint256[] memory next = new uint256[](2);
+        next[0] = value;
+        next[1] = part.length;
+        assert(ok && next[0] == value && next[1] == to - from);
+    }
+
+    /// forge-config: default.symbolic.default_bytes_lengths = [2]
+    function checkSliceIsShort(bytes calldata data, uint256 from, uint256 to) public view {
+        if (from > to || to > data.length) return;
+        (, bytes memory part) = address(4).staticcall(data[from:to]);
+        assert(part.length != 2);
+    }
+
+    // `size - 2` wraps where the size is one.
+    function checkWrappedDifference(uint256 a, uint256 b, uint256 word) public pure {
+        assembly {
+            let size := shr(240, word)
+            if iszero(or(xor(a, b), or(iszero(size), gt(size, 20)))) {
+                pop(keccak256(0, sub(size, 2)))
+            }
+        }
+        assert(a != b || word >> 240 != 1);
+    }
+
+    // The sum wraps, so it does not bound the size.
+    function checkWrappedSum(uint256 size) public pure {
+        assembly {
+            if iszero(gt(add(size, 0x42), 67)) { pop(keccak256(0, size)) }
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPathBounds")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicPathBounds.t.sol:SymbolicPathBounds
+[PASS] checkDifference(uint256) ([METRICS])
+[PASS] checkJoinedDifference(uint256,uint256,uint256) ([METRICS])
+[PASS] checkJoinedUpperBound(uint256,uint256,uint256) ([METRICS])
+[PASS] checkOrderedDifference(uint256,uint256) ([METRICS])
+[PASS] checkSlice(bytes,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSliceIsShort(bytes,uint256,uint256) ([METRICS])
+[PASS] checkSumBound(uint256) ([METRICS])
+[FAIL: EvmError: InvalidOperandOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrappedDifference(uint256,uint256,uint256) ([METRICS])
+[FAIL: EvmError: InvalidOperandOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrappedSum(uint256) ([METRICS])
+Suite result: FAILED. 6 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -1889,6 +2113,44 @@ Ran 4 tests for test/SymbolicPastEndCodeCopy.t.sol:SymbolicPastEndCodeCopy
 [FAIL: EvmError: MemoryLimitOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPastEndCodeCopyEnforcesMemoryLimit(uint256) ([METRICS])
 [PASS] checkSolverProvedPastEndCodeCopy(uint16,uint16,uint256) ([METRICS])
 Suite result: FAILED. 2 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The offset of the outer read is a byte of `table`, which can only be zero or one once the first
+// entry is ruled out. Each path fixes that offset and goes on.
+#[forgetest_init]
+fn symbolic_memory_reads_at_loaded_offset(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLoadedOffset.t.sol",
+        r#"
+contract SymbolicLoadedOffset {
+    function lookup(uint256 index) internal pure returns (uint256 value) {
+        bytes memory table = hex"03010100";
+        bytes memory values = hex"0a0b0c0d";
+        assembly {
+            let offset := byte(0, mload(add(add(table, 0x20), index)))
+            value := byte(0, mload(add(add(values, 0x20), offset)))
+        }
+    }
+
+    function checkNeverReadsUnlisted(uint256 index) public pure {
+        if (index < 4) assert(lookup(index) != 0x0c);
+    }
+
+    function checkReadsListed(uint256 index) public pure {
+        if (index < 4) assert(lookup(index) != 0x0b);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoadedOffset")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[PASS] checkNeverReadsUnlisted(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReadsListed(uint256) ([METRICS])
 ...
 "#]]);
 }

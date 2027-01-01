@@ -1993,8 +1993,20 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         db: BlockchainDb<B>,
         pin_block: Option<BlockId>,
     ) -> (Self, BackendHandler<N, B>) {
+        Self::new_inner(provider, db, pin_block, None)
+    }
+
+    fn new_inner<P: Provider<N> + 'static>(
+        provider: P,
+        db: BlockchainDb<B>,
+        pin_block: Option<BlockId>,
+        anchor: Option<ForkBlock>,
+    ) -> (Self, BackendHandler<N, B>) {
         let (backend, backend_rx) = unbounded();
         let cache = Arc::new(FlushJsonBlockCacheDB(Arc::clone(db.cache())));
+        if let Some(anchor) = anchor {
+            db.block_hashes().write().insert(U256::from(anchor.number), anchor.hash);
+        }
         let access_list_gate = Arc::new(AccessListGate::default());
         let pending_writes = Arc::new(AtomicUsize::new(0));
         let handler = BackendHandler::new(
@@ -2002,13 +2014,13 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             db,
             backend_rx,
             pin_block,
-            None,
+            anchor,
             Arc::clone(&access_list_gate),
             Arc::clone(&pending_writes),
         );
         let blocking_mode = Default::default();
         let shared =
-            Self { backend, cache, blocking_mode, anchor: None, access_list_gate, pending_writes };
+            Self { backend, cache, blocking_mode, anchor, access_list_gate, pending_writes };
         (shared, handler)
     }
 
@@ -2049,29 +2061,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         eyre::ensure!(meta.source_id.is_some(), "exact fork database has no RPC source identity");
         drop(meta);
 
-        let (backend, backend_rx) = unbounded();
-        let cache = Arc::new(FlushJsonBlockCacheDB(Arc::clone(db.cache())));
-        db.block_hashes().write().insert(U256::from(anchor.number), anchor.hash);
-        let access_list_gate = Arc::new(AccessListGate::default());
-        let pending_writes = Arc::new(AtomicUsize::new(0));
-        let handler = BackendHandler::new(
-            provider.erased(),
-            db,
-            backend_rx,
-            Some(block_id),
-            Some(anchor),
-            Arc::clone(&access_list_gate),
-            Arc::clone(&pending_writes),
-        );
-        let shared = Self {
-            backend,
-            cache,
-            blocking_mode: Default::default(),
-            anchor: Some(anchor),
-            access_list_gate,
-            pending_writes,
-        };
-        Ok((shared, handler))
+        Ok(Self::new_inner(provider, db, Some(block_id), Some(anchor)))
     }
 
     /// Returns a new `SharedBackend` and the `BackendHandler` with a specific blocking mode
@@ -2126,24 +2116,25 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
     }
 
-    /// Returns the full block for the given block identifier
-    pub fn get_full_block(&self, block: impl Into<BlockId>) -> DatabaseResult<N::BlockResponse> {
+    fn request<T>(
+        &self,
+        build: impl FnOnce(OneshotSender<DatabaseResult<T>>) -> BackendRequest<N>,
+    ) -> DatabaseResult<T> {
         self.blocking_mode.run(|| {
             let (sender, rx) = oneshot_channel();
-            let req = BackendRequest::FullBlock(block.into(), sender);
-            self.backend.unbounded_send(req)?;
+            self.backend.unbounded_send(build(sender))?;
             rx.recv()?
         })
     }
 
+    /// Returns the full block for the given block identifier.
+    pub fn get_full_block(&self, block: impl Into<BlockId>) -> DatabaseResult<N::BlockResponse> {
+        self.request(|sender| BackendRequest::FullBlock(block.into(), sender))
+    }
+
     /// Returns the transaction for the hash
     pub fn get_transaction(&self, tx: B256) -> DatabaseResult<N::TransactionResponse> {
-        self.blocking_mode.run(|| {
-            let (sender, rx) = oneshot_channel();
-            let req = BackendRequest::Transaction(tx, sender);
-            self.backend.unbounded_send(req)?;
-            rx.recv()?
-        })
+        self.request(|sender| BackendRequest::Transaction(tx, sender))
     }
 
     /// Fetches an account like [`Self::account`], but keeps it out of the cache file
@@ -2215,12 +2206,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         if let Some(info) = self.cached(|db| db.accounts.read().get(&address).cloned()) {
             return Ok(Some(info));
         }
-        self.blocking_mode.run(|| {
-            let (sender, rx) = oneshot_channel();
-            let req = BackendRequest::Basic(address, sender, prefetch);
-            self.backend.unbounded_send(req)?;
-            rx.recv()?.map(Some)
-        })
+        self.request(|sender| BackendRequest::Basic(address, sender, prefetch)).map(Some)
     }
 
     fn do_get_storage(
@@ -2234,12 +2220,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         }) {
             return Ok(value);
         }
-        self.blocking_mode.run(|| {
-            let (sender, rx) = oneshot_channel();
-            let req = BackendRequest::Storage(address, index, sender, prefetch);
-            self.backend.unbounded_send(req)?;
-            rx.recv()?
-        })
+        self.request(|sender| BackendRequest::Storage(address, index, sender, prefetch))
     }
 
     fn do_get_block_hash(&self, number: u64) -> DatabaseResult<B256> {
@@ -2247,12 +2228,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             // The fork has no such block. Once the handler is gone, all reads have to fail.
             return Ok(B256::ZERO);
         }
-        self.blocking_mode.run(|| {
-            let (sender, rx) = oneshot_channel();
-            let req = BackendRequest::BlockHash(number, sender);
-            self.backend.unbounded_send(req)?;
-            rx.recv()?
-        })
+        self.request(|sender| BackendRequest::BlockHash(number, sender))
     }
 
     /// Returns a value the handler already cached without a round trip to it, as the handler
@@ -2325,12 +2301,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
     /// for as long as the backend runs, so equal calls return equal outputs, and are not written
     /// to the cache file. Errors are not kept.
     pub fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
-        self.blocking_mode.run(|| {
-            let (sender, rx) = oneshot_channel();
-            let req = BackendRequest::RemoteCall(to, input, sender);
-            self.backend.unbounded_send(req)?;
-            rx.recv()?
-        })
+        self.request(|sender| BackendRequest::RemoteCall(to, input, sender))
     }
 
     /// Flushes the DB to disk if caching is enabled

@@ -12,10 +12,7 @@ pub(crate) fn hard_arith_fallback_first_vars(
         return None;
     }
 
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_eval_vars(&mut vars);
-    }
+    let vars = collect_constraint_eval_vars(constraints);
     hard_arith_search_vars(cx, &vars, constraints).map(|vars| vars.len())
 }
 
@@ -27,10 +24,7 @@ pub(crate) fn hard_arith_fallback_model(
         return None;
     }
 
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_eval_vars(&mut vars);
-    }
+    let vars = collect_constraint_eval_vars(constraints);
     let constants = sorted_constants(constraints);
     let selected = hard_arith_search_vars(cx, &vars, constraints)?;
     let constraint_costs = constraint_search_costs(constraints);
@@ -1093,8 +1087,13 @@ pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<Symb
         return None;
     }
     let constants = sorted_constants(constraints);
-    let vars = vars.into_iter().collect::<Vec<_>>();
     let constraint_costs = constraint_search_costs(constraints);
+    // A constraint with a hash is only checked once all variables have a value. The inputs of
+    // hashes come last and change fastest, so that the search tries many of them.
+    let (mut vars, hash_inputs) = vars.into_iter().partition::<Vec<_>, _>(|var| {
+        constraint_costs.iter().any(|cost| !cost.has_keccak && cost.eval_vars.contains(var))
+    });
+    vars.extend(hash_inputs);
     search_model(
         constraints,
         &constraint_costs,

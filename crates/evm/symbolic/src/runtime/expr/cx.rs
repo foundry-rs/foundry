@@ -123,6 +123,9 @@ pub(crate) struct SymCxMetaSnapshot {
     concrete_keccak_preimages: BTreeMap<U256, KeccakPreimage>,
     concrete_keccak_addresses: HashMap<U256, U256>,
     derived_addresses: HashMap<U256, U256>,
+    slot_addresses: HashMap<U256, U256>,
+    unequal_addresses: HashMap<U256, HashSet<SymExpr>>,
+    used_hashed_addresses: HashMap<SymExpr, HashSet<U256>>,
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     namespace_slots: HashSet<U256>,
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
@@ -140,21 +143,40 @@ pub(crate) struct SymCx {
     pub(crate) used_default_length: bool,
     /// Ordered so that the closest hash below a constant is a range lookup.
     concrete_keccak_preimages: BTreeMap<U256, KeccakPreimage>,
-    /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
+    /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to,
+    /// without those of slots that the run only looked for.
     concrete_keccak_addresses: HashMap<U256, U256>,
     /// Concrete hashes of the addresses the engine derived, such as those of CREATEs, by those
     /// addresses. The test did not hash them itself, so a collision check takes them for addresses
     /// of unknown origin.
     derived_addresses: HashMap<U256, U256>,
+    /// The hashes of slots that the run only looked for, by their low 160 bits. No account is
+    /// assumed to be at these.
+    slot_addresses: HashMap<U256, U256>,
+    /// Constant addresses that the current pass took for others than those of the contracts it
+    /// created at symbolic ones, as it did not know their hashes, with those of these contracts.
+    unequal_addresses: HashMap<U256, HashSet<SymExpr>>,
+    /// The addresses of such contracts, each with a constant one at which the current pass found
+    /// out too late that the contract may be.
+    missed_created_addresses: HashSet<(SymExpr, U256)>,
+    /// The constant addresses that earlier passes missed, which the current one knows from its
+    /// start, with the contract that may be there. `None` stands for each contract.
+    created_addresses: HashMap<U256, Option<SymExpr>>,
+    /// The hashed addresses that completed paths of the current pass used on a fork, with the ones
+    /// behind known hashes that these paths compared them with.
+    used_hashed_addresses: HashMap<SymExpr, HashSet<U256>>,
     /// Inputs of the SHA256 precompile calls the run made with concrete input, by their output.
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
     pub(in crate::runtime::expr) word_eq_depth: usize,
-    /// How many more words of preimages the byte comparison in progress may compare as words.
-    pub(in crate::runtime::expr) word_eq_budget: usize,
+    /// The conditions of the word comparisons that the byte comparison in progress already made.
+    pub(in crate::runtime::expr) word_eqs: HashMap<(SymExpr, SymExpr), SymBoolExpr>,
     /// Slots of ERC-7201 namespace members. Their roots derive from a hash, so no folded mapping
     /// entry lands on one.
     namespace_slots: HashSet<U256>,
+    /// Whether a constant slot that no recorded hash explains may still be a mapping entry,
+    /// because the candidate keys of the folded entries are not known.
+    pub(crate) unknown_slots_may_alias: bool,
     /// Storage-read `(address, key)` recorded for each initial symbolic storage symbol.
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
     /// Initial storage symbols of slots the backend has not loaded where, without a fork, it holds
@@ -165,6 +187,10 @@ pub(crate) struct SymCx {
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
     solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    /// Solver normalization results of conditions, keyed by the input condition.
+    ///
+    /// Bounded like `solver_normalized_words`.
+    solver_normalized_bools: HashMap<SymBoolExpr, SymBoolExpr>,
     /// Zero checks of `ite` words that the solver normalization distributed over the arms, or
     /// `None` where it cannot. The flag is set for `!= 0`.
     ///
@@ -181,7 +207,7 @@ pub(crate) struct SymCx {
     /// condition encountered by `PathState::constrained_word`.
     pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
     /// Scoped recorder used during call, create, and cheatcode dispatch to capture all undecided
-    /// existing non-created symbolic address aliases for a new address word.
+    /// existing symbolic address aliases for a new address word.
     pending_address_alias_split: Option<Option<(SymExpr, Vec<SymExpr>)>>,
     /// Keys of `symbolic.dynamic_lengths` that set the length of an input.
     used_length_keys: HashSet<String>,
@@ -198,6 +224,15 @@ enum KeccakPreimage {
     /// One word per byte.
     Words(Arc<[SymExpr]>),
     Bytes(Arc<[u8]>),
+}
+
+impl KeccakPreimage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Words(words) => words.len(),
+            Self::Bytes(bytes) => bytes.len(),
+        }
+    }
 }
 
 pub(crate) struct SavedConcreteSplitRecorder {
@@ -267,14 +302,21 @@ impl SymCx {
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
             derived_addresses: HashMap::default(),
+            slot_addresses: HashMap::default(),
+            unequal_addresses: HashMap::default(),
+            missed_created_addresses: HashSet::default(),
+            created_addresses: HashMap::default(),
+            used_hashed_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
-            word_eq_budget: 0,
+            word_eqs: HashMap::default(),
             namespace_slots: HashSet::default(),
+            unknown_slots_may_alias: false,
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
+            solver_normalized_bools: HashMap::default(),
             solver_zero_checks: HashMap::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
@@ -325,14 +367,21 @@ impl SymCx {
             concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
             concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
             derived_addresses: self.derived_addresses.clone(),
+            slot_addresses: self.slot_addresses.clone(),
+            unequal_addresses: self.unequal_addresses.clone(),
+            missed_created_addresses: HashSet::default(),
+            created_addresses: self.created_addresses.clone(),
+            used_hashed_addresses: HashMap::default(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             word_eq_depth: 0,
-            word_eq_budget: 0,
+            word_eqs: HashMap::default(),
             namespace_slots: self.namespace_slots.clone(),
+            unknown_slots_may_alias: self.unknown_slots_may_alias,
             storage_read_keys: self.storage_read_keys.clone(),
             unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
             cache: self.cache.clone(),
             solver_normalized_words: HashMap::default(),
+            solver_normalized_bools: HashMap::default(),
             solver_zero_checks: HashMap::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
@@ -352,6 +401,9 @@ impl SymCx {
             concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
             concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
             derived_addresses: self.derived_addresses.clone(),
+            slot_addresses: self.slot_addresses.clone(),
+            unequal_addresses: self.unequal_addresses.clone(),
+            used_hashed_addresses: self.used_hashed_addresses.clone(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             namespace_slots: self.namespace_slots.clone(),
             storage_read_keys: self.storage_read_keys.clone(),
@@ -373,6 +425,22 @@ impl SymCx {
         }
         for (&addr, &hash) in &snapshot.derived_addresses {
             self.derived_addresses.insert(addr, hash);
+        }
+        for (&addr, &hash) in &snapshot.slot_addresses {
+            self.slot_addresses.entry(addr).or_insert(hash);
+        }
+        for (&addr, created) in &snapshot.unequal_addresses {
+            self.unequal_addresses.entry(addr).or_default().extend(created.iter().cloned());
+        }
+        let assumed = self.unequal_addresses.keys().copied().collect::<Vec<_>>();
+        for addr in assumed {
+            self.check_unequal_address(addr);
+        }
+        for (word, known) in &snapshot.used_hashed_addresses {
+            self.used_hashed_addresses
+                .entry(word.clone())
+                .and_modify(|own| own.retain(|address| known.contains(address)))
+                .or_insert_with(|| known.clone());
         }
         for (&hash, preimage) in &snapshot.concrete_sha256_preimages {
             self.concrete_sha256_preimages.entry(hash).or_insert_with(|| Arc::clone(preimage));
@@ -461,27 +529,196 @@ impl SymCx {
 
     /// Like [`Self::record_concrete_keccak_preimage`] for an input without symbolic bytes, whose
     /// words are only built once a comparison reads them.
-    pub(in crate::runtime) fn record_concrete_keccak_preimage_bytes(
-        &mut self,
-        hash: U256,
-        bytes: &[u8],
-    ) {
+    pub(crate) fn record_concrete_keccak_preimage_bytes(&mut self, hash: U256, bytes: &[u8]) {
         self.concrete_keccak_preimages
             .entry(hash)
             .or_insert_with(|| KeccakPreimage::Bytes(bytes.into()));
         self.record_concrete_keccak_address(hash);
     }
 
+    /// Records the preimage of the storage slot `hash` for comparisons. No account is assumed to
+    /// be at its low 160 bits, as a fork would otherwise ask its node for an account at each slot
+    /// that the run looks for.
+    pub(in crate::runtime) fn record_slot_preimage(&mut self, hash: U256, bytes: &[u8]) {
+        self.concrete_keccak_preimages
+            .entry(hash)
+            .or_insert_with(|| KeccakPreimage::Bytes(bytes.into()));
+        let address = hash & ((U256::ONE << 160) - U256::ONE);
+        self.slot_addresses.entry(address).or_insert(hash);
+    }
+
     fn record_concrete_keccak_address(&mut self, hash: U256) {
         let address = hash & ((U256::ONE << 160) - U256::ONE);
         self.concrete_keccak_addresses.entry(address).or_insert(hash);
+        self.check_unequal_address(address);
     }
 
     /// Records the preimage of a concrete address the engine derived, `hash` cut to its low 160
     /// bits.
     pub(crate) fn record_derived_address_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
         self.concrete_keccak_preimages.entry(hash).or_insert(KeccakPreimage::Words(bytes));
-        self.derived_addresses.insert(hash & ((U256::ONE << 160) - U256::ONE), hash);
+        let address = hash & ((U256::ONE << 160) - U256::ONE);
+        self.derived_addresses.insert(address, hash);
+        self.check_unequal_address(address);
+    }
+
+    /// Returns whether the contract that the run created at the symbolic address `created` may be
+    /// at the constant `address`, which it does not rule out itself. A hash is assumed to name no
+    /// constant address whose own hash the run does not know, unless its input gives this address
+    /// if all unknown values are zero, as salts often are, or an earlier pass found the contract
+    /// there.
+    pub(in crate::runtime) fn may_be_created_address(
+        &mut self,
+        created: &SymExpr,
+        address: U256,
+    ) -> bool {
+        if self.concrete_address_hash(address).is_some()
+            || self.is_created_address(created, address)
+        {
+            return true;
+        }
+        let zeros = SymbolicModel::default();
+        if created.eval_model(&zeros).is_ok_and(|zero| zero == address) {
+            return created.eval_model_recording_keccak_preimages(self, &zeros).is_ok();
+        }
+        self.unequal_addresses.entry(address).or_default().insert(created.clone());
+        false
+    }
+
+    /// Returns whether an earlier pass found that the contract at the symbolic address `created`
+    /// may be at the constant `address`.
+    fn is_created_address(&self, created: &SymExpr, address: U256) -> bool {
+        self.created_addresses
+            .get(&address)
+            .is_some_and(|known| known.as_ref().is_none_or(|known| known == created))
+    }
+
+    /// Returns the addresses of created contracts that the current pass assumed to differ from
+    /// constant ones.
+    pub(crate) fn assumed_created_addresses(&self) -> HashSet<SymExpr> {
+        self.unequal_addresses.values().flatten().cloned().collect()
+    }
+
+    /// Checks what the current pass assumed of `created`, the address of a contract, which a path
+    /// fixes to the constant `address`.
+    pub(crate) fn check_created_address(&mut self, created: &SymExpr, address: U256) {
+        if self.unequal_addresses.get(&address).is_some_and(|assumed| assumed.contains(created)) {
+            self.miss_created_address(created.clone(), address);
+        }
+    }
+
+    /// Checks what the current pass assumed of `created`, the address of a contract, for the one
+    /// that it has in `model`. The run knows the hash of an address that it finds this way.
+    pub(crate) fn check_modeled_address(&mut self, created: &SymExpr, model: &SymbolicModel) {
+        if let Ok(address) = created.eval_model(model)
+            && self.unequal_addresses.get(&address).is_some_and(|assumed| assumed.contains(created))
+            && created.eval_model_recording_keccak_preimages(self, model).is_ok()
+        {
+            self.miss_created_address(created.clone(), address);
+        }
+    }
+
+    /// Checks what the current pass assumed of the constant `address` once it knows the hash of
+    /// that.
+    fn check_unequal_address(&mut self, address: U256) {
+        if !self.unequal_addresses.contains_key(&address)
+            || self.concrete_address_hash(address).is_none()
+        {
+            return;
+        }
+        for created in self.unequal_addresses.remove(&address).unwrap_or_default() {
+            if SymBoolExpr::eq_word_const(self, &created, address).as_const() != Some(false) {
+                self.miss_created_address(created, address);
+            }
+        }
+    }
+
+    /// Records that the contract at the symbolic address `created` may be at the constant
+    /// `address`, of which the current pass did not know this in time.
+    pub(in crate::runtime) fn miss_created_address(&mut self, created: SymExpr, address: U256) {
+        self.missed_created_addresses.insert((created, address));
+    }
+
+    /// Returns whether the current pass missed that a contract may be at a constant address.
+    pub(crate) fn missed_created_address(&self) -> bool {
+        !self.missed_created_addresses.is_empty()
+    }
+
+    /// Starts another pass if it would know more than the last one of the constant addresses at
+    /// which contracts may be. Returns whether it does.
+    pub(crate) fn repeat_pass(&mut self) -> bool {
+        if self
+            .missed_created_addresses
+            .iter()
+            .all(|(created, address)| self.is_created_address(created, *address))
+        {
+            return false;
+        }
+        for (created, address) in self.missed_created_addresses.drain() {
+            // After a second contract, each one may be there, which limits the number of passes.
+            self.created_addresses
+                .entry(address)
+                .and_modify(|known| *known = known.take().filter(|known| *known == created))
+                .or_insert(Some(created));
+        }
+        self.unequal_addresses.clear();
+        self.used_hashed_addresses.clear();
+        true
+    }
+
+    /// Returns the constant addresses at which a contract created at `word` may be: those of the
+    /// known hashes of as many bytes as this one is of, and those that earlier passes missed for
+    /// it.
+    pub(in crate::runtime) fn created_address_candidates(&self, word: &SymExpr) -> Vec<U256> {
+        let Some(SymExprKind::Keccak { len, .. }) = word.address_keccak().map(SymExpr::kind) else {
+            return Vec::new();
+        };
+        let has_len = |hash| {
+            let input = self.concrete_keccak_preimages.get(hash);
+            input.is_some_and(|input| Some(U256::from(input.len())) == len.as_const())
+        };
+        let mut addresses = self
+            .concrete_keccak_addresses
+            .iter()
+            .chain(&self.derived_addresses)
+            .filter(|(_, hash)| has_len(*hash))
+            .map(|(&address, _)| address)
+            .chain(
+                self.created_addresses
+                    .keys()
+                    .copied()
+                    .filter(|&address| self.is_created_address(word, address)),
+            )
+            .collect::<Vec<_>>();
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
+    }
+
+    /// Records the hashed addresses that a completed path `used`. Returns those that earlier paths
+    /// used, each with a constant one that it may be, whose hash the run only learned since.
+    pub(in crate::runtime) fn use_hashed_addresses(
+        &mut self,
+        used: Vec<SymExpr>,
+    ) -> Vec<(SymExpr, U256)> {
+        let mut late = Vec::new();
+        let mut words = std::mem::take(&mut self.used_hashed_addresses);
+        for (word, known) in &mut words {
+            for address in self.created_address_candidates(word) {
+                if known.insert(address)
+                    && SymBoolExpr::eq_word_const(self, word, address).as_const() != Some(false)
+                {
+                    late.push((word.clone(), address));
+                }
+            }
+        }
+        for word in used {
+            words.entry(word).or_insert_with_key(|word| {
+                self.created_address_candidates(word).into_iter().collect()
+            });
+        }
+        self.used_hashed_addresses = words;
+        late
     }
 
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(
@@ -524,11 +761,12 @@ impl SymCx {
         self.concrete_keccak_addresses.get(&address).copied()
     }
 
-    /// Returns the hash that `address` is the low 160 bits of, if the run hashed the address or
-    /// the engine derived it.
-    pub(in crate::runtime::expr) fn concrete_address_hash(&self, address: U256) -> Option<U256> {
+    /// Returns the hash that `address` is the low 160 bits of, if the run hashed the address, the
+    /// engine derived it, or the hash is that of a slot.
+    pub(in crate::runtime) fn concrete_address_hash(&self, address: U256) -> Option<U256> {
         self.concrete_keccak_with_address(address)
             .or_else(|| self.derived_addresses.get(&address).copied())
+            .or_else(|| self.slot_addresses.get(&address).copied())
     }
 
     /// Returns the closest recorded concrete hash below `value` that `value` is a storage layout
@@ -540,6 +778,18 @@ impl SymCx {
     ) -> Option<U256> {
         let (&hash, _) = self.concrete_keccak_preimages.range(..=value).next_back()?;
         (value - hash < U256::ONE << offset_bits).then_some(hash)
+    }
+
+    /// Returns whether a recorded concrete hash lies less than `2^offset_bits` below or above
+    /// `value`.
+    pub(in crate::runtime) fn is_near_concrete_keccak(
+        &self,
+        value: U256,
+        offset_bits: usize,
+    ) -> bool {
+        let above = self.concrete_keccak_preimages.range(value..).next();
+        above.is_some_and(|(&hash, _)| hash - value < U256::ONE << offset_bits)
+            || self.concrete_keccak_base(value, offset_bits).is_some()
     }
 
     pub(in crate::runtime) fn record_namespace_slots(
@@ -609,6 +859,30 @@ impl SymCx {
             self.solver_normalized_words.clear();
         }
         self.solver_normalized_words.insert(expr, normalized);
+    }
+
+    /// Returns the memoized solver normalization of the condition `expr`.
+    pub(in crate::runtime) fn solver_normalized_bool(
+        &self,
+        expr: &SymBoolExpr,
+    ) -> Option<SymBoolExpr> {
+        self.solver_normalized_bools.get(expr).cloned()
+    }
+
+    /// Memoizes the solver normalization of the condition `expr`, like
+    /// [`Self::record_solver_normalized_word`].
+    pub(in crate::runtime) fn record_solver_normalized_bool(
+        &mut self,
+        expr: SymBoolExpr,
+        normalized: SymBoolExpr,
+    ) {
+        if self.timed_out() {
+            return;
+        }
+        if self.solver_normalized_bools.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.solver_normalized_bools.clear();
+        }
+        self.solver_normalized_bools.insert(expr, normalized);
     }
 
     /// Returns the memoized distribution of a zero check over the arms of `expr`.

@@ -938,9 +938,11 @@ async fn test_trace_transaction_omits_nested_op_precompile_calls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rejects_blob_transaction() {
-    let mut networks = vec![NetworkConfigs::with_optimism()];
-    #[cfg(feature = "base")]
-    networks.push(NetworkConfigs::with_base());
+    let networks = [
+        NetworkConfigs::with_optimism(),
+        #[cfg(feature = "base")]
+        NetworkConfigs::with_base(),
+    ];
     for networks in networks {
         let (_api, handle) = spawn(NodeConfig::test().with_networks(networks)).await;
         let wallet = handle.dev_wallets().next().unwrap();
@@ -1151,7 +1153,7 @@ fn deposit_request(from: Address, to: Address) -> WithOtherFields<TransactionReq
 // From Isthmus, the header's `withdrawalsRoot` is the storage root of the `L2ToL1MessagePasser`.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_isthmus_withdrawals_root_is_message_passer_storage_root() {
-    let mut configs = vec![
+    let configs = [
         (NodeConfig::test().with_optimism().with_hardfork(Some(OpHardfork::Isthmus.into())), true),
         (NodeConfig::test().with_optimism().with_hardfork(Some(OpHardfork::Jovian.into())), true),
         (
@@ -1159,13 +1161,13 @@ async fn test_isthmus_withdrawals_root_is_message_passer_storage_root() {
             false,
         ),
         (NodeConfig::test(), false),
-    ];
-    #[cfg(feature = "base")]
-    configs.extend([
+        #[cfg(feature = "base")]
         (NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Isthmus.into())), true),
+        #[cfg(feature = "base")]
         (NodeConfig::test_base(), true),
+        #[cfg(feature = "base")]
         (NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Holocene.into())), false),
-    ]);
+    ];
     for (config, commits_storage) in configs {
         let (api, handle) = spawn(config).await;
         let provider = handle.http_provider();

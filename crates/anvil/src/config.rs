@@ -1837,7 +1837,11 @@ impl NodeConfig {
                 source_chain_id,
                 network: network_profile.map(|profile| profile.execution_network()),
                 network_profile,
-                ..Default::default()
+                hardfork: None,
+                blob_params: None,
+                instance_id: None,
+                source_fork_block_number: None,
+                source_fork_block_hash: None,
             });
         };
 
@@ -3172,7 +3176,6 @@ mod tests {
             network: Some(NetworkVariant::Ethereum),
             network_profile: Some(NetworkConfigs::default()),
             hardfork: Some(EthereumHardfork::Prague.into()),
-            blob_params: None,
             instance_id: Some(B256::with_last_byte(1)),
             ..Default::default()
         };

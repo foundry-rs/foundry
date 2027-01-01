@@ -1,11 +1,17 @@
 use super::*;
 
+/// Start of the addresses that [`SymExpr::representative_symbolic_address`] returns.
+const REPRESENTATIVE_PREFIX: [u8; 4] = [0xfe, 0x8d, 0x3a, 0xc5];
+
 impl SymExpr {
+    /// Returns the address of the account that holds the state of this symbolic address.
     pub(crate) fn representative_symbolic_address(&self) -> Address {
         let digest = keccak256(self.symbolic_address_key());
-        let mut bytes = [0xfe; 20];
-        bytes[1..].copy_from_slice(&digest[..19]);
-        Address::from(bytes)
+        let mut address = Address::ZERO;
+        let (prefix, rest) = address.split_at_mut(REPRESENTATIVE_PREFIX.len());
+        prefix.copy_from_slice(&REPRESENTATIVE_PREFIX);
+        rest.copy_from_slice(&digest[..rest.len()]);
+        address
     }
 
     pub(crate) fn symbolic_address_key(&self) -> String {
@@ -112,6 +118,22 @@ pub(crate) fn word_to_address(value: U256) -> Address {
     Address::from_word(value.into())
 }
 
+/// Returns whether `address` is one that holds the state of a symbolic address.
+pub(crate) fn is_representative(address: Address) -> bool {
+    address.starts_with(&REPRESENTATIVE_PREFIX)
+}
+
+/// Fails if `address`, which the program names itself, is one that holds the state of a symbolic
+/// address. The program means another account there.
+pub(crate) fn ensure_no_representative(address: Address) -> Result<(), SymbolicError> {
+    if is_representative(address) {
+        return Err(SymbolicError::Unsupported("address reserved for symbolic accounts"));
+    }
+    Ok(())
+}
+
+/// Returns the symbol that `input` identifies among those with this `prefix`. It carries the whole
+/// digest, since two inputs with one symbol would always have the same value.
 pub(crate) fn stable_symbol(cx: &mut SymCx, prefix: &'static str, input: &[u8]) -> Symbol {
-    cx.intern(&format!("{prefix}_{}", alloy_primitives::hex::encode(&keccak256(input)[..8])))
+    cx.intern(&format!("{prefix}_{:x}", keccak256(input)))
 }

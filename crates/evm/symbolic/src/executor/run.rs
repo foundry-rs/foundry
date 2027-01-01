@@ -25,7 +25,7 @@ impl SymbolicExecutor {
             cx: SymCx::new(),
             solver,
             deferred_incomplete: None,
-            depth_limited_paths: 0,
+            dropped_paths: 0,
             deadline: None,
             nested_deferred_mode: DeferredPathMode::Skip,
             stateless_retry_safe: true,
@@ -56,7 +56,7 @@ impl SymbolicExecutor {
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
         self.deferred_incomplete = None;
-        self.depth_limited_paths = 0;
+        self.dropped_paths = 0;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
@@ -96,21 +96,36 @@ impl SymbolicExecutor {
             let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
             concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
         }
-        for input in
-            executor.setup_keccak_preimages().into_iter().flat_map(|hashes| hashes.values())
-        {
-            let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
-            let input = input.collect::<Vec<_>>();
-            keccak_word(&mut self.cx, input);
+        for (&hash, input) in executor.setup_keccak_preimages().into_iter().flatten() {
+            if is_create_address_input(input) {
+                let bytes = input
+                    .iter()
+                    .map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)))
+                    .collect();
+                self.cx.record_derived_address_preimage(hash.into(), bytes);
+            } else {
+                self.cx.record_concrete_keccak_preimage_bytes(hash.into(), input);
+            }
         }
-        // Record also those of the contracts that setup created with CREATE, found by trying the
-        // nonces of each account, and of the default caller, the hash of a name, which created the
-        // test contract. Where the bounded search misses one, a comparison with it can end
-        // incomplete.
-        let caller = b"foundry default caller";
-        let preimage =
-            caller.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte))).collect();
-        self.cx.record_derived_address_preimage(keccak256(caller).into(), preimage);
+        // Record also those of the default caller, which created the test contract, and of the
+        // contracts that setup created with CREATE, found by trying the nonces of each account.
+        // Where the bounded search misses one, a comparison with it can end incomplete.
+        let mut forge_accounts = vec![DEFAULT_CALLER_PREIMAGE];
+        // On a fork, a hashed address may name an account of the chain that the run reads as empty.
+        // The comparisons with the other accounts that Forge installs stay open there, so that a
+        // test which depends on such a read ends incomplete.
+        if executor.active_fork_id.is_none() {
+            forge_accounts.extend(FORGE_ACCOUNT_PREIMAGES);
+            let deployer = SymExpr::constant(&mut self.cx, address_word(HISTORY_DEPLOYER));
+            create_hash_address_word(&mut self.cx, &deployer, 0);
+        }
+        for bytes in forge_accounts {
+            let preimage = bytes
+                .iter()
+                .map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)))
+                .collect();
+            self.cx.record_derived_address_preimage(keccak256(bytes).into(), preimage);
+        }
         let mut accounts = executor.account_addresses.clone();
         accounts.sort_unstable();
         for &creator in &accounts {
@@ -152,6 +167,15 @@ impl SymbolicExecutor {
         self.defer_over_hard_arithmetic(DeferredIncomplete::Unsupported(reason));
     }
 
+    /// Leaves the current pass incomplete once it finds out too late that a contract which it
+    /// created at a symbolic address may be at a constant one. Another pass knows this in time, see
+    /// [`SymCx::repeat_pass`].
+    pub(super) fn defer_missed_created_address(&mut self) {
+        if self.cx.missed_created_address() {
+            self.defer_incomplete("created contract at an address that was taken for another");
+        }
+    }
+
     /// Defers `reason` unless a reason other than hard arithmetic is already deferred.
     fn defer_over_hard_arithmetic(&mut self, reason: DeferredIncomplete) {
         if self
@@ -176,17 +200,33 @@ impl SymbolicExecutor {
     }
 
     /// Drops a path that reached the depth limit while continuing with its siblings.
+    pub(super) fn drop_path_at_depth_limit(&mut self) -> Result<(), SymbolicError> {
+        let limit = SymbolicError::DepthLimit(self.config.execution_depth());
+        self.drop_path(DeferredIncomplete::DepthLimit, limit)
+    }
+
+    /// Drops a path that needs something that is not modeled while continuing with its siblings,
+    /// which may still fail without it.
+    pub(super) fn drop_unsupported_path(
+        &mut self,
+        reason: &'static str,
+    ) -> Result<(), SymbolicError> {
+        self.drop_path(DeferredIncomplete::Unsupported(reason), SymbolicError::Unsupported(reason))
+    }
+
+    /// Drops a path for `reason`, or ends the run with `err` once it dropped too many.
     ///
     /// Like after a solver-unknown result, the search for counterexamples that remains is bounded
     /// by one timeout. Without a timeout, only the path limit bounds the paths dropped here.
-    pub(super) fn drop_path_at_depth_limit(&mut self) -> Result<(), SymbolicError> {
-        self.defer_over_hard_arithmetic(DeferredIncomplete::DepthLimit);
+    fn drop_path(
+        &mut self,
+        reason: DeferredIncomplete,
+        err: SymbolicError,
+    ) -> Result<(), SymbolicError> {
+        self.defer_over_hard_arithmetic(reason);
         self.start_timeout_if_unset();
-        self.depth_limited_paths += 1;
-        if self.depth_limited_paths >= self.config.path_width() {
-            return Err(SymbolicError::DepthLimit(self.config.execution_depth()));
-        }
-        Ok(())
+        self.dropped_paths += 1;
+        if self.dropped_paths >= self.config.path_width() { Err(err) } else { Ok(()) }
     }
 
     /// Defers an incomplete result for a hard-arithmetic branch skipped by nested execution.
@@ -267,16 +307,44 @@ impl SymbolicExecutor {
     /// branch of `vm.assume`, is feasible once it completes with `outcome`.
     pub(super) fn completed_path_is_feasible(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         outcome: StepOutcome,
     ) -> Result<bool, SymbolicError> {
-        Ok(matches!(
-            outcome,
-            StepOutcome::Continue
-                | StepOutcome::Forked
-                | StepOutcome::AssumeRejected
-                | StepOutcome::Skipped
-        ) || self.deferred_path_is_feasible(state)?)
+        if matches!(outcome, StepOutcome::Continue | StepOutcome::Forked) {
+            return Ok(true);
+        }
+        // The caller decides whether the test skips.
+        let ignored = matches!(outcome, StepOutcome::AssumeRejected | StepOutcome::Skipped);
+        let feasible = ignored || self.deferred_path_is_feasible(state)?;
+        // A path may end here, or be infeasible, only because it took an address for another. The
+        // one of a call goes on in its caller.
+        if state.call_depth == 0 || ignored || !feasible {
+            self.check_assumed_addresses(executor, state);
+            self.defer_missed_created_address();
+        }
+        Ok(feasible)
+    }
+
+    /// Checks that the path took no address for another, for the addresses that its hashes give in
+    /// values which satisfy its other conditions. Its equalities need not show that only these
+    /// values are left.
+    fn check_assumed_addresses(&mut self, executor: &ExecutorView<'_>, state: &PathState) {
+        let created = self.cx.assumed_created_addresses();
+        let used = state.used_hashed_addresses(&mut self.cx, executor);
+        let words = created.iter().chain(&used).cloned().collect::<HashSet<_>>();
+        let models = if words.is_empty() {
+            Vec::new()
+        } else {
+            self.solver.models_of_words(
+                &mut self.cx,
+                &state.constraints,
+                &state.merged_conditions,
+                &words,
+                state.witness.as_deref(),
+            )
+        };
+        state.check_created_addresses(&mut self.cx, executor, &created, used, &models);
     }
 
     /// Runs a path's deferred feasibility check, if it has one.
@@ -286,6 +354,29 @@ impl SymbolicExecutor {
     ) -> Result<bool, SymbolicError> {
         Ok(!state.take_deferred_feasibility_check()
             || self.branch_is_sat_or_defer(state, &state.constraints)?)
+    }
+
+    /// Returns whether a path that fails, or needs something that is not modeled, is feasible if
+    /// its reads of unwritten storage agree.
+    ///
+    /// Such a read returns an unknown value at a symbolic key and the backend's at a fixed one, so
+    /// a path may have assumed another value than the slot holds that both keys name. Other paths
+    /// do not need this check, as they decide nothing.
+    pub(super) fn base_reads_agree(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<bool, SymbolicError> {
+        let links = state.world.base_read_links(&mut self.cx, executor, &state.constraints);
+        if links.is_empty() {
+            return Ok(true);
+        }
+        for link in links {
+            if !state.constraints.contains(&link) {
+                state.constraints.push(link);
+            }
+        }
+        self.branch_is_sat_or_defer(state, &state.constraints)
     }
 
     /// Returns any deferred incomplete reason.
@@ -334,8 +425,8 @@ impl SymbolicExecutor {
         })
     }
 
-    /// Returns why a run that ended with `err` is incomplete. A path dropped at the depth limit
-    /// before says more than a limit of the search that went on after it.
+    /// Returns why a run that ended with `err` is incomplete. A path dropped before says more than
+    /// a limit of the search that went on after it.
     pub(super) fn incomplete_reason(&self, err: &SymbolicError) -> (SymbolicStopReason, String) {
         self.incomplete_reason_for(err, self.deferred_incomplete)
     }
@@ -346,7 +437,12 @@ impl SymbolicExecutor {
         deferred: Option<DeferredIncomplete>,
     ) -> (SymbolicStopReason, String) {
         self.deferred_incomplete_message(deferred, false)
-            .filter(|_| deferred == Some(DeferredIncomplete::DepthLimit))
+            .filter(|_| {
+                matches!(
+                    deferred,
+                    Some(DeferredIncomplete::DepthLimit | DeferredIncomplete::Unsupported(_))
+                )
+            })
             .unwrap_or_else(|| (err.stop_reason(), err.to_string()))
     }
 
@@ -466,29 +562,52 @@ impl SymbolicExecutor {
         // limitation.
         let mut modes = [DeferredPathMode::Yield, DeferredPathMode::Drain].into_iter();
         let mut known_hash_pairs = 0;
-        while let SymbolicRunResult::Incomplete { kind, .. } = &result {
-            if self.retries_broken_hash_pairs(known_hash_pairs) {
-                known_hash_pairs = self.solver.stated_broken_hash_pairs();
-            } else if self.retries_nested_deferred(*kind == SymbolicStopReason::Timeout)
-                && let Some(mode) = modes.next()
-            {
-                self.nested_deferred_mode = mode;
+        let mut counterexample = None;
+        loop {
+            if self.cx.repeat_pass() {
+                // The pass starts over. Replay decides whether a counterexample of it is real.
+                if matches!(result, SymbolicRunResult::Counterexample { .. }) {
+                    counterexample.get_or_insert(result);
+                }
+                self.unwritten_storage_counterexample = None;
+                completed_paths = 0;
+            } else if let SymbolicRunResult::Incomplete { kind, .. } = &result {
+                if self.retries_broken_hash_pairs(known_hash_pairs) {
+                    known_hash_pairs = self.solver.stated_broken_hash_pairs();
+                } else if self.retries_nested_deferred(*kind == SymbolicStopReason::Timeout)
+                    && let Some(mode) = modes.next()
+                {
+                    self.nested_deferred_mode = mode;
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
 
-            if let Err(err) = self.check_timeout() {
-                return self.incomplete_with_paths(&err, completed_paths);
-            }
-
-            self.deferred_incomplete = None;
-            self.cut_loops.clear();
-            result = match self.run_inner(&input, None, &mut completed_paths) {
+            let pass = self.check_timeout().and_then(|()| {
+                self.deferred_incomplete = None;
+                self.cut_loops.clear();
+                self.run_inner(&input, None, &mut completed_paths)
+            });
+            result = match pass {
                 Ok(result) => result,
-                Err(err) => return self.incomplete_with_paths(&err, completed_paths),
+                Err(err) => {
+                    result = if err.is_path_limit() {
+                        self.retry_with_merged_loop_exits(&input, err, completed_paths)
+                    } else {
+                        self.incomplete_with_paths(&err, completed_paths)
+                    };
+                    break;
+                }
             };
         }
-        result
+        match counterexample {
+            Some(counterexample) if matches!(result, SymbolicRunResult::Incomplete { .. }) => {
+                counterexample
+            }
+            _ => result,
+        }
     }
 
     /// Returns corpus seed indexes that can be modeled by at least one symbolic calldata variant.
@@ -541,25 +660,34 @@ impl SymbolicExecutor {
         let mut explored_depth = 0;
         let mut result =
             self.run_invariant_inner(&input, &mut completed_paths, &mut explored_depth);
-        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
-            if !self.retries_nested_deferred(matches!(
+        let mut modes = [DeferredPathMode::Yield, DeferredPathMode::Drain].into_iter();
+        let mut counterexample = None;
+        loop {
+            if self.cx.repeat_pass() {
+                // The pass starts over, as in `execute_passes`.
+                if let Ok(found @ SymbolicInvariantRunResult::Counterexample { .. }) = result {
+                    counterexample.get_or_insert(found);
+                }
+            } else if self.retries_nested_deferred(matches!(
                 &result,
                 Ok(SymbolicInvariantRunResult::Incomplete {
                     kind: SymbolicStopReason::Timeout,
                     ..
                 })
-            )) {
+            )) && let Some(mode) = modes.next()
+            {
+                self.nested_deferred_mode = mode;
+            } else {
                 break;
             }
             self.deferred_incomplete = None;
             self.cut_loops.clear();
-            self.nested_deferred_mode = mode;
             completed_paths = 0;
             explored_depth = 0;
             result = self.run_invariant_inner(&input, &mut completed_paths, &mut explored_depth);
         }
 
-        match result {
+        let result = match result {
             Ok(SymbolicInvariantRunResult::Safe(stats))
                 if input.senders.is_empty() && self.unobserved_sender.is_none() =>
             {
@@ -583,6 +711,14 @@ impl SymbolicExecutor {
                     stats: self.stats_with_paths(completed_paths),
                 }
             }
+        };
+        match counterexample {
+            Some(counterexample)
+                if matches!(result, SymbolicInvariantRunResult::Incomplete { .. }) =>
+            {
+                counterexample
+            }
+            _ => result,
         }
     }
 
@@ -777,7 +913,7 @@ impl SymbolicExecutor {
                     }
                     None => StepOutcome::Halt,
                 };
-                if !self.completed_path_is_feasible(&mut state, outcome)? {
+                if !self.completed_path_is_feasible(&input.executor, &mut state, outcome)? {
                     break;
                 }
                 let outcome = match outcome {
@@ -872,6 +1008,9 @@ impl SymbolicExecutor {
                     StepOutcome::Halt | StepOutcome::ExceptionalHalt | StepOutcome::Failure => {
                         if !state.satisfies_branch_target() {
                             *completed_paths += 1;
+                            break;
+                        }
+                        if !self.base_reads_agree(&input.executor, &mut state)? {
                             break;
                         }
                         debug!(
@@ -1284,8 +1423,8 @@ impl SymbolicExecutor {
             return Ok(InvariantExplorationSummary::stopped());
         }
 
-        // When every state is checked alike, a sequence with a reverted call that changed nothing
-        // finds only what the sequence without it finds.
+        // When every state is checked alike, a sequence with a call that changed nothing finds only
+        // what the sequence without it finds.
         let same_checks = params.check_interval == 1 && params.after_invariant.is_none();
         let mut completed_call = false;
         let mut reaches_new_target = false;
@@ -1382,7 +1521,7 @@ impl SymbolicExecutor {
                                 return Ok(InvariantExplorationSummary::stopped());
                             }
 
-                            while let Some(outcome) = self.execute_sequence_call_next(
+                            while let Some(mut outcome) = self.execute_sequence_call_next(
                                 params.executor,
                                 &mut call,
                                 completed_paths,
@@ -1408,6 +1547,13 @@ impl SymbolicExecutor {
                                 }
 
                                 let failed = outcome.failed();
+                                if (matches!(outcome.status, CallStatus::Failure)
+                                    || (params.fail_on_revert && failed))
+                                    && !self
+                                        .base_reads_agree(params.executor, &mut outcome.state)?
+                                {
+                                    continue;
+                                }
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
                                         if sink.on_handler_failure(
@@ -1443,17 +1589,14 @@ impl SymbolicExecutor {
                                         let mut reverted_state = sequence.state.clone();
                                         reverted_state
                                             .take_reverted_top_level_effects(outcome.state);
-                                        if same_checks
-                                            && !reverted_state
-                                                .reverted_call_changed_state(&sequence.state)
-                                        {
-                                            completed_call = true;
-                                            continue;
-                                        }
                                         reverted_state
                                     }
                                     CallStatus::Success => outcome.state,
                                 };
+                                if same_checks && !post_state.call_changed_state(&sequence.state) {
+                                    completed_call = true;
+                                    continue;
+                                }
                                 // With `check_interval = 1`, Forge checks no invariant after a
                                 // failed call. An expectation that the call left unmet would fail
                                 // the check.
@@ -1673,7 +1816,7 @@ impl SymbolicExecutor {
                     }
                     self.deferred_incomplete = None;
                     self.cut_loops.clear();
-                    self.depth_limited_paths = 0;
+                    self.dropped_paths = 0;
                     self.unobserved_sender = default_unobserved_sender;
                     self.nested_deferred_mode = mode;
                     for &slot_idx in &active_slot_indices {
@@ -1682,7 +1825,7 @@ impl SymbolicExecutor {
                             .unwrap_or_else(PoisonError::into_inner);
                         pred.exec.deferred_incomplete = None;
                         pred.exec.cut_loops.clear();
-                        pred.exec.depth_limited_paths = 0;
+                        pred.exec.dropped_paths = 0;
                         pred.exec.unobserved_sender = default_unobserved_sender;
                         pred.exec.nested_deferred_mode = mode;
                         pred.predicate_paths = 0;
@@ -1763,10 +1906,18 @@ impl SymbolicExecutor {
                     Err(err) => (Some(err), false, false),
                 };
 
+                let cx_meta = self.cx.meta_snapshot();
                 for &slot_idx in &active_slot_indices {
                     let mut pred =
                         predicate_slots[slot_idx].lock().unwrap_or_else(PoisonError::into_inner);
-                    if pred.fallback_standalone {
+                    // One of the two contexts may know the hash of an address that the other one
+                    // took for another. A standalone run can repeat its passes.
+                    pred.exec.cx.sync_meta_from(&cx_meta);
+                    check_used_addresses(&mut pred.exec.cx, &input.executor, Vec::new());
+                    if pred.fallback_standalone
+                        || self.cx.missed_created_address()
+                        || pred.exec.cx.missed_created_address()
+                    {
                         if !fallback_indices.contains(&pred.idx) {
                             fallback_indices.push(pred.idx);
                         }
@@ -2120,7 +2271,7 @@ impl<'a> InvariantCheckSink<'a> for SinglePredicateSink<'_, 'a, '_> {
                 )?);
                 return Ok(InvariantStepAction::Stop);
             }
-            if carry_state {
+            if carry_state && !outcome.refuted {
                 let mut carried = state.clone();
                 carried.take_noncommitting_check_state(&mut outcome.state);
                 next.push(carried);
@@ -2791,7 +2942,7 @@ fn execute_suite_predicate_check(
     let prev_deferred = exec.deferred_incomplete.take();
     let prev_cut_loops_len = exec.cut_loops.len();
     let prev_unobserved_sender = exec.unobserved_sender;
-    let prev_depth_limited = exec.depth_limited_paths;
+    let prev_dropped_paths = exec.dropped_paths;
     let prev_mode = exec.nested_deferred_mode;
     let mut budget_paths = base_paths;
     let mut res = exec.execute_invariant_check(
@@ -2811,7 +2962,7 @@ fn execute_suite_predicate_check(
             exec.deferred_incomplete = None;
             exec.cut_loops.truncate(prev_cut_loops_len);
             exec.unobserved_sender = prev_unobserved_sender;
-            exec.depth_limited_paths = prev_depth_limited;
+            exec.dropped_paths = prev_dropped_paths;
             exec.nested_deferred_mode = retry_mode;
             budget_paths = base_paths;
             res = exec.execute_invariant_check(

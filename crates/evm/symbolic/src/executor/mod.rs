@@ -132,6 +132,9 @@ struct SequenceStepTemplate {
 #[derive(Debug)]
 struct InvariantCheckOutcome {
     failed: bool,
+    /// Whether the check would fail if its reads of unwritten storage could differ. No run takes
+    /// such a path, so the check holds there, but no later call continues it.
+    refuted: bool,
     state: PathState,
 }
 
@@ -593,7 +596,7 @@ impl SymbolicExecutor {
                     None if state.mock_reverts => self.classify_revert(executor, &mut state)?,
                     None => StepOutcome::Halt,
                 };
-                if !self.completed_path_is_feasible(&mut state, outcome)? {
+                if !self.completed_path_is_feasible(executor, &mut state, outcome)? {
                     break;
                 }
                 match outcome {
@@ -641,6 +644,12 @@ impl SymbolicExecutor {
         Ok(outcomes)
     }
 
+    /// Returns whether an assertion failed in this sequence call and fails it even if the call went
+    /// on. Forge judges a predicate and `afterInvariant` only by how they end.
+    const fn has_failed_assertion(state: &PathState) -> bool {
+        state.assertion_failed && !state.invariant_predicate
+    }
+
     /// Like Forge, a sequence call that reverts still fails if an assertion failed in it or it
     /// restored away a failure with `vm.revertToState`.
     const fn failed_call_status(
@@ -648,7 +657,7 @@ impl SymbolicExecutor {
         state: &PathState,
         status: CallStatus,
     ) -> CallStatus {
-        if sequence && (state.assertion_failed || state.state_snapshot_failure) {
+        if sequence && (Self::has_failed_assertion(state) || state.state_snapshot_failure) {
             CallStatus::Failure
         } else {
             status
@@ -670,7 +679,7 @@ impl SymbolicExecutor {
             || state.world.in_legacy_failed_call()
         {
             Ok(CallStatus::Success)
-        } else if state.assertion_failed || self.global_fail_slot_set(executor, state)? {
+        } else if Self::has_failed_assertion(state) || self.global_fail_slot_set(executor, state)? {
             Ok(CallStatus::Failure)
         } else if !state.settle_expectations() {
             state.returned_unmet = true;

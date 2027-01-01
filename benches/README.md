@@ -180,8 +180,7 @@ Foundry command on an existing Solidity repository. It answers questions like:
 - Did focused symbolic test wall time or solver counters change?
 
 Do not use `foundry-bench` for long-running invariant campaign quality,
-throughput, corpus, showmap, or differential-coverage comparisons. Use
-`foundry-scfuzzbench` for those.
+throughput, corpus, showmap, or differential-coverage comparisons.
 
 Pick `BENCHMARKS` from the changed path:
 
@@ -253,74 +252,6 @@ Include domain counters next to wall time when the benchmark produces them, for
 example symbolic solver queries, reported solver time, invariant throughput, or
 coverage relscore/relcov. If the delta is within noise, describe it as neutral
 or inconclusive.
-
-## Running scfuzzbench Campaigns
-
-`foundry-scfuzzbench` runs a local scfuzzbench Foundry campaign, invokes the scfuzzbench
-analysis/reporting pipeline, and copies stable artifacts into `<output-dir>/artifacts` for review by
-humans or LLMs.
-
-```bash
-cargo run -p foundry-bench --bin foundry-scfuzzbench -- \
-  --target-repo https://github.com/Recon-Fuzz/aave-v4-scfuzzbench.git \
-  --target-ref v0.5.6-recon \
-  --benchmark-type property \
-  --timeout-seconds 60 \
-  --workers 1 \
-  --output-dir /tmp/foundry-scfuzzbench-aave \
-  --foundry-bin "$(command -v forge)"
-```
-
-To compare a feature branch against `master` locally, run two matched campaigns:
-one with a `forge` binary built from `master`, and one with a `forge` binary
-built from the candidate branch. The runner intentionally records each campaign
-separately; compare the resulting artifact bundles when drafting the PR body.
-
-```bash
-TARGET_REPO=https://github.com/Recon-Fuzz/aave-v4-scfuzzbench.git \
-TARGET_REF=v0.5.6-recon \
-BENCHMARK_TYPE=property \
-TIMEOUT_SECONDS=3600 \
-WORKERS=1 \
-benches/scripts/pr-scfuzzbench.sh
-```
-
-Use the same `TARGET_REPO`, `TARGET_REF`, `BENCHMARK_TYPE`,
-`TIMEOUT_SECONDS`, `WORKERS`, and `FOUNDRY_TEST_ARGS` for both runs. For
-optimization campaigns, pass the same `PROPERTIES_PATH` to both runs. Summarize
-the PR body from `llm_summary.md`, `REPORT.md`, `summary.csv`,
-`cumulative.csv`, and the differential coverage artifacts in each output
-directory. Override `BASE_REF`, `CANDIDATE_REF`, `RUN_ID`, or `BENCH_ROOT` when
-needed.
-
-By default the runner pins `https://github.com/tempoxyz/scfuzzbench.git@main`. Override that with
-`--scfuzzbench-repo` and `--scfuzzbench-ref` while the scfuzzbench changes are being upstreamed.
-Use `--foundry-bin` to benchmark an existing `forge`, `--foundry-ref` to build and benchmark a
-Foundry ref from `--foundry-repo` (default `https://github.com/foundry-rs/foundry.git`), or neither
-to use `forge` from `PATH`. The runner uses an isolated `HOME` so a selected `--foundry-bin` is not
-shadowed by `~/.foundry/bin`. `--foundry-bin` must point to a file named `forge`; the runner resolves
-`command -v forge` under the same campaign environment, verifies it is the selected binary, and
-records the canonical path in `manifest.json`.
-
-Optimization campaigns require `--properties-path`, which is passed to scfuzzbench as
-`SCFUZZBENCH_PROPERTIES_PATH` and must be relative to the target repository. If GNU `timeout` or
-GNU-style `sed -i` is unavailable, the runner installs local shims in the work directory and prepends
-it to the campaign `PATH`. On platforms where `date -Is` is unavailable, it also installs a local
-`date` shim for scfuzzbench log timestamps. If `local-run.sh` exits non-zero, the runner stops before
-analysis so a failed setup or campaign cannot be reported as a successful artifact bundle.
-
-The artifact bundle exposes:
-
-- `REPORT.md`
-- `events.csv`, `summary.csv`, `cumulative.csv`
-- throughput/progress CSVs
-- `showmap_campaign_manifest.json` and `showmap_campaigns/`
-- `differential_coverage_relscores.csv`
-- `differential_coverage_relcov.csv`
-- runner resource and broken invariant reports
-- optional `lcov-diff/` outputs when scfuzzbench produces coverage-diff files
-- `llm_summary.md` and `manifest.json`, including the selected canonical `forge` path, optional
-  Foundry repo/ref metadata, and optional `properties_path`
 
 #### Command-line Options
 

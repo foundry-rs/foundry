@@ -252,23 +252,20 @@ impl DebugRecorder {
     fn end_step<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         let Some(step) = self.pending.take() else { return };
         let status = interp.result().err();
-        let had_value = if step.op == OpCode::SSTORE {
-            let journal = interp.host().state().journal();
-            (journal.len() != step.journal_len)
-                .then(|| match journal.last() {
-                    Some(JournalEntry::StorageChange { previous, .. }) => Some(*previous),
-                    _ => None,
-                })
-                .flatten()
+        let had_value = if step.op == OpCode::SSTORE
+            && let journal = interp.host().state().journal()
+            && journal.len() != step.journal_len
+            && let Some(JournalEntry::StorageChange { previous, .. }) = journal.last()
+        {
+            Some(*previous)
         } else {
             None
         };
         // As the tracer: the reentrancy sentry halts before any charge, and any other out-of-gas
         // step consumes the whole remainder it started with.
-        let result = interp.result();
-        let gas_cost = if result == Err(InstrStop::ReentrancySentryOOG) {
+        let gas_cost = if status == Some(InstrStop::ReentrancySentryOOG) {
             0
-        } else if result.is_err_and(InstrStop::is_out_of_gas) {
+        } else if status.is_some_and(InstrStop::is_out_of_gas) {
             step.gas
         } else {
             step.gas.saturating_sub(interp.gas().remaining_excluding_state_spill())

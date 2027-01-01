@@ -894,15 +894,8 @@ impl<'ast> State<'_, 'ast> {
         let ast::ItemError { name, parameters } = err;
         self.word("error ");
         self.print_ident(name);
-        self.print_parameter_list(
-            parameters,
-            parameters.span,
-            if self.config.prefer_compact.errors() {
-                ListFormat::compact()
-            } else {
-                ListFormat::consistent()
-            },
-        );
+        let format = ListFormat::prefer_compact(self.config.prefer_compact.errors());
+        self.print_parameter_list(parameters, parameters.span, format);
         self.word(";");
     }
 
@@ -910,15 +903,8 @@ impl<'ast> State<'_, 'ast> {
         let ast::ItemEvent { name, parameters, anonymous } = event;
         self.word("event ");
         self.print_ident(name);
-        self.print_parameter_list(
-            parameters,
-            parameters.span,
-            if self.config.prefer_compact.events() {
-                ListFormat::compact().break_cmnts()
-            } else {
-                ListFormat::consistent().break_cmnts()
-            },
-        );
+        let format = ListFormat::prefer_compact(self.config.prefer_compact.events());
+        self.print_parameter_list(parameters, parameters.span, format.break_cmnts());
         if *anonymous {
             self.word(" anonymous");
         }
@@ -2088,12 +2074,8 @@ impl<'ast> State<'_, 'ast> {
         pos_hi: BytePos,
         without_ind: bool,
     ) {
-        let list_format = match (self.config.bracket_spacing, self.config.prefer_compact.calls()) {
-            (false, true) => ListFormat::compact(),
-            (false, false) => ListFormat::consistent(),
-            (true, true) => ListFormat::compact().with_space(),
-            (true, false) => ListFormat::consistent().with_space(),
-        };
+        let list_format = ListFormat::prefer_compact(self.config.prefer_compact.calls())
+            .with_space(self.config.bracket_spacing);
 
         self.word("{");
         // Use the start position of the first argument's name for comment processing.
@@ -2795,11 +2777,7 @@ impl<'ast> State<'_, 'ast> {
         self.s.cbox(0);
         self.emit_or_revert = path.segments().len() > 1;
         self.print_path(path, false);
-        let format = if self.config.prefer_compact.calls() {
-            ListFormat::compact()
-        } else {
-            ListFormat::consistent()
-        };
+        let format = ListFormat::prefer_compact(self.config.prefer_compact.calls());
         self.print_call_args(args, format.break_cmnts(), path.to_string().len(), false);
         self.emit_or_revert = false;
         self.end();

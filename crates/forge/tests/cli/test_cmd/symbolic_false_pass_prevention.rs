@@ -1,6 +1,8 @@
 use super::symbolic_helpers::{
-    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_contract_json,
+    assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract,
+    symbolic_contract_json,
 };
+use alloy_primitives::{Address, B256, U256, bytes};
 use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 use serde_json::Value;
@@ -1038,4 +1040,68 @@ contract StaleExpectRevertInvalid is SelfTarget {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], "pass", "{result}");
     }
+}
+
+// On a fork, an address that the path does not fix may name an account that the run has not seen,
+// whose storage it does not know.
+#[forgetest_init]
+async fn symbolic_fork_storage_of_free_address_is_unknown(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let token = Address::repeat_byte(0x70);
+    api.anvil_set_code(token, bytes!("00")).await.unwrap();
+    api.anvil_set_storage_at(token, U256::from(3), B256::from(U256::from(7))).await.unwrap();
+    prj.add_test(
+        "SymbolicForkStorage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicForkStorage is Test {
+    address constant TOKEN = 0x7070707070707070707070707070707070707070;
+    address constant RICH = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
+
+    function slotOf(address who) internal view returns (uint256) {
+        return uint256(vm.load(who, bytes32(uint256(3))));
+    }
+
+    function checkAnyAccount(address who) public view {
+        assert(slotOf(who) == 0);
+    }
+
+    function checkFixedAfterRead(address who) public view {
+        uint256 value = slotOf(who);
+        if (who == TOKEN) assert(value == 0);
+    }
+
+    function checkFixedBeforeRead(address who) public view {
+        vm.assume(who == TOKEN);
+        assert(slotOf(who) == 7);
+    }
+
+    // The run read `RICH` before, so it knows this account of the fork.
+    function checkBalanceOfPrankedAccount(address who) public {
+        require(RICH.balance == 100 ether);
+        vm.prank(who);
+        this.look();
+        assert(who.balance != 100 ether);
+    }
+
+    function look() external view {}
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkStorage")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicForkStorage.t.sol:SymbolicForkStorage
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkAnyAccount(address) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266]] checkBalanceOfPrankedAccount(address) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x7070707070707070707070707070707070707070]] checkFixedAfterRead(address) (block: 0) ([METRICS])
+[PASS] checkFixedBeforeRead(address) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }

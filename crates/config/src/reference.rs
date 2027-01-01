@@ -47,6 +47,7 @@ const OTHER_DEPRECATIONS: &[(&str, &str)] = &[("labels", "tracing.labels")];
 const DESERIALIZERS: &[(&str, Option<&str>)] = &[
     ("deserialize_fuzz_runs", None),
     ("deserialize_lcov_version", None),
+    ("deserialize_list", None),
     ("deserialize_stringified_percent", Some("integer or numeric string")),
     ("deserialize_u256", None),
     ("deserialize_u256_opt", None),

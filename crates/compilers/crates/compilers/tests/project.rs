@@ -8562,6 +8562,24 @@ impl Preprocessor<MultiCompiler> for ContextSensitivePreprocessor {
 }
 
 #[test]
+fn preprocessor_context_preserves_in_memory_source_spelling() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    for path in ["src/A.sol", "src/./A.sol"] {
+        let source = Source::new("pragma solidity ^0.8.0; contract A {}");
+        let sources = Sources::from([(PathBuf::from(path), source)]);
+        ProjectCompiler::with_sources(project.project(), sources)
+            .unwrap()
+            .with_preprocessor(Noop)
+            .compile()
+            .unwrap()
+            .assert_success();
+        let cache = CompilerCache::<MultiCompilerSettings>::read(project.cache_path()).unwrap();
+        assert_eq!(cache.preprocessor_source_units.first().unwrap().as_os_str(), path);
+    }
+}
+
+#[test]
 fn preprocessor_context_growth_preserves_insensitive_sources() {
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");

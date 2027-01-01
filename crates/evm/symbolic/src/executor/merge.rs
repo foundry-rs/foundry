@@ -82,6 +82,8 @@ impl SymbolicExecutor {
         };
 
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
+        let not_taken = taken.clone().not(&mut self.cx);
+        state.merged_conditions.extend([taken.clone(), not_taken]);
         state.stack = merged;
         state.pc = taken_arm.pc;
         state.reads_origin = fallthrough_arm.reads_origin || taken_arm.reads_origin;
@@ -196,12 +198,18 @@ impl SymbolicExecutor {
                 let condition = self.merge_bools(taken, taken_value, fallthrough_value);
                 SymExpr::bool_word(&mut self.cx, condition)
             } else {
-                SymExpr::ite(
-                    &mut self.cx,
-                    taken.clone(),
-                    taken_word.clone(),
-                    fallthrough_word.clone(),
-                )
+                let not_taken = taken.clone().not(&mut self.cx);
+                // As in `merge_bools`, an arm may still hold the branch condition.
+                let mut fix = |word: &SymExpr, holds: &SymBoolExpr, fails: &SymBoolExpr| match word
+                    .bool_word_condition()
+                {
+                    Some(value) if value == *holds => SymExpr::one(&mut self.cx),
+                    Some(value) if value == *fails => SymExpr::zero(&mut self.cx),
+                    _ => word.clone(),
+                };
+                let taken_word = fix(taken_word, taken, &not_taken);
+                let fallthrough_word = fix(fallthrough_word, &not_taken, taken);
+                SymExpr::ite(&mut self.cx, taken.clone(), taken_word, fallthrough_word)
             };
             // A merged word refers to both arms, so merging in a loop can double its size as a
             // tree on every iteration, which the passes that walk it occurrence by occurrence pay.
@@ -306,19 +314,9 @@ impl SymbolicExecutor {
             opcode::CALL | opcode::CALLCODE => self
                 .stack_concrete_ite_split(state, 1, true)
                 .or_else(|| {
-                    let is_cheatcode = self.equivalence.is_none()
-                        && state
-                            .stack
-                            .peek(1)
-                            .ok()
-                            .and_then(|word| {
-                                let target = word.clone().address_operand(&mut self.cx);
-                                state.constrained_word(&mut self.cx, &target).map(word_to_address)
-                            })
-                            .is_some_and(|to| {
-                                to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
-                            });
-                    is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
+                    self.targets_cheatcode(state)
+                        .then(|| self.stack_concrete_ite_split(state, 2, false))
+                        .flatten()
                 })
                 .or_else(|| self.stack_range_ite_split(state, 4, &[3]))
                 .or_else(|| self.stack_range_ite_split(state, 6, &[5]))
@@ -474,7 +472,7 @@ impl SymbolicExecutor {
     }
 
     /// Forks the current opcode step in one multi-way fan-out across every undecided existing
-    /// non-created symbolic address alias (`addr == existing_i` for each `i`, plus one
+    /// symbolic address alias (`addr == existing_i` for each `i`, plus one
     /// all-distinct leaf `addr != existing_0 && ... && addr != existing_{m-1}`).
     pub(super) fn fork_current_step_on_address_aliases(
         &mut self,

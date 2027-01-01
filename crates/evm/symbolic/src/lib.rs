@@ -2,7 +2,7 @@
 
 #![warn(unused_crate_dependencies)]
 
-use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt};
+use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt, Specifier};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{
@@ -38,8 +38,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fmt::{self, Write as _},
+    fs,
     io::Write,
     ops::{ControlFlow, Deref, DerefMut},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -58,7 +60,9 @@ mod runtime;
 
 pub use consts::SYMBOLIC_VM_COMPAT_ADDRESS;
 pub(crate) use consts::*;
-pub use runtime::{ExecutorView, SymbolicBranchTarget, SymbolicError, SymbolicRunInput};
+pub use runtime::{
+    ExecutorView, SourceConstants, SymbolicBranchTarget, SymbolicError, SymbolicRunInput,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SymbolicVmCheatcode {
@@ -713,8 +717,8 @@ pub struct SymbolicExecutor {
     cx: runtime::SymCx,
     solver: runtime::SmtLibSubprocessSolver,
     deferred_incomplete: Option<DeferredIncomplete>,
-    /// Number of paths dropped at the depth limit.
-    depth_limited_paths: u32,
+    /// Number of paths dropped at the depth limit or at something that is not modeled.
+    dropped_paths: u32,
     deadline: Option<Instant>,
     nested_deferred_mode: DeferredPathMode,
     stateless_retry_safe: bool,

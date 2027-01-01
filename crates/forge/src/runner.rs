@@ -814,15 +814,12 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             trace!("calling setUp");
             // `setUp` runs concretely, where the `svm.*` helpers have no code, so a call to one
             // reverts with an explanation.
-            let svm_revert = self.config.symbolic.enabled.then(|| {
-                let data = CheatcodeError::encode(
+            if self.config.symbolic.enabled {
+                explain_svm_reverts(
+                    &mut self.executor,
                     "svm.* symbolic helpers do not work in setUp, which runs concretely; \
                      call them in a check* or prove* test instead",
                 );
-                (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
-            });
-            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
-                cheats.core.symbolic_helper_revert = svm_revert;
             }
             let res = self.executor.setup(None, address, Some(rd));
             if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
@@ -2398,10 +2395,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
 
         // Run current unit test.
-        let Ok((mut raw_call_result, reason)) = self.call_test(func, &[]) else {
+        let Ok((raw_call_result, reason)) = self.call_test(func, &[]) else {
             return self.result;
         };
-        let success = self.executor.is_raw_call_mut_success(self.address, &mut raw_call_result);
+        // Borrow the state: the result reads the accounts it loaded to explain a failure.
+        let success = self.executor.is_raw_call_success(
+            self.address,
+            Cow::Borrowed(&raw_call_result.state_changeset),
+            &raw_call_result,
+        );
         self.result.single_result(success, reason, raw_call_result);
         self.result
     }
@@ -2445,7 +2447,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
     ) -> SymbolicRunInput<'f> {
         SymbolicRunInput {
             executor: ExecutorView::new(self.executor.as_ref())
-                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.fuzz_literals)
+                .with_project(
+                    &self.cr.mcr.known_contracts,
+                    &self.cr.mcr.fuzz_literals,
+                    &self.cr.mcr.source_constants,
+                )
                 .with_legacy_failed_target(
                     self.executor.legacy_assertions().then_some(self.address),
                 ),
@@ -3812,8 +3818,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             .collect::<Vec<_>>();
         let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
         let result = symbolic.search_invariant_candidates(SymbolicInvariantCandidateInput {
-            executor: ExecutorView::new(prefix_executor)
-                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
+            executor: ExecutorView::new(prefix_executor).with_project(
+                &self.cr.mcr.known_contracts,
+                &self.cr.mcr.invariant_literals,
+                &self.cr.mcr.source_constants,
+            ),
             invariant_address: invariant_contract.address,
             invariants: &invariants,
             after_invariant,
@@ -4055,8 +4064,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
             let target = frontier.target();
             let search = symbolic.search_branch_target(SymbolicRunInput {
-                executor: ExecutorView::new(&prefix_executor)
-                    .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
+                executor: ExecutorView::new(&prefix_executor).with_project(
+                    &self.cr.mcr.known_contracts,
+                    &self.cr.mcr.invariant_literals,
+                    &self.cr.mcr.source_constants,
+                ),
                 target: call.call_details.target,
                 sender: call.sender,
                 function,
@@ -4517,8 +4529,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
             let executor = &evm.executor;
             let make_executor = || {
-                ExecutorView::new(executor)
-                    .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals)
+                ExecutorView::new(executor).with_project(
+                    &self.cr.mcr.known_contracts,
+                    &self.cr.mcr.invariant_literals,
+                    &self.cr.mcr.source_constants,
+                )
             };
             let should_stop = || self.cr.tcfg.early_exit.should_stop();
             let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
@@ -4612,6 +4627,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         // Target discovery runs under the project limit like `setUp`; the campaign cap is set
         // once the targets are selected.
         let mut executor = self.clone_executor();
+        self.explain_campaign_svm_reverts(&mut executor);
         if invariant_config.gas_report_samples == 0 {
             // The campaign never reads its call traces or revert diagnostics: a failure and the
             // last run are replayed on a fresh clone of the test executor, which keeps them. The
@@ -5119,6 +5135,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         executor: ExecutorView::new(&evm.executor).with_project(
                             &self.cr.mcr.known_contracts,
                             &self.cr.mcr.invariant_literals,
+                            &self.cr.mcr.source_constants,
                         ),
                         invariant_address: self.address,
                         sender: self.sender,
@@ -6312,7 +6329,20 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         if let Some(limit) = self.config.invariant.call_gas_limit {
             executor.set_gas_limit(limit.min(executor.gas_limit()));
         }
+        self.explain_campaign_svm_reverts(&mut executor);
         executor
+    }
+
+    /// Lets the campaign's calls to `svm.*` helpers, which have no code there, revert with an
+    /// explanation.
+    fn explain_campaign_svm_reverts(&self, executor: &mut Executor<FEN>) {
+        if self.config.symbolic.enabled {
+            explain_svm_reverts(
+                executor,
+                "svm.* symbolic helpers do not work in the invariant campaign, which runs \
+                 concretely; use vm.random* instead",
+            );
+        }
     }
 
     /// Clones the invariant executor with the storage of a symbolic counterexample applied.
@@ -6740,6 +6770,17 @@ fn apply_symbolic_storage<FEN: FoundryEvmNetwork>(
         }
     }
     Ok(())
+}
+
+/// Lets calls to `svm.*` helpers revert with `reason` in concrete runs, where they have no code.
+fn explain_svm_reverts<FEN: FoundryEvmNetwork>(executor: &mut Executor<FEN>, reason: &'static str) {
+    if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
+        cheats.core.symbolic_helper_revert = Some((
+            SYMBOLIC_VM_COMPAT_ADDRESS,
+            symbolic_vm_selectors().collect(),
+            CheatcodeError::encode(reason),
+        ));
+    }
 }
 
 fn frontier_selector(frontier: &FuzzBranchFrontierRecord) -> Option<Selector> {
