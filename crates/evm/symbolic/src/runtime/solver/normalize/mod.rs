@@ -22,7 +22,6 @@ pub(super) use mul_div::{shift_power, shifted_operands};
 /// cache.
 #[derive(Default)]
 pub(super) struct NormalizationCache {
-    normalized: HashMap<SymBoolExpr, SymBoolExpr>,
     requires_independent_context: HashMap<SymBoolExpr, bool>,
     /// Independent groups of conjuncts, simplified. The queries of a path differ in few groups.
     groups: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
@@ -35,7 +34,6 @@ pub(super) struct NormalizationCache {
 
 impl NormalizationCache {
     pub(super) fn clear(&mut self) {
-        self.normalized.clear();
         self.requires_independent_context.clear();
         self.groups.clear();
         self.sets.clear();
@@ -106,15 +104,7 @@ fn normalize_constraints_for_solver_uncached(
     let mut changed_conjuncts = HashSet::default();
     let normalized = normalize_constraint_batch(
         constraints.iter().map(|constraint| {
-            let normalized = if let Some(normalized) = cache.normalized.get(constraint) {
-                normalized.clone()
-            } else {
-                let normalized = normalize_bool_for_solver(cx, constraint.clone());
-                if !cx.timed_out() {
-                    insert_bounded(&mut cache.normalized, constraint.clone(), normalized.clone());
-                }
-                normalized
-            };
+            let normalized = normalize_bool_for_solver(cx, constraint.clone());
             if normalized != *constraint {
                 mark_conjuncts(&normalized, &mut changed_conjuncts);
             }
@@ -679,12 +669,19 @@ pub(super) fn sorted_bool_exprs_are_subset(
 
 /// Normalizes one boolean expression into an equivalent, solver-friendlier form.
 ///
-/// Every rewrite is optional, so once the run has timed out, the rest stays as it is.
+/// Every rewrite is optional, so once the run has timed out, the rest stays as it is. The rewrites
+/// of a flag normalize the conditions that it combines, several times each, so the results are
+/// memoized: otherwise the work doubles with each flag that a loop adds.
 pub(crate) fn normalize_bool_for_solver(cx: &mut SymCx, expr: SymBoolExpr) -> SymBoolExpr {
-    if cx.timed_out() {
+    if expr.as_const().is_some() || cx.timed_out() {
         return expr;
     }
-    expr.fold(cx, &mut normalize_bool_node_for_solver)
+    if let Some(normalized) = cx.solver_normalized_bool(&expr) {
+        return normalized;
+    }
+    let normalized = expr.fold(cx, &mut normalize_bool_node_for_solver);
+    cx.record_solver_normalized_bool(expr, normalized.clone());
+    normalized
 }
 
 impl SymBoolExpr {
@@ -845,6 +842,9 @@ fn normalize_cmp_for_solver(
                 return SymBoolExpr::and(cx, vec![nonzero, fits]);
             }
         }
+        if let Some(normalized) = normalize_signed_quotient_eq(cx, &left, &right) {
+            return normalized;
+        }
         for (difference, zero) in [(&left, &right), (&right, &left)] {
             if zero.as_const() == Some(U256::ZERO)
                 && let SymExprKind::BinOp(SymBinOp::Sub | SymBinOp::Xor, left, right) =
@@ -893,6 +893,72 @@ fn normalize_cmp_for_solver(
         SymCmpOp::Eq | SymCmpOp::Ult | SymCmpOp::Ule | SymCmpOp::Slt => {
             SymBoolExpr::cmp(cx, op, left, right)
         }
+    }
+}
+
+/// Rewrites solc's guard of a checked signed product with a constant, `sdiv(x * c, c) == x` or
+/// `x != 0 && sdiv(x * c, x) == c`, into the range of `x` in which the product does not overflow.
+///
+/// If the quotient gives the other factor back, the exact product is no further from zero than the
+/// word that was divided, so it did not wrap. Only `int256.min / -1` breaks this, as it wraps too.
+fn normalize_signed_quotient_eq(
+    cx: &mut SymCx,
+    left: &SymExpr,
+    right: &SymExpr,
+) -> Option<SymBoolExpr> {
+    [(left, right), (right, left)].into_iter().find_map(|(quotient, expected)| {
+        let (guarded, zero_condition) = match quotient.kind() {
+            SymExprKind::Ite(condition, zero, guarded) if zero.as_const() == Some(U256::ZERO) => {
+                (guarded, Some(condition))
+            }
+            _ => (quotient, None),
+        };
+        let SymExprKind::BinOp(SymBinOp::SDiv, product, divisor) = guarded.kind() else {
+            return None;
+        };
+        let (value, factor, wrapping) = match divisor.as_const() {
+            Some(factor) => (expected, factor, I256::MINUS_ONE),
+            None => (divisor, expected.as_const()?, I256::MIN),
+        };
+        let signed_factor = I256::from_raw(factor);
+        if signed_factor.is_zero()
+            || signed_factor == wrapping
+            || !is_constant_multiple(product, value, factor)
+            || zero_condition
+                .is_some_and(|condition| condition.zero_check_operand() != Some(divisor))
+        {
+            return None;
+        }
+        // Only the minimum has no negation, so the range for -1 ends at the maximum.
+        let [a, b] = [I256::MIN, I256::MAX]
+            .map(|limit| limit.checked_div(signed_factor).unwrap_or(I256::MAX));
+        let (min, max) = (a.min(b).into_raw(), a.max(b).into_raw());
+        let mut out_of_range = vec![SymBoolExpr::cmp_word_const(cx, SymCmpOp::Slt, value, min)];
+        if max != SIGNED_MAX {
+            let max = SymExpr::constant(cx, max);
+            out_of_range.push(SymBoolExpr::cmp(cx, SymCmpOp::Slt, max, value.clone()));
+        }
+        if divisor.as_const().is_none() {
+            out_of_range.push(SymBoolExpr::eq_word_const(cx, value, U256::ZERO));
+        }
+        Some(SymBoolExpr::or(cx, out_of_range).not(cx))
+    })
+}
+
+/// Returns whether `product` is `value * factor`, which construction writes as a shift if `factor`
+/// is a power of two.
+fn is_constant_multiple(product: &SymExpr, value: &SymExpr, factor: U256) -> bool {
+    match product.kind() {
+        SymExprKind::BinOp(SymBinOp::Mul, ..) => product
+            .other_operand(SymBinOp::Mul, value)
+            .is_some_and(|other| other.as_const() == Some(factor)),
+        SymExprKind::BinOp(SymBinOp::Shl, left, shift) => {
+            left == value
+                && shift.as_const().is_some_and(|shift| {
+                    shift < U256::from(256) && U256::ONE << shift.to::<usize>() == factor
+                })
+        }
+        _ => false,
     }
 }
 
@@ -2357,7 +2423,12 @@ impl ConstraintContext {
             return interval;
         }
 
-        let interval = self.structural_interval(expr, walk).or_else(explicit_bounds);
+        let known_bytes = || {
+            let max = expr.known_max();
+            (max != U256::MAX).then_some(WordInterval { min: U256::ZERO, max })
+        };
+        let interval =
+            self.structural_interval(expr, walk).or_else(known_bytes).or_else(explicit_bounds);
         let interval = interval.and_then(|interval| interval.with_bounds(lower, upper));
         walk.insert(expr.clone(), interval);
         interval
@@ -2533,7 +2604,10 @@ impl ConstraintContext {
                 if shift >= U256::from(256) {
                     return Some(WordInterval::exact(U256::ZERO));
                 }
-                let value = self.interval_cached(value, walk)?;
+                // Even an otherwise unbounded word is a uint256.
+                let value = self
+                    .interval_cached(value, walk)
+                    .unwrap_or(WordInterval { min: U256::ZERO, max: U256::MAX });
                 let shift = shift.to::<usize>();
                 Some(WordInterval { min: value.min >> shift, max: value.max >> shift })
             }
@@ -2712,7 +2786,7 @@ fn signed_non_negative_lower_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr
 
 /// Returns the smaller and larger side of a literal `a < b`, `a <= b`, or `!(b < a)` fact, and
 /// whether it is strict. Other forms, such as the strict `!(b <= a)`, are not matched.
-fn literal_order(fact: &SymBoolExpr) -> Option<(&SymExpr, &SymExpr, bool)> {
+pub(super) fn literal_order(fact: &SymBoolExpr) -> Option<(&SymExpr, &SymExpr, bool)> {
     match fact.kind() {
         SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => Some((left, right, true)),
         SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => Some((left, right, false)),
@@ -3208,7 +3282,10 @@ impl SymExpr {
         };
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
-        if then_check.contains_udiv() || else_check.contains_udiv() {
+        // Unless the check decides an arm, its parts only hide from the rules that the path knows
+        // the choice to be nonzero.
+        let decides_arm = then_check.as_const().is_some() || else_check.as_const().is_some();
+        if !decides_arm || then_check.contains_udiv() || else_check.contains_udiv() {
             cx.record_solver_zero_check(self.clone(), nonzero, None);
             return None;
         }
@@ -3758,17 +3835,8 @@ impl ConstraintContext {
 
         let bits = match expr.kind() {
             SymExprKind::Const(value) => value.bit_len().max(1),
-            SymExprKind::Var(_)
-            | SymExprKind::GasLeft(_)
-            | SymExprKind::Keccak { .. }
-            | SymExprKind::Hash { .. }
-            | SymExprKind::Not(_) => 256,
-            SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                if let Some(mask) = right.as_const() {
-                    self.unsigned_bits_cached(left, bit_widths, remaining)?.min(mask.bit_len())
-                } else {
-                    256
-                }
+            SymExprKind::BinOp(SymBinOp::And, left, right) if let Some(mask) = right.as_const() => {
+                self.unsigned_bits_cached(left, bit_widths, remaining)?.min(mask.bit_len())
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => self
                 .unsigned_bits_cached(left, bit_widths, remaining)?
@@ -3787,6 +3855,20 @@ impl ConstraintContext {
                         .min(256),
                 }
             }
+            SymExprKind::BinOp(SymBinOp::Shl, value, shift)
+                if let Some(shift) = shift.as_const().and_then(|shift| shift.try_into().ok()) =>
+            {
+                self.unsigned_bits_cached(value, bit_widths, remaining)?
+                    .saturating_add(shift)
+                    .min(256)
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, value, shift)
+                if let Some(shift) = shift.as_const().and_then(|shift| shift.try_into().ok()) =>
+            {
+                self.unsigned_bits_cached(value, bit_widths, remaining)?
+                    .saturating_sub(shift)
+                    .max(1)
+            }
             SymExprKind::BinOp(SymBinOp::UDiv, left, _) => {
                 self.unsigned_bits_cached(left, bit_widths, remaining)?
             }
@@ -3801,7 +3883,7 @@ impl ConstraintContext {
             SymExprKind::Ite(_, left, right) => self
                 .unsigned_bits_cached(left, bit_widths, remaining)?
                 .max(self.unsigned_bits_cached(right, bit_widths, remaining)?),
-            _ => 256,
+            _ => expr.known_max().bit_len().max(1),
         };
 
         let bits = self

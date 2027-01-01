@@ -224,9 +224,6 @@ performance claims.
 - Use `foundry-bench` when the claim is about elapsed time for a Foundry command
   on an existing Solidity project: `forge build`, cached rebuilds, `forge test`,
   fuzz-test replay, isolated tests, coverage, or focused symbolic tests.
-- For invariant or campaign-style benchmarking, use `foundry-scfuzzbench`; this
-  is the local equivalent of the `derek bench invariant`/`decofe bench
-  invariant` PR flow, which publishes a `scfuzzbench` event.
 - The local runners do not compare two local refs in one invocation. Run the
   baseline and candidate separately, with identical benchmark inputs, timeout,
   worker count, environment, target repository, and output schema.

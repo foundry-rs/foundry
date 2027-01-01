@@ -75,6 +75,9 @@ pub(crate) const PORTFOLIO_SCHEDULER_MAX_SPEED_BONUS: i64 = 100;
 
 // Solver query cache limits
 pub(crate) const SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES: usize = 4096;
+/// The SAT cache still takes the results of witnesses, refutations and queries up to this size.
+pub(crate) const SYMBOLIC_SOLVER_DECIDED_CACHE_MAX_ENTRIES: usize =
+    2 * SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES;
 pub(crate) const SYMBOLIC_SOLVER_MODEL_CACHE_MAX_ENTRIES: usize = 512;
 
 // Bounded witness search limits.

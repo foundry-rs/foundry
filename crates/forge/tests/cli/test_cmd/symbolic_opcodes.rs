@@ -1167,6 +1167,94 @@ contract SymbolicIndependentKeccakBranches {
     );
 }
 
+// Equal roots mean equal leaves through every level of a proof, however many there are.
+#[forgetest_init]
+fn symbolic_merkle_proofs_compare_leaves(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMerkleProofs.t.sol",
+        r#"
+contract SymbolicMerkleProofs {
+    bytes32 storedRoot;
+
+    function setUp() public {
+        bytes32[16] memory proof;
+        for (uint256 i; i < 16; ++i) {
+            proof[i] = keccak256(abi.encode("sibling", i));
+        }
+        storedRoot = root(keccak256(abi.encode(address(0xA11CE), uint256(100))), 0xa5, proof);
+    }
+
+    function root(bytes32 leaf, uint256 index, bytes32[16] memory proof)
+        internal
+        pure
+        returns (bytes32 node)
+    {
+        node = leaf;
+        for (uint256 i; i < 16; ++i) {
+            node = (index >> i) & 1 == 0
+                ? keccak256(abi.encodePacked(node, proof[i]))
+                : keccak256(abi.encodePacked(proof[i], node));
+        }
+    }
+
+    function shaRoot(bytes32 leaf, bytes32[16] memory proof) internal pure returns (bytes32 node) {
+        node = leaf;
+        for (uint256 i; i < 16; ++i) {
+            node = sha256(abi.encodePacked(node, proof[i]));
+        }
+    }
+
+    // A proof for one amount proves no other amount.
+    function checkAmount(address user, uint256 amount, uint256 other, bytes32[16] memory proof)
+        public
+        pure
+    {
+        require(amount != other);
+        bytes32 leaf = keccak256(abi.encodePacked(user, amount));
+        bytes32 otherLeaf = keccak256(abi.encodePacked(user, other));
+        assert(root(leaf, 0xa5, proof) != root(otherLeaf, 0xa5, proof));
+    }
+
+    // The last level hashes the other child of the root, which differs only if the proofs do.
+    function checkProofIsUnique(bytes32 leaf, bytes32[16] memory proof, bytes32 last) public pure {
+        bytes32 node = root(leaf, 0, proof);
+        proof[15] = last;
+        assert(root(leaf, 0, proof) != node);
+    }
+
+    function checkShaLeaf(bytes32 leaf, bytes32 other, bytes32[16] memory proof) public pure {
+        require(leaf != other);
+        assert(shaRoot(leaf, proof) != shaRoot(other, proof));
+    }
+
+    // Only the leaf that `setUp` hashed has a proof for the stored root.
+    function checkClaim(address user, uint256 amount, bytes32[16] memory proof) public view {
+        require(root(keccak256(abi.encode(user, amount)), 0xa5, proof) == storedRoot);
+        assert(user == address(0xA11CE) && amount == 100);
+    }
+
+    function checkNoClaim(address user, uint256 amount, bytes32[16] memory proof) public view {
+        assert(root(keccak256(abi.encode(user, amount)), 0xa5, proof) != storedRoot);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMerkleProofs")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicMerkleProofs.t.sol:SymbolicMerkleProofs
+[PASS] checkAmount(address,uint256,uint256,bytes32[16]) ([METRICS])
+[PASS] checkClaim(address,uint256,bytes32[16]) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoClaim(address,uint256,bytes32[16]) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkProofIsUnique(bytes32,bytes32[16],bytes32) ([METRICS])
+[PASS] checkShaLeaf(bytes32,bytes32,bytes32[16]) ([METRICS])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Equal lengths and equal bytes in range make two hashes equal, whatever solver command decides it.
 // Hashes that can differ must not be proved equal.
 #[forgetest_init]
