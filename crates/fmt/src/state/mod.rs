@@ -486,11 +486,18 @@ impl<'sess> State<'sess, '_> {
         } else {
             snip.to_owned()
         };
+        let continues_copy = self.copied.is_some_and(|copied| {
+            (copied.lo()..=copied.hi()).contains(&span.lo())
+                // The `\r` of a CRLF line break is not copied with the line after it.
+                || copied.hi() + BytePos(1) == span.lo() && self.char_at(copied.hi()) == Some('\r')
+        });
         if let Some(line_break) = text.find('\n') {
             // The length of the lines after the first one must not wrap what is printed before.
             let rest = text.split_off(line_break);
             if !text.is_empty() {
                 self.word(text);
+            } else if !continues_copy {
+                self.s.trim_trailing_space();
             }
             self.neverbreak();
             self.word(rest);
@@ -500,14 +507,7 @@ impl<'sess> State<'sess, '_> {
         }
         let span = span.with_hi(self.skip_trailing_spaces(span.hi()));
         self.copied = Some(match self.copied {
-            Some(copied)
-                if (copied.lo()..=copied.hi()).contains(&span.lo())
-                    // The `\r` of a CRLF line break is not copied with the line after it.
-                    || copied.hi() + BytePos(1) == span.lo()
-                        && self.char_at(copied.hi()) == Some('\r') =>
-            {
-                copied.to(span)
-            }
+            Some(copied) if continues_copy => copied.to(span),
             _ => span,
         });
         // Drop comments that are included in the span.
@@ -1228,12 +1228,16 @@ impl<'sess> State<'sess, '_> {
                     return None;
                 }
                 // The comment is copied verbatim below, which appends it to whatever was printed
-                // last. An isolated comment had a line of its own in the source, so give it that
-                // line back rather than gluing it to the previous statement. Anything printed after
-                // a `//` comment also needs a new line, or it becomes part of that comment.
+                // last. An isolated comment had a line of its own in the source, and a mixed one
+                // may have started its line, so give it that line back rather than gluing it to the
+                // previous statement. Anything printed after a `//` comment also needs a new line,
+                // or it becomes part of that comment.
                 let after_line_comment = matches!(self.last_token(), Some(Token::String(s))
                     if s.lines().last().is_some_and(|l| l.trim_start().starts_with("//")));
-                if cmnt.style.is_isolated() || after_line_comment {
+                if cmnt.style.is_isolated()
+                    || after_line_comment
+                    || cmnt.style.is_mixed() && self.starts_source_line(cmnt.pos())
+                {
                     if !self.is_bol_or_only_ind() {
                         self.s.trim_trailing_space();
                     }

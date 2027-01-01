@@ -4475,6 +4475,10 @@ fn disabled_code_may_end_the_file() {
             "// forgefmt: disable-start\ncontract  C {}\n",
         ),
         (
+            "// forgefmt: disable-start\ncontract  C {}\n// a  \n",
+            "// forgefmt: disable-start\ncontract  C {}\n// a  \n",
+        ),
+        (
             "contract C {}\n// forgefmt: disable-next-line\n/*  a */  ",
             "contract C {}\n// forgefmt: disable-next-line\n/*  a */\n",
         ),
@@ -4639,6 +4643,46 @@ fn disabled_comments_keep_the_spaces_beside_them() {
         }
     }
     /*  e */} // forgefmt: disable-line
+";
+    assert_formatted(source, expected);
+}
+
+#[test]
+fn disabled_lines_may_start_with_comments() {
+    let source = r"contract C {
+    function f() public {
+        if (a) { g(  );
+            /*  a */   } // forgefmt: disable-line
+        if (a  )
+        /*  b */   g(  ); // forgefmt: disable-line
+        try this.f() { g(  ); }
+        /*  c */   catch {} // forgefmt: disable-line
+        try this.f() {}
+            /*  d */   catch {} // forgefmt: disable-line
+        return (a  , b
+            /*  e */   ); // forgefmt: disable-line
+    }
+}
+";
+    let expected = r"contract C {
+    function f() public {
+        if (a) {
+            g();
+            /*  a */   } // forgefmt: disable-line
+        if (a)
+        /*  b */   g(  ); // forgefmt: disable-line
+        try this.f() {
+            g();
+        }
+        /*  c */   catch {} // forgefmt: disable-line
+        try this.f() {}
+            /*  d */   catch {} // forgefmt: disable-line
+        return (
+            a,
+            b
+            /*  e */   ); // forgefmt: disable-line
+    }
+}
 ";
     assert_formatted(source, expected);
 }

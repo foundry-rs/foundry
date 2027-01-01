@@ -3085,7 +3085,11 @@ impl<'ast> State<'_, 'ast> {
                     || (prev_block_multiline && (current_block_multiline || pos.is_last))
                 {
                     self.nbsp();
-                } else {
+                } else if self.peek_comment_before(catch_span.lo()).is_none_or(|cmnt| {
+                    // A comment that starts a disabled line has its own line break.
+                    !self.inline_config.is_disabled(cmnt.span)
+                        || !self.starts_source_line(cmnt.pos())
+                }) {
                     self.space();
                     self.s.offset(ind);
                 }
