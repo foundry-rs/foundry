@@ -1807,10 +1807,10 @@ impl<'ast> State<'_, 'ast> {
                 }
             }
             ast::ExprKind::Member(member_expr, ident) => {
-                // A comment that ends its line puts the member on a line of its own.
-                let breaks = self.has_comment_before_with(ident.span.lo(), |cmnt| {
-                    cmnt.pos() >= member_expr.span.hi() && self.breaks_line(cmnt)
-                });
+                // A comment beside the dot puts the member on a line of its own if the chain
+                // breaks.
+                let breaks =
+                    self.peek_comment_between(member_expr.span.hi(), ident.span.lo()).is_some();
                 self.print_member_or_call_chain(
                     member_expr,
                     MemberOrCallArgs::Member(self.estimate_size(ident.span), breaks),
@@ -2223,6 +2223,20 @@ impl<'ast> State<'_, 'ast> {
         }
     }
 
+    /// Whether the chain has comments beside its dots, behind which it can break.
+    fn has_comment_beside_dot(&self, expr: &ast::Expr<'_>) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Member(child, ident) => {
+                self.peek_comment_between(child.span.hi(), ident.span.lo()).is_some()
+                    || self.has_comment_beside_dot(child)
+            }
+            ast::ExprKind::Call(child, _)
+            | ast::ExprKind::CallOptions(child, _)
+            | ast::ExprKind::Index(child, _) => self.has_comment_beside_dot(child),
+            _ => false,
+        }
+    }
+
     fn print_member_or_call_chain<F>(
         &mut self,
         child_expr: &'ast ast::Expr<'ast>,
@@ -2268,6 +2282,7 @@ impl<'ast> State<'_, 'ast> {
                     && (is_call_chain(&child_expr.kind, true)
                         || !(no_cmnt_or_mixed
                             || matches!(&child_expr.kind, ast::ExprKind::CallOptions(..)))
+                        || self.has_comment_beside_dot(child_expr)
                         || !callee_fits_line
                         || (member_depth(0, child_expr) >= 2
                             && (!total_fits_line || member_or_args.has_comments())));

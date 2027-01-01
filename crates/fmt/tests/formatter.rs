@@ -5370,3 +5370,36 @@ fn values_below_a_comment_are_indented() {
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
 }
+
+#[test]
+fn chains_that_break_at_a_comment_are_indented() {
+    let source = r#"contract C {
+    function f() external {
+        firstObject. /* c */ someFunction({firstArgument: firstValue});
+        firstObject /* c */ .someFunction(firstArgument, secondArgument);
+        someValue = firstObject. /* c */ someFunction(firstArgument, second);
+        firstObject.someFunction({firstArgument: firstValue}). /* c */ secondMember;
+        firstObject /* c */ .someMember;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        firstObject /* c */
+            .someFunction({firstArgument: firstValue});
+        firstObject /* c */
+            .someFunction(firstArgument, secondArgument);
+        someValue = firstObject /* c */
+            .someFunction(firstArgument, second);
+        firstObject.someFunction({
+            firstArgument: firstValue
+        }) /* c */
+            .secondMember;
+        firstObject /* c */.someMember;
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 60, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}
