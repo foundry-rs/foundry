@@ -6,7 +6,7 @@ use super::symbolic_helpers::{
 use alloy_primitives::address;
 use foundry_config::InvariantDepthMode;
 use foundry_test_utils::{TestCommand, forgetest_init, str, util::OutputExt};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::ffi::OsStr;
 
 #[cfg(unix)]
@@ -216,6 +216,16 @@ contract SymbolicInvariantSetupStorage is Test {
         .root()
         .join("cache/invariant/failures/SymbolicInvariantSetupStorage/invariants/invariant_notHit");
 
+    let expected = str![[r#"
+...
+Ran 1 test for test/SymbolicInvariantSetupStorage.t.sol:SymbolicInvariantSetupStorage
+[FAIL: hit]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=useStore() [ARGS]
+ invariant_notHit() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]];
     assert_symbolic_witness(cmd.forge_fuse().args([
         "fuzz",
         "replay",
@@ -223,31 +233,13 @@ contract SymbolicInvariantSetupStorage is Test {
         "SymbolicInvariantSetupStorage",
     ]))
     .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicInvariantSetupStorage.t.sol:SymbolicInvariantSetupStorage
-[FAIL: hit]
-	[Sequence] (original: 1, shrunk: 1)
-		[SENDER] [SENDER] calldata=useStore() [ARGS]
- invariant_notHit() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
+    .stdout_eq(expected.clone());
     let persisted_failure: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&persisted_failure_path).unwrap()).unwrap();
     assert_eq!(persisted_failure["failure_site"], artifact["invariant_failure"]["site"]);
 
     cmd.forge_fuse().args(["test", "--rerun"]);
-    assert_symbolic_witness(&mut cmd).failure().stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicInvariantSetupStorage.t.sol:SymbolicInvariantSetupStorage
-[FAIL: hit]
-	[Sequence] (original: 1, shrunk: 1)
-		[SENDER] [SENDER] calldata=useStore() [ARGS]
- invariant_notHit() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
+    assert_symbolic_witness(&mut cmd).failure().stdout_eq(expected.clone());
 
     let artifact_path = artifact_ref["path"].as_str().expect("artifact path").to_string();
     assert_symbolic_witness(cmd.forge_fuse().args([
@@ -256,16 +248,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
         &artifact_path,
     ]))
     .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicInvariantSetupStorage.t.sol:SymbolicInvariantSetupStorage
-[FAIL: hit]
-	[Sequence] (original: 1, shrunk: 1)
-		[SENDER] [SENDER] calldata=useStore() [ARGS]
- invariant_notHit() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
+    .stdout_eq(expected);
 }
 
 #[forgetest_init]
@@ -2751,153 +2734,54 @@ Tip: Run `forge test --symbolic --rerun` to retry only the 2 failed tests
 
 "#]]);
 
-    assert_symbolic_witness(
-        prj.forge_command().args(symbolic_test("invariant_prankEndsWithHandlerCall")),
-    )
-    .failure()
-    .stdout_eq(str![[r#"
-...
+    for (contract, invariant, calls) in [
+        ("SymbolicHandlerPrankInvariant", "invariant_prankEndsWithHandlerCall", &["act"][..]),
+        ("SymbolicRepeatHandlerPrankInvariant", "invariant_prankStaysWithHandler", &["act", "act"]),
+        (
+            "SymbolicStoppedPrankInvariant",
+            "invariant_stoppedPrankStaysStopped",
+            &["start", "stop", "query"],
+        ),
+        (
+            "SymbolicRevertedPrankInvariant",
+            "invariant_revertedPrankStaysWithHandler",
+            &["arm", "query"],
+        ),
+        (
+            "SymbolicConsumedPrankInvariant",
+            "invariant_oneShotPrankEndsAfterOtherHandlerCalls",
+            &["arm", "ping", "query"],
+        ),
+        (
+            "SymbolicNestedPrankInvariant",
+            "invariant_otherHandlerPrankBlocksNestedPrank",
+            &["act", "nest"],
+        ),
+        ("SymbolicPrankOriginInvariant", "invariant_prankRestoresHandlerOrigin", &["act"]),
+    ] {
+        let len = calls.len();
+        let sequence = calls
+            .iter()
+            .map(|call| format!("\t\t[SENDER] [SENDER] calldata={call}() [ARGS]\n"))
+            .collect::<String>();
+        assert_symbolic_witness(prj.forge_command().args(symbolic_test(invariant)))
+            .failure()
+            .stdout_eq(format!(
+                r#"...
 Failing tests:
-Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicHandlerPrankInvariant
+Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:{contract}
 [FAIL: panic: assertion failed (0x01)]
-	[Sequence] (original: 1, shrunk: 1)
-		[SENDER] [SENDER] calldata=act() [ARGS]
- invariant_prankEndsWithHandlerCall() ([METRICS])
+	[Sequence] (original: {len}, shrunk: {len})
+{sequence} {invariant}() ([METRICS])
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
 Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
-
-"#]]);
-
-    assert_symbolic_witness(prj.forge_command().args(symbolic_test("invariant_prankStaysWithHandler")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicRepeatHandlerPrankInvariant
-[FAIL: panic: assertion failed (0x01)]
-	[Sequence] (original: 2, shrunk: 2)
-		[SENDER] [SENDER] calldata=act() [ARGS]
-		[SENDER] [SENDER] calldata=act() [ARGS]
- invariant_prankStaysWithHandler() ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
-
-[SEED] (use `--fuzz-seed` to reproduce)
-
-"#]]);
-
-    assert_symbolic_witness(
-        prj.forge_command().args(symbolic_test("invariant_stoppedPrankStaysStopped")),
-    )
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicStoppedPrankInvariant
-[FAIL: panic: assertion failed (0x01)]
-	[Sequence] (original: 3, shrunk: 3)
-		[SENDER] [SENDER] calldata=start() [ARGS]
-		[SENDER] [SENDER] calldata=stop() [ARGS]
-		[SENDER] [SENDER] calldata=query() [ARGS]
- invariant_stoppedPrankStaysStopped() ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
-
-[SEED] (use `--fuzz-seed` to reproduce)
-
-"#]]);
-
-    assert_symbolic_witness(prj.forge_command().args(symbolic_test("invariant_revertedPrankStaysWithHandler")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicRevertedPrankInvariant
-[FAIL: panic: assertion failed (0x01)]
-	[Sequence] (original: 2, shrunk: 2)
-		[SENDER] [SENDER] calldata=arm() [ARGS]
-		[SENDER] [SENDER] calldata=query() [ARGS]
- invariant_revertedPrankStaysWithHandler() ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
-
-[SEED] (use `--fuzz-seed` to reproduce)
-
-"#]]);
-
-    assert_symbolic_witness(prj.forge_command().args(symbolic_test("invariant_oneShotPrankEndsAfterOtherHandlerCalls")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicConsumedPrankInvariant
-[FAIL: panic: assertion failed (0x01)]
-	[Sequence] (original: 3, shrunk: 3)
-		[SENDER] [SENDER] calldata=arm() [ARGS]
-		[SENDER] [SENDER] calldata=ping() [ARGS]
-		[SENDER] [SENDER] calldata=query() [ARGS]
- invariant_oneShotPrankEndsAfterOtherHandlerCalls() ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
-
-[SEED] (use `--fuzz-seed` to reproduce)
-
-"#]]);
-
-    assert_symbolic_witness(
-        prj.forge_command().args(symbolic_test("invariant_otherHandlerPrankBlocksNestedPrank")),
-    )
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicNestedPrankInvariant
-[FAIL: panic: assertion failed (0x01)]
-	[Sequence] (original: 2, shrunk: 2)
-		[SENDER] [SENDER] calldata=act() [ARGS]
-		[SENDER] [SENDER] calldata=nest() [ARGS]
- invariant_otherHandlerPrankBlocksNestedPrank() ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
-
-[SEED] (use `--fuzz-seed` to reproduce)
-
-"#]]);
-
-    assert_symbolic_witness(
-        prj.forge_command().args(symbolic_test("invariant_prankRestoresHandlerOrigin")),
-    )
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicPrankOriginInvariant
-[FAIL: panic: assertion failed (0x01)]
-	[Sequence] (original: 1, shrunk: 1)
-		[SENDER] [SENDER] calldata=act() [ARGS]
- invariant_prankRestoresHandlerOrigin() ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
-
-[SEED] (use `--fuzz-seed` to reproduce)
-
-"#]]);
+"#
+            ));
+    }
 
     let result = invariant_result(&mut cmd, "invariant_restoredOriginEndsWithHandlerCall", true);
     assert_eq!(result["symbolic"]["status"], "pass", "{result}");
@@ -3465,99 +3349,36 @@ contract AfterPredicateAssumption is PredicateAssumptionBase {
 "#,
     );
 
-    cmd.args(symbolic_test_json("invariant_condition"))
-        .assert_json_stdout_with_status(
-            false,
-            str![[r#"
-{
-  "test/SymbolicPredicateAssumptions.t.sol:ConstantPredicateAssumption": {
-    "test_results": {
-      "invariant_condition()": {
-        "status": "Failure",
-        "symbolic": {
-          "status": "incomplete",
-          "incomplete": {
-            "kind": "stuck",
-            "reason": "unsupported symbolic execution feature: vm.assume may reject an invariant predicate"
-          },
-          "...": "{...}"
-        },
-        "...": "{...}"
-      }
-    },
-    "...": "{...}"
-  },
-  "test/SymbolicPredicateAssumptions.t.sol:MixedPredicateAssumption": {
-    "test_results": {
-      "invariant_condition()": {
-        "status": "Success",
-        "symbolic": {
-          "status": "incomplete",
-          "incomplete": {
-            "kind": "stuck",
-            "reason": "unsupported symbolic execution feature: vm.assume may reject an invariant predicate"
-          },
-          "...": "{...}"
-        },
-        "...": "{...}"
-      }
-    },
-    "...": "{...}"
-  },
-  "test/SymbolicPredicateAssumptions.t.sol:BranchedPredicateAssumption": {
-    "test_results": {
-      "invariant_condition()": {
-        "status": "Success",
-        "symbolic": {
-          "status": "incomplete",
-          "incomplete": {
-            "kind": "stuck",
-            "reason": "unsupported symbolic execution feature: vm.assume may reject an invariant predicate"
-          },
-          "...": "{...}"
-        },
-        "...": "{...}"
-      }
-    },
-    "...": "{...}"
-  },
-  "test/SymbolicPredicateAssumptions.t.sol:CaughtPredicateAssumption": {
-    "test_results": {
-      "invariant_condition()": {
-        "status": "Success",
-        "symbolic": {
-          "status": "incomplete",
-          "incomplete": {
-            "kind": "stuck",
-            "reason": "unsupported symbolic execution feature: vm.assume may reject an invariant predicate"
-          },
-          "...": "{...}"
-        },
-        "...": "{...}"
-      }
-    },
-    "...": "{...}"
-  },
-  "test/SymbolicPredicateAssumptions.t.sol:AfterPredicateAssumption": {
-    "test_results": {
-      "invariant_condition()": {
-        "status": "Success",
-        "symbolic": {
-          "status": "incomplete",
-          "incomplete": {
-            "kind": "stuck",
-            "reason": "unsupported symbolic execution feature: vm.assume may reject an invariant predicate"
-          },
-          "...": "{...}"
-        },
-        "...": "{...}"
-      }
-    },
-    "...": "{...}"
-  }
-}
-"#]],
-        );
+    let suite = |status: &str| {
+        json!({
+            "test_results": {
+                "invariant_condition()": {
+                    "status": status,
+                    "symbolic": {
+                        "status": "incomplete",
+                        "incomplete": {
+                            "kind": "stuck",
+                            "reason": "unsupported symbolic execution feature: vm.assume may reject an invariant predicate"
+                        },
+                        "...": "{...}"
+                    },
+                    "...": "{...}"
+                }
+            },
+            "...": "{...}"
+        })
+    };
+    cmd.args(symbolic_test_json("invariant_condition")).assert_json_stdout_with_status(
+        false,
+        json!({
+            "test/SymbolicPredicateAssumptions.t.sol:ConstantPredicateAssumption": suite("Failure"),
+            "test/SymbolicPredicateAssumptions.t.sol:MixedPredicateAssumption": suite("Success"),
+            "test/SymbolicPredicateAssumptions.t.sol:BranchedPredicateAssumption": suite("Success"),
+            "test/SymbolicPredicateAssumptions.t.sol:CaughtPredicateAssumption": suite("Success"),
+            "test/SymbolicPredicateAssumptions.t.sol:AfterPredicateAssumption": suite("Success"),
+        })
+        .to_string(),
+    );
 }
 
 #[forgetest_init]
