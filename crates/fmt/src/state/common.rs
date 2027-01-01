@@ -272,7 +272,11 @@ impl<'ast> State<'_, 'ast> {
 
             // Bound the scan to the closing paren. Unbounded, it reaches past the list and claims a
             // comment that trails whatever follows it, such as the modifiers of a function type.
-            if !state.print_trailing_comment(span.hi(), Some(pos_hi)) && skip_break {
+            let last_style = state.print_comments(
+                pos_hi,
+                CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+            );
+            if last_style.is_none_or(|style| style.is_mixed()) && skip_break {
                 state.neverbreak();
             } else {
                 state.break_offset_if_not_bol(0, -state.ind, false);

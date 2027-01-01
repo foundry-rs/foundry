@@ -6155,3 +6155,53 @@ contract E is A /* a */, B {
         }
     }
 }
+
+#[test]
+fn comments_behind_catch_parameters_stay_in_the_list() {
+    let source = r#"contract C {
+    function f() external {
+        try this.f() {} catch Error(string memory /* r */) {}
+        try this.f() {} catch Error(string memory /* r */) { a(); }
+        try this.f() {} catch (bytes memory /* r */) { a(); }
+        try this.f() {} catch Error(/* l */ string memory) { a(); }
+        try this.f() {} catch Error(string memory /* r */ /* s */) { a(); b(); }
+        try this.f() {} catch Error(string /* q */ memory /* r */) { a(); b(); }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        try this.f() {} catch Error(string memory /* r */) {}
+        try this.f() {}
+        catch Error(string memory /* r */) {
+            a();
+        }
+        try this.f() {}
+        catch (bytes memory /* r */) {
+            a();
+        }
+        try this.f() {}
+        catch Error(
+            /* l */
+            string memory
+        ) {
+            a();
+        }
+        try this.f() {}
+        catch Error(string memory /* r */ /* s */) {
+            a();
+            b();
+        }
+        try this.f() {}
+        catch Error(
+            string /* q */ memory /* r */
+        ) {
+            a();
+            b();
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+}
