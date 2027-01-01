@@ -1684,8 +1684,8 @@ impl<'sess> State<'sess, '_> {
                     config.hardbreak(&mut self.s);
                 } else if !self.is_bol_or_only_ind() && !keeps_gap {
                     let no_break = never_break || config.mixed_no_break_prev || glue;
-                    if (no_break || after_nbsp) && !starts_line && cmnt.lines.len() > 1 {
-                        self.neverbreak(); // the line breaks inside the comment, not before it
+                    if (no_break || after_nbsp) && !starts_line && self.breaks_line(&cmnt) {
+                        self.neverbreak(); // the line breaks at the comment, not before it
                     }
                     match (no_break, config.mixed_prev_space) {
                         _ if after_nbsp => (),

@@ -5198,3 +5198,32 @@ fn one_line_yul_blocks_break_at_the_line_limit() {
         assert_formatted_with(config(line.len() - 1), &expected, &expected);
     }
 }
+
+#[test]
+fn code_is_measured_without_comments_that_end_a_list() {
+    let source = r#"contract C {
+    function f() external {
+        if (errorSelector == bytes4(0x4e487b71) /* Panic(uint256) */ ) {
+            a();
+        }
+        require(errorSelector == bytes4(0x4e487b71) /* Panic(uint256) */ );
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (
+            errorSelector == bytes4(0x4e487b71) /* Panic(uint256) */
+        ) {
+            a();
+        }
+        require(
+            errorSelector == bytes4(0x4e487b71) /* Panic(uint256) */
+        );
+    }
+}
+"#;
+    let config = || FormatterConfig { line_length: 60, ..Default::default() };
+    assert_formatted_with(config(), source, expected);
+    assert_formatted_with(config(), expected, expected);
+}
