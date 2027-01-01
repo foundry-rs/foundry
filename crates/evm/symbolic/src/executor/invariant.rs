@@ -36,15 +36,21 @@ fn record_candidate_limitation(
 }
 
 impl SymbolicExecutor {
+    /// Checks `invariant`, and then `after_invariant`, on `state`, which the sequence `steps`
+    /// reached.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn execute_invariant_check(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
+        steps: &[SequenceStepTemplate],
         invariant_address: Address,
         invariant: &Function,
         after_invariant: Option<&Function>,
+        inductive_step: bool,
         completed_paths: &mut usize,
-    ) -> Result<Vec<InvariantCheckOutcome>, SymbolicError> {
+    ) -> Result<InvariantCheckOutcome, SymbolicError> {
+        let kind = SymbolicInvariantCounterexampleKind::Predicate;
         let mut call = self.prepare_invariant_call(
             executor,
             state.clone(),
@@ -53,24 +59,32 @@ impl SymbolicExecutor {
             false,
         )?;
 
-        let mut checked = Vec::new();
+        let cut_loops = self.cut_loops.len();
+        let mut checks = Vec::new();
+        let mut refuted = false;
         while let Some(mut outcome) =
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
-            if outcome.failed() {
-                return Ok(vec![InvariantCheckOutcome { failed: true, state: outcome.state }]);
+            if !outcome.failed() {
+                checks.push(outcome.state);
+            } else if !self.base_reads_agree(executor, &mut outcome.state)? {
+                refuted = true;
+            } else if let Some(counterexample) = self.invariant_counterexample(
+                kind,
+                steps,
+                &outcome.state,
+                inductive_step,
+                *completed_paths,
+            )? {
+                return Ok(InvariantCheckOutcome::Failed(counterexample));
             }
+        }
+        let Some(after_invariant) = after_invariant.filter(|_| !checks.is_empty()) else {
+            return Ok(InvariantCheckOutcome::Completed { checks, refuted });
+        };
 
-            let Some(after_invariant) = after_invariant else {
-                checked.push(InvariantCheckOutcome { failed: false, state: outcome.state });
-                continue;
-            };
-
-            // Concrete invariant checks do not commit predicate state before invoking
-            // `afterInvariant`. Retain the predicate's path state while restoring the unchanged
-            // post-handler world.
-            let mut after_state = state.clone();
-            after_state.take_noncommitting_check_state(&mut outcome.state);
+        let mut after_checks = Vec::new();
+        for after_state in self.states_after_check(executor, state, checks, cut_loops) {
             let mut after_call = self.prepare_invariant_call(
                 executor,
                 after_state,
@@ -78,18 +92,60 @@ impl SymbolicExecutor {
                 after_invariant,
                 false,
             )?;
-            while let Some(after_outcome) =
+            while let Some(mut outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
-                let failed = after_outcome.failed();
-                let checked_outcome = InvariantCheckOutcome { failed, state: after_outcome.state };
-                if failed {
-                    return Ok(vec![checked_outcome]);
+                if !outcome.failed() {
+                    after_checks.push(outcome.state);
+                } else if !self.base_reads_agree(executor, &mut outcome.state)? {
+                    refuted = true;
+                } else if let Some(counterexample) = self.invariant_counterexample(
+                    kind,
+                    steps,
+                    &outcome.state,
+                    inductive_step,
+                    *completed_paths,
+                )? {
+                    return Ok(InvariantCheckOutcome::Failed(counterexample));
                 }
-                checked.push(checked_outcome);
             }
         }
-        Ok(checked)
+        Ok(InvariantCheckOutcome::Completed { checks: after_checks, refuted })
+    }
+
+    /// Returns the states from which a run goes on after a check of `state` whose paths passed in
+    /// the states `checks`. The check started when `cut_loops` loops had been cut.
+    ///
+    /// Concrete invariant checks do not commit what they change, so the run goes on from `state`
+    /// itself. If a path of the check recorded something that the replay needs, it goes on from
+    /// each of these paths instead. They miss the part of `state` in which `symbolic.loop` dropped
+    /// a path of the check, so the run then goes on from `state` as well.
+    pub(super) fn states_after_check(
+        &self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        mut checks: Vec<PathState>,
+        cut_loops: usize,
+    ) -> Vec<PathState> {
+        if !checks.iter().any(|check| check.check_binds_later_steps(state, executor)) {
+            return vec![state.clone()];
+        }
+        let rest = (self.cut_loops.len() > cut_loops).then(|| {
+            let mut rest = state.clone();
+            // The replay of a sequence whose checks use these values is not supported.
+            for check in &checks {
+                if check.svm_returns.len() > rest.svm_returns.len() {
+                    rest.svm_returns.clone_from(&check.svm_returns);
+                }
+            }
+            rest
+        });
+        let bound = checks.iter_mut().map(|check| {
+            let mut next = state.clone();
+            next.take_noncommitting_check_state(check);
+            next
+        });
+        bound.chain(rest).collect()
     }
 
     /// Executes `invariant` in pre-state assumption mode on `state`, returning one clone of
@@ -161,23 +217,17 @@ impl SymbolicExecutor {
         base_state.world.set_unbounded(self.config.unbounded);
 
         let set_up_after_invariant = input.after_invariant.filter(|_| input.min_depth == 0);
-        for outcome in self.execute_invariant_check(
+        if let InvariantCheckOutcome::Failed(counterexample) = self.execute_invariant_check(
             &input.executor,
             &base_state,
+            &[],
             input.invariant_address,
             input.invariant,
             set_up_after_invariant,
+            false,
             completed_paths,
         )? {
-            if outcome.failed {
-                return self.invariant_counterexample(
-                    SymbolicInvariantCounterexampleKind::Predicate,
-                    &[],
-                    &outcome.state,
-                    false,
-                    *completed_paths,
-                );
-            }
+            return Ok(counterexample);
         }
 
         let mut reaches_new_target = false;
@@ -225,45 +275,62 @@ impl SymbolicExecutor {
                                 constraints,
                             )?;
 
-                            while let Some(outcome) = self.execute_sequence_call_next(
+                            while let Some(mut outcome) = self.execute_sequence_call_next(
                                 &input.executor,
                                 &mut call,
                                 completed_paths,
                             )? {
                                 let mut steps = sequence.steps.clone();
                                 steps.push(step.clone());
-                                if let Some(targets) = &input.dynamic_targets
-                                    && !reaches_new_target
+                                if !reaches_new_target
                                     && !matches!(outcome.status, CallStatus::Failure)
                                 {
-                                    reaches_new_target = self.reaches_new_target(
-                                        &input.executor,
+                                    let touched =
+                                        outcome.state.touched_accounts(&input.executor, sender);
+                                    reaches_new_target = self.may_add_target_for_inductive(
+                                        input,
                                         &outcome.state,
-                                        input.invariant_address,
-                                        targets,
+                                        &touched,
                                     )?;
                                 }
 
                                 let failed = outcome.failed();
+                                if (matches!(outcome.status, CallStatus::Failure)
+                                    || (input.fail_on_revert && failed))
+                                    && !self
+                                        .base_reads_agree(&input.executor, &mut outcome.state)?
+                                {
+                                    continue;
+                                }
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
-                                        return self.invariant_counterexample(
-                                            SymbolicInvariantCounterexampleKind::Handler,
-                                            &steps,
-                                            &outcome.state,
-                                            false,
-                                            *completed_paths,
-                                        );
-                                    }
-                                    CallStatus::Revert | CallStatus::ExceptionalHalt => {
-                                        if input.fail_on_revert && failed {
-                                            return self.invariant_counterexample(
-                                                SymbolicInvariantCounterexampleKind::Predicate,
+                                        if let Some(counterexample) = self
+                                            .invariant_counterexample(
+                                                SymbolicInvariantCounterexampleKind::Handler,
                                                 &steps,
                                                 &outcome.state,
                                                 false,
                                                 *completed_paths,
-                                            );
+                                            )?
+                                        {
+                                            return Ok(counterexample);
+                                        }
+                                        continue;
+                                    }
+                                    CallStatus::Revert | CallStatus::ExceptionalHalt => {
+                                        if input.fail_on_revert && failed {
+                                            if let Some(counterexample) = self
+                                                .invariant_counterexample(
+                                                    SymbolicInvariantCounterexampleKind::Predicate,
+                                                    &steps,
+                                                    &outcome.state,
+                                                    false,
+                                                    *completed_paths,
+                                                )?
+                                            {
+                                                return Ok(counterexample);
+                                            }
+                                            continue;
                                         }
                                         self.apply_reverted_top_level_effects(
                                             &sequence.state,
@@ -273,27 +340,28 @@ impl SymbolicExecutor {
                                     CallStatus::Success => outcome.state,
                                 };
 
-                                for mut invariant_outcome in self.execute_invariant_check(
+                                let cut_loops = self.cut_loops.len();
+                                let checks = match self.execute_invariant_check(
                                     &input.executor,
                                     &post_state,
+                                    &steps,
                                     input.invariant_address,
                                     input.invariant,
                                     None,
+                                    false,
                                     completed_paths,
                                 )? {
-                                    if invariant_outcome.failed {
-                                        return self.invariant_counterexample(
-                                            SymbolicInvariantCounterexampleKind::Predicate,
-                                            &steps,
-                                            &invariant_outcome.state,
-                                            false,
-                                            *completed_paths,
-                                        );
+                                    InvariantCheckOutcome::Failed(counterexample) => {
+                                        return Ok(counterexample);
                                     }
-                                    let mut state = post_state.clone();
-                                    state.take_noncommitting_check_state(
-                                        &mut invariant_outcome.state,
-                                    );
+                                    InvariantCheckOutcome::Completed { checks, .. } => checks,
+                                };
+                                for state in self.states_after_check(
+                                    &input.executor,
+                                    &post_state,
+                                    checks,
+                                    cut_loops,
+                                ) {
                                     // If a concrete campaign can end at this depth, also verify
                                     // `afterInvariant` as a terminal check without carrying its
                                     // paths into longer sequences.
@@ -307,21 +375,28 @@ impl SymbolicExecutor {
                                             after_invariant,
                                             false,
                                         )?;
-                                        while let Some(after_outcome) = self
+                                        while let Some(mut after_outcome) = self
                                             .execute_sequence_call_next(
                                                 &input.executor,
                                                 &mut after_call,
                                                 completed_paths,
                                             )?
                                         {
-                                            if after_outcome.failed() {
-                                                return self.invariant_counterexample(
+                                            if after_outcome.failed()
+                                                && self.base_reads_agree(
+                                                    &input.executor,
+                                                    &mut after_outcome.state,
+                                                )?
+                                                && let Some(counterexample) = self
+                                                    .invariant_counterexample(
                                                     SymbolicInvariantCounterexampleKind::Predicate,
                                                     &steps,
                                                     &after_outcome.state,
                                                     false,
                                                     *completed_paths,
-                                                );
+                                                )?
+                                            {
+                                                return Ok(counterexample);
                                             }
                                         }
                                     }
@@ -473,22 +548,22 @@ impl SymbolicExecutor {
                                     constraints,
                                 )?;
 
-                                while let Some(outcome) = self.execute_sequence_call_next(
+                                while let Some(mut outcome) = self.execute_sequence_call_next(
                                     &input.executor,
                                     &mut call,
                                     completed_paths,
                                 )? {
                                     let mut steps = sequence.steps.clone();
                                     steps.push(step.clone());
-                                    if let Some(targets) = &input.dynamic_targets
-                                        && !reaches_new_target
+                                    if !reaches_new_target
                                         && !matches!(outcome.status, CallStatus::Failure)
                                     {
-                                        reaches_new_target = self.reaches_new_target(
-                                            &input.executor,
+                                        let touched =
+                                            outcome.state.touched_accounts(&input.executor, sender);
+                                        reaches_new_target = self.may_add_target_for_inductive(
+                                            input,
                                             &outcome.state,
-                                            input.invariant_address,
-                                            targets,
+                                            &touched,
                                         )?;
                                     }
 
@@ -503,23 +578,37 @@ impl SymbolicExecutor {
                                         };
                                     match status {
                                         CallStatus::Failure => {
-                                            return self.invariant_counterexample(
-                                                SymbolicInvariantCounterexampleKind::Handler,
-                                                &steps,
-                                                &outcome.state,
-                                                true,
-                                                *completed_paths,
-                                            );
+                                            if self.base_reads_agree(
+                                                &input.executor,
+                                                &mut outcome.state,
+                                            )? && let Some(counterexample) = self
+                                                .invariant_counterexample(
+                                                    SymbolicInvariantCounterexampleKind::Handler,
+                                                    &steps,
+                                                    &outcome.state,
+                                                    true,
+                                                    *completed_paths,
+                                                )?
+                                            {
+                                                return Ok(counterexample);
+                                            }
                                         }
                                         CallStatus::Revert | CallStatus::ExceptionalHalt => {
                                             if input.fail_on_revert && failed {
-                                                return self.invariant_counterexample(
+                                                if self.base_reads_agree(
+                                                    &input.executor,
+                                                    &mut outcome.state,
+                                                )? && let Some(counterexample) = self
+                                                    .invariant_counterexample(
                                                     SymbolicInvariantCounterexampleKind::Predicate,
                                                     &steps,
                                                     &outcome.state,
                                                     true,
                                                     *completed_paths,
-                                                );
+                                                )? {
+                                                    return Ok(counterexample);
+                                                }
+                                                continue;
                                             }
                                             // Reverted calls roll back normal EVM state writes
                                             // (including `vm.deal`/`vm.setNonce`, which Forge's
@@ -543,31 +632,25 @@ impl SymbolicExecutor {
                                             {
                                                 self.defer_incomplete(reason);
                                             }
-                                            let state_changed = reverted_state
-                                                .reverted_call_changed_state(&sequence.state);
+                                            let state_changed =
+                                                reverted_state.call_changed_state(&sequence.state);
                                             if is_final_step
                                                 && (state_changed
                                                     || input.after_invariant.is_some())
                                             {
-                                                for invariant_outcome in self
-                                                    .execute_invariant_check(
-                                                        &input.executor,
-                                                        &reverted_state,
-                                                        input.invariant_address,
-                                                        input.invariant,
-                                                        input.after_invariant,
-                                                        completed_paths,
-                                                    )?
-                                                {
-                                                    if invariant_outcome.failed {
-                                                        return self.invariant_counterexample(
-                                                            SymbolicInvariantCounterexampleKind::Predicate,
-                                                            &steps,
-                                                            &invariant_outcome.state,
-                                                            true,
-                                                            *completed_paths,
-                                                        );
-                                                    }
+                                                if let InvariantCheckOutcome::Failed(
+                                                    counterexample,
+                                                ) = self.execute_invariant_check(
+                                                    &input.executor,
+                                                    &reverted_state,
+                                                    &steps,
+                                                    input.invariant_address,
+                                                    input.invariant,
+                                                    input.after_invariant,
+                                                    true,
+                                                    completed_paths,
+                                                )? {
+                                                    return Ok(counterexample);
                                                 }
                                             } else if !is_final_step && state_changed {
                                                 for assumed in self.execute_invariant_assume(
@@ -600,25 +683,19 @@ impl SymbolicExecutor {
                                                 &mut invalidated,
                                             )?;
                                             if is_final_step {
-                                                for invariant_outcome in self
-                                                    .execute_invariant_check(
-                                                        &input.executor,
-                                                        &post_state,
-                                                        input.invariant_address,
-                                                        input.invariant,
-                                                        input.after_invariant,
-                                                        completed_paths,
-                                                    )?
-                                                {
-                                                    if invariant_outcome.failed {
-                                                        return self.invariant_counterexample(
-                                                            SymbolicInvariantCounterexampleKind::Predicate,
-                                                            &steps,
-                                                            &invariant_outcome.state,
-                                                            true,
-                                                            *completed_paths,
-                                                        );
-                                                    }
+                                                if let InvariantCheckOutcome::Failed(
+                                                    counterexample,
+                                                ) = self.execute_invariant_check(
+                                                    &input.executor,
+                                                    &post_state,
+                                                    &steps,
+                                                    input.invariant_address,
+                                                    input.invariant,
+                                                    input.after_invariant,
+                                                    true,
+                                                    completed_paths,
+                                                )? {
+                                                    return Ok(counterexample);
                                                 }
                                             } else {
                                                 for assumed in self.execute_invariant_assume(
@@ -886,13 +963,16 @@ impl SymbolicExecutor {
                     }
 
                     for state in candidate_states {
-                        match self.materialize_sequence(
-                            std::slice::from_ref(&step),
-                            &state,
-                            false,
-                            false,
-                        ) {
-                            Ok(mut materialized) => {
+                        match self.witness_model(&state, false).and_then(|model| {
+                            self.materialize_sequence(
+                                std::slice::from_ref(&step),
+                                &state,
+                                model,
+                                false,
+                                false,
+                            )
+                        }) {
+                            Ok((mut materialized, _)) => {
                                 let step = materialized
                                     .steps
                                     .pop()
@@ -944,8 +1024,6 @@ impl SymbolicExecutor {
         state.state_snapshot_failure = false;
         // Like Forge, a `vm.assumeNoRevert` ends with the root call.
         state.assume_no_revert_next_call = None;
-        // Each sequence call runs with a fresh block hash overlay.
-        state.block.block_hashes.clear();
         // Forge drops an origin that equals the one of the transaction that ran, so whether a
         // symbolic one still replaces the origin of this call stays open.
         if state.pranks.origin_override.as_ref().is_some_and(|origin| origin.as_const().is_none()) {
@@ -955,6 +1033,7 @@ impl SymbolicExecutor {
         let callvalue = SymExpr::zero(&mut self.cx);
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
+        state.frame.code_address = code_address;
         state.constraints.extend(constraints);
         Ok(SequenceCall {
             code,
@@ -1066,6 +1145,11 @@ impl SymbolicExecutor {
     }
 
     /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    ///
+    /// Returns `None` if the model of `state` breaks a constraint with real hashes, which leaves
+    /// the run incomplete, or if it needs unwritten storage, which the replay reads as zero. The
+    /// run then looks for another one, and reports the first that needs unwritten storage only if
+    /// it finds none.
     pub(super) fn invariant_counterexample(
         &mut self,
         kind: SymbolicInvariantCounterexampleKind,
@@ -1073,32 +1157,50 @@ impl SymbolicExecutor {
         state: &PathState,
         inductive_step: bool,
         completed_paths: usize,
-    ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
-        let MaterializedSequence { steps: sequence, storage, inductive_prestate } =
-            self.materialize_sequence(steps, state, true, inductive_step)?;
-        Ok(SymbolicInvariantRunResult::Counterexample {
+    ) -> Result<Option<SymbolicInvariantRunResult>, SymbolicError> {
+        let model = match self.witness_model(state, true) {
+            Ok(model) => model,
+            // Other sequences may still fail with a model that validates.
+            Err(SymbolicError::InvalidKeccakModel) => {
+                self.defer_over_hard_arithmetic(DeferredIncomplete::InvalidKeccakModel);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let (MaterializedSequence { steps: sequence, storage, inductive_prestate }, model) =
+            self.materialize_sequence(steps, state, model, true, inductive_step)?;
+        let needs_unwritten_storage =
+            !inductive_step && self.model_needs_unwritten_storage(state, &model);
+        let counterexample = SymbolicInvariantRunResult::Counterexample {
             kind,
             sequence,
             storage,
             inductive_prestate,
             inductive_step,
             from_loop_invariant: state.from_loop_invariant_havoc,
+            needs_unwritten_storage: needs_unwritten_storage
+                && !self.folded_slots.may_miss_alias(&self.cx),
             stats: self.stats_with_paths(completed_paths),
-        })
+        };
+        if needs_unwritten_storage {
+            self.unwritten_storage_sequence.get_or_insert(counterexample);
+            return Ok(None);
+        }
+        Ok(Some(counterexample))
     }
 
     fn materialize_sequence(
         &mut self,
         steps: &[SequenceStepTemplate],
         state: &PathState,
+        model: SymbolicModel,
         counterexample: bool,
         inductive_step: bool,
-    ) -> Result<MaterializedSequence, SymbolicError> {
+    ) -> Result<(MaterializedSequence, SymbolicModel), SymbolicError> {
         // Invariant replay does not answer `svm.*` calls, so it cannot reproduce such a sequence.
         if !state.svm_returns.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant replay of svm values"));
         }
-        let model = self.witness_model(state, counterexample)?;
         let step_calldatas = steps.iter().map(|step| &step.calldata).collect::<Vec<_>>();
         let encode_steps = |this: &mut Self, model: SymbolicModel| {
             let model = this.refine_unbounded_string_utf8_model(state, &step_calldatas, model)?;
@@ -1149,7 +1251,25 @@ impl SymbolicExecutor {
         } else {
             None
         };
-        Ok(MaterializedSequence { steps: sequence, storage, inductive_prestate })
+        Ok((MaterializedSequence { steps: sequence, storage, inductive_prestate }, model))
+    }
+
+    /// Checks whether any account touched by an inductive handler step would be added to Forge's
+    /// dynamic invariant targets.
+    fn may_add_target_for_inductive<'b>(
+        &mut self,
+        input: &SymbolicInvariantRunInput<'_>,
+        state: &PathState,
+        accounts: impl IntoIterator<Item = &'b Address>,
+    ) -> Result<bool, SymbolicError> {
+        self.may_add_target_in(
+            &input.executor,
+            input.invariant_address,
+            input.dynamic_targets,
+            &input.excluded_targets,
+            state,
+            accounts,
+        )
     }
 
     /// Records that a call depends on its `msg.sender`.

@@ -257,6 +257,7 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | bound_1Call::SELECTOR
         | registerMappingSstoreHookCall::SELECTOR => Some(abi_static_input_size(3)),
         expectEmit_0Call::SELECTOR
+        | getNonce_1Call::SELECTOR
         | deriveKey_3Call::SELECTOR
         | rememberKeys_1Call::SELECTOR
         | assertEqDecimal_1Call::SELECTOR
@@ -282,6 +283,8 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         expectEmitAnonymous_0Call::SELECTOR
         | expectEmit_1Call::SELECTOR
         | expectEmit_4Call::SELECTOR
+        | sign_0Call::SELECTOR
+        | signCompact_0Call::SELECTOR
         | assertApproxEqAbsDecimal_1Call::SELECTOR
         | assertApproxEqAbsDecimal_3Call::SELECTOR
         | assertApproxEqRelDecimal_1Call::SELECTOR
@@ -360,10 +363,7 @@ pub(crate) fn recorded_logs_return_data(cx: &mut SymCx, logs: Vec<SymbolicLog>) 
                 let topics = topics
                     .iter()
                     .cloned()
-                    .map(|topic| SymbolicAbiValue::FixedBytes {
-                        bytes: topic.into_bytes(cx),
-                        size: 32,
-                    })
+                    .map(|topic| SymbolicAbiValue::FixedBytes { size: 32, word: topic })
                     .collect();
                 SymbolicAbiValue::Tuple {
                     elements: vec![
@@ -430,7 +430,7 @@ pub(crate) fn accesses_return_data(
 ) -> SymReturnData {
     let reads = record.map(|record| record.read_slots(target)).unwrap_or_default();
     let writes = record.map(|record| record.write_slots(target)).unwrap_or_default();
-    let values = [storage_slots_abi_array(cx, reads), storage_slots_abi_array(cx, writes)];
+    let values = [storage_slots_abi_array(reads), storage_slots_abi_array(writes)];
     let bytes = encode_sequence(cx, values.iter());
     SymReturnData::from_bytes(cx, bytes)
 }
@@ -464,11 +464,11 @@ pub(crate) fn revert_cheatcode_call(
     Ok(())
 }
 
-pub(crate) fn storage_slots_abi_array(cx: &mut SymCx, slots: Vec<SymExpr>) -> SymbolicAbiValue {
+pub(crate) fn storage_slots_abi_array(slots: Vec<SymExpr>) -> SymbolicAbiValue {
     SymbolicAbiValue::Array {
         elements: slots
             .into_iter()
-            .map(|slot| SymbolicAbiValue::FixedBytes { bytes: slot.into_bytes(cx), size: 32 })
+            .map(|slot| SymbolicAbiValue::FixedBytes { size: 32, word: slot })
             .collect(),
     }
 }
@@ -528,16 +528,6 @@ pub(crate) fn read_abi_word_arg(
     memory.load_word(cx, args_offset + index * 32)
 }
 
-pub(crate) fn read_abi_concrete_word_arg(
-    cx: &mut SymCx,
-    memory: &SymMemory,
-    args_offset: usize,
-    index: usize,
-    reason: &'static str,
-) -> Result<U256, SymbolicError> {
-    read_abi_word_arg(cx, memory, args_offset, index)?.as_const_or(reason)
-}
-
 pub(crate) fn read_abi_constrained_word_arg(
     cx: &mut SymCx,
     state: &PathState,
@@ -570,7 +560,8 @@ pub(crate) fn read_abi_address_or_symbolic_slot_arg(
     Ok(state.address_or_symbolic_slot(cx, word))
 }
 
-/// Reads an address argument as a word, pinned to its constant when path constraints force one.
+/// Reads an address argument as a word, pinned to its constant when path constraints force one, or
+/// to the symbolic address of the contract that the run created there.
 pub(crate) fn read_abi_address_word_arg(
     cx: &mut SymCx,
     state: &PathState,
@@ -578,6 +569,9 @@ pub(crate) fn read_abi_address_word_arg(
     index: usize,
 ) -> Result<SymExpr, SymbolicError> {
     let word = read_abi_word_arg(cx, &state.memory, args_offset, index)?;
+    if let Some(created) = state.created_contract_word(cx, &word) {
+        return Ok(created);
+    }
     Ok(state.constrained_word(cx, &word).map_or(word, |value| SymExpr::constant(cx, value)))
 }
 
@@ -592,34 +586,44 @@ pub(crate) fn read_abi_address_word_or_symbolic_slot_arg(
     Ok((address, word))
 }
 
-pub(crate) fn read_abi_address_arg(
+/// Reads an address argument that the path fixes as the account that is there, which may be a
+/// contract that the run created at a symbolic address. Records a split while the path leaves that
+/// open.
+pub(crate) fn read_abi_account_arg(
     cx: &mut SymCx,
-    memory: &SymMemory,
+    state: &PathState,
     args_offset: usize,
     index: usize,
     reason: &'static str,
 ) -> Result<Address, SymbolicError> {
-    Ok(word_to_address(read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?))
+    let address = read_abi_constrained_address_arg(cx, state, args_offset, index, reason)?;
+    let word = SymExpr::constant(cx, address_word(address));
+    Ok(state.account_at(cx, &word).unwrap_or(address))
 }
 
 pub(crate) fn read_abi_bool_arg(
     cx: &mut SymCx,
-    memory: &SymMemory,
+    state: &PathState,
     args_offset: usize,
     index: usize,
     reason: &'static str,
 ) -> Result<bool, SymbolicError> {
-    Ok(!read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?.is_zero())
+    let word = read_abi_word_arg(cx, &state.memory, args_offset, index)?;
+    let is_true = word.clone().nonzero_bool(cx);
+    if let Some(value) = state.constrained_bool(cx, &is_true) {
+        return Ok(value);
+    }
+    Ok(!state.expect_constrained_word(cx, word, reason)?.is_zero())
 }
 
 pub(crate) fn read_abi_uint_arg<T: TryFrom<U256>>(
     cx: &mut SymCx,
-    memory: &SymMemory,
+    state: &PathState,
     args_offset: usize,
     index: usize,
     reason: &'static str,
 ) -> Result<T, SymbolicError> {
-    let value = read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?;
+    let value = read_abi_constrained_word_arg(cx, state, args_offset, index, reason)?;
     T::try_from(value).map_err(|_| SymbolicError::Unsupported(reason))
 }
 
@@ -639,9 +643,7 @@ pub(crate) fn read_abi_dynamic_bytes_arg(
     index: usize,
     reason: &'static str,
 ) -> Result<Vec<u8>, SymbolicError> {
-    let offset =
-        usize::try_from(read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?)
-            .map_err(|_| SymbolicError::Unsupported(reason))?;
+    let offset = read_abi_word_arg(cx, memory, args_offset, index)?.as_usize_or(reason)?;
     let len_offset = args_offset.checked_add(offset).ok_or(SymbolicError::Unsupported(reason))?;
     let data_offset = len_offset.checked_add(32).ok_or(SymbolicError::Unsupported(reason))?;
     let len = memory.load_word(cx, len_offset)?.as_usize_or(reason)?;
@@ -849,9 +851,9 @@ pub(crate) const fn dyn_bool(value: &DynSolValue) -> Result<bool, SymbolicError>
     }
 }
 
-pub(crate) const fn dyn_address(value: &DynSolValue) -> Result<Address, SymbolicError> {
+pub(crate) fn dyn_address(value: &DynSolValue) -> Result<Address, SymbolicError> {
     match value {
-        DynSolValue::Address(value) => Ok(*value),
+        DynSolValue::Address(value) => ensure_no_representative(*value).map(|()| *value),
         _ => Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode")),
     }
 }

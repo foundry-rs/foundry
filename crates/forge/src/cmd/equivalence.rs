@@ -9,8 +9,8 @@ use clap::{Parser, ValueHint};
 use evm2::{EvmFeatures, SpecId, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
-use foundry_common::{DEV_CHAIN_ID, sh_println, shell};
-use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
+use foundry_common::{DEV_CHAIN_ID, sh_println, sh_warn, shell};
+use foundry_config::{Config, FoundryHardfork, SymbolicConfig, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
     constants::{CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
@@ -32,6 +32,8 @@ use std::{
 #[derive(Clone, Debug, Parser)]
 pub struct EquivalenceArgs {
     /// Runtime bytecode of the first contract, as hex.
+    ///
+    /// The `deployedBytecode` of `forge inspect` has zero in the place of every immutable.
     #[arg(long, value_name = "HEX", required_unless_present = "code_a_file")]
     pub code_a: Option<String>,
 
@@ -166,6 +168,10 @@ impl EquivalenceArgs {
         // replay treats that address as an ordinary external account.
         executor.set_code(CHEATCODE_ADDRESS, Bytecode::default())?;
         executor.set_code(TEST_CONTRACT_ADDRESS, Bytecode::new_raw(code_a.clone()))?;
+        // The nonce of a contract starts at one since EIP-161.
+        if executor.spec_id() >= SpecId::SPURIOUS_DRAGON {
+            executor.set_account_nonce(TEST_CONTRACT_ADDRESS, 1)?;
+        }
 
         let result = SymbolicExecutor::new(symbolic).run_equivalence(SymbolicEquivalenceInput {
             executor: ExecutorView::new(&executor),
@@ -201,6 +207,17 @@ impl EquivalenceArgs {
                 } else {
                     sh_println!("Equivalent: no explored input distinguishes the two contracts.")?;
                     print_stats(&stats)?;
+                }
+                let default_length = SymbolicConfig::default().default_dynamic_length;
+                if stats.used_default_length
+                    && config.symbolic.default_dynamic_length == default_length
+                {
+                    sh_warn!(
+                        "the check covered some `bytes`, `string` or array arguments only at \
+                         length {default_length}; to cover other lengths, set \
+                         `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, or \
+                         leave out `--sig`"
+                    )?;
                 }
                 return Ok(());
             }
@@ -304,7 +321,8 @@ impl EquivalenceArgs {
         let logs_differ = both_succeeded && run_a.logs != run_b.logs;
         // The replay has less gas than the memory the check allows can cost.
         let ignored_out_of_gas = self.ignore_out_of_gas && (run_a.out_of_gas || run_b.out_of_gas);
-        let replayed = !(reads_origin && env.origin != env.caller)
+        let separate_origin = reads_origin && env.origin != env.caller;
+        let replayed = !separate_origin
             && !ignored_out_of_gas
             && (run_a.success != run_b.success
                 || run_a.output != run_b.output
@@ -338,7 +356,7 @@ impl EquivalenceArgs {
                         .to_string(),
                 );
             }
-            if env.origin != env.caller {
+            if separate_origin {
                 reasons.push("needs tx.origin to differ from the sender".to_string());
             }
             if ignored_out_of_gas {
@@ -469,6 +487,10 @@ fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Resu
     let text = text.split_whitespace().collect::<String>();
     let code =
         hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))?;
+    // `forge inspect` prints empty code for an interface or an abstract contract.
+    if code.is_empty() {
+        bail!("{flag} is empty");
+    }
     let bytecode = Bytecode::new_raw_checked(code.clone())
         .wrap_err_with(|| format!("{flag} is not valid runtime bytecode"))?;
     // Execution would follow the delegation, while the check compares the codes themselves.

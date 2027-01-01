@@ -688,17 +688,15 @@ mod tests {
         assert!(!names_agree("step_2", "stop"));
     }
 
-    /// Parses `source` as `test.sol`, and lowers it if `lower`.
-    fn compiler(source: &str, lower: bool) -> solar::sema::Compiler {
+    /// Resolves the types of the functions in `source`, parsed as `test.sol` and lowered if
+    /// `lower`.
+    fn resolve(source: &str, lower: bool) -> HashMap<usize, ResolvedTypes> {
         use solar::{interface::Session, sema::Compiler};
+        let path = std::path::PathBuf::from("test.sol");
         let mut compiler =
             Compiler::new(Session::builder().with_buffer_emitter(Default::default()).build());
         compiler.enter_mut(|compiler| {
-            let file = compiler
-                .sess()
-                .source_map()
-                .new_source_file(std::path::PathBuf::from("test.sol"), source)
-                .unwrap();
+            let file = compiler.sess().source_map().new_source_file(path.clone(), source).unwrap();
             let mut parser = compiler.parse();
             parser.add_file(file);
             parser.parse();
@@ -706,7 +704,7 @@ mod tests {
                 let _ = compiler.lower_asts();
             }
         });
-        compiler
+        compiler.enter(|compiler| resolve_types(compiler.gcx(), compiler.sess().source_map(), path))
     }
 
     const TYPES: &str = "
@@ -731,19 +729,10 @@ contract C {
 
     #[test]
     fn types_are_resolved_by_solar_to_the_types_of_the_abi() {
-        let resolved = |lower| {
-            compiler(TYPES, lower).enter(|compiler| {
-                resolve_types(
-                    compiler.gcx(),
-                    compiler.sess().source_map(),
-                    std::path::PathBuf::from("test.sol"),
-                )
-            })
-        };
         let known = |name: &str| AbiType::Known(name.into());
         let at = TYPES.find("function f").unwrap();
 
-        let resolved = resolved(true);
+        let resolved = resolve(TYPES, true);
         let function = &resolved[&at];
         let abi =
             |types: &[ResolvedType]| types.iter().map(|ty| ty.abi.clone()).collect::<Vec<_>>();
@@ -784,13 +773,7 @@ contract C {
 
     #[test]
     fn types_of_sources_that_are_not_lowered_are_unknown() {
-        let resolved = compiler(TYPES, false).enter(|compiler| {
-            resolve_types(
-                compiler.gcx(),
-                compiler.sess().source_map(),
-                std::path::PathBuf::from("test.sol"),
-            )
-        });
+        let resolved = resolve(TYPES, false);
 
         assert!(resolved.is_empty());
     }
@@ -813,13 +796,7 @@ library L {
     function h(function(uint256) internal returns (uint256) cb) internal {}
 }
 ";
-        let resolved = compiler(source, true).enter(|compiler| {
-            resolve_types(
-                compiler.gcx(),
-                compiler.sess().source_map(),
-                std::path::PathBuf::from("test.sol"),
-            )
-        });
+        let resolved = resolve(source, true);
         let signature = |name: &str| {
             let function = &resolved[&source.find(&format!("function {name}(")).unwrap()];
             function.params.iter().map(|ty| ty.library_name.clone().unwrap()).collect::<Vec<_>>()

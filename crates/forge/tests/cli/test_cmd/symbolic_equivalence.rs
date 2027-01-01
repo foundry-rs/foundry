@@ -6,6 +6,9 @@ use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
 const ADD_ONE: &str = "0x60043560010160005260206000f3";
 const ADD_ONE_COMMUTED: &str = "0x60016004350160005260206000f3";
@@ -721,6 +724,15 @@ Explored [..]
 "#]]);
 }
 
+// `forge inspect` prints no code for an interface or an abstract contract.
+#[forgetest]
+fn equivalence_rejects_empty_code(cmd: _) {
+    equivalence(&mut cmd, "0x", "0x", &[]).assert_failure().stderr_eq(str![[r#"
+Error: --code-a is empty
+
+"#]]);
+}
+
 #[forgetest]
 fn equivalence_rejects_delegation_designators(cmd: _) {
     // Execution follows a designator, `0xef0100` and an address, to the delegate's code. evm2
@@ -753,7 +765,7 @@ Not equivalent: the contracts differ on calldata 0x
   sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
   code-a: returned no data
   code-b: returned no data
-  storage slot 0x0 of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: code-a 0x4, code-b 0xb
+  storage slot 0x0 of 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f: code-a 0x4, code-b 0xb
 Explored [..]
 
 "#]]);
@@ -1060,7 +1072,7 @@ Not equivalent: the contracts differ on calldata 0x
   code-a: returned no data
   code-b: returned no data
   storage slot 0x0: code-a 0x0, code-b 0x2a
-  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xac200f16708c3b5c9c2ebffbb1bc40de8df337d6389e49f6425292e9ae777d7e
+  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 1 code 0xac200f16708c3b5c9c2ebffbb1bc40de8df337d6389e49f6425292e9ae777d7e
 Explored [..]
 
 "#]],
@@ -1073,7 +1085,7 @@ Not equivalent: the contracts differ on calldata 0x
   sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
   code-a: returned no data
   code-b: returned no data
-  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a
+  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 1 code 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a
 Explored [..]
 
 "#
@@ -1129,12 +1141,12 @@ Not equivalent: the contracts differ on calldata 0x
   code-a: returned no data
   code-b: returned no data
   code-a logs:
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496] data 0x0000000000000000000000000000000000000000000000000000000000000001
     0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
   code-b logs:
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
-    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
 Explored [..]
 
 "#]]);
@@ -1752,7 +1764,7 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
     // `target == msg.sender` must record `env_caller`.
     equivalence(&mut cmd, &hardcoded_default, &symbolic_caller, &ping).assert_failure().stderr_eq(
         str![[r#"
-Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS, needs tx.origin to differ from the sender
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS
 
 "#]],
     );
@@ -2863,7 +2875,7 @@ fn equivalence_lets_creations_collide_with_existing_accounts(cmd: _) {
     equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x
   sender [..], value 0, block 0, timestamp 0
-  pre-state [..] of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: [..]
+  pre-state [..] of 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f: [..]
   code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
   code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
 Explored [..]
@@ -2911,7 +2923,7 @@ Explored [..]
 
     // A failed creation uses up the nonce, so after `require(extcodehash(next) == 0)`, the second
     // of two always succeeds.
-    let next = "735615deb798bb3e4dfa0139dfa1b3d433cc23b72f";
+    let next = "732e234dae75c793f67a35089c9d99245e1c58470b";
     let creates = format!("{next}3f15601d575f5ffd5b{create}50{create}");
     let [code_a, code_b] = failed(&creates, "5f");
     assert_equivalent(&mut cmd, &code_a, &code_b, &args);
@@ -6103,14 +6115,6 @@ contract BalancesB is Payments {
         not_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
 
-    // The address that stands for the symbolic sender inside the check is no exception.
-    not_equivalent(
-        &mut cmd,
-        "0x73fe6db7c0fa6a7a9ad0290cee096cb3ccb25a3c75315f5260205ff3",
-        "0x33315f5260205ff3",
-        &["--calldata-lengths", "0", "--value", "0"],
-    );
-
     // Neither the order of reads and payments nor how the addresses overlap matters.
     for sig in [
         "reads(address,address)",
@@ -6146,4 +6150,474 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
+}
+
+// The optimizer folds the slot of a mapping entry at a constant key into one `PUSH32`. A write
+// through the calldata reaches that entry too when it names the key, whether or not the code still
+// pushes the key.
+#[forgetest]
+fn equivalence_folded_mapping_entry_aliases_symbolic_key(cmd: _) {
+    // `keccak256(key . 0)` for a key on the stack.
+    const HASH: &str = "5f525f60205260405f20";
+    const ENTRY_7: &str = "870253054e3d98b71abec8fff9ebf8a15d167f15909091a800d4acaab9266d2b";
+    const ENTRY_DEADBEEF: &str = "49361c85d50c86f43fdb7ff3f85f3cac00c47bda054279b6563a02b9b214ccf4";
+    // Writes one to `values[calldataload(0)]` and returns the entry as it was after or before.
+    let write_then_read = |entry: &str| format!("0x60015f35{HASH}557f{entry}545f5260205ff3");
+    let read_then_write = |entry: &str| format!("0x7f{entry}5460015f35{HASH}555f5260205ff3");
+    let args = ["--calldata-lengths", "32"];
+
+    let (code_a, code_b) = (write_then_read(ENTRY_7), read_then_write(ENTRY_7));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000007
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // Neither code tells which key gives this constant, so it stays a possible entry of any.
+    let (code_a, code_b) = (write_then_read(ENTRY_DEADBEEF), read_then_write(ENTRY_DEADBEEF));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): solver model does not satisfy path constraints involving symbolic Keccak heuristic
+
+"#]]);
+
+    // The same entry hashed at runtime by one of the codes.
+    let hashed = format!("0x60015f35{HASH}5563deadbeef{HASH}545f5260205ff3");
+    assert_equivalent(&mut cmd, &write_then_read(ENTRY_DEADBEEF), &hashed, &args);
+}
+
+// The check stands for the account at an unknown address by an address of its own. A code that
+// names such an address means another account.
+#[forgetest]
+fn equivalence_rejects_addresses_of_symbolic_accounts(cmd: _) {
+    let reserved = str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts
+
+"#]];
+
+    // `BALANCE` of the address that stands for the sender, against that of the sender.
+    let sender = "0xfe8d3ac56db7c0fa6a7a9ad0290cee096cb3ccb2";
+    let args = ["--calldata-lengths", "0", "--value", "0"];
+    let balance = format!("0x73{}315f5260205ff3", &sender[2..]);
+    equivalence(&mut cmd, &balance, "0x33315f5260205ff3", &args)
+        .assert_failure()
+        .stderr_eq(reserved.clone());
+
+    // `EXTCODESIZE` of the address in the calldata, against a code that returns the one of the
+    // address that stands for it when both start with the same four bytes. Zeros give both codes
+    // the same size, as the address may be their own.
+    let account = "a9061eb335a66ecd3f0fb06d33eff28c";
+    let size = format!(
+        "0x73ffffffffffffffffffffffffffffffffffffffff5f35163b5f5260205ff3{}",
+        "00".repeat(43)
+    );
+    let stand_in_size = format!(
+        "0x73ffffffffffffffffffffffffffffffffffffffff5f35168060801c63fe8d3ac514602c573b5f5260205ff3\
+         5b5073fe8d3ac5{account}3b5f5260205ff3"
+    );
+    equivalence(&mut cmd, &size, &stand_in_size, &["--calldata-lengths", "32"])
+        .assert_failure()
+        .stderr_eq(reserved);
+}
+
+// Some compiler versions fold the data slot of a dynamic array, so no code hashes the array's slot.
+// An array element still differs from every mapping entry.
+#[forgetest]
+fn equivalence_folded_array_slot_is_no_mapping_entry(cmd: _) {
+    // `list[calldataload(0) & 0xff] = calldataload(32)` for the array at slot zero.
+    const WRITE_ELEMENT: &str =
+        "60203560ff5f35167f290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e5630155";
+    // The slot of `balances[calldataload(32)]` for the mapping at slot one.
+    const BALANCE_SLOT: &str = "6020355f52600160205260405f20";
+    let args = ["--calldata-lengths", "64"];
+
+    let write_then_read = format!("0x{WRITE_ELEMENT}{BALANCE_SLOT}545f5260205ff3");
+    let read_then_write = format!("0x{BALANCE_SLOT}54608052{WRITE_ELEMENT}6080515f5260205ff3");
+    assert_equivalent(&mut cmd, &write_then_read, &read_then_write, &args);
+}
+
+// The second code compares the values of two slots, which the check names after a hash of the slot.
+// These two hashes share their first 64 bits.
+#[forgetest]
+fn equivalence_tells_slots_with_similar_hashes_apart(cmd: _) {
+    let compare_slots = "0x673720926a0c2238a454676e91fb6a69d63e9354145f5260205ff3";
+    not_equivalent(&mut cmd, "0x60015f5260205ff3", compare_slots, &[]);
+}
+
+// Where the salt is zero, one code creates the contract at a fixed address and the other at that of
+// a free salt.
+#[forgetest]
+fn equivalence_matches_contracts_with_fixed_and_free_salts(prj: _, cmd: _) {
+    prj.add_source(
+        "Factories.sol",
+        r#"
+contract Wallet {
+    uint256 public limit = 7;
+
+    constructor() payable {}
+}
+
+contract Factory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+
+contract FixedSaltFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        if (salt == 0) return new Wallet{salt: 0, value: msg.value}();
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+
+contract CheckedFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet wallet) {
+        wallet = new Wallet{salt: salt, value: msg.value}();
+        if (salt == 0) {
+            bytes32 codeHash = keccak256(type(Wallet).creationCode);
+            bytes32 hash = keccak256(abi.encodePacked(hex"ff", address(this), uint256(0), codeHash));
+            require(address(wallet) == address(uint160(uint256(hash))));
+        }
+    }
+}
+
+contract HalfValueFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        if (salt == 0) return new Wallet{salt: 0, value: msg.value / 2}();
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+"#,
+    );
+    let [factory, fixed, checked, half] = deployed_bytecodes(
+        &mut cmd,
+        ["Factory", "FixedSaltFactory", "CheckedFactory", "HalfValueFactory"],
+    );
+    let args = ["--sig", "deploy(bytes32)"];
+    for other in [&fixed, &checked] {
+        assert_equivalent(&mut cmd, &factory, other, &args);
+        assert_equivalent(&mut cmd, other, &factory, &args);
+    }
+    for (code_a, code_b) in [(&factory, &half), (&half, &factory)] {
+        let out = not_equivalent(&mut cmd, code_a, code_b, &args);
+        assert!(out.contains(&format!("args:   (0x{:064x})", 0)), "{out}");
+    }
+}
+
+// The codes pay a literal address at which they created a contract if the salt is one. The check
+// learns this only from the paths that fix the salt, after the payment. It then starts again, but
+// keeps a difference that it found.
+#[forgetest]
+fn equivalence_creates_contracts_at_literal_addresses(prj: _, cmd: _) {
+    prj.add_source(
+        "Payments.sol",
+        r#"
+contract Payment {
+    constructor(address payable to) payable {
+        selfdestruct(to);
+    }
+}
+
+abstract contract Payer {
+    // The address for the salt 1.
+    address payable constant WALLET = payable(0x7296d39DA0Bd59ac780483a616c0bec29f1cb223);
+
+    // Returns whether the payment reached the contract with this salt.
+    function pay(uint256 salt) internal returns (bool) {
+        bytes memory code = hex"6003600c60003960036000f35f3556";
+        address wallet;
+        assembly {
+            wallet := create2(0, add(code, 0x20), mload(code), salt)
+        }
+        require(wallet != address(0));
+        uint256 balance = wallet.balance;
+        new Payment{value: 1}(WALLET);
+        return wallet.balance != balance;
+    }
+}
+
+contract PaidWallet is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        return pay(salt) && salt == 1;
+    }
+}
+
+contract PaidOne is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        pay(salt);
+        return salt == 1;
+    }
+}
+
+contract PaidNone is Payer {
+    function f(uint256 salt) external payable returns (bool) {
+        pay(salt);
+        return false;
+    }
+}
+
+// The code of the wallet jumps to a destination that the check does not model.
+contract OneOrSeven is Payer {
+    function g(uint256 salt, uint256 value) external payable returns (bool) {
+        pay(salt);
+        WALLET.staticcall(abi.encode(value));
+        return salt == 1 || value == 7;
+    }
+}
+
+contract OnlyOne is Payer {
+    function g(uint256 salt, uint256) external payable returns (bool) {
+        pay(salt);
+        return salt == 1;
+    }
+}
+"#,
+    );
+    let [wallet, one, none, one_or_seven, only_one] = deployed_bytecodes(
+        &mut cmd,
+        ["PaidWallet", "PaidOne", "PaidNone", "OneOrSeven", "OnlyOne"],
+    );
+    let args = ["--sig", "f(uint256)"];
+    assert_equivalent(&mut cmd, &wallet, &one, &args);
+    assert_equivalent(&mut cmd, &one, &wallet, &args);
+    for (code_a, code_b) in [(&wallet, &none), (&none, &wallet)] {
+        let out = not_equivalent(&mut cmd, code_a, code_b, &args);
+        assert!(out.contains("args:   (1)"), "{out}");
+    }
+    let args = ["--sig", "g(uint256,uint256)"];
+    let out = not_equivalent(&mut cmd, &one_or_seven, &only_one, &args);
+    assert!(out.contains(", 7)"), "{out}");
+}
+
+// A callee may do less with an explicit gas limit than with all of the gas left, so the limit is
+// an input of a call into unknown code. `--ignore-out-of-gas` compares the calls without it.
+#[forgetest]
+fn equivalence_compares_explicit_gas_limits(cmd: _) {
+    // `return staticcall(gas, to, 0, 0, 0, 0)` for the code that pushes `gas`.
+    let call = |gas: &str, to: &str| format!("0x5f5f5f5f61{to}{gas}fa5f5260205ff3");
+    let modulo_gas = ["--ignore-out-of-gas"];
+    let all_gas = call("5a", "1234");
+
+    let stipend = call("6108fc", "1234");
+    equivalence(&mut cmd, &all_gas, &stipend, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it answers 2 calls into unknown code, depends on GAS
+
+"#]]);
+    assert_equivalent(&mut cmd, &all_gas, &stipend, &modulo_gas);
+    // The same limit, pushed as `2000 + 300`.
+    assert_equivalent(&mut cmd, &stipend, &call("61012c6107d001", "1234"), &[]);
+    // `not(0)` is more than any call can have.
+    assert_equivalent(&mut cmd, &all_gas, &call("5f19", "1234"), &[]);
+
+    // The identity precompile fails without gas, which the check does not model.
+    let succeeds = "0x60015f5260205ff3";
+    let no_gas = call("5f", "0004");
+    equivalence(&mut cmd, &no_gas, succeeds, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: explicit gas limit of a call into known code (pass --ignore-out-of-gas to ignore gas)
+
+"#]]);
+    assert_equivalent(&mut cmd, &no_gas, succeeds, &modulo_gas);
+    // `gas() - 2000` depends on the cost of the code, which is not compared.
+    assert_equivalent(&mut cmd, &call("6107d05a03", "0004"), succeeds, &[]);
+
+    // Sends the ether of the call back to its sender, which may be the history contract of
+    // EIP-2935. Its revert without data is like running out of gas.
+    let send = |gas: &str| format!("0x5f5f5f5f3433{gas}f15f5260205ff3");
+    let args = ["--promise-no-reent"];
+    assert_equivalent(&mut cmd, &send("6108fc"), &send("61012c6107d001"), &args);
+}
+
+// Before EIP-150 a call with all of the gas left halts, since the call itself costs gas.
+#[forgetest]
+fn equivalence_before_eip150_does_not_cap_call_gas(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Homestead);
+    // `call(gas(), 4, 0, 0, 0, 0, 0)` and then `return 1`, against `return 1`.
+    let succeeds = "0x600160005260206000f3";
+    let calls = "0x6000600060006000600060045af150600160005260206000f3";
+    equivalence(&mut cmd, calls, succeeds, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: call with all of the gas left before EIP-150 (pass --ignore-out-of-gas to ignore gas)
+
+"#]]);
+    assert_equivalent(&mut cmd, calls, succeeds, &["--ignore-out-of-gas"]);
+}
+
+// The nonce of a contract starts at one, so its first creation is not the one for nonce zero.
+#[forgetest]
+fn equivalence_starts_with_contract_nonce(cmd: _) {
+    // `return create(0, 0, 0)` against the address for `nonce`, or zero if the creation fails.
+    let created = "0x5f5f5ff05f5260205ff3";
+    let predicted = |address: &str| format!("0x73{address}5f5f5ff01515025f5260205ff3");
+
+    let nonce_one = predicted("5615deb798bb3e4dfa0139dfa1b3d433cc23b72f");
+    assert_equivalent(&mut cmd, created, &nonce_one, &[]);
+}
+
+// Every account holds less than 2^128 wei, so no input is left with a larger call value.
+#[forgetest]
+fn equivalence_rejects_unpayable_call_value(cmd: _) {
+    let value = "340282366920938463463374607431768211456";
+    equivalence(&mut cmd, "0x60015f5260205ff3", "0x5f5f5260205ff3", &["--value", value])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: call value of 2^128 wei or more
+
+"#]]);
+}
+
+// `--sig` gives an argument of dynamic length only the default length unless the configuration
+// names others.
+#[forgetest]
+fn equivalence_warns_about_default_lengths(prj: _, cmd: _) {
+    // Whether the length of `bytes` exceeds two, against `false`.
+    let (code_a, code_b) = ("0x6024356002105f5260205ff3", "0x5f5f5260205ff3");
+    let args = ["--sig", "f(bytes)"];
+    equivalence(&mut cmd, code_a, code_b, &args)
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: the check covered some `bytes`, `string` or array arguments only at length 2; to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, or leave out `--sig`
+
+"#]]);
+
+    prj.update_config(|config| config.symbolic.default_bytes_lengths = vec![2, 3]);
+    not_equivalent(&mut cmd, code_a, code_b, &args);
+}
+
+// A salt of five creates the contract at `first`.
+#[forgetest]
+fn equivalence_fixed_address_sees_code_created_with_symbolic_salt(prj: _, cmd: _) {
+    prj.add_source(
+        "Deploy.sol",
+        r#"
+contract Child {
+    uint256 public x;
+}
+
+contract Deployer {
+    function predict(bytes32 salt) internal view returns (address) {
+        bytes32 codeHash = keccak256(type(Child).creationCode);
+        bytes32 hash = keccak256(abi.encodePacked(hex"ff", address(this), salt, codeHash));
+        return address(uint160(uint256(hash)));
+    }
+}
+
+contract LooksAfter is Deployer {
+    function deploy(bytes32 salt) external returns (bool) {
+        address first = predict(bytes32(uint256(5)));
+        new Child{salt: salt}();
+        return first.code.length != 0;
+    }
+}
+
+contract LooksBefore is Deployer {
+    function deploy(bytes32 salt) external returns (bool) {
+        address first = predict(bytes32(uint256(5)));
+        bool exists = first.code.length != 0;
+        new Child{salt: salt}();
+        return exists;
+    }
+}
+"#,
+    );
+    let [code_a, code_b] = deployed_bytecodes(&mut cmd, ["LooksAfter", "LooksBefore"]);
+    equivalence(&mut cmd, &code_a, &code_b, &["--sig", "deploy(bytes32)"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x2b85ba380000000000000000000000000000000000000000000000000000000000000005
+  args:   (0x0000000000000000000000000000000000000000000000000000000000000005)
+  sender [..], value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+}
+
+// An argument follows the four bytes of the selector, so loading it gives one symbol. Put together
+// from two symbols, it kept the overflow check of a product from being decided.
+#[forgetest]
+fn equivalence_decides_checked_products_of_arguments(prj: _, cmd: _) {
+    prj.add_source(
+        "Products.sol",
+        r#"
+contract Product {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+}
+
+contract SwappedProduct {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return b * a;
+    }
+}
+
+contract SkippedProduct {
+    function f(uint256 a, uint256 b) external pure returns (uint256) {
+        return a == 77 ? 0 : a * b;
+    }
+}
+"#,
+    );
+    let contracts = ["Product", "SwappedProduct", "SkippedProduct"];
+    let [product, swapped, skipped] = deployed_bytecodes(&mut cmd, contracts);
+    for args in [&["--timeout", "10"][..], &["--timeout", "10", "--calldata-lengths", "68"]] {
+        assert_equivalent(&mut cmd, &product, &swapped, args);
+        not_equivalent(&mut cmd, &product, &skipped, args);
+    }
+
+    // `f(calldataload(0), calldataload(32))` without a selector.
+    assert_equivalent(
+        &mut cmd,
+        "0x5f3560203590818102918183041490151715601b575f5260205ff35b5f80fd",
+        "0x6020355f35808202918183041490151715601c5760405260206040f35b5f80fd",
+        &["--timeout", "10", "--calldata-lengths", "64"],
+    );
+}
+
+// Each code stores a length at `0x80` and writes to the free memory pointer behind its data. The
+// ranges of the length and of the rounded pointer show that the write keeps the length, so the
+// check needs no answer from the solver.
+#[cfg(unix)]
+#[forgetest]
+fn equivalence_bounds_free_memory_pointers(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(&solver, "#!/bin/sh\ncat >/dev/null\nprintf 'unknown\\n'\n").unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+
+    let mask = format!("{}e0", "ff".repeat(31));
+    for code in [
+        // `length = sload(0) >> 1` and `pointer = 0xa0 + (((length + 31) >> 5) << 5)`.
+        "5f5460011c8060805280601f0160051c60051b60a001",
+        // `length` is the size of returned data and `pointer = 0x80 + ((length + 63) & ~31)`.
+        &format!("5f5f5f5f6412345678905afa503d8060805280603f017f{mask}16608001"),
+    ] {
+        // `mstore(pointer, 32)`, then `return mload(0x80) == length` or `return 1`.
+        let [code_a, code_b] = ["608051145f5260205ff3", "5060015f5260205ff3"]
+            .map(|end| format!("0x{code}60209052{end}"));
+        assert_equivalent(&mut cmd, &code_a, &code_b, &[]);
+    }
+}
+
+// The same lengths, which may wrap in the first code, with pointers that can reach the length.
+#[forgetest]
+fn equivalence_keeps_writes_that_reach_a_length(cmd: _) {
+    for code in [
+        "5f54806080528060a001",
+        "5f5460011c8060805280603f16608001",
+        "5f5460011c8060805280601f0160051c60051b606001",
+    ] {
+        let [code_a, code_b] = ["608051145f5260205ff3", "5060015f5260205ff3"]
+            .map(|end| format!("0x{code}60209052{end}"));
+        not_equivalent(&mut cmd, &code_a, &code_b, &[]);
+    }
 }

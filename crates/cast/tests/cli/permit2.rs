@@ -3,6 +3,7 @@
 use alloy_primitives::hex;
 use anvil::NodeConfig;
 use foundry_test_utils::{TestCommand, str};
+use std::fs;
 
 /// First Anvil account, which owns the allowances.
 const PK1: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -139,5 +140,24 @@ Error: Could not read DOMAIN_SEPARATOR() from Permit2 at 0x000000000022D473030F1
         .stderr_eq(str![[r#"
 Error: Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x756688fe, data: "0x756688fe"[..]
 ...
+"#]]);
+}
+
+#[casttest]
+async fn permit2_permit_broadcast_prints_config_warnings_once(prj: _, cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = &handle.http_endpoint();
+    let code = hex::decode(PERMIT2_CODE.trim()).unwrap();
+    api.anvil_set_code(PERMIT2.parse().unwrap(), code.into()).await.unwrap();
+    fs::write(prj.root().join("foundry.toml"), "[profile.default]\nunknown_key = 1\n").unwrap();
+
+    cast(&mut cmd, rpc, &["permit2", "permit", TOKEN, ADDR2, "700"])
+        .args(["--expiration", "4000000003", "--deadline", "4000000002", "--private-key", PK1])
+        .arg("--broadcast")
+        .current_dir(prj.root())
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: Found unknown `unknown_key` config for profile `default` defined in foundry.toml.
+
 "#]]);
 }

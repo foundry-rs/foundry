@@ -47,10 +47,6 @@ impl ResponseResult {
     {
         Self::Success(serde_json::value::to_raw_value(&content).unwrap())
     }
-
-    pub const fn error(error: RpcError) -> Self {
-        Self::Error(error)
-    }
 }
 
 impl PartialEq for ResponseResult {
@@ -67,7 +63,7 @@ impl Eq for ResponseResult {}
 
 impl From<RpcError> for ResponseResult {
     fn from(err: RpcError) -> Self {
-        Self::error(err)
+        Self::Error(err)
     }
 }
 /// Synchronous response

@@ -9,12 +9,16 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap},
 };
 use eyre::Report;
-use foundry_common::{ContractsByArtifact, get_contract_name, shell};
+use foundry_common::{ContractsByArtifact, TestFunctionKind, get_contract_name, shell};
 use foundry_config::{
     SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
 };
 use foundry_evm::{
-    core::{Breakpoints, evm::FoundryEvmNetwork},
+    core::{
+        Breakpoints,
+        evm::FoundryEvmNetwork,
+        tempo::{TEMPO_PRECOMPILE_ADDRESSES, is_tip20_prefix},
+    },
     coverage::HitMaps,
     decode::SkipReason,
     executors::{
@@ -205,8 +209,12 @@ impl TestOutcome {
         )?;
 
         let test_word = if failures == 1 { "test" } else { "tests" };
-        // Without the flag, `check*` and `prove*` functions are not tests.
-        let rerun = if self.failures().any(|(_, result)| result.symbolic.is_some()) {
+        // Without the flag, `check*` and `prove*` functions are not tests. They have no symbolic
+        // result if an artifact was replayed.
+        let rerun = if self.failures().any(|(name, result)| {
+            result.symbolic.is_some()
+                || TestFunctionKind::classify(name, false, true).is_symbolic_test()
+        }) {
             "`forge test --symbolic --rerun`"
         } else {
             "`forge test --rerun`"
@@ -1586,6 +1594,10 @@ pub struct TestResult {
     /// Deprecated cheatcodes (mapped to their replacements, if any) used in current test.
     #[serde(skip)]
     pub deprecated_cheatcodes: HashMap<&'static str, Option<&'static str>>,
+
+    /// A Tempo precompile address without code that a failed unit test loaded.
+    #[serde(skip)]
+    pub missing_tempo_precompile: Option<Address>,
 }
 
 impl fmt::Display for TestResult {
@@ -1895,6 +1907,19 @@ impl TestResult {
         self.reason = reason;
         self.duration = Duration::default();
         self.gas_report_traces = Vec::new();
+        // The call's state lists every account it loaded, including reads in reverted frames, so
+        // a failure can be explained without recording traces.
+        if !success {
+            self.missing_tempo_precompile = raw_call_result
+                .state_changeset
+                .account_changes()
+                .find(|account| {
+                    (TEMPO_PRECOMPILE_ADDRESSES.contains(&account.address)
+                        || is_tip20_prefix(account.address))
+                        && account.current.is_none_or(|info| info.is_empty_code_hash())
+                })
+                .map(|account| account.address);
+        }
 
         if let Some(cheatcodes) = raw_call_result.cheatcodes {
             self.breakpoints = cheatcodes.breakpoints;
@@ -2111,6 +2136,13 @@ impl TestResult {
             _ => String::new(),
         };
         format!("{status} {name}{block} {}", self.kind.report())
+    }
+
+    /// Returns a warning if the test passed although its symbolic run is incomplete. The fuzz
+    /// campaign decides the status of such an invariant, so its pass would look like a proof.
+    pub(crate) fn unproven_warning(&self, name: &str) -> Option<String> {
+        let incomplete = self.symbolic.as_ref()?.incomplete.as_ref()?;
+        self.status.is_success().then(|| format!("{name} is not proven: {}", incomplete.reason))
     }
 
     /// The number of logical tests this result stands for: skipped predicates of a campaign are
@@ -2598,6 +2630,35 @@ mod tests {
         assert!(!roundtrip_bounded.unbounded);
         assert!(!roundtrip_bounded.bounds.unbounded);
         assert!(!roundtrip_bounded.solver.stats.unbounded);
+
+        // The call schema must list exactly the serialized `SymbolicCounterexampleCall` fields.
+        let call = serde_json::to_value(SymbolicCounterexampleCall {
+            warp: None,
+            roll: None,
+            sender: Address::ZERO,
+            target: Address::ZERO,
+            calldata: Bytes::new(),
+            value: None,
+            gas_price: Some(1),
+            gas_starvation: Some(GasStarvation { call: 0, gas: 0, random: false }),
+            contract_name: None,
+            function_name: None,
+            signature: None,
+            args: None,
+            raw_args: None,
+            svm_returns: vec![Bytes::new()],
+            random_returns: vec![Bytes::new()],
+        })
+        .unwrap();
+        let mut expected = call.as_object().unwrap().keys().collect::<Vec<_>>();
+        let mut actual = counterexample_defs["call"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
 
         // A failing invariant has a call sequence instead of a counterexample here, so the schema
         // of a failure must not require one.

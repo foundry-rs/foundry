@@ -1,6 +1,6 @@
 //! general eth api tests
 
-use crate::abi::Greeter;
+use crate::{abi::Greeter, fork::fork_of};
 use alloy_eips::{
     BlockNumberOrTag,
     eip7691::BLOB_GASPRICE_UPDATE_FRACTION_PECTRA as BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE,
@@ -187,12 +187,8 @@ async fn test_load_state_equal_height_fork_keeps_fork_anchor() {
 
     // Fork the remote head (height 1) and load the state (best height 1 as well): the
     // canonical head keeps being the fork block, so its time anchor must be preserved.
-    let (api, _handle) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(handle_remote.http_endpoint()))
-            .with_init_state(Some(state)),
-    )
-    .await;
+    let (api, _handle) =
+        spawn(fork_of(handle_remote.http_endpoint()).with_init_state(Some(state))).await;
 
     api.mine_one().await.unwrap();
     let new_head_timestamp =
@@ -219,8 +215,7 @@ async fn test_load_blockless_state_reanchors_time_to_fork_head() {
     let remote_head =
         api_remote.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap().header.clone();
 
-    let (api, _handle) =
-        spawn(NodeConfig::test().with_eth_rpc_url(Some(handle_remote.http_endpoint()))).await;
+    let (api, _handle) = spawn(fork_of(handle_remote.http_endpoint())).await;
     let one_year_ahead = remote_head.timestamp + 31_536_000;
     api.evm_increase_time(U256::from(60)).await.unwrap();
     api.evm_set_next_block_timestamp(one_year_ahead).unwrap();
@@ -257,8 +252,7 @@ async fn test_load_state_fork_rollback_reanchors_time_to_fork_head() {
         api_remote.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap().header.clone();
 
     // Fork the remote head (height 1), then mine a local block one year ahead of wall-clock.
-    let (api, _handle) =
-        spawn(NodeConfig::test().with_eth_rpc_url(Some(handle_remote.http_endpoint()))).await;
+    let (api, _handle) = spawn(fork_of(handle_remote.http_endpoint())).await;
     let one_year_ahead =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
             + 31_536_000;
@@ -890,12 +884,8 @@ async fn state_dump_writes_traces_for_older_versions() {
 // <https://github.com/foundry-rs/foundry/issues/9053>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_load_state() {
-    let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(next_http_archive_rpc_url()))
-            .with_fork_block_number(Some(21070682u64)),
-    )
-    .await;
+    let (api, handle) =
+        spawn(fork_of(next_http_archive_rpc_url()).with_fork_block_number(Some(21070682u64))).await;
 
     let bob = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
     let alice = address!("0x9276449EaC5b4f7Bc17cFC6700f7BeeB86F9bCd0");
@@ -919,8 +909,7 @@ async fn test_fork_load_state() {
     let state_dump_block = api.block_number().unwrap();
 
     let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(next_http_archive_rpc_url()))
+        fork_of(next_http_archive_rpc_url())
             .with_fork_block_number(Some(21070686u64)) // Forked chain has moved forward
             .with_init_state(Some(serialized_state)),
     )
@@ -1022,8 +1011,7 @@ async fn test_fork_load_state_preserves_fork_blocks_below_head() {
     }
     let state = dump_source_api.serialized_state(false).await.unwrap();
     let (_forked_api, forked) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(origin.http_endpoint()))
+        fork_of(origin.http_endpoint())
             .with_fork_block_number(Some(fork_boundary))
             .with_init_state(Some(state)),
     )
@@ -1099,12 +1087,8 @@ async fn test_fork_load_state_keeps_number_opcode_in_sync() {
     let target = address!("0000000000000000000000000000000000010501");
     let bob = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
 
-    let (api, _handle) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(next_http_archive_rpc_url()))
-            .with_fork_block_number(Some(21070682u64)),
-    )
-    .await;
+    let (api, _handle) =
+        spawn(fork_of(next_http_archive_rpc_url()).with_fork_block_number(Some(21070682u64))).await;
 
     // Runtime code: NUMBER, PUSH0, SSTORE, STOP.
     api.anvil_set_code(target, bytes!("435f5500")).await.unwrap();
@@ -1113,8 +1097,7 @@ async fn test_fork_load_state_keeps_number_opcode_in_sync() {
     let serialized_state = api.serialized_state(false).await.unwrap();
 
     let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(next_http_archive_rpc_url()))
+        fork_of(next_http_archive_rpc_url())
             .with_fork_block_number(Some(21070686u64))
             .with_init_state(Some(serialized_state)),
     )
@@ -1142,12 +1125,8 @@ async fn test_fork_load_state_keeps_number_opcode_in_sync() {
 // <https://github.com/foundry-rs/foundry/issues/9539>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_load_state_with_greater_state_block() {
-    let (api, _handle) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(next_http_archive_rpc_url()))
-            .with_fork_block_number(Some(21070682u64)),
-    )
-    .await;
+    let (api, _handle) =
+        spawn(fork_of(next_http_archive_rpc_url()).with_fork_block_number(Some(21070682u64))).await;
 
     api.mine_one().await.unwrap();
 
@@ -1158,8 +1137,7 @@ async fn test_fork_load_state_with_greater_state_block() {
     assert_eq!(serialized_state.best_block_number, Some(block_number.to::<u64>()));
 
     let (api, _handle) = spawn(
-        NodeConfig::test()
-            .with_eth_rpc_url(Some(next_http_archive_rpc_url()))
+        fork_of(next_http_archive_rpc_url())
             .with_fork_block_number(Some(21070682u64)) // Forked chain has moved forward
             .with_init_state(Some(serialized_state)),
     )
@@ -1832,7 +1810,7 @@ async fn load_state_keeps_configured_gas_limit_fork() {
 
     // A fork node takes `gas_limit` from the fork block, which is not a configured limit.
     let (_origin_api, origin) = spawn(NodeConfig::test()).await;
-    let fork = || NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()));
+    let fork = || fork_of(origin.http_endpoint());
     let (api, _handle) = spawn(fork()).await;
     api.evm_set_block_gas_limit(U256::from(saved_gas_limit)).unwrap();
     api.mine_one().await.unwrap();

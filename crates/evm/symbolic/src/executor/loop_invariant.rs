@@ -1605,7 +1605,7 @@ impl SymbolicExecutor {
                     }
                 }
 
-                if !self.completed_path_is_feasible(&mut state, outcome)? {
+                if !self.completed_path_is_feasible(executor, &mut state, outcome)? {
                     break;
                 }
 
@@ -1992,7 +1992,7 @@ impl SymbolicExecutor {
         let deadline = self.deadline;
         self.start_timeout_if_unset();
         self.deferred_incomplete = None;
-        self.depth_limited_paths = 0;
+        self.dropped_paths = 0;
         self.loop_invariant.chc_enabled = true;
         self.loop_invariant.chc_failed_sites.clear();
         let mut chc_paths = 0;
@@ -2088,7 +2088,7 @@ impl SymbolicExecutor {
         let base_next_symbol = havoc_state.next_symbol;
 
         let saved_deferred = self.deferred_incomplete.take();
-        let saved_depth_limited_paths = self.depth_limited_paths;
+        let saved_dropped_paths = self.dropped_paths;
         self.loop_invariant.chc_extracting = true;
         let extracted = (|| -> Result<Option<ChcExtracted>, SymbolicError> {
             let Some(step) = self.extract_chc_loop_step(
@@ -2126,7 +2126,7 @@ impl SymbolicExecutor {
         self.loop_invariant.chc_extracting = false;
         let extraction_deferred = self.deferred_incomplete.take();
         self.deferred_incomplete = saved_deferred;
-        self.depth_limited_paths = saved_depth_limited_paths;
+        self.dropped_paths = saved_dropped_paths;
 
         let ChcExtracted { transitions, bad_queries, post_ok_paths } = match extracted {
             Ok(Some(extracted)) if extraction_deferred.is_none() => extracted,
@@ -2341,7 +2341,7 @@ impl SymbolicExecutor {
                     queue.push_back((forked, false));
                 }
 
-                if !self.completed_path_is_feasible(&mut state, outcome)? {
+                if !self.completed_path_is_feasible(executor, &mut state, outcome)? {
                     break;
                 }
                 match outcome {
@@ -2420,7 +2420,7 @@ impl SymbolicExecutor {
                     None => StepOutcome::Halt,
                 };
 
-                if !self.completed_path_is_feasible(&mut state, outcome)? {
+                if !self.completed_path_is_feasible(executor, &mut state, outcome)? {
                     break;
                 }
                 let outcome = match outcome {

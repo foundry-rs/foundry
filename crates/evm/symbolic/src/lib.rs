@@ -2,7 +2,7 @@
 
 #![warn(unused_crate_dependencies)]
 
-use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt};
+use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt, Specifier};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{
@@ -38,8 +38,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fmt::{self, Write as _},
+    fs,
     io::Write,
     ops::{ControlFlow, Deref, DerefMut},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -58,7 +60,9 @@ mod runtime;
 
 pub use consts::SYMBOLIC_VM_COMPAT_ADDRESS;
 pub(crate) use consts::*;
-pub use runtime::{ExecutorView, SymbolicBranchTarget, SymbolicError, SymbolicRunInput};
+pub use runtime::{
+    ExecutorView, SourceConstants, SymbolicBranchTarget, SymbolicError, SymbolicRunInput,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SymbolicVmCheatcode {
@@ -237,10 +241,13 @@ pub enum SymbolicRunResult {
         /// Whether this failing path passed through a havoc'd `vm.loopInvariant` body, whose
         /// inductive state may not be concretely reachable from `setUp()`.
         from_loop_invariant: bool,
+        /// Whether the model gives a nonzero value to storage that nothing wrote in this run,
+        /// which replay usually reads as zero. Unset if the run may have missed a write to it.
+        needs_unwritten_storage: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
-        /// An earlier counterexample whose model needs nonzero unwritten storage, which replay
-        /// usually reads as zero, for callers to replay when this one does not replay.
+        /// An earlier counterexample that needs unwritten storage, for callers to replay when this
+        /// one does not replay.
         fallback: Option<Box<Self>>,
     },
     /// Execution was intentionally stopped because V1 semantics were insufficient.
@@ -383,6 +390,8 @@ pub struct SymbolicInvariantRunInput<'a> {
     /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
     /// such a contract makes the run incomplete instead of safe.
     pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
+    /// Contracts excluded by Foundry invariant targeting, which Forge never adds to its targets.
+    pub excluded_targets: Vec<Address>,
 }
 
 /// Input for bounded symbolic invariant execution over one or more predicates sharing setup,
@@ -429,6 +438,8 @@ pub struct SymbolicInvariantSuiteRunInput<'a> {
     /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
     /// such a contract makes the run incomplete instead of safe.
     pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
+    /// Contracts excluded by Foundry invariant targeting, which Forge never adds to its targets.
+    pub excluded_targets: Vec<Address>,
 }
 
 /// One concrete storage value required to replay a symbolic invariant candidate.
@@ -522,6 +533,9 @@ pub enum SymbolicInvariantRunResult {
         inductive_step: bool,
         /// Whether this failing path passed through a havoc'd `vm.loopInvariant` body.
         from_loop_invariant: bool,
+        /// Whether the model gives a nonzero value to storage that nothing wrote in this run,
+        /// which replay usually reads as zero. Unset if the run may have missed a write to it.
+        needs_unwritten_storage: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
     },
@@ -534,6 +548,38 @@ pub enum SymbolicInvariantRunResult {
         /// Execution counters collected before execution stopped.
         stats: SymbolicStats,
     },
+}
+
+impl SymbolicInvariantRunResult {
+    /// Returns `candidate` with the counters of this result instead of a result that is not a
+    /// counterexample.
+    fn or_counterexample(self, candidate: Option<Self>) -> Self {
+        match (self, candidate) {
+            (
+                Self::Safe(stats) | Self::Incomplete { stats, .. },
+                Some(Self::Counterexample {
+                    kind,
+                    sequence,
+                    storage,
+                    inductive_prestate,
+                    inductive_step,
+                    from_loop_invariant,
+                    needs_unwritten_storage,
+                    ..
+                }),
+            ) => Self::Counterexample {
+                kind,
+                sequence,
+                storage,
+                inductive_prestate,
+                inductive_step,
+                from_loop_invariant,
+                needs_unwritten_storage,
+                stats,
+            },
+            (result, _) => result,
+        }
+    }
 }
 
 /// Part of a symbolic invariant run that produced a replayable counterexample.
@@ -798,8 +844,8 @@ pub struct SymbolicExecutor {
     cx: runtime::SymCx,
     solver: runtime::SmtLibSubprocessSolver,
     deferred_incomplete: Option<DeferredIncomplete>,
-    /// Number of paths dropped at the depth limit.
-    depth_limited_paths: u32,
+    /// Number of paths dropped at the depth limit or at something that is not modeled.
+    dropped_paths: u32,
     deadline: Option<Instant>,
     nested_deferred_mode: DeferredPathMode,
     stateless_retry_safe: bool,
@@ -813,9 +859,10 @@ pub struct SymbolicExecutor {
     loop_merge: executor::LoopMerge,
     /// The paths that `symbolic.loop` dropped.
     cut_loops: Vec<runtime::CutLoop>,
-    /// Time spent on asking the solver which iterations that `symbolic.loop` counts really forked.
-    /// All of these checks share one timeout, which bounds none of the other exploration.
-    loop_fork_check_time: Duration,
+    /// Time spent on asking the solver which iterations that `symbolic.loop` counts really forked,
+    /// and which arms of a merged branch a path can take. All of these checks share one timeout,
+    /// which bounds none of the other exploration.
+    loop_check_time: Duration,
     /// Run-scoped cache of compositional function summaries (`symbolic.cse`).
     summary_cache: executor::SummaryCache,
     /// Active summary extraction context while building a compositional function summary.
@@ -823,6 +870,8 @@ pub struct SymbolicExecutor {
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,
+    /// The same for the first such counterexample of an invariant run.
+    unwritten_storage_sequence: Option<SymbolicInvariantRunResult>,
     /// The default sender of an invariant run without target senders, until an explored call may
     /// tell it from another one. Forge draws a random sender for each handler call there, so
     /// calls from this one prove nothing about the others once a call:

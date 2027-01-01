@@ -224,46 +224,55 @@ fn basic_crlf(prj: _, cmd: _) {
     basic_base(prj, cmd);
 }
 
-#[forgetest]
-fn setup(prj: _, cmd: _) {
+fn setup_contracts(prj: &TestProject, names: &[&str]) {
     prj.insert_ds_test();
-    prj.add_source(
-        "AContract.sol",
-        r#"
-contract AContract {
+    for name in names {
+        prj.add_source(
+            &format!("{name}.sol"),
+            &format!(
+                r#"
+contract {name} {{
     int public i;
 
-    function init() public {
+    function init() public {{
         i = 0;
-    }
+    }}
 
-    function foo() public {
+    function foo() public {{
         i = 1;
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "AContractTest.sol",
-        r#"
+    }}
+}}
+    "#
+            ),
+        );
+        prj.add_source(
+            &format!("{name}Test.sol"),
+            &format!(
+                r#"
 import "./test.sol";
-import {AContract} from "./AContract.sol";
+import {{{name}}} from "./{name}.sol";
 
-contract AContractTest is DSTest {
-    AContract a;
+contract {name}Test is DSTest {{
+    {name} a;
 
-    function setUp() public {
-        a = new AContract();
+    function setUp() public {{
+        a = new {name}();
         a.init();
-    }
+    }}
 
-    function testFoo() public {
+    function testFoo() public {{
         a.foo();
+    }}
+}}
+    "#
+            ),
+        );
     }
 }
-    "#,
-    );
+
+#[forgetest]
+fn setup(prj: _, cmd: _) {
+    setup_contracts(&prj, &["AContract"]);
 
     // Assert 100% coverage (init function coverage called in setUp is accounted).
     cmd.arg("coverage").assert_success().stdout_eq(str![[r#"
@@ -281,44 +290,7 @@ contract AContractTest is DSTest {
 
 #[forgetest]
 fn setup_md(prj: _, cmd: _) {
-    prj.insert_ds_test();
-    prj.add_source(
-        "AContract.sol",
-        r#"
-contract AContract {
-    int public i;
-
-    function init() public {
-        i = 0;
-    }
-
-    function foo() public {
-        i = 1;
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "AContractTest.sol",
-        r#"
-import "./test.sol";
-import {AContract} from "./AContract.sol";
-
-contract AContractTest is DSTest {
-    AContract a;
-
-    function setUp() public {
-        a = new AContract();
-        a.init();
-    }
-
-    function testFoo() public {
-        a.foo();
-    }
-}
-    "#,
-    );
+    setup_contracts(&prj, &["AContract"]);
 
     // Assert 100% coverage (init function coverage called in setUp is accounted).
     cmd.arg("coverage").args(["--md"]).assert_success().stdout_eq(str![[r#"
@@ -333,82 +305,7 @@ contract AContractTest is DSTest {
 
 #[forgetest]
 fn no_match(prj: _, cmd: _) {
-    prj.insert_ds_test();
-    prj.add_source(
-        "AContract.sol",
-        r#"
-contract AContract {
-    int public i;
-
-    function init() public {
-        i = 0;
-    }
-
-    function foo() public {
-        i = 1;
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "AContractTest.sol",
-        r#"
-import "./test.sol";
-import {AContract} from "./AContract.sol";
-
-contract AContractTest is DSTest {
-    AContract a;
-
-    function setUp() public {
-        a = new AContract();
-        a.init();
-    }
-
-    function testFoo() public {
-        a.foo();
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "BContract.sol",
-        r#"
-contract BContract {
-    int public i;
-
-    function init() public {
-        i = 0;
-    }
-
-    function foo() public {
-        i = 1;
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "BContractTest.sol",
-        r#"
-import "./test.sol";
-import {BContract} from "./BContract.sol";
-
-contract BContractTest is DSTest {
-    BContract a;
-
-    function setUp() public {
-        a = new BContract();
-        a.init();
-    }
-
-    function testFoo() public {
-        a.foo();
-    }
-}
-    "#,
-    );
+    setup_contracts(&prj, &["AContract", "BContract"]);
 
     // Assert AContract is not included in report.
     cmd.arg("coverage").arg("--no-match-coverage=AContract").assert_success().stdout_eq(str![[
@@ -431,82 +328,7 @@ contract BContractTest is DSTest {
 // from `foundry.toml`.
 #[forgetest]
 fn skip_files_via_config(prj: _, cmd: _) {
-    prj.insert_ds_test();
-    prj.add_source(
-        "AContract.sol",
-        r#"
-contract AContract {
-    int public i;
-
-    function init() public {
-        i = 0;
-    }
-
-    function foo() public {
-        i = 1;
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "AContractTest.sol",
-        r#"
-import "./test.sol";
-import {AContract} from "./AContract.sol";
-
-contract AContractTest is DSTest {
-    AContract a;
-
-    function setUp() public {
-        a = new AContract();
-        a.init();
-    }
-
-    function testFoo() public {
-        a.foo();
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "BContract.sol",
-        r#"
-contract BContract {
-    int public i;
-
-    function init() public {
-        i = 0;
-    }
-
-    function foo() public {
-        i = 1;
-    }
-}
-    "#,
-    );
-
-    prj.add_source(
-        "BContractTest.sol",
-        r#"
-import "./test.sol";
-import {BContract} from "./BContract.sol";
-
-contract BContractTest is DSTest {
-    BContract a;
-
-    function setUp() public {
-        a = new BContract();
-        a.init();
-    }
-
-    function testFoo() public {
-        a.foo();
-    }
-}
-    "#,
-    );
+    setup_contracts(&prj, &["AContract", "BContract"]);
 
     prj.update_config(|config| {
         config.coverage.skip_files =
@@ -7026,9 +6848,7 @@ contract ReportScript {
     );
 }
 
-// <https://github.com/foundry-rs/foundry/issues/16084>
-#[forgetest]
-fn coverage_separates_compiler_builds(prj: _, cmd: _) {
+fn set_via_ir_profile(prj: &TestProject, path: &str) {
     prj.update_config(|config| {
         config.additional_compiler_profiles = vec![SettingsOverrides {
             name: "via-ir".to_owned(),
@@ -7039,7 +6859,7 @@ fn coverage_separates_compiler_builds(prj: _, cmd: _) {
             bytecode_hash: None,
         }];
         config.compilation_restrictions = vec![CompilationRestrictions {
-            paths: "src/A.sol".parse().unwrap(),
+            paths: path.parse().unwrap(),
             version: None,
             compiler: None,
             via_ir: Some(true),
@@ -7052,6 +6872,12 @@ fn coverage_separates_compiler_builds(prj: _, cmd: _) {
             max_evm_version: None,
         }];
     });
+}
+
+// <https://github.com/foundry-rs/foundry/issues/16084>
+#[forgetest]
+fn coverage_separates_compiler_builds(prj: _, cmd: _) {
+    set_via_ir_profile(&prj, "src/A.sol");
 
     prj.add_source(
         "A.sol",
@@ -7390,29 +7216,7 @@ contract BTest {
 // artifacts. A warm coverage run must still report that source.
 #[forgetest]
 fn coverage_cache_preserves_free_only_builds(prj: _, cmd: _) {
-    prj.update_config(|config| {
-        config.additional_compiler_profiles = vec![SettingsOverrides {
-            name: "via-ir".to_owned(),
-            via_ir: Some(true),
-            evm_version: None,
-            optimizer: None,
-            optimizer_runs: None,
-            bytecode_hash: None,
-        }];
-        config.compilation_restrictions = vec![CompilationRestrictions {
-            paths: "src/Free.sol".parse().unwrap(),
-            version: None,
-            compiler: None,
-            via_ir: Some(true),
-            bytecode_hash: None,
-            min_optimizer_runs: None,
-            optimizer_runs: None,
-            max_optimizer_runs: None,
-            min_evm_version: None,
-            evm_version: None,
-            max_evm_version: None,
-        }];
-    });
+    set_via_ir_profile(&prj, "src/Free.sol");
     prj.add_source("Free.sol", "function unused() pure returns (uint256) { return 42; }");
     prj.add_test("Coverage.t.sol", "contract CoverageTest { function testPass() public {} }");
     let mut reference = None::<String>;
@@ -7963,29 +7767,7 @@ contract HelperTest {
 // profile suffix is kept, not taken for the file's extension.
 #[forgetest]
 fn coverage_bytecode_report_profiles(prj: _, cmd: _) {
-    prj.update_config(|config| {
-        config.additional_compiler_profiles = vec![SettingsOverrides {
-            name: "via-ir".to_owned(),
-            via_ir: Some(true),
-            evm_version: None,
-            optimizer: None,
-            optimizer_runs: None,
-            bytecode_hash: None,
-        }];
-        config.compilation_restrictions = vec![CompilationRestrictions {
-            paths: "src/ViaIr.sol".parse().unwrap(),
-            version: None,
-            compiler: None,
-            via_ir: Some(true),
-            bytecode_hash: None,
-            min_optimizer_runs: None,
-            optimizer_runs: None,
-            max_optimizer_runs: None,
-            min_evm_version: None,
-            evm_version: None,
-            max_evm_version: None,
-        }];
-    });
+    set_via_ir_profile(&prj, "src/ViaIr.sol");
     prj.add_source(
         "Shared.sol",
         "contract Shared { function get() public pure returns (uint256) { return 7; } }",

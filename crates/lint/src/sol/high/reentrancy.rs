@@ -995,11 +995,20 @@ impl<'ctx, 's, 'c, 'gcx> Analyzer<'ctx, 's, 'c, 'gcx> {
     }
 
     fn emit_pending_calls(&mut self, state: &FlowState, written_vars: &[VariableId]) {
+        let mut findings = Vec::new();
         for (&(span, kind), reads) in &state.pending_calls {
             let Some(var_id) = written_vars.iter().find(|v| reads.contains(v)) else { continue };
-            if !self.emitted.insert(span) {
-                continue;
+            if self.emitted.insert(span) {
+                findings.push((span, kind, var_id));
             }
+        }
+        // Inlined calls can span files whose global offsets depend on parallel loading.
+        // A stable sort keeps the map's span order within each file.
+        if findings.len() > 1 {
+            let files = self.gcx.sess.source_map().files();
+            findings.sort_by_key(|(span, ..)| &files.lookup_source_file(span.lo()).name);
+        }
+        for (span, kind, var_id) in findings {
             let (lint, what) = match kind {
                 ReentrantCallKind::Eth => (&REENTRANCY_ETH, "uncapped ETH transfer"),
                 ReentrantCallKind::NoEth => (&REENTRANCY_NO_ETH, "external call"),
@@ -2093,5 +2102,68 @@ fn callee_can_reenter<'gcx>(gcx: Gcx<'gcx>, callee: &Expr<'gcx>) -> bool {
                 TyFnKind::External | TyFnKind::Declaration | TyFnKind::DelegateCall
             ) && !is_view_or_pure(function.state_mutability)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sol::SolidityLinter;
+    use foundry_compilers::ProjectPathsConfig;
+    use solar::{
+        interface::{Session, diagnostics::InMemoryEmitter},
+        sema::Compiler,
+    };
+    use solar_lint::{LintRunContext, run_lints};
+    use std::path::PathBuf;
+
+    #[test]
+    fn pending_calls_follow_source_order_across_files() {
+        let mut compiler = Compiler::new(Session::builder().with_test_emitter().build());
+        compiler.enter_mut(|compiler| {
+            let mut pcx = compiler.parse();
+            let sm = compiler.sess().source_map();
+            // Force the opposite of path order without relying on parallel loading.
+            let base = r#"contract Z { function helper(address a) internal { a.call("z"); } }"#;
+            let entry = r#"import "./Z.sol";
+                contract A is Z {
+                    uint x;
+                    function f(address a) external {
+                        uint y = x;
+                        helper(a);
+                        a.call("a");
+                        a.call("b");
+                        x = y + 1;
+                    }
+                }"#;
+            let target = PathBuf::from("A.sol");
+            pcx.add_file(sm.new_source_file(PathBuf::from("Z.sol"), base).unwrap());
+            pcx.add_file(sm.new_source_file(target.clone(), entry).unwrap());
+            pcx.parse();
+            let _ = compiler.lower_asts().unwrap();
+            let _ = compiler.analysis().unwrap();
+
+            let (emitter, diagnostics) = InMemoryEmitter::new();
+            compiler.dcx().set_emitter(Box::new(emitter));
+            let suite = SolidityLinter::new(ProjectPathsConfig::current_dapptools().unwrap())
+                .with_lints(Some(vec![REENTRANCY_NO_ETH]))
+                .to_suite();
+            run_lints(
+                &suite,
+                LintRunContext {
+                    gcx: compiler.gcx(),
+                    targets: &[target],
+                    with_description: false,
+                    with_ansi_help: false,
+                },
+            )
+            .unwrap();
+            let calls = diagnostics
+                .read()
+                .iter()
+                .map(|d| sm.span_to_snippet(d.span.primary_span().unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(calls, [r#"a.call("a")"#, r#"a.call("b")"#, r#"a.call("z")"#]);
+        });
     }
 }

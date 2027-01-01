@@ -73,10 +73,10 @@ pub struct SymbolicConfig {
     /// For a fuzz test, Forge imports frontiers from `fuzz.frontier_dir`, replays each recorded
     /// one-call seed as a path-priority hint, constrains symbolic execution to flip the captured
     /// comparison, and writes to `fuzz.corpus_dir` only candidates that replay with the expected
-    /// concrete outcome. For an invariant test, it imports frontiers from
-    /// `invariant.frontier_dir`, replays each recorded call prefix, symbolically solves only the
-    /// call that reached the comparison, and writes candidates to `invariant.corpus_dir`. Missing
-    /// directories skip the seeding with a warning.
+    /// concrete outcome. The test fails with the first of them that fails it. For an invariant
+    /// test, it imports frontiers from `invariant.frontier_dir`, replays each recorded call
+    /// prefix, symbolically solves only the call that reached the comparison, and writes
+    /// candidates to `invariant.corpus_dir`. Missing directories skip the seeding with a warning.
     ///
     /// This is an explicit follow-up to a concrete campaign that captured frontiers, not symbolic
     /// work in every fuzz run. Keep `timeout` short to bound iteration, and use `frontier_ids`,
@@ -124,8 +124,8 @@ pub struct SymbolicConfig {
     /// It does not support optimization campaigns or `invariant.call_override`, and solves only
     /// setup-known targets with zero transaction value, keeping the concrete sender. Unsupported
     /// operations and exhausted budgets leave the concrete campaign running. Frontier filters do
-    /// not apply. Only the direct solver process is terminated on shutdown, so wrapper commands
-    /// must stop any subprocesses they start.
+    /// not apply. Only the direct solver process is killed on shutdown, with a signal that it
+    /// cannot catch, so a wrapper command should replace itself with the solver.
     ///
     /// Live assistance does not prove safety. JSON output reports worker counters under
     /// `symbolic_live`, where `scheduled` counts sequences handed to the campaign, not coverage
@@ -149,19 +149,31 @@ pub struct SymbolicConfig {
     ///
     /// Empty means any ID. Non-empty frontier filters combine, so a frontier is imported only if
     /// it matches every non-empty filter (`frontier_ids`, `frontier_pcs`, `frontier_selectors`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub frontier_ids: Vec<u64>,
     /// Program counters of fuzz branch frontier comparisons to import.
     ///
     /// Empty means any program counter. Combines with the other frontier filters.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub frontier_pcs: Vec<usize>,
     /// Calldata selectors of fuzz branch frontiers to import.
     ///
     /// Each entry is a 4-byte hex selector, with or without `0x`, such as `"0x12345678"`; invalid
     /// entries are ignored with a warning. Empty means any selector. Combines with the other
     /// frontier filters.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub frontier_selectors: Vec<String>,
     /// SMT solver to invoke for symbolic tests.
     ///
@@ -177,8 +189,9 @@ pub struct SymbolicConfig {
     /// Exact solver command line to invoke, overriding `solver` and `solver_portfolio`.
     ///
     /// The command, such as `"z3 -in -smt2"`, is split into arguments and run directly, not
-    /// through a shell. Timeouts terminate only the direct solver process, so wrapper commands
-    /// must stop any subprocesses they start. Like `solver`, it runs a local program.
+    /// through a shell. Timeouts kill only the direct solver process, with a signal that it cannot
+    /// catch, so a wrapper command should replace itself with the solver. Like `solver`, it runs a
+    /// local program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solver_command: Option<String>,
     /// Solver names or commands to race in parallel.
@@ -194,7 +207,11 @@ pub struct SymbolicConfig {
     /// Start with a small portfolio such as `["yices", "z3"]`: broader ones can use more CPU and
     /// be slower when one solver already handles most queries. `dump_smt` prints each solver's
     /// order, launch delay and per-query outcome for comparison.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub solver_portfolio: Vec<String>,
     /// Whether a configured `solver_portfolio` accepts the first `unsat` result immediately.
     ///
@@ -228,18 +245,17 @@ pub struct SymbolicConfig {
     /// Solver timeout in seconds.
     ///
     /// It bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless
-    /// tests, all their checks of whether an iteration counts for `loop`, frontier solving, and
-    /// the whole wall-clock exploration of a symbolic invariant test before it falls back to
-    /// fuzzing. Once the solver leaves a branch of a stateless test undecided, which makes the
-    /// test incomplete, it also bounds the rest of that test, starting from the first undecided
-    /// query, or once a path reaches `max_depth`, starting there. With `unbounded`,
-    /// `unbounded_dynamic_lengths` or `cse`, it bounds the whole wall-clock run of a stateless
-    /// test from the start, including counterexample minimization, which then takes at most five
-    /// seconds; otherwise minimization takes at most one more timeout. When a stateless test
-    /// reaches `max_paths` and is rerun with merged loop exits, the rerun takes one more timeout,
-    /// or what is left of the running one; in `forge equivalence`, both passes share the
-    /// configured timeout. A timeout makes the result incomplete. `0` removes these limits, except
-    /// for `live`, where it disables assistance.
+    /// tests, all their checks for `loop`, frontier solving, and the whole wall-clock exploration
+    /// of a symbolic invariant test before it falls back to fuzzing. Once the solver leaves a
+    /// branch of a stateless test undecided, which makes the test incomplete, it also bounds the
+    /// rest of that test, starting from the first undecided query, or once a path reaches
+    /// `max_depth`, starting there. With `unbounded`, `unbounded_dynamic_lengths` or `cse`, it
+    /// bounds the whole wall-clock run of a stateless test from the start, including
+    /// counterexample minimization, which then takes at most five seconds; otherwise minimization
+    /// takes at most one more timeout. When a stateless test reaches `max_paths` and is rerun with
+    /// merged loop exits, the rerun takes one more timeout, or what is left of the running one; in
+    /// `forge equivalence`, both passes share the configured timeout. A timeout makes the result
+    /// incomplete. `0` removes these limits, except for `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
@@ -247,16 +263,18 @@ pub struct SymbolicConfig {
     /// the count starts over in each nested call and in each call of an invariant sequence,
     /// including the invariant checks. Only iterations in which the path forks count, so a loop
     /// with a constant number of iterations is not bounded unless its body branches on symbolic
-    /// values. Paths that would iterate further are dropped, which makes the result incomplete if
-    /// no path runs the code behind the loop. Otherwise, a `PASS` covers only the explored
-    /// iterations. When unset, loops are bounded only by `max_depth`. Setting it disables the
-    /// merged-loop-exit rerun described under `max_paths`.
+    /// values. Paths that would iterate further are dropped, which makes the result incomplete
+    /// unless other paths run the code behind the loop and both arms of the branches in it. A
+    /// `PASS` then covers only the explored iterations. When unset, loops are bounded only by
+    /// `max_depth`. Setting it disables the merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
-    /// Halmos-compatible alias for `max_depth`, which it overrides when set.
+    /// Halmos-compatible alias for `max_depth`, which it overrides when set, unless the test sets
+    /// `max_depth` inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<u32>,
-    /// Halmos-compatible alias for `max_paths`, which it overrides when set.
+    /// Halmos-compatible alias for `max_paths`, which it overrides when set, unless the test sets
+    /// `max_paths` inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     /// Maximum number of opcodes to execute along one symbolic path.
@@ -336,27 +354,37 @@ pub struct SymbolicConfig {
     /// /// forge-config: default.symbolic.array_lengths = [3]
     /// function check_bytes(bytes memory data) external pure {}
     /// ```
+    #[serde(deserialize_with = "crate::deserialize_list")]
     pub array_lengths: Vec<u32>,
     /// Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic
     /// name.
     ///
-    /// Keys are argument names, array elements of them such as `"data[1]"`, or generated names
-    /// such as `calldata_0`. Each value is a set of lengths, such as `{ data = [3] }`; every
-    /// length becomes a separate calldata shape, and nested dynamic values explore the cross
-    /// product. These lengths take precedence over every other length setting.
+    /// Keys are argument names, array elements and struct members of them such as `"data[1]"` and
+    /// `"order.data"`, or generated names such as `calldata_0`. Each value is a set of lengths,
+    /// such as `{ data = [3] }`; every length becomes a separate calldata shape, and nested
+    /// dynamic values explore the cross product. These lengths take precedence over every other
+    /// length setting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dynamic_lengths: BTreeMap<String, Vec<u32>>,
     /// Set of lengths for dynamic ABI arrays without a `dynamic_lengths` entry.
     ///
     /// Each length becomes a separate calldata shape. When empty, `array_lengths` and then
     /// `default_dynamic_length` apply.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub default_array_lengths: Vec<u32>,
     /// Set of lengths for ABI `bytes` and `string` values without a `dynamic_lengths` entry.
     ///
     /// Each length becomes a separate calldata shape. When empty, `array_lengths` and then
     /// `default_dynamic_length` apply.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub default_bytes_lengths: Vec<u32>,
     /// Whether dynamic ABI inputs use symbolic lengths instead of fixed-length expansion.
     ///

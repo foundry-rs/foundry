@@ -1,4 +1,4 @@
-use alloy_primitives::{Address, address};
+use alloy_primitives::{Address, address, hex};
 use std::time::Duration;
 
 // HD wallet key derivation
@@ -7,6 +7,21 @@ pub(crate) const MAX_REMEMBER_KEYS: u32 = 64;
 /// Address of the Halmos-style symbolic VM helpers (`svm.*`).
 pub const SYMBOLIC_VM_COMPAT_ADDRESS: Address =
     address!("0xF3993A62377BCd56AE39D773740A5390411E8BC9");
+
+/// The address of Forge's default caller is the hash of these bytes.
+pub(crate) const DEFAULT_CALLER_PREIMAGE: &[u8] = b"foundry default caller";
+/// The addresses of the other accounts that Forge installs are the hashes of these bytes.
+pub(crate) const FORGE_ACCOUNT_PREIMAGES: [&[u8]; 3] = [
+    b"hevm cheat code",
+    b"foundry library deployer",
+    // The public key of the account that deploys the default CREATE2 factory.
+    &hex!(
+        "0a98b1acb38ed9cd8d0e8f1f03b1588bae140586f8a8049197b65013a3c17690"
+        "151ae422e3fdfb26be2e6a4465b1f9cf5c26a5635109929a0d0a11734124d50a"
+    ),
+];
+/// Account whose first transaction deploys the history contract of EIP-2935.
+pub(crate) const HISTORY_DEPLOYER: Address = address!("0x3462413Af4609098e1E27A490f554f260213D685");
 
 // Symbolic exponentiation limits
 pub(crate) const SYMBOLIC_EXP_CONCRETE_EXPONENT_LIMIT: u64 = 32;
@@ -71,6 +86,9 @@ pub(crate) const PORTFOLIO_SCHEDULER_MAX_SPEED_BONUS: i64 = 100;
 
 // Solver query cache limits
 pub(crate) const SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES: usize = 4096;
+/// The SAT cache still takes the results of witnesses, refutations and queries up to this size.
+pub(crate) const SYMBOLIC_SOLVER_DECIDED_CACHE_MAX_ENTRIES: usize =
+    2 * SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES;
 pub(crate) const SYMBOLIC_SOLVER_MODEL_CACHE_MAX_ENTRIES: usize = 512;
 
 // Bounded witness search limits.

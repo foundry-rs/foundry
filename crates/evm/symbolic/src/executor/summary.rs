@@ -631,8 +631,9 @@ impl SymbolicExecutor {
             }
         }
 
-        let outcomes =
-            self.instantiate_summary(executor, child, &summary, call_input, kind, used_paths)?;
+        let outcomes = self.instantiate_summary(
+            executor, child, child_code, &summary, call_input, kind, used_paths,
+        )?;
         self.summary_cache.summary_hits += 1;
         trace!(
             ?key,
@@ -850,6 +851,7 @@ impl SymbolicExecutor {
             difficulty: SymExpr::get_var(&mut self.cx, params.difficulty),
             gaslimit: SymExpr::get_var(&mut self.cx, params.gaslimit),
             basefee: SymExpr::get_var(&mut self.cx, params.basefee),
+            basefee_set: false,
             blob_basefee: SymExpr::get_var(&mut self.cx, params.blob_basefee),
             slot_num: SymExpr::get_var(&mut self.cx, params.slot_num),
             block_hashes: HashMap::default(),
@@ -885,7 +887,7 @@ impl SymbolicExecutor {
 
         // Save executor state so an aborted summary leaves no side effects behind.
         let saved_deferred = self.deferred_incomplete.take();
-        let saved_depth_limited_paths = std::mem::take(&mut self.depth_limited_paths);
+        let saved_dropped_paths = std::mem::take(&mut self.dropped_paths);
         let saved_cut_loops_len = self.cut_loops.len();
         let saved_deadline = self.deadline;
         let saved_nested_mode = self.nested_deferred_mode;
@@ -935,7 +937,7 @@ impl SymbolicExecutor {
         // Restore outer executor state unconditionally.
         self.summary_extraction = saved_extraction;
         self.deferred_incomplete = saved_deferred;
-        self.depth_limited_paths = saved_depth_limited_paths;
+        self.dropped_paths = saved_dropped_paths;
         self.cut_loops.truncate(saved_cut_loops_len);
         self.set_deadline(saved_deadline);
         self.nested_deferred_mode = saved_nested_mode;
@@ -1130,10 +1132,12 @@ impl SymbolicExecutor {
     }
 
     /// Instantiates every feasible branch of `summary` at `child`'s call site.
+    #[expect(clippy::too_many_arguments)]
     fn instantiate_summary(
         &mut self,
         executor: &ExecutorView<'_>,
         child: &PathState,
+        code: &SymCode,
         summary: &FunctionSummary,
         call_input: &SymBytes,
         kind: CallKind,
@@ -1234,7 +1238,9 @@ impl SymbolicExecutor {
                             val
                         } else {
                             self.resolve_folded_slot(
+                                executor,
                                 &branch_child,
+                                code,
                                 Some(actual_account),
                                 &actual_key,
                             );

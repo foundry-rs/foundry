@@ -1179,6 +1179,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
         );
 
         for i in 0..self.sequence.sequences().len() {
+            let mut missing_receipt = false;
             // In multichain runs, errors from a sequence are prefixed with its chain.
             let broadcast_sequence = async {
                 let sequence_offset = operation_ordinal(self.sequence.sequences(), i, 0);
@@ -1658,10 +1659,21 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                         self.sequence.save(true, false)?;
                         result?;
                         self.sequence.ensure_delegated_outcomes_known(i)?;
+                        // Polling can return Ok without a receipt. A different sender's nonce
+                        // cannot enforce ordering, even without --slow.
+                        missing_receipt = sequential_broadcast
+                            && batch.iter().any(|&(_, _, index)| {
+                                !is_operation_completed(&self.sequence, i, index)
+                            })
+                            && (self.args.slow
+                                || remaining_sender_addresses(&self.sequence).len() > 1);
                         sequence = self.sequence.sequences_mut().get_mut(i).unwrap();
+                        if missing_receipt {
+                            break;
+                        }
                     }
 
-                    if !awaiting_owners.is_empty() {
+                    if !missing_receipt && !awaiting_owners.is_empty() {
                         seq_progress.lock().set_status("Awaiting owner approvals");
                         seq_progress.lock().finish();
                         owner_approvals::export(&mut self.sequence, i, &provider, awaiting_owners)
@@ -1706,23 +1718,31 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     sequence: self.sequence,
                 });
             }
+            if missing_receipt {
+                break;
+            }
         }
 
-        // Submitted operations can lack a receipt when the endpoint stopped returning them.
-        let unresolved = self
-            .sequence
-            .sequences()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, deployment)| {
-                let hashes = remaining_operation_indices(&self.sequence, i)
-                    .into_iter()
-                    .filter_map(|index| deployment.transactions[index].hash)
-                    .collect::<Vec<_>>();
-                (!hashes.is_empty())
-                    .then(|| format!("chain {}: {}", deployment.chain, hashes.iter().format(", ")))
-            })
-            .collect::<Vec<_>>();
+        // A saved attempt may already have been submitted even if it has no recorded hash.
+        let mut unresolved = Vec::new();
+        let mut unsent = 0;
+        for (i, deployment) in self.sequence.sequences().iter().enumerate() {
+            let mut hashes = Vec::new();
+            for index in remaining_operation_indices(&self.sequence, i) {
+                if let Some(hash) = deployment.transactions[index].hash {
+                    hashes.push(hash);
+                } else if !is_operation_submitted(&self.sequence, i, index) {
+                    unsent += 1;
+                }
+            }
+            if !hashes.is_empty() {
+                unresolved.push(format!(
+                    "chain {}: {}",
+                    deployment.chain,
+                    hashes.iter().format(", ")
+                ));
+            }
+        }
         // Saved attempts after a recorded revert are recovered above, but the new work is refused
         // once they are resolved. Until then, the warning below points to `--resume`.
         if unresolved.is_empty()
@@ -1744,10 +1764,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             })
             .collect::<Vec<_>>();
         if !unresolved.is_empty() {
-            sh_warn!(
+            let incomplete = format!(
                 "ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:\n{}\nAdd `--resume` to your command to check them again and replay dropped signed transactions.",
                 unresolved.join("\n")
-            )?;
+            );
+            // Forge stopped before sending the unsent operations, so the run did not finish even
+            // if the listed transactions mine.
+            if unsent > 0 {
+                let s = if unsent == 1 { "" } else { "s" };
+                bail!(
+                    "{incomplete}\nOn resume, Forge sends the {unsent} unsent operation{s} once the listed transactions succeed."
+                );
+            }
+            sh_warn!("{incomplete}")?;
         } else if !reverted.is_empty() {
             sh_warn!(
                 "ONCHAIN EXECUTION COMPLETE WITH REVERTED TRANSACTIONS:\n{}",

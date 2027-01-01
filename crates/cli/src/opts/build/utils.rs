@@ -178,20 +178,33 @@ pub fn get_solar_sources_from_compile_output(
     let mut source_paths: HashSet<PathBuf> = if let Some(targets) = target_paths
         && !targets.is_empty()
     {
+        let graph = output.graph();
         let mut source_paths = HashSet::new();
+        // Share the walk across targets, including imports reached through ignored files.
+        let mut visited = vec![false; graph.files().count()];
+        let mut pending = Vec::new();
         // Keep the source name used for relative imports, including symlinks.
         for path in targets.iter().filter(|path| is_solidity_file(path) && path.is_file()) {
             let path = std::path::absolute(path)?;
-            if source_paths.insert(path.clone()) {
-                // `imports` already includes transitive dependencies.
-                source_paths.extend(
-                    output
-                        .graph()
-                        .imports(&path)
-                        .into_iter()
-                        .filter(|import| !is_ignored(import))
-                        .map(Path::to_path_buf),
-                );
+            let root = graph.contains(&path).then(|| graph.node_id(&path));
+            source_paths.insert(path);
+
+            if let Some(id) = root
+                && !std::mem::replace(&mut visited[id], true)
+            {
+                pending.push(id);
+            }
+            while let Some(id) = pending.pop() {
+                for &import in graph.imported_nodes(id) {
+                    if std::mem::replace(&mut visited[import], true) {
+                        continue;
+                    }
+                    pending.push(import);
+                    let path = graph.node_path(import);
+                    if !is_ignored(path) {
+                        source_paths.insert(path.to_path_buf());
+                    }
+                }
             }
         }
 

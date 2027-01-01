@@ -242,11 +242,9 @@ where
                         None => {}
                     }
                 }
-                ChainNotification::RemovedLogs(removed) => logs.extend(
-                    filter_removed_logs(&removed, &self.filter)
-                        .into_iter()
-                        .filter(|log| !log.block_hash.is_some_and(|hash| skipped.contains(&hash))),
-                ),
+                ChainNotification::RemovedLogs(removed) => {
+                    logs.extend(filter_removed_logs(&removed, &self.filter, &skipped))
+                }
             }
         }
         logs

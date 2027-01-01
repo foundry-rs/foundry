@@ -44,6 +44,38 @@ fn assert_password_unchanged(cmd: &mut TestCommand, keystore_dir: &Path) {
         .assert_failure();
 }
 
+fn touch_id<'a>(
+    cmd: &'a mut TestCommand,
+    action: &str,
+    keystore_dir: &Path,
+) -> &'a mut TestCommand {
+    cmd.cast_fuse().args([
+        "wallet",
+        "touch-id",
+        action,
+        "testAccount",
+        "--keystore-dir",
+        keystore_dir.to_str().unwrap(),
+    ])
+}
+
+fn remove_test_account<'a>(
+    cmd: &'a mut TestCommand,
+    keystore_dir: &Path,
+    password: &str,
+) -> &'a mut TestCommand {
+    cmd.cast_fuse().args([
+        "wallet",
+        "remove",
+        "--name",
+        "testAccount",
+        "--dir",
+        keystore_dir.to_str().unwrap(),
+        "--unsafe-password",
+        password,
+    ])
+}
+
 #[cfg(all(target_os = "macos", feature = "touch-id"))]
 #[casttest]
 fn wallet_new_help_describes_touch_id_fallback(cmd: _) {
@@ -79,31 +111,13 @@ fn wallet_touch_id_status_missing_and_json(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
     import_test_account(&mut cmd, &keystore_dir, "test");
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "status",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
+    touch_id(&mut cmd, "status", &keystore_dir).assert_success().stdout_eq(str![[r#"
 Touch ID is not enrolled for keystore `testAccount`.
 
 "#]]);
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "status",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-            "--json",
-        ])
+    touch_id(&mut cmd, "status", &keystore_dir)
+        .arg("--json")
         .assert_success()
         .stdout_eq(str![[r#"
 {"schema_version":1,"success":true,"data":{"account":"testAccount","status":"not-enrolled"},"errors":[],"warnings":[]}
@@ -119,17 +133,7 @@ fn wallet_touch_id_status_recognized_is_non_mutating(prj: _, cmd: _) {
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(1, "current-biometry")).unwrap();
     let original_sidecar = fs::read(&sidecar).unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "status",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
+    touch_id(&mut cmd, "status", &keystore_dir).assert_success().stdout_eq(str![[r#"
 Touch ID is enrolled for keystore `testAccount` with `current-biometry` policy.
 
 "#]]);
@@ -145,34 +149,14 @@ fn wallet_touch_id_remove_is_idempotent(prj: _, cmd: _) {
     import_test_account(&mut cmd, &keystore_dir, "test");
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(1, "user-presence")).unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "remove",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
+    touch_id(&mut cmd, "remove", &keystore_dir).assert_success().stdout_eq(str![[r#"
 Touch ID enrollment removed for keystore `testAccount`.
 
 "#]]);
     assert!(keystore.exists());
     assert!(!sidecar.exists());
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "remove",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
+    touch_id(&mut cmd, "remove", &keystore_dir).assert_success().stdout_eq(str![[r#"
 Touch ID is not enrolled for keystore `testAccount`.
 
 "#]]);
@@ -185,36 +169,19 @@ fn wallet_touch_id_remove_refuses_unknown_sidecar(prj: _, cmd: _) {
     import_test_account(&mut cmd, &keystore_dir, "test");
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(2, "user-presence")).unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "status",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-        ])
+    touch_id(&mut cmd, "status", &keystore_dir)
         .assert_success()
         .stdout_eq(str![[r#"
 Touch ID status for keystore `testAccount` is unknown: [..]/testAccount.touchid is not a recognized Touch ID sidecar.
 
 "#]]);
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "remove",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-        ])
-        .assert_failure()
-        .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
+    touch_id(&mut cmd, "remove", &keystore_dir).assert_failure().stdout_eq(str![""]).stderr_eq(
+        str![[r#"
 Error: refusing to remove [..]/testAccount.touchid because it is not a recognized Touch ID sidecar
 
-"#]]);
+"#]],
+    );
     assert!(sidecar.exists());
 }
 
@@ -226,21 +193,12 @@ fn wallet_touch_id_remove_refuses_keystore_collision(prj: _, cmd: _) {
     import_test_account(&mut cmd, &keystore_dir, "test");
     fs::copy(&keystore, &sidecar).unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "touch-id",
-            "remove",
-            "testAccount",
-            "--keystore-dir",
-            keystore_dir.to_str().unwrap(),
-        ])
-        .assert_failure()
-        .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
+    touch_id(&mut cmd, "remove", &keystore_dir).assert_failure().stdout_eq(str![""]).stderr_eq(
+        str![[r#"
 Error: refusing to remove existing keystore at [..]/testAccount.touchid
 
-"#]]);
+"#]],
+    );
     assert!(keystore.exists());
     assert!(sidecar.exists());
 }
@@ -249,25 +207,14 @@ Error: refusing to remove existing keystore at [..]/testAccount.touchid
 fn wallet_remove_touch_id_sidecar(prj: _, cmd: _) {
     let keystore_dir = prj.root().join("keystore");
 
-    let account_name = "testAccount";
-    let keystore_file = keystore_dir.join(account_name);
+    let keystore_file = keystore_dir.join("testAccount");
 
     import_test_account(&mut cmd, &keystore_dir, "test");
 
-    let sidecar = keystore_dir.join(format!("{account_name}.touchid"));
+    let sidecar = keystore_dir.join("testAccount.touchid");
     fs::write(&sidecar, valid_touch_id_sidecar_fixture(1, "user-presence")).unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "remove",
-            "--name",
-            account_name,
-            "--dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "wrong",
-        ])
+    remove_test_account(&mut cmd, &keystore_dir, "wrong")
         .assert_failure()
         .stdout_eq(str![""])
         .stderr_eq(str![[r#"
@@ -277,19 +224,7 @@ Error: Invalid password - wallet removal cancelled
     assert!(keystore_file.exists());
     assert!(sidecar.exists());
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "remove",
-            "--name",
-            account_name,
-            "--dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "test",
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
+    remove_test_account(&mut cmd, &keystore_dir, "test").assert_success().stdout_eq(str![[r#"
 `testAccount` keystore was removed successfully.
 
 "#]]);
@@ -318,18 +253,7 @@ fn wallet_remove_preserves_invalid_touch_id_payload(prj: _, cmd: _) {
     let original_keystore_bytes = fs::read(&keystore_path).unwrap();
     let original_sidecar_bytes = fs::read(&sidecar_path).unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "remove",
-            "--name",
-            "testAccount",
-            "--dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "test",
-        ])
-        .assert_failure();
+    remove_test_account(&mut cmd, &keystore_dir, "test").assert_failure();
 
     assert!(keystore_path.exists());
     assert!(sidecar_path.exists());
@@ -346,17 +270,7 @@ fn wallet_remove_preserves_touch_id_named_keystore(prj: _, cmd: _) {
     import_test_account(&mut cmd, &keystore_dir, "test");
     fs::copy(&keystore_file, &legacy_keystore).unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "remove",
-            "--name",
-            "testAccount",
-            "--dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "test",
-        ])
+    remove_test_account(&mut cmd, &keystore_dir, "test")
         .assert_failure()
         .stdout_eq(str![""])
         .stderr_eq(str![[r#"
@@ -376,17 +290,7 @@ fn wallet_remove_preserves_ambiguous_touch_id_file(prj: _, cmd: _) {
     import_test_account(&mut cmd, &keystore_dir, "test");
     fs::write(&sidecar, "malformed").unwrap();
 
-    cmd.cast_fuse()
-        .args([
-            "wallet",
-            "remove",
-            "--name",
-            "testAccount",
-            "--dir",
-            keystore_dir.to_str().unwrap(),
-            "--unsafe-password",
-            "test",
-        ])
+    remove_test_account(&mut cmd, &keystore_dir, "test")
         .assert_failure()
         .stdout_eq(str![""])
         .stderr_eq(str![[r#"

@@ -84,6 +84,10 @@ struct Region {
     leaves: usize,
     /// The path constraints handed to branch checks so far.
     checked_constraints: usize,
+    /// The path constraints when the region started.
+    constraints: usize,
+    /// The conditions of the paths so far that reached the exit.
+    conditions: Vec<SymBoolExpr>,
     /// The paths that left the loop elsewhere than through the exit.
     escapes: Vec<PathState>,
 }
@@ -124,9 +128,19 @@ impl SymbolicExecutor {
         let deadline = self.deadline;
         self.start_timeout_if_unset();
         self.deferred_incomplete = None;
+        self.cx.repeat_pass();
         self.loop_merge.enabled = true;
         let mut merged_paths = 0;
-        let merged = self.run_inner(input, None, &mut merged_paths);
+        let mut merged = self.run_inner(input, None, &mut merged_paths);
+        // Replay decides whether a counterexample of a pass that starts over is real.
+        while !matches!(merged, Ok(SymbolicRunResult::Counterexample { .. }))
+            && self.check_timeout().is_ok()
+            && self.cx.repeat_pass()
+        {
+            self.deferred_incomplete = None;
+            merged_paths = 0;
+            merged = self.run_inner(input, None, &mut merged_paths);
+        }
         self.loop_merge.enabled = false;
         self.set_deadline(deadline);
         let decided = matches!(
@@ -189,6 +203,8 @@ impl SymbolicExecutor {
             steps: 0,
             leaves: 0,
             checked_constraints: 0,
+            constraints: state.constraints.len(),
+            conditions: Vec::new(),
             escapes: Vec::new(),
         };
         self.loop_merge.explored_regions += 1;
@@ -231,6 +247,7 @@ impl SymbolicExecutor {
             "merged loop exit"
         );
         state.stack = joined.stack;
+        state.merged_conditions.extend(region.conditions);
         state.pc = exit;
         state.depth = state.depth.max(joined.depth);
         state.reads_origin |= joined.reads_origin;
@@ -499,6 +516,8 @@ impl SymbolicExecutor {
                 if state.stack.len() != region.height {
                     return None;
                 }
+                let arms = state.constraints.split_off(region.constraints);
+                region.conditions.push(SymBoolExpr::and(&mut self.cx, arms));
                 return Some(Some(JoinedRegion {
                     cond: SymBoolExpr::constant(&mut self.cx, true),
                     stack: state.stack.clone(),
