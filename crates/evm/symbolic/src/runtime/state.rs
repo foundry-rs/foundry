@@ -2361,7 +2361,8 @@ impl PathState {
     /// decision.
     ///
     /// Whether a contract that the run created at a symbolic address is at a fixed one matters for
-    /// each part, since the contract is the account there.
+    /// each part, since the contract is the account there. So does whether `word` names an account
+    /// of the forked chain, see [`Self::chain_accounts_at`].
     pub(crate) fn late_state_condition(
         &self,
         cx: &mut SymCx,
@@ -2375,6 +2376,13 @@ impl PathState {
         }
         if let Some(named) = self.created_contract_condition(cx, word) {
             return Some(named);
+        }
+        let address = word.clone().address_operand(cx);
+        for account in self.chain_accounts_at(cx, executor, &address) {
+            let named = SymBoolExpr::eq_word_const(cx, &address, account);
+            if self.constrained_bool(cx, &named).is_none() {
+                return Some(named);
+            }
         }
         let aliases = self.world.non_created_symbolic_address_aliases();
         if aliases.is_empty() {
@@ -2584,6 +2592,37 @@ impl PathState {
         None
     }
 
+    /// Returns the accounts of the forked chain that the hashed address `word` may name, whether
+    /// or not the run read them. It knows such an account only by the hash behind its address.
+    fn chain_accounts_at(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
+    ) -> Vec<U256> {
+        if executor.active_fork_id.is_none() || word.address_keccak().is_none() {
+            return Vec::new();
+        }
+        // Salts are often zero, so the run also learns the hash for zeros where the path fixes no
+        // other value.
+        let mut vars = SymbolicVars::default();
+        word.collect_eval_vars(&mut vars);
+        let model = collect_forced_vars(cx, &self.constraints, &vars, &mut None);
+        learn_chain_account(cx, executor, word, &model);
+        let mut accounts = cx.created_address_candidates(word);
+        accounts.extend(self.fixed_address(cx, word).map(address_word));
+        accounts.retain(|&account| {
+            let named = SymBoolExpr::eq_word_const(cx, word, account);
+            // Each use compares the word with the accounts that the run knows from its start. A
+            // path that `vm.assume` rejected may hold a condition along with its negation.
+            !executor.account_addresses.contains(&word_to_address(account))
+                && !self.constraints.contains(&named.clone().not(cx))
+                && self.constrained_bool(cx, &named) != Some(false)
+                && chain_has_account(executor, account)
+        });
+        accounts
+    }
+
     /// Adds to the path of a successful creation that the address `word` of the contract `created`
     /// names no other known account with code or a nonce, where the creation would have failed. A
     /// use of the address after a revert of the creation still needs to know this.
@@ -2613,14 +2652,35 @@ impl PathState {
         }
     }
 
+    /// Returns the hashed addresses that this path used on a fork and that may name accounts of
+    /// the chain.
+    pub(crate) fn used_hashed_addresses(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Vec<SymExpr> {
+        if executor.active_fork_id.is_none() {
+            return Vec::new();
+        }
+        let placeholders = self.world.hashed_placeholders.iter().cloned();
+        placeholders
+            .chain(self.world.hashed_aliases())
+            .map(|word| word.address_operand(cx))
+            .filter(|address| address.address_keccak().is_some())
+            .collect()
+    }
+
     /// Checks at the end of this path that no contract which the run `created` at a symbolic
     /// address is at a constant one that it took for another, as it did not know the hash behind
-    /// it. The `models` give values that the path allows, also if their hashes do not meet its
-    /// conditions.
+    /// it, and that no use of a hashed address, also on the paths that ended before, missed an
+    /// account of the forked chain. The `models` give values that the path allows, also if their
+    /// hashes do not meet its conditions.
     pub(crate) fn check_created_addresses(
         &self,
         cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
         created: &HashSet<SymExpr>,
+        used: Vec<SymExpr>,
         models: &[SymbolicModel],
     ) {
         for created in created {
@@ -2637,6 +2697,15 @@ impl PathState {
                 cx.check_modeled_address(created, model);
             }
         }
+        for address in &used {
+            for model in models {
+                learn_chain_account(cx, executor, address, model);
+            }
+            for account in self.chain_accounts_at(cx, executor, address) {
+                cx.miss_created_address(address.clone(), account);
+            }
+        }
+        check_used_addresses(cx, executor, used);
     }
 
     /// Returns `(guaranteed_feasible, pairwise_distinct)` for a multi-way address-alias fork on
@@ -4550,6 +4619,9 @@ pub(crate) struct SymbolicWorldState {
     /// world answers each query, so every opcode and cheatcode observation is covered. State
     /// written later through an alias of the account would change these answers.
     state_reads: HashSet<Address>,
+    /// Hashed addresses that the run read on a fork as if the chain had no account there, and
+    /// those of the contracts that it created before it restored a snapshot.
+    hashed_placeholders: HashSet<SymExpr>,
     /// Accounts whose code was ever written during the run, which a snapshot restore does not
     /// clear, since a read made while the code was in place may still be held in a local.
     code_write_history: HashSet<Address>,
@@ -5248,6 +5320,12 @@ impl SymbolicWorld {
         }
         let mut secondaries = self.symbolic_address_secondaries(&word).into_iter();
         secondaries.find(|secondary| secondary.address_keccak().is_some()).unwrap_or(word)
+    }
+
+    /// Returns [`Self::hashed_alias_word`] of every aliased address word.
+    fn hashed_aliases(&self) -> Vec<SymExpr> {
+        let aliases = self.symbolic_address_aliases().into_iter();
+        aliases.map(|(word, _)| self.hashed_alias_word(word)).collect()
     }
 
     pub(crate) fn non_created_symbolic_address_aliases(&self) -> Vec<(SymExpr, Address)> {
@@ -5996,6 +6074,7 @@ impl SymbolicWorld {
     pub(crate) fn restore_snapshot(&mut self, id: U256) -> Option<(SymbolicBlock, SymExpr)> {
         let snapshot = self.snapshots.get(&id)?;
         let transaction = snapshot.transaction;
+        let used = self.hashed_aliases();
         let current = std::mem::replace(&mut self.state, Arc::clone(&snapshot.state));
         let restored = (snapshot.block.clone(), snapshot.gas_price.clone());
         self.caller_transaction = None;
@@ -6015,6 +6094,8 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.symbolic_codehash_accounts.extend(&current.symbolic_codehash_accounts);
         state.state_reads.extend(&current.state_reads);
+        state.hashed_placeholders.extend(current.hashed_placeholders.iter().cloned());
+        state.hashed_placeholders.extend(used);
         state.code_write_history.extend(&current.code_write_history);
         state.pranked_symbolic_addresses.extend(current.pranked_symbolic_addresses.iter().cloned());
         Some(restored)
@@ -6093,6 +6174,7 @@ impl SymbolicWorld {
             symbolic_accounts: _,
             // What the run read and learned, which does not change the state.
             state_reads: _,
+            hashed_placeholders: _,
             code_write_history: _,
             symbolic_key_base_reads: _,
             symbolic_base_read_accounts: _,
@@ -7049,6 +7131,7 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.symbolic_codehash_accounts.extend(&other.symbolic_codehash_accounts);
         state.state_reads.extend(&other.state_reads);
+        state.hashed_placeholders.extend(other.hashed_placeholders.iter().cloned());
         state.code_write_history.extend(&other.code_write_history);
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);
@@ -7613,13 +7696,21 @@ impl SymbolicWorld {
         Ok(code)
     }
 
-    /// Runs `read` on `representative`, the placeholder account of a free address word. It is not
-    /// an account the run knows, so the empty code that `read` may cache for it is dropped.
+    /// Runs `read` on `representative`, the placeholder account of the free address `word`. It is
+    /// not an account the run knows, so the empty code that `read` may cache for it is dropped.
     fn read_placeholder<T>(
         &mut self,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
         representative: Address,
         read: impl FnOnce(&mut Self) -> T,
     ) -> T {
+        if executor.active_fork_id.is_some()
+            && word.address_keccak().is_some()
+            && !self.hashed_placeholders.contains(word)
+        {
+            Arc::make_mut(&mut self.state).hashed_placeholders.insert(word.clone());
+        }
         let cached = self.code_cache.contains_key(&representative);
         let value = read(self);
         if !cached && self.code_cache.contains_key(&representative) {
@@ -8218,7 +8309,7 @@ impl SymbolicWorld {
         if self.is_unknown_account(cx, executor, representative)? {
             return Err(SymbolicError::Unsupported("EXTCODECOPY of unknown code"));
         }
-        let code = self.read_placeholder(representative, |world| {
+        let code = self.read_placeholder(executor, &expr, representative, |world| {
             world.extcode(cx, executor, representative)
         })?;
         let mut result = code.read_byte_exprs_offset(cx, offset.clone(), size);
@@ -8294,7 +8385,9 @@ impl SymbolicWorld {
 
         let representative = address_expr.representative_symbolic_address();
         let mut result =
-            self.read_placeholder(representative, |world| value_for(world, cx, representative))?;
+            self.read_placeholder(executor, &address_expr, representative, |world| {
+                value_for(world, cx, representative)
+            })?;
         let mut candidates = self.candidate_addresses(executor, has_state);
         // A known account that a word was not guarded for shows its own state, not the word's.
         candidates.sort_by_cached_key(|address| self.symbolic_word_for_address(*address).is_none());
@@ -8509,6 +8602,42 @@ fn move_account_member(set: &mut HashSet<Address>, from: Address, to: Option<Add
         && let Some(to) = to
     {
         set.insert(to);
+    }
+}
+
+/// Returns whether the forked chain has an account at `address`. A failure to read it shows again
+/// once a path uses it.
+fn chain_has_account(executor: &ExecutorView<'_>, address: U256) -> bool {
+    !executor
+        .backend
+        .basic(word_to_address(address))
+        .is_ok_and(|info| info.is_none_or(|info| info.is_empty()))
+}
+
+/// Records the hash behind the address that `word` has in `model` if the forked chain has an
+/// account there.
+fn learn_chain_account(
+    cx: &mut SymCx,
+    executor: &ExecutorView<'_>,
+    word: &SymExpr,
+    model: &SymbolicModel,
+) {
+    if word.eval_model(model).is_ok_and(|address| chain_has_account(executor, address)) {
+        let _ = word.eval_model_recording_keccak_preimages(cx, model);
+    }
+}
+
+/// Adds the hashed addresses that a completed path `used` to those of earlier paths, and records
+/// which ones may be accounts of the forked chain whose hashes the run only learned since.
+pub(crate) fn check_used_addresses(
+    cx: &mut SymCx,
+    executor: &ExecutorView<'_>,
+    used: Vec<SymExpr>,
+) {
+    for (address, account) in cx.use_hashed_addresses(used) {
+        if chain_has_account(executor, account) {
+            cx.miss_created_address(address, account);
+        }
     }
 }
 

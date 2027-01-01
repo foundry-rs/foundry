@@ -1482,6 +1482,9 @@ fn symbolic_hashes_with_fixed_input_are_known(prj: _, cmd: _) {
         "SymbolicFixedHashInput.t.sol",
         r#"
 contract SymbolicFixedHashInput {
+    uint256 count;
+    mapping(uint256 => uint256) shares;
+
     function hash(uint256 value) internal pure returns (bytes32) {
         return keccak256(abi.encode(value));
     }
@@ -1524,6 +1527,12 @@ contract SymbolicFixedHashInput {
         assert(predicted != address(uint160(0x123456789012345678901234567890)) || owner != address(5));
     }
 
+    // The run knows the hash behind this address as the slot of `shares[5]`.
+    function checkAccount(uint256 id) public pure {
+        address account = address(uint160(uint256(keccak256(abi.encode(id, 1)))));
+        assert((account == 0xf1c9013E9589d260bDe6380Aba3cA7E09E4df40C) == (id == 5));
+    }
+
     // Fails for the hash of 5.
     function checkOther(uint256 value, bytes32 other) public pure {
         if (hash(value) == hash(5)) assert(other != hash(value));
@@ -1539,7 +1548,8 @@ contract SymbolicFixedHashInput {
     assert_symbolic(cmd.args(symbolic_contract("SymbolicFixedHashInput"))).failure().stdout_eq(
         str![[r#"
 ...
-Ran 7 tests for test/SymbolicFixedHashInput.t.sol:SymbolicFixedHashInput
+Ran 8 tests for test/SymbolicFixedHashInput.t.sol:SymbolicFixedHashInput
+[PASS] checkAccount(uint256) ([METRICS])
 [PASS] checkHash(uint256,bytes32) ([METRICS])
 [PASS] checkInput(uint256,bytes32) ([METRICS])
 [PASS] checkNonce(uint96,address) ([METRICS])
@@ -1547,7 +1557,7 @@ Ran 7 tests for test/SymbolicFixedHashInput.t.sol:SymbolicFixedHashInput
 [PASS] checkOwner(address) ([METRICS])
 [PASS] checkProduct(uint256,uint256) ([METRICS])
 [PASS] checkWallet(bytes32,address) ([METRICS])
-Suite result: FAILED. 6 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 7 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]],
     );

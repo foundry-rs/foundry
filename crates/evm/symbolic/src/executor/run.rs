@@ -291,6 +291,7 @@ impl SymbolicExecutor {
     /// branch of `vm.assume`, is feasible once it completes with `outcome`.
     pub(super) fn completed_path_is_feasible(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         outcome: StepOutcome,
     ) -> Result<bool, SymbolicError> {
@@ -303,7 +304,7 @@ impl SymbolicExecutor {
         // A path may end here, or be infeasible, only because it took an address for another. The
         // one of a call goes on in its caller.
         if state.call_depth == 0 || ignored || !feasible {
-            self.check_assumed_addresses(state);
+            self.check_assumed_addresses(executor, state);
             self.defer_missed_created_address();
         }
         Ok(feasible)
@@ -312,19 +313,22 @@ impl SymbolicExecutor {
     /// Checks that the path took no address for another, for the addresses that its hashes give in
     /// values which satisfy its other conditions. Its equalities need not show that only these
     /// values are left.
-    fn check_assumed_addresses(&mut self, state: &PathState) {
+    fn check_assumed_addresses(&mut self, executor: &ExecutorView<'_>, state: &PathState) {
         let created = self.cx.assumed_created_addresses();
-        if created.is_empty() {
-            return;
-        }
-        let models = self.solver.models_of_words(
-            &mut self.cx,
-            &state.constraints,
-            &state.merged_conditions,
-            &created,
-            state.witness.as_deref(),
-        );
-        state.check_created_addresses(&mut self.cx, &created, &models);
+        let used = state.used_hashed_addresses(&mut self.cx, executor);
+        let words = created.iter().chain(&used).cloned().collect::<HashSet<_>>();
+        let models = if words.is_empty() {
+            Vec::new()
+        } else {
+            self.solver.models_of_words(
+                &mut self.cx,
+                &state.constraints,
+                &state.merged_conditions,
+                &words,
+                state.witness.as_deref(),
+            )
+        };
+        state.check_created_addresses(&mut self.cx, executor, &created, used, &models);
     }
 
     /// Runs a path's deferred feasibility check, if it has one.
@@ -865,7 +869,7 @@ impl SymbolicExecutor {
                     }
                     None => StepOutcome::Halt,
                 };
-                if !self.completed_path_is_feasible(&mut state, outcome)? {
+                if !self.completed_path_is_feasible(&input.executor, &mut state, outcome)? {
                     break;
                 }
                 let outcome = match outcome {
@@ -1858,6 +1862,7 @@ impl SymbolicExecutor {
                     // One of the two contexts may know the hash of an address that the other one
                     // took for another. A standalone run can repeat its passes.
                     pred.exec.cx.sync_meta_from(&cx_meta);
+                    check_used_addresses(&mut pred.exec.cx, &input.executor, Vec::new());
                     if pred.fallback_standalone
                         || self.cx.missed_created_address()
                         || pred.exec.cx.missed_created_address()

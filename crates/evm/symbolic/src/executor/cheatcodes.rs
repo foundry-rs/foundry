@@ -1072,7 +1072,8 @@ impl SymbolicExecutor {
         if to == Some(CHEATCODE_ADDRESS) {
             // An input without a word for every argument fails to decode, so the cheatcode reverts
             // before it takes any of them.
-            if in_size < 4 + 32 * vm_params(selector).len() {
+            let params = vm_params(selector);
+            if in_size < 4 + 32 * params.len() {
                 return Ok(words);
             }
             let used_parts = match selector {
@@ -1099,10 +1100,17 @@ impl SymbolicExecutor {
                 | mockCalls_1Call::SELECTOR => &[AccountPart::Code, AccountPart::Storage],
                 _ => &[],
             };
-            if !used_parts.is_empty() {
+            // On a fork, each address that the cheatcode takes may name an account of the chain.
+            let used = if executor.active_fork_id.is_some() {
+                params.iter().take_while(|param| **param == DynSolType::Address).count()
+            } else {
+                usize::from(!used_parts.is_empty())
+            };
+            for index in 0..used {
                 // The caller forks on the recorded split.
-                let account = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
-                self.record_late_state_split(executor, state, &account, used_parts);
+                let account = read_abi_word_arg(&mut self.cx, memory, args_offset, index)?;
+                let parts = if index == 0 { used_parts } else { &[] };
+                self.record_late_state_split(executor, state, &account, parts);
             }
             let store = selector == storeCall::SELECTOR;
             let store_word = store

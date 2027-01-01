@@ -123,7 +123,9 @@ pub(crate) struct SymCxMetaSnapshot {
     concrete_keccak_preimages: BTreeMap<U256, KeccakPreimage>,
     concrete_keccak_addresses: HashMap<U256, U256>,
     derived_addresses: HashMap<U256, U256>,
+    slot_addresses: HashMap<U256, U256>,
     unequal_addresses: HashMap<U256, HashSet<SymExpr>>,
+    used_hashed_addresses: HashMap<SymExpr, HashSet<U256>>,
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     namespace_slots: HashSet<U256>,
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
@@ -141,12 +143,16 @@ pub(crate) struct SymCx {
     pub(crate) used_default_length: bool,
     /// Ordered so that the closest hash below a constant is a range lookup.
     concrete_keccak_preimages: BTreeMap<U256, KeccakPreimage>,
-    /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
+    /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to,
+    /// without those of slots that the run only looked for.
     concrete_keccak_addresses: HashMap<U256, U256>,
     /// Concrete hashes of the addresses the engine derived, such as those of CREATEs, by those
     /// addresses. The test did not hash them itself, so a collision check takes them for addresses
     /// of unknown origin.
     derived_addresses: HashMap<U256, U256>,
+    /// The hashes of slots that the run only looked for, by their low 160 bits. No account is
+    /// assumed to be at these.
+    slot_addresses: HashMap<U256, U256>,
     /// Constant addresses that the current pass took for others than those of the contracts it
     /// created at symbolic ones, as it did not know their hashes, with those of these contracts.
     unequal_addresses: HashMap<U256, HashSet<SymExpr>>,
@@ -156,6 +162,9 @@ pub(crate) struct SymCx {
     /// The constant addresses that earlier passes missed, which the current one knows from its
     /// start, with the contract that may be there. `None` stands for each contract.
     created_addresses: HashMap<U256, Option<SymExpr>>,
+    /// The hashed addresses that completed paths of the current pass used on a fork, with the ones
+    /// behind known hashes that these paths compared them with.
+    used_hashed_addresses: HashMap<SymExpr, HashSet<U256>>,
     /// Inputs of the SHA256 precompile calls the run made with concrete input, by their output.
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
@@ -208,6 +217,15 @@ enum KeccakPreimage {
     /// One word per byte.
     Words(Arc<[SymExpr]>),
     Bytes(Arc<[u8]>),
+}
+
+impl KeccakPreimage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Words(words) => words.len(),
+            Self::Bytes(bytes) => bytes.len(),
+        }
+    }
 }
 
 pub(crate) struct SavedConcreteSplitRecorder {
@@ -277,9 +295,11 @@ impl SymCx {
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
             derived_addresses: HashMap::default(),
+            slot_addresses: HashMap::default(),
             unequal_addresses: HashMap::default(),
             missed_created_addresses: HashSet::default(),
             created_addresses: HashMap::default(),
+            used_hashed_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
             word_eq_budget: 0,
@@ -338,9 +358,11 @@ impl SymCx {
             concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
             concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
             derived_addresses: self.derived_addresses.clone(),
+            slot_addresses: self.slot_addresses.clone(),
             unequal_addresses: self.unequal_addresses.clone(),
             missed_created_addresses: HashSet::default(),
             created_addresses: self.created_addresses.clone(),
+            used_hashed_addresses: HashMap::default(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             word_eq_depth: 0,
             word_eq_budget: 0,
@@ -368,7 +390,9 @@ impl SymCx {
             concrete_keccak_preimages: self.concrete_keccak_preimages.clone(),
             concrete_keccak_addresses: self.concrete_keccak_addresses.clone(),
             derived_addresses: self.derived_addresses.clone(),
+            slot_addresses: self.slot_addresses.clone(),
             unequal_addresses: self.unequal_addresses.clone(),
+            used_hashed_addresses: self.used_hashed_addresses.clone(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             namespace_slots: self.namespace_slots.clone(),
             storage_read_keys: self.storage_read_keys.clone(),
@@ -391,12 +415,21 @@ impl SymCx {
         for (&addr, &hash) in &snapshot.derived_addresses {
             self.derived_addresses.insert(addr, hash);
         }
+        for (&addr, &hash) in &snapshot.slot_addresses {
+            self.slot_addresses.entry(addr).or_insert(hash);
+        }
         for (&addr, created) in &snapshot.unequal_addresses {
             self.unequal_addresses.entry(addr).or_default().extend(created.iter().cloned());
         }
         let assumed = self.unequal_addresses.keys().copied().collect::<Vec<_>>();
         for addr in assumed {
             self.check_unequal_address(addr);
+        }
+        for (word, known) in &snapshot.used_hashed_addresses {
+            self.used_hashed_addresses
+                .entry(word.clone())
+                .and_modify(|own| own.retain(|address| known.contains(address)))
+                .or_insert_with(|| known.clone());
         }
         for (&hash, preimage) in &snapshot.concrete_sha256_preimages {
             self.concrete_sha256_preimages.entry(hash).or_insert_with(|| Arc::clone(preimage));
@@ -490,6 +523,17 @@ impl SymCx {
             .entry(hash)
             .or_insert_with(|| KeccakPreimage::Bytes(bytes.into()));
         self.record_concrete_keccak_address(hash);
+    }
+
+    /// Records the preimage of the storage slot `hash` for comparisons. No account is assumed to
+    /// be at its low 160 bits, as a fork would otherwise ask its node for an account at each slot
+    /// that the run looks for.
+    pub(in crate::runtime) fn record_slot_preimage(&mut self, hash: U256, bytes: &[u8]) {
+        self.concrete_keccak_preimages
+            .entry(hash)
+            .or_insert_with(|| KeccakPreimage::Bytes(bytes.into()));
+        let address = hash & ((U256::ONE << 160) - U256::ONE);
+        self.slot_addresses.entry(address).or_insert(hash);
     }
 
     fn record_concrete_keccak_address(&mut self, hash: U256) {
@@ -607,7 +651,63 @@ impl SymCx {
                 .or_insert(Some(created));
         }
         self.unequal_addresses.clear();
+        self.used_hashed_addresses.clear();
         true
+    }
+
+    /// Returns the constant addresses at which a contract created at `word` may be: those of the
+    /// known hashes of as many bytes as this one is of, and those that earlier passes missed for
+    /// it.
+    pub(in crate::runtime) fn created_address_candidates(&self, word: &SymExpr) -> Vec<U256> {
+        let Some(SymExprKind::Keccak { len, .. }) = word.address_keccak().map(SymExpr::kind) else {
+            return Vec::new();
+        };
+        let has_len = |hash| {
+            let input = self.concrete_keccak_preimages.get(hash);
+            input.is_some_and(|input| Some(U256::from(input.len())) == len.as_const())
+        };
+        let mut addresses = self
+            .concrete_keccak_addresses
+            .iter()
+            .chain(&self.derived_addresses)
+            .filter(|(_, hash)| has_len(*hash))
+            .map(|(&address, _)| address)
+            .chain(
+                self.created_addresses
+                    .keys()
+                    .copied()
+                    .filter(|&address| self.is_created_address(word, address)),
+            )
+            .collect::<Vec<_>>();
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
+    }
+
+    /// Records the hashed addresses that a completed path `used`. Returns those that earlier paths
+    /// used, each with a constant one that it may be, whose hash the run only learned since.
+    pub(in crate::runtime) fn use_hashed_addresses(
+        &mut self,
+        used: Vec<SymExpr>,
+    ) -> Vec<(SymExpr, U256)> {
+        let mut late = Vec::new();
+        let mut words = std::mem::take(&mut self.used_hashed_addresses);
+        for (word, known) in &mut words {
+            for address in self.created_address_candidates(word) {
+                if known.insert(address)
+                    && SymBoolExpr::eq_word_const(self, word, address).as_const() != Some(false)
+                {
+                    late.push((word.clone(), address));
+                }
+            }
+        }
+        for word in used {
+            words.entry(word).or_insert_with_key(|word| {
+                self.created_address_candidates(word).into_iter().collect()
+            });
+        }
+        self.used_hashed_addresses = words;
+        late
     }
 
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(
@@ -650,11 +750,12 @@ impl SymCx {
         self.concrete_keccak_addresses.get(&address).copied()
     }
 
-    /// Returns the hash that `address` is the low 160 bits of, if the run hashed the address or
-    /// the engine derived it.
+    /// Returns the hash that `address` is the low 160 bits of, if the run hashed the address, the
+    /// engine derived it, or the hash is that of a slot.
     pub(in crate::runtime) fn concrete_address_hash(&self, address: U256) -> Option<U256> {
         self.concrete_keccak_with_address(address)
             .or_else(|| self.derived_addresses.get(&address).copied())
+            .or_else(|| self.slot_addresses.get(&address).copied())
     }
 
     /// Returns the closest recorded concrete hash below `value` that `value` is a storage layout

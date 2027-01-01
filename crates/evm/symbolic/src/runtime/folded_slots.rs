@@ -141,7 +141,7 @@ impl FoldedSlots {
                             &mut |cx, key, slot| {
                                 (!past_deadline(deadline)).then(|| {
                                     let (hash, bytes) = mapping_preimage(key, slot);
-                                    cx.record_concrete_keccak_preimage_bytes(hash, &bytes);
+                                    cx.record_slot_preimage(hash, &bytes);
                                     hash
                                 })
                             },
@@ -247,7 +247,7 @@ impl FoldedSlots {
                         *hashes += 1;
                         let (hash, bytes) = mapping_preimage(key, base);
                         if slot.wrapping_sub(hash) < max_offset {
-                            cx.record_concrete_keccak_preimage_bytes(hash, &bytes);
+                            cx.record_slot_preimage(hash, &bytes);
                             found = true;
                             return None;
                         }
