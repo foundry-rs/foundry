@@ -578,10 +578,10 @@ async fn slow_broadcast_waits_for_receipt_before_next_chain(prj: _, cmd: _) {
         "--slow",
         "--broadcast",
     ]);
-    cmd.assert_success().stderr_eq(str![[r#"
+    cmd.assert_failure().stderr_eq(str![[r#"
 Warning: Multi chain deployment is still under development. Use with caution.
 Warning: Some transactions were discarded by the RPC node. Use `--resume` to retry these transactions.
-Warning: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
+Error: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
 chain 1111: 0x[..]
 Add `--resume` to your command to check them again and replay dropped signed transactions.
 On resume, Forge sends the 1 unsent operation once the listed transactions succeed.
