@@ -1,5 +1,6 @@
 //! Contains various tests for checking cast erc20 subcommands
 
+use super::configurable_account::json_data;
 use alloy_primitives::U256;
 use anvil::{NodeConfig, NodeHandle};
 use foundry_test_utils::{str, util::OutputExt};
@@ -69,15 +70,14 @@ async fn setup_token_test(
     prj: &foundry_test_utils::TestProject,
     cmd: &mut foundry_test_utils::TestCommand,
 ) -> (String, String, NodeHandle) {
-    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
-    let rpc = handle.http_endpoint();
+    setup_permit_test(prj, cmd, include_str!("../fixtures/TestToken.sol")).await
+}
 
-    // Deploy TestToken contract
-    foundry_test_utils::util::initialize(prj.root());
-    prj.add_source("TestToken.sol", include_str!("../fixtures/TestToken.sol"));
-    let token = deploy_test_token(cmd, &rpc, anvil_const::PK1);
-
-    (rpc, token, handle)
+/// Runs a `--json` cast command and returns its `data`.
+fn json_output(cmd: &mut foundry_test_utils::TestCommand, args: &[&str]) -> serde_json::Value {
+    json_data(
+        &cmd.cast_fuse().arg("--json").args(args).assert_success().get_output().stdout_lossy(),
+    )
 }
 
 #[casttest]
@@ -518,15 +518,9 @@ async fn erc20_transfer_prints_tempo_sponsor_hash(cmd: _) {
 async fn erc20_balance_json(prj: _, cmd: _) {
     let (rpc, token, _handle) = setup_token_test(&prj, &mut cmd).await;
 
-    let output = cmd
-        .cast_fuse()
-        .args(["--json", "erc20", "balance", &token, anvil_const::ADDR1, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    let v: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-    let balance_str = v["data"].as_str().expect("string data");
+    let v =
+        json_output(&mut cmd, &["erc20", "balance", &token, anvil_const::ADDR1, "--rpc-url", &rpc]);
+    let balance_str = v.as_str().expect("string data");
     let balance: U256 = balance_str.parse().unwrap();
     assert_eq!(balance, U256::from(1_000_000_000_000_000_000_000u128));
 }
@@ -553,24 +547,11 @@ async fn erc20_allowance_json(prj: _, cmd: _) {
         .assert_success();
 
     // Check allowance with JSON flag
-    let output = cmd
-        .cast_fuse()
-        .args([
-            "--json",
-            "erc20",
-            "allowance",
-            &token,
-            anvil_const::ADDR1,
-            anvil_const::ADDR2,
-            "--rpc-url",
-            &rpc,
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    let v: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-    let allowance_str = v["data"].as_str().expect("string data");
+    let v = json_output(
+        &mut cmd,
+        &["erc20", "allowance", &token, anvil_const::ADDR1, anvil_const::ADDR2, "--rpc-url", &rpc],
+    );
+    let allowance_str = v.as_str().expect("string data");
     let allowance: U256 = allowance_str.parse().unwrap();
     assert_eq!(allowance, approve_amount);
 }
@@ -582,44 +563,20 @@ async fn erc20_metadata_json(prj: _, cmd: _) {
     let (rpc, token, _handle) = setup_token_test(&prj, &mut cmd).await;
 
     // Test name with --json
-    let output = cmd
-        .cast_fuse()
-        .args(["--json", "erc20", "name", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let v: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-    assert_eq!(v["data"].as_str().expect("string data"), "Test Token");
+    let v = json_output(&mut cmd, &["erc20", "name", &token, "--rpc-url", &rpc]);
+    assert_eq!(v.as_str().expect("string data"), "Test Token");
 
     // Test symbol with --json
-    let output = cmd
-        .cast_fuse()
-        .args(["--json", "erc20", "symbol", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let v: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-    assert_eq!(v["data"].as_str().expect("string data"), "TEST");
+    let v = json_output(&mut cmd, &["erc20", "symbol", &token, "--rpc-url", &rpc]);
+    assert_eq!(v.as_str().expect("string data"), "TEST");
 
     // Test decimals with --json
-    let output = cmd
-        .cast_fuse()
-        .args(["--json", "erc20", "decimals", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let v: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-    assert_eq!(v["data"].as_u64().expect("numeric data"), 18);
+    let v = json_output(&mut cmd, &["erc20", "decimals", &token, "--rpc-url", &rpc]);
+    assert_eq!(v.as_u64().expect("numeric data"), 18);
 
     // Test totalSupply with --json
-    let output = cmd
-        .cast_fuse()
-        .args(["--json", "erc20", "total-supply", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let v: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-    let total_supply: U256 = v["data"].as_str().expect("string data").parse().unwrap();
+    let v = json_output(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
+    let total_supply: U256 = v.as_str().expect("string data").parse().unwrap();
     assert_eq!(total_supply, U256::from(1_000_000_000_000_000_000_000u128));
 }
 
