@@ -1738,6 +1738,14 @@ impl SymbolicExecutor {
             let condition = if negate { condition.not(&mut this.cx) } else { condition };
             this.handle_assertion(executor, state, condition, selector, Some(args_offset))
         };
+        let assert_approx = |this: &mut Self, state: &mut PathState, signed, relative| {
+            let left = read_abi_word_arg(&mut this.cx, &state.memory, args_offset, 0)?;
+            let right = read_abi_word_arg(&mut this.cx, &state.memory, args_offset, 1)?;
+            let max_delta = read_abi_word_arg(&mut this.cx, &state.memory, args_offset, 2)?;
+            let condition =
+                approx_eq_condition(&mut this.cx, left, right, max_delta, signed, relative);
+            this.handle_assertion(executor, state, condition, selector, Some(args_offset))
+        };
 
         match selector {
             assumeCall::SELECTOR => self.handle_assume(state, args_offset),
@@ -3517,42 +3525,20 @@ impl SymbolicExecutor {
             }
             assertApproxEqAbs_0Call::SELECTOR
             | assertApproxEqAbs_1Call::SELECTOR
-            | assertApproxEqAbs_2Call::SELECTOR
-            | assertApproxEqAbs_3Call::SELECTOR
             | assertApproxEqAbsDecimal_0Call::SELECTOR
-            | assertApproxEqAbsDecimal_1Call::SELECTOR
+            | assertApproxEqAbsDecimal_1Call::SELECTOR => assert_approx(self, state, false, false),
+            assertApproxEqAbs_2Call::SELECTOR
+            | assertApproxEqAbs_3Call::SELECTOR
             | assertApproxEqAbsDecimal_2Call::SELECTOR
-            | assertApproxEqAbsDecimal_3Call::SELECTOR
-            | assertApproxEqRel_0Call::SELECTOR
+            | assertApproxEqAbsDecimal_3Call::SELECTOR => assert_approx(self, state, true, false),
+            assertApproxEqRel_0Call::SELECTOR
             | assertApproxEqRel_1Call::SELECTOR
-            | assertApproxEqRel_2Call::SELECTOR
-            | assertApproxEqRel_3Call::SELECTOR
             | assertApproxEqRelDecimal_0Call::SELECTOR
-            | assertApproxEqRelDecimal_1Call::SELECTOR
+            | assertApproxEqRelDecimal_1Call::SELECTOR => assert_approx(self, state, false, true),
+            assertApproxEqRel_2Call::SELECTOR
+            | assertApproxEqRel_3Call::SELECTOR
             | assertApproxEqRelDecimal_2Call::SELECTOR
-            | assertApproxEqRelDecimal_3Call::SELECTOR => {
-                let left = read_word(&mut self.cx, 0)?;
-                let right = read_word(&mut self.cx, 1)?;
-                let max_delta = read_word(&mut self.cx, 2)?;
-                let (signed, relative) = match selector {
-                    assertApproxEqAbs_0Call::SELECTOR
-                    | assertApproxEqAbs_1Call::SELECTOR
-                    | assertApproxEqAbsDecimal_0Call::SELECTOR
-                    | assertApproxEqAbsDecimal_1Call::SELECTOR => (false, false),
-                    assertApproxEqAbs_2Call::SELECTOR
-                    | assertApproxEqAbs_3Call::SELECTOR
-                    | assertApproxEqAbsDecimal_2Call::SELECTOR
-                    | assertApproxEqAbsDecimal_3Call::SELECTOR => (true, false),
-                    assertApproxEqRel_0Call::SELECTOR
-                    | assertApproxEqRel_1Call::SELECTOR
-                    | assertApproxEqRelDecimal_0Call::SELECTOR
-                    | assertApproxEqRelDecimal_1Call::SELECTOR => (false, true),
-                    _ => (true, true),
-                };
-                let condition =
-                    approx_eq_condition(&mut self.cx, left, right, max_delta, signed, relative);
-                self.handle_assertion(executor, state, condition, selector, Some(args_offset))
-            }
+            | assertApproxEqRelDecimal_3Call::SELECTOR => assert_approx(self, state, true, true),
             assertLt_0Call::SELECTOR
             | assertLt_1Call::SELECTOR
             | assertLtDecimal_0Call::SELECTOR
