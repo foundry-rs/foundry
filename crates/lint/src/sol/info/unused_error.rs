@@ -1,16 +1,16 @@
 use crate::{
     linter::{Lint, ProjectLintEmitter, ProjectLintPass, ProjectSource},
-    sol::{Severity, SolLint, analysis::project_source_indices, info::UnusedError},
+    sol::{
+        Severity, SolLint,
+        analysis::{ExprVisitor, project_source_indices},
+        info::UnusedError,
+    },
 };
 use solar::{
     ast::ContractKind,
-    interface::data_structures::Never,
-    sema::{
-        Gcx,
-        hir::{self, Visit as _},
-    },
+    sema::hir::{self, Visit as _},
 };
-use std::{collections::HashSet, ops::ControlFlow};
+use std::collections::HashSet;
 
 declare_forge_lint!(UNUSED_ERROR, Severity::Info, "unused-error", "custom error is never used");
 
@@ -29,7 +29,16 @@ impl<'ast> ProjectLintPass<'ast> for UnusedError {
             return;
         }
 
-        let mut collector = UsedErrorCollector { gcx, used: HashSet::new() };
+        let mut used = HashSet::new();
+        let mut collector = ExprVisitor {
+            hir: &gcx.hir,
+            f: |expr| {
+                if let Some(hir::Res::Item(hir::ItemId::Error(error_id))) = gcx.resolved_expr(expr)
+                {
+                    used.insert(error_id);
+                }
+            },
+        };
         for source_id in gcx.hir.source_ids() {
             let _ = collector.visit_nested_source(source_id);
         }
@@ -45,30 +54,9 @@ impl<'ast> ProjectLintPass<'ast> for UnusedError {
                     ContractKind::Interface | ContractKind::AbstractContract
                 )
             });
-            if !abi_surface && !collector.used.contains(&error_id) {
+            if !abi_surface && !used.contains(&error_id) {
                 ctx.emit(&sources[src_idx], &UNUSED_ERROR, error.span);
             }
         }
-    }
-}
-
-/// Collects every error referenced by an expression anywhere in the unit.
-struct UsedErrorCollector<'gcx> {
-    gcx: Gcx<'gcx>,
-    used: HashSet<hir::ErrorId>,
-}
-
-impl<'gcx> hir::Visit<'gcx> for UsedErrorCollector<'gcx> {
-    type BreakValue = Never;
-
-    fn hir(&self) -> &'gcx hir::Hir<'gcx> {
-        &self.gcx.hir
-    }
-
-    fn visit_expr(&mut self, expr: &'gcx hir::Expr<'gcx>) -> ControlFlow<Self::BreakValue> {
-        if let Some(hir::Res::Item(hir::ItemId::Error(error_id))) = self.gcx.resolved_expr(expr) {
-            self.used.insert(error_id);
-        }
-        self.walk_expr(expr)
     }
 }
