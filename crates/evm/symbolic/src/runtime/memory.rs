@@ -343,8 +343,18 @@ impl SymMemory {
             // No byte wraps, and all select from the same region, so read that once.
             let end = self.materialized_size.min(maximum_offset.saturating_add(1));
             let region_size = (end + size).saturating_sub(minimum_offset);
-            let region = self.read_byte_exprs(cx, minimum_offset, region_size);
+            let region = self.read_bytes(cx, minimum_offset, region_size);
             let offsets = offset.possible_values(minimum_offset..end);
+            // An element of an array is selected as a whole word, as the integer encoding gives up
+            // on a word of 32 selected bytes if these are symbolic.
+            let mut starts = offsets.clone();
+            if size == 32 && starts.next().zip(starts.next()).is_none_or(|(a, b)| b - a >= 32) {
+                let word = offset.select_value(cx, offsets, |cx, offset| {
+                    region.word_at(cx, offset - minimum_offset)
+                });
+                return SymBytes::word(cx, word);
+            }
+            let region = region.materialize(cx);
             let bytes = (0..size)
                 .map(|idx| {
                     offset.select_value(cx, offsets.clone(), |_, offset| {

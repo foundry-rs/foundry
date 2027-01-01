@@ -2006,7 +2006,7 @@ contract SymbolicPortfolioUnsat {
 if [ "$1" = "--version" ]; then exit 0; fi
 q=$(cat)
 if printf '%s' "$q" | grep -q '(get-model)'; then
-    vars=$(printf '%s\n' "$q" | sed -n 's/^(declare-fun \([^ ]*\) () (_ BitVec 256))$/\1/p')
+    vars=$(printf '%s\n' "$q" | sed -n 's/^(declare-fun \([^ ]*\) () (_ BitVec [0-9]*))$/\1/p')
     v1=$(printf '%s\n' "$vars" | sed -n '1p')
     v2=$(printf '%s\n' "$vars" | sed -n '2p')
     printf 'sat\n(\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000003)\n  (define-fun %s () (_ BitVec 256) #x0000000000000000000000000000000000000000000000000000000100000005)\n)\n' "$v1" "$v2"

@@ -831,9 +831,11 @@ them: for an `afterInvariant` hook, or because `check_interval` did not check th
 invariant after its last call. Reverted handler calls count as completed.
 
 With a `check_interval` of 1 and no `afterInvariant` hook, a handler call that
-reverts without leaving a cheatcode effect behind, such as a mock, a prank, or a
-new timestamp, ends its sequence: every state that can follow it also follows the
-same sequence without this call.
+reverts or writes nothing, and leaves no cheatcode effect behind, such as a mock,
+a prank, or a new timestamp, ends its sequence: every state that can follow it
+also follows the same sequence without this call. With call isolation, a call of
+a handler to a function of another contract that is not `view` or `pure` raises
+the nonce of the handler, which counts as a write.
 
 A target handler call that fails an assertion breaks the invariant whatever
 `fail_on_revert` says, as in that campaign. This includes a call whose own frame
@@ -1129,11 +1131,13 @@ preserve the old `symbolic.solver = "/path/to/z3"` behavior. Use
 wrapping operators reduce modulo `2^256`, division and remainder by zero keep
 the bit-vector results, and signed operators reinterpret words. The encoding is
 exact, so both queries have the same answer and models, but it covers bitwise
-operators only against a constant mask or a `0`/`1` word and shifts only by a
-constant; other queries stay bit-vector. Integer solvers decide many products
-and quotients that bit-blasting times out on, and lose on most other queries.
+operators only against a constant mask or a `0`/`1` word or between words that
+share no bit, and shifts only by a constant; other queries stay bit-vector.
+Integer solvers decide many products and quotients that bit-blasting times out
+on, and lose on most other queries.
 So for a query that multiplies, divides, or takes a remainder between symbolic
-words or uses `addmod` or `mulmod`, the integer query starts first and the
+words, divides or takes a remainder by a constant that is no power of two, or
+uses `addmod` or `mulmod`, the integer query starts first and the
 configured solver's bit-vector query shortly after; for any other query, the
 integer query starts only once the bit-vector query has run for a short time
 without an answer, which rescues linear queries that bit-blasting is slow on,
