@@ -66,12 +66,13 @@ use alloy_consensus::{
     Blob, BlockBody, BlockHeader, EnvKzgSettings, Header, Signed, Transaction as TransactionTrait,
     TransactionEnvelope, TrieAccount, TxEip4844Variant, TxEnvelope, TxReceipt, Typed2718,
     constants::{EMPTY_ROOT_HASH, EMPTY_WITHDRAWALS},
-    proofs::{calculate_receipt_root, calculate_transaction_root},
+    proofs::{calculate_receipt_root, calculate_transaction_root, calculate_withdrawals_root},
     transaction::Recovered,
 };
 use alloy_eips::{
     BlockNumHash, eip2935, eip4788,
     eip4844::{DATA_GAS_PER_BLOB, kzg_to_versioned_hash},
+    eip4895::Withdrawal,
     eip6110::MAINNET_DEPOSIT_CONTRACT_ADDRESS,
     eip7002, eip7251,
     eip7685::EMPTY_REQUESTS_HASH,
@@ -2977,6 +2978,7 @@ impl<N: Network> Backend<N> {
     }
 
     /// Applies Ethereum post-block transitions to a disposable simulation candidate.
+    #[allow(clippy::too_many_arguments)]
     fn apply_simulation_post_execution_changes<DB: DatabaseRef>(
         &self,
         db: &mut CacheDB<DB>,
@@ -2985,6 +2987,7 @@ impl<N: Network> Backend<N> {
         transitions: EthereumBlockTransitions,
         receipts: &[FoundryReceiptEnvelope],
         bal: BalContext,
+        withdrawals: &[Withdrawal],
     ) -> Result<(alloy_eips::eip7685::Requests, Option<BlockAccessList>), BlockchainError> {
         let mut opts = self.evm_options(evm_env);
         opts.precompile_overrides = precompile_overrides.clone();
@@ -3000,6 +3003,7 @@ impl<N: Network> Backend<N> {
             )?;
             executor.evm.overlay_db_mut().bal_context = bal;
             executor.receipts = receipts.to_vec();
+            executor.withdrawals = withdrawals.to_vec();
             executor.finish()?
         };
         db.commit(&state);

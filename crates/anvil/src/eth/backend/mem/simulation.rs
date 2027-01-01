@@ -454,6 +454,9 @@ impl Backend<FoundryNetwork> {
                 let mut block_env = inherited_block_env.clone();
                 let overridden_beacon_root =
                     block_overrides.as_ref().and_then(|overrides| overrides.beacon_root);
+                // Applied in post-execution, since `apply_block_overrides` also serves `eth_call`.
+                let overridden_withdrawals =
+                    block_overrides.as_ref().and_then(|overrides| overrides.withdrawals.clone());
                 let block_timestamp = block_overrides
                     .as_ref()
                     .and_then(|overrides| overrides.time)
@@ -947,6 +950,11 @@ impl Backend<FoundryNetwork> {
                     }
                 }
 
+                // Credited after the calls. OP Stack keeps its own `withdrawalsRoot`.
+                let simulated_withdrawals = (spec_id >= SpecId::SHANGHAI
+                    && ethereum_transitions.is_some())
+                .then(|| overridden_withdrawals.unwrap_or_default());
+
                 // The header reports consumption, like the block budget, so simulated blocks stay
                 // within their gas limit and keep the next base fee meaningful. Calls and receipts
                 // report the charged gas, which can exceed consumption.
@@ -964,6 +972,7 @@ impl Backend<FoundryNetwork> {
                         transitions,
                         &receipts,
                         block_access_list,
+                        simulated_withdrawals.as_ref().map(|list| list.as_slice()).unwrap_or(&[]),
                     )?
                 } else {
                     Default::default()
@@ -1005,6 +1014,15 @@ impl Backend<FoundryNetwork> {
                 };
                 let block_access_list_hash =
                     block_access_list.map(|bal| compute_block_access_list_hash(bal.as_slice()));
+                let withdrawals = simulated_withdrawals
+                    .or_else(|| (spec_id >= SpecId::SHANGHAI).then_some(Default::default()));
+                let withdrawals_root = withdrawals.as_ref().map(|withdrawals| {
+                    if ethereum_transitions.is_some() {
+                        calculate_withdrawals_root(withdrawals)
+                    } else {
+                        EMPTY_WITHDRAWALS
+                    }
+                });
                 let header = Header {
                     block_access_list_hash,
                     logs_bloom: receipts.iter().fold(Bloom::ZERO, |mut bloom, receipt| {
@@ -1025,7 +1043,7 @@ impl Backend<FoundryNetwork> {
                     mix_hash: block_env.prevrandao.unwrap_or_default(),
                     nonce: Default::default(),
                     base_fee_per_gas: (spec_id >= SpecId::LONDON).then_some(block_env.basefee),
-                    withdrawals_root: (spec_id >= SpecId::SHANGHAI).then_some(EMPTY_WITHDRAWALS),
+                    withdrawals_root,
                     blob_gas_used: is_cancun.then_some(block_blob_gas_used),
                     excess_blob_gas: if is_cancun { block_env.blob_excess_gas() } else { None },
                     parent_beacon_block_root: ethereum_transitions.and_then(|transitions| {
@@ -1051,7 +1069,6 @@ impl Backend<FoundryNetwork> {
                     None => header.into(),
                 };
                 let block_hash = header.hash_slow();
-                let withdrawals = (spec_id >= SpecId::SHANGHAI).then_some(Default::default());
                 let size = U256::from(
                     BlockBody {
                         transactions: transaction_envelopes,
