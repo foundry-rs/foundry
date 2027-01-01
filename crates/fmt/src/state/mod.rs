@@ -1397,7 +1397,7 @@ impl<'sess> State<'sess, '_> {
                 && cmnt.style.is_trailing()
                 && matches!(cmnt.kind, ast::CommentKind::Line)
             {
-                self.hardbreak_if_not_bol();
+                self.break_offset_if_not_bol(SIZE_INFINITY as usize, config.offset, false);
             }
 
             // A comment that follows another one on its source line is not on a line of its own,

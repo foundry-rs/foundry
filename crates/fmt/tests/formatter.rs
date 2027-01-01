@@ -4993,3 +4993,35 @@ fn wrapped_inequality_is_idempotent() {
     assert_formatted_with(config(), source, expected);
     assert_formatted_with(config(), expected, expected);
 }
+
+#[test]
+fn comment_pairs_behind_a_brace_are_indented() {
+    let source = r#"contract C {
+    function f() external {
+        if (a) { /* first */ // second
+            b();
+        }
+        for (;;) { /* first */ // second
+            b();
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (a) {
+            /* first */
+            // second
+            b();
+        }
+        for (;;) {
+            /* first */
+            // second
+            b();
+        }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+}
