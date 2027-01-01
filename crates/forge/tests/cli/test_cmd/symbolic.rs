@@ -16097,6 +16097,37 @@ contract SymbolicCoupledGroups {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// The bits of a word bound its value after a shift to the right, also without a mask, so a product
+// of such values does not overflow. The solver did not decide these divisions in time.
+#[forgetest_init]
+fn symbolic_shifted_words_are_bounded_without_smt(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShiftedProducts.t.sol",
+        r#"
+contract SymbolicShiftedProducts {
+    function checkUpperHalf(uint256 word, uint128 factor, uint256 flags) public pure {
+        if (word & flags == 0) return;
+        uint256 product = (word >> 128) * factor;
+        assert(factor == 0 || product / factor == word >> 128);
+    }
+
+    // The factor has 129 bits.
+    function checkUpperHalfFails(uint256 word, uint128 factor, uint256 flags) public pure {
+        if (word & flags == 0) return;
+        unchecked {
+            uint256 product = (word >> 127) * factor;
+            assert(factor == 0 || product / factor == word >> 127);
+        }
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicShiftedProducts"), false);
+    assert_pass_without_smt(&output, "checkUpperHalf(uint256,uint128,uint256)", false);
+    assert_confirmed_counterexample(&output, "checkUpperHalfFails(uint256,uint128,uint256)", false);
+}
+
 // Each config word packs a pinned address beside a field the quote reads. A local witness for a
 // checked product's branch must keep the pinned address while it varies the rest of the word, or
 // the branch goes to a solver that times out on 256-bit products. A zero

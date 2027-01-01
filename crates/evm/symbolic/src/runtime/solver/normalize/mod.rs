@@ -2440,7 +2440,10 @@ impl ConstraintContext {
                 if shift >= U256::from(256) {
                     return Some(WordInterval::exact(U256::ZERO));
                 }
-                let value = self.interval_cached(value, walk)?;
+                // Even an otherwise unbounded word is a uint256.
+                let value = self
+                    .interval_cached(value, walk)
+                    .unwrap_or(WordInterval { min: U256::ZERO, max: U256::MAX });
                 let shift = shift.to::<usize>();
                 Some(WordInterval { min: value.min >> shift, max: value.max >> shift })
             }
@@ -3693,6 +3696,20 @@ impl ConstraintContext {
                         .saturating_add(self.unsigned_bits_cached(right, bit_widths, remaining)?)
                         .min(256),
                 }
+            }
+            SymExprKind::BinOp(SymBinOp::Shl, value, shift)
+                if let Some(shift) = shift.as_const().and_then(|shift| shift.try_into().ok()) =>
+            {
+                self.unsigned_bits_cached(value, bit_widths, remaining)?
+                    .saturating_add(shift)
+                    .min(256)
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, value, shift)
+                if let Some(shift) = shift.as_const().and_then(|shift| shift.try_into().ok()) =>
+            {
+                self.unsigned_bits_cached(value, bit_widths, remaining)?
+                    .saturating_sub(shift)
+                    .max(1)
             }
             SymExprKind::BinOp(SymBinOp::UDiv, left, _) => {
                 self.unsigned_bits_cached(left, bit_widths, remaining)?
