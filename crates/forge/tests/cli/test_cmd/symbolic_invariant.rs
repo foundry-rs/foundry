@@ -1729,6 +1729,133 @@ contract GuardedVaultInvariant is Test {
     assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
 }
 
+// Handlers often return early instead of reverting, which is no reason to explore what follows
+// again. A call that changed only the environment still is.
+#[forgetest_init]
+fn symbolic_invariant_drops_successful_calls_without_effects(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicInvariantEarlyReturn.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract LenientVault {
+    uint256 public assets = 100;
+    uint256 public shares = 100;
+    uint256 public locked = 1;
+
+    function deposit(uint256 amount) external {
+        if (amount == 0 || amount > 1e18) return;
+        assets += amount;
+        shares += amount;
+    }
+
+    function withdraw(uint256 amount) external {
+        if (amount == 0 || amount > shares) return;
+        assets -= amount;
+        shares -= amount;
+    }
+
+    function lock(uint256 value) external {
+        if (value == locked) return;
+        locked = value;
+    }
+}
+
+contract LenientVaultInvariant is Test {
+    LenientVault vault;
+
+    function setUp() public {
+        vault = new LenientVault();
+        targetContract(address(vault));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 4
+    function invariant_backed() public view {
+        assertEq(vault.assets(), vault.shares());
+    }
+}
+
+contract EnvironmentHandler is Test {
+    function deal() external {
+        vm.deal(address(0x1000), 1);
+    }
+
+    function etch() external {
+        vm.etch(address(0x2000), hex"00");
+    }
+
+    function fee() external {
+        vm.fee(0x3000);
+    }
+
+    function mock() external {
+        vm.mockCall(address(0x4000), bytes(hex"01"), bytes(hex"02"));
+    }
+
+    function nonce() external {
+        vm.setNonce(address(0x5000), 1);
+    }
+
+    function roll() external {
+        vm.roll(0x6000);
+    }
+
+    function warp() external {
+        vm.warp(0x7000);
+    }
+}
+
+contract EnvironmentInvariant is Test {
+    function setUp() public {
+        targetContract(address(new EnvironmentHandler()));
+        targetSender(address(this));
+    }
+
+    function invariant_deal() public view {
+        assert(address(0x1000).balance == 0);
+    }
+
+    function invariant_etch() public view {
+        assert(address(0x2000).code.length == 0);
+    }
+
+    function invariant_fee() public view {
+        assert(block.basefee != 0x3000);
+    }
+
+    function invariant_mock() public view {
+        (, bytes memory data) = address(0x4000).staticcall(hex"01");
+        assert(data.length == 0);
+    }
+
+    function invariant_nonce() public view {
+        assert(vm.getNonce(address(0x5000)) == 0);
+    }
+
+    function invariant_roll() public view {
+        assert(block.number != 0x6000);
+    }
+
+    function invariant_warp() public view {
+        assert(block.timestamp != 0x7000);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_backed", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+
+    for change in ["deal", "etch", "fee", "mock", "nonce", "roll", "warp"] {
+        let name = format!("invariant_{change}");
+        let result = invariant_result(&mut cmd, &name, false);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    }
+}
+
 // EIP-1153 transient storage is per-transaction scratch space. The symbolic
 // invariant runner must clear `state.world.transient_storage` at the boundary
 // of every top-level sequence step. The target below has two entry points:

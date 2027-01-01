@@ -13001,6 +13001,124 @@ contract SymbolicSignedPrice {
     }
 }
 
+// solc guards the checked negation `-1 * x` with `x == sdiv(x * -1, -1)`, which holds for every
+// word, also for the minimum. Another factor or divisor gives another word.
+#[forgetest_init]
+fn symbolic_folds_guard_of_checked_negation(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNegationGuard.t.sol",
+        r#"
+contract SymbolicNegationGuard {
+    function divided(int256 x, int256 factor, int256 divisor) internal pure returns (int256 y) {
+        assembly {
+            y := sdiv(mul(x, factor), divisor)
+        }
+    }
+
+    function checkGuard(int256 x) public pure {
+        assert(divided(x, -1, -1) == x);
+    }
+
+    function checkOtherFactor(int256 x) public pure {
+        assert(divided(x, -2, -1) == x);
+    }
+
+    function checkOtherDivisor(int256 x) public pure {
+        assert(divided(x, -1, -2) == x);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        let output = failing_contract_output(&prj, &mut cmd, "SymbolicNegationGuard", optimized);
+        assert_pass_without_smt(&output, "checkGuard(int256)", optimized);
+        for signature in ["checkOtherFactor(int256)", "checkOtherDivisor(int256)"] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// solc guards a checked signed product with a constant by dividing it again, which holds exactly in
+// the range of the variable where the product does not overflow. The functions compare each bound
+// of that range with whether the call reverts.
+#[forgetest_init]
+fn symbolic_bounds_checked_signed_products(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSignedProducts.t.sol",
+        r#"
+contract SymbolicSignedProducts {
+    int256 constant MIN = type(int256).min;
+    int256 constant MAX = type(int256).max;
+
+    function timesMinusOne(int256 x) external pure returns (int256) { return x * -1; }
+    function timesMinusThree(int256 x) external pure returns (int256) { return x * -3; }
+    function minusThreeTimes(int256 x) external pure returns (int256) { return -3 * x; }
+    function timesFour(int256 x) external pure returns (int256) { return x * 4; }
+    function sevenTimes(int256 x) external pure returns (int256) { return 7 * x; }
+
+    function checkTimesMinusOne(int256 x) public view {
+        try this.timesMinusOne(x) { assert(x != MIN); } catch { assert(x == MIN); }
+    }
+
+    function checkTimesMinusThree(int256 x) public view {
+        bool fits = x >= MAX / -3 && x <= MIN / -3;
+        try this.timesMinusThree(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    function checkMinusThreeTimes(int256 x) public view {
+        bool fits = x >= MAX / -3 && x <= MIN / -3;
+        try this.minusThreeTimes(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    function checkTimesFour(int256 x) public view {
+        bool fits = x >= MIN / 4 && x <= MAX / 4;
+        try this.timesFour(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    function checkSevenTimes(int256 x) public view {
+        bool fits = x >= MIN / 7 && x <= MAX / 7;
+        try this.sevenTimes(x) { assert(fits); } catch { assert(!fits); }
+    }
+
+    // `x == MIN / 7 - 1`.
+    function checkSevenTimesFitsBelow(int256 x) public view {
+        require(x < 0 && x >= MIN / 7 - 1);
+        try this.sevenTimes(x) {} catch { assert(false); }
+    }
+
+    // `x == MIN / -3 + 1`.
+    function checkTimesMinusThreeFitsAbove(int256 x) public view {
+        require(x > 0 && x <= MIN / -3 + 1);
+        try this.timesMinusThree(x) {} catch { assert(false); }
+    }
+}
+"#,
+    );
+    // Without the optimizer, some guards still name the zero factor, which takes a short query.
+    for (optimized, queries) in [(false, 1), (true, 0)] {
+        let output = failing_contract_output(&prj, &mut cmd, "SymbolicSignedProducts", optimized);
+        for signature in [
+            "checkTimesMinusOne(int256)",
+            "checkTimesMinusThree(int256)",
+            "checkMinusThreeTimes(int256)",
+            "checkTimesFour(int256)",
+            "checkSevenTimes(int256)",
+        ] {
+            assert_pass(&output, signature, optimized);
+            let result = json_test_result(&output, signature);
+            assert!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64() <= Some(queries),
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in
+            ["checkSevenTimesFitsBelow(int256)", "checkTimesMinusThreeFitsAbove(int256)"]
+        {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
 // Morpho's AdaptiveCurveIrm scales its utilization error by a constant, `ADJUSTMENT_SPEED *
 // err`, so solc's checked signed product guard `sdiv(c * err, c) == err` has no `c == 0` case.
 // The error's signed range keeps the product from overflowing, so the speed stays within the
@@ -16337,6 +16455,345 @@ contract SymbolicIndependentGroups is Test {
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
+// Reads of one array couple the constraints of independent picks. The solver still decides each
+// pick once, instead of every combination of the branches of the others.
+#[forgetest_init]
+fn symbolic_decides_storage_coupled_groups_once(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCoupledGroups.t.sol",
+        r#"
+contract SymbolicCoupledGroups {
+    address[] actors;
+
+    function setUp() public {
+        actors.push(address(0x1001));
+        actors.push(address(0x1002));
+        actors.push(address(0x1003));
+    }
+
+    function pick(uint256 i) internal view returns (uint256) {
+        address actor = actors[i % 3];
+        if (actor == address(0x1001)) return 1;
+        assert(actor != address(0));
+        return 0;
+    }
+
+    function checkFivePicks(uint256 a, uint256 b, uint256 c, uint256 d, uint256 e) public view {
+        assert(pick(a) + pick(b) + pick(c) + pick(d) + pick(e) <= 5);
+    }
+
+    // Every index is a multiple of three.
+    function checkOnePickDiffers(uint256 a, uint256 b, uint256 c, uint256 d, uint256 e)
+        public
+        view
+    {
+        assert(pick(a) + pick(b) + pick(c) + pick(d) + pick(e) < 5);
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicCoupledGroups"), false);
+    let result =
+        json_test_result(&output, "checkFivePicks(uint256,uint256,uint256,uint256,uint256)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries <= 10, "expected at most 10 SMT queries, got {smt_queries}");
+    let result =
+        json_test_result(&output, "checkOnePickDiffers(uint256,uint256,uint256,uint256,uint256)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+// A path that requires the larger of two prices to be nonzero decides the checks of a division by
+// it. The solver did not decide these divisions in time.
+#[forgetest_init]
+fn symbolic_divides_by_larger_price_without_smt(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLargerPrice.t.sol",
+        r#"
+contract SymbolicLargerPrice {
+    function larger(uint128 a, uint128 b) internal pure returns (uint128) {
+        return a > b ? a : b;
+    }
+
+    function checkValue(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        assert(size / price * price <= size);
+    }
+
+    function checkValueFails(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        assert(size / price * price == size);
+    }
+
+    function checkShares(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        assert(uint256(size) * price / price == size);
+    }
+
+    function checkCappedPrice(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a < 1e20 ? a : 1e20, b);
+        require(price != 0);
+        assert(size / price <= size);
+    }
+
+    function checkPricesInUpperHalves(uint256 a, uint256 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(uint128(a >> 128), uint128(b >> 128));
+        require(price != 0);
+        assert(size / price <= size);
+    }
+
+    // Only the two cases of a zero divisor decide this, not those of the larger price.
+    function checkRawQuotient(uint8 a, uint8 b, uint8 size) public pure {
+        if (larger(a, b) == 0) return;
+        uint256 lot = uint256(size) * a;
+        uint256 quotient;
+        assembly {
+            quotient := div(size, lot)
+        }
+        assert(quotient * lot <= size);
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicLargerPrice"), false);
+    for signature in [
+        "checkValue(uint128,uint128,uint96,uint256)",
+        "checkShares(uint128,uint128,uint96,uint256)",
+        "checkCappedPrice(uint128,uint128,uint96,uint256)",
+        "checkPricesInUpperHalves(uint256,uint256,uint96,uint256)",
+        "checkRawQuotient(uint8,uint8,uint8)",
+    ] {
+        assert_pass_without_smt(&output, signature, false);
+    }
+    let signature = "checkValueFails(uint128,uint128,uint96,uint256)";
+    assert_confirmed_counterexample(&output, signature, false);
+}
+
+// The bits of a word bound its value after a shift to the right, also without a mask or after one
+// that changes nothing, so a product of such values does not overflow. The solver did not decide
+// these divisions in time.
+#[forgetest_init]
+fn symbolic_shifted_words_are_bounded_without_smt(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShiftedProducts.t.sol",
+        r#"
+contract SymbolicShiftedProducts {
+    function checkUpperHalf(uint256 word, uint128 factor, uint256 flags) public pure {
+        if (word & flags == 0) return;
+        uint256 product = (word >> 128) * factor;
+        assert(factor == 0 || product / factor == word >> 128);
+    }
+
+    // The factor has 129 bits.
+    function checkUpperHalfFails(uint256 word, uint128 factor, uint256 flags) public pure {
+        if (word & flags == 0) return;
+        unchecked {
+            uint256 product = (word >> 127) * factor;
+            assert(factor == 0 || product / factor == word >> 127);
+        }
+    }
+
+    function checkCommonBits(uint256 word, uint256 other, uint128 factor, uint256 flags)
+        public
+        pure
+    {
+        if (word & flags == 0) return;
+        uint256 common = uint128(word >> 128) & uint128(other >> 128);
+        uint256 product = common * factor;
+        assert(factor == 0 || product / factor == common);
+    }
+
+    function checkSibling(uint256 word, uint128 factor, uint256 flags) public pure {
+        if (word & flags == 0) return;
+        uint256 sibling = uint128(word >> 128) ^ 1;
+        uint256 product = sibling * factor;
+        assert(factor == 0 || product / factor == sibling);
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicShiftedProducts"), false);
+    assert_pass_without_smt(&output, "checkUpperHalf(uint256,uint128,uint256)", false);
+    assert_pass_without_smt(&output, "checkCommonBits(uint256,uint256,uint128,uint256)", false);
+    assert_pass_without_smt(&output, "checkSibling(uint256,uint128,uint256)", false);
+    assert_confirmed_counterexample(&output, "checkUpperHalfFails(uint256,uint128,uint256)", false);
+}
+
+// The solver declares an argument of 32 bits with 32 bits. As a word of 256 bits whose upper bits
+// a separate assertion clears, bitwise operators on its product did not finish.
+#[forgetest_init]
+fn symbolic_products_of_narrow_arguments_finish(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNarrowProducts.t.sol",
+        r#"
+contract SymbolicNarrowProducts {
+    function checkBits(uint256 word, uint32 factor) public pure {
+        uint256 product = uint256(uint32(word)) * factor;
+        uint256 other = uint32(word);
+        assert((product | other) >= product && (product & other) <= product);
+        assert((product ^ other) <= (product | other));
+    }
+
+    function checkBitsOfSelector(uint256 word, bytes4 factor) public pure {
+        checkBits(word, uint32(factor));
+    }
+
+    function checkBitsFails(uint256 word, uint32 factor) public pure {
+        uint256 product = uint256(uint32(word)) * factor;
+        assert(product & 0xffff != 0xbeef || product >> 32 != 0x1234567);
+    }
+}
+"#,
+    );
+    prj.update_config(|config| config.symbolic.timeout = Some(10));
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicNarrowProducts"), false);
+    assert_pass(&output, "checkBits(uint256,uint32)", false);
+    assert_pass(&output, "checkBitsOfSelector(uint256,bytes4)", false);
+    assert_confirmed_counterexample(&output, "checkBitsFails(uint256,uint32)", false);
+}
+
+// A `bytes32` argument is one word for the solver, like a `uint256`, so both versions of a role
+// registry need the same queries. A counterexample shows the bytes left-aligned.
+#[forgetest_init]
+fn symbolic_fixed_bytes_arguments_are_words(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFixedBytesArguments.t.sol",
+        r#"
+contract SymbolicFixedBytesArguments {
+    mapping(bytes32 => mapping(address => bool)) hasRole;
+    mapping(uint256 => mapping(address => bool)) hasRoleId;
+
+    function checkRoles(bytes32 a, bytes32 b, address user) public {
+        require(a != b);
+        hasRole[a][user] = true;
+        hasRole[b][user] = false;
+        assert(hasRole[a][user] && !hasRole[b][user]);
+    }
+
+    function checkRoleIds(uint256 a, uint256 b, address user) public {
+        require(a != b);
+        hasRoleId[a][user] = true;
+        hasRoleId[b][user] = false;
+        assert(hasRoleId[a][user] && !hasRoleId[b][user]);
+    }
+
+    function checkSelector(bytes4 selector, bytes32 word) public pure {
+        assert(selector != 0x12345678 || word[31] != 0x07 || bytes31(word) != bytes31(uint248(9)));
+    }
+
+    function checkProduct(bytes32 word) public pure {
+        unchecked {
+            assert((uint256(word) >> 128) * uint128(uint256(word)) != 0x1fffffffffffffffb);
+        }
+    }
+
+    function checkPackedFee(bytes32 fees, uint128 amount, uint256 flags) public pure {
+        if (uint256(fees) & flags == 0) return;
+        uint256 total = (uint256(fees) >> 128) * amount;
+        assert(amount == 0 || total / amount == uint256(fees) >> 128);
+    }
+}
+"#,
+    );
+
+    let output =
+        forge_stdout(&mut cmd, symbolic_contract_json("SymbolicFixedBytesArguments"), false);
+    assert_pass_without_smt(&output, "checkPackedFee(bytes32,uint128,uint256)", false);
+    let roles = json_test_result(&output, "checkRoles(bytes32,bytes32,address)");
+    let role_ids = json_test_result(&output, "checkRoleIds(uint256,uint256,address)");
+    for result in [&roles, &role_ids] {
+        assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    }
+    for key in ["solver_queries", "smt_queries", "sat_queries"] {
+        assert_eq!(
+            roles["symbolic"]["solver"]["stats"][key], role_ids["symbolic"]["solver"]["stats"][key],
+            "{key}: {roles} {role_ids}"
+        );
+    }
+    let result = json_test_result(&output, "checkSelector(bytes4,bytes32)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    assert_eq!(
+        read_artifact(&result["symbolic"])["calls"][0]["args"],
+        "0x12345678, 0x0000000000000000000000000000000000000000000000000000000000000907"
+    );
+    let result = json_test_result(&output, "checkProduct(bytes32)");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+// A left-aligned value compares with a constant like the value itself, without a query.
+#[forgetest_init]
+fn symbolic_shifted_words_compare_without_smt(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShiftedWords.t.sol",
+        r#"
+contract SymbolicShiftedWords {
+    function checkSelector(bytes4 id) public pure {
+        if (id == 0x01ffc9a7 || id == 0x80ac58cd) {
+            assert(id != 0xffffffff);
+        } else {
+            assert(id != 0x01ffc9a7);
+        }
+    }
+
+    function checkSelectorFails(bytes4 id) public pure {
+        assert(id != 0x01ffc9a7);
+    }
+
+    // The low bits of a shifted word are zero.
+    function checkLowBit(uint256 x) public pure {
+        assert(x << 224 != (0x01ffc9a7 << 224) + 1);
+    }
+
+    // The shift drops the high bits.
+    function checkHighBits(uint256 x) public pure {
+        if (x << 224 == 0x01ffc9a7 << 224) {
+            assert(uint32(x) == 0x01ffc9a7);
+        }
+    }
+
+    function checkHighBitsFails(uint256 x) public pure {
+        if (x << 224 == 0x01ffc9a7 << 224) {
+            assert(x == 0x01ffc9a7);
+        }
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicShiftedWords"))
+        .assert_with(&[
+            ("[SENDER]", r"(?:sender=|addr=(?:\[[^\]]+\])?)0x[0-9a-fA-F]{40}"),
+            ("[CALLDATA]", r"calldata=0x[0-9a-fA-F]+"),
+            ("[ARGS]", r"args=\[(?:[^\[\]]|\[[^\]]*\])*\]"),
+        ])
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicShiftedWords.t.sol:SymbolicShiftedWords
+[PASS] checkHighBits(uint256) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkHighBitsFails(uint256) ([..] smt: 0, [..])
+[PASS] checkLowBit(uint256) ([..] smt: 0, [..])
+[PASS] checkSelector(bytes4) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelectorFails(bytes4) ([..] smt: 0, [..])
+Suite result: FAILED. 3 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Each config word packs a pinned address beside a field the quote reads. A local witness for a
 // checked product's branch must keep the pinned address while it varies the rest of the word, or
 // the branch goes to a solver that times out on 256-bit products. A zero
@@ -17502,6 +17959,39 @@ contract SymbolicIntegerEncoding {
     }
 }
 
+// Shifted halves that `|` puts together share no bit, so the integer encoding adds them and proves
+// a property of products that bit-vectors time out on.
+#[forgetest_init]
+fn symbolic_integer_encoding_adds_disjoint_parts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSplitReserves.t.sol",
+        r#"
+contract SymbolicSplitReserves {
+    function checkSwap(uint56 xHigh, uint56 xLow, uint56 yHigh, uint56 yLow, uint112 dx)
+        public
+        pure
+    {
+        uint256 x = (uint256(xHigh) << 56) | xLow;
+        uint256 y = (uint256(yHigh) << 56) | yLow;
+        require(x != 0 && y != 0 && dx != 0);
+        uint256 dy = (y * dx) / (x + dx);
+        assert((x + dx) * (y - dy) >= x * y);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSplitReserves"))).success().stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicSplitReserves.t.sol:SymbolicSplitReserves
+[PASS] checkSwap(uint56,uint56,uint56,uint56,uint112) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
 // The race skips queries the integer encoding cannot express, such as a product masked by a
 // symbolic word, a linear query z3 decides quickly on bit-vectors, a configured portfolio, which
 // explicitly chooses the solvers to run, and `integer_encoding = "off"`.
@@ -17525,6 +18015,12 @@ contract SymbolicIntegerSkips {
         unchecked {
             if (x + y == z + 7) assert(z + 7 - y == x);
         }
+    }
+
+    // Both encodings are quick here. The race starts at once, since a quotient by a constant can
+    // also be one that z3 does not decide on bit-vectors.
+    function checkDigits(uint8 x, uint8 y) public pure {
+        if (x / 10 == y / 10 && x % 10 == y % 10) assert(x == y);
     }
 }
 "#,
@@ -17552,6 +18048,14 @@ contract SymbolicIntegerSkips {
         assert_eq!(linear["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {linear}");
         assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {linear}");
         assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let digits = json_test_result(&output, "checkDigits(uint8,uint8)");
+        let stats = &digits["symbolic"]["solver"]["stats"];
+        assert_eq!(digits["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {digits}");
+        assert_eq!(
+            stats["int_encoding_races"].as_u64() > Some(0),
+            raced,
+            "{encoding:?} {portfolio:?}: {digits}"
+        );
         let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
         let stats = &residue["symbolic"]["solver"]["stats"];
         assert_eq!(

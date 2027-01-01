@@ -282,6 +282,60 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     assert_absent(&stdout);
 }
 
+// Each write to a packed member replaces its old value, so a slot that a loop updates holds one
+// value per member. Keeping the overwritten values made every overflow check of the loop a solver
+// query that repeats all the updates before it.
+#[forgetest_init]
+fn symbolic_packed_updates_replace_old_values(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPackedUpdates.t.sol",
+        r#"
+contract SymbolicPackedUpdates {
+    struct Pool {
+        uint112 reserve0;
+        uint112 reserve1;
+        uint32 updated;
+    }
+
+    Pool pool;
+
+    function deposit(uint96 amount0, uint96 amount1, uint256 rounds) internal {
+        for (uint256 i; i < rounds; ++i) {
+            pool.reserve0 += amount0;
+            pool.reserve1 += amount1;
+            pool.updated = uint32(i);
+        }
+    }
+
+    function checkReserves(uint96 amount0, uint96 amount1) public {
+        deposit(amount0, amount1, 8);
+        assert(pool.reserve0 == uint256(amount0) * 8 && pool.updated == 7);
+    }
+
+    function checkReservesDiffer(uint96 amount0, uint96 amount1) public {
+        deposit(amount0, amount1, 2);
+        assert(pool.reserve0 != pool.reserve1 || amount0 == 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(symbolic_contract_json("SymbolicPackedUpdates"))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkReserves(uint96,uint96)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    // Only the assertion about the sum may need the solver.
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries <= 1, "{result}");
+    let result = json_test_result(&output, "checkReservesDiffer(uint96,uint96)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 // Packed members and `transferFrom` paths round trip through storage, and an uninitialized generic
 // or arbitrary storage read is arbitrary. A short `bytes` keeps its length beside its data, so
 // reading it back from storage must fold the length out of a slot whose other bytes are symbolic.
@@ -2593,6 +2647,49 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 Ran 1 test for test/SymbolicChosenFoldedKey.t.sol:SymbolicChosenFoldedKey
 [FAIL: incomplete symbolic execution ([..]] checkOtherDebt(address,address,bool) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Only a search finds the inputs of a hash. It tries many of them before it changes another
+// argument, whichever entry the test writes first.
+#[forgetest_init]
+fn symbolic_search_varies_hash_inputs_fastest(prj: _, cmd: _) {
+    // The optimizer folds the slot of `values[7][9]` into a constant.
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicHashInputSearch.t.sol",
+        r#"
+contract SymbolicHashInputSearch {
+    mapping(uint256 => mapping(uint256 => uint256[4])) values;
+
+    // `a == 7`, `b == 9` and `i == j`.
+    function checkEntriesAreDistinct(uint256 a, uint256 b, uint256 i, uint256 j) public {
+        values[a][b][i] = 1;
+        values[7][9][j] = 2;
+        assert(values[a][b][i] == 1);
+    }
+
+    // `a == 7`, `b == 9` and `i == j`.
+    function checkHashesAreDistinct(uint256 a, uint256 b, uint256 i, uint256 j) public pure {
+        require(i < 8 && j < 8);
+        unchecked {
+            uint256 slot = uint256(keccak256(abi.encode(a, b))) + i;
+            assert(slot != uint256(keccak256(abi.encode(uint256(7), uint256(9)))) + j);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicHashInputSearch")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicHashInputSearch.t.sol:SymbolicHashInputSearch
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEntriesAreDistinct(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkHashesAreDistinct(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

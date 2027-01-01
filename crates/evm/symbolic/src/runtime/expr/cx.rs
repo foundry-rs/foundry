@@ -150,8 +150,8 @@ pub(crate) struct SymCx {
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
     pub(in crate::runtime::expr) word_eq_depth: usize,
-    /// How many more words of preimages the byte comparison in progress may compare as words.
-    pub(in crate::runtime::expr) word_eq_budget: usize,
+    /// The conditions of the word comparisons that the byte comparison in progress already made.
+    pub(in crate::runtime::expr) word_eqs: HashMap<(SymExpr, SymExpr), SymBoolExpr>,
     /// Slots of ERC-7201 namespace members. Their roots derive from a hash, so no folded mapping
     /// entry lands on one.
     namespace_slots: HashSet<U256>,
@@ -165,6 +165,10 @@ pub(crate) struct SymCx {
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
     solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    /// Solver normalization results of conditions, keyed by the input condition.
+    ///
+    /// Bounded like `solver_normalized_words`.
+    solver_normalized_bools: HashMap<SymBoolExpr, SymBoolExpr>,
     /// Zero checks of `ite` words that the solver normalization distributed over the arms, or
     /// `None` where it cannot. The flag is set for `!= 0`.
     ///
@@ -269,12 +273,13 @@ impl SymCx {
             derived_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
-            word_eq_budget: 0,
+            word_eqs: HashMap::default(),
             namespace_slots: HashSet::default(),
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
+            solver_normalized_bools: HashMap::default(),
             solver_zero_checks: HashMap::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
@@ -327,12 +332,13 @@ impl SymCx {
             derived_addresses: self.derived_addresses.clone(),
             concrete_sha256_preimages: self.concrete_sha256_preimages.clone(),
             word_eq_depth: 0,
-            word_eq_budget: 0,
+            word_eqs: HashMap::default(),
             namespace_slots: self.namespace_slots.clone(),
             storage_read_keys: self.storage_read_keys.clone(),
             unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
             cache: self.cache.clone(),
             solver_normalized_words: HashMap::default(),
+            solver_normalized_bools: HashMap::default(),
             solver_zero_checks: HashMap::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
@@ -609,6 +615,30 @@ impl SymCx {
             self.solver_normalized_words.clear();
         }
         self.solver_normalized_words.insert(expr, normalized);
+    }
+
+    /// Returns the memoized solver normalization of the condition `expr`.
+    pub(in crate::runtime) fn solver_normalized_bool(
+        &self,
+        expr: &SymBoolExpr,
+    ) -> Option<SymBoolExpr> {
+        self.solver_normalized_bools.get(expr).cloned()
+    }
+
+    /// Memoizes the solver normalization of the condition `expr`, like
+    /// [`Self::record_solver_normalized_word`].
+    pub(in crate::runtime) fn record_solver_normalized_bool(
+        &mut self,
+        expr: SymBoolExpr,
+        normalized: SymBoolExpr,
+    ) {
+        if self.timed_out() {
+            return;
+        }
+        if self.solver_normalized_bools.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.solver_normalized_bools.clear();
+        }
+        self.solver_normalized_bools.insert(expr, normalized);
     }
 
     /// Returns the memoized distribution of a zero check over the arms of `expr`.

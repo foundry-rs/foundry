@@ -1337,8 +1337,8 @@ impl SymbolicExecutor {
             return Ok(InvariantExplorationSummary::stopped());
         }
 
-        // When every state is checked alike, a sequence with a reverted call that changed nothing
-        // finds only what the sequence without it finds.
+        // When every state is checked alike, a sequence with a call that changed nothing finds only
+        // what the sequence without it finds.
         let same_checks = params.check_interval == 1 && params.after_invariant.is_none();
         let mut completed_call = false;
         // Without `targetSender`, Forge may draw any account as the sender of the first call.
@@ -1514,17 +1514,14 @@ impl SymbolicExecutor {
                                         let mut reverted_state = sequence.state.clone();
                                         reverted_state
                                             .take_reverted_top_level_effects(outcome.state);
-                                        if same_checks
-                                            && !reverted_state
-                                                .reverted_call_changed_state(&sequence.state)
-                                        {
-                                            completed_call = true;
-                                            continue;
-                                        }
                                         reverted_state
                                     }
                                     CallStatus::Success => outcome.state,
                                 };
+                                if same_checks && !post_state.call_changed_state(&sequence.state) {
+                                    completed_call = true;
+                                    continue;
+                                }
                                 // With `check_interval = 1`, Forge checks no invariant after a
                                 // failed call. An expectation that the call left unmet would fail
                                 // the check.
