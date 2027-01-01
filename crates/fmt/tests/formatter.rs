@@ -4820,3 +4820,24 @@ fn lines_of_trailing_comments_stay_aligned() {
     let config = FormatterConfig { line_length: 40, ..Default::default() };
     assert_formatted_with(config, source, source);
 }
+
+#[test]
+fn comments_stay_beside_items_of_broken_lists() {
+    let source = r#"import { A /* a1 */ /* a2 */ , B as C , /* c1 */ /* c2 */ D } from "x.sol" ;
+using { f /* f1 */ /* f2 */ as + , L.g , h } for T global ;
+"#;
+    let expected = r#"import {
+    A, /* a1 */ /* a2 */
+    B as C, /* c1 */ /* c2 */
+    D
+} from "x.sol";
+using {
+    f as +, /* f1 */ /* f2 */
+    L.g,
+    h
+} for T global;
+"#;
+    let config = || FormatterConfig { line_length: 40, ..Default::default() };
+    assert_formatted_with(config(), source, expected);
+    assert_formatted_with(config(), expected, expected);
+}
