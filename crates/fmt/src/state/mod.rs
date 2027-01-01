@@ -646,6 +646,9 @@ impl<'sess> State<'sess, '_> {
         for (i, &(kind, token_span)) in tokens.iter().enumerate() {
             let is_disabled = self.inline_config.is_disabled(token_span);
             let prev = i.checked_sub(1).map(|i| tokens[i]);
+            if is_disabled && prev.is_some_and(|(prev_kind, _)| is_omitted_item(prev_kind, kind)) {
+                return true;
+            }
             if let Some((prev_kind, prev_span)) = prev
                 && !self.inline_config.is_disabled(prev_span.to(token_span))
                 && (is_disabled || self.inline_config.is_disabled(prev_span))
@@ -2240,6 +2243,15 @@ const fn is_beside_item(prev: RawTokenKind, next: RawTokenKind) -> bool {
         ) => false,
         (_, RawTokenKind::CloseDelim(_)) => !starts_item(prev),
         _ => starts_item(prev) && !matches!(next, RawTokenKind::Comma),
+    }
+}
+
+/// Returns whether an item of a tuple is omitted between the tokens.
+const fn is_omitted_item(prev: RawTokenKind, next: RawTokenKind) -> bool {
+    match next {
+        RawTokenKind::Comma => starts_item(prev),
+        RawTokenKind::CloseDelim(_) => matches!(prev, RawTokenKind::Comma),
+        _ => false,
     }
 }
 

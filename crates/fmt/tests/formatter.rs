@@ -4102,3 +4102,42 @@ fn comments_behind_disabled_semicolons_keep_their_spaces() {
 ";
     assert_formatted(source, expected);
 }
+
+#[test]
+fn tuples_with_disabled_omitted_items_are_copied() {
+    let source = r"contract C {
+    function f() public {
+        (, , ,// forgefmt: disable-line
+            uint256   a, , ) = g();
+        (, uint8[] memory b // forgefmt: disable-line
+        ) = g();
+        (
+            c,
+            , ,   d // forgefmt: disable-line
+        ) = g();
+        (
+            e  ,
+            f,  g // forgefmt: disable-line
+        ) = g();
+    }
+}
+";
+    let expected = r"contract C {
+    function f() public {
+        (, , ,// forgefmt: disable-line
+            uint256   a, , ) = g();
+        (, uint8[] memory b // forgefmt: disable-line
+        ) = g();
+        (
+            c,
+            , ,   d // forgefmt: disable-line
+        ) = g();
+        (
+            e,
+            f,  g // forgefmt: disable-line
+        ) = g();
+    }
+}
+";
+    assert_formatted(source, expected);
+}
