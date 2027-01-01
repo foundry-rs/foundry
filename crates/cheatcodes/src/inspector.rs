@@ -2180,6 +2180,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         })
     }
 
+    /// Gives these cheatcodes their own copies of the state that their clones share, see
+    /// [`CheatcodesCore::unshare`].
+    pub fn unshare(&mut self) {
+        self.core.unshare();
+        self.accesses.unshare();
+    }
+
     /// Returns the opcodes the cheatcodes step: those of [`Self::hook_steps`], and `JUMPI` while
     /// [`Self::records_failure_sites`].
     ///

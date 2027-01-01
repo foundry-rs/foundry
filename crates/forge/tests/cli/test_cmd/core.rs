@@ -1422,8 +1422,8 @@ Ran 4 tests for test/Record.t.sol:RecordTest
 [PASS] testRecordResumedCreator() ([GAS])
 [PASS] testStopRecordAccess() ([GAS])
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test suite [ELAPSED]: 4 tests passed, 0 failed, 0 skipped (4 total tests)
+...
+Ran 2 test suites [ELAPSED]: 7 tests passed, 0 failed, 0 skipped (7 total tests)
 
 "#
         ]]);

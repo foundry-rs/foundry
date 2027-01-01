@@ -938,7 +938,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         if rayon::current_num_threads() > 1
             && let Some(cheatcodes) = &mut executor.inspector_mut().cheatcodes
         {
-            cheatcodes.core.unshare();
+            cheatcodes.unshare();
         }
         let frontier_limit = if self.config.corpus.capture_branch_frontiers() {
             self.config.corpus.frontier_limit
