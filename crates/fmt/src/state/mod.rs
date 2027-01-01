@@ -1006,13 +1006,14 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
-    /// Account for brace spacing, ignoring literal and comment text.
+    /// Account for brace spacing, ignoring literal and comment text. Also returns the length of the
+    /// line without a line comment at its end.
     fn brace_spacing_delta(
         &self,
         line: &str,
         in_block_comment: &mut bool,
         quote: &mut Option<u8>,
-    ) -> isize {
+    ) -> (isize, usize) {
         let bytes = line.as_bytes();
         let mut delta = 0;
         let mut i = 0;
@@ -1038,7 +1039,7 @@ impl<'sess> State<'sess, '_> {
                 continue;
             }
             match bytes[i] {
-                b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+                b'/' if bytes.get(i + 1) == Some(&b'/') => return (delta, i),
                 b'/' if bytes.get(i + 1) == Some(&b'*') => {
                     *in_block_comment = true;
                     i += 2;
@@ -1048,16 +1049,18 @@ impl<'sess> State<'sess, '_> {
                     i += 1;
                 }
                 b'{' | b'}' => {
-                    let inner = if bytes[i] == b'{' {
-                        bytes.get(i + 1)
+                    // The estimate does not count the space between a brace and a comment.
+                    let (inner, is_beside_comment) = if bytes[i] == b'{' {
+                        (bytes.get(i + 1), starts_with_comment(line[i + 1..].trim_start()))
                     } else {
-                        i.checked_sub(1).and_then(|j| bytes.get(j))
+                        let inner = i.checked_sub(1).and_then(|j| bytes.get(j));
+                        (inner, line[..i].trim_end().ends_with("*/"))
                     };
                     if let Some(&inner) = inner
                         && !matches!(inner, b'{' | b'}')
                     {
-                        delta += match (matches!(inner, b' ' | b'\t'), self.config.bracket_spacing)
-                        {
+                        let is_space = matches!(inner, b' ' | b'\t') && !is_beside_comment;
+                        delta += match (is_space, self.config.bracket_spacing) {
                             (true, false) => -1,
                             (false, true) => 1,
                             _ => 0,
@@ -1068,7 +1071,7 @@ impl<'sess> State<'sess, '_> {
                 _ => i += 1,
             }
         }
-        delta
+        (delta, bytes.len())
     }
 
     /// Measure integer type spelling from parsed types so identifiers and literal text do not
@@ -1139,7 +1142,8 @@ impl<'sess> State<'sess, '_> {
 
     fn estimate_size_inner(&self, span: Span, normalize_delimiters: bool) -> usize {
         if let Some(snip) = self.snippet(span) {
-            let (mut size, mut first, mut prev_needs_space) = (0, true, false);
+            // `prev` is the previous line, or only the end of a comment that ends it.
+            let (mut size, mut prev, mut prev_needs_space) = (0, "", false);
             let (mut in_block_comment, mut quote) = (false, None);
             let (mut is_ternary, mut has_broken_delimiters) = (false, false);
 
@@ -1150,14 +1154,20 @@ impl<'sess> State<'sess, '_> {
                     continue;
                 }
 
-                if prev_needs_space {
+                let is_comment = !in_block_comment && starts_with_comment(line);
+                if prev_needs_space
+                    || (is_comment || prev == "*/") && has_space_beside_comment(prev, line)
+                {
                     size += 1;
-                } else if !first && let Some(char) = line.chars().next() {
+                } else if !prev.is_empty()
+                    && let Some(char) = line.chars().next()
+                {
                     // A line break or a space are required if this line:
                     // - starts with an operator.
                     // - starts with one of the ternary operators
                     // - starts with a brace and fmt config forces bracket spacing.
                     match char {
+                        '/' if is_comment => (),
                         '&' | '|' | '=' | '>' | '<' | '+' | '-' | '*' | '/' | '%' | '^' | '?' => {
                             size += 1
                         }
@@ -1168,38 +1178,49 @@ impl<'sess> State<'sess, '_> {
                         _ => (),
                     }
                 }
-                first = false;
                 is_ternary |= line.contains('?');
                 has_broken_delimiters |= line.starts_with([')', ']']) || line.ends_with(['(', '[']);
 
-                // trim spaces before and after mixed comments
-                let mut search = line;
-                loop {
-                    if let Some((lhs, comment)) = search.split_once(r#"/*"#) {
-                        size += lhs.trim_end().len() + 2;
-                        search = comment;
-                    } else if let Some((comment, rhs)) = search.split_once(r#"*/"#) {
-                        size += comment.len() + 2;
-                        search = rhs;
+                // Comments count with the spaces that are printed beside them, as they can move to
+                // another line or behind a comma.
+                let mut in_comment = in_block_comment;
+                let (brace_delta, code_len) =
+                    self.brace_spacing_delta(line, &mut in_block_comment, &mut quote);
+                let (code, line_comment) = line.split_at(code_len);
+                let mut search = code.trim_end();
+                size += line_comment.len();
+                size += usize::from(has_space_beside_comment(search, line_comment));
+                while let Some((text, rest)) =
+                    search.split_once(if in_comment { "*/" } else { "/*" })
+                {
+                    if in_comment {
+                        search = rest.trim_start();
+                        size += text.len() + 2;
+                        size += usize::from(has_space_beside_comment("*/", search));
                     } else {
-                        size += search.trim().len();
-                        break;
+                        let text = text.trim_end();
+                        search = rest;
+                        size += text.len() + 2;
+                        size += usize::from(has_space_beside_comment(text, "/*"));
                     }
+                    in_comment = !in_comment;
                 }
-                let brace_delta = self.brace_spacing_delta(line, &mut in_block_comment, &mut quote);
-                size = size.saturating_add_signed(brace_delta);
+                size = (size + search.len()).saturating_add_signed(brace_delta);
 
                 // Next line requires a line break if this one:
                 // - ends with a brace and fmt config forces bracket spacing.
                 // - ends with ',' a line break or a space are required.
                 // - ends with ';' a line break is required.
                 // - ends with an operator, mirroring lines that start with one.
+                let ends_with_comment = !line_comment.is_empty() || line.ends_with("*/");
+                prev = if ends_with_comment { "*/" } else { line };
                 prev_needs_space = match line.chars().next_back() {
+                    _ if ends_with_comment => false,
                     Some('{') => self.config.bracket_spacing,
-                    Some(',' | ';') => true,
                     Some(
-                        '&' | '|' | '=' | '>' | '<' | '+' | '-' | '*' | '/' | '%' | '^' | '?' | ':',
-                    ) => !line.ends_with("*/"),
+                        ',' | ';' | '&' | '|' | '=' | '>' | '<' | '+' | '-' | '*' | '/' | '%' | '^'
+                        | '?' | ':',
+                    ) => true,
                     _ => false,
                 };
             }
@@ -2398,4 +2419,18 @@ const fn is_operator(token: RawTokenKind) -> bool {
             | RawTokenKind::OpenDelim(_)
             | RawTokenKind::CloseDelim(_)
     )
+}
+
+/// Returns whether the source text starts with a comment.
+fn starts_with_comment(text: &str) -> bool {
+    text.starts_with("/*") || text.starts_with("//")
+}
+
+/// Returns whether a space is printed between two parts of a line, if one of them is a comment.
+/// The space that `bracket_spacing` adds inside braces is not included.
+fn has_space_beside_comment(before: &str, after: &str) -> bool {
+    !before.is_empty()
+        && !after.is_empty()
+        && !before.ends_with(['(', '[', '{'])
+        && !after.starts_with([')', ']', '}', ',', ';'])
 }

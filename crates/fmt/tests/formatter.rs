@@ -5973,3 +5973,43 @@ fn commented_values_stay_beside_return() {
         }
     }
 }
+
+#[test]
+fn comments_are_measured_as_printed() {
+    let source = r#"contract C {
+    function f() external {
+        (firstValue /* c */ , secondValue) = someFunction(firstArgument, second);
+        (firstValue,
+        /* c */ secondValue) = someFunction(firstArgument, second);
+        uint256
+        /* c */ /* d */ [] memory values = new uint256[](3);
+        return someObject.someFunction(
+            firstArgument // c
+            , secondArgument, thirdArgument);
+        return someObject.someFunction(firstArgument,  // c
+            secondArgument, thirdArgument);
+        return someFunction(otherFunction(firstArgument /* c */
+            , secondArgument), thirdArgument, fourthArgument);
+        return SomeStruct({ /* c */
+            firstField: firstValue, /* d */ secondField: secondValue });
+        return someFunction{ /* c */ value: someValue, gas: someGas /* d */ }(firstArgument, second);
+        return someFunction(firstArgument, /* c ( */
+            secondArgument, thirdArgument);
+        return someFunction(firstArgument // c (
+            , secondArgument, thirdArgument);
+        return someFunction(/* c */ firstArgument, /* d */ secondArgument /* e */
+            , thirdArgument);
+        return someFunction("/*", firstArgument // c
+            , secondArgument, thirdArgument);
+    }
+}
+"#;
+    for line_length in 40..=110 {
+        for bracket_spacing in [false, true] {
+            let config = FormatterConfig { line_length, bracket_spacing, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
+    }
+}
