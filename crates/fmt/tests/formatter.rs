@@ -4458,3 +4458,27 @@ fn last_comments_stay_on_one_line() {
         assert_formatted(source, source);
     }
 }
+
+#[test]
+fn disabled_code_may_end_the_file() {
+    for (source, expected) in [
+        (
+            "// forgefmt: disable-next-line\ncontract  C {}  ",
+            "// forgefmt: disable-next-line\ncontract  C {}\n",
+        ),
+        (
+            "// forgefmt: disable-start\ncontract  C {}\n  ",
+            "// forgefmt: disable-start\ncontract  C {}\n",
+        ),
+        (
+            "// forgefmt: disable-start\ncontract  C {}\n\n",
+            "// forgefmt: disable-start\ncontract  C {}\n",
+        ),
+        (
+            "contract C {}\n// forgefmt: disable-next-line\n/*  a */  ",
+            "contract C {}\n// forgefmt: disable-next-line\n/*  a */\n",
+        ),
+    ] {
+        assert_formatted(source, expected);
+    }
+}

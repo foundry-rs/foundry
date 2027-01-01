@@ -379,12 +379,12 @@ impl<'sess> State<'sess, '_> {
         self.file.src.get(offset..)?.chars().next()
     }
 
-    /// Returns the position of the line break behind `pos` if there are only spaces before it,
-    /// which are not printed. Otherwise, returns `pos`.
+    /// Returns the position of the line break or the end of the file behind `pos` if there are only
+    /// spaces before it, which are not printed. Otherwise, returns `pos`.
     fn skip_trailing_spaces(&self, pos: BytePos) -> BytePos {
         let src = self.src_from(pos);
         let rest = src.trim_start_matches([' ', '\t']);
-        if rest.starts_with(['\r', '\n']) {
+        if rest.is_empty() || rest.starts_with(['\r', '\n']) {
             pos + BytePos((src.len() - rest.len()) as u32)
         } else {
             pos
@@ -1247,6 +1247,12 @@ impl<'sess> State<'sess, '_> {
                 }
                 return None;
             }
+        } else if cmnt.style.is_blank()
+            && self.is_at_crlf()
+            && self.cursor.pos + BytePos(1) == cmnt.span.hi()
+        {
+            // The code after the blank line is copied with the whole line break that ends it.
+            return None;
         } else if self.print_span_if_disabled(cmnt.span) {
             if !skip_break && (cmnt.style.is_isolated() || cmnt.style.is_trailing()) {
                 self.print_sep(Separator::Hardbreak);
