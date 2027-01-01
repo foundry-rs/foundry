@@ -4383,6 +4383,9 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts with a base read whose symbol a later draw of arbitrary storage would share. A
     /// revert keeps them, since a local may still hold the value.
     symbolic_base_read_accounts: HashSet<Address>,
+    /// Accounts whose storage was arbitrary in code that reverted. A local may still hold a value
+    /// drawn there, which a base read of the slot need not return.
+    reverted_arbitrary_storage: HashSet<Address>,
     /// Equivalence-checking account mode: accounts that are not created here and have no known
     /// code — including Foundry's harness addresses (`CHEATCODE_ADDRESS`,
     /// `SYMBOLIC_VM_COMPAT_ADDRESS`, and `HARDHAT_CONSOLE_ADDRESS`) — are treated as ordinary
@@ -5463,6 +5466,7 @@ impl SymbolicWorld {
         move_account_entry(&mut state.arbitrary_storage_accounts, representative, to);
         move_account_member(&mut state.arbitrary_storage_test_accounts, representative, to);
         move_account_member(&mut state.symbolic_base_read_accounts, representative, to);
+        move_account_member(&mut state.reverted_arbitrary_storage, representative, to);
         move_account_entry(&mut state.arbitrary_storage_copies, representative, to);
         for source in state.arbitrary_storage_copies.values_mut() {
             if *source == representative
@@ -5803,6 +5807,7 @@ impl SymbolicWorld {
             code_write_history: _,
             symbolic_key_base_reads: _,
             symbolic_base_read_accounts: _,
+            reverted_arbitrary_storage: _,
             symbolic_code_accounts: _,
             symbolic_codehash_accounts: _,
             unknown_account_changes: _,
@@ -5875,7 +5880,11 @@ impl SymbolicWorld {
         let value = if self.zero_init_symbolic_storage {
             SymExpr::zero(cx)
         } else {
-            let name = symbolic_storage_symbol(cx, address, key);
+            let name = if self.reverted_arbitrary_storage.contains(&address) {
+                journal_storage_symbol(cx, address, key, self.journal_generation)
+            } else {
+                symbolic_storage_symbol(cx, address, key)
+            };
             // Without a fork the backend holds all storage, so the slot holds zero, unless the
             // account is a symbolic address's representative, which stands for another account.
             if executor.active_fork_id.is_none()
@@ -6588,6 +6597,15 @@ impl SymbolicWorld {
         for address in &other.symbolic_base_read_accounts {
             if !self.symbolic_base_read_accounts.contains(address) {
                 Arc::make_mut(&mut self.state).symbolic_base_read_accounts.insert(*address);
+            }
+        }
+        for address in
+            other.arbitrary_storage_accounts.keys().chain(&other.reverted_arbitrary_storage)
+        {
+            if !self.arbitrary_storage_accounts.contains_key(address)
+                && !self.reverted_arbitrary_storage.contains(address)
+            {
+                Arc::make_mut(&mut self.state).reverted_arbitrary_storage.insert(*address);
             }
         }
         let untracked_journal =

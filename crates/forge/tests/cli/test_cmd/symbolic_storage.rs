@@ -5062,3 +5062,81 @@ contract SymbolicAliasingReads {
 "#]]);
     }
 }
+
+// Code that reverts also gives up the arbitrary storage that it asked for. A value drawn there is
+// none that the account holds after the revert.
+#[forgetest_init]
+fn symbolic_revert_ends_arbitrary_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRevertedStorage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function enableSymbolicStorage(address target) external;
+}
+
+contract Box {
+    mapping(uint256 => uint256) public values;
+}
+
+contract SymbolicRevertedStorage is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    Box box = new Box();
+
+    function revertWithDraw(uint256 key) external {
+        svm.enableSymbolicStorage(address(box));
+        uint256 drawn = box.values(key);
+        assembly {
+            mstore(0, drawn)
+            revert(0, 32)
+        }
+    }
+
+    function draw(uint256 key) internal returns (uint256 drawn) {
+        try this.revertWithDraw(key) {} catch (bytes memory data) {
+            drawn = abi.decode(data, (uint256));
+        }
+    }
+
+    function checkRevertedCall(uint256 key) public {
+        uint256 drawn = draw(key);
+        assert(box.values(key) == drawn);
+    }
+
+    function checkStateRevert(uint256 key) public {
+        uint256 snapshot = vm.snapshotState();
+        svm.enableSymbolicStorage(address(box));
+        uint256 drawn = box.values(key);
+        vm.revertToState(snapshot);
+        assert(box.values(key) == drawn);
+    }
+
+    function checkFixedKey(uint256 key) public {
+        uint256 drawn = draw(5);
+        uint256 value = box.values(key);
+        assert(box.values(5) == drawn || value == 77);
+    }
+
+    function checkReadsAfterRevert(uint256 key) public {
+        draw(key);
+        assert(box.values(key) == box.values(key));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicRevertedStorage"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 4 tests for test/SymbolicRevertedStorage.t.sol:SymbolicRevertedStorage
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkFixedKey(uint256) ([METRICS])
+[PASS] checkReadsAfterRevert(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkRevertedCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkStateRevert(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
