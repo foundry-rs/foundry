@@ -4761,3 +4761,38 @@ fn partly_disabled_comments_stay_beside_keywords() {
 ";
     assert_formatted(source, expected);
 }
+
+#[test]
+fn disabled_lines_keep_their_spaces_with_tabs() {
+    let source = r"contract C {
+    uint256   a;    // forgefmt: disable-line
+
+    // forgefmt: disable-start
+    uint256 constant B    = 1;    // first
+    uint256 constant CCCC = 2;    /* second */    uint256 d;
+    // forgefmt: disable-end
+
+    function f(  )     public     { // forgefmt: disable-line
+        g(a,
+            b,    c);    // forgefmt: disable-line
+    }
+}
+";
+    let expected = r"contract C {
+	uint256   a;    // forgefmt: disable-line
+
+	// forgefmt: disable-start
+	uint256 constant B    = 1;    // first
+	uint256 constant CCCC = 2;    /* second */    uint256 d;
+	// forgefmt: disable-end
+
+	function f(  )     public     { // forgefmt: disable-line
+		g(a,
+			b,    c);    // forgefmt: disable-line
+	}
+}
+";
+    let config = || FormatterConfig { style: IndentStyle::Tab, ..Default::default() };
+    assert_formatted_with(config(), source, expected);
+    assert_formatted_with(config(), expected, expected);
+}

@@ -105,7 +105,7 @@ contract TestContract {
 	}
 
 	function test8() returns (bool) { // forgefmt: disable-line
-		if (  true  ) {	// forgefmt: disable-line
+		if (  true  ) {    // forgefmt: disable-line
 			uint256 a = 1;
 		} else {
 			uint256 b     =     1; // forgefmt: disable-line

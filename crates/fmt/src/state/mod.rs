@@ -483,7 +483,14 @@ impl<'sess> State<'sess, '_> {
         };
         let mut text = self.trim_enabled_lines(snip, span.lo());
         if matches!(self.config.style, IndentStyle::Tab) {
-            text = snippet_with_tabs(&text, self.config.tab_width);
+            // The spaces behind code on the same line are not an indent.
+            let gap = if self.starts_source_line(span.lo()) {
+                0
+            } else {
+                text.len() - text.trim_start_matches([' ', '\t']).len()
+            };
+            let rest = text.split_off(gap);
+            text.push_str(&snippet_with_tabs(&rest, self.config.tab_width));
         }
         let continues_copy = self.copied.is_some_and(|copied| {
             (copied.lo()..=copied.hi()).contains(&span.lo())
