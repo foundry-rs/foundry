@@ -1,15 +1,7 @@
 use super::symbolic_helpers::{
-    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
+    assert_suites, assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
 };
-use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
-
-/// Asserts that the output contains each suite block, in any order of the suites.
-fn assert_suites(mut output: OutputAssert, suites: &[&str]) -> OutputAssert {
-    for suite in suites {
-        output = output.stdout_eq(format!("...\n{suite}...\n"));
-    }
-    output
-}
+use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
 // BYTE, SIGNEXTEND, the shifts and EXP accept symbolic operands, and GAS may feed a CALL's gas
 // operand.

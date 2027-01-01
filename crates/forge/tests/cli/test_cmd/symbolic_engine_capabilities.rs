@@ -1,13 +1,7 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, symbolic_contract};
-use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str};
-
-/// Asserts that the output contains each suite block, in any order of the suites.
-fn assert_suites(mut output: OutputAssert, suites: &[&str]) -> OutputAssert {
-    for suite in suites {
-        output = output.stdout_eq(format!("...\n{suite}...\n"));
-    }
-    output
-}
+use super::symbolic_helpers::{
+    assert_suites, assert_symbolic, assert_symbolic_witness, symbolic_contract,
+};
+use foundry_test_utils::{forgetest_init, str};
 
 // Small proofs and bug finds across opcodes, cross-contract calls, cheatcodes, call isolation, and
 // the merging of pure branch diamonds.

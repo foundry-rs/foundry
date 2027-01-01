@@ -104,3 +104,11 @@ pub fn assert_relevant_lines(stdout: &str, expected: impl IntoData) {
 
     assert_data_eq!(Data::from(actual.trim_end_matches('\n')), expected);
 }
+
+/// Asserts that the output contains each suite block in any order.
+pub fn assert_suites(mut output: OutputAssert, suites: &[&str]) -> OutputAssert {
+    for suite in suites {
+        output = output.stdout_eq(format!("...\n{suite}...\n"));
+    }
+    output
+}
