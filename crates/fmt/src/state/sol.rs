@@ -2776,10 +2776,11 @@ impl<'ast> State<'_, 'ast> {
         let clauses_hi = Self::for_header_span(span, init, cond, next).hi();
         let close_paren =
             self.find_uncommented_char(Span::new(clauses_hi, body.span.lo()), ')').unwrap();
-        if self.print_span_if_partially_disabled(span.with_hi(close_paren + BytePos(1))) {
+        let head = span.with_hi(close_paren + BytePos(1));
+        if self.print_span_if_partially_disabled(head) {
             self.print_sep_before_body(body, Separator::Nbsp);
         } else {
-            self.print_for_head(span, init, cond, next, body);
+            self.print_for_head(head, init, cond, next, body);
         }
 
         // Print body.
@@ -2851,8 +2852,15 @@ impl<'ast> State<'_, 'ast> {
         self.print_for_clause(cond.as_deref());
         self.print_word(";");
 
-        // Print next clause.
-        self.print_for_clause(next.as_deref());
+        // Print next clause, with the comments before the closing parenthesis.
+        let close_paren = span.hi() - BytePos(1);
+        if next.is_some() || self.peek_comment_before(close_paren).is_none() {
+            self.print_for_clause(next.as_deref());
+        }
+        self.print_comments(
+            close_paren,
+            CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+        );
 
         // Close head.
         self.break_offset_if_not_bol(0, -self.ind, false);
@@ -2868,6 +2876,10 @@ impl<'ast> State<'_, 'ast> {
         self.end();
         if has_comments {
             self.print_comments(body.span.lo(), CommentConfig::skip_ws());
+            // The last one of several comments leaves no space for the brace, unless it is copied.
+            if self.cursor.enabled && !self.is_after_space() && !self.is_bol_or_only_ind() {
+                self.nbsp();
+            }
         }
     }
 

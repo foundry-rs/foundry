@@ -6303,3 +6303,95 @@ fn comments_before_the_first_return_value_stay_in_the_list() {
         }
     }
 }
+
+#[test]
+fn comments_at_the_end_of_for_heads_stay_inside() {
+    let source = r#"contract C {
+    function f() external {
+        for (uint256 i = 0; i < n; /* Incremented in the body. */) {
+            a();
+        }
+        for (uint256 i = 0; i < n; /* Incremented in the body. */
+        ) {
+            a();
+        }
+        for (uint256 i = 0; i < n;
+            // Incremented in the body.
+        ) {
+            a();
+        }
+        for (uint256 i = 0; i < n; ++i /* Unchecked. */) {
+            a();
+        }
+        for (uint256 i = 0; i < n; ++i // Unchecked.
+        ) {
+            a();
+        }
+        for (;; /* Forever. */) a();
+        for (uint256 i = 0; i < n; /* a */ /* b */) /* c */ /* d */ {
+            a();
+        }
+        for (uint256 i = 0; i < n; ++i) /* Behind the head. */ {
+            a();
+        }
+        for (uint256 i = 0; i < n; ++i)
+        // forgefmt: disable-next-line
+        /* Behind the head. */{ a(); }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        for (uint256 i = 0; i < n; /* Incremented in the body. */) {
+            a();
+        }
+        for (
+            uint256 i = 0;
+            i < n; /* Incremented in the body. */
+        ) {
+            a();
+        }
+        for (
+            uint256 i = 0;
+            i < n;
+            // Incremented in the body.
+        ) {
+            a();
+        }
+        for (uint256 i = 0; i < n; ++i /* Unchecked. */) {
+            a();
+        }
+        for (
+            uint256 i = 0;
+            i < n;
+            ++i // Unchecked.
+        ) {
+            a();
+        }
+        for (;; /* Forever. */) {
+            a();
+        }
+        for (uint256 i = 0; i < n; /* a */ /* b */) /* c */ /* d */ {
+            a();
+        }
+        for (uint256 i = 0; i < n; ++i) /* Behind the head. */ {
+            a();
+        }
+        for (uint256 i = 0; i < n; ++i)
+        // forgefmt: disable-next-line
+        /* Behind the head. */{ a(); }
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for wrap_comments in [false, true] {
+            let config = FormatterConfig { line_length, wrap_comments, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
+    }
+}
