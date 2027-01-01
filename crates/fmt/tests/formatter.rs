@@ -5613,3 +5613,29 @@ fn comments_before_returns_are_separated() {
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
 }
+
+#[test]
+fn operands_stay_beside_the_comments_before_them() {
+    let source = r#"contract C {
+    function f() external {
+        a = - /* c */ b;
+        a = ~ /* c */ /* d */ b;
+        ++ /* c */ b;
+        someValue = !someCondition && ~ /* c */ otherCondition;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        a = -/* c */ b;
+        a = ~/* c */ /* d */ b;
+        ++/* c */ b;
+        someValue = !someCondition
+            && ~/* c */ otherCondition;
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 55, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}

@@ -1897,6 +1897,10 @@ impl<'ast> State<'_, 'ast> {
                 let op = un_op.kind.to_str();
                 if prefix {
                     self.print_word_at(span.lo(), op);
+                    self.print_comments(
+                        expr.span.lo(),
+                        CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
+                    );
                 }
                 self.print_expr(expr);
                 if !prefix {
