@@ -153,6 +153,24 @@ To disable the current line:
 ```solidity
 uint x = 100; // forgefmt: disable-line
 ```
+
+If a directive covers only a part of a statement or declaration, or of its header if it has a body, all of it is kept as written. Formatting the rest would move code to or from the disabled line:
+```solidity
+available = balanceOf[account]  -  locked[account]
+    -  pending; // forgefmt: disable-line
+```
+
+The items of a list, such as parameters or arguments, are the exception. An item that has its lines to itself can be disabled while the others are formatted:
+```solidity
+transfer(
+    msg.sender,
+    amount   / 2, // forgefmt: disable-line
+    data
+);
+```
+
+With `sort_imports`, disabled imports stay in place, and the imports before and after them are sorted separately.
+
 #### Disable Block
 
 This is the recommended approach for complex, multi-line constructs where you want to preserve specific formatting. In the example below, the entire `function` definition is disabled. This is preferable to trying to disable individual lines within the signature, because lines like `uint256 b /* a comment that goes inside the comma */,` do not correspond to a complete AST item or statement on their own. Disabling the whole item is cleaner and more aligned with the code's structure.
