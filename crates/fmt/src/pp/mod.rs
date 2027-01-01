@@ -181,39 +181,39 @@ impl Printer {
     /// and then has `line_space` left. A closed box that contains a hard break, or whose start is
     /// already printed, breaks as well.
     pub(crate) fn space_left_behind(&self, line_space: usize) -> Option<usize> {
-        let (mut width, mut closed, mut is_outer) = (0, 0, false);
-        // The widths behind the last break of any closed box and of the one that is visited.
-        let (mut wrapped, mut last_line) = (None, None);
+        let (mut width, mut is_outer, mut can_wrap) = (0, false, false);
+        // The widths behind the last breaks of the closed boxes that are visited, outermost first.
+        let mut last_lines = Vec::new();
         let mut space = self.space.max(0) as usize;
         for i in self.buf.index_range().rev() {
             match &self.buf[i].token {
-                Token::Begin(_) if closed == 0 => is_outer = true,
-                Token::Begin(_) => {
-                    closed -= 1;
-                    if closed == 0 {
-                        last_line = None;
-                    }
-                }
-                Token::End => closed += 1,
+                Token::Begin(_) => is_outer |= last_lines.pop().is_none(),
+                Token::End => last_lines.push(None),
                 Token::String(text) => width += text.len(),
+                Token::Break(token) if token.never_break => width += token.blank_space,
                 Token::Break(token) => {
-                    if token.blank_space == SIZE_INFINITY as usize || is_outer && closed == 0 {
+                    let last_line = last_lines.last_mut();
+                    if token.blank_space == SIZE_INFINITY as usize
+                        || is_outer && last_line.is_none()
+                    {
                         space = line_space;
                         break;
                     }
-                    if closed > 0 {
-                        wrapped.get_or_insert(width);
+                    if let Some(last_line) = last_line {
+                        can_wrap = true;
                         last_line.get_or_insert(width);
                     }
                     width += token.blank_space;
                 }
             }
         }
-        if let Some(width) = last_line {
+        if let Some(width) = last_lines.into_iter().flatten().min() {
             return Some(line_space.saturating_sub(width));
         }
-        let space_left = space.saturating_sub(width);
-        (space_left > 0 || wrapped.is_none()).then_some(space_left)
+        match space.checked_sub(width) {
+            None if can_wrap => None,
+            space_left => Some(space_left.unwrap_or(0)),
+        }
     }
 
     pub(crate) fn last_token(&self) -> Option<&Token> {

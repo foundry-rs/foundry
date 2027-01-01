@@ -5403,3 +5403,57 @@ fn chains_that_break_at_a_comment_are_indented() {
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
 }
+
+#[test]
+fn yul_blocks_fit_behind_their_header() {
+    for (line_length, source, expected) in [
+        (
+            68,
+            r#"contract C {
+    function f() external {
+        assembly {
+            function someFunction(firstArgument, second) -> result { result := add(1, second) }
+        }
+    }
+}
+"#,
+            r#"contract C {
+    function f() external {
+        assembly {
+            function someFunction(firstArgument, second) -> result {
+                result := add(1, second)
+            }
+        }
+    }
+}
+"#,
+        ),
+        (
+            70,
+            r#"contract C {
+    function f() external {
+        assembly {
+            function /* c */
+            someFunction(firstArgument, second) -> result { result := add(1, second) }
+        }
+    }
+}
+"#,
+            r#"contract C {
+    function f() external {
+        assembly {
+            function /* c */
+            someFunction(firstArgument, second) -> result {
+                result := add(1, second)
+            }
+        }
+    }
+}
+"#,
+        ),
+    ] {
+        let config = FormatterConfig { line_length, ..Default::default() };
+        assert_formatted_with(config.clone(), source, expected);
+        assert_formatted_with(config, expected, expected);
+    }
+}
