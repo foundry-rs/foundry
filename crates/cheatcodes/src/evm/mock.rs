@@ -92,14 +92,7 @@ impl Cheatcode for mockCall_4Call {
             make_acc_non_empty(callee, ccx)?;
         }
         let returns = slice::from_ref(returnData);
-        mock_calls(
-            Arc::make_mut(&mut ccx.state.core.mocked_calls),
-            callee,
-            data,
-            None,
-            returns,
-            false,
-        );
+        mock_calls(&mut ccx.state.core.mocked_calls, callee, data, None, returns, false);
         Ok(Default::default())
     }
 }
@@ -169,26 +162,19 @@ fn mock<FEN: FoundryEvmNetwork>(
     reverts: bool,
 ) -> Result {
     make_acc_non_empty(callee, ccx)?;
-    mock_calls(
-        Arc::make_mut(&mut ccx.state.core.mocked_calls),
-        callee,
-        cdata,
-        value,
-        rdata,
-        reverts,
-    );
+    mock_calls(&mut ccx.state.core.mocked_calls, callee, cdata, value, rdata, reverts);
     Ok(Default::default())
 }
 
 fn mock_calls(
-    mocks: &mut MockedCalls,
+    mocks: &mut Arc<MockedCalls>,
     callee: &Address,
     cdata: &Bytes,
     value: Option<&U256>,
     rdata_vec: &[Bytes],
     reverts: bool,
 ) {
-    mocks.entry(*callee).or_default().insert(
+    Arc::make_mut(mocks).entry(*callee).or_default().insert(
         MockCallDataContext { calldata: cdata.clone(), value: value.copied() },
         rdata_vec.iter().map(|rdata| MockCallReturnData { reverts, data: rdata.clone() }).collect(),
     );
@@ -227,11 +213,11 @@ pub(crate) fn find_mock_returns<'a, T>(
 
 /// Consumes the front return data of `callee`'s `mock`, keeping the last one for every later call.
 pub(crate) fn advance_mock_returns(
-    mocks: &mut MockedCalls,
+    mocks: &mut Arc<MockedCalls>,
     callee: Address,
     mock: &MockCallDataContext,
 ) {
-    if let Some(queue) = mocks.get_mut(&callee).and_then(|mocks| mocks.get_mut(mock))
+    if let Some(queue) = Arc::make_mut(mocks).get_mut(&callee).and_then(|mocks| mocks.get_mut(mock))
         && queue.len() > 1
     {
         queue.pop_front();
@@ -316,7 +302,7 @@ mod tests {
         let callee = Address::with_last_byte(1);
         let mock = MockCallDataContext { calldata: Bytes::from_static(b"call"), value: None };
         let returns = [1, 2, 3].map(|byte| Bytes::copy_from_slice(&[byte]));
-        let mut mocks = MockedCalls::default();
+        let mut mocks = Arc::<MockedCalls>::default();
         mock_calls(&mut mocks, &callee, &mock.calldata, None, &returns, false);
         for remaining in [&returns[1..], &returns[2..], &returns[2..]] {
             advance_mock_returns(&mut mocks, callee, &mock);

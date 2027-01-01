@@ -5,6 +5,17 @@ use foundry_common::ErrorExt;
 use std::collections::BTreeSet;
 
 impl SymbolicExecutor {
+    pub(super) fn targets_cheatcode(&mut self, state: &PathState) -> bool {
+        self.equivalence.is_none()
+            && state.stack.peek(1).is_ok_and(|word| {
+                let target = word.clone().address_operand(&mut self.cx);
+                state
+                    .constrained_word(&mut self.cx, &target)
+                    .map(word_to_address)
+                    .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS)
+            })
+    }
+
     pub(super) fn call(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -433,16 +444,13 @@ impl SymbolicExecutor {
         callee: Address,
         value: Option<U256>,
         calldata: &SymCalldata,
-    ) -> Result<Option<CallMockOutcome>, SymbolicError> {
+    ) -> Result<Option<(SymReturnData, bool)>, SymbolicError> {
         let Some((idx, constraints)) = self.select_call_mock(state, callee, value, calldata)?
         else {
             return Ok(None);
         };
         state.constraints = constraints;
-        if !state.call_mocks[idx].answers() {
-            return Ok(None);
-        }
-        Ok(Some(state.call_mocks[idx].next_outcome(&mut self.cx)))
+        Ok(state.call_mocks[idx].next_outcome())
     }
 
     /// Selects the most specific `vm.mockCall` matching this call, the latest of equally specific
@@ -1784,10 +1792,9 @@ impl SymbolicExecutor {
         }
         if !state.call_mocks.is_empty() {
             let concrete_value = self.transfer_value(state, kind, &value);
-            if let Some(mock) =
+            if let Some((return_data, reverts)) =
                 self.take_call_mock(state, code_address, concrete_value, &calldata)?
             {
-                let (return_data, reverts) = mock.into_parts();
                 // Unlike the EVM, Forge emits no log for the ether it moves in a mocked call.
                 if !reverts && matches!(kind, CallKind::Call | CallKind::CallCode) {
                     let value = state.moved_value(&mut self.cx, call_caller, transfer_to, value);
@@ -3268,7 +3275,7 @@ impl SymbolicExecutor {
             // A call that exceeds an exact count fails when it ends.
             self.observe_expected_call(&mut state, code_address, value, &gas, &calldata)?;
             if let Some(mock) = self.take_call_mock(&mut state, code_address, value, &calldata)? {
-                (state.return_data, state.mock_reverts) = mock.into_parts();
+                (state.return_data, state.mock_reverts) = mock;
                 state.mocked_code = Some(SymCode::empty(&mut self.cx));
             } else if executor.precompiles.contains(code_address) {
                 // Only this path ends, as other targets may still have a counterexample.

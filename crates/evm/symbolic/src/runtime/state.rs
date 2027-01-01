@@ -4135,25 +4135,11 @@ impl CallMock {
         call_match_condition(cx, world, &self.callee, callee, &self.data, calldata)
     }
 
-    pub(crate) fn next_outcome(&mut self, cx: &mut SymCx) -> CallMockOutcome {
-        let idx = self.calls.min(self.returns.len().saturating_sub(1));
+    /// Repeats the last response once the queue is exhausted. An empty queue has no response.
+    pub(crate) fn next_outcome(&mut self) -> Option<(SymReturnData, bool)> {
+        let data = self.returns.get(self.calls).or_else(|| self.returns.last())?;
         self.calls = self.calls.saturating_add(1);
-        CallMockOutcome {
-            return_data: self.returns.get(idx).cloned().unwrap_or_else(|| SymReturnData::empty(cx)),
-            reverts: self.reverts,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CallMockOutcome {
-    return_data: SymReturnData,
-    reverts: bool,
-}
-
-impl CallMockOutcome {
-    pub(crate) fn into_parts(self) -> (SymReturnData, bool) {
-        (self.return_data, self.reverts)
+        Some((data.clone(), self.reverts))
     }
 }
 

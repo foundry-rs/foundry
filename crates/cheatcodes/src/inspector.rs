@@ -1732,8 +1732,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
 
             if let Some(mock) = advance {
-                let mocks = Arc::make_mut(&mut self.core.mocked_calls);
-                mock::advance_mock_returns(mocks, call.call_target, &mock);
+                mock::advance_mock_returns(&mut self.core.mocked_calls, call.call_target, &mock);
             }
 
             let stop = if return_data.reverts { InstrStop::Revert } else { InstrStop::Return };

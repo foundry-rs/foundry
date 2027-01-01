@@ -12,10 +12,7 @@ pub(crate) fn hard_arith_fallback_first_vars(
         return None;
     }
 
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_eval_vars(&mut vars);
-    }
+    let vars = collect_constraint_eval_vars(constraints);
     hard_arith_search_vars(cx, &vars, constraints).map(|vars| vars.len())
 }
 
@@ -27,10 +24,7 @@ pub(crate) fn hard_arith_fallback_model(
         return None;
     }
 
-    let mut vars = SymbolicVars::default();
-    for constraint in constraints {
-        constraint.collect_eval_vars(&mut vars);
-    }
+    let vars = collect_constraint_eval_vars(constraints);
     let constants = sorted_constants(constraints);
     let selected = hard_arith_search_vars(cx, &vars, constraints)?;
     let constraint_costs = constraint_search_costs(constraints);
