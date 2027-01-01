@@ -5319,3 +5319,54 @@ fn yul_blocks_are_measured_with_their_comments() {
         assert_formatted_with(config, expected, expected);
     }
 }
+
+#[test]
+fn values_below_a_comment_are_indented() {
+    let source = r#"contract C {
+    Foo internal someVariable = /* c */ firstObject.secondMember.thirdMember.fourthMember;
+    mapping(address => uint256) internal balances = /* c */ firstObject.secondMember.third;
+
+    function f() external {
+        someValue.innerValue = /* c */ firstObject.secondMember.thirdMember.fourthMember;
+        Foo memory someVariable = /* c */ (firstItem, secondItem, thirdItem, fourthItem, fifth);
+        mapping(address => uint256) storage balances = /* c */ firstCondition ? second : third;
+        function(uint256) external returns (bool) callback = /* c */ firstObject.secondMember;
+        someValue.innerValue = /* c */ firstObject.someFunction(firstArgument, secondArgument);
+        uint256 someVariable = /* c */ firstOperand + secondOperand * thirdOperand - fourth;
+        someValue.innerValue = /* c */ "some string that does not fit beside the comment";
+        someValue.innerValue = /* c */ -firstObject.secondMember.thirdMember.fourthMember;
+        someValue = /* c */ shortValue;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    Foo internal someVariable = /* c */
+        firstObject.secondMember.thirdMember.fourthMember;
+    mapping(address => uint256) internal balances = /* c */
+        firstObject.secondMember.third;
+
+    function f() external {
+        someValue.innerValue = /* c */
+            firstObject.secondMember.thirdMember.fourthMember;
+        Foo memory someVariable = /* c */
+            (firstItem, secondItem, thirdItem, fourthItem, fifth);
+        mapping(address => uint256) storage balances = /* c */
+            firstCondition ? second : third;
+        function(uint256) external returns (bool) callback = /* c */
+            firstObject.secondMember;
+        someValue.innerValue = /* c */
+            firstObject.someFunction(firstArgument, secondArgument);
+        uint256 someVariable = /* c */
+            firstOperand + secondOperand * thirdOperand - fourth;
+        someValue.innerValue = /* c */
+            "some string that does not fit beside the comment";
+        someValue.innerValue = /* c */
+            -firstObject.secondMember.thirdMember.fourthMember;
+        someValue = /* c */ shortValue;
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 75, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}

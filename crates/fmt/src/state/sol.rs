@@ -1113,6 +1113,7 @@ impl<'ast> State<'_, 'ast> {
         }
 
         // Handle comments before the RHS expression
+        let cmnts_size = self.estimate_comments_size(Span::new(self.file.start_pos, rhs.span.lo()));
         if let Some(cmnt) = self.peek_comment_before(rhs.span.lo())
             && self.inline_config.is_disabled(cmnt.span)
         {
@@ -1155,6 +1156,9 @@ impl<'ast> State<'_, 'ast> {
                     this.print_expr(rhs);
                 };
                 let print_with_break = |this: &mut Self, force_break: bool| {
+                    if cmnts_size > 0 {
+                        return this.print_rhs_below_comment(rhs);
+                    }
                     if !this.is_bol_or_only_ind() {
                         if force_break {
                             this.print_sep(Separator::Hardbreak);
@@ -1208,14 +1212,6 @@ impl<'ast> State<'_, 'ast> {
                     false
                 };
 
-                if (lhs_size + 1 >= space_left && !is_call_chain(&rhs.kind, false))
-                    || callee_doesnt_fit
-                {
-                    self.s.ibox(self.ind);
-                } else {
-                    self.s.ibox(0);
-                };
-
                 let breaks_inside = match &rhs.kind {
                     // A comment that ends its line breaks the chain it is in.
                     ast::ExprKind::Member(..) => {
@@ -1224,12 +1220,35 @@ impl<'ast> State<'_, 'ast> {
                     ast::ExprKind::Tuple(items) => self.has_comment_breaking_tuple(items, rhs.span),
                     kind => has_complex_successor(kind, true),
                 };
+                let needs_offset = !callee_doesnt_fit
+                    && rhs_size + lhs_size + 1 >= space_left
+                    && fits_alone_no_cmnts;
+
+                // The comment before the RHS ends its line if the RHS does not fit beside it.
+                let breaks_after_cmnt = cmnts_size > 0
+                    && if breaks_inside {
+                        callee_doesnt_fit || needs_offset
+                    } else {
+                        // ' ' + rhs + ';'
+                        lhs_size + cmnts_size + rhs_size + 2 > space_left
+                    };
+                if breaks_after_cmnt {
+                    self.print_rhs_below_comment(rhs);
+                    self.var_init = cache;
+                    return;
+                }
+
+                if (lhs_size + 1 >= space_left && !is_call_chain(&rhs.kind, false))
+                    || callee_doesnt_fit
+                {
+                    self.s.ibox(self.ind);
+                } else {
+                    self.s.ibox(0);
+                };
+
                 if breaks_inside {
                     // delegate breakpoints to `self.commasep(..)` for complex successors
                     if !self.is_bol_or_only_ind() {
-                        let needs_offset = !callee_doesnt_fit
-                            && rhs_size + lhs_size + 1 >= space_left
-                            && fits_alone_no_cmnts;
                         let separator = if callee_doesnt_fit || needs_offset {
                             Separator::Space
                         } else {
@@ -1257,6 +1276,15 @@ impl<'ast> State<'_, 'ast> {
         }
 
         self.var_init = cache;
+    }
+
+    /// Prints the RHS of an assignment on the line below a comment, as if the comment ended its
+    /// line in the source.
+    fn print_rhs_below_comment(&mut self, rhs: &'ast ast::Expr<'ast>) {
+        self.s.ibox(self.ind);
+        self.hardbreak_if_not_bol();
+        self.print_expr(rhs);
+        self.end();
     }
 
     /// Whether a comment beside the items of a tuple breaks its parentheses, as every comment does
