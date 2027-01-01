@@ -567,7 +567,7 @@ mod tests {
         let mut db = InMemoryDB::default();
         // Stores, overlapping MCOPY, the three copy instructions, and expansion by MLOAD.
         // The child returns 32 bytes into a 64-byte output range; the rest must stay unchanged.
-        let parent = hex::decode(concat!(
+        let parent = concat!(
             "61abcd5f52",                 // MSTORE(0, 0xabcd).
             "6089600753",                 // MSTORE8(7, 0x89).
             "601f5f60085e",               // MCOPY(8, 0, 31).
@@ -583,17 +583,9 @@ mod tests {
             "60206104605f5f60205af450",   // DELEGATECALL.
             "60206104805f5f5f60205af250", // CALLCODE.
             "00"
-        ))
-        .unwrap();
-        db.insert_account_info(
-            &target,
-            AccountInfo::default().with_code(Bytecode::new_legacy(parent.into())),
         );
-        db.insert_account_info(
-            &child,
-            AccountInfo::default()
-                .with_code(Bytecode::new_legacy(hex::decode("61cafe5f5260205ff3").unwrap().into())),
-        );
+        db.insert_account_info(&target, account(parent));
+        db.insert_account_info(&child, account("61cafe5f5260205ff3"));
         assert_reconstructs(db, target, SpecFor::<EthEvmNetwork>::default());
     }
 
@@ -606,11 +598,7 @@ mod tests {
         let swapn = (1..=18).map(|i| format!("60{i:02x}")).collect::<String>() + "e78000";
         for code in [exchange, swapn] {
             let mut db = InMemoryDB::default();
-            db.insert_account_info(
-                &target,
-                AccountInfo::default()
-                    .with_code(Bytecode::new_legacy(hex::decode(&code).unwrap().into())),
-            );
+            db.insert_account_info(&target, account(&code));
             assert_reconstructs(db, target, SpecId::AMSTERDAM);
         }
     }
@@ -622,18 +610,9 @@ mod tests {
         let mut db = InMemoryDB::default();
         // `PUSH1 0xaa; PUSH1 0xbb; SWAP1; DUP1`, a call to the child, and `STOP`, which must
         // show the words below the call's arguments and its result, not the child's stack.
-        db.insert_account_info(
-            &target,
-            AccountInfo::default().with_code(Bytecode::new_legacy(
-                hex::decode("60aa60bb90805f5f5f5f5f60205af100").unwrap().into(),
-            )),
-        );
+        db.insert_account_info(&target, account("60aa60bb90805f5f5f5f5f60205af100"));
         // `PUSH1 1; PUSH1 2; STOP`.
-        db.insert_account_info(
-            &child,
-            AccountInfo::default()
-                .with_code(Bytecode::new_legacy(hex::decode("6001600200").unwrap().into())),
-        );
+        db.insert_account_info(&child, account("6001600200"));
         assert_reconstructs(db, target, SpecFor::<EthEvmNetwork>::default());
     }
 
@@ -667,6 +646,11 @@ mod tests {
             );
             assert_eq!(step.stack().to_vec(), steps[index].1, "stack at {index}");
         }
+    }
+
+    /// An account whose code is the hex string `code`.
+    fn account(code: &str) -> AccountInfo {
+        AccountInfo::default().with_code(Bytecode::new_legacy(hex::decode(code).unwrap().into()))
     }
 
     #[test]
