@@ -543,7 +543,8 @@ struct RedactedHttpError {
 /// connection that failed, stopped, or timed out.
 ///
 /// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
-/// client rejects, such as a disallowed redirect, are not transient.
+/// client rejects, such as a disallowed redirect, are not transient. Neither is a server error in
+/// answer to a paid request, which would pay again.
 pub fn is_transient_transport_error(error: &TransportError) -> bool {
     let Some(kind) = error.as_transport_err() else { return false };
     // A WebSocket or IPC service that stopped reconnects on the next request, and a WebSocket or

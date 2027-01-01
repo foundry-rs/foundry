@@ -72,8 +72,8 @@ const MAX_MPP_SESSION_DEPOSIT: u128 = 1_000_000;
 static LOGIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 tokio::task_local! {
-    /// Whether the current request paid. Concurrent requests share one provider, and mpp pays in
-    /// the future of the request.
+    /// Whether the current request sent a payment that the server did not refuse. Concurrent
+    /// requests share one provider, and mpp pays in the future of the request.
     static PAID: Cell<bool>;
 }
 
@@ -576,6 +576,9 @@ impl PaymentProvider for LazyAccountsProvider {
         challenge: &PaymentChallenge,
         credential: &PaymentCredential,
     ) -> Result<(), MppError> {
+        // The server refused the payment or never got it, and mpp can send the request again
+        // without one.
+        let _ = PAID.try_with(|paid| paid.set(false));
         self.take_paid_provider(challenge)?.rollback_payment(challenge, credential).await
     }
 
@@ -998,7 +1001,9 @@ fn redacted_url(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        provider::{RoundRobinService, retry::RetryLayer},
+        provider::{
+            RoundRobinService, retry::RetryLayer, runtime_transport::is_transient_transport_error,
+        },
         tempo::{EnsureAccessKeyConfig, PATH_USD_ADDRESS, auth::requested_key_authorization},
     };
     use alloy_primitives::{B256, address};
@@ -2002,6 +2007,7 @@ mod tests {
         let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
         let charge = paid("charge", "1000", ALPHA_USD);
         let mut outcomes = Vec::new();
+        let mut refused = Vec::new();
         // The server rejects a payment with a 429, so the request can be paid again.
         for status in [
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2051,7 +2057,18 @@ mod tests {
                 credentials.load(Ordering::Relaxed),
                 http_error_status(&error),
                 error.to_string(),
+                is_transient_transport_error(&error),
             ));
+            // A payment that is rolled back leaves the request unpaid.
+            refused.push(
+                PAID.scope(Cell::new(false), async {
+                    let credential = provider.pay(&charge).await.unwrap();
+                    let paid = PAID.with(Cell::get);
+                    provider.rollback_payment(&charge, &credential).await.unwrap();
+                    (paid, PAID.with(Cell::get))
+                })
+                .await,
+            );
         }
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
@@ -2063,11 +2080,14 @@ mod tests {
                 Some(503),
                 "payment outcome unknown: the paid request returned HTTP error 503 with body: \
                  overloaded"
-                    .to_owned()
+                    .to_owned(),
+                // Anvil does not defer a forked transaction to run it again.
+                false
             )
         );
         assert_eq!((outcomes[1].0, outcomes[1].1), (1, Some(502)), "{outcomes:?}");
         assert_eq!(outcomes[2].0, 3, "{outcomes:?}");
+        assert_eq!(refused, [(true, false); 3]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
