@@ -744,12 +744,16 @@ impl<'ast> State<'_, 'ast> {
                 }
                 match self
                     .peek_comment()
-                    .and_then(|cmnt| (cmnt.span.hi() < block_lo).then_some((cmnt.span, cmnt.style)))
+                    .and_then(|c| (c.span.hi() <= block_lo).then_some((c.span, c.style)))
                 {
                     Some((span, style)) => {
+                        // The comment may also end on a later line, which is not disabled.
+                        let starts_disabled = |c: Span| {
+                            self.inline_config.is_disabled(c.with_hi(c.lo() + BytePos(1)))
+                        };
                         if enabled {
                             // Inline config is not disabled and span not handled
-                            if !self.inline_config.is_disabled(span) || style.is_isolated() {
+                            if !starts_disabled(span) || style.is_isolated() {
                                 self.cursor.advance_to(span.lo(), true);
                                 self.break_offset(SIZE_INFINITY as usize, offset);
                             }
@@ -764,7 +768,7 @@ impl<'ast> State<'_, 'ast> {
                         } else if style.is_isolated()
                             || (style.is_mixed()
                                 && (!self.has_comment_before_with(block_lo, |c| {
-                                    self.inline_config.is_disabled(c.span)
+                                    starts_disabled(c.span)
                                 }) || (self.cursor.enabled
                                     && !self.same_source_line(span.lo(), self.cursor.pos))))
                         {

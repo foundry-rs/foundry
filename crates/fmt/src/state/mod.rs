@@ -626,7 +626,7 @@ impl<'sess> State<'sess, '_> {
     }
 
     /// Returns whether a disabled line starts or ends inside the span, other than at an item of a
-    /// list: before its first token or after its last one or its comma.
+    /// list: before its first token or after its last one or its comma, and not inside a comment.
     ///
     /// Outside of that list, the disabled line must not have an operator or an index either, as it
     /// can break there.
@@ -635,14 +635,21 @@ impl<'sess> State<'sess, '_> {
             return false;
         }
         let Some(snip) = self.snippet(span) else { return false };
-        let tokens = Cursor::new(snip)
+        let (trivia, tokens) = Cursor::new(snip)
             .with_position()
-            .filter(|(_, token)| !token.kind.is_trivial())
             .map(|(pos, token)| {
                 let lo = span.lo() + BytePos(pos as u32);
                 (token.kind, Span::new(lo, lo + BytePos(token.len)))
             })
-            .collect::<Vec<_>>();
+            .partition::<Vec<_>, _>(|(kind, _)| kind.is_trivial());
+        // A comment of several lines can't be split either.
+        if trivia.iter().any(|&(kind, token_span)| {
+            matches!(kind, RawTokenKind::BlockComment { .. })
+                && self.inline_config.is_partially_disabled(token_span)
+                && !self.inline_config.is_disabled(token_span)
+        }) {
+            return true;
+        }
         // Whether each open delimiter is the one of an index or a type, which is not a list.
         let mut indexes = Vec::new();
         // Whether the disabled line has an operator outside of the delimiters, and in the current
@@ -754,6 +761,17 @@ impl<'sess> State<'sess, '_> {
             && self.print_disabled_gap(lo, pos)
     }
 
+    /// Copies the disabled source between what is printed and the token at `pos`: the spaces on its
+    /// line, or all from the cursor if that line is not started yet.
+    fn print_disabled_source_before(&mut self, pos: BytePos) -> bool {
+        // A disabled cursor is at source that is still to be copied, such as a blank line.
+        self.cursor.pos < pos
+            && (self.is_bol_after_verbatim_break()
+                || !self.cursor.enabled && self.is_bol_or_only_ind())
+            && self.print_span_if_disabled(self.cursor.span(pos))
+            || self.print_disabled_spaces(pos)
+    }
+
     /// Returns `true` if there is no space between the source at `pos` and the code before it on
     /// the same disabled line.
     fn is_glued_on_disabled_line(&self, pos: BytePos) -> bool {
@@ -833,13 +851,7 @@ impl<'sess> State<'sess, '_> {
         if self.copied.is_some_and(|copied| copied.contains(token)) {
             return;
         }
-        // A disabled cursor is at source that is still to be copied, such as a blank line.
-        if self.cursor.pos < pos
-            && (self.is_bol_after_verbatim_break()
-                || !self.cursor.enabled && self.is_bol_or_only_ind())
-            && self.print_span_if_disabled(self.cursor.span(pos))
-            || self.print_disabled_spaces(pos)
-        {
+        if self.print_disabled_source_before(pos) {
             w = w.trim_start();
         }
         let hi = self.skip_trailing_spaces(token.hi());
@@ -1590,6 +1602,13 @@ impl<'sess> State<'sess, '_> {
     }
 
     fn print_comment(&mut self, mut cmnt: Comment, mut config: CommentConfig) {
+        // A directive that disables only some lines of the comment must not move them, so the
+        // comment is copied as a whole.
+        let is_cut = self.inline_config.is_partially_disabled(cmnt.span);
+        let keeps_gap = is_cut
+            && (!self.cursor.enabled && self.cursor.pos == cmnt.pos()
+                || self.is_glued_on_disabled_line(cmnt.pos())
+                || self.print_disabled_source_before(cmnt.pos()));
         self.cursor.advance_to(cmnt.span.hi(), true);
 
         let preserve = self.preserve_doc_comment(&cmnt);
@@ -1619,7 +1638,7 @@ impl<'sess> State<'sess, '_> {
                     || self.last_token_is_break() && !(never_break && config.mixed_prev_space);
                 // The code before the comment may have left a space for what follows it, which a
                 // line break would leave behind. So keep a single line on the line of the code.
-                let mut after_nbsp = self.is_after_nbsp();
+                let mut after_nbsp = !keeps_gap && self.is_after_nbsp();
                 if after_nbsp && cmnt.lines.len() > 1 && !config.mixed_no_break_prev {
                     self.s.trim_trailing_space();
                     config = config.mixed_prev_space();
@@ -1630,7 +1649,7 @@ impl<'sess> State<'sess, '_> {
                     // would be trailing and move on the next run.
                     self.s.trim_trailing_space();
                     config.hardbreak(&mut self.s);
-                } else if !self.is_bol_or_only_ind() && !after_nbsp {
+                } else if !self.is_bol_or_only_ind() && !after_nbsp && !keeps_gap {
                     match (
                         never_break || config.mixed_no_break_prev || glue,
                         config.mixed_prev_space,
@@ -1641,7 +1660,13 @@ impl<'sess> State<'sess, '_> {
                         (true, false) => (),
                     };
                 }
-                if wrap_comments {
+                if is_cut {
+                    self.print_span(cmnt.span);
+                    if !self.cursor.enabled {
+                        // The code behind the comment is copied with the space before it.
+                        return;
+                    }
+                } else if wrap_comments {
                     // Merge and wrap comments
                     let offset = if starts_line {
                         self.ibox(config.offset);
@@ -1705,7 +1730,7 @@ impl<'sess> State<'sess, '_> {
             }
             CommentStyle::Isolated => {
                 let Some(mut prefix) = cmnt.prefix() else { return };
-                if !config.iso_no_break {
+                if !config.iso_no_break && !keeps_gap {
                     // The code before the comment may have left a space for what follows it.
                     if !self.is_bol_or_only_ind() {
                         self.s.trim_trailing_space();
@@ -1713,7 +1738,12 @@ impl<'sess> State<'sess, '_> {
                     config.hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);
                 }
 
-                if wrap_comments {
+                if is_cut {
+                    self.print_span(cmnt.span);
+                    if !config.iso_no_break {
+                        self.print_sep(Separator::Hardbreak);
+                    }
+                } else if wrap_comments {
                     // Merge and wrap comments
                     let merged_lines = self.merge_comment_lines(&cmnt.lines, prefix);
                     for (pos, line) in merged_lines.into_iter().delimited() {
@@ -1795,11 +1825,13 @@ impl<'sess> State<'sess, '_> {
                 }
                 let after_space = self.is_after_space();
                 self.neverbreak();
-                if !self.is_bol_or_only_ind() && !after_space {
+                if !self.is_bol_or_only_ind() && !after_space && !keeps_gap {
                     self.nbsp();
                 }
 
-                if !wrap_comments && cmnt.lines.len() == 1 {
+                if is_cut {
+                    self.print_span(cmnt.span);
+                } else if !wrap_comments && cmnt.lines.len() == 1 {
                     self.word(cmnt.lines.pop().unwrap());
                 } else if wrap_comments {
                     config.offset = self.dedent_wrapped_comment(&mut cmnt);

@@ -4482,3 +4482,122 @@ fn disabled_code_may_end_the_file() {
         assert_formatted(source, expected);
     }
 }
+
+#[test]
+fn partly_disabled_comments_are_copied() {
+    // The last line of the comment is disabled.
+    let source = r"contract C {
+    /*
+ a
+ */uint256   a; // forgefmt: disable-line
+
+    /*
+ b
+ */function f()   public { // forgefmt: disable-line
+        /*
+ c
+ */   g(  ); // forgefmt: disable-line
+        /*
+ d
+ */if (a  ) { // forgefmt: disable-line
+            g(  );
+        }
+    }
+}
+";
+    let expected = r"contract C {
+    /*
+ a
+ */uint256   a; // forgefmt: disable-line
+
+    /*
+ b
+ */function f()   public { // forgefmt: disable-line
+        /*
+ c
+ */   g(  ); // forgefmt: disable-line
+        /*
+ d
+ */if (a  ) { // forgefmt: disable-line
+            g();
+        }
+    }
+}
+";
+    assert_formatted(source, expected);
+
+    // The first one is.
+    let source = r"contract C {
+    // forgefmt: disable-next-line
+    uint256   a;   /* a
+ a */
+    // forgefmt: disable-next-line
+  /*  b
+ b */
+    uint256   b;
+    // forgefmt: disable-next-line
+  /*  c
+ c */ uint256   c;
+
+    function f() public {
+        // forgefmt: disable-next-line
+  /*  d
+ d */ g(  );
+        // forgefmt: disable-next-line
+        g(  );/* e
+ e */
+        // forgefmt: disable-next-line
+        if (a  ) { /* f
+ f */ g(  ); }
+        // forgefmt: disable-next-line
+        g(a,   /* g
+ g */ b  );
+    }
+}
+";
+    let expected = r"contract C {
+    // forgefmt: disable-next-line
+    uint256   a;   /* a
+ a */
+    // forgefmt: disable-next-line
+  /*  b
+ b */
+    uint256 b;
+    // forgefmt: disable-next-line
+  /*  c
+ c */
+
+    uint256 c;
+
+    function f() public {
+        // forgefmt: disable-next-line
+  /*  d
+ d */
+        g();
+        // forgefmt: disable-next-line
+        g(  );/* e
+ e */
+        // forgefmt: disable-next-line
+        if (a  ) { /* f
+ f */
+            g();
+        }
+        // forgefmt: disable-next-line
+        g(a,   /* g
+ g */ b  );
+    }
+}
+";
+    assert_formatted(source, expected);
+
+    // Both are.
+    let source = r"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        if (a  ) {/* a
+ a */g(  ); } // forgefmt: disable-line
+    }
+}
+";
+    assert_formatted(source, source);
+}
