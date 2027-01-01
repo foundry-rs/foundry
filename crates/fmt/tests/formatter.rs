@@ -5552,3 +5552,36 @@ fn code_is_measured_without_the_comments_behind_it() {
     assert_formatted_with(config.clone(), source, expected);
     assert_formatted_with(config, expected, expected);
 }
+
+#[test]
+fn comments_in_paths_stay_before_the_dot() {
+    let source = r#"contract C is A. /* c */ B {
+    using A. /* c */ B for D;
+    A. /* c */ B internal b;
+
+    function f() external A /* c */ .m {
+        emit A. // c
+            E();
+        revert SomeContract. /* c */ SomeError({first: someValue, second: otherValue});
+        assembly { a. /* c */ slot := b /* d */ .offset }
+    }
+}
+"#;
+    let expected = r#"contract C is A /* c */.B {
+    using A /* c */.B for D;
+    A /* c */.B internal b;
+
+    function f() external A /* c */.m {
+        emit A // c
+            .E();
+        revert SomeContract /* c */.SomeError({
+            first: someValue, second: otherValue
+        });
+        assembly { a /* c */.slot := b /* d */.offset }
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 60, ..Default::default() };
+    assert_formatted_with(config.clone(), source, expected);
+    assert_formatted_with(config, expected, expected);
+}

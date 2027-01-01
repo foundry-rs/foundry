@@ -1,6 +1,5 @@
 use super::{CommentConfig, Separator, State};
 use crate::pp::{Printer, SIZE_INFINITY, Token};
-use foundry_common::iter::IterDelimited;
 use foundry_config::fmt as config;
 use itertools::{Either, Itertools};
 use solar::parse::{
@@ -731,14 +730,19 @@ impl<'ast> State<'_, 'ast> {
         } else {
             self.s.ibox(self.ind);
         }
-        for (pos, ident) in path.segments().iter().delimited() {
-            self.print_ident(ident);
-            if !pos.is_last {
+        for (i, ident) in path.segments().iter().enumerate() {
+            if i > 0 {
+                // Comments on either side of the dot go before it.
+                self.print_comments(
+                    ident.span.lo(),
+                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
+                );
                 if !self.emit_or_revert {
                     self.zerobreak();
                 }
                 self.word(".");
             }
+            self.print_ident(ident);
         }
         self.end();
     }
