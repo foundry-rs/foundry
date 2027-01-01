@@ -2197,7 +2197,7 @@ impl<'ast> State<'_, 'ast> {
             let callee_fits_line = self.space_left() > callee_size + 1;
             let total_fits_line = self.space_left() > expr_size + member_or_args.size() + 2;
             let no_cmnt_or_mixed =
-                self.peek_comment_before(child_expr.span.hi()).is_none_or(|c| c.style.is_mixed());
+                self.peek_comment_before(child_expr.span.hi()).is_none_or(|c| !self.breaks_line(c));
 
             // If call with options, add an extra box to prioritize breaking the call args.
             if self.call_with_opts_and_args {

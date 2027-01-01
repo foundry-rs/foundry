@@ -5025,3 +5025,47 @@ fn comment_pairs_behind_a_brace_are_indented() {
     assert_formatted(source, expected);
     assert_formatted(expected, expected);
 }
+
+#[test]
+fn multiline_comments_do_not_break_the_code_before_them() {
+    let source = r#"contract C {
+    function f() external {
+        a.b().c(d) /* one
+            two */ .e();
+        a = b.c[d]
+        /** doc */ .e(f);
+        try a
+        /** doc */ .b() { c(); } catch { d(); }
+        return new /* one
+            two */ A(b);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        a.b()
+            .c(d) /* one
+                  two */
+            .e();
+        a = b.c[d] /**
+                    * doc
+                    */
+            .e(f);
+        try a /**
+               * doc
+               */
+            .b() {
+            c();
+        } catch {
+            d();
+        }
+        return new
+            /* one
+            two */
+            A(b);
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+}

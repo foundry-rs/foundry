@@ -1679,11 +1679,13 @@ impl<'sess> State<'sess, '_> {
                     // would be trailing and move on the next run.
                     self.s.trim_trailing_space();
                     config.hardbreak(&mut self.s);
-                } else if !self.is_bol_or_only_ind() && !after_nbsp && !keeps_gap {
-                    match (
-                        never_break || config.mixed_no_break_prev || glue,
-                        config.mixed_prev_space,
-                    ) {
+                } else if !self.is_bol_or_only_ind() && !keeps_gap {
+                    let no_break = never_break || config.mixed_no_break_prev || glue;
+                    if (no_break || after_nbsp) && !starts_line && cmnt.lines.len() > 1 {
+                        self.neverbreak(); // the line breaks inside the comment, not before it
+                    }
+                    match (no_break, config.mixed_prev_space) {
+                        _ if after_nbsp => (),
                         (false, true) => config.space(&mut self.s),
                         (false, false) => config.zerobreak(&mut self.s),
                         (true, true) => self.nbsp(),
@@ -1958,7 +1960,11 @@ impl<'sess> State<'sess, '_> {
 
     /// Returns whether the line breaks at the comment, as it ends its line or has several lines.
     fn breaks_line(&self, cmnt: &Comment) -> bool {
-        cmnt.style.ends_line() || !self.same_source_line(cmnt.span.lo(), cmnt.span.hi())
+        // `docs_style = "line"` keeps a doc comment beside code on its line.
+        let has_several_lines = cmnt.lines.len() > 1
+            && (self.config.docs_style != DocCommentStyle::Line
+                || !self.same_source_line(cmnt.span.lo(), cmnt.span.hi()));
+        cmnt.style.ends_line() || has_several_lines
     }
 
     fn peek_comment_between<'b>(&'b self, pos_lo: BytePos, pos_hi: BytePos) -> Option<&'b Comment>
@@ -2024,9 +2030,6 @@ impl<'sess> State<'sess, '_> {
     ) -> bool {
         let mut printed = 0;
         if let Some((_, n)) = self.find_trailing_comment(span_pos, next_pos) {
-            if self.peek_comment().is_some_and(|cmnt| self.breaks_line(cmnt)) {
-                self.neverbreak(); // the line breaks inside the comment, not before it
-            }
             let config =
                 config.unwrap_or(CommentConfig::skip_ws().mixed_no_break().mixed_prev_space());
             while printed <= n {

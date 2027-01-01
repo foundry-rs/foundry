@@ -388,13 +388,6 @@ impl<'ast> State<'_, 'ast> {
                 self.s.offset(self.ind);
             }
 
-            // The line breaks of a comment must not break the code before it.
-            if cmnt_style.is_mixed()
-                && self.has_comment_before_with(span.lo(), |cmnt| cmnt.lines.len() > 1)
-            {
-                self.neverbreak();
-            }
-
             let cmnt_config = if format.with_delimiters {
                 CommentConfig::skip_ws().mixed_no_break().mixed_prev_space()
             } else {
@@ -631,13 +624,6 @@ impl<'ast> State<'_, 'ast> {
                 && !self.is_bol_or_only_ind()
             {
                 self.print_disabled_gap(get_span(value).hi(), cmnt_span.lo().min(next_span.lo()));
-            }
-
-            // The line breaks of a comment must not break the value before it.
-            if cmnt_before_next.is_some_and(|(_, cmnt_style)| cmnt_style.is_mixed())
-                && self.has_comment_before_with(next_pos, |cmnt| cmnt.lines.len() > 1)
-            {
-                self.neverbreak();
             }
 
             // Print trailing comments. A label is printed with its item.
