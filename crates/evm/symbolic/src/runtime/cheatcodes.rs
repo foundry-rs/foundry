@@ -588,8 +588,9 @@ pub(crate) fn read_abi_address_word_or_symbolic_slot_arg(
     Ok((address, word))
 }
 
-/// Reads a concrete address argument as the account that is there, which may be a contract that the
-/// run created at a symbolic address. Records a split while the path leaves that open.
+/// Reads an address argument that the path fixes as the account that is there, which may be a
+/// contract that the run created at a symbolic address. Records a split while the path leaves that
+/// open.
 pub(crate) fn read_abi_account_arg(
     cx: &mut SymCx,
     state: &PathState,
@@ -852,9 +853,9 @@ pub(crate) const fn dyn_bool(value: &DynSolValue) -> Result<bool, SymbolicError>
     }
 }
 
-pub(crate) const fn dyn_address(value: &DynSolValue) -> Result<Address, SymbolicError> {
+pub(crate) fn dyn_address(value: &DynSolValue) -> Result<Address, SymbolicError> {
     match value {
-        DynSolValue::Address(value) => Ok(*value),
+        DynSolValue::Address(value) => ensure_no_representative(*value).map(|()| *value),
         _ => Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode")),
     }
 }

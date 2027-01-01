@@ -13592,6 +13592,55 @@ Suite result: FAILED. 11 passed; 16 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The run keeps the state of a symbolic address at an address of its own. A cheatcode that takes
+// that address means another account, so it must not read or change this state.
+#[forgetest_init]
+fn symbolic_cheatcodes_reject_addresses_of_symbolic_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReservedAddress.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicReservedAddress is Test {
+    // The address of the state of `user`.
+    address constant RESERVED = 0xfe8d3Ac56db7C0Fa6A7A9AD0290Cee096CB3CcB2;
+
+    function checkLoad(address user) public {
+        vm.assume(user.code.length == 0 && uint160(user) > type(uint16).max);
+        vm.store(user, 0, bytes32(uint256(1)));
+        assert(vm.load(RESERVED, 0) == bytes32(uint256(1)));
+    }
+
+    function checkDeal(address user) public {
+        vm.deal(user, 1);
+        vm.deal(RESERVED, 2);
+        assert(user.balance == 2);
+    }
+
+    function checkMakePersistent(address user) public {
+        vm.deal(user, 1);
+        address[] memory accounts = new address[](1);
+        accounts[0] = RESERVED;
+        vm.makePersistent(accounts);
+        assert(vm.isPersistent(user));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicReservedAddress"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 3 tests for test/SymbolicReservedAddress.t.sol:SymbolicReservedAddress
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts] checkDeal(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts] checkLoad(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: address reserved for symbolic accounts] checkMakePersistent(address) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
 // `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
 // fails with a reason that says so, while a `setUp` that fails without calling one keeps its
 // reason.

@@ -258,6 +258,20 @@ impl SymbolicExecutor {
         Ok(expr)
     }
 
+    /// Fails if the path fixes the address word `expr` to an address that holds the state of a
+    /// symbolic one, since the program means another account there.
+    pub(super) fn ensure_word_names_no_representative(
+        &mut self,
+        state: &PathState,
+        expr: SymExpr,
+    ) -> Result<(), SymbolicError> {
+        let expr = expr.address_operand(&mut self.cx);
+        match state.constrained_word(&mut self.cx, &expr) {
+            Some(value) => ensure_no_representative(word_to_address(value)),
+            None => Ok(()),
+        }
+    }
+
     /// Rejects symbolic integer bit widths outside the EVM word size.
     pub(super) fn validate_symbolic_integer_bits(
         bits: U256,

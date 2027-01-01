@@ -1085,6 +1085,12 @@ impl SymbolicExecutor {
             if in_size < 4 + 32 * params.len() {
                 return Ok(words);
             }
+            for (index, param) in params.iter().enumerate() {
+                if *param == DynSolType::Address {
+                    let account = read_abi_word_arg(&mut self.cx, memory, args_offset, index)?;
+                    self.ensure_word_names_no_representative(state, account)?;
+                }
+            }
             let used_parts = match selector {
                 getNonce_0Call::SELECTOR
                 | getNonce_1Call::SELECTOR
@@ -1224,6 +1230,7 @@ impl SymbolicExecutor {
             )
         {
             let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
+            self.ensure_word_names_no_representative(state, word.clone())?;
             let parts = [AccountPart::Code, AccountPart::Storage];
             self.record_late_state_split(executor, state, &word, &parts);
             words = self.known_pranked_words(executor, state, std::slice::from_ref(&word), words);
