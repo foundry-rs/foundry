@@ -282,7 +282,9 @@ impl<'ast> State<'_, 'ast> {
             return;
         }
 
-        // The brace is a part of the block, which has to fit behind the text before it.
+        // The brace is a part of the block, which has to fit behind the text before it. Breaking a
+        // block always gains space, so do not use what the printer grants beyond the margin.
+        let extra_space = self.line_space() - self.max_space_left(0);
         let space_left = self.s.space_left_behind(self.line_space());
         // Comments before the brace are printed after it.
         let comment_lo = self.peek_comment_before(block.span.lo()).map(|cmnt| cmnt.pos());
@@ -309,7 +311,7 @@ impl<'ast> State<'_, 'ast> {
                     let size = self.estimate_inline_yul_block_size(block, comment_lo)
                         - usize::from(skip_opening_brace);
                     match space_left {
-                        Some(space_left) => size <= space_left,
+                        Some(space_left) => size + extra_space <= space_left,
                         None => size + self.config.tab_width < self.space_left(),
                     }
                 };

@@ -5250,3 +5250,31 @@ fn function_type_on_several_lines_is_measured_on_one() {
     assert_formatted_with(config(), source, expected);
     assert_formatted_with(config(), expected, expected);
 }
+
+#[test]
+fn one_line_yul_blocks_respect_narrow_limits() {
+    let inline = r#"contract C {
+    function f() external {
+        assembly {
+            if eq(x, 1) { mstore(0, add(x, 1)) }
+        }
+    }
+}
+"#;
+    let broken = r#"contract C {
+    function f() external {
+        assembly {
+            if eq(x, 1) {
+                mstore(0, add(x, 1))
+            }
+        }
+    }
+}
+"#;
+    // The printer keeps a minimum of space behind the indentation, which blocks do not need.
+    for (line_length, expected) in [(47, broken), (48, inline)] {
+        let config = || FormatterConfig { line_length, ..Default::default() };
+        assert_formatted_with(config(), &inline.replace(", ", ","), expected);
+        assert_formatted_with(config(), expected, expected);
+    }
+}
