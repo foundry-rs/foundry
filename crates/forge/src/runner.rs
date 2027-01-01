@@ -3603,7 +3603,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         for (id, sender, target, input) in self.import_symbolic_fuzz_frontiers(func, fuzz_config) {
             let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
             let result = symbolic.run(SymbolicRunInput {
-                fuzz_fail_on_revert: fuzz_config.fail_on_revert.then_some(true),
+                fuzz_fail_on_revert: Some(fuzz_config.fail_on_revert),
                 ..self.symbolic_run_input(func, sender, true, vec![input], Some(target))
             });
 
@@ -4223,7 +4223,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
         let result = symbolic.run(SymbolicRunInput {
-            fuzz_fail_on_revert: fuzz_config.fail_on_revert.then_some(true),
+            fuzz_fail_on_revert: Some(fuzz_config.fail_on_revert),
             ..self.symbolic_run_input(func, self.sender, true, Vec::new(), None)
         });
 

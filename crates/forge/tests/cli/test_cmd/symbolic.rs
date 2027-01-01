@@ -4759,17 +4759,42 @@ contract SymbolicFuzzFrontierFailure {
 "#]]);
 }
 
-// A fuzz test fails when it reverts, so symbolic seeding also looks for reverting inputs.
+// A fuzz test fails when it reverts, so symbolic seeding also looks for reverting inputs. Without
+// `fail_on_revert`, a revert of the test itself still counts, and an input that only makes a called
+// contract revert is a seed.
 #[forgetest_init]
 fn symbolic_seed_corpus_reports_reverting_fuzz_input(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicFuzzCorpusRevert.t.sol",
         r#"
+contract Callee {
+    function fail() external pure {
+        revert();
+    }
+}
+
 contract SymbolicFuzzCorpusRevert {
+    Callee callee = new Callee();
+    uint256 public last;
+
     function testFuzz_rareRevert(uint256 x) public pure {
         unchecked {
             bool rare = x * 7 == 1;
             require(!rare, "rare");
+        }
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_rareRevertOfTest(uint256 x) public pure {
+        testFuzz_rareRevert(x);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ignoredRevert(uint256 x) public {
+        try callee.fail() {} catch {}
+        unchecked {
+            bool rare = x * 7 == 1;
+            if (rare) last = x;
         }
     }
 }
@@ -4778,18 +4803,30 @@ contract SymbolicFuzzCorpusRevert {
 
     let expected = str![[r#"
 ...
+[PASS] testFuzz_ignoredRevert(uint256) (runs: [..], [AVG_GAS])
 [FAIL: rare; counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareRevert(uint256) (runs: [..], [AVG_GAS])
+[FAIL: rare; counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareRevertOfTest(uint256) (runs: [..], [AVG_GAS])
 ...
 "#]];
-    let test = ["test", "--match-test", "testFuzz_rareRevert", "--fuzz-corpus-dir", "corpus"];
+    let assert_seeded = || {
+        let seeds = "corpus/SymbolicFuzzCorpusRevert/testFuzz_ignoredRevert/worker0/corpus";
+        assert!(std::fs::read_dir(prj.root().join(seeds)).unwrap().any(|seed| {
+            let seed: Value =
+                serde_json::from_slice(&std::fs::read(seed.unwrap().path()).unwrap()).unwrap();
+            let input = "6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6db7";
+            seed[0]["calldata"].as_str().unwrap().ends_with(input)
+        }));
+    };
+    let test = ["test", "--fuzz-corpus-dir", "corpus"];
     cmd.args(test).args(["--symbolic-seed-corpus"]).assert_failure().stdout_eq(expected.clone());
+    assert_seeded();
 
     // The same input flips the comparison that a campaign recorded.
     for dir in ["cache", "corpus"] {
         std::fs::remove_dir_all(prj.root().join(dir)).unwrap();
     }
     cmd.forge_fuse()
-        .args(["test", "--match-test", "testFuzz_rareRevert", "--fuzz-runs", "8"])
+        .args(["test", "--fuzz-runs", "8"])
         .args(["--fuzz-frontier-dir", "frontiers"])
         .assert_success();
     cmd.forge_fuse()
@@ -4797,6 +4834,7 @@ contract SymbolicFuzzCorpusRevert {
         .args(["--fuzz-frontier-dir", "frontiers", "--symbolic-use-fuzz-frontiers"])
         .assert_failure()
         .stdout_eq(expected);
+    assert_seeded();
 }
 
 #[forgetest_init]

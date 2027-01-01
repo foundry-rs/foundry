@@ -824,31 +824,16 @@ impl SymbolicExecutor {
                         }
                         break;
                     }
-                    // Like a fuzz campaign, a fuzz test passes however it ends once
+                    // Like in a fuzz campaign, a fuzz test also passes, however it ends, once
                     // `fail_on_revert` ignores its reverter.
                     StepOutcome::Halt
                     | StepOutcome::ExceptionalHalt
                     | StepOutcome::Failure
                     | StepOutcome::Revert
-                        if self.fuzz_reverter_ignored(&input.executor, &state) =>
+                        if self.fuzz_reverter_ignored(&input.executor, &state)
+                            || matches!(outcome, StepOutcome::Halt)
+                                && state.settle_expectations() =>
                     {
-                        *completed_paths += 1;
-                        normal_paths += 1;
-                        pending_skips.clear();
-                        break;
-                    }
-                    StepOutcome::Revert => {
-                        self.collect_branch_candidate(
-                            branch_candidates.as_deref_mut(),
-                            input.function,
-                            &state,
-                        )?;
-                        *completed_paths += 1;
-                        reverted_paths += 1;
-                        pending_skips.clear();
-                        break;
-                    }
-                    StepOutcome::Halt if state.settle_expectations() => {
                         let candidate = self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
                             input.function,
@@ -870,6 +855,17 @@ impl SymbolicExecutor {
                         }
                         *completed_paths += 1;
                         normal_paths += 1;
+                        pending_skips.clear();
+                        break;
+                    }
+                    StepOutcome::Revert => {
+                        self.collect_branch_candidate(
+                            branch_candidates.as_deref_mut(),
+                            input.function,
+                            &state,
+                        )?;
+                        *completed_paths += 1;
+                        reverted_paths += 1;
                         pending_skips.clear();
                         break;
                     }
