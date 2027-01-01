@@ -16128,6 +16128,40 @@ contract SymbolicShiftedProducts {
     assert_confirmed_counterexample(&output, "checkUpperHalfFails(uint256,uint128,uint256)", false);
 }
 
+// The solver declares an argument of 32 bits with 32 bits. As a word of 256 bits whose upper bits
+// a separate assertion clears, bitwise operators on its product did not finish.
+#[forgetest_init]
+fn symbolic_products_of_narrow_arguments_finish(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNarrowProducts.t.sol",
+        r#"
+contract SymbolicNarrowProducts {
+    function checkBits(uint256 word, uint32 factor) public pure {
+        uint256 product = uint256(uint32(word)) * factor;
+        uint256 other = uint32(word);
+        assert((product | other) >= product && (product & other) <= product);
+        assert((product ^ other) <= (product | other));
+    }
+
+    function checkBitsOfSelector(uint256 word, bytes4 factor) public pure {
+        checkBits(word, uint32(factor));
+    }
+
+    function checkBitsFails(uint256 word, uint32 factor) public pure {
+        uint256 product = uint256(uint32(word)) * factor;
+        assert(product & 0xffff != 0xbeef || product >> 32 != 0x1234567);
+    }
+}
+"#,
+    );
+    prj.update_config(|config| config.symbolic.timeout = Some(10));
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicNarrowProducts"), false);
+    assert_pass(&output, "checkBits(uint256,uint32)", false);
+    assert_pass(&output, "checkBitsOfSelector(uint256,bytes4)", false);
+    assert_confirmed_counterexample(&output, "checkBitsFails(uint256,uint32)", false);
+}
+
 // Each config word packs a pinned address beside a field the quote reads. A local witness for a
 // checked product's branch must keep the pinned address while it varies the rest of the word, or
 // the branch goes to a solver that times out on 256-bit products. A zero

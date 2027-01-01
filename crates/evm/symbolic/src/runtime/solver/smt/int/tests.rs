@@ -577,14 +577,14 @@ fn assert_same_values(cx: &mut SymCx, cases: &[Case], label: &str) {
     );
 }
 
-/// Writes the bit-vector query with plain SMT-LIB semantics, without division narrowing.
+/// Writes the bit-vector query with plain SMT-LIB semantics, without narrow divisions or symbols.
 fn bv_query(cx: &SymCx, vars: &SymbolicVars, constraints: &[SymBoolExpr]) -> String {
     let mut out = String::new();
     for var in vars {
         let _ = writeln!(out, "(declare-fun {} () (_ BitVec 256))", cx.symbol_name(*var));
     }
     let plan = SmtCsePlan::new(constraints, HashMap::default());
-    let writer = SmtCseWriter { cx, plan: &plan };
+    let writer = SmtCseWriter { cx, plan: &plan, narrow_symbols: &HashMap::default() };
     for (idx, binding) in plan.bindings.iter().enumerate() {
         out.push_str("(define-fun ");
         binding.write_definition_header(&mut out, idx);

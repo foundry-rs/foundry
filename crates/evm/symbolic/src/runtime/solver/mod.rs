@@ -1536,11 +1536,7 @@ impl SmtLibSubprocessSolver {
             ordered_commands.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>();
 
         let mut body = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
-        for &var in &vars {
-            let name = cx.symbol_name(var);
-            let _ = writeln!(body, "(declare-fun {name} () (_ BitVec 256))");
-        }
-        write_smt_assertions(cx, &mut body, smt_constraints)?;
+        write_smt_assertions(cx, &mut body, &vars, smt_constraints)?;
         body.push_str("(check-sat)\n");
         if model {
             body.push_str("(get-model)\n");
