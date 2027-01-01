@@ -2371,7 +2371,7 @@ Error: After 5 attempts, provider nonce (0) is still behind expected nonce (1).
 }
 
 #[forgetest]
-async fn slow_resume_waits_for_receipt_across_senders(prj: _, cmd: _) {
+async fn resume_waits_for_receipt_across_senders(prj: _, cmd: _) {
     let (api, handle) = spawn(NodeConfig::test()).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     prj.update_config(|config| config.transaction_timeout = 1);
@@ -2388,7 +2388,6 @@ async fn slow_resume_waits_for_receipt_across_senders(prj: _, cmd: _) {
         .await
         .add_sig("BroadcastTestNoLinking", "deployDoesntPanic()")
         .simulate(ScriptOutcome::OkSimulation)
-        .slow()
         .arg("--resume");
 
     // The second sender's nonce is already valid even though the first deployment is unconfirmed.
@@ -2398,6 +2397,7 @@ async fn slow_resume_waits_for_receipt_across_senders(prj: _, cmd: _) {
 Warning: Some transactions were discarded by the RPC node. Use `--resume` to retry these transactions.
 Warning: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
 chain 31337: 0x[..]
+Unsent operations: 2
 Add `--resume` to your command to check them again and replay dropped signed transactions.
 
 "#]]);

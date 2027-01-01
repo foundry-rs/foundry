@@ -548,6 +548,48 @@ contract MultiResumeLaterRevert is Script {
 }
 "#;
 
+#[forgetest_init]
+async fn slow_broadcast_waits_for_receipt_before_next_chain(prj: _, cmd: _) {
+    let script = prj.add_script("MultiResumeLaterRevert.s.sol", MULTI_RESUME_LATER_REVERT);
+    let (api1, handle1) = spawn(NodeConfig::test().with_chain_id(Some(1111u64))).await;
+    let (_api2, handle2) = spawn(NodeConfig::test().with_chain_id(Some(2222u64))).await;
+    let gate = address!("0x000000000000000000000000000000000000bEEF");
+    api1.anvil_set_code(gate, bytes!("00")).await.unwrap();
+    api1.anvil_set_auto_mine(false).await.unwrap();
+    let rpc1 = spawn_rpc_proxy_mapping_method(
+        handle1.http_endpoint(),
+        "eth_getTransactionByHash",
+        |_, _| Value::Null,
+    )
+    .await;
+    let (rpc2, submissions) =
+        spawn_rpc_proxy_recording_method(handle2.http_endpoint(), "eth_sendRawTransaction").await;
+
+    // With one sender, --slow still gates the next chain on the first chain's receipt.
+    cmd.arg("script").arg(script).args([
+        "--sig",
+        "run(string,string)",
+        &rpc1,
+        &rpc2,
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--timeout",
+        "1",
+        "--slow",
+        "--broadcast",
+    ]);
+    cmd.assert_success().stderr_eq(str![[r#"
+Warning: Multi chain deployment is still under development. Use with caution.
+Warning: Some transactions were discarded by the RPC node. Use `--resume` to retry these transactions.
+Warning: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
+chain 1111: 0x[..]
+Unsent operations: 1
+Add `--resume` to your command to check them again and replay dropped signed transactions.
+
+"#]]);
+    assert!(submissions.lock().unwrap().is_empty());
+}
+
 /// Where the revert of the first sequence's only operation is recorded.
 enum RevertRecordedBy {
     Broadcast,
