@@ -929,7 +929,7 @@ impl SymbolicExecutor {
         if self.config.loop_bound.is_some() && op == opcode::JUMPDEST {
             // A path that passes a place again on its way forward is still in the same iteration.
             let visit = (state.depth, state.loops.forks.len());
-            state.loops.passed.entry(state.loop_key(code)).or_insert(visit);
+            state.loops.passed.entry(state.place(code)).or_insert(visit);
         }
         let queued = worklist.len();
         let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
@@ -994,25 +994,26 @@ impl SymbolicExecutor {
         if state.pc >= source_pc {
             return Ok(true);
         }
-        let key = state.loop_key(code);
+        let place = state.place(code);
+        let key = PathState::loop_key(&place);
         let loops = &mut state.loops;
         let forks = loops.forks.len();
         // A jump back repeats a loop if the path passed its destination in the current iterations
         // of the loops around it. A call, which leaves the address after it on the stack, is
-        // recursive if one of its callers, whose keys are prefixes of this one, passed the
+        // recursive if one of its callers, whose places are prefixes of this one, passed the
         // destination. Other jumps back reach code that only lies earlier, such as a function, its
         // caller, or the place where the arms of a branch meet. A loop condition makes them once
         // more than the loop body, so counting them would drop a path that leaves the loop after
         // `bound` iterations.
-        let shortest = if key[1..].contains(&(source_pc + 1)) { 1 } else { key.len() };
-        let passed = (shortest..=key.len())
-            .filter_map(|len| Some((len, *loops.passed.get(&key[..len])?)))
+        let shortest = if key[1..].contains(&(source_pc + 1)) { 1 } else { place.len() };
+        let passed = (shortest..=place.len())
+            .filter_map(|len| Some((len, *loops.passed.get(&place[..len])?)))
             .collect::<Vec<_>>();
         // The next iteration passes the places after the destination again.
-        if let Some(index) = loops.passed.get_index_of(&key) {
+        if let Some(index) = loops.passed.get_index_of(&place) {
             loops.passed.truncate(index);
         }
-        loops.passed.insert(key.clone(), (state.depth, forks));
+        loops.passed.insert(place.clone(), (state.depth, forks));
         let (Some(&(outermost, (outermost_step, _))), Some(&(len, (first_step, last_forks)))) =
             (passed.first(), passed.last())
         else {
@@ -1021,7 +1022,8 @@ impl SymbolicExecutor {
 
         let mut jumps = loops.jumps.remove(&key).unwrap_or_else(|| LoopJumps {
             first_step,
-            recursion: (len < key.len()).then(|| (key[..outermost].to_vec(), outermost_step)),
+            recursion: (len < place.len())
+                .then(|| (PathState::loop_key(&place[..outermost]), outermost_step)),
             first_forks: last_forks..forks,
             ..Default::default()
         });

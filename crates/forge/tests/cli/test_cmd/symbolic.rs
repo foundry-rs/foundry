@@ -1762,6 +1762,23 @@ contract SymbolicLoopBound is Test {
         } while (i < periods);
     }
 
+    uint256 children;
+
+    function walk(uint256 depth, uint256 width) internal {
+        if (depth == 0) return;
+        uint256 i;
+        for (; i < width; ++i) walk(depth - 1, 1);
+        if (depth == 2) children = i;
+    }
+
+    // The checked subtraction is a call of its own, which each of the two calls of `walk` makes.
+    // The recursive call still counts once in each iteration.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundCountsRecursiveCallOnce(uint256 width) public {
+        walk(2, width);
+        assert(children != 2);
+    }
+
     // Only the second call in the loop takes the first arm, and the recursion began before the
     // loop, so its calls there are two places.
     /// forge-config: default.symbolic.loop = 2
@@ -1878,7 +1895,7 @@ contract SymbolicLoopBound is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 31 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 32 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
 [PASS] checkLoopBoundComparesBranchesOfRecursion(uint256) ([METRICS])
 [PASS] checkLoopBoundComparesHalvesOfRecursion(uint8) ([METRICS])
@@ -1886,6 +1903,7 @@ Ran 31 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBoundComparesReturnedCallsOfRecursion(uint256) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
 [PASS] checkLoopBoundCountsMergedArms(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundCountsRecursiveCallOnce(uint256) ([METRICS])
 [PASS] checkLoopBoundCountsSkippedLoop(uint256,uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallsInNestedConditions(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
@@ -1910,7 +1928,7 @@ Ran 31 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsMergedBranch(uint256,uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 12 passed; 19 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 12 passed; 20 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

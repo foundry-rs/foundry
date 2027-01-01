@@ -1069,15 +1069,21 @@ impl PathState {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
     }
 
-    /// Returns the program counter and then the return addresses on the stack, so an internal
-    /// function called from different sites does not count as one loop. Each address counts once,
-    /// so the return address a recursive call pushes again keeps the key and recursion stays
-    /// bounded.
-    pub(crate) fn loop_key(&self, code: &SymCode) -> Vec<usize> {
-        let mut key = vec![self.pc];
-        for (_, pc) in self.stack_labels(code) {
-            if !key[1..].contains(&pc) {
-                key.push(pc);
+    /// Returns the program counter and then the return addresses on the stack, the outermost first.
+    /// The nested calls of a recursion repeat them, so each call has places of its own.
+    pub(crate) fn place(&self, code: &SymCode) -> Vec<usize> {
+        std::iter::once(self.pc).chain(self.stack_labels(code).map(|(_, pc)| pc)).collect()
+    }
+
+    /// Returns the program counter and then the return addresses of a [`Self::place`], so an
+    /// internal function called from different sites does not count as one loop. Each address
+    /// counts once, so the return address a recursive call pushes again keeps the key and recursion
+    /// stays bounded.
+    pub(crate) fn loop_key(place: &[usize]) -> Vec<usize> {
+        let mut key = vec![place[0]];
+        for pc in &place[1..] {
+            if !key[1..].contains(pc) {
+                key.push(*pc);
             }
         }
         key
@@ -4228,7 +4234,7 @@ pub(crate) struct PathLoops {
     /// Jumps that repeated a loop per [`PathState::loop_key`] of the destination.
     pub(crate) jumps: HashMap<Vec<usize>, LoopJumps>,
     /// The step at which the path first passed each `JUMPDEST` in the current iterations of its
-    /// loops and the number of `forks` before it, per [`PathState::loop_key`] and in the order it
+    /// loops and the number of `forks` before it, per [`PathState::place`] and in the order it
     /// passed them.
     pub(crate) passed: IndexMap<Vec<usize>, (usize, usize)>,
     /// The arms that the path took.
