@@ -2,6 +2,7 @@ use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, symbolic_contract, symbolic_test,
 };
 use anvil::{NodeConfig, spawn};
+use foundry_compilers::artifacts::EvmVersion;
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 /// Asserts that none of `reasons`, unsupported-feature messages, appear in `stdout`.
@@ -2671,13 +2672,13 @@ contract SymbolicUnknownTarget is Test {
         str![[r#"
 ...
 Ran 7 tests for test/SymbolicUnknownTarget.t.sol:SymbolicUnknownTarget
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkArbitrum(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target without `symbolic.symbolic_call_targets`] checkArbitrum(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000009]] checkCodelessTargetAccepts(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkExpectedCall(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkMockedFunction(address) ([METRICS])
 [PASS] checkRegistry(address) ([METRICS])
 [PASS] checkUnknownAccountAccepts(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkValue(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target without `symbolic.symbolic_call_targets`] checkValue(address) ([METRICS])
 Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]],
@@ -2690,7 +2691,160 @@ Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
         .failure()
         .stdout_eq(str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkRegistry(address) [..]([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target without `symbolic.symbolic_call_targets`] checkRegistry(address) [..]([METRICS])
 ...
 "#]]);
+}
+
+// Only code and precompiles use the gas that a call forwards, so a limit such as the one of
+// `transfer` does not matter for an account without code or a mocked call.
+#[forgetest_init]
+fn symbolic_gas_limit_of_call_without_code(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCodelessGasLimit.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Vault {
+    mapping(address => uint256) public balanceOf;
+
+    function deposit() external payable {
+        balanceOf[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+}
+
+contract SymbolicCodelessGasLimit is Test {
+    address payable constant USER = payable(address(0xA11CE));
+    Vault vault;
+
+    function setUp() public {
+        vault = new Vault();
+    }
+
+    function checkTransfer(uint96 amount) public {
+        USER.transfer(amount);
+        assert(USER.balance == amount);
+    }
+
+    function checkSend(uint96 amount) public {
+        assert(USER.send(amount));
+        assert(USER.balance == amount);
+    }
+
+    function checkSendWithoutFunds(uint256 amount) public {
+        assert(USER.send(amount) == (amount <= type(uint96).max));
+    }
+
+    function checkGasOption(uint96 amount, uint256 limit) public {
+        (bool ok,) = USER.call{value: amount, gas: limit}("");
+        assert(ok && USER.balance == amount);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTransferToFreeUser(address payable user, uint96 amount) public {
+        vm.assume(user.code.length == 0 && uint160(address(user)) > 0x1000 && user != CONSOLE);
+        uint256 before = user.balance;
+        user.transfer(amount);
+        assert(user.balance == before + amount);
+    }
+
+    function checkWithdraw(uint96 amount) public {
+        hoax(USER, amount);
+        vault.deposit{value: amount}();
+        vm.prank(USER);
+        vault.withdraw(amount);
+        assert(USER.balance == amount);
+    }
+
+    function checkWrongTransfer(uint96 amount) public {
+        USER.transfer(amount == 77 ? 76 : amount);
+        assert(USER.balance == amount);
+    }
+
+    function checkMockedCall(uint256 limit) public {
+        vm.mockCall(address(vault), abi.encodeCall(vault.balanceOf, (USER)), abi.encode(7));
+        assert(vault.balanceOf{gas: limit}(USER) == 7);
+    }
+
+    // The code may need more gas.
+    function checkCall(uint256 limit) public view {
+        assert(vault.balanceOf{gas: limit}(USER) == 0);
+    }
+
+    // As does the constructor.
+    function checkDeployCode() public {
+        vm.deployCode{gas: 40_000}("SymbolicCodelessGasLimit.t.sol:Vault");
+    }
+
+    // As does `ecrecover`.
+    function checkPrecompile() public {
+        payable(address(1)).transfer(0);
+    }
+
+    // The expected call names the limit.
+    function checkExpectedLimit() public {
+        vm.expectCall(USER, 1, 10_000, "");
+        USER.call{value: 1, gas: 10_000}("");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCodelessGasLimit")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 12 tests for test/SymbolicCodelessGasLimit.t.sol:SymbolicCodelessGasLimit
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkDeployCode() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkExpectedLimit() ([METRICS])
+[PASS] checkGasOption(uint96,uint256) ([METRICS])
+[PASS] checkMockedCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkPrecompile() ([METRICS])
+[PASS] checkSend(uint96) ([METRICS])
+[PASS] checkSendWithoutFunds(uint256) ([METRICS])
+[PASS] checkTransfer(uint96) ([METRICS])
+[PASS] checkTransferToFreeUser(address,uint96) ([METRICS])
+[PASS] checkWithdraw(uint96) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrongTransfer(uint96) ([METRICS])
+Suite result: FAILED. 7 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Before EIP-150, a call halts its caller if the limit is above the gas that is left.
+#[forgetest_init]
+fn symbolic_gas_limit_before_eip150_is_incomplete(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Homestead);
+    prj.add_test(
+        "SymbolicOldGasLimit.t.sol",
+        r#"
+contract SymbolicOldGasLimit {
+    function checkGasOption(uint256 limit) public {
+        (bool ok,) = address(0xA11CE).call{gas: limit}("");
+        assert(ok);
+    }
+
+    function testGasOption() public {
+        checkGasOption(type(uint256).max);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicOldGasLimit"))).failure().stdout_eq(str![
+        [r#"
+...
+Ran 2 tests for test/SymbolicOldGasLimit.t.sol:SymbolicOldGasLimit
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkGasOption(uint256) ([METRICS])
+[FAIL: EvmError: OutOfGas] testGasOption() ([GAS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]
+    ]);
 }

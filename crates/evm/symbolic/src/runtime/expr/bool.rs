@@ -600,6 +600,21 @@ impl SymBoolExpr {
         }
     }
 
+    /// Returns whether this is the zero check of `operand`. `normalize_cmp_for_solver` rewrites the
+    /// zero checks `a - b == 0` and `a ^ b == 0` to `a == b`, with a constant operand on the right,
+    /// so either order can occur.
+    pub(in crate::runtime) fn is_zero_check_of(&self, operand: &SymExpr) -> bool {
+        if self.zero_check_operand() == Some(operand) {
+            return true;
+        }
+        if let SymExprKind::BinOp(SymBinOp::Sub | SymBinOp::Xor, a, b) = operand.kind()
+            && let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = self.kind()
+        {
+            return (left == a && right == b) || (left == b && right == a);
+        }
+        false
+    }
+
     pub(in crate::runtime::expr) fn facts(&self) -> ExprFacts {
         self.kind.memo().facts
     }

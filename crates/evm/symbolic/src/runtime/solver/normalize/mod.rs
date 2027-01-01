@@ -837,8 +837,7 @@ fn normalize_cmp_for_solver(
                 && let Some((denominator, other)) = ConstraintContext::mul_div_operands(guarded)
                 && other.matches(expected)
                 && denominator.as_const().is_none()
-                && zero_condition
-                    .is_none_or(|condition| condition.zero_check_operand() == Some(denominator))
+                && zero_condition.is_none_or(|condition| condition.is_zero_check_of(denominator))
             {
                 let nonzero = SymBoolExpr::eq_word_const(cx, denominator, U256::ZERO).not(cx);
                 let fits =
@@ -848,11 +847,13 @@ fn normalize_cmp_for_solver(
         }
         for (difference, zero) in [(&left, &right), (&right, &left)] {
             if zero.as_const() == Some(U256::ZERO)
-                && let SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend) = difference.kind()
+                && let SymExprKind::BinOp(SymBinOp::Sub | SymBinOp::Xor, left, right) =
+                    difference.kind()
             {
                 // Word subtraction is zero exactly when both operands are equal, including at the
-                // modular boundary. Solc commonly lowers optimized equality checks to this shape.
-                return SymBoolExpr::eq(cx, minuend.clone(), subtrahend.clone());
+                // modular boundary, and so is XOR. Solc commonly lowers optimized equality checks
+                // to a subtraction, and assembly uses either.
+                return SymBoolExpr::eq(cx, left.clone(), right.clone());
             }
         }
     }
@@ -3146,7 +3147,8 @@ impl SymExpr {
         }
     }
 
-    /// Distributes `self == 0`, or `self != 0` when `nonzero`, over a division or an `ite`.
+    /// Distributes `self == 0`, or `self != 0` when `nonzero`, over a division, an `ite`, or an OR
+    /// of comparisons.
     fn normalize_zero_check_for_solver(
         &self,
         cx: &mut SymCx,
@@ -3167,6 +3169,25 @@ impl SymExpr {
                 let below = SymBoolExpr::cmp(cx, SymCmpOp::Ult, numerator, denominator);
                 SymBoolExpr::or(cx, vec![denominator_zero, below])
             });
+        }
+        // `a ^ b | c == 0 => a == b && c == 0`. An OR without a difference usually puts the bytes
+        // of a word together.
+        if matches!(self.kind(), SymExprKind::BinOp(SymBinOp::Or, _, _)) {
+            let terms = self.or_terms();
+            if !terms.iter().any(|term| {
+                matches!(term.kind(), SymExprKind::BinOp(SymBinOp::Sub | SymBinOp::Xor, _, _))
+            }) {
+                return None;
+            }
+            let zero_checks = terms
+                .into_iter()
+                .map(|term| {
+                    let zero_check = SymBoolExpr::eq_word_const(cx, term, U256::ZERO);
+                    normalize_bool_for_solver(cx, zero_check)
+                })
+                .collect();
+            let zero_check = SymBoolExpr::and(cx, zero_checks);
+            return Some(if nonzero { zero_check.not(cx) } else { zero_check });
         }
         let SymExprKind::Ite(condition, then_expr, else_expr) = self.kind() else { return None };
         // Arms can share `ite`s, such as when each word is a choice between all earlier ones.
@@ -3271,14 +3292,8 @@ impl ConstraintContext {
 
     /// Checks a zero predicate against the actual divisor of a multiplication guard.
     fn zero_check_for_operand(&self, condition: &SymBoolExpr, operand: &SymExpr) -> bool {
-        if self.bounded_zero_check_operand(condition) == Some(operand) {
-            return true;
-        }
-        // `normalize_cmp_for_solver` rewrites the zero check `a - b == 0` to `a == b`, with a
-        // constant operand on the right, so either order can occur.
-        if let SymExprKind::BinOp(SymBinOp::Sub, a, b) = operand.kind()
-            && let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = condition.kind()
-            && ((left == a && right == b) || (left == b && right == a))
+        if self.bounded_zero_check_operand(condition) == Some(operand)
+            || condition.is_zero_check_of(operand)
         {
             return true;
         }
@@ -3327,7 +3342,7 @@ impl ConstraintContext {
             let (mut zero, mut matched) = (false, false);
             for term in terms.iter() {
                 let SymBoolExprKind::Not(term) = term.kind() else { return false };
-                if term.zero_check_operand() == Some(divisor) {
+                if term.is_zero_check_of(divisor) {
                     zero = true;
                 } else if other(term) {
                     matched = true;

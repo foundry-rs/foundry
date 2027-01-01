@@ -144,9 +144,12 @@ impl SymbolicExecutor {
         }
 
         let gas = state.stack.pop()?;
-        // The equivalence check does not model the callee's gas, so explicit limits are kept.
-        if !gas.is_raw_gasleft() && !self.symbolic_gas() {
-            return Err(SymbolicError::Unsupported("explicit CALL gas limit not modeled"));
+        // Before EIP-150, a limit above the gas that is left halts the caller. An expected gas
+        // limit needs the gas of each call.
+        if executor.spec_id < SpecId::TANGERINE
+            || state.expected_calls.iter().any(ExpectedCall::has_gas_filter)
+        {
+            self.ensure_no_gas_limit(&gas)?;
         }
         let target = state.stack.pop()?;
         self.ensure_gas_modeled(&target)?;
@@ -958,8 +961,9 @@ impl SymbolicExecutor {
         }
     }
 
-    /// Runs `op` as [`Self::step`] does and applies `symbolic.loop` to the paths it leaves, which
-    /// are `state`, if it continues, and those it queued.
+    /// Runs `op` as [`Self::step`] does, drops `state` if it needs something that is not modeled,
+    /// and applies `symbolic.loop` to the paths that `op` leaves, which are `state`, if it
+    /// continues, and those it queued.
     pub(super) fn bounded_step(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -976,7 +980,18 @@ impl SymbolicExecutor {
             state.loops.passed.entry(state.loop_key(code)).or_insert(visit);
         }
         let queued = worklist.len();
-        let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
+        let outcome = match self.step(executor, code, state, worklist, used_paths, op) {
+            Err(SymbolicError::Unsupported(reason)) => {
+                // Nothing is missing if the path turns out to be infeasible.
+                if self.deferred_path_is_feasible(state)?
+                    && self.base_reads_agree(executor, state)?
+                {
+                    self.drop_unsupported_path(reason)?;
+                }
+                StepOutcome::AssumeRejected
+            }
+            outcome => outcome?,
+        };
         self.defer_missed_created_address();
         let Some(bound) = self.config.loop_bound else { return Ok(outcome) };
 
@@ -1517,6 +1532,7 @@ impl SymbolicExecutor {
                             // Like Forge, a STATICCALL makes the cheatcode call static too.
                             state.is_static || matches!(kind, CallKind::StaticCall),
                             selector,
+                            &gas,
                             concrete_in_offset,
                             &in_size_word,
                             in_size,
@@ -1825,6 +1841,7 @@ impl SymbolicExecutor {
             }
         }
         if runs_precompile && is_ethereum_precompile(code_address) {
+            self.ensure_no_gas_limit(&gas)?;
             let input_len = in_size.size_word(&mut self.cx);
             let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
             let number = precompile_number(code_address);
@@ -2013,6 +2030,8 @@ impl SymbolicExecutor {
             );
         }
 
+        // A mocked call and one to an account without code use no gas.
+        self.ensure_no_gas_limit(&gas)?;
         let callee_address_word = state
             .world
             .symbolic_word_for_address(to)
@@ -2759,7 +2778,9 @@ impl SymbolicExecutor {
             && outside_sat
             && (sends_value || !executor.unknown_accounts_are_empty(&state.block.chain_id))
         {
-            return Err(SymbolicError::Unsupported("symbolic CALL target"));
+            return Err(SymbolicError::Unsupported(
+                "symbolic CALL target without `symbolic.symbolic_call_targets`",
+            ));
         }
 
         let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
@@ -3275,6 +3296,16 @@ impl SymbolicExecutor {
             Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"))
         } else {
             Ok(())
+        }
+    }
+
+    /// Rejects an explicit gas limit of a call whose callee may use it up, since the gas that the
+    /// callee uses is not modeled. An equivalence check has its own rules for gas.
+    pub(super) fn ensure_no_gas_limit(&self, gas: &SymExpr) -> Result<(), SymbolicError> {
+        if gas.is_raw_gasleft() || self.symbolic_gas() {
+            Ok(())
+        } else {
+            Err(SymbolicError::Unsupported("explicit CALL gas limit not modeled"))
         }
     }
 }

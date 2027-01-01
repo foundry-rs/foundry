@@ -313,12 +313,77 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     }
 }
 
+// Solc divides by `256 ** (i % 32)` to read an element of a packed array, which z3 only decides as
+// a shift.
+#[forgetest_init]
+fn symbolic_divides_by_symbolic_power_of_two(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPackedArrays.t.sol",
+        r#"
+contract SymbolicPackedArrays {
+    uint8[] tiers;
+    uint64[] times;
+    uint128[] sizes;
+
+    function setUp() public {
+        for (uint256 k; k < 40; ++k) {
+            tiers.push();
+        }
+    }
+
+    function checkUint8(uint256 i, uint8 value) public {
+        require(i < 40);
+        tiers[i] = value;
+        assert(tiers[i] == value);
+    }
+
+    function checkUint128(uint256 i, uint128 value) public {
+        for (uint128 k; k < 3; ++k) {
+            sizes.push(k);
+        }
+        sizes[i] = value;
+        assert(sizes[i] == value);
+    }
+
+    function checkHalving(uint128 amount, uint256 n) public pure {
+        require(n < 32);
+        assert(uint256(amount) / 2 ** n == uint256(amount) >> n);
+    }
+
+    // `i == j`.
+    function checkElementsAreDistinct(uint256 i, uint256 j, uint64 value) public {
+        for (uint64 k; k < 3; ++k) {
+            times.push(k);
+        }
+        uint64 before = times[j];
+        times[i] = value;
+        assert(times[j] == before);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPackedArrays")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicPackedArrays.t.sol:SymbolicPackedArrays
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkElementsAreDistinct(uint256,uint256,uint64) ([METRICS])
+[PASS] checkHalving(uint128,uint256) ([METRICS])
+[PASS] checkUint128(uint256,uint128) ([METRICS])
+[PASS] checkUint8(uint256,uint8) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // The engine does not model gas consumption, so `GAS` / `gasleft()` must fail closed instead of
 // returning a concrete max value or a symbolic approximation that can produce non-replaying
-// counterexamples, as must an explicit CALL gas limit. Only the bytes that reach a callee matter,
-// so copying the provably zero high bytes of a word whose low byte depends on `gasleft()` stays
-// supported. A Keccak modeling assumption must not pass as a proof, and solc folds `keccak256` of a
-// string literal into a constant whose preimage comes from the source literals.
+// counterexamples, as must an explicit gas limit of a call that runs code. Only the bytes that
+// reach a callee matter, so copying the provably zero high bytes of a word whose low byte depends
+// on `gasleft()` stays supported. A Keccak modeling assumption must not pass as a proof, and solc
+// folds `keccak256` of a string literal into a constant whose preimage comes from the source
+// literals.
 #[forgetest_init]
 fn symbolic_gas_and_keccak_report_unsupported(prj: _, cmd: _) {
     prj.add_test(
@@ -1377,6 +1442,167 @@ Ran 2 tests for test/SymbolicLengthKeccakUndecided.t.sol:SymbolicLengthKeccakUnd
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Assembly often tests `a != b` as `xor(a, b)`, and several comparisons at once as their OR. Both
+// must reach the rules for equal hashes and words as well.
+#[forgetest_init]
+fn symbolic_xor_compares_hashes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicXorHashes.t.sol",
+        r#"
+contract SymbolicXorHashes {
+    function same(bytes32 a, bytes32 b) internal pure returns (bool result) {
+        assembly {
+            if iszero(xor(a, b)) { result := 1 }
+        }
+    }
+
+    function hash(uint256 x) internal pure returns (bytes32) {
+        return keccak256(abi.encode(x));
+    }
+
+    function checkKnownHash(uint256 x) external pure {
+        if (same(hash(x), hash(7))) assert(x == 7);
+    }
+
+    function checkTwoHashes(uint256 x, uint256 y) external pure {
+        if (same(hash(x), hash(y))) assert(x == y);
+    }
+
+    function checkOtherHash(uint256 x) external pure {
+        assert(!same(hash(x), hash(7)));
+    }
+
+    function checkTwoPairs(uint256 x, uint256 y, uint256 u, uint256 v) external pure {
+        bytes32 difference = hash(x) ^ hash(y);
+        difference |= hash(u) ^ hash(v);
+        if (difference == 0) assert(x == y && u == v);
+    }
+
+    function checkWrongPairs(uint256 x, uint256 y, uint256 u, uint256 v) external pure {
+        if ((hash(x) ^ hash(y)) | (hash(u) ^ hash(v)) == 0) assert(x != y || u != 9);
+    }
+
+    // `lt` and `iszero` give a flag, and `sub` is another way to compare two words.
+    function checkFlags(uint256 x, uint256 y, uint256 length) external pure {
+        bytes32 left = hash(x);
+        bytes32 right = hash(y);
+        assembly {
+            if or(sub(left, right), or(lt(length, 5), iszero(x))) { stop() }
+        }
+        assert(x == y && x != 0 && length >= 5);
+    }
+
+    function checkQuotients(uint256 a, uint256 b, uint256 c, uint256 d) external pure {
+        if ((a ^ b) | (c ^ d) == 0 && c != 0) assert(a / c == b / d);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicXorHashes"))).failure().stdout_eq(str![[
+        r#"
+...
+Ran 7 tests for test/SymbolicXorHashes.t.sol:SymbolicXorHashes
+[PASS] checkFlags(uint256,uint256,uint256) ([METRICS])
+[PASS] checkKnownHash(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkOtherHash(uint256) ([METRICS])
+[PASS] checkQuotients(uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkTwoHashes(uint256,uint256) ([METRICS])
+[PASS] checkTwoPairs(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkWrongPairs(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+}
+
+// The solver gives a hash any value. Its model is refuted then, but the hash inputs in it lead to a
+// counterexample if the rest of the path can follow the real hashes.
+#[forgetest_init]
+fn symbolic_counterexamples_follow_real_hashes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRealHashes.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Wallet {}
+
+contract Airdrop {
+    bytes32 immutable root;
+
+    constructor(bytes32 root_) {
+        root = root_;
+    }
+
+    function claim(address user, uint256 amount, bytes32 sibling) external view {
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(user, amount))));
+        bytes32 node = leaf < sibling
+            ? keccak256(abi.encodePacked(leaf, sibling))
+            : keccak256(abi.encodePacked(sibling, leaf));
+        require(node == root);
+    }
+}
+
+contract SymbolicRealHashes is Test {
+    bytes32 known;
+
+    function setUp() public {
+        known = keccak256(abi.encode(known, known));
+    }
+
+    function checkUserIsNoWallet(address user, uint256 salt) public {
+        assert(user != address(new Wallet{salt: bytes32(salt)}()));
+    }
+
+    function checkClaim(bytes32 root, address user, uint256 amount, bytes32 sibling) public {
+        Airdrop airdrop = new Airdrop(root);
+        try airdrop.claim(user, amount, sibling) {
+            assert(amount < 1000);
+        } catch {}
+    }
+
+    function checkCommitment(bytes32 commitment, uint256 secret, uint256 number) public pure {
+        vm.assume(number * 3 == 27);
+        assert(keccak256(abi.encode(secret, number)) != commitment);
+    }
+
+    function checkDifference(uint256 x, uint256 y) public pure {
+        unchecked {
+            assert(uint256(keccak256(abi.encode(x))) - y != 7);
+        }
+    }
+
+    // The model may name two words whose hash the run knows.
+    function checkRoot(bytes32 root, bytes32 left, bytes32 right) public pure {
+        assert(keccak256(abi.encode(left, right)) != root);
+    }
+
+    // Must stay incomplete: no input with this hash is known.
+    function checkUnknownInput(uint256 x) public pure {
+        assert(uint256(keccak256(abi.encode(x))) != 2 ** 255 + 1);
+    }
+}
+"#,
+    );
+
+    // The second run validates the models of a portfolio.
+    for args in [&[][..], &["--symbolic-solver-portfolio", "z3 -in -smt2,z3 -smt2 -in"]] {
+        cmd.forge_fuse().args(symbolic_contract("SymbolicRealHashes")).args(args);
+        assert_symbolic_witness(&mut cmd).failure().stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicRealHashes.t.sol:SymbolicRealHashes
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkClaim(bytes32,address,uint256,bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCommitment(bytes32,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDifference(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRoot(bytes32,bytes32,bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkUnknownInput(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUserIsNoWallet(address,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
 }
 
 // A hash that `setUp` stored compares by its input, whatever its length. So does an address that a

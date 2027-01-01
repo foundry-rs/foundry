@@ -9,6 +9,10 @@ const MAX_CONSTANT_DIFFERENCE_VISITS: usize = 256;
 const MAX_KNOWN_LOW_BITS_VISITS: usize = 256;
 /// Maximum number of storage keys that the conditions in one key select.
 const MAX_SELECTED_STORAGE_KEYS: usize = 64;
+/// Maximum number of conditions that a comparison of two storage keys splits.
+const MAX_STORAGE_KEY_SPLITS: usize = 16;
+/// Maximum number of nodes visited to take a storage key apart.
+const MAX_STORAGE_KEY_VISITS: usize = 64;
 // Storage layout keys `keccak(..) + offset` are assumed not to alias fixed slots or other hash
 // bases only while the offset stays below `2^64`, the bound Solidity's `push` enforces on
 // dynamic array lengths.
@@ -65,7 +69,106 @@ impl SymExpr {
         self.select_storage_write(cx, slot, value, base)
     }
 
+    /// Returns the condition under which two storage keys name the same slot.
     pub(crate) fn storage_key_eq(&self, cx: &mut SymCx, write_key: &Self) -> SymBoolExpr {
+        let mut splits_left = MAX_STORAGE_KEY_SPLITS;
+        self.storage_key_eq_by_cases(cx, write_key, &mut splits_left)
+    }
+
+    /// Compares a key that a condition selects, such as the slot of a member of `flip ? a : b`,
+    /// for each value of the condition, as only the keys that it selects are layout keys.
+    fn storage_key_eq_by_cases(
+        &self,
+        cx: &mut SymCx,
+        other: &Self,
+        splits_left: &mut usize,
+    ) -> SymBoolExpr {
+        if self == other {
+            return SymBoolExpr::constant(cx, true);
+        }
+        let cases = match (self.storage_key_cases(cx, other), other.storage_key_cases(cx, self)) {
+            (Some((condition, a, b)), Some((other_condition, c, d)))
+                if condition == other_condition =>
+            {
+                Some((condition, [a, c], [b, d]))
+            }
+            (Some((condition, a, b)), _) => {
+                Some((condition, [a, other.clone()], [b, other.clone()]))
+            }
+            (None, Some((condition, c, d))) => {
+                Some((condition, [self.clone(), c], [self.clone(), d]))
+            }
+            (None, None) => None,
+        };
+        let Some((condition, then_keys, else_keys)) = cases.filter(|_| *splits_left > 0) else {
+            return self.storage_layout_key_eq(cx, other);
+        };
+        *splits_left -= 1;
+        let negated = condition.clone().not(cx);
+        let cases = [(condition, then_keys), (negated, else_keys)]
+            .into_iter()
+            .map(|(condition, [key, other])| {
+                let same_slot = ensure_sufficient_stack(|| {
+                    key.storage_key_eq_by_cases(cx, &other, splits_left)
+                });
+                SymBoolExpr::and(cx, vec![condition, same_slot])
+            })
+            .collect();
+        SymBoolExpr::or(cx, cases)
+    }
+
+    /// Returns the condition that selects a storage key and the keys for its two values, if one of
+    /// them is a layout key or selects one. If one of them may be an entry of the mapping of
+    /// `other` that the optimizer folded for an unknown key, the words decide instead.
+    fn storage_key_cases(&self, cx: &mut SymCx, other: &Self) -> Option<(SymBoolExpr, Self, Self)> {
+        let mut visits_left = MAX_STORAGE_KEY_VISITS;
+        self.storage_key_cases_bounded(cx, other, &mut visits_left)
+    }
+
+    fn storage_key_cases_bounded(
+        &self,
+        cx: &mut SymCx,
+        other: &Self,
+        visits_left: &mut usize,
+    ) -> Option<(SymBoolExpr, Self, Self)> {
+        if !self.contains_ite() {
+            return None;
+        }
+        *visits_left = visits_left.checked_sub(1)?;
+        match self.kind() {
+            SymExprKind::Ite(condition, then_key, else_key) => {
+                let keys = [then_key, else_key];
+                let is_unresolved = keys.iter().any(|key| {
+                    let root = key.storage_mapping_root(cx);
+                    let root =
+                        root.map_or_else(|| (*key).clone(), |(root, _)| Self::constant(cx, root));
+                    is_unresolved_slot(cx, &root, other)
+                });
+                let selects_layout_key = keys.into_iter().any(|key| {
+                    key.storage_layout_key(cx).is_some()
+                        || ensure_sufficient_stack(|| {
+                            key.storage_key_cases_bounded(cx, other, visits_left)
+                        })
+                        .is_some()
+                });
+                (selects_layout_key && !is_unresolved)
+                    .then(|| (condition.clone(), then_key.clone(), else_key.clone()))
+            }
+            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                [(left, right), (right, left)].into_iter().find_map(|(key, term)| {
+                    let (condition, then_key, else_key) = ensure_sufficient_stack(|| {
+                        key.storage_key_cases_bounded(cx, other, visits_left)
+                    })?;
+                    let then_key = Self::binop(cx, SymBinOp::Add, then_key, term.clone());
+                    let else_key = Self::binop(cx, SymBinOp::Add, else_key, term.clone());
+                    Some((condition, then_key, else_key))
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn storage_layout_key_eq(&self, cx: &mut SymCx, write_key: &Self) -> SymBoolExpr {
         if let (Some(read), Some(write)) = (self.as_const(), write_key.as_const()) {
             return SymBoolExpr::constant(cx, read == write);
         }
@@ -79,7 +182,9 @@ impl SymExpr {
         }
         // The hash assumption only rules out aliasing for small offsets: an offset chosen as
         // `slot - keccak(..)` reaches any slot, so large offsets keep real word equality.
-        match (self.storage_layout_key(cx), write_key.storage_layout_key(cx)) {
+        let layout_keys = (self.storage_layout_key(cx), write_key.storage_layout_key(cx));
+        let other_key = if layout_keys.0.is_none() { self } else { write_key };
+        match layout_keys {
             (Some((read_base, read_offset)), Some((write_base, write_offset))) => {
                 // On one base, `base + i == base + j` iff `i == j`, so only distinct bases alias.
                 if read_base == write_base {
@@ -88,10 +193,12 @@ impl SymExpr {
                 let large_read_offset = storage_offset_is_large(cx, &read_offset);
                 let large_write_offset = storage_offset_is_large(cx, &write_offset);
                 let large_offset = SymBoolExpr::or(cx, vec![large_read_offset, large_write_offset]);
-                // Large offsets on two concrete hash bases are compared exactly.
-                if large_offset.as_const() != Some(false)
-                    && read_base.as_const().is_some()
-                    && write_base.as_const().is_some()
+                // Large offsets on two concrete hash bases are compared exactly, and so is an
+                // offset that is always large, such as another hash.
+                if large_offset.as_const() == Some(true)
+                    || (large_offset.as_const() != Some(false)
+                        && read_base.as_const().is_some()
+                        && write_base.as_const().is_some())
                 {
                     return SymBoolExpr::eq(cx, self.clone(), write_key.clone());
                 }
@@ -123,8 +230,50 @@ impl SymExpr {
                 let words_eq = SymBoolExpr::eq(cx, self.clone(), write_key.clone());
                 SymBoolExpr::and(cx, vec![large_offset, words_eq])
             }
+            // So is a slot at an index below `2^64` from a fixed slot, such as an element of a
+            // fixed-size array.
+            (Some((base, offset)), None) | (None, Some((base, offset)))
+                if base.as_const().is_none()
+                    && let Some(index) = other_key.fixed_slot_index(cx) =>
+            {
+                let large_offset = storage_offset_is_large(cx, &offset);
+                let large_index = storage_offset_is_large(cx, &index);
+                let words_eq = SymBoolExpr::eq(cx, self.clone(), write_key.clone());
+                let large = SymBoolExpr::or(cx, vec![large_offset, large_index]);
+                SymBoolExpr::and(cx, vec![large, words_eq])
+            }
             _ => SymBoolExpr::eq(cx, self.clone(), write_key.clone()),
         }
+    }
+
+    /// Returns `index` for a storage key `slot + index` whose constant part, or zero without one,
+    /// is a fixed slot.
+    fn fixed_slot_index(&self, cx: &mut SymCx) -> Option<Self> {
+        let mut visits_left = MAX_STORAGE_KEY_VISITS;
+        self.fixed_slot_index_bounded(cx, &mut visits_left)
+    }
+
+    fn fixed_slot_index_bounded(&self, cx: &mut SymCx, visits_left: &mut usize) -> Option<Self> {
+        if let SymExprKind::Ite(condition, then_key, else_key) = self.kind() {
+            *visits_left = visits_left.checked_sub(1)?;
+            let mut index = |key: &Self| {
+                ensure_sufficient_stack(|| key.fixed_slot_index_bounded(cx, visits_left))
+            };
+            let (then_index, else_index) = (index(then_key)?, index(else_key)?);
+            return Some(Self::ite(cx, condition.clone(), then_index, else_index));
+        }
+        let mut slot = U256::ZERO;
+        let mut index = Self::zero(cx);
+        let mut terms = vec![self];
+        while let Some(term) = terms.pop() {
+            *visits_left = visits_left.checked_sub(1)?;
+            match term.kind() {
+                SymExprKind::Const(value) => slot = slot.wrapping_add(*value),
+                SymExprKind::BinOp(SymBinOp::Add, left, right) => terms.extend([left, right]),
+                _ => index = Self::binop(cx, SymBinOp::Add, index, term.clone()),
+            }
+        }
+        is_fixed_slot(cx, slot).then_some(index)
     }
 
     /// Compares two storage hash bases, assuming different Keccak preimages never collide.
@@ -215,8 +364,7 @@ impl SymExpr {
                 let orders = if left == right { 1 } else { 2 };
                 [(left, right), (right, left)].into_iter().take(orders).find_map(|(key, term)| {
                     let (base, offset) = ensure_sufficient_stack(|| key.storage_layout_key(cx))?;
-                    (!term.contains_keccak())
-                        .then(|| (base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
+                    Some((base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
                 })
             }
             _ => None,

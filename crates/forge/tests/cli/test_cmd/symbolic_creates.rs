@@ -1887,10 +1887,9 @@ contract MaskTest {
     );
 
     // When the addresses match, the mask is all ones and the deployment collides with setup.
-    // Without a replayable witness the result must stay incomplete.
-    assert_symbolic(cmd.args(symbolic_test("checkMask"))).failure().stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMask"))).failure().stdout_eq(str![[r#"
 ...
-[FAIL: incomplete symbolic execution [..]] checkMask(uint256,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMask(uint256,address) ([METRICS])
 ...
 "#]]);
 }
@@ -4236,4 +4235,75 @@ contract SymbolicInvariantCreateStorage is Test {
     let output = cmd.args(symbolic_test_json(name)).assert_success().get_output().stdout.clone();
     let result = json_test_result(&output, &format!("{name}()"));
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
+}
+
+// A free user may be at the constant address of a CREATE2. A balance there does not block the
+// creation, which keeps it, while a nonce does.
+#[forgetest_init]
+fn symbolic_create2_at_address_of_free_user(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCreateAtUser.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract UserChild {
+    uint256 public x = 1;
+}
+
+contract UserFactory {
+    function make() external returns (UserChild) {
+        return new UserChild{salt: 0}();
+    }
+}
+
+contract SymbolicCreateAtUser is Test {
+    UserFactory factory;
+
+    function setUp() public {
+        factory = new UserFactory();
+    }
+
+    function checkBalance(address user) public {
+        vm.deal(user, 1 ether);
+        assertEq(address(factory.make()).balance, 0);
+    }
+
+    function checkCreates(address user) public {
+        vm.deal(user, 1 ether);
+        assertEq(factory.make().x(), 1);
+    }
+
+    function checkNonce(address user) public {
+        vm.assume(user.code.length == 0);
+        vm.setNonce(user, 5);
+        try factory.make() returns (UserChild child) {
+            assertEq(child.x(), 1);
+        } catch {
+            assert(false);
+        }
+    }
+
+    function checkOtherUser(address user) public {
+        address child =
+            vm.computeCreate2Address(0, keccak256(type(UserChild).creationCode), address(factory));
+        vm.assume(user != child);
+        vm.deal(user, 1 ether);
+        assertEq(address(factory.make()), child);
+        assertEq(child.balance, 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCreateAtUser")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicCreateAtUser.t.sol:SymbolicCreateAtUser
+[FAIL: assertion failed: 1000000000000000000 != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBalance(address) ([METRICS])
+[PASS] checkCreates(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonce(address) ([METRICS])
+[PASS] checkOtherUser(address) ([METRICS])
+...
+"#]]);
 }

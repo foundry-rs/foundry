@@ -235,7 +235,8 @@ impl GasSnapshotConfig {
     fn apply(&self, outcome: TestOutcome, baseline: &GasSnapshot) -> Vec<GasSnapshotEntry> {
         let tests = outcome
             .into_tests()
-            .filter(|test| self.is_in_gas_range(test.gas_used()))
+            // Symbolic tests report no gas.
+            .filter(|test| !test.result.kind.is_symbolic() && self.is_in_gas_range(test.gas_used()))
             .flat_map(expand_invariant_snapshot_entries)
             .collect_vec();
         let counts =

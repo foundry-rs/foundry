@@ -19,10 +19,10 @@ const ALL_PAIRS_CONFLICT_BUCKET_LIMIT: usize = 6;
 
 /// One initial symbolic storage read referenced by a constraint set.
 #[derive(Clone)]
-pub(super) struct StorageRead {
-    pub(super) symbol: Symbol,
-    pub(super) address: Address,
-    pub(super) key: SymExpr,
+pub(crate) struct StorageRead {
+    pub(crate) symbol: Symbol,
+    pub(crate) address: Address,
+    pub(crate) key: SymExpr,
 }
 
 /// A set of reads on the same account that evaluated to the same concrete slot with differing
@@ -537,7 +537,8 @@ pub(super) fn link_aliasing_storage_groups(
     }
 }
 
-fn collect_storage_reads(cx: &SymCx, constraints: &[SymBoolExpr]) -> Vec<StorageRead> {
+/// Returns the storage reads that `constraints` mention, also in the keys of other reads.
+pub(crate) fn collect_storage_reads(cx: &SymCx, constraints: &[SymBoolExpr]) -> Vec<StorageRead> {
     if !cx.has_storage_reads() {
         return Vec::new();
     }

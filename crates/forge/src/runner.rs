@@ -814,15 +814,12 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             trace!("calling setUp");
             // `setUp` runs concretely, where the `svm.*` helpers have no code, so a call to one
             // reverts with an explanation.
-            let svm_revert = self.config.symbolic.enabled.then(|| {
-                let data = CheatcodeError::encode(
+            if self.config.symbolic.enabled {
+                explain_svm_reverts(
+                    &mut self.executor,
                     "svm.* symbolic helpers do not work in setUp, which runs concretely; \
                      call them in a check* or prove* test instead",
                 );
-                (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
-            });
-            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
-                cheats.core.symbolic_helper_revert = svm_revert;
             }
             let res = self.executor.setup(None, address, Some(rd));
             if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
@@ -4625,6 +4622,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         // Target discovery runs under the project limit like `setUp`; the campaign cap is set
         // once the targets are selected.
         let mut executor = self.clone_executor();
+        self.explain_campaign_svm_reverts(&mut executor);
         if invariant_config.gas_report_samples == 0 {
             // The campaign never reads its call traces or revert diagnostics: a failure and the
             // last run are replayed on a fresh clone of the test executor, which keeps them. The
@@ -6326,7 +6324,20 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         if let Some(limit) = self.config.invariant.call_gas_limit {
             executor.set_gas_limit(limit.min(executor.gas_limit()));
         }
+        self.explain_campaign_svm_reverts(&mut executor);
         executor
+    }
+
+    /// Lets the campaign's calls to `svm.*` helpers, which have no code there, revert with an
+    /// explanation.
+    fn explain_campaign_svm_reverts(&self, executor: &mut Executor<FEN>) {
+        if self.config.symbolic.enabled {
+            explain_svm_reverts(
+                executor,
+                "svm.* symbolic helpers do not work in the invariant campaign, which runs \
+                 concretely; use vm.random* instead",
+            );
+        }
     }
 
     /// Clones the invariant executor with the storage of a symbolic counterexample applied.
@@ -6754,6 +6765,17 @@ fn apply_symbolic_storage<FEN: FoundryEvmNetwork>(
         }
     }
     Ok(())
+}
+
+/// Lets calls to `svm.*` helpers revert with `reason` in concrete runs, where they have no code.
+fn explain_svm_reverts<FEN: FoundryEvmNetwork>(executor: &mut Executor<FEN>, reason: &'static str) {
+    if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
+        cheats.core.symbolic_helper_revert = Some((
+            SYMBOLIC_VM_COMPAT_ADDRESS,
+            symbolic_vm_selectors().collect(),
+            CheatcodeError::encode(reason),
+        ));
+    }
 }
 
 fn frontier_selector(frontier: &FuzzBranchFrontierRecord) -> Option<Selector> {
