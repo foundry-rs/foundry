@@ -2597,6 +2597,49 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Only a search finds the inputs of a hash. It tries many of them before it changes another
+// argument, whichever entry the test writes first.
+#[forgetest_init]
+fn symbolic_search_varies_hash_inputs_fastest(prj: _, cmd: _) {
+    // The optimizer folds the slot of `values[7][9]` into a constant.
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicHashInputSearch.t.sol",
+        r#"
+contract SymbolicHashInputSearch {
+    mapping(uint256 => mapping(uint256 => uint256[4])) values;
+
+    // `a == 7`, `b == 9` and `i == j`.
+    function checkEntriesAreDistinct(uint256 a, uint256 b, uint256 i, uint256 j) public {
+        values[a][b][i] = 1;
+        values[7][9][j] = 2;
+        assert(values[a][b][i] == 1);
+    }
+
+    // `a == 7`, `b == 9` and `i == j`.
+    function checkHashesAreDistinct(uint256 a, uint256 b, uint256 i, uint256 j) public pure {
+        require(i < 8 && j < 8);
+        unchecked {
+            uint256 slot = uint256(keccak256(abi.encode(a, b))) + i;
+            assert(slot != uint256(keccak256(abi.encode(uint256(7), uint256(9)))) + j);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicHashInputSearch")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicHashInputSearch.t.sol:SymbolicHashInputSearch
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEntriesAreDistinct(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkHashesAreDistinct(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // A symbolic Keccak compared with a hash computed during the run, or with a symbolic Keccak over a
 // different input length, is decided by its input instead of a free alias. The optimizer folds the
 // slots of `balances[KEY]` and `nested[KEY][1]` into constants. The storage layout and source
