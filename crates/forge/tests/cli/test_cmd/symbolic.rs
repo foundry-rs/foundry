@@ -340,10 +340,56 @@ contract SymbolicRegressionReceive {
     );
     let generated = std::fs::read_to_string(&regression)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", regression.display()));
-    assert!(generated.contains("pragma solidity >=0.8.0;"), "{generated}");
+    assert!(generated.contains("pragma solidity >=0.6.2;"), "{generated}");
     assert!(!generated.contains("receive() external payable"), "{generated}");
 
     assert_regression_fails(&mut cmd, "test_regression_checkReceiveRegression_symbolic");
+}
+
+// A regression test must compile with the test that it imports, or every later command fails.
+#[forgetest_init]
+fn symbolic_emits_only_regressions_that_compile(prj: _, cmd: _) {
+    prj.update_config(|config| config.solc = None);
+    prj.add_test(
+        "OldPragma.t.sol",
+        r#"
+pragma solidity ^0.7.0;
+
+contract OldPragma {
+    function checkOldPragma(uint256 x) public pure {
+        assert(x != 42);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Übung/Path.t.sol",
+        r#"
+contract NonAsciiPath {
+    function checkNonAsciiPath(uint256 x) public pure {
+        assert(x != 42);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--symbolic", "--emit-regression"]).assert_failure().stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkNonAsciiPath(uint256): a Solidity test cannot import its file; use `--replay-symbolic-artifact [..]`
+...
+Warning: Regression test: [..]OldPragma_checkOldPragma_SymbolicRegression.t.sol (from [..])
+...
+"#]]);
+    // Before Solidity 0.8, a failed `assert` halts without data, so the generated test reverts
+    // without data.
+    cmd.forge_fuse()
+        .args(["test", "--match-test", "test_regression_checkOldPragma_symbolic"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: EvmError: Revert] test_regression_checkOldPragma_symbolic() ([GAS])
+...
+"#]]);
 }
 
 #[forgetest_init]
@@ -2214,6 +2260,8 @@ Ran 1 test for test/SymbolicJsonCounterexample.t.sol:SymbolicJsonCounterexample
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xf24fa427000000000000000000000000000000000000000000000000000000000000002a args=[42]] checkRejectsFortyTwo(uint256) ([GAS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
+...
 "#]])
     .get_output()
     .stdout_lossy();
@@ -3178,6 +3226,12 @@ fn symbolic_uses_legacy_halmos_array_lengths(prj: _, cmd: _) {
         "SymbolicHalmosLengths.t.sol",
         r#"
 contract SymbolicHalmosLengths {
+    struct Order {
+        uint256 id;
+        bytes data;
+        bytes[] parts;
+    }
+
     /// @custom:halmos --array-lengths 3
     function checkArray(uint256[] memory values) public pure {
         assert(values.length == 3);
@@ -3209,6 +3263,18 @@ contract SymbolicHalmosLengths {
     function checkUnderscoreName(bytes[][] memory p, bytes[] memory p_0) public pure {
         assert(p[0][0].length != 3 && p_0[0].length == 3);
     }
+
+    /// @custom:halmos --array-lengths order.data=3,order.parts=2,order.parts[1]=5
+    function checkStructMember(Order memory order) public pure {
+        assert(order.data.length == 3);
+        assert(order.parts.length == 2 && order.parts[1].length == 5);
+    }
+
+    /// @custom:halmos --array-lengths [0]=4
+    function checkUnnamedElement(bytes[1] memory) public pure {
+        bytes[1] memory data = abi.decode(msg.data[4:], (bytes[1]));
+        assert(data[0].length == 4);
+    }
 }
 "#,
     );
@@ -3217,14 +3283,99 @@ contract SymbolicHalmosLengths {
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
+Ran 7 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
 [PASS] checkArray(uint256[]) ([METRICS])
 [PASS] checkContinuedLine(uint256[]) ([METRICS])
 [PASS] checkContinuedLineInBlock(uint256[]) ([METRICS])
 [PASS] checkNamedElement(bytes[]) ([METRICS])
+[PASS] checkStructMember((uint256,bytes,bytes[])) ([METRICS])
 [PASS] checkUnderscoreName(bytes[][],bytes[]) ([METRICS])
-Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkUnnamedElement(bytes[1]) ([METRICS])
+Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
+"#]]);
+}
+
+// A native limit wins over the Halmos flag for the same limit.
+#[forgetest_init]
+fn symbolic_native_limits_override_halmos_limits(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNativeLimits.t.sol",
+        r#"
+contract SymbolicNativeLimits {
+    /// @custom:halmos --width 1
+    /// forge-config: default.symbolic.max_paths = 100
+    function checkPaths(uint256 x) public pure {
+        if (x > 7) assert(x != 7);
+    }
+
+    /// @custom:halmos --depth 10
+    /// forge-config: default.symbolic.max_depth = 10000
+    function checkDepth(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicNativeLimits"))).success().stdout_eq(str![
+        [r#"
+...
+[PASS] checkDepth(uint256) ([METRICS])
+[PASS] checkPaths(uint256) ([METRICS])
+...
+"#]
+    ]);
+}
+
+// `forge test` takes these variables as flags. Every command, `forge test` included, also finds
+// them in the configuration, where they must not fail.
+#[forgetest_init]
+fn symbolic_environment_variables(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicEnvironment.t.sol",
+        r#"
+contract SymbolicEnvironment {
+    function checkLengths(uint256[] memory first, uint256[] memory second) public pure {
+        assert(first.length == 2 && second.length == 4);
+    }
+}
+"#,
+    );
+
+    cmd.env("FOUNDRY_SYMBOLIC", "true");
+    cmd.env("FOUNDRY_SYMBOLIC_ARRAY_LENGTHS", "2,4");
+    assert_symbolic(cmd.args(["test", "--match-contract", "SymbolicEnvironment"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+[PASS] checkLengths(uint256[],uint256[]) ([METRICS])
+...
+"#]]);
+
+    cmd.forge_fuse().env("FOUNDRY_SYMBOLIC", "true");
+    cmd.env("FOUNDRY_SYMBOLIC_ARRAY_LENGTHS", "3");
+    cmd.env("FOUNDRY_SYMBOLIC_DEFAULT_ARRAY_LENGTHS", "0,1");
+    cmd.env("FOUNDRY_SYMBOLIC_DEFAULT_BYTES_LENGTHS", "65");
+    cmd.env("FOUNDRY_SYMBOLIC_SOLVER_PORTFOLIO", "yices,z3");
+    cmd.env("FOUNDRY_SYMBOLIC_FRONTIER_IDS", "1,2");
+    cmd.env("FOUNDRY_SYMBOLIC_FRONTIER_PCS", "7");
+    cmd.env("FOUNDRY_SYMBOLIC_FRONTIER_SELECTORS", "0x26121ff0");
+    let config = cmd.config().symbolic;
+    assert!(!config.enabled);
+    assert_eq!(config.array_lengths, [3]);
+    assert_eq!(config.default_array_lengths, [0, 1]);
+    assert_eq!(config.default_bytes_lengths, [65]);
+    assert_eq!(config.solver_portfolio, ["yices", "z3"]);
+    assert_eq!(config.frontier_ids, [1, 2]);
+    assert_eq!(config.frontier_pcs, [7]);
+    assert_eq!(config.frontier_selectors, ["0x26121ff0"]);
+
+    cmd.forge_fuse().env("FOUNDRY_SYMBOLIC_ARRAY_LENGTHS", "2,x");
+    cmd.arg("build").assert_failure().stderr_eq(str![[r#"
+Error: failed to extract foundry config:
+foundry config error: invalid digit found in string for setting `symbolic.array_lengths`
+
 "#]]);
 }
 
@@ -3582,6 +3733,122 @@ Ran 4 tests for test/SymbolicDepthLimitPaths.t.sol:SymbolicDepthLimitPaths
 [FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (2000)] checkSafeSiblings(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_unsupported_step_drops_only_the_path(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnsupportedStep.t.sol",
+        r#"
+interface Vm {
+    function getEvmVersion() external pure returns (string memory);
+}
+
+contract Vault {
+    Vm internal constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    uint256 public value;
+
+    function set(uint256 x) external {
+        if (x != 1) value = x;
+        else VM.getEvmVersion();
+    }
+}
+
+contract SymbolicUnsupportedStep {
+    Vm internal constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    Vault internal vault;
+
+    function setUp() public {
+        vault = new Vault();
+    }
+
+    function checkUnsupportedPath(uint256 x) external pure {
+        if (x == 1) VM.getEvmVersion();
+        assert(x != 7);
+    }
+
+    function checkUnsupportedCall(uint256 x) external {
+        vault.set(x);
+        assert(vault.value() != 7);
+    }
+
+    function checkSafeSiblings(uint256 x) external {
+        vault.set(x);
+        assert(vault.value() == x);
+    }
+
+    function checkOnlyUnsupportedPaths(uint256 x) external pure {
+        VM.getEvmVersion();
+        assert(x != 7);
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicUnsupportedStepInvariant {
+    Vault internal vault;
+
+    function setUp() public {
+        vault = new Vault();
+    }
+
+    function targetSenders() public view returns (address[] memory senders) {
+        senders = new address[](1);
+        senders[0] = address(this);
+    }
+
+    function invariant_first() public view {
+        assert(vault.value() ^ 0x5a5a5a5a5a5a5a5a != 0x123456789abcdef0);
+    }
+
+    function invariant_second() public view {
+        assert(vault.value() ^ 0x5a5a5a5a5a5a5a5a != 0xfedcba9876543210);
+    }
+
+    function invariant_true() public view {
+        assert(vault.value() < 100 || vault.value() >= 100);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicUnsupportedStep$"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 4 tests for test/SymbolicUnsupportedStep.t.sol:SymbolicUnsupportedStep
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getEvmVersion not modeled] checkOnlyUnsupportedPaths(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getEvmVersion not modeled] checkSafeSiblings(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkUnsupportedCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkUnsupportedPath(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUnsupportedStepInvariant")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+ invariant_first() ([METRICS])
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=set(uint256) [ARGS]
+ invariant_second() ([METRICS])
+[PASS] invariant_true() ([METRICS])
+...
+"#]])
+        .stderr_eq(str![[r#"
+...
+Warning: invariant_true() is not proven: unsupported symbolic execution feature: symbolic vm.getEvmVersion not modeled
+
 "#]]);
 }
 
@@ -13954,6 +14221,17 @@ contract SymbolicFeeOnRemainder {
         assert(keep * f / 10_000 <= keep);
     }
 
+    function checkFeeOnChangedBits(uint128 left, uint128 right, uint16 bps) public pure {
+        require(bps <= 10_000);
+        uint256 changed = left ^ right;
+        assert(changed * bps / 10_000 <= changed);
+    }
+
+    function checkMultipleOfChangedBits(uint256 amount, uint256 left, uint256 right) public pure {
+        uint256 changed = left ^ right;
+        assert(amount / changed * changed <= amount);
+    }
+
     function checkRateTooLarge(uint128 amount, uint16 f1, uint16 f2) public pure {
         require(f1 <= 10_000 && f2 <= 10_001);
         uint256 remainder = uint256(amount) - uint256(amount) * f1 / 10_000;
@@ -13977,6 +14255,8 @@ contract SymbolicFeeOnRemainder {
             "checkSecondFee(uint128,uint16,uint16)",
             "checkProfitFee(uint128,uint128,uint16)",
             "checkFeeOnComplement(uint16,uint16)",
+            "checkFeeOnChangedBits(uint128,uint128,uint16)",
+            "checkMultipleOfChangedBits(uint256,uint256,uint256)",
         ] {
             assert_pass_without_smt(&output, signature, optimized);
         }
@@ -17377,6 +17657,8 @@ Encountered a total of 1 failing tests, 2 tests succeeded
 Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 
 "#]]);
+    // A filter without a match keeps the failure.
+    cmd.forge_fuse().args(["test", "--symbolic", "--match-test", "checkMissing"]).assert_success();
     assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--rerun"]))
         .failure()
         .stdout_eq(str![[r#"

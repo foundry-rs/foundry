@@ -2192,7 +2192,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome);
+                persist_run_failures(&config_for_mutation, &outcome, self.rerun);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -2854,13 +2854,8 @@ impl TestArgs {
                     for artifact in &result.counterexample_artifacts {
                         sh_warn!("Counterexample artifact: {}", artifact.path.display())?;
                     }
-                    // The fuzz campaign decides the status of an invariant whose symbolic run is
-                    // incomplete, so its pass would look like a proof.
-                    if result.status.is_success()
-                        && let Some(symbolic) = &result.symbolic
-                        && let Some(incomplete) = &symbolic.incomplete
-                    {
-                        sh_warn!("{name} is not proven: {}", incomplete.reason)?;
+                    if let Some(warning) = result.unproven_warning(name) {
+                        sh_warn!("{warning}")?;
                     }
 
                     if let TestKind::Invariant { metrics, .. } = &result.kind
@@ -3661,8 +3656,12 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-/// Replace the last run failures, clearing the record when the run succeeds.
-fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
+/// Replace the last run failures, clearing the record when the run succeeds. A filter that matches
+/// no test keeps it, unless it came from the record itself.
+fn persist_run_failures(config: &Config, outcome: &TestOutcome, rerun: bool) {
+    if !rerun && outcome.tests().next().is_none() {
+        return;
+    }
     if outcome.failed() == 0 {
         let _ = fs::remove_file(&config.test_failures_file);
     } else if fs::create_file(&config.test_failures_file).is_ok() {
@@ -3717,7 +3716,11 @@ fn junit_xml_report(results: &BTreeMap<String, SuiteResult>, verbosity: u8) -> R
         let mut test_suite = TestSuite::new(suite_name);
         total_duration += suite_result.duration;
         test_suite.set_time(suite_result.duration);
-        test_suite.set_system_out(suite_result.summary());
+        let mut suite_out = suite_result.summary();
+        for warning in &suite_result.warnings {
+            write!(suite_out, "\nWarning: {warning}").unwrap();
+        }
+        test_suite.set_system_out(suite_out);
         for (test_name, test_result) in &suite_result.test_results {
             add_junit_test_cases(&mut test_suite, test_name, test_result, verbosity);
         }
@@ -3844,6 +3847,9 @@ impl JunitOutput {
     /// Renders the suite-level `system-out` payload.
     fn system_out(&self, test_result: &TestResult, test_name: &str) -> String {
         let mut sys_out = format!("{test_result} {test_name} {}", self.result_report);
+        if let Some(warning) = test_result.unproven_warning(test_name) {
+            write!(sys_out, "\nWarning: {warning}").unwrap();
+        }
         self.append_logs(&mut sys_out);
         sys_out
     }

@@ -3,7 +3,10 @@
 //! CI excludes the `test_cmd::symbolic*` modules on targets without z3, so keep tests that need no
 //! solver here to keep running them there.
 
-use super::{symbolic_helpers::json_test_result, symbolic_live::TWO_STEP};
+use super::{
+    symbolic_helpers::{assert_symbolic_witness, json_test_result, symbolic_contract},
+    symbolic_live::TWO_STEP,
+};
 use alloy_primitives::{hex, keccak256};
 use foundry_test_utils::{forgetest_init, util::OutputExt};
 
@@ -2218,5 +2221,58 @@ printf 'unsat\n'
     assert_eq!(
         launches, 2,
         "expected leader to be demoted after 1 overtake despite faster query-1 win, launched {launches} times across {smt_queries} queries"
+    );
+}
+
+// Yices before 2.7 prints a model as `(= <name> <value>)` instead of `define-fun`.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_reads_models_of_old_yices(prj: _, cmd: _) {
+    let bin = prj.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let solver = bin.join("yices-smt2");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'Yices 2.6.4\n'; exit 0; fi
+query=$(cat)
+printf 'sat\n'
+case "$query" in *"(get-model)"*) ;; *) exit 0 ;; esac
+value=909587456804492057758373331930282677
+printf '%s\n' "$query" | sed -n 's/^(declare-fun \([^ ]*\) .*/\1/p' | while read -r name; do
+    printf '(= %s (_ bv%s 256))\n' "$name" "$value"
+    value=803833526154743382482527532547625933
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.integer_encoding = foundry_config::SymbolicIntegerEncoding::Off;
+        config.symbolic.solver = "yices".to_string();
+    });
+    prj.add_test(
+        "SymbolicYicesModel.t.sol",
+        r#"
+contract SymbolicYicesModel {
+    // The local witness search does not find the two prime factors.
+    function checkFactor(uint128 a, uint128 b) public pure {
+        if (a > 1 && b > 1) {
+            assert(uint256(a) * b != 0x69f01dced1399ee0c032eb593b5f49a20be45add27b1a1f58977263a71f1);
+        }
+    }
+}
+"#,
+    );
+
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    cmd.env("PATH", path.unwrap());
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicYicesModel"))).failure().stdout_eq(
+        str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFactor(uint128,uint128) ([METRICS])
+...
+"#]],
     );
 }

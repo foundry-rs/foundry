@@ -321,7 +321,8 @@ impl EquivalenceArgs {
         let logs_differ = both_succeeded && run_a.logs != run_b.logs;
         // The replay has less gas than the memory the check allows can cost.
         let ignored_out_of_gas = self.ignore_out_of_gas && (run_a.out_of_gas || run_b.out_of_gas);
-        let replayed = !(reads_origin && env.origin != env.caller)
+        let separate_origin = reads_origin && env.origin != env.caller;
+        let replayed = !separate_origin
             && !ignored_out_of_gas
             && (run_a.success != run_b.success
                 || run_a.output != run_b.output
@@ -355,7 +356,7 @@ impl EquivalenceArgs {
                         .to_string(),
                 );
             }
-            if env.origin != env.caller {
+            if separate_origin {
                 reasons.push("needs tx.origin to differ from the sender".to_string());
             }
             if ignored_out_of_gas {

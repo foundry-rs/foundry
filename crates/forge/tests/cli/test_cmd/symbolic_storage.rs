@@ -1,3 +1,4 @@
+use alloy_primitives::{Address, B256, U256, bytes};
 use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
@@ -1489,7 +1490,7 @@ contract SymbolicEqualKeys {
 
     // Key equality implied only indirectly through arithmetic exercises the lazy CEGAR loop.
     function checkIndirectEqualKeys(uint256 a, uint256 b) public view {
-        vm.assume((a ^ b) == 0);
+        vm.assume(a | b == a & b);
         uint256 x = arbitrary.balanceOfWord(a);
         uint256 y = arbitrary.balanceOfWord(b);
         assert(x == y);
@@ -2263,8 +2264,335 @@ Ran 7 tests for test/SymbolicStorageLayoutAlias.t.sol:SymbolicStorageLayoutAlias
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKeyBoundedIndexCannotReachListElement(uint256,uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKeyBoundedIndexCannotReachNextSlot(uint256,uint256,uint256) ([METRICS])
 [PASS] checkSymbolicKeyBoundedIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSymbolicKeyIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKeyIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
 Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The slots of a fixed-size array and of the lists of a mapping, of an entry that a condition
+// selects, and of an index that a hash gives are no other mapping entry, unless the index is large.
+#[forgetest_init]
+fn symbolic_storage_layout_compares_indices_and_conditions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageKeys.t.sol",
+        r#"
+contract SymbolicFixedArrayIndex {
+    uint256[4] quarter;
+    mapping(uint256 => uint256)[2] books;
+    mapping(address => mapping(address => uint256)) claims;
+    mapping(address => uint256) balance;
+
+    function checkArrayWriteKeepsBalance(address user, uint256 amount, uint256 i, uint256 value)
+        public
+    {
+        balance[user] = amount;
+        quarter[i] = value;
+        assert(balance[user] == amount);
+    }
+
+    function checkBalanceWriteKeepsArray(address user, uint256 amount, uint256 i) public {
+        require(i < 4);
+        uint256 before = quarter[i];
+        balance[user] = amount;
+        assert(quarter[i] == before);
+    }
+
+    function checkBookWriteKeepsClaims(address a, address b, uint256 i, uint256 id, uint256 value)
+        public
+    {
+        uint256 before = claims[a][b];
+        books[i][id] = value;
+        assert(claims[a][b] == before);
+    }
+
+    function checkHashedIndexKeepsBalance(address user, uint256 amount, uint256 seed) public {
+        balance[user] = amount;
+        quarter[uint256(keccak256(abi.encode(seed))) % 4] = 7;
+        assert(balance[user] == amount);
+    }
+
+    // `i == j`.
+    function checkElementsAreDistinct(uint256 i, uint256 j) public {
+        quarter[i] = 1;
+        quarter[j] = 2;
+        assert(quarter[i] == 1);
+    }
+
+    // `i == j`.
+    function checkBooksAreDistinct(uint256 i, uint256 j, uint256 id) public {
+        books[i][id] = 1;
+        books[j][id] = 2;
+        assert(books[i][id] == 1);
+    }
+
+    // `index == keccak(user, 7) - quarter.slot`.
+    function checkRawIndexReachesNoBalance(address user, uint256 index) public {
+        balance[user] = 1;
+        assembly {
+            sstore(add(quarter.slot, index), 2)
+        }
+        assert(balance[user] == 1);
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicListTail {
+    mapping(address => uint256[]) lists;
+    mapping(address => uint256) balance;
+
+    function fill(uint256[] storage list) internal {
+        list.push(1);
+        list.push(2);
+        list.push(3);
+    }
+
+    function checkSwapAndPopKeepsOtherList(address owner, address other, uint256 i) public {
+        require(owner != other);
+        lists[other].push(9);
+        uint256[] storage list = lists[owner];
+        fill(list);
+        list[i] = list[list.length - 1];
+        list.pop();
+        assert(lists[other][0] == 9);
+    }
+
+    function checkPushAfterWriteKeepsBalance(address user, address owner, uint256 amount, uint256 i)
+        public
+    {
+        balance[user] = amount;
+        uint256[] storage list = lists[owner];
+        fill(list);
+        list[i] = 5;
+        list.push(4);
+        assert(balance[user] == amount);
+    }
+
+    function checkHashedIndexKeepsBalance(address user, address owner, uint256 amount, uint256 seed)
+        public
+    {
+        uint256[] storage list = lists[owner];
+        fill(list);
+        balance[user] = amount;
+        list[uint256(keccak256(abi.encode(seed))) % list.length] = 7;
+        assert(balance[user] == amount);
+    }
+
+    // `owner == other` and `i == 0`.
+    function checkSwapAndPopKeepsFirst(address owner, address other, uint256 i) public {
+        lists[other].push(9);
+        uint256[] storage list = lists[owner];
+        fill(list);
+        list[i] = list[list.length - 1];
+        list.pop();
+        assert(lists[other][0] == 9);
+    }
+}
+
+contract SymbolicOneBitIndex {
+    uint256[] slots;
+    mapping(uint256 => uint256[2]) rounds;
+    mapping(address => uint256[3]) book;
+    mapping(address => uint256) balance;
+
+    function checkDynamicArray(address user, uint256 amount, uint256 epoch) public {
+        slots.push(0);
+        slots.push(0);
+        balance[user] = amount;
+        slots[epoch % 2] = 1;
+        assert(balance[user] == amount);
+    }
+
+    function checkArrayInMapping(address user, uint256 amount, uint256 epoch) public {
+        balance[user] = amount;
+        rounds[7][epoch % 2] = 1;
+        assert(balance[user] == amount);
+    }
+
+    function checkBoolIndex(address user, address other, uint256 amount, uint256 x) public {
+        balance[user] = amount;
+        uint256 i;
+        assembly {
+            i := lt(x, 5)
+        }
+        book[other][i] = 7;
+        assert(balance[user] == amount);
+    }
+
+    // `epoch % 2 == 1`.
+    function checkElementsAreDistinct(uint256 epoch) public {
+        rounds[7][1] = 1;
+        rounds[7][epoch % 2] = 2;
+        assert(rounds[7][1] == 1);
+    }
+}
+
+contract SymbolicChosenPointer {
+    struct Pool {
+        uint256 reserve;
+        uint256 volume;
+    }
+
+    mapping(address => Pool) pools;
+    mapping(address => uint256) balance;
+    Pool main;
+
+    function checkChosenPoolsKeepBalance(
+        address user,
+        address x,
+        address y,
+        uint256 amount,
+        bool flip
+    ) public {
+        balance[user] = amount;
+        Pool storage a = pools[x];
+        Pool storage b = pools[y];
+        (Pool storage from, Pool storage to) = flip ? (a, b) : (b, a);
+        from.volume = 7;
+        to.volume = 8;
+        assert(balance[user] == amount);
+    }
+
+    function checkMainOrPoolKeepsBalance(address user, address x, uint256 amount, bool useMain)
+        public
+    {
+        balance[user] = amount;
+        Pool storage pool = pools[x];
+        Pool storage target = useMain ? main : pool;
+        target.volume = 1;
+        assert(balance[user] == amount);
+    }
+
+    // `x == y`.
+    function checkChosenPoolsAreDistinct(address x, address y, bool flip) public {
+        Pool storage a = pools[x];
+        Pool storage b = pools[y];
+        (Pool storage from, Pool storage to) = flip ? (a, b) : (b, a);
+        from.volume = 7;
+        to.volume = 8;
+        assert(from.volume == 7);
+    }
+}
+
+contract SymbolicFoldedArrayEntry {
+    mapping(uint256 => mapping(uint256 => uint256[4])) values;
+
+    // `a == 7`, `b == 9` and `i == j`.
+    function checkEntriesAreDistinct(uint256 a, uint256 b, uint256 i, uint256 j) public {
+        require(i < 4 && j < 4);
+        values[7][9][i] = 1;
+        values[a][b][j] = 2;
+        assert(values[7][9][i] == 1);
+    }
+}
+"#,
+    );
+
+    // No source spells the key of `RESERVE`, whose slot the optimizer folds.
+    prj.add_lib(
+        "book/Book.sol",
+        r#"
+library Accounts {
+    address internal constant RESERVE = address(uint160(uint256(keccak256("book.reserve"))));
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicChosenFoldedKey.t.sol",
+        r#"
+import {Accounts} from "../lib/book/Book.sol";
+
+contract SymbolicChosenFoldedKey {
+    struct Position {
+        uint256 assets;
+        uint256 debt;
+    }
+
+    mapping(address => Position) positions;
+
+    // `owner == RESERVE` and `isReserve`.
+    function checkOtherDebt(address owner, address other, bool isReserve) public {
+        require(owner != other);
+        Position storage reserve = positions[Accounts.RESERVE];
+        Position storage position = positions[other];
+        positions[owner].debt = 5;
+        (isReserve ? reserve : position).debt = 7;
+        assert(positions[owner].debt == 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicFixedArrayIndex")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicStorageKeys.t.sol:SymbolicFixedArrayIndex
+[PASS] checkArrayWriteKeepsBalance(address,uint256,uint256,uint256) ([METRICS])
+[PASS] checkBalanceWriteKeepsArray(address,uint256,uint256) ([METRICS])
+[PASS] checkBookWriteKeepsClaims(address,address,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBooksAreDistinct(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkElementsAreDistinct(uint256,uint256) ([METRICS])
+[PASS] checkHashedIndexKeepsBalance(address,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRawIndexReachesNoBalance(address,uint256) ([METRICS])
+Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicListTail")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicStorageKeys.t.sol:SymbolicListTail
+[PASS] checkHashedIndexKeepsBalance(address,address,uint256,uint256) ([METRICS])
+[PASS] checkPushAfterWriteKeepsBalance(address,address,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSwapAndPopKeepsFirst(address,address,uint256) ([METRICS])
+[PASS] checkSwapAndPopKeepsOtherList(address,address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicOneBitIndex")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicStorageKeys.t.sol:SymbolicOneBitIndex
+[PASS] checkArrayInMapping(address,uint256,uint256) ([METRICS])
+[PASS] checkBoolIndex(address,address,uint256,uint256) ([METRICS])
+[PASS] checkDynamicArray(address,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkElementsAreDistinct(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicChosenPointer")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicStorageKeys.t.sol:SymbolicChosenPointer
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChosenPoolsAreDistinct(address,address,bool) ([METRICS])
+[PASS] checkChosenPoolsKeepBalance(address,address,address,uint256,bool) ([METRICS])
+[PASS] checkMainOrPoolKeepsBalance(address,address,uint256,bool) ([METRICS])
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // The optimizer folds the slot of `values[7][9]` into a constant that is no fixed slot.
+    prj.update_config(|config| config.optimizer = Some(true));
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicFoldedArrayEntry")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicStorageKeys.t.sol:SymbolicFoldedArrayEntry
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEntriesAreDistinct(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    // Nor is the slot for a key that no search finds, so the words of the two slots decide.
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicChosenFoldedKey")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicChosenFoldedKey.t.sol:SymbolicChosenFoldedKey
+[FAIL: incomplete symbolic execution ([..]] checkOtherDebt(address,address,bool) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -5136,4 +5464,413 @@ contract SymbolicMappingMoves {
 ...
 "#]
     ]);
+}
+
+// z3 reports an error for the model request after `unsat`, which leaves its answer valid however
+// the configuration names z3.
+#[forgetest_init]
+fn symbolic_named_z3_proves_aliasing_reads(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicAliasingReads.t.sol",
+        r#"
+contract SymbolicAliasingReads {
+    mapping(uint256 => uint256) values;
+
+    function checkEqualKeys(uint256 left, uint256 right) public view {
+        uint256 a = values[left];
+        uint256 b = values[right];
+        // Only the solver sees that this makes the keys equal.
+        if (left & right == left | right) assert(a & 0xff == b & 0xff);
+    }
+}
+"#,
+    );
+
+    let z3 = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("z3").with_extension(std::env::consts::EXE_EXTENSION))
+        .find(|path| path.is_file())
+        .expect("z3 is installed");
+    let z3 = z3.to_str().unwrap();
+    for solver in [["--symbolic-solver", z3], ["--symbolic-solver-command", "z3 -in -smt2 -v:0"]] {
+        cmd.forge_fuse().args(symbolic_contract("SymbolicAliasingReads"));
+        assert_symbolic(cmd.args(solver)).success().stdout_eq(str![[r#"
+...
+[PASS] checkEqualKeys(uint256,uint256) ([METRICS])
+...
+"#]]);
+    }
+}
+
+// Code that reverts also gives up the arbitrary storage that it asked for. A value drawn there is
+// none that the account holds after the revert.
+#[forgetest_init]
+fn symbolic_revert_ends_arbitrary_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRevertedStorage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function enableSymbolicStorage(address target) external;
+}
+
+contract Box {
+    mapping(uint256 => uint256) public values;
+}
+
+contract SymbolicRevertedStorage is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    Box box = new Box();
+
+    function revertWithDraw(uint256 key) external {
+        svm.enableSymbolicStorage(address(box));
+        uint256 drawn = box.values(key);
+        assembly {
+            mstore(0, drawn)
+            revert(0, 32)
+        }
+    }
+
+    function draw(uint256 key) internal returns (uint256 drawn) {
+        try this.revertWithDraw(key) {} catch (bytes memory data) {
+            drawn = abi.decode(data, (uint256));
+        }
+    }
+
+    function checkRevertedCall(uint256 key) public {
+        uint256 drawn = draw(key);
+        assert(box.values(key) == drawn);
+    }
+
+    function checkStateRevert(uint256 key) public {
+        uint256 snapshot = vm.snapshotState();
+        svm.enableSymbolicStorage(address(box));
+        uint256 drawn = box.values(key);
+        vm.revertToState(snapshot);
+        assert(box.values(key) == drawn);
+    }
+
+    function checkFixedKey(uint256 key) public {
+        uint256 drawn = draw(5);
+        uint256 value = box.values(key);
+        assert(box.values(5) == drawn || value == 77);
+    }
+
+    function checkReadsAfterRevert(uint256 key) public {
+        draw(key);
+        assert(box.values(key) == box.values(key));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicRevertedStorage"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 4 tests for test/SymbolicRevertedStorage.t.sol:SymbolicRevertedStorage
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkFixedKey(uint256) ([METRICS])
+[PASS] checkReadsAfterRevert(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkRevertedCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkStateRevert(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
+// Only the backend knows what an unwritten slot holds, so a read at a symbolic key returns an
+// unknown value. A read at a key that the path fixes returns the backend's, which is the same
+// value where both keys name one slot.
+#[forgetest_init]
+fn symbolic_relates_reads_of_one_unwritten_slot(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReadsOfOneSlot.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+
+    constructor(address owner) {
+        balanceOf[owner] = 100 ether;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+    }
+
+    function revertWithBalance(address user) external view {
+        uint256 value = balanceOf[user];
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
+    }
+}
+
+contract SymbolicReadsOfOneSlot is Test {
+    Token token = new Token(address(0xA11CE));
+    mapping(address => uint256) balances;
+    mapping(uint256 => uint256[]) lists;
+
+    function checkBranchFixesKey(address user) public view {
+        uint256 balance = balances[user];
+        if (user == address(0xBEEF)) assert(balances[user] == balance);
+    }
+
+    function checkSymbolicKeyFirst(address user) public view {
+        uint256 balance = balances[user];
+        uint256 fixedBalance = balances[address(0xBEEF)];
+        assert(user != address(0xBEEF) || balance == fixedBalance);
+    }
+
+    function checkFixedKeyFirst(address user) public view {
+        uint256 fixedBalance = balances[address(0xBEEF)];
+        uint256 balance = balances[user];
+        assert(user != address(0xBEEF) || balance == fixedBalance);
+    }
+
+    function checkArrayElement(uint256 id, uint256 index) public view {
+        uint256 length = lists[id].length;
+        if (id == 7) assert(lists[7].length == length);
+        if (id == 7 && index == 3) assert(length == 0);
+    }
+
+    // The prank tells the sender from the accounts that the run knows, whose balances it then
+    // reads at fixed keys.
+    function checkTransfer(address from, address to, uint256 amount) public {
+        uint256 balance = token.balanceOf(from);
+        vm.assume(from != to && amount <= balance);
+        vm.prank(from);
+        token.transfer(to, amount);
+        assertEq(token.balanceOf(from), balance - amount);
+    }
+
+    function checkReadInRevertedCall(address user) public view {
+        uint256 balance;
+        try token.revertWithBalance(user) {} catch (bytes memory data) {
+            balance = abi.decode(data, (uint256));
+        }
+        if (user == address(0xBEEF)) assert(token.balanceOf(address(0xBEEF)) == balance);
+    }
+
+    function checkReadBeforeStateRevert(address user) public {
+        uint256 snapshot = vm.snapshotState();
+        uint256 balance = balances[user];
+        vm.revertToState(snapshot);
+        if (user == address(0xBEEF)) assert(balances[address(0xBEEF)] == balance);
+    }
+
+    // The slot of the fixed key holds zero, so no path that assumes another value reads it.
+    function checkAssumedBalance(address user) public view {
+        vm.assume(balances[user] != 0);
+        if (user == address(0xBEEF)) assertGt(balances[address(0xBEEF)], 0);
+    }
+
+    // Other keys keep an unknown value.
+    function checkOtherKey(address user) public view {
+        uint256 fixedBalance = balances[address(0xBEEF)];
+        assert(balances[user] == fixedBalance);
+    }
+
+    function revertWithSlot(address account, uint256 slot) external view {
+        bytes32 value = vm.load(account, bytes32(slot));
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
+    }
+
+    // Arbitrary storage may hold another value than the slot that the reverted call read.
+    function checkArbitraryStorage(address user, uint256 slot) public {
+        vm.deal(user, 1);
+        try this.revertWithSlot(address(0xBEEF), 7) {} catch {}
+        vm.load(user, bytes32(slot + 1));
+        vm.setArbitraryStorage(address(0xBEEF));
+        vm.assume(user == address(0xBEEF));
+        bytes32 drawn = vm.load(address(0xBEEF), bytes32(slot));
+        assert(slot != 7 || drawn == 0);
+    }
+
+    // The free address may name the account with arbitrary storage.
+    function checkArbitraryStorageOfUser(address user, uint256 slot) public {
+        vm.setArbitraryStorage(address(0xBEEF));
+        bytes32 value = vm.load(user, bytes32(slot));
+        vm.assume(slot == 7);
+        vm.load(user, bytes32(uint256(7)));
+        if (user == address(0xBEEF)) assert(value == 0);
+    }
+
+    function checkOwnerBalance(address user) public view {
+        uint256 balance = token.balanceOf(user);
+        if (user == address(0xA11CE)) assert(balance != 100 ether);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicReadsOfOneSlot"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 12 tests for test/SymbolicReadsOfOneSlot.t.sol:SymbolicReadsOfOneSlot
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 7]] checkArbitraryStorage(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 7]] checkArbitraryStorageOfUser(address,uint256) ([METRICS])
+[PASS] checkArrayElement(uint256,uint256) ([METRICS])
+[PASS] checkAssumedBalance(address) ([METRICS])
+[PASS] checkBranchFixesKey(address) ([METRICS])
+[PASS] checkFixedKeyFirst(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay[..]] checkOtherKey(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE]] checkOwnerBalance(address) ([METRICS])
+[PASS] checkReadBeforeStateRevert(address) ([METRICS])
+[PASS] checkReadInRevertedCall(address) ([METRICS])
+[PASS] checkSymbolicKeyFirst(address) ([METRICS])
+[PASS] checkTransfer(address,address,uint256) ([METRICS])
+Suite result: FAILED. 8 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
+// A path that assumed another value for a slot than the one it reads there ends, whatever reads the
+// slot, and hides no failure of another path.
+#[forgetest_init]
+fn symbolic_reads_end_paths_that_assumed_another_value(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReadsOfAssumedSlot.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function snapshotStorage(address target) external returns (uint256);
+}
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+
+    constructor(address owner) {
+        balanceOf[owner] = 100;
+    }
+
+    function set(address user, uint256 balance) external {
+        balanceOf[user] = balance;
+    }
+}
+
+contract SymbolicReadsOfAssumedSlot is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    Token token = new Token(address(0xA11CE));
+    Token hooked = new Token(address(0xA11CE));
+    uint256 replaced;
+
+    function setUp() public {
+        vm.registerSstoreHook(address(hooked), this.onStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32 value, bytes32) external {
+        replaced = uint256(value);
+    }
+
+    // Each of these fails for the owner and the amount 7 only.
+    function checkLoad(address user, uint256 amount) public view {
+        vm.assume(token.balanceOf(user) != 0);
+        bytes32 slot = keccak256(abi.encode(address(0xBEEF), 0));
+        if (user == address(0xBEEF)) assert(vm.load(address(token), slot) != 0);
+        assert(amount != 7);
+    }
+
+    function checkStoreHook(address user, uint256 amount) public {
+        vm.assume(hooked.balanceOf(user) != 0);
+        if (user == address(0xBEEF)) {
+            hooked.set(address(0xBEEF), 3);
+            assert(replaced != 0);
+        }
+        assert(amount != 7);
+    }
+
+    function checkSnapshots(address user, uint256 amount) public {
+        vm.assume(token.balanceOf(user) != 0);
+        if (user == address(0xBEEF)) {
+            uint256 snapshot = svm.snapshotStorage(address(token));
+            token.set(address(0xBEEF), 3);
+            assert(svm.snapshotStorage(address(token)) == snapshot);
+        }
+        assert(amount != 7);
+    }
+
+    // The path that needs the symbolic exponent assumed another balance than it read.
+    function checkUnsupportedStep(address user, uint256 amount) public view {
+        vm.assume(token.balanceOf(user) != 0);
+        if (user == address(0xBEEF)) {
+            uint256 balance = uint256(vm.load(address(token), keccak256(abi.encode(user, 0))));
+            unchecked {
+                if (balance == 0) amount = amount ** amount;
+            }
+        }
+        assert(amount == amount);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicReadsOfAssumedSlot")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicReadsOfAssumedSlot.t.sol:SymbolicReadsOfAssumedSlot
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE, 7]] checkLoad(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE, 7]] checkSnapshots(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000A11cE, 7]] checkStoreHook(address,uint256) ([METRICS])
+[PASS] checkUnsupportedStep(address,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Zero-init storage reads an unwritten slot as zero at a symbolic key, also where the fork holds
+// another value. The fork's value at the fixed key must not end that path.
+#[forgetest_init]
+async fn symbolic_relates_reads_of_one_fork_slot(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let token = Address::repeat_byte(0x70);
+    api.anvil_set_code(token, bytes!("00")).await.unwrap();
+    api.anvil_set_storage_at(token, U256::from(3), B256::from(U256::from(7))).await.unwrap();
+    prj.add_test(
+        "SymbolicForkSlot.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicForkSlot is Test {
+    function read(uint256 slot) internal view returns (uint256) {
+        return uint256(vm.load(0x7070707070707070707070707070707070707070, bytes32(slot)));
+    }
+
+    function checkForkValue(uint256 slot) public view {
+        uint256 value = read(slot);
+        if (slot == 3) assert(value == read(3));
+    }
+
+    /// forge-config: default.symbolic.storage_layout = "zero_init"
+    function checkZeroInit(uint256 slot) public view {
+        read(slot);
+        if (slot == 3) assert(read(3) != 7);
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkSlot")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicForkSlot.t.sol:SymbolicForkSlot
+[PASS] checkForkValue(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[3]] checkZeroInit(uint256) (block: 0) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }

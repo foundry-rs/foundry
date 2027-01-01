@@ -215,12 +215,18 @@ impl SymbolicExecutor {
                 let condition = self.merge_bools(taken, taken_value, fallthrough_value);
                 SymExpr::bool_word(&mut self.cx, condition)
             } else {
-                SymExpr::ite(
-                    &mut self.cx,
-                    taken.clone(),
-                    taken_word.clone(),
-                    fallthrough_word.clone(),
-                )
+                let not_taken = taken.clone().not(&mut self.cx);
+                // As in `merge_bools`, an arm may still hold the branch condition.
+                let mut fix = |word: &SymExpr, holds: &SymBoolExpr, fails: &SymBoolExpr| match word
+                    .bool_word_condition()
+                {
+                    Some(value) if value == *holds => SymExpr::one(&mut self.cx),
+                    Some(value) if value == *fails => SymExpr::zero(&mut self.cx),
+                    _ => word.clone(),
+                };
+                let taken_word = fix(taken_word, taken, &not_taken);
+                let fallthrough_word = fix(fallthrough_word, &not_taken, taken);
+                SymExpr::ite(&mut self.cx, taken.clone(), taken_word, fallthrough_word)
             };
             // A merged word refers to both arms, so merging in a loop can double its size as a
             // tree on every iteration, which the passes that walk it occurrence by occurrence pay.

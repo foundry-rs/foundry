@@ -36,11 +36,14 @@ impl SymbolicExecutor {
 
         let cut_loops = self.cut_loops.len();
         let mut checks = Vec::new();
-        while let Some(outcome) =
+        let mut refuted = false;
+        while let Some(mut outcome) =
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
             if !outcome.failed() {
                 checks.push(outcome.state);
+            } else if !self.base_reads_agree(executor, &mut outcome.state)? {
+                refuted = true;
             } else if let Some(counterexample) =
                 self.invariant_counterexample(kind, steps, &outcome.state, *completed_paths)?
             {
@@ -48,7 +51,7 @@ impl SymbolicExecutor {
             }
         }
         let Some(after_invariant) = after_invariant.filter(|_| !checks.is_empty()) else {
-            return Ok(InvariantCheckOutcome::Completed(checks));
+            return Ok(InvariantCheckOutcome::Completed { checks, refuted });
         };
 
         let mut after_checks = Vec::new();
@@ -59,11 +62,13 @@ impl SymbolicExecutor {
                 invariant_address,
                 after_invariant,
             )?;
-            while let Some(outcome) =
+            while let Some(mut outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
                 if !outcome.failed() {
                     after_checks.push(outcome.state);
+                } else if !self.base_reads_agree(executor, &mut outcome.state)? {
+                    refuted = true;
                 } else if let Some(counterexample) =
                     self.invariant_counterexample(kind, steps, &outcome.state, *completed_paths)?
                 {
@@ -71,7 +76,7 @@ impl SymbolicExecutor {
                 }
             }
         }
-        Ok(InvariantCheckOutcome::Completed(after_checks))
+        Ok(InvariantCheckOutcome::Completed { checks: after_checks, refuted })
     }
 
     /// Returns the states from which a run goes on after a check of `state` whose paths passed in

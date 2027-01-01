@@ -1517,7 +1517,19 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                         .map(ToString::to_string)
                         .eq(cache.remappings.iter().map(ToString::to_string))
                 {
-                    let previous_source_units = cache.preprocessor_source_units.clone();
+                    // With identical paths, extend would restore anything retain removes.
+                    // Compare raw spellings because Path equality normalizes components.
+                    let cached_units = &cache.preprocessor_source_units;
+                    if cached_units.len() == current_source_units.len()
+                        && cached_units
+                            .iter()
+                            .zip(current_source_units)
+                            .all(|(old, new)| old.as_os_str() == new.as_os_str())
+                    {
+                        return (cache, false, discarded_builds);
+                    }
+
+                    let previous_source_units = cached_units.clone();
                     cache
                         .preprocessor_source_units
                         .retain(|path| project.paths.root.join(path).exists());
