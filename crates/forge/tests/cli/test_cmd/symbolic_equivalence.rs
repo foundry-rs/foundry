@@ -6181,3 +6181,63 @@ fn equivalence_tells_slots_with_similar_hashes_apart(cmd: _) {
     let compare_slots = "0x673720926a0c2238a454676e91fb6a69d63e9354145f5260205ff3";
     not_equivalent(&mut cmd, "0x60015f5260205ff3", compare_slots, &[]);
 }
+
+// Where the salt is zero, one code creates the contract at a fixed address and the other at that of
+// a free salt.
+#[forgetest]
+fn equivalence_matches_contracts_with_fixed_and_free_salts(prj: _, cmd: _) {
+    prj.add_source(
+        "Factories.sol",
+        r#"
+contract Wallet {
+    uint256 public limit = 7;
+
+    constructor() payable {}
+}
+
+contract Factory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+
+contract FixedSaltFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        if (salt == 0) return new Wallet{salt: 0, value: msg.value}();
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+
+contract CheckedFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet wallet) {
+        wallet = new Wallet{salt: salt, value: msg.value}();
+        if (salt == 0) {
+            bytes32 codeHash = keccak256(type(Wallet).creationCode);
+            bytes32 hash = keccak256(abi.encodePacked(hex"ff", address(this), uint256(0), codeHash));
+            require(address(wallet) == address(uint160(uint256(hash))));
+        }
+    }
+}
+
+contract HalfValueFactory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        if (salt == 0) return new Wallet{salt: 0, value: msg.value / 2}();
+        return new Wallet{salt: salt, value: msg.value}();
+    }
+}
+"#,
+    );
+    let [factory, fixed, checked, half] = deployed_bytecodes(
+        &mut cmd,
+        ["Factory", "FixedSaltFactory", "CheckedFactory", "HalfValueFactory"],
+    );
+    let args = ["--sig", "deploy(bytes32)"];
+    for other in [&fixed, &checked] {
+        assert_equivalent(&mut cmd, &factory, other, &args);
+        assert_equivalent(&mut cmd, other, &factory, &args);
+    }
+    for (code_a, code_b) in [(&factory, &half), (&half, &factory)] {
+        let out = not_equivalent(&mut cmd, code_a, code_b, &args);
+        assert!(out.contains(&format!("args:   (0x{:064x})", 0)), "{out}");
+    }
+}

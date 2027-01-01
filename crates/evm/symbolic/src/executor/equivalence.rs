@@ -403,8 +403,9 @@ impl SymbolicExecutor {
         Ok(None)
     }
 
-    /// Aligns symbolic `CREATE2` placeholder accounts created on side B with matching side-A
-    /// accounts when the path constraints prove their address words are equal.
+    /// Aligns contracts created on side B with matching side-A accounts when the path constraints
+    /// prove their address words are equal. A contract with a symbolic `CREATE2` address is at a
+    /// placeholder account, unless the path fixed the address before the creation.
     fn align_symbolic_created_accounts(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -420,7 +421,7 @@ impl SymbolicExecutor {
             .iter()
             .copied()
             .filter(|addr| !created_b.contains(addr))
-            .filter_map(|addr| state_a.world.placeholder_word(addr).map(|word| (addr, word)))
+            .map(|addr| (addr, state_a.world.word_for_address(&mut self.cx, addr)))
             .collect::<Vec<_>>();
         if unmatched_a.is_empty() {
             return Ok(());
@@ -429,7 +430,7 @@ impl SymbolicExecutor {
             .iter()
             .copied()
             .filter(|addr| !created_a.contains(addr))
-            .filter_map(|addr| state_b.world.placeholder_word(addr).map(|word| (addr, word)))
+            .map(|addr| (addr, state_b.world.word_for_address(&mut self.cx, addr)))
             .collect::<Vec<_>>();
         if unmatched_b.is_empty() {
             return Ok(());
@@ -453,10 +454,12 @@ impl SymbolicExecutor {
                     continue;
                 }
                 let word_a_addr = word_a.clone().address_operand(&mut self.cx);
-                let neq = SymBoolExpr::eq(&mut self.cx, word_a_addr, word_b_addr.clone())
-                    .not(&mut self.cx);
+                let same = SymBoolExpr::eq(&mut self.cx, word_a_addr, word_b_addr.clone());
+                if same.as_const() == Some(false) {
+                    continue;
+                }
                 let mut check = base_constraints.clone();
-                check.push(neq);
+                check.push(same.not(&mut self.cx));
                 if matches!(self.is_sat_with_state(state_b, &check), Ok(false)) {
                     matched = Some(idx);
                     break;
