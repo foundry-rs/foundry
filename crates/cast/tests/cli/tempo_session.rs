@@ -324,6 +324,30 @@ async fn tempo_session_list_shows_stored_channels(cmd: _) {
 }
 
 #[casttest]
+async fn tempo_session_list_imports_tempo_wallet_channels(cmd: _) {
+    let server = MockServer::spawn(Mock::default()).await;
+    let tempo_home = tempfile::tempdir().unwrap();
+    let channel_id = write_stores(tempo_home.path(), &server).await;
+    // Only the Tempo Wallet 0.x store holds the key and its channel.
+    let store = accounts_store_path(tempo_home.path());
+    let legacy = tempo_home.path().join("wallet").join("store.json");
+    fs::rename(store.parent().unwrap(), legacy.parent().unwrap()).unwrap();
+
+    session(&mut cmd, tempo_home.path())
+        .arg("list")
+        .assert_success()
+        .stdout_eq(channel_row(&server, channel_id))
+        .stderr_eq(format!(
+            "Imported Tempo access keys from {0} into {1}. {0} still holds their private keys, \
+             so `cast wallet session revoke --local` does not erase them there; delete it once \
+             nothing else uses it\n",
+            // Snapbox normalizes the separators in the output to `/`.
+            legacy.display().to_string().replace('\\', "/"),
+            store.display().to_string().replace('\\', "/"),
+        ));
+}
+
+#[casttest]
 async fn tempo_session_close_refunds_unspent_deposit(cmd: _) {
     let server = MockServer::spawn(Mock::default()).await;
     let tempo_home = tempfile::tempdir().unwrap();

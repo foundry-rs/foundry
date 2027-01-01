@@ -9,9 +9,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use foundry_cli::json::{
     JsonError, JsonMessage, print_json_success, print_json_success_with_warnings,
 };
-use foundry_common::{
-    sh_err, sh_println, sh_status, sh_warn, shell, tempo::tempo_accounts_store_path,
-};
+use foundry_common::{sh_err, sh_println, sh_status, sh_warn, shell, tempo::tempo_accounts_store};
 use mpp::{
     client::{
         TempoAccountsProvider, TempoNetwork,
@@ -141,10 +139,10 @@ struct ClosedChannel {
     refunded: Option<u128>,
 }
 
-/// The Tempo Accounts store that pays 402 challenges, and the channel store beside it.
+/// The Tempo Accounts store that pays 402 challenges, and the channel store beside it. Resolving
+/// them imports the Tempo Wallet 0.x store and its channels first, as the paid RPC transport does.
 fn store_paths() -> Result<(PathBuf, PathBuf)> {
-    let accounts = tempo_accounts_store_path()
-        .ok_or_else(|| eyre!("could not find the home directory for the Tempo key store"))?;
+    let accounts = tempo_accounts_store()?.path().to_path_buf();
     let channels = accounts.with_file_name("channels.db");
     Ok((accounts, channels))
 }
