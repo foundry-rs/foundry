@@ -1987,25 +1987,15 @@ impl<'sess> State<'sess, '_> {
     }
 
     fn print_remaining_comments(&mut self, skip_leading_ws: bool) {
-        // If there aren't any remaining comments, then we need to manually
-        // make sure there is a line break at the end.
-        if self.peek_comment().is_none() && !self.is_bol_or_only_ind() {
+        let config = if skip_leading_ws {
+            CommentConfig::skip_leading_ws(false)
+        } else {
+            CommentConfig::default()
+        };
+        self.print_comments(self.file.end_position(), config);
+        // The code or a copied comment before the end may have left its line open.
+        if !self.is_bol_or_only_ind() {
             self.hardbreak();
-            return;
-        }
-
-        let mut is_leading = true;
-        while let Some(cmnt) = self.next_comment() {
-            if cmnt.style.is_blank() && skip_leading_ws && is_leading {
-                continue;
-            }
-
-            is_leading = false;
-            if let Some(cmnt) = self.handle_comment(cmnt, false, 0) {
-                self.print_comment(cmnt, CommentConfig::default());
-            } else if self.peek_comment().is_none() && !self.is_bol_or_only_ind() {
-                self.hardbreak();
-            }
         }
     }
 

@@ -4446,3 +4446,15 @@ fn one_line_doc_blocks_are_not_indented() {
         );
     }
 }
+
+#[test]
+fn last_comments_stay_on_one_line() {
+    for source in [
+        "contract C {}\n\n/* a */ // b\n",
+        "contract C {}\n/* a */ /* b */ // c\n",
+        "contract C {}\n/* a */ /* b */ /* c */\n",
+        "/* a */ /* b */ // c\n",
+    ] {
+        assert_formatted(source, source);
+    }
+}
