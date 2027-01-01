@@ -391,6 +391,13 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
+    /// Returns the position of the `\n` if a CRLF line break is at `pos`. Otherwise, returns `pos`.
+    ///
+    /// A directive that disables the line which the break ends includes the `\r`.
+    fn skip_carriage_return(&self, pos: BytePos) -> BytePos {
+        if self.char_at(pos) == Some('\r') { pos + BytePos(1) } else { pos }
+    }
+
     /// Returns whether only whitespace precedes the span on its first line, and only whitespace
     /// or a line comment follows it on its last line.
     fn has_no_code_on_its_lines(&self, span: Span) -> bool {
@@ -513,7 +520,7 @@ impl<'sess> State<'sess, '_> {
         // Update cursor. Nothing is left to copy behind a disabled line, except the `\r` of a CRLF
         // line break.
         let hi = span.hi();
-        let lf = if self.char_at(hi) == Some('\r') { hi + BytePos(1) } else { hi };
+        let lf = self.skip_carriage_return(hi);
         let is_rest_disabled = self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
         self.cursor.advance_to(hi, !is_rest_disabled);
     }
@@ -838,7 +845,7 @@ impl<'sess> State<'sess, '_> {
         let hi = self.skip_trailing_spaces(token.hi());
         // Whether the token ends its line and the next line is disabled. A disabled line starts
         // after the `\n` of a CRLF line break, so the `\r` before it is not disabled.
-        let lf = if self.char_at(hi) == Some('\r') { hi + BytePos(1) } else { hi };
+        let lf = self.skip_carriage_return(hi);
         let before_disabled_line = self.char_at(lf) == Some('\n')
             && self.inline_config.is_disabled(Span::new(lf, lf + BytePos(1)));
         // An enabled token that ends its line before a disabled one leaves the cursor before it,

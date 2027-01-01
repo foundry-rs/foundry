@@ -4387,3 +4387,28 @@ fn partly_disabled_blocks_keep_their_braces() {
 ";
     assert_formatted_with(config, source, expected);
 }
+
+#[test]
+fn code_behind_disabled_braces_ignores_the_line_ending() {
+    let config = FormatterConfig { style: IndentStyle::Tab, ..Default::default() };
+    let source = r"contract C {
+    function f() public {
+        do {
+            a();
+            // forgefmt: disable-next-line
+        }
+        while (b);
+    }
+}
+";
+    let expected = r"contract C {
+	function f() public {
+		do {
+			a();
+			// forgefmt: disable-next-line
+		} while (b);
+	}
+}
+";
+    assert_formatted_with(config, source, expected);
+}

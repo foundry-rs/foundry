@@ -2440,7 +2440,8 @@ impl<'ast> State<'_, 'ast> {
                 if !self.print_disabled_gap(self.cursor.pos, body.span.lo()) {
                     self.nbsp();
                 }
-                let tail = span.with_lo(self.skip_trailing_spaces(body.span.hi()));
+                let tail_lo = self.skip_trailing_spaces(body.span.hi());
+                let tail = span.with_lo(self.skip_carriage_return(tail_lo));
                 self.drop_blank_lines(tail);
                 if self.inline_config.is_partially_disabled(tail) {
                     self.print_stmt_as_block(body, body.span.hi(), false);
