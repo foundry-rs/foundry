@@ -413,10 +413,11 @@ impl<'ast> State<'_, 'ast> {
         comment_lo: Option<BytePos>,
     ) -> usize {
         let mut state = self.statement_sizing_state();
+        let lo = comment_lo.unwrap_or(block.span.lo());
+        state.comments = self.comments.in_span(block.span.with_lo(lo));
         state.inline_yul_block = true;
         state.print_yul_block(block, block.span, false);
-        let lo = comment_lo.unwrap_or(block.span.lo());
-        state.s.eof().len() + self.estimate_comments_size(block.span.with_lo(lo))
+        state.s.eof().len()
     }
 
     fn estimate_yul_header_params_size(&mut self, func: &yul::Function<'_>) -> usize {

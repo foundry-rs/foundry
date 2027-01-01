@@ -5278,3 +5278,44 @@ fn one_line_yul_blocks_respect_narrow_limits() {
         assert_formatted_with(config(), expected, expected);
     }
 }
+
+#[test]
+fn yul_blocks_are_measured_with_their_comments() {
+    let source = r#"contract C {
+    function f() external {
+        assembly { function g(a, b) -> c { f( /* c */ a, b) } }
+    }
+}
+"#;
+    for (line_length, expected) in [
+        (63, source),
+        (
+            62,
+            r#"contract C {
+    function f() external {
+        assembly {
+            function g(a, b) -> c { f( /* c */ a, b) }
+        }
+    }
+}
+"#,
+        ),
+        (
+            53,
+            r#"contract C {
+    function f() external {
+        assembly {
+            function g(a, b) -> c {
+                f( /* c */ a, b)
+            }
+        }
+    }
+}
+"#,
+        ),
+    ] {
+        let config = FormatterConfig { line_length, ..Default::default() };
+        assert_formatted_with(config.clone(), source, expected);
+        assert_formatted_with(config, expected, expected);
+    }
+}

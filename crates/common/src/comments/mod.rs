@@ -52,6 +52,12 @@ impl Comments {
         self.comments.iter()
     }
 
+    /// Returns copies of the comments in `span`.
+    pub fn in_span(&self, span: Span) -> Self {
+        let comments = self.iter().skip_while(|cmnt| cmnt.pos() < span.lo());
+        Self { comments: comments.take_while(|cmnt| cmnt.pos() < span.hi()).cloned().collect() }
+    }
+
     /// Adds a new comment at the beginning of the list.
     ///
     /// Should only be used when comments are gathered scattered, and must be manually sorted.
