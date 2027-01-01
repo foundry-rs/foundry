@@ -1142,52 +1142,33 @@ mod tests {
             url: url.to_string(),
             evm_opts: Default::default(),
         };
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            false,
-            Some((resolved.clone(), resolved.block())),
-            sender,
-        );
+        let mut pending_after = |fork, prewarm| {
+            let (sender, _) = oneshot_channel();
+            handler.create_fork_with_identity(
+                fork,
+                None,
+                prewarm,
+                Some((resolved.clone(), resolved.block())),
+                sender,
+            );
+            handler.pending_tasks.len()
+        };
+
+        pending_after(fork.clone(), false);
         fork.evm_opts.no_fork_bal = true;
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            false,
-            Some((resolved.clone(), resolved.block())),
-            sender,
+        assert_eq!(
+            pending_after(fork.clone(), false),
+            2,
+            "each fork must retain its opt-out policy"
         );
-        assert_eq!(handler.pending_tasks.len(), 2, "each fork must retain its opt-out policy");
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            false,
-            Some((resolved.clone(), resolved.block())),
-            sender,
-        );
-        assert_eq!(handler.pending_tasks.len(), 2, "identical policies can share creation");
+        assert_eq!(pending_after(fork.clone(), false), 2, "identical policies can share creation");
         fork.evm_opts.no_fork_bal = false;
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            true,
-            Some((resolved.clone(), resolved.block())),
-            sender,
+        assert_eq!(
+            pending_after(fork.clone(), true),
+            3,
+            "prewarming must not join ordinary creation"
         );
-        assert_eq!(handler.pending_tasks.len(), 3, "prewarming must not join ordinary creation");
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork,
-            None,
-            true,
-            Some((resolved.clone(), resolved.block())),
-            sender,
-        );
-        assert_eq!(handler.pending_tasks.len(), 3, "matching prewarm requests can share creation");
+        assert_eq!(pending_after(fork, true), 3, "matching prewarm requests can share creation");
     }
 
     #[test]
