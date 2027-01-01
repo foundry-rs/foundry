@@ -551,17 +551,6 @@ impl ContractSources {
         candidates.find(|artifact| !artifact.functions(init_code).entries.is_empty()).or(first)
     }
 
-    /// Returns all (name, bytecode, source) sets.
-    pub fn entries(&self) -> impl Iterator<Item = (&str, &ArtifactData, &SourceData)> {
-        self.artifacts_by_name.iter().flat_map(|(name, artifacts)| {
-            artifacts.iter().filter_map(|artifact| {
-                let source =
-                    self.sources_by_id.get(artifact.build_id.as_str())?.get(&artifact.file_id)?;
-                Some((name.as_str(), artifact, source.as_ref()))
-            })
-        })
-    }
-
     /// Returns the source map element at `pc` of the code of `artifact`, with the source that it
     /// points into.
     pub fn source_mapping_in(
