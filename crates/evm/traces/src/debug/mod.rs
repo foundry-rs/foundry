@@ -8,7 +8,10 @@ use alloy_dyn_abi::{DynSolType, DynSolValue, parser::Storage};
 use alloy_primitives::{U256, keccak256};
 use evm2::interpreter::opcode::OpCode;
 use foundry_common::fmt::format_token;
-use foundry_compilers::{artifacts::sourcemap::Jump, buildinfo::SourceEdit};
+use foundry_compilers::{
+    artifacts::sourcemap::{Jump, SourceElement},
+    buildinfo::SourceEdit,
+};
 pub use functions::{AbiType, FunctionInfo, LibrarySignature, SourceFunction};
 use functions::{names_agree, without_number};
 pub use internal_calls::{CallConvention, CodeFunctions, FunctionEntry, UnlistedFunction};
@@ -100,7 +103,7 @@ impl DebugTraceIdentifier {
             calldata: node.trace.data.as_ref(),
             is_dispatched: &is_dispatched,
             callee_name: &callee_name,
-            from_source_map: &|step| source_map_function(node, sources, artifact, step),
+            from_source_map: &|step| source_map_function(&src_map, artifact, step),
         };
         let calls = track_internal_calls(&node.trace.steps, &context);
         for internal_call in calls {
@@ -231,19 +234,11 @@ pub struct Param {
 ///
 /// This is how functions that `functionDebugData` does not list are found, such as inline assembly
 /// functions in legacy codegen.
-fn source_map_function(
-    node: &CallTraceNode,
-    sources: &ContractSources,
+fn source_map_function<'a>(
+    src_map: &impl Fn(usize) -> Option<(SourceElement, &'a SourceData)>,
     artifact: &ArtifactData,
     step: usize,
 ) -> Option<SourceMapFunction> {
-    let src_map = |step: usize| {
-        sources.source_mapping_in(
-            artifact,
-            node.trace.steps.get(step)?.pc,
-            node.trace.kind.is_any_create(),
-        )
-    };
     let (jump, _) = src_map(step)?;
     if jump.jump() != Jump::In {
         return None;
