@@ -16,6 +16,7 @@ use foundry_evm::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::BuildHasher,
     ops::Range,
 };
 
@@ -45,8 +46,8 @@ pub(in crate::runtime) struct ConstraintFacts {
 
 /// Caches and the shared visit budget of one bound analysis.
 struct BoundAnalysis {
-    upper: HashMap<SymExpr, Option<usize>>,
-    lower: HashMap<SymExpr, usize>,
+    upper: HashMap<SymExpr, U256>,
+    lower: HashMap<SymExpr, U256>,
     ordering: HashMap<(SymExpr, SymExpr), bool>,
     remaining: usize,
 }
@@ -62,18 +63,12 @@ impl Default for BoundAnalysis {
     }
 }
 
-/// Returns the tighter of two optional upper bounds.
-fn min_bound(left: Option<usize>, right: Option<usize>) -> Option<usize> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (left, right) => left.or(right),
-    }
-}
-
 #[derive(Default)]
 struct SimplifyCache {
     words: HashMap<SymExpr, SymExpr>,
     bools: HashMap<SymBoolExpr, SymBoolExpr>,
+    /// The words that each selection compares, see [`compared_words`].
+    compared: HashMap<SymExpr, u64>,
 }
 
 impl ConstraintFacts {
@@ -580,7 +575,15 @@ fn simplify_expr_cached(
             } else {
                 let mut then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
                 if let Some((lhs, value)) = eq_expr_const(&condition) {
-                    then_expr = prune_ite_under_eq_const(cx, &then_expr, lhs, value, facts);
+                    then_expr = prune_ite_under_eq_const(
+                        cx,
+                        &then_expr,
+                        lhs,
+                        value,
+                        facts,
+                        &mut cache.compared,
+                        &mut HashMap::default(),
+                    );
                 }
                 let else_expr = simplify_expr_cached(cx, else_expr, model, facts, cache);
                 SymExpr::ite(cx, condition, then_expr, else_expr)
@@ -605,36 +608,92 @@ fn eq_expr_const(cond: &SymBoolExpr) -> Option<(&SymExpr, U256)> {
 
 /// Prunes nested `Ite` conditions of the form `other == const` along a spine under the local
 /// assumption `assumed_lhs == assumed_const` combined with `facts`.
+///
+/// Selections share their arms, as the bytes of a word that was copied several times do. So
+/// `compared` skips those that the assumption cannot decide, and `pruned` keeps the results of the
+/// others.
 fn prune_ite_under_eq_const(
     cx: &mut SymCx,
     expr: &SymExpr,
     assumed_lhs: &SymExpr,
     assumed_const: U256,
     facts: &ConstraintFacts,
+    compared: &mut HashMap<SymExpr, u64>,
+    pruned: &mut HashMap<SymExpr, SymExpr>,
 ) -> SymExpr {
     let SymExprKind::Ite(cond, inner_then, inner_else) = expr.kind() else {
         return expr.clone();
     };
+    if compared_words(expr, facts, compared) & word_bit(assumed_lhs, facts, compared) == 0 {
+        return expr.clone();
+    }
+    if let Some(result) = pruned.get(expr) {
+        return result.clone();
+    }
     let mut prune = |branch: &SymExpr| {
         ensure_sufficient_stack(|| {
-            prune_ite_under_eq_const(cx, branch, assumed_lhs, assumed_const, facts)
+            prune_ite_under_eq_const(
+                cx,
+                branch,
+                assumed_lhs,
+                assumed_const,
+                facts,
+                compared,
+                pruned,
+            )
         })
     };
-    if let Some((inner_lhs, inner_const)) = eq_expr_const(cond) {
+    let decided = eq_expr_const(cond).and_then(|(inner_lhs, inner_const)| {
         let relation = facts.class_eq(assumed_lhs, inner_lhs);
         if inner_lhs == assumed_lhs || relation == Some(true) {
-            return prune(if inner_const == assumed_const { inner_then } else { inner_else });
+            Some(if inner_const == assumed_const { inner_then } else { inner_else })
+        } else {
+            (inner_const == assumed_const && relation == Some(false)).then_some(inner_else)
         }
-        if inner_const == assumed_const && relation == Some(false) {
-            return prune(inner_else);
-        }
-    }
-    let pruned_then = prune(inner_then);
-    let pruned_else = prune(inner_else);
-    if pruned_then == *inner_then && pruned_else == *inner_else {
-        expr.clone()
+    });
+    let result = if let Some(branch) = decided {
+        prune(branch)
     } else {
-        SymExpr::ite(cx, cond.clone(), pruned_then, pruned_else)
+        let pruned_then = prune(inner_then);
+        let pruned_else = prune(inner_else);
+        if pruned_then == *inner_then && pruned_else == *inner_else {
+            expr.clone()
+        } else {
+            SymExpr::ite(cx, cond.clone(), pruned_then, pruned_else)
+        }
+    };
+    pruned.insert(expr.clone(), result.clone());
+    result
+}
+
+/// Returns the [`word_bit`] of each word that a condition along the spine of `expr` compares with
+/// a constant.
+fn compared_words(
+    expr: &SymExpr,
+    facts: &ConstraintFacts,
+    compared: &mut HashMap<SymExpr, u64>,
+) -> u64 {
+    let SymExprKind::Ite(cond, then_expr, else_expr) = expr.kind() else {
+        return 0;
+    };
+    if let Some(words) = compared.get(expr) {
+        return *words;
+    }
+    let mut words = eq_expr_const(cond).map_or(0, |(word, _)| word_bit(word, facts, compared));
+    for arm in [then_expr, else_expr] {
+        words |= ensure_sufficient_stack(|| compared_words(arm, facts, compared));
+    }
+    compared.insert(expr.clone(), words);
+    words
+}
+
+/// Returns the bit that stands for `word`. Words that [`ConstraintFacts::class_eq`] may relate
+/// share one, and other words may.
+fn word_bit(word: &SymExpr, facts: &ConstraintFacts, compared: &HashMap<SymExpr, u64>) -> u64 {
+    if facts.eq_classes.contains_key(word) {
+        1
+    } else {
+        2 << (compared.hasher().hash_one(word) % 63)
     }
 }
 
@@ -1138,8 +1197,8 @@ impl PathState {
         self.function_mocks = state.function_mocks.clone();
     }
 
-    /// Loads a 32-byte word from memory, peeling top-level byte `Ite` guards already decided by
-    /// the path constraints before reassembling the word.
+    /// Loads a 32-byte word from memory. For a symbolic offset, the top-level `Ite` guards of the
+    /// word or of its bytes that the path constraints already decide are peeled.
     ///
     /// This only simplifies the returned word without writing back to memory. Running before a
     /// deferred feasibility check is sound because `self.constraints` and
@@ -1147,27 +1206,29 @@ impl PathState {
     pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
         let minimum_offset = self.lower_bound_usize(&offset);
         let maximum_offset = self.upper_bound_usize(cx, &offset);
+        let selected = offset.as_const().is_none();
         let bytes =
             self.frame.memory.load_word_bytes_offset(cx, offset, minimum_offset, maximum_offset);
-        if let Some(word) = bytes.try_word_at(cx, 0) {
-            return word;
-        }
-        let mut raw = (0..32).map(|idx| bytes.byte(cx, idx)).collect::<Vec<_>>();
+        let mut parts = match bytes.try_word_at(cx, 0) {
+            Some(word) if !selected => return word,
+            Some(word) => vec![word],
+            None => (0..32).map(|idx| bytes.byte(cx, idx)).collect(),
+        };
         if !self.constraints.is_empty()
-            && raw.iter().any(|byte| matches!(byte.kind(), SymExprKind::Ite(..)))
+            && parts.iter().any(|part| matches!(part.kind(), SymExprKind::Ite(..)))
         {
             let facts = ConstraintFacts::cached(cx, &self.constraints);
-            for byte in &mut raw {
-                while let SymExprKind::Ite(cond, then_expr, else_expr) = byte.kind() {
+            for part in &mut parts {
+                while let SymExprKind::Ite(cond, then_expr, else_expr) = part.kind() {
                     match facts.eval_known_bool(cond) {
-                        Some(true) => *byte = then_expr.clone(),
-                        Some(false) => *byte = else_expr.clone(),
+                        Some(true) => *part = then_expr.clone(),
+                        Some(false) => *part = else_expr.clone(),
                         None => break,
                     }
                 }
             }
         }
-        SymExpr::from_bytes(cx, raw)
+        if let [word] = &parts[..] { word.clone() } else { SymExpr::from_bytes(cx, parts) }
     }
 
     pub(crate) fn copy_call_output_offset(
@@ -1176,7 +1237,7 @@ impl PathState {
         dest: SymExpr,
         size: &BoundedCopySize,
     ) -> Result<(), SymbolicError> {
-        let dest = self.memory_offset(cx, dest);
+        let dest = self.memory_offset(dest);
         let CallFrame { memory, return_data, .. } = &mut self.frame;
         memory.copy_call_output_offset(cx, dest, size, return_data)
     }
@@ -1195,21 +1256,26 @@ impl PathState {
 
     /// Returns the memory offset `word` with the bounds that this path puts on it.
     ///
-    /// Without an upper bound, the positions after `word` may wrap around to zero, which only a
-    /// range of size zero allows, so there is no lower bound either.
-    pub(crate) fn memory_offset(&self, cx: &mut SymCx, word: SymExpr) -> MemoryOffset {
-        let maximum = self.upper_bound_usize(cx, &word);
-        let minimum = maximum.map_or(0, |_| self.lower_bound_usize(&word));
-        MemoryOffset { word, minimum, maximum }
+    /// The positions of a range after a very large `word` may wrap around to zero, which only a
+    /// range of size zero allows, so such a word has no lower bound.
+    pub(crate) fn memory_offset(&self, word: SymExpr) -> MemoryOffset {
+        let bounds = &mut BoundAnalysis::default();
+        let maximum = self.expr_upper_bound(&word, bounds);
+        let minimum = if maximum <= U256::MAX - U256::from(usize::MAX) {
+            self.expr_lower_bound(&word, bounds).saturating_to()
+        } else {
+            0
+        };
+        MemoryOffset { word, minimum, maximum: usize::try_from(maximum).ok() }
     }
 
     pub(crate) fn upper_bound_usize(&self, _cx: &mut SymCx, expr: &SymExpr) -> Option<usize> {
-        self.expr_upper_bound_usize_cached(expr, &mut BoundAnalysis::default())
+        usize::try_from(self.expr_upper_bound(expr, &mut BoundAnalysis::default())).ok()
     }
 
     /// Returns a conservative lower bound for values representable as host memory offsets.
     pub(crate) fn lower_bound_usize(&self, expr: &SymExpr) -> usize {
-        self.expr_lower_bound_usize(expr, &mut BoundAnalysis::default())
+        self.expr_lower_bound(expr, &mut BoundAnalysis::default()).saturating_to()
     }
 
     pub(crate) fn constrained_word(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
@@ -1497,12 +1563,12 @@ impl PathState {
         self.expected_emits = reverted.expected_emits;
     }
 
-    /// Returns whether a reverted top-level call that led from `before` to this state left
-    /// anything behind that a later call or check can observe.
+    /// Returns whether the top-level call that led from `before` to this state left anything
+    /// behind that a later call or check can observe.
     ///
     /// If not, a concrete sequence reaches the same state without the call, so whatever can follow
     /// here can also follow `before`. All fields are listed, so that a new one has to be sorted in.
-    pub(crate) fn reverted_call_changed_state(&self, before: &Self) -> bool {
+    pub(crate) fn call_changed_state(&self, before: &Self) -> bool {
         let Self {
             block,
             gas_price,
@@ -1526,6 +1592,11 @@ impl PathState {
             storage_load_hooks,
             storage_store_hooks,
             mapping_storage_store_hooks,
+            // Only a successful call hands these on.
+            expected_revert_failed,
+            storage_hook_active,
+            pending_storage_hook_revert,
+            persistent_writes,
             // Only matter to an expectation that is pending, which counts as a change below.
             first_failed_callee: _,
             first_reverted_callee: _,
@@ -1537,8 +1608,7 @@ impl PathState {
             svm_returns: _,
             random_returns: _,
             recorded_logs_generation: _,
-            // A reverted call does not hand these on, or the next call starts without them.
-            expected_revert_failed: _,
+            // The next call starts without them, or keeps them for the whole run.
             depth: _,
             call_depth: _,
             call_depth_base: _,
@@ -1557,9 +1627,6 @@ impl PathState {
             skip_payloads: _,
             memory_halt_pc: _,
             mapping_hook_keccak_preimages: _,
-            storage_hook_active: _,
-            pending_storage_hook_revert: _,
-            persistent_writes: _,
             // Only fuzz tests and equivalence checks use these.
             reverter: _,
             unknown_calls: _,
@@ -1588,7 +1655,11 @@ impl PathState {
             || *storage_load_hooks != before.storage_load_hooks
             || *storage_store_hooks != before.storage_store_hooks
             || *mapping_storage_store_hooks != before.mapping_storage_store_hooks
-            || world.reverted_call_changed_state(&before.world)
+            || *expected_revert_failed != before.expected_revert_failed
+            || *storage_hook_active != before.storage_hook_active
+            || *pending_storage_hook_revert != before.pending_storage_hook_revert
+            || persistent_writes.len() != before.persistent_writes.len()
+            || world.call_changed_state(&before.world)
     }
 
     /// Returns `true` if the path can be materialized into a replayable corpus seed.
@@ -1617,126 +1688,108 @@ impl PathState {
         needs_check
     }
 
-    fn expr_upper_bound_usize_cached(
-        &self,
-        expr: &SymExpr,
-        bounds: &mut BoundAnalysis,
-    ) -> Option<usize> {
+    /// Returns an upper bound of `expr` on this path, `U256::MAX` if the analysis finds none.
+    fn expr_upper_bound(&self, expr: &SymExpr, bounds: &mut BoundAnalysis) -> U256 {
         if let Some(bound) = bounds.upper.get(expr) {
             return *bound;
         }
         if let Some(value) = expr.as_const() {
-            return usize::try_from(value).ok();
+            return value;
         }
 
-        let constraint_bound = self.constraint_upper_bound_usize(expr);
-        let structural_bound = bounds.remaining.checked_sub(1).and_then(|next| {
+        let constraint_bound = self.constraint_upper_bound(expr);
+        let structural_bound = bounds.remaining.checked_sub(1).map(|next| {
             bounds.remaining = next;
             match expr.kind() {
-                SymExprKind::TernOp(SymTernOp::MulDiv, ..) => None,
-                SymExprKind::TernOp(_, _, _, modulus) => match modulus.as_const() {
-                    Some(modulus) if modulus.is_zero() => Some(0),
-                    Some(modulus) => usize::try_from(modulus - U256::ONE).ok(),
-                    None => self
-                        .expr_upper_bound_usize_cached(modulus, bounds)
-                        .and_then(|bound| bound.checked_sub(1)),
-                },
+                SymExprKind::TernOp(SymTernOp::MulDiv, ..) => U256::MAX,
+                // A zero modulus gives zero.
+                SymExprKind::TernOp(_, _, _, modulus) => {
+                    self.expr_upper_bound(modulus, bounds).saturating_sub(U256::ONE)
+                }
                 SymExprKind::Ite(condition, left, right) => {
-                    let left_bound = self.expr_upper_bound_usize_cached(left, bounds);
-                    let right_bound = self.expr_upper_bound_usize_cached(right, bounds);
+                    let left_bound = self.expr_upper_bound(left, bounds);
+                    let right_bound = self.expr_upper_bound(right, bounds);
                     let remaining = &mut bounds.remaining;
-                    match (left_bound, right_bound) {
-                        (Some(left_bound), Some(right_bound)) => Some(left_bound.max(right_bound)),
-                        (None, Some(right_bound)) => condition
-                            .implies_unsigned_less_or_equal(true, left, right, remaining)
-                            .then_some(right_bound),
-                        (Some(left_bound), None) => condition
-                            .implies_unsigned_less_or_equal(false, right, left, remaining)
-                            .then_some(left_bound),
-                        (None, None) => None,
+                    // The larger bound does not count where the condition orders the operands.
+                    if left_bound > right_bound
+                        && condition.implies_unsigned_less_or_equal(true, left, right, remaining)
+                    {
+                        right_bound
+                    } else if right_bound > left_bound
+                        && condition.implies_unsigned_less_or_equal(false, right, left, remaining)
+                    {
+                        left_bound
+                    } else {
+                        left_bound.max(right_bound)
                     }
                 }
                 SymExprKind::BinOp(op, left, right) => match op {
-                    SymBinOp::Add => self
-                        .expr_upper_bound_usize_cached(left, bounds)?
-                        .checked_add(self.expr_upper_bound_usize_cached(right, bounds)?),
-                    SymBinOp::Mul => self
-                        .expr_upper_bound_usize_cached(left, bounds)?
-                        .checked_mul(self.expr_upper_bound_usize_cached(right, bounds)?),
-                    SymBinOp::UDiv => {
-                        let left = self.expr_upper_bound_usize_cached(left, bounds)?;
-                        match right.as_const()? {
-                            divisor if divisor.is_zero() => Some(0),
-                            divisor => Some(left / usize::try_from(divisor).ok()?),
-                        }
-                    }
+                    SymBinOp::Add => match self.expr_upper_bound(left, bounds) {
+                        U256::MAX => U256::MAX,
+                        left => left.saturating_add(self.expr_upper_bound(right, bounds)),
+                    },
+                    SymBinOp::Mul => match self.expr_upper_bound(left, bounds) {
+                        U256::MAX => U256::MAX,
+                        left => left.saturating_mul(self.expr_upper_bound(right, bounds)),
+                    },
+                    SymBinOp::UDiv => match right.as_const() {
+                        Some(divisor) => self
+                            .expr_upper_bound(left, bounds)
+                            .checked_div(divisor)
+                            .unwrap_or_default(),
+                        None => U256::MAX,
+                    },
                     SymBinOp::URem => match right.as_const() {
-                        Some(divisor) if divisor.is_zero() => Some(0),
-                        Some(divisor) => usize::try_from(divisor - U256::ONE).ok(),
-                        None => self.expr_upper_bound_usize_cached(left, bounds),
+                        Some(divisor) => divisor.saturating_sub(U256::ONE),
+                        None => self.expr_upper_bound(left, bounds),
                     },
                     SymBinOp::And => {
-                        let left_bound = self.expr_upper_bound_usize_cached(left, bounds);
-                        min_bound(left_bound, self.expr_upper_bound_usize_cached(right, bounds))
+                        let left_bound = self.expr_upper_bound(left, bounds);
+                        left_bound.min(self.expr_upper_bound(right, bounds))
                     }
-                    SymBinOp::Shr => {
-                        let shift = right.as_const()?;
-                        if shift >= U256::from(256) {
-                            return Some(0);
-                        }
-                        let shift = usize::try_from(shift).ok()?;
-                        let shifted_bound =
-                            self.expr_upper_bound_usize_cached(left, bounds).map(|left| {
-                                if shift >= usize::BITS as usize { 0 } else { left >> shift }
-                            });
-                        // Any word shifted right by `shift` is below `2^(256 - shift)`, which
-                        // bounds field extractions such as `(x << 48) >> 232` whose operand has
-                        // no bound.
-                        let word_bound = shift
-                            .checked_sub(256 - usize::BITS as usize)
-                            .map(|excess| usize::MAX >> excess);
-                        min_bound(shifted_bound, word_bound)
-                    }
-                    SymBinOp::Sub => {
-                        if let Some(difference) = left
-                            .constant_difference(right)
-                            .and_then(|difference| usize::try_from(difference).ok())
-                        {
-                            return Some(difference);
-                        }
-                        let left_bound = self.expr_upper_bound_usize_cached(left, bounds)?;
-                        self.expressions_are_unsigned_ordered(right, left, bounds)
-                            .then_some(left_bound)
-                    }
-                    SymBinOp::Shl => match right.as_const() {
-                        Some(shift) if shift >= U256::from(256) => Some(0),
-                        Some(shift) => usize::try_from(shift).ok().and_then(|shift| {
-                            let bound = self.expr_upper_bound_usize_cached(left, bounds)?;
-                            if bound == 0 {
-                                return Some(0);
-                            }
-                            let factor = 1usize.checked_shl(u32::try_from(shift).ok()?)?;
-                            bound.checked_mul(factor)
-                        }),
-                        None => None,
+                    SymBinOp::Shr => match right.as_const() {
+                        Some(shift) => self.expr_upper_bound(left, bounds) >> shift,
+                        None => U256::MAX,
                     },
+                    SymBinOp::Shl => match right.as_const() {
+                        Some(shift) if shift >= U256::from(256) => U256::ZERO,
+                        Some(shift) => self
+                            .expr_upper_bound(left, bounds)
+                            .checked_shl(shift.to())
+                            .unwrap_or(U256::MAX),
+                        None => U256::MAX,
+                    },
+                    SymBinOp::Sub => {
+                        if let Some(difference) = left.constant_difference(right) {
+                            return difference;
+                        }
+                        match self.expr_upper_bound(left, bounds) {
+                            U256::MAX => U256::MAX,
+                            left_bound
+                                if self.expressions_are_unsigned_ordered(right, left, bounds) =>
+                            {
+                                left_bound.saturating_sub(self.expr_lower_bound(right, bounds))
+                            }
+                            _ => U256::MAX,
+                        }
+                    }
                     SymBinOp::SDiv
                     | SymBinOp::SRem
                     | SymBinOp::Or
                     | SymBinOp::Xor
                     | SymBinOp::Sar
-                    | SymBinOp::MulHigh => None,
+                    | SymBinOp::MulHigh => U256::MAX,
                 },
                 SymExprKind::Const(_)
                 | SymExprKind::Var(_)
                 | SymExprKind::GasLeft(_)
                 | SymExprKind::Keccak { .. }
                 | SymExprKind::Hash { .. }
-                | SymExprKind::Not(_) => None,
+                | SymExprKind::Not(_) => U256::MAX,
             }
         });
 
-        let bound = min_bound(constraint_bound, structural_bound);
+        let bound = constraint_bound.min(structural_bound.unwrap_or(U256::MAX));
         bounds.upper.insert(expr.clone(), bound);
         bound
     }
@@ -1792,64 +1845,94 @@ impl PathState {
         } else {
             false
         };
+        // Otherwise a constraint may state the order, such as the check of a slice's range.
+        let ordered = ordered
+            || self.constraints.iter().any(|constraint| {
+                let mut remaining = MAX_BOUND_ANALYSIS_VISITS;
+                constraint.implies_unsigned_less_or_equal(true, left, right, &mut remaining)
+            })
+            || self.expr_upper_bound(left, bounds) <= self.expr_lower_bound(right, bounds);
         bounds.ordering.insert(key, ordered);
         ordered
     }
 
-    fn expr_lower_bound_usize(&self, expr: &SymExpr, bounds: &mut BoundAnalysis) -> usize {
+    /// Returns a lower bound of `expr` on this path, zero if the analysis finds none.
+    fn expr_lower_bound(&self, expr: &SymExpr, bounds: &mut BoundAnalysis) -> U256 {
         if let Some(bound) = bounds.lower.get(expr) {
             return *bound;
         }
-        if let Some(value) = expr.as_const().and_then(|value| usize::try_from(value).ok()) {
+        if let Some(value) = expr.as_const() {
             return value;
         }
         let Some(next) = bounds.remaining.checked_sub(1) else {
-            return 0;
+            return U256::ZERO;
         };
         bounds.remaining = next;
 
         let bound = match expr.kind() {
-            SymExprKind::Ite(_, left, right) | SymExprKind::BinOp(SymBinOp::Or, left, right) => {
-                let left_bound = self.expr_lower_bound_usize(left, bounds);
-                let right_bound = self.expr_lower_bound_usize(right, bounds);
-                if matches!(expr.kind(), SymExprKind::Ite(..)) {
-                    left_bound.min(right_bound)
-                } else {
-                    left_bound.max(right_bound)
-                }
+            SymExprKind::Ite(_, left, right) => {
+                let left_bound = self.expr_lower_bound(left, bounds);
+                left_bound.min(self.expr_lower_bound(right, bounds))
             }
-            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                let no_wrap = self.expr_upper_bound_usize_cached(left, bounds).and_then(|left| {
-                    left.checked_add(self.expr_upper_bound_usize_cached(right, bounds)?)
-                });
-                if no_wrap.is_some() {
-                    let left = self.expr_lower_bound_usize(left, bounds);
-                    let right = self.expr_lower_bound_usize(right, bounds);
-                    left.checked_add(right).unwrap_or_default()
-                } else {
-                    0
+            SymExprKind::BinOp(op, left, right) => match (op, right.as_const()) {
+                (SymBinOp::Or, _) => {
+                    let left_bound = self.expr_lower_bound(left, bounds);
+                    left_bound.max(self.expr_lower_bound(right, bounds))
                 }
-            }
-            SymExprKind::BinOp(SymBinOp::Sub, left, right) => left
-                .constant_difference(right)
-                .and_then(|difference| usize::try_from(difference).ok())
-                .unwrap_or_default(),
-            // A constant here does not fit `usize`.
+                // A sum that does not wrap is at least the sum of the lower bounds.
+                (SymBinOp::Add, _)
+                    if self
+                        .expr_upper_bound(left, bounds)
+                        .checked_add(self.expr_upper_bound(right, bounds))
+                        .is_some() =>
+                {
+                    let left_bound = self.expr_lower_bound(left, bounds);
+                    left_bound + self.expr_lower_bound(right, bounds)
+                }
+                (SymBinOp::Sub, _) => left.constant_difference(right).unwrap_or_else(|| {
+                    let left_bound = self.expr_lower_bound(left, bounds);
+                    left_bound.saturating_sub(self.expr_upper_bound(right, bounds))
+                }),
+                (SymBinOp::Shr, Some(shift)) => self.expr_lower_bound(left, bounds) >> shift,
+                (SymBinOp::Shl, Some(shift))
+                    if shift < U256::from(256)
+                        && self
+                            .expr_upper_bound(left, bounds)
+                            .checked_shl(shift.to())
+                            .is_some() =>
+                {
+                    self.expr_lower_bound(left, bounds) << shift
+                }
+                // Clearing the low bits of two words keeps their order.
+                (SymBinOp::And, Some(mask))
+                    if mask.leading_ones() + mask.trailing_zeros() == U256::BITS =>
+                {
+                    self.expr_lower_bound(left, bounds) & mask
+                }
+                _ => U256::ZERO,
+            },
             SymExprKind::Const(_)
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
             | SymExprKind::Keccak { .. }
             | SymExprKind::Hash { .. }
             | SymExprKind::Not(_)
-            | SymExprKind::BinOp(..)
-            | SymExprKind::TernOp(..) => 0,
+            | SymExprKind::TernOp(..) => U256::ZERO,
         };
         bounds.lower.insert(expr.clone(), bound);
         bound
     }
 
-    pub(crate) fn constraint_upper_bound_usize(&self, expr: &SymExpr) -> Option<usize> {
-        self.constraints.iter().filter_map(|constraint| constraint.upper_bound_usize(expr)).min()
+    /// Returns the least upper bound that a constraint puts on `expr`, `U256::MAX` without one.
+    fn constraint_upper_bound(&self, expr: &SymExpr) -> U256 {
+        self.constraints
+            .iter()
+            .filter_map(|constraint| {
+                let mut remaining = MAX_BOUND_ANALYSIS_VISITS;
+                constraint.upper_bound(true, expr, &mut remaining)
+            })
+            .min()
+            .unwrap_or(U256::MAX)
     }
 
     pub(crate) fn expect_constrained_usize(
@@ -5775,9 +5858,9 @@ impl SymbolicWorld {
         self.storage_snapshots = std::mem::take(&mut other.storage_snapshots);
     }
 
-    /// Returns whether a reverted top-level call that led from `before` to this world left
-    /// anything behind, like [`PathState::reverted_call_changed_state`].
-    fn reverted_call_changed_state(&self, before: &Self) -> bool {
+    /// Returns whether the top-level call that led from `before` to this world left anything
+    /// behind, like [`PathState::call_changed_state`].
+    fn call_changed_state(&self, before: &Self) -> bool {
         let Self {
             state,
             snapshots,
