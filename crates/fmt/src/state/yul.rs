@@ -37,7 +37,7 @@ impl<'ast> State<'_, 'ast> {
         }
 
         match kind {
-            yul::StmtKind::Block(stmts) => self.print_yul_block(stmts, span, false, 0),
+            yul::StmtKind::Block(stmts) => self.print_yul_block(stmts, span, false),
             yul::StmtKind::AssignSingle(path, expr) => {
                 if !self.print_span_if_partially_disabled(span.until(expr.span)) {
                     self.print_path(path, false);
@@ -76,7 +76,7 @@ impl<'ast> State<'_, 'ast> {
                     self.print_yul_expr(expr);
                     self.nbsp(); // 1 char
                 }
-                self.print_yul_block(stmts, span, copied, 4 + self.estimate_size(expr.span));
+                self.print_yul_block(stmts, span, copied);
             }
             yul::StmtKind::For(yul::StmtFor { init, cond, step, body }) => {
                 self.ibox(0);
@@ -92,7 +92,7 @@ impl<'ast> State<'_, 'ast> {
                     && self.print_yul_head_if_disabled(span, body);
                 if !copied {
                     self.print_word("for "); // 4 chars
-                    self.print_yul_block(init, init.span, false, 4);
+                    self.print_yul_block(init, init.span, false);
                     self.print_trailing_comment(init.span.hi(), None);
 
                     // A comment that trails a part of the header ends its line.
@@ -100,12 +100,12 @@ impl<'ast> State<'_, 'ast> {
                     self.print_yul_expr(cond);
 
                     self.space_if_not_bol();
-                    self.print_yul_block(step, step.span, false, self.yul_prefix_len());
+                    self.print_yul_block(step, step.span, false);
                     self.print_trailing_comment(step.span.hi(), None);
 
                     self.space_if_not_bol();
                 }
-                self.print_yul_block(body, body.span, copied, self.yul_prefix_len());
+                self.print_yul_block(body, body.span, copied);
 
                 self.end();
             }
@@ -135,9 +135,7 @@ impl<'ast> State<'_, 'ast> {
                                 self.print_word("default ");
                             }
                         }
-                        // The constant does not wrap, so a line that it fills has no space left.
-                        let prefix_len = self.yul_prefix_len().min(self.max_space_left(1));
-                        self.print_yul_block(body, *span, copied, prefix_len);
+                        self.print_yul_block(body, *span, copied);
                     }
                     hi = span.hi();
                     self.print_trailing_comment(hi, None);
@@ -156,7 +154,7 @@ impl<'ast> State<'_, 'ast> {
 
                 self.cbox(0);
                 if self.print_yul_head_if_disabled(span, body) {
-                    self.print_yul_block(body, span, true, 0);
+                    self.print_yul_block(body, span, true);
                     self.end();
                     return;
                 }
@@ -188,7 +186,7 @@ impl<'ast> State<'_, 'ast> {
                     );
                 }
                 self.end();
-                self.print_yul_block(body, span, skip_opening_brace, 0);
+                self.print_yul_block(body, span, skip_opening_brace);
                 self.end();
             }
             yul::StmtKind::VarDecl(idents, expr) => {
@@ -278,13 +276,14 @@ impl<'ast> State<'_, 'ast> {
         block: &'ast yul::Block<'ast>,
         span: Span,
         skip_opening_brace: bool,
-        prefix_len: usize,
     ) {
         self.skip_blank_lines(block.span.lo());
         if self.handle_span(span, false) {
             return;
         }
 
+        // The brace is a part of the block, which has to fit behind the text before it.
+        let space_left = self.s.space_left_behind(self.line_space());
         // Comments before the brace are printed after it.
         let comment_lo = self.peek_comment_before(block.span.lo()).map(|cmnt| cmnt.pos());
         if !skip_opening_brace {
@@ -297,23 +296,25 @@ impl<'ast> State<'_, 'ast> {
             }
         }
 
-        let inline_lo = comment_lo.unwrap_or(block.span.lo());
-        let can_inline_block = if block.len() <= 1
-            && !self.is_multiline_yul_block(block)
-            && !self.yul_block_breaks(block)
-            && !block.first().is_some_and(|stmt| {
-                self.has_comment_before_with(stmt.span.hi(), |cmnt| self.breaks_line(cmnt))
-            }) {
-            let size = self.estimate_size(block.span.with_lo(inline_lo));
-            if self.max_space_left(prefix_len) == 0 {
-                size + self.config.tab_width < self.space_left()
-            } else {
-                size + prefix_len < self.space_left()
-            }
-        } else {
-            false
-        };
+        // The outermost block that stays on one line decides for the ones inside it.
+        let can_inline_block = self.inline_yul_block
+            || block.len() <= 1
+                && !self.is_multiline_yul_block(block)
+                && !self.yul_block_breaks(block)
+                && !block.first().is_some_and(|stmt| {
+                    self.has_comment_before_with(stmt.span.hi(), |cmnt| self.breaks_line(cmnt))
+                })
+                && {
+                    // The text before the block already contains a skipped brace.
+                    let size = self.estimate_inline_yul_block_size(block, comment_lo)
+                        - usize::from(skip_opening_brace);
+                    match space_left {
+                        Some(space_left) => size <= space_left,
+                        None => size + self.config.tab_width < self.space_left(),
+                    }
+                };
         if can_inline_block {
+            let inline_yul_block = std::mem::replace(&mut self.inline_yul_block, true);
             self.neverbreak();
             self.print_block_inner(
                 block,
@@ -337,6 +338,7 @@ impl<'ast> State<'_, 'ast> {
             if !block.is_empty() && !self.is_after_space() {
                 self.nbsp();
             }
+            self.inline_yul_block = inline_yul_block;
         } else {
             let mut next_lo = block.iter().skip(1).map(|stmt| stmt.span.lo());
             self.print_block_inner(
@@ -352,18 +354,6 @@ impl<'ast> State<'_, 'ast> {
             );
         }
         self.print_word_at(span.hi() - BytePos(1), "}");
-    }
-
-    /// Returns how much of [`Self::space_left`] the text before a block takes.
-    fn yul_prefix_len(&self) -> usize {
-        let space_left = self.s.space_left_behind(self.line_space());
-        if space_left == 0 {
-            // The text already fills the line.
-            return self.config.line_length;
-        }
-        let prefix_len = self.space_left().saturating_sub(space_left);
-        // The opening brace is buffered with the text, but does not wrap to a line without space.
-        prefix_len + usize::from(prefix_len > 0 && space_left > 1)
     }
 
     /// Checks if a block statement `{ ... }` contains more than one line of actual code.
@@ -412,6 +402,19 @@ impl<'ast> State<'_, 'ast> {
     /// are never inlined, so they always do.
     fn yul_block_breaks(&self, block: &'ast yul::Block<'ast>) -> bool {
         block.len() > 1 || block.stmts.iter().any(|stmt| self.yul_stmt_breaks(stmt))
+    }
+
+    /// Measures a block that is printed on one line, with the comments before its brace.
+    fn estimate_inline_yul_block_size(
+        &self,
+        block: &'ast yul::Block<'ast>,
+        comment_lo: Option<BytePos>,
+    ) -> usize {
+        let mut state = self.statement_sizing_state();
+        state.inline_yul_block = true;
+        state.print_yul_block(block, block.span, false);
+        let lo = comment_lo.unwrap_or(block.span.lo());
+        state.s.eof().len() + self.estimate_comments_size(block.span.with_lo(lo))
     }
 
     fn estimate_yul_header_params_size(&mut self, func: &yul::Function<'_>) -> usize {

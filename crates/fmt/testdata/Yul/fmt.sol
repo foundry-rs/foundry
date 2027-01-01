@@ -238,9 +238,7 @@ contract Yul {
                 if iszero(lt(sub(chr(_pOut), 48), 10)) { fail() } // Not '0'..'9'.
                 let c_ := chr(_pOut)
                 _pOut := add(_pOut, 1)
-                if iszero(eq(c_, 48)) {
-                    _pOut := skip0To9s(_pOut, end_, 0)
-                } // Not '0'.
+                if iszero(eq(c_, 48)) { _pOut := skip0To9s(_pOut, end_, 0) } // Not '0'.
                 if eq(chr(_pOut), 46) {
                     _pOut := skip0To9s(add(_pOut, 1), end_, 1)
                 } // '.'.

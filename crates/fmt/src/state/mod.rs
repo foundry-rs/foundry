@@ -156,6 +156,8 @@ pub(super) struct State<'sess, 'ast> {
     var_init: bool,
     // Whether assignments belong to a certified inline body or a normalized sizing probe.
     inline_assignments: bool,
+    // Whether inside a Yul block that is printed on one line.
+    inline_yul_block: bool,
 }
 
 impl std::ops::Deref for State<'_, '_> {
@@ -278,6 +280,7 @@ impl<'sess> State<'sess, '_> {
             emit_or_revert: false,
             var_init: false,
             inline_assignments: false,
+            inline_yul_block: false,
             block_depth: 0,
             call_stack: CallStack::default(),
         }

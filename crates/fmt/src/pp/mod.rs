@@ -174,27 +174,46 @@ impl Printer {
         (if self.space < 0 { self.margin } else { self.space }) as usize
     }
 
-    /// Returns the space left behind the text that is still buffered, as if printed on one line.
+    /// Returns the space left behind the text that is still buffered, as if printed on one line, or
+    /// `None` if that line is too short, but the text can wrap.
     ///
     /// The line starts at the last break of a box around the innermost open one, if there is any,
-    /// and then has `line_space` left.
-    pub(crate) fn space_left_behind(&self, line_space: usize) -> usize {
+    /// and then has `line_space` left. A closed box that contains a hard break, or whose start is
+    /// already printed, breaks as well.
+    pub(crate) fn space_left_behind(&self, line_space: usize) -> Option<usize> {
         let (mut width, mut closed, mut is_outer) = (0, 0, false);
+        // The widths behind the last break of any closed box and of the one that is visited.
+        let (mut wrapped, mut last_line) = (None, None);
+        let mut space = self.space.max(0) as usize;
         for i in self.buf.index_range().rev() {
             match &self.buf[i].token {
                 Token::Begin(_) if closed == 0 => is_outer = true,
-                Token::Begin(_) => closed -= 1,
+                Token::Begin(_) => {
+                    closed -= 1;
+                    if closed == 0 {
+                        last_line = None;
+                    }
+                }
                 Token::End => closed += 1,
                 Token::String(text) => width += text.len(),
-                Token::Break(token)
-                    if token.blank_space == SIZE_INFINITY as usize || is_outer && closed == 0 =>
-                {
-                    return line_space.saturating_sub(width);
+                Token::Break(token) => {
+                    if token.blank_space == SIZE_INFINITY as usize || is_outer && closed == 0 {
+                        space = line_space;
+                        break;
+                    }
+                    if closed > 0 {
+                        wrapped.get_or_insert(width);
+                        last_line.get_or_insert(width);
+                    }
+                    width += token.blank_space;
                 }
-                Token::Break(token) => width += token.blank_space,
             }
         }
-        (self.space.max(0) as usize).saturating_sub(width)
+        if let Some(width) = last_line {
+            return Some(line_space.saturating_sub(width));
+        }
+        let space_left = space.saturating_sub(width);
+        (space_left > 0 || wrapped.is_none()).then_some(space_left)
     }
 
     pub(crate) fn last_token(&self) -> Option<&Token> {

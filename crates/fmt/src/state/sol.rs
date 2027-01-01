@@ -2609,7 +2609,7 @@ impl<'ast> State<'_, 'ast> {
                 self.cursor.advance_to(next, true);
             }
         }
-        self.print_yul_block(block, block.span, false, 9);
+        self.print_yul_block(block, block.span, false);
     }
 
     /// Prints a multiple-variable declaration with a single initializer expression,
@@ -3759,20 +3759,23 @@ impl<'ast> State<'_, 'ast> {
             state.print_stmt_as_block(stmt, stmt.span.hi(), true);
         }
         // The sizing state has no comments. A line comment inside the braces of the body stays
-        // beside the inlined statement, so add its width and the space before it.
-        let comments_len = self
-            .comments
+        // beside the inlined statement.
+        state.s.eof().len() + self.estimate_comments_size(stmt.span)
+    }
+
+    /// Measures the comments in `span`, each with the space that separates it from the code.
+    pub(super) fn estimate_comments_size(&self, span: Span) -> usize {
+        self.comments
             .iter()
-            .skip_while(|cmnt| cmnt.pos() < stmt.span.lo())
-            .take_while(|cmnt| cmnt.pos() < stmt.span.hi())
+            .skip_while(|cmnt| cmnt.pos() < span.lo())
+            .take_while(|cmnt| cmnt.pos() < span.hi())
             .filter(|cmnt| !cmnt.style.is_blank())
             .map(|cmnt| 1 + cmnt.lines.iter().map(String::len).sum::<usize>())
-            .sum::<usize>();
-        state.s.eof().len() + comments_len
+            .sum()
     }
 
     /// Keeps both the printer and explicit layout decisions unbounded while measuring statements.
-    fn statement_sizing_state(&self) -> Self {
+    pub(super) fn statement_sizing_state(&self) -> Self {
         let mut config = (*self.config).clone();
         config.line_length = SIZE_INFINITY as usize;
         let mut state = Self::new(self.file, config.into(), Default::default(), Default::default());

@@ -5172,3 +5172,29 @@ fn comment_runs_move_before_compound_operators() {
     assert_formatted(source, expected);
     assert_formatted(expected, expected);
 }
+
+#[test]
+fn one_line_yul_blocks_break_at_the_line_limit() {
+    for (flags, stmt) in [
+        ("", "mstore(0x40, add(mload(0x40), size))"),
+        (r#"("memory-safe") "#, "codeSize := codesize()"),
+        (r#"("memory-safe") "#, "if a { if b { f() } }"),
+        ("", "if iszero(success) { revert(0, size) }"),
+        ("", "{ let size := returndatasize() }"),
+        ("", "for {} lt(i, n) { i := add(i, 1) } { f(i) }"),
+        ("", "function f(a, b) -> c { c := add(a, b) }"),
+        ("", "function f(a) { if a { revert(0, 0) } }"),
+    ] {
+        let line = format!("        assembly {flags}{{ {stmt} }}");
+        let wrap = |assembly: &str| {
+            format!("contract C {{\n    function f() external {{\n{assembly}\n    }}\n}}\n")
+        };
+        let config = |line_length| FormatterConfig { line_length, ..Default::default() };
+        let source = wrap(&line);
+        assert_formatted_with(config(line.len()), &source, &source);
+
+        let expected = wrap(&format!("        assembly {flags}{{\n            {stmt}\n        }}"));
+        assert_formatted_with(config(line.len() - 1), &source, &expected);
+        assert_formatted_with(config(line.len() - 1), &expected, &expected);
+    }
+}
