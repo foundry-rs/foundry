@@ -4823,10 +4823,11 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 }
 
 // No symbolic key of these checks names the constant slot next to it, although no source spells
-// that slot: an entry whose key a dependency names, the folded root of the holders of a role, a
-// slot whose label the contract hashes, a label that is the slot, a slot that the code computes
-// from two hashes, a variable at a custom base, and a member of an entry to which the code keeps a
-// pointer. Nor does a key in another storage name an entry whose key no search finds.
+// that slot in hexadecimal: an entry whose key a dependency names, the folded root of the holders
+// of a role, a slot whose label the contract hashes, a label that is the slot, a slot that the
+// code computes from two hashes, a slot that is a decimal number, a variable at a custom base, and
+// a member of an entry to which the code keeps a pointer. Nor does a key in another storage name
+// an entry whose key no search finds.
 #[forgetest_init]
 fn symbolic_keys_do_not_name_explained_constant_slots(prj: _, cmd: _) {
     prj.update_config(|config| config.optimizer = Some(true));
@@ -4975,6 +4976,28 @@ contract Records {
     }
 }
 
+contract DecimalSlot {
+    uint256 constant CAP = 97302481566420197813559764028145937720618853940271665518204937716025839140711;
+
+    mapping(address => uint256) balances;
+
+    function setCap(uint256 cap) external {
+        assembly {
+            sstore(CAP, cap)
+        }
+    }
+
+    function getCap() external view returns (uint256 cap) {
+        assembly {
+            cap := sload(CAP)
+        }
+    }
+
+    function credit(address user, uint256 amount) external {
+        balances[user] = amount;
+    }
+}
+
 contract CustomBase layout at 2 ** 200 {
     uint256 public total;
     mapping(address => uint256) balances;
@@ -5032,6 +5055,7 @@ contract SymbolicExplainedSlots {
     NamedProxy proxy = new NamedProxy();
     LabelSlot label = new LabelSlot();
     Records records = new Records();
+    DecimalSlot decimal = new DecimalSlot();
     CustomBase base = new CustomBase();
     Volumes volumes = new Volumes();
     Hooks hooks = new Hooks();
@@ -5065,6 +5089,12 @@ contract SymbolicExplainedSlots {
         assert(records.getRecord("version") == version);
     }
 
+    function checkDecimalSlot(address user, uint256 amount, uint256 cap) public {
+        decimal.setCap(cap);
+        decimal.credit(user, amount);
+        assert(decimal.getCap() == cap);
+    }
+
     function checkCustomBase(address user, uint256 amount) public {
         base.credit(user, amount);
         assert(base.total() == amount);
@@ -5089,16 +5119,17 @@ contract SymbolicExplainedSlots {
     assert_symbolic(cmd.args(symbolic_contract("SymbolicExplainedSlots"))).success().stdout_eq(
         str![[r#"
 ...
-Ran 8 tests for test/SymbolicExplainedSlots.t.sol:SymbolicExplainedSlots
+Ran 9 tests for test/SymbolicExplainedSlots.t.sol:SymbolicExplainedSlots
 [PASS] checkComputedSlot(address,uint256,uint256) ([METRICS])
 [PASS] checkCustomBase(address,uint256) ([METRICS])
+[PASS] checkDecimalSlot(address,uint256,uint256) ([METRICS])
 [PASS] checkEntryAtKeyOfDependency(address,uint256,uint256) ([METRICS])
 [PASS] checkEntryBehindPointer(address,uint256,bool) ([METRICS])
 [PASS] checkEntryInOtherStorage(address,uint256,uint256) ([METRICS])
 [PASS] checkHashedLabel(address,uint256,uint256) ([METRICS])
 [PASS] checkLabel(address,uint256,uint256) ([METRICS])
 [PASS] checkRootOfRole(address,uint256) ([METRICS])
-Suite result: ok. 8 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 9 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]],
     );

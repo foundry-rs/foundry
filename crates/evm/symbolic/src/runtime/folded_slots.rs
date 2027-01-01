@@ -176,17 +176,25 @@ impl SpelledConstants {
         for source in sources {
             for token in source.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
                 let digits = token.trim_start_matches("0x").replace('_', "");
-                // The digits of a `hex"..."` literal have no prefix.
-                let radix = if token.starts_with("0x") || digits.len() > 32 { 16 } else { 10 };
-                let Ok(number) = U256::from_str_radix(&digits, radix) else { continue };
-                constants.keys.insert(number);
-                if radix == 16 {
-                    // A `bytesN` key is left-aligned.
-                    constants.keys.insert(number << 256usize.saturating_sub(4 * digits.len()));
-                }
-                // A shorter literal is below `2^128` and thus a fixed slot anyway.
-                if digits.len() > 32 {
-                    constants.slots.insert(number);
+                let radices: &[_] = if token.starts_with("0x") {
+                    &[16]
+                } else if digits.len() > 32 {
+                    // A decimal number, or the digits of a `hex"..."` literal.
+                    &[10, 16]
+                } else {
+                    &[10]
+                };
+                for &radix in radices {
+                    let Ok(number) = U256::from_str_radix(&digits, radix) else { continue };
+                    constants.keys.insert(number);
+                    if radix == 16 {
+                        // A `bytesN` key is left-aligned.
+                        constants.keys.insert(number << 256usize.saturating_sub(4 * digits.len()));
+                    }
+                    // A number below `2^128` is a fixed slot anyway.
+                    if number.bit_len() > 128 {
+                        constants.slots.insert(number);
+                    }
                 }
             }
             // The text between two quotes of a line, whether it is a label or not.
