@@ -3421,6 +3421,14 @@ impl<'ast> State<'_, 'ast> {
             return Decision { outcome: false, is_cached: false };
         }
 
+        // The braces of a partly disabled block can't be removed, as only some of them are printed.
+        if [Some(then), els_opt].into_iter().flatten().any(|body| {
+            matches!(body.kind, ast::StmtKind::Block(_))
+                && self.inline_config.is_partially_disabled(body.span)
+        }) {
+            return Decision { outcome: false, is_cached: false };
+        }
+
         // Block comments can move across statement terminators when printed. Inspect the
         // whole body before inheriting a parent's decision, so both passes retain its braces.
         if self.peek_comment_between(stmt.span.lo(), then.span.lo()).is_some()

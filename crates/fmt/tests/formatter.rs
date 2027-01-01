@@ -4340,3 +4340,50 @@ fn partly_disabled_doc_comments_keep_their_style() {
 ";
     assert_formatted_with(config, source, expected);
 }
+
+#[test]
+fn partly_disabled_blocks_keep_their_braces() {
+    let config = FormatterConfig {
+        single_line_statement_blocks: SingleLineBlockStyle::Single,
+        ..Default::default()
+    };
+    let source = r"contract C {
+    function f() public {
+        if (a) {
+            b(  );
+            // forgefmt: disable-next-line
+        } else {
+            c();
+        }
+        while (a) {
+            b(  );
+        } c(  ); // forgefmt: disable-line
+        if (a) {
+            b(  ); // forgefmt: disable-line
+        }
+        if (a) {
+            b(  );
+        }
+    }
+}
+";
+    let expected = r"contract C {
+    function f() public {
+        if (a) {
+            b();
+            // forgefmt: disable-next-line
+        } else {
+            c();
+        }
+        while (a) {
+            b();
+        } c(  ); // forgefmt: disable-line
+        if (a) {
+            b(  ); // forgefmt: disable-line
+        }
+        if (a) b();
+    }
+}
+";
+    assert_formatted_with(config, source, expected);
+}
