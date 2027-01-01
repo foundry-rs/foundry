@@ -1141,6 +1141,7 @@ impl<'sess> State<'sess, '_> {
         if let Some(snip) = self.snippet(span) {
             let (mut size, mut first, mut prev_needs_space) = (0, true, false);
             let (mut in_block_comment, mut quote) = (false, None);
+            let mut is_ternary = false;
 
             for line in snip.lines() {
                 let line = line.trim();
@@ -1157,8 +1158,11 @@ impl<'sess> State<'sess, '_> {
                     // - starts with one of the ternary operators
                     // - starts with a bracket and fmt config forces bracket spacing.
                     match char {
-                        '&' | '|' | '=' | '>' | '<' | '+' | '-' | '*' | '/' | '%' | '^' | '?'
-                        | ':' => size += 1,
+                        '&' | '|' | '=' | '>' | '<' | '+' | '-' | '*' | '/' | '%' | '^' | '?' => {
+                            size += 1
+                        }
+                        // The colon of a slice or a named argument has no space before it.
+                        ':' if is_ternary => size += 1,
                         ')' | ']'
                             if self.config.bracket_spacing
                                 && (!normalize_delimiters || quote.is_some()) =>
@@ -1171,6 +1175,7 @@ impl<'sess> State<'sess, '_> {
                     }
                 }
                 first = false;
+                is_ternary |= line.contains('?');
 
                 // trim spaces before and after mixed comments
                 let mut search = line;

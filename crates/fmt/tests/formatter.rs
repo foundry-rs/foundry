@@ -5457,3 +5457,64 @@ fn yul_blocks_fit_behind_their_header() {
         assert_formatted_with(config, expected, expected);
     }
 }
+
+#[test]
+fn only_colons_of_ternaries_are_padded() {
+    for (line_length, source, expected) in [
+        (
+            47,
+            r#"contract C {
+    function f() external {
+        someValue = firstArray[firstIndex
+            :secondIndex];
+    }
+}
+"#,
+            r#"contract C {
+    function f() external {
+        someValue =
+            firstArray[firstIndex:secondIndex];
+    }
+}
+"#,
+        ),
+        (
+            49,
+            r#"contract C {
+    function f() external {
+        (bool success, bytes memory result) = someTarget.call{value
+            : someValue}("");
+    }
+}
+"#,
+            r#"contract C {
+    function f() external {
+        (bool success, bytes memory result) =
+            someTarget.call{value: someValue}("");
+    }
+}
+"#,
+        ),
+        (
+            68,
+            r#"contract C {
+    function f() external {
+        Foo memory someValue = Foo({firstField
+            : firstValue, secondField: secondValue});
+    }
+}
+"#,
+            r#"contract C {
+    function f() external {
+        Foo memory someValue =
+            Foo({firstField: firstValue, secondField: secondValue});
+    }
+}
+"#,
+        ),
+    ] {
+        let config = FormatterConfig { line_length, ..Default::default() };
+        assert_formatted_with(config.clone(), source, expected);
+        assert_formatted_with(config, expected, expected);
+    }
+}
