@@ -412,8 +412,7 @@ impl<'ast> State<'_, 'ast> {
                 // so the closing brace is not indented
                 Some(_) if self.last_token_is_break() => self.s.offset(-self.ind),
                 Some(_) => {}
-                None if self.config.bracket_spacing => self.nbsp(),
-                None => {}
+                None => self.print_empty_body(span.hi()),
             }
             self.end();
         } else {

@@ -35,7 +35,13 @@ fn assert_eof(content: &str) {
 /// Asserts that formatting the source, with any line ending, gives the expected output.
 #[track_caller]
 fn assert_formatted(source: &str, expected: &str) {
-    let config = Arc::new(FormatterConfig::default());
+    assert_formatted_with(FormatterConfig::default(), source, expected);
+}
+
+/// Asserts the same as [`assert_formatted`] for other options.
+#[track_caller]
+fn assert_formatted_with(config: FormatterConfig, source: &str, expected: &str) {
+    let config = Arc::new(config);
     for line_break in ["\n", "\r\n"] {
         let source = source.replace('\n', line_break);
         let formatted = format(&source, Path::new("test.sol"), config.clone());
@@ -4140,4 +4146,57 @@ fn tuples_with_disabled_omitted_items_are_copied() {
 }
 ";
     assert_formatted(source, expected);
+}
+
+#[test]
+fn empty_bodies_stay_on_their_disabled_line() {
+    let config = FormatterConfig { bracket_spacing: true, ..Default::default() };
+    let source = r"contract A{
+} // forgefmt: disable-line
+
+interface B{   } // forgefmt: disable-line
+
+library C {
+    // forgefmt: disable-next-line
+    }
+
+contract D {
+    function f() public {} // forgefmt: disable-line
+    function g() public {
+    } // forgefmt: disable-line
+    function h() public {
+        unchecked {
+        } // forgefmt: disable-line
+        if (a) {
+        } else {   } // forgefmt: disable-line
+        assembly {
+        } // forgefmt: disable-line
+    }
+}
+";
+    let expected = r"contract A {
+} // forgefmt: disable-line
+
+interface B{   } // forgefmt: disable-line
+
+library C {
+    // forgefmt: disable-next-line
+    }
+
+contract D {
+    function f() public {} // forgefmt: disable-line
+    function g() public {
+    } // forgefmt: disable-line
+
+    function h() public {
+        unchecked {
+        } // forgefmt: disable-line
+        if (a) {
+        } else {   } // forgefmt: disable-line
+        assembly {
+        } // forgefmt: disable-line
+    }
+}
+";
+    assert_formatted_with(config, source, expected);
 }

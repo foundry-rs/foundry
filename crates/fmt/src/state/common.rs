@@ -955,14 +955,11 @@ impl<'ast> State<'_, 'ast> {
                     !cmnt.style.is_trailing() && !cmnt.style.is_blank()
                 })
         {
-            if self.config.bracket_spacing {
-                if has_braces {
-                    self.word("{ }");
-                } else {
-                    self.nbsp();
-                }
-            } else if has_braces {
-                self.word("{}");
+            if has_braces {
+                let braces = if self.config.bracket_spacing { "{ }" } else { "{}" };
+                self.word(braces);
+            } else {
+                self.print_empty_body(pos_hi);
             }
             self.print_comments(pos_hi, CommentConfig::skip_ws());
             return;
@@ -984,6 +981,15 @@ impl<'ast> State<'_, 'ast> {
         );
         if has_braces {
             self.print_word_at(pos_hi - BytePos(1), "}");
+        }
+    }
+
+    /// Prints the space between the braces of a body without any code or comments, or copies it if
+    /// the closing one, which ends at `hi`, is on a disabled line.
+    pub(super) fn print_empty_body(&mut self, hi: BytePos) {
+        if !self.print_disabled_gap(self.cursor.pos, hi - BytePos(1)) && self.config.bracket_spacing
+        {
+            self.nbsp();
         }
     }
 }
