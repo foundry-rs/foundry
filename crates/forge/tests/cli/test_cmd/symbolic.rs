@@ -16097,6 +16097,81 @@ contract SymbolicCoupledGroups {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// A path that requires the larger of two prices to be nonzero decides the checks of a division by
+// it. The solver did not decide these divisions in time.
+#[forgetest_init]
+fn symbolic_divides_by_larger_price_without_smt(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLargerPrice.t.sol",
+        r#"
+contract SymbolicLargerPrice {
+    function larger(uint128 a, uint128 b) internal pure returns (uint128) {
+        return a > b ? a : b;
+    }
+
+    function checkValue(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        assert(size / price * price <= size);
+    }
+
+    function checkValueFails(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        assert(size / price * price == size);
+    }
+
+    function checkShares(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        assert(uint256(size) * price / price == size);
+    }
+
+    function checkCappedPrice(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a < 1e20 ? a : 1e20, b);
+        require(price != 0);
+        assert(size / price <= size);
+    }
+
+    function checkPricesInUpperHalves(uint256 a, uint256 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(uint128(a >> 128), uint128(b >> 128));
+        require(price != 0);
+        assert(size / price <= size);
+    }
+
+    // Only the two cases of a zero divisor decide this, not those of the larger price.
+    function checkRawQuotient(uint8 a, uint8 b, uint8 size) public pure {
+        if (larger(a, b) == 0) return;
+        uint256 lot = uint256(size) * a;
+        uint256 quotient;
+        assembly {
+            quotient := div(size, lot)
+        }
+        assert(quotient * lot <= size);
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicLargerPrice"), false);
+    for signature in [
+        "checkValue(uint128,uint128,uint96,uint256)",
+        "checkShares(uint128,uint128,uint96,uint256)",
+        "checkCappedPrice(uint128,uint128,uint96,uint256)",
+        "checkPricesInUpperHalves(uint256,uint256,uint96,uint256)",
+        "checkRawQuotient(uint8,uint8,uint8)",
+    ] {
+        assert_pass_without_smt(&output, signature, false);
+    }
+    let signature = "checkValueFails(uint128,uint128,uint96,uint256)";
+    assert_confirmed_counterexample(&output, signature, false);
+}
+
 // The bits of a word bound its value after a shift to the right, also without a mask or after one
 // that changes nothing, so a product of such values does not overflow. The solver did not decide
 // these divisions in time.

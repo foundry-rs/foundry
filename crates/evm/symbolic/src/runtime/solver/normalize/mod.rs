@@ -3123,7 +3123,10 @@ impl SymExpr {
         };
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
-        if then_check.contains_udiv() || else_check.contains_udiv() {
+        // Unless the check decides an arm, its parts only hide from the rules that the path knows
+        // the choice to be nonzero.
+        let decides_arm = then_check.as_const().is_some() || else_check.as_const().is_some();
+        if !decides_arm || then_check.contains_udiv() || else_check.contains_udiv() {
             cx.record_solver_zero_check(self.clone(), nonzero, None);
             return None;
         }
