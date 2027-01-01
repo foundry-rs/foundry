@@ -6556,3 +6556,62 @@ fn comments_before_bodies_without_braces_go_into_their_blocks() {
         }
     }
 }
+
+#[test]
+fn comments_behind_types_stay_before_the_attributes() {
+    let source = r#"contract C {
+    mapping(address => Oracle) /* signer OR transmitter address */ internal s_oracles;
+    uint256[] /* a */ public /* b */ values;
+    uint256 /* a */ /* b */ public constant /* c */ ONE = 1;
+    uint256 /* a */ constant public TWO = 2;
+    uint256 constant /* a */ public THREE = 3;
+    uint256 /* a */ public override /* b */ four;
+    function(uint256) external /* a */ internal callback;
+    mapping(address => uint256) // Behind the type.
+        public balances;
+    mapping(address => uint256)
+        // Before the attribute.
+        public allowances;
+    uint256 /* a */ five;
+
+    function f(string /* a */ memory a, bytes calldata /* b */ b, uint256 /* c */ c) external {
+        string /* a */ memory x = a;
+        string // Behind the type.
+            memory y = a;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    mapping(address => Oracle) /* signer OR transmitter address */ internal s_oracles;
+    uint256[] /* a */ public /* b */ values;
+    uint256 /* a */ /* b */ public constant /* c */ ONE = 1;
+    uint256 /* a */ public constant TWO = 2;
+    uint256 public constant /* a */ THREE = 3;
+    uint256 /* a */ public override /* b */ four;
+    function(uint256) external /* a */ internal callback;
+    mapping(address => uint256) // Behind the type.
+        public balances;
+    mapping(address => uint256)
+        // Before the attribute.
+        public allowances;
+    uint256 /* a */ five;
+
+    function f(string /* a */ memory a, bytes calldata /* b */ b, uint256 /* c */ c) external {
+        string /* a */ memory x = a;
+        string // Behind the type.
+            memory y = a;
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for wrap_comments in [false, true] {
+            let config = FormatterConfig { line_length, wrap_comments, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
+    }
+}

@@ -1392,6 +1392,29 @@ impl<'ast> State<'_, 'ast> {
                     CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
                 );
             }
+            // So do the ones in front of all attributes, which have no positions.
+            else if visibility.is_some() || mutability.is_some() || data_location.is_some() {
+                let cmnts_hi = self
+                    .comments
+                    .iter()
+                    .map(|cmnt| cmnt.span)
+                    .take_while(|cmnt| {
+                        cmnt.hi() <= head.hi() && self.has_no_code(ty.span.between(*cmnt))
+                    })
+                    .last()
+                    .map(|cmnt| cmnt.hi());
+                if let Some(cmnts_hi) = cmnts_hi {
+                    let config = CommentConfig::skip_ws().mixed_prev_space();
+                    self.print_comments(
+                        cmnts_hi,
+                        if is_var_def {
+                            config.mixed_no_break_post()
+                        } else {
+                            config.mixed_no_break()
+                        },
+                    );
+                }
+            }
 
             self.print_attribute(visibility.map(|v| v.to_str()), is_var_def, &mut pre_init_size);
             self.print_attribute(mutability.map(|m| m.to_str()), is_var_def, &mut pre_init_size);
