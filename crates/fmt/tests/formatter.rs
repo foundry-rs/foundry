@@ -4945,3 +4945,27 @@ contract C {
     assert_formatted_with(config(), source, expected);
     assert_formatted_with(config(), expected, expected);
 }
+
+#[test]
+fn comments_before_base_contracts_add_no_blank_line() {
+    let source = r#"contract C is
+    // first
+    A,
+    /* second */ B {}
+contract D is /* first */ AnotherContractWithALongName, /* second */ YetAnotherContract {}
+"#;
+    let expected = r#"contract C is
+    // first
+    A,
+    /* second */ B
+{}
+
+contract D is
+    /* first */ AnotherContractWithALongName,
+    /* second */ YetAnotherContract
+{}
+"#;
+    let config = || FormatterConfig { line_length: 80, ..Default::default() };
+    assert_formatted_with(config(), source, expected);
+    assert_formatted_with(config(), expected, expected);
+}

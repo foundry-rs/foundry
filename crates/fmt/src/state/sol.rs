@@ -517,7 +517,15 @@ impl<'ast> State<'_, 'ast> {
             _ = self.handle_span(first.until(last), false);
         } else if !bases.is_empty() {
             self.word("is");
-            self.space();
+            let first_lo = bases[0].span().lo();
+            // A comment on its own line comes with the line break before it.
+            if self.peek_comment_before(first_lo).is_none_or(|cmnt| !cmnt.style.is_isolated()) {
+                self.space();
+            }
+            self.print_comments(
+                first_lo,
+                CommentConfig::default().mixed_no_break().mixed_post_nbsp(),
+            );
             let last = bases.len() - 1;
             for (i, base) in bases.iter().enumerate() {
                 if !self.handle_span(base.span(), false) {
