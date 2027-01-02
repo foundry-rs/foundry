@@ -8340,6 +8340,55 @@ contract Target {
 }
 
 #[test]
+fn can_flatten_custom_storage_layout_references() {
+    for (case, header) in [
+        (
+            "duplicate constant name",
+            r#"import {OTHER} from "./Declaration.sol";
+uint256 constant SLOT = 200;
+contract Target layout at SLOT {"#,
+        ),
+        (
+            "aliased constant import",
+            r#"import {SLOT as BASE} from "./Declaration.sol";
+contract Target layout at BASE {"#,
+        ),
+        (
+            "alias matching another constant's name",
+            r#"import {OTHER as SLOT} from "./Declaration.sol";
+contract Target layout at SLOT {"#,
+        ),
+    ] {
+        let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+        project.project_mut().settings.solc.metadata = Some(BytecodeHash::None.into());
+        project
+            .add_source(
+                "Declaration",
+                r"pragma solidity ^0.8.31;
+uint256 constant SLOT = 100;
+uint256 constant OTHER = 1;",
+            )
+            .unwrap();
+        let target = project
+            .add_source(
+                "Target",
+                format!(
+                    r#"pragma solidity ^0.8.31;
+{header}
+    uint256 value;
+    function slot() external pure returns (uint256 result) {{
+        assembly {{ result := value.slot }}
+    }}
+}}
+"#
+                ),
+            )
+            .unwrap();
+        assert_flattened_bytecode(&project, &target, case);
+    }
+}
+
+#[test]
 fn can_flatten_singleton_alias_in_assembly_scope() {
     for assembly in [
         "let value := 9 result := add(original, value)",

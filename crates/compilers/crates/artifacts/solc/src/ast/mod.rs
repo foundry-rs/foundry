@@ -189,6 +189,8 @@ ast_node!(
         used_events: Vec<usize>,
         #[serde(default, rename = "internalFunctionIDs")]
         internal_function_ids: BTreeMap<String, usize>,
+        // Available since solc 0.8.29, for contracts with a `layout at` specifier.
+        storage_layout: Option<StorageLayoutSpecifier>,
     }
 );
 
@@ -210,6 +212,13 @@ ast_node!(
         #[serde(default, deserialize_with = "serde_helpers::default_for_null")]
         arguments: Vec<Expression>,
         base_name: UserDefinedTypeNameOrIdentifierPath,
+    }
+);
+
+ast_node!(
+    /// A custom storage layout specifier.
+    struct StorageLayoutSpecifier {
+        base_slot_expression: Expression,
     }
 );
 
