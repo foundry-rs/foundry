@@ -25,6 +25,7 @@ use alloy_primitives::{
 use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
 use alloy_rpc_types::{BlockId, EIP1186AccountProofResponse};
+use alloy_sol_types::{Panic, Revert, SolError};
 use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
@@ -542,10 +543,21 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             } else {
                 let data = strip_0x(&data);
                 let selector = data.get(..8).unwrap_or_default();
-                let Some(error) =
-                    SignaturesIdentifier::new(false)?.identify_error(selector.parse()?).await
-                else {
-                    eyre::bail!("No matching error signature found for selector `{selector}`");
+                let parsed: Selector = selector.parse()?;
+                // Solidity's built-in errors decode without a signature lookup.
+                let error = match parsed.0 {
+                    Revert::SELECTOR => get_error("Error(string)")?,
+                    Panic::SELECTOR => get_error("Panic(uint256)")?,
+                    _ => {
+                        let Some(error) =
+                            SignaturesIdentifier::new(false)?.identify_error(parsed).await
+                        else {
+                            eyre::bail!(
+                                "No matching error signature found for selector `{selector}`"
+                            );
+                        };
+                        error
+                    }
                 };
                 print_identified_signature(&error.signature());
                 error
