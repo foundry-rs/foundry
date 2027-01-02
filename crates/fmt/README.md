@@ -122,7 +122,7 @@ The formatter supports multiple configuration options defined in `foundry.toml`.
 | `hex_underscore` | `remove` | The style of underscores in hex literals. Options: `preserve`, `remove`, `bytes`. |
 | `single_line_statement_blocks` | `preserve` | The style of single-line blocks in statements. Options: `preserve`, `single`, `multi`. |
 | `override_spacing` | `false` | Print a space in the `override` attribute. |
-| `wrap_comments` | `false` | Wrap comments when `line_length` is reached. Instructions for tools, such as `// slither-disable-line`, stay on one line. |
+| `wrap_comments` | `false` | Wrap comments when `line_length` is reached. Instructions for tools, such as `// solhint-disable-line`, stay on one line. |
 | `docs_style` | `preserve` | Enforces the style of doc (natspec) comments. Options: `preserve`, `line`, `block`. |
 | `ignore` | `[]` | Globs to ignore. |
 | `contract_new_lines` | `false` | Add a new line at the start and end of contract declarations. |

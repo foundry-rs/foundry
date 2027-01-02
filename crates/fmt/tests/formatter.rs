@@ -6674,9 +6674,9 @@ fn directives_are_not_wrapped() {
     let source = r#"contract C {
     function f() external {
         a(); // forge-lint: disable-line(erc20-unchecked-transfer)
-        a(); // slither-disable-line arbitrary-send-erc20,reentrancy-eth
+        a(); // slither-disable-next-line arbitrary-send-erc20,reentrancy-eth
         a(); // solhint-disable-line avoid-low-level-calls, reason-string
-        a(); // aderyn-ignore-line(reentrancy-state-change, unused-import)
+        a(); // aderyn-ignore-next-line(reentrancy-state-change, unused-import)
         b(); // forgefmt: disable-next-item
         c(  );
         // forge-lint: disable-next-line(erc20-unchecked-transfer, unsafe-typecast)
