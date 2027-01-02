@@ -1,3 +1,4 @@
+use crate::lockfile::relative_path;
 use alloy_json_abi::JsonAbi;
 use alloy_primitives::{Address, U256, init_keccak_cache, map::HashMap};
 use alloy_provider::{
@@ -6,6 +7,7 @@ use alloy_provider::{
 use eyre::{ContextCompat, Result, WrapErr};
 use foundry_common::{
     FoundryTransactionBuilder,
+    fs::{canonicalize_path, normalize_path},
     provider::ProviderBuilder,
     shell,
     tempo::{active_tempo_hardfork, estimate_sponsored_gas},
@@ -1002,16 +1004,6 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["config", "--get", "submodule.fetchJobs"]).exec().is_ok()
     }
 
-    pub fn submodule_foreach(self, recursive: bool, cmd: impl AsRef<OsStr>) -> Result<()> {
-        self.cmd()
-            .stderr(self.stderr())
-            .args(["submodule", "foreach"])
-            .args(recursive.then_some("--recursive"))
-            .arg(cmd)
-            .exec()
-            .map(drop)
-    }
-
     /// If the status is prefix with `-`, the submodule is not initialized.
     ///
     /// Ref: <https://git-scm.com/docs/git-submodule#Documentation/git-submodule.txt-status--cached--recursive--ltpathgt82308203>
@@ -1030,9 +1022,16 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["submodule", "status"]).get_stdout_lossy().map(|stdout| stdout.parse())?
     }
 
-    /// Returns submodules at or below `path`, with paths relative to this Git root.
-    pub fn submodules_in(&self, path: &Path) -> Result<Vec<SubmoduleCheckout>> {
-        self.submodules_in_worktree(path, self.root, Path::new(""))
+    /// Returns all submodules of the enclosing repository, with paths relative to this Git root.
+    ///
+    /// Submodules outside of this Git root have paths that start with `..`.
+    pub fn submodules_in_repo(&self) -> Result<Vec<SubmoduleCheckout>> {
+        let repo_root = Self::root_of(self.root)?;
+        let root = canonicalize_path(self.root)?;
+        let prefix = root.strip_prefix(&repo_root).map_err(|_| {
+            eyre::eyre!("Project root is not contained in Git root {}", repo_root.display())
+        })?;
+        self.submodules_in_worktree(&relative_path(&repo_root, &root), &repo_root, prefix)
     }
 
     /// Returns submodules at or below `path`, with paths relative to this Git root, using mappings
@@ -1073,8 +1072,7 @@ ignore them in the `.gitignore` file."
             }
 
             let submodule_path = PathBuf::from(std::str::from_utf8(&entry[separator + 1..])?);
-            let worktree_path =
-                foundry_common::fs::normalize_path(&worktree_prefix.join(&submodule_path));
+            let worktree_path = normalize_path(&worktree_prefix.join(&submodule_path));
             if !mappings.contains(&worktree_path) {
                 gitlinks.insert(
                     submodule_path.clone(),
@@ -1279,11 +1277,25 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["remote", "get-url", name]).get_stdout_lossy().ok()
     }
 
+    /// Returns the path relative to the repository root for a `path` relative to this Git root.
+    ///
+    /// `.gitmodules` and Git's metadata identify submodules by this path.
+    pub fn path_in_repo(self, path: &Path) -> Result<PathBuf> {
+        let repo_root = Self::root_of(self.root)?;
+        let path = normalize_path(&canonicalize_path(self.root)?.join(path));
+        path.strip_prefix(&repo_root).map(Path::to_path_buf).wrap_err_with(|| {
+            format!("{} is not contained in Git root {}", path.display(), repo_root.display())
+        })
+    }
+
     /// Sets the branch for a submodule.
     pub fn set_submodule_branch(self, rel_path: &Path, branch: &str) -> Result<()> {
-        self.cmd()
+        // Unlike other submodule commands, `set-branch` does not resolve paths relative to the
+        // current directory.
+        let path = self.path_in_repo(rel_path)?;
+        self.cmd_at(&Self::root_of(self.root)?)
             .args(["submodule", "set-branch", "-b", branch])
-            .arg(rel_path.to_slash_lossy().as_ref())
+            .arg(path.to_slash_lossy().as_ref())
             .exec()
             .map(drop)
     }

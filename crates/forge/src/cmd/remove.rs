@@ -31,8 +31,8 @@ impl_figment_convert_basic!(RemoveArgs);
 impl RemoveArgs {
     pub fn run(self) -> Result<()> {
         let config = self.load_config()?;
-        let (root, paths, _) = super::update::dependencies_paths(&self.dependencies, &config)?;
-        let git = Git::new(&root);
+        let (paths, _) = super::update::dependencies_paths(&self.dependencies, &config)?;
+        let git = Git::new(&config.root);
         let git_modules = git.git_path(Path::new("modules"))?;
         let mut lockfile = Lockfile::new(&config.root).with_git(&git);
         let _synced = lockfile.sync(config.install_lib_dir())?;
@@ -41,8 +41,10 @@ impl RemoveArgs {
         git.rm(self.force, &paths)?;
 
         for (Dependency { name, tag, .. }, path) in self.dependencies.iter().zip(&paths) {
+            // Git's metadata uses paths relative to the repository root, unlike the lockfile.
+            let repo_path = git.path_in_repo(path)?;
             // Get the URL from git submodule config instead of using the parsed dependency URL
-            let url = git.submodule_url(path).unwrap_or(None);
+            let url = git.submodule_url(&repo_path).unwrap_or(None);
             sh_status!(
                 "Removing '{name}' in {}, (url: {}, tag: {})",
                 path.display(),
@@ -50,8 +52,8 @@ impl RemoveArgs {
                 tag.as_deref().unwrap_or("None")
             )?;
             let _ = lockfile.remove(path);
-            std::fs::remove_dir_all(git_modules.join(path))?;
-            git.remove_submodule_config(path)?;
+            std::fs::remove_dir_all(git_modules.join(&repo_path))?;
+            git.remove_submodule_config(&repo_path)?;
         }
 
         lockfile.write()?;

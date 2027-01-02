@@ -190,23 +190,15 @@ impl<'a> Lockfile<'a> {
         let git = self.git.ok_or_eyre("Git is required to check foundry.lock")?;
         let project_root =
             canonicalize_path(self.lockfile_path.parent().expect("lockfile path has a parent"))?;
-        let git_root = match Git::root_of(git.root) {
-            Ok(root) => root,
-            Err(_)
-                if !lockfile_exists
-                    && !project_root.ancestors().any(|root| root.join(".git").exists()) =>
+        if let Err(err) = Git::root_of(git.root) {
+            if !lockfile_exists && !project_root.ancestors().any(|root| root.join(".git").exists())
             {
                 return Ok(Vec::new());
             }
-            Err(err) => return Err(err),
-        };
-        let project_prefix = project_root.strip_prefix(&git_root).map_err(|_| {
-            eyre::eyre!("Project root is not contained in Git root {}", git_root.display())
-        })?;
+            return Err(err);
+        }
 
-        let repository_path = relative_path(&git_root, &project_root);
-        let git_submodules =
-            git.submodules_in_worktree(&repository_path, &git_root, project_prefix)?;
+        let git_submodules = git.submodules_in_repo()?;
         let mut submodules = BTreeMap::new();
         for submodule in &git_submodules {
             submodules.insert(submodule.path().clone(), submodule);
@@ -376,7 +368,8 @@ impl<'a> Lockfile<'a> {
     }
 }
 
-fn relative_path(path: &Path, base: &Path) -> PathBuf {
+/// Returns the relative path from `base` to `path`, which must both be absolute.
+pub fn relative_path(path: &Path, base: &Path) -> PathBuf {
     let common =
         path.components().zip(base.components()).take_while(|(path, base)| path == base).count();
     let mut relative = PathBuf::new();
