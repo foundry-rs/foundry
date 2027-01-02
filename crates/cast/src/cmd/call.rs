@@ -455,14 +455,16 @@ impl CallArgs {
                 read_only_sender::<FEN::Network>(&browser, wallet.clone(), &tx, chain_id).await?.0
             }
         };
+        // Without a CLI block, a local trace forks at the configured block.
+        let lookup_block =
+            block.or_else(|| trace.then_some(config.fork_block_number?.into())).unwrap_or_default();
         let sender = tempo::read_only_configurable_account_sender::<FEN::Network>(
             &tx.tempo,
             &config,
             &wallet,
             sender,
             browser.browser,
-            // Without `--block`, a trace forks at the configured `fork_block_number`.
-            block.or_else(|| trace.then_some(config.fork_block_number?.into())).unwrap_or_default(),
+            lookup_block,
         )
         .await?;
         let from = sender.address();
@@ -488,7 +490,7 @@ impl CallArgs {
             // takes precedence over the deployed code.
             let code = match overrides.get(&target).and_then(|account| account.code.clone()) {
                 Some(code) => code,
-                None => provider.get_code_at(target).block_id(block.unwrap_or_default()).await?,
+                None => provider.get_code_at(target).block_id(lookup_block).await?,
             };
             if code.is_empty() {
                 eyre::bail!("`--delegate` destination {target} has no code to delegate to");
