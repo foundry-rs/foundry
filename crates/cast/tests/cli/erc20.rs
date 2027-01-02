@@ -1,9 +1,9 @@
 //! Contains various tests for checking cast erc20 subcommands
 
-use super::configurable_account::json_data;
 use alloy_primitives::U256;
 use anvil::{NodeConfig, NodeHandle};
-use foundry_test_utils::{str, util::OutputExt};
+use foundry_test_utils::{TestCommand, TestProject, str, util::OutputExt};
+use serde_json::json;
 
 mod anvil_const {
     /// First Anvil account
@@ -18,24 +18,19 @@ mod anvil_const {
     pub const TOKEN: &str = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 }
 
-fn get_u256_from_cmd(cmd: &mut foundry_test_utils::TestCommand, args: &[&str]) -> U256 {
+fn get_u256_from_cmd(cmd: &mut TestCommand, args: &[&str]) -> U256 {
     let output = cmd.cast_fuse().args(args).assert_success().get_output().stdout_lossy();
 
     // Parse balance from output (format: "100000000000000000000 [1e20]")
     output.split_whitespace().next().unwrap().parse().unwrap()
 }
 
-fn get_balance(
-    cmd: &mut foundry_test_utils::TestCommand,
-    token: &str,
-    address: &str,
-    rpc: &str,
-) -> U256 {
+pub(super) fn get_balance(cmd: &mut TestCommand, token: &str, address: &str, rpc: &str) -> U256 {
     get_u256_from_cmd(cmd, &["erc20", "balance", token, address, "--rpc-url", rpc])
 }
 
 fn get_allowance(
-    cmd: &mut foundry_test_utils::TestCommand,
+    cmd: &mut TestCommand,
     token: &str,
     owner: &str,
     spender: &str,
@@ -44,40 +39,27 @@ fn get_allowance(
     get_u256_from_cmd(cmd, &["erc20", "allowance", token, owner, spender, "--rpc-url", rpc])
 }
 
-/// Helper function to deploy TestToken contract
-fn deploy_test_token(
-    cmd: &mut foundry_test_utils::TestCommand,
-    rpc: &str,
-    private_key: &str,
-) -> String {
-    cmd.args([
-        "create",
-        "--private-key",
-        private_key,
-        "--rpc-url",
-        rpc,
-        "--broadcast",
-        "src/TestToken.sol:TestToken",
-    ])
-    .assert_success();
-
-    // Return the standard deployment address (nonce 0 from first account)
-    anvil_const::TOKEN.to_string()
-}
-
-/// Helper to setup anvil node and deploy test token
 async fn setup_token_test(
-    prj: &foundry_test_utils::TestProject,
-    cmd: &mut foundry_test_utils::TestCommand,
+    prj: &TestProject,
+    cmd: &mut TestCommand,
 ) -> (String, String, NodeHandle) {
-    setup_permit_test(prj, cmd, include_str!("../fixtures/TestToken.sol")).await
+    setup_token(prj, cmd, include_str!("../fixtures/TestToken.sol")).await
 }
 
-/// Runs a `--json` cast command and returns its `data`.
-fn json_output(cmd: &mut foundry_test_utils::TestCommand, args: &[&str]) -> serde_json::Value {
-    json_data(
-        &cmd.cast_fuse().arg("--json").args(args).assert_success().get_output().stdout_lossy(),
-    )
+async fn setup_token(
+    prj: &TestProject,
+    cmd: &mut TestCommand,
+    source: &str,
+) -> (String, String, NodeHandle) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    foundry_test_utils::util::initialize(prj.root());
+    prj.add_source("TestToken.sol", source);
+    cmd.forge_fuse()
+        .args(["create", "--private-key", anvil_const::PK1, "--rpc-url", &rpc, "--broadcast"])
+        .arg("src/TestToken.sol:TestToken")
+        .assert_success();
+    (rpc, anvil_const::TOKEN.to_string(), handle)
 }
 
 #[casttest]
@@ -224,32 +206,14 @@ async fn erc20_approval_allowance(prj: _, cmd: _) {
 async fn erc20_metadata_success(prj: _, cmd: _) {
     let (rpc, token, _handle) = setup_token_test(&prj, &mut cmd).await;
 
-    // Test name
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "name", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert_eq!(output.trim(), "Test Token");
-
-    // Test symbol
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "symbol", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert_eq!(output.trim(), "TEST");
-
-    // Test decimals
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "decimals", &token, "--rpc-url", &rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert_eq!(output.trim(), "18");
+    for (command, expected) in
+        [("name", "Test Token\n"), ("symbol", "TEST\n"), ("decimals", "18\n")]
+    {
+        cmd.cast_fuse()
+            .args(["erc20", command, &token, "--rpc-url", &rpc])
+            .assert_success()
+            .stdout_eq(expected);
+    }
 
     // Test totalSupply
     let total_supply =
@@ -454,7 +418,7 @@ fn erc20_curl_reads(cmd: _) {
             } else {
                 format!("0x{selector}")
             };
-            let payload = serde_json::json!({
+            let payload = json!({
                 "method": "eth_call",
                 "params": [{"to": token.to_lowercase(), "input": input}, "latest"],
                 "id": 0,
@@ -513,16 +477,18 @@ async fn erc20_transfer_prints_tempo_sponsor_hash(cmd: _) {
     assert!(hash.starts_with("0x") && hash.len() == 66, "expected sponsor hash, got:\n{output}",);
 }
 
-// tests that `balance` command works correctly with --json flag
+fn success(data: serde_json::Value) -> String {
+    json!({"schema_version": 1, "success": true, "data": data, "errors": [], "warnings": []})
+        .to_string()
+}
+
 #[forgetest]
 async fn erc20_balance_json(prj: _, cmd: _) {
     let (rpc, token, _handle) = setup_token_test(&prj, &mut cmd).await;
 
-    let v =
-        json_output(&mut cmd, &["erc20", "balance", &token, anvil_const::ADDR1, "--rpc-url", &rpc]);
-    let balance_str = v.as_str().expect("string data");
-    let balance: U256 = balance_str.parse().unwrap();
-    assert_eq!(balance, U256::from(1_000_000_000_000_000_000_000u128));
+    cmd.cast_fuse()
+        .args(["--json", "erc20", "balance", &token, anvil_const::ADDR1, "--rpc-url", &rpc])
+        .assert_json_stdout(success(json!("1000000000000000000000")));
 }
 
 // tests that `allowance` command works correctly with --json flag
@@ -531,14 +497,14 @@ async fn erc20_allowance_json(prj: _, cmd: _) {
     let (rpc, token, _handle) = setup_token_test(&prj, &mut cmd).await;
 
     // First approve some tokens
-    let approve_amount = U256::from(50_000_000_000_000_000_000u128);
+    let approve_amount = "50000000000000000000";
     cmd.cast_fuse()
         .args([
             "erc20",
             "approve",
             &token,
             anvil_const::ADDR2,
-            &approve_amount.to_string(),
+            approve_amount,
             "--rpc-url",
             &rpc,
             "--private-key",
@@ -546,14 +512,18 @@ async fn erc20_allowance_json(prj: _, cmd: _) {
         ])
         .assert_success();
 
-    // Check allowance with JSON flag
-    let v = json_output(
-        &mut cmd,
-        &["erc20", "allowance", &token, anvil_const::ADDR1, anvil_const::ADDR2, "--rpc-url", &rpc],
-    );
-    let allowance_str = v.as_str().expect("string data");
-    let allowance: U256 = allowance_str.parse().unwrap();
-    assert_eq!(allowance, approve_amount);
+    cmd.cast_fuse()
+        .args([
+            "--json",
+            "erc20",
+            "allowance",
+            &token,
+            anvil_const::ADDR1,
+            anvil_const::ADDR2,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_json_stdout(success(json!(approve_amount)));
 }
 
 // tests that `name`, `symbol`, `decimals`, and `totalSupply` commands work correctly with --json
@@ -562,42 +532,22 @@ async fn erc20_allowance_json(prj: _, cmd: _) {
 async fn erc20_metadata_json(prj: _, cmd: _) {
     let (rpc, token, _handle) = setup_token_test(&prj, &mut cmd).await;
 
-    // Test name with --json
-    let v = json_output(&mut cmd, &["erc20", "name", &token, "--rpc-url", &rpc]);
-    assert_eq!(v.as_str().expect("string data"), "Test Token");
-
-    // Test symbol with --json
-    let v = json_output(&mut cmd, &["erc20", "symbol", &token, "--rpc-url", &rpc]);
-    assert_eq!(v.as_str().expect("string data"), "TEST");
-
-    // Test decimals with --json
-    let v = json_output(&mut cmd, &["erc20", "decimals", &token, "--rpc-url", &rpc]);
-    assert_eq!(v.as_u64().expect("numeric data"), 18);
-
-    // Test totalSupply with --json
-    let v = json_output(&mut cmd, &["erc20", "total-supply", &token, "--rpc-url", &rpc]);
-    let total_supply: U256 = v.as_str().expect("string data").parse().unwrap();
-    assert_eq!(total_supply, U256::from(1_000_000_000_000_000_000_000u128));
-}
-
-async fn setup_permit_test(
-    prj: &foundry_test_utils::TestProject,
-    cmd: &mut foundry_test_utils::TestCommand,
-    source: &str,
-) -> (String, String, NodeHandle) {
-    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
-    let rpc = handle.http_endpoint();
-    foundry_test_utils::util::initialize(prj.root());
-    prj.add_source("TestToken.sol", source);
-    cmd.forge_fuse();
-    let token = deploy_test_token(cmd, &rpc, anvil_const::PK1);
-    (rpc, token, handle)
+    for (command, expected) in [
+        ("name", json!("Test Token")),
+        ("symbol", json!("TEST")),
+        ("decimals", json!(18)),
+        ("total-supply", json!("1000000000000000000000")),
+    ] {
+        cmd.cast_fuse()
+            .args(["--json", "erc20", command, &token, "--rpc-url", &rpc])
+            .assert_json_stdout(success(expected));
+    }
 }
 
 #[casttest]
 async fn erc20_permit_sign_and_relay(prj: _, cmd: _) {
     let (rpc, token, _handle) =
-        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
+        setup_token(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     let output = cmd
         .cast_fuse()
         .args([
@@ -701,7 +651,7 @@ async fn erc20_permit_sign_and_relay(prj: _, cmd: _) {
 #[casttest]
 async fn erc20_permit_broadcast_and_domain_fallback(prj: _, cmd: _) {
     let (rpc, token, _handle) =
-        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
+        setup_token(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     for (version, discovery, extra) in [
         ("2", "true", vec![]),
         ("1", "false", vec![]),
@@ -766,7 +716,7 @@ Error: EIP-712 domain does not match DOMAIN_SEPARATOR(); check --domain-name and
 #[casttest]
 async fn erc20_permit_rejects_wrong_owner_and_expired_submission(prj: _, cmd: _) {
     let (rpc, token, _handle) =
-        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
+        setup_token(&prj, &mut cmd, include_str!("../fixtures/PermitToken.sol")).await;
     cmd.cast_fuse()
         .args([
             "erc20",
@@ -834,7 +784,7 @@ Error: --from must match the permit signing wallet
 #[casttest]
 async fn erc20_permit_dai_relay_and_revoke(prj: _, cmd: _) {
     let (rpc, token, _handle) =
-        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/DaiPermitToken.sol")).await;
+        setup_token(&prj, &mut cmd, include_str!("../fixtures/DaiPermitToken.sol")).await;
     let max = U256::MAX.to_string();
     let permit = |amount: &str, deadline: &str| {
         [
@@ -917,8 +867,7 @@ Error: [..]Dai/invalid-nonce[..]
 #[casttest]
 async fn erc20_permit_polygon_dai_relay_and_revoke(prj: _, cmd: _) {
     let (rpc, token, _handle) =
-        setup_permit_test(&prj, &mut cmd, include_str!("../fixtures/PolygonDaiPermitToken.sol"))
-            .await;
+        setup_token(&prj, &mut cmd, include_str!("../fixtures/PolygonDaiPermitToken.sol")).await;
     let max = U256::MAX.to_string();
     let permit = |amount: &str, deadline: &str| {
         [

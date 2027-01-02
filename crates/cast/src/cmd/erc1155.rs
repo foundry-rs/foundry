@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use crate::{
-    cmd::{ReadOpts, contract_at, resolve, send},
+    cmd::{ReadOpts, resolve, resolve_with_provider, send},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
@@ -172,28 +172,22 @@ pub enum Erc1155Subcommand {
 impl Erc1155Subcommand {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Balance { token, owner, id, read: ReadOpts { block, rpc } } => {
-                let (provider, token) = contract_at(&rpc, token, IERC1155::new).await?;
-                let owner = owner.resolve(&provider).await?;
-                let balance =
-                    token.balanceOf(owner, id).block(block.unwrap_or_default()).call().await?;
+            Self::Balance { token, owner, id, read } => {
+                let (token, block) = read.contract_at(token, IERC1155::new).await?;
+                let owner = owner.resolve(token.provider()).await?;
+                let balance = token.balanceOf(owner, id).block(block).call().await?;
                 print_scalar(balance.to_string())
             }
-            Self::Uri { token, id, read: ReadOpts { block, rpc } } => {
-                let (_, token) = contract_at(&rpc, token, IERC1155::new).await?;
-                let uri = token.uri(id).block(block.unwrap_or_default()).call().await?;
+            Self::Uri { token, id, read } => {
+                let (token, block) = read.contract_at(token, IERC1155::new).await?;
+                let uri = token.uri(id).block(block).call().await?;
                 print_scalar(substitute_id(&uri, id))
             }
-            Self::IsApprovedForAll { token, owner, operator, read: ReadOpts { block, rpc } } => {
-                let (provider, token) = contract_at(&rpc, token, IERC1155::new).await?;
-                let owner = owner.resolve(&provider).await?;
-                let operator = operator.resolve(&provider).await?;
-                let approved = token
-                    .isApprovedForAll(owner, operator)
-                    .block(block.unwrap_or_default())
-                    .call()
-                    .await?;
-                print_scalar(approved)
+            Self::IsApprovedForAll { token, owner, operator, read } => {
+                let (token, block) = read.contract_at(token, IERC1155::new).await?;
+                let [owner, operator] =
+                    resolve_with_provider(token.provider(), [owner, operator]).await?;
+                print_scalar(token.isApprovedForAll(owner, operator).block(block).call().await?)
             }
             Self::SafeTransferFrom { token, owner, to, id, amount, data, send_tx, tx } => {
                 let [from, to] = resolve(&send_tx.eth.rpc, [owner, to]).await?;

@@ -1,8 +1,11 @@
 //! End-to-end tests for `cast erc4626`.
 
+use super::erc20::get_balance;
 use alloy_primitives::U256;
 use anvil::{NodeConfig, NodeHandle};
-use foundry_test_utils::{rpc::next_http_archive_rpc_url, str, util::OutputExt};
+use foundry_test_utils::{
+    TestCommand, TestProject, rpc::next_http_archive_rpc_url, str, util::OutputExt,
+};
 
 mod anvil_const {
     pub const PK1: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -52,13 +55,12 @@ const READ_CALLS: &[(&str, &[&str])] = &[
     ("preview-withdraw", &["1"]),
     ("max-redeem", &[anvil_const::ADDR1]),
     ("preview-redeem", &["1"]),
+    ("info", &[]),
+    ("position", &[anvil_const::ADDR1]),
+    ("check", &[]),
 ];
 
-fn assert_read_surface(
-    cmd: &mut foundry_test_utils::TestCommand,
-    vault: &ProductionVault,
-    rpc: &str,
-) {
+fn assert_read_surface(cmd: &mut TestCommand, vault: &ProductionVault, rpc: &str) {
     for (command, args) in READ_CALLS {
         let output = cmd
             .cast_fuse()
@@ -72,36 +74,10 @@ fn assert_read_surface(
     }
 }
 
-fn assert_inspection_surface(
-    cmd: &mut foundry_test_utils::TestCommand,
-    vault: &ProductionVault,
-    rpc: &str,
-) {
-    for (command, args) in
-        [("info", Vec::new()), ("position", vec![anvil_const::ADDR1]), ("check", Vec::new())]
-    {
-        let output = cmd
-            .cast_fuse()
-            .args(["erc4626", command, vault.address])
-            .args(args)
-            .args(["--rpc-url", rpc])
-            .assert_success()
-            .get_output()
-            .stdout_lossy();
-        assert!(!output.trim().is_empty(), "{} {command} returned no output", vault.project);
-    }
-}
-
-fn read_amount(
-    cmd: &mut foundry_test_utils::TestCommand,
-    command: &str,
-    vault: &str,
-    args: &[&str],
-    rpc: &str,
-) -> U256 {
+fn read_amount(cmd: &mut TestCommand, command: &str, args: &[&str], rpc: &str) -> U256 {
     let output = cmd
         .cast_fuse()
-        .args(["erc4626", command, vault])
+        .args(["erc4626", command, anvil_const::VAULT])
         .args(args)
         .args(["--rpc-url", rpc])
         .assert_success()
@@ -110,60 +86,25 @@ fn read_amount(
     output.split_whitespace().next().unwrap().parse().unwrap()
 }
 
-fn read_erc20_balance(
-    cmd: &mut foundry_test_utils::TestCommand,
-    token: &str,
-    owner: &str,
-    rpc: &str,
-) -> U256 {
-    let output = cmd
-        .cast_fuse()
-        .args(["erc20", "balance", token, owner, "--rpc-url", rpc])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    output.split_whitespace().next().unwrap().parse().unwrap()
-}
-
-fn deploy_test_vault(cmd: &mut foundry_test_utils::TestCommand, rpc: &str, private_key: &str) {
-    deploy_test_contract(cmd, rpc, private_key, "TestVault");
-}
-
-fn deploy_test_contract(
-    cmd: &mut foundry_test_utils::TestCommand,
-    rpc: &str,
-    private_key: &str,
-    contract: &str,
-) {
-    cmd.args([
-        "create",
-        "--private-key",
-        private_key,
-        "--rpc-url",
-        rpc,
-        "--broadcast",
-        &format!("src/TestVault.sol:{contract}"),
-    ])
-    .assert_success();
-}
-
 async fn setup_test_vault(
-    prj: &foundry_test_utils::TestProject,
-    cmd: &mut foundry_test_utils::TestCommand,
+    prj: &TestProject,
+    cmd: &mut TestCommand,
+    contract: &str,
 ) -> (String, NodeHandle) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     let rpc = handle.http_endpoint();
 
-    foundry_test_utils::util::initialize(prj.root());
     prj.add_source("TestVault.sol", include_str!("../fixtures/TestVault.sol"));
-    deploy_test_vault(cmd, &rpc, anvil_const::PK1);
+    cmd.args(["create", "--private-key", anvil_const::PK1, "--rpc-url", &rpc, "--broadcast"])
+        .arg(format!("src/TestVault.sol:{contract}"))
+        .assert_success();
 
     (rpc, handle)
 }
 
-#[forgetest]
+#[forgetest_init]
 async fn erc4626_complete_synchronous_interface(prj: _, cmd: _) {
-    let (rpc, _handle) = setup_test_vault(&prj, &mut cmd).await;
+    let (rpc, _handle) = setup_test_vault(&prj, &mut cmd, "TestVault").await;
 
     let asset = cmd
         .cast_fuse()
@@ -174,76 +115,35 @@ async fn erc4626_complete_synchronous_interface(prj: _, cmd: _) {
         .trim()
         .to_string();
 
-    assert_eq!(read_amount(&mut cmd, "total-assets", anvil_const::VAULT, &[], &rpc), U256::ZERO);
-    assert_eq!(
-        read_amount(&mut cmd, "convert-to-shares", anvil_const::VAULT, &["100"], &rpc),
-        U256::from(100)
-    );
-    assert_eq!(
-        read_amount(&mut cmd, "convert-to-assets", anvil_const::VAULT, &["100"], &rpc),
-        U256::from(100)
-    );
+    assert_eq!(read_amount(&mut cmd, "total-assets", &[], &rpc), U256::ZERO);
+    assert_eq!(read_amount(&mut cmd, "convert-to-shares", &["100"], &rpc), U256::from(100));
+    assert_eq!(read_amount(&mut cmd, "convert-to-assets", &["100"], &rpc), U256::from(100));
 
     let max_deposit = cmd
         .cast_fuse()
         .args(["erc4626", "max-deposit", anvil_const::VAULT, anvil_const::ADDR1, "--rpc-url", &rpc])
         .assert_success();
     assert!(max_deposit.get_output().stderr_lossy().contains("conservative maxima"));
-    assert_eq!(
-        read_amount(&mut cmd, "preview-deposit", anvil_const::VAULT, &["100"], &rpc),
-        U256::from(100)
-    );
+    assert_eq!(read_amount(&mut cmd, "preview-deposit", &["100"], &rpc), U256::from(100));
 
     let max_mint = cmd
         .cast_fuse()
         .args(["erc4626", "max-mint", anvil_const::VAULT, anvil_const::ADDR1, "--rpc-url", &rpc])
         .assert_success();
     assert!(max_mint.get_output().stderr_lossy().contains("conservative maxima"));
-    assert_eq!(
-        read_amount(&mut cmd, "preview-mint", anvil_const::VAULT, &["50"], &rpc),
-        U256::from(50)
-    );
+    assert_eq!(read_amount(&mut cmd, "preview-mint", &["50"], &rpc), U256::from(50));
 
+    let signer = ["--rpc-url", &rpc, "--private-key", anvil_const::PK1];
     cmd.cast_fuse()
-        .args([
-            "erc20",
-            "approve",
-            &asset,
-            anvil_const::VAULT,
-            "1000",
-            "--rpc-url",
-            &rpc,
-            "--private-key",
-            anvil_const::PK1,
-        ])
+        .args(["erc20", "approve", &asset, anvil_const::VAULT, "1000"])
+        .args(signer)
         .assert_success();
-
-    cmd.cast_fuse()
-        .args([
-            "erc4626",
-            "deposit",
-            anvil_const::VAULT,
-            "100",
-            anvil_const::ADDR1,
-            "--rpc-url",
-            &rpc,
-            "--private-key",
-            anvil_const::PK1,
-        ])
-        .assert_success();
-    cmd.cast_fuse()
-        .args([
-            "erc4626",
-            "mint",
-            anvil_const::VAULT,
-            "50",
-            anvil_const::ADDR1,
-            "--rpc-url",
-            &rpc,
-            "--private-key",
-            anvil_const::PK1,
-        ])
-        .assert_success();
+    for (command, amount) in [("deposit", "100"), ("mint", "50")] {
+        cmd.cast_fuse()
+            .args(["erc4626", command, anvil_const::VAULT, amount, anvil_const::ADDR1])
+            .args(signer)
+            .assert_success();
+    }
 
     let max_withdraw = cmd
         .cast_fuse()
@@ -257,59 +157,35 @@ async fn erc4626_complete_synchronous_interface(prj: _, cmd: _) {
         ])
         .assert_success();
     assert!(max_withdraw.get_output().stderr_lossy().contains("even though the owner has shares"));
-    assert_eq!(
-        read_amount(&mut cmd, "preview-withdraw", anvil_const::VAULT, &["25"], &rpc),
-        U256::from(25)
-    );
+    assert_eq!(read_amount(&mut cmd, "preview-withdraw", &["25"], &rpc), U256::from(25));
 
     let max_redeem = cmd
         .cast_fuse()
         .args(["erc4626", "max-redeem", anvil_const::VAULT, anvil_const::ADDR1, "--rpc-url", &rpc])
         .assert_success();
     assert!(max_redeem.get_output().stderr_lossy().contains("even though the owner has shares"));
-    assert_eq!(
-        read_amount(&mut cmd, "preview-redeem", anvil_const::VAULT, &["25"], &rpc),
-        U256::from(25)
-    );
+    assert_eq!(read_amount(&mut cmd, "preview-redeem", &["25"], &rpc), U256::from(25));
 
-    cmd.cast_fuse()
-        .args([
-            "erc4626",
-            "withdraw",
-            anvil_const::VAULT,
-            "25",
-            anvil_const::ADDR2,
-            anvil_const::ADDR1,
-            "--rpc-url",
-            &rpc,
-            "--private-key",
-            anvil_const::PK1,
-        ])
-        .assert_success();
-    cmd.cast_fuse()
-        .args([
-            "erc4626",
-            "redeem",
-            anvil_const::VAULT,
-            "25",
-            anvil_const::ADDR2,
-            anvil_const::ADDR1,
-            "--rpc-url",
-            &rpc,
-            "--private-key",
-            anvil_const::PK1,
-        ])
-        .assert_success();
+    for command in ["withdraw", "redeem"] {
+        cmd.cast_fuse()
+            .args([
+                "erc4626",
+                command,
+                anvil_const::VAULT,
+                "25",
+                anvil_const::ADDR2,
+                anvil_const::ADDR1,
+            ])
+            .args(signer)
+            .assert_success();
+    }
 
+    assert_eq!(read_amount(&mut cmd, "total-assets", &[], &rpc), U256::from(100));
     assert_eq!(
-        read_amount(&mut cmd, "total-assets", anvil_const::VAULT, &[], &rpc),
+        get_balance(&mut cmd, anvil_const::VAULT, anvil_const::ADDR1, &rpc),
         U256::from(100)
     );
-    assert_eq!(
-        read_erc20_balance(&mut cmd, anvil_const::VAULT, anvil_const::ADDR1, &rpc),
-        U256::from(100)
-    );
-    assert_eq!(read_erc20_balance(&mut cmd, &asset, anvil_const::ADDR2, &rpc), U256::from(50));
+    assert_eq!(get_balance(&mut cmd, &asset, anvil_const::ADDR2, &rpc), U256::from(50));
 
     cmd.cast_fuse()
         .args(["erc4626", "info", anvil_const::VAULT, "--human", "--rpc-url", &rpc])
@@ -448,11 +324,7 @@ async fn erc4626_complete_synchronous_interface(prj: _, cmd: _) {
 
 #[forgetest_init]
 async fn erc4626_check_warns_for_known_extensions(prj: _, cmd: _) {
-    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
-    let rpc = handle.http_endpoint();
-
-    prj.add_source("TestVault.sol", include_str!("../fixtures/TestVault.sol"));
-    deploy_test_contract(&mut cmd, &rpc, anvil_const::PK1, "TestAsyncVault");
+    let (rpc, _handle) = setup_test_vault(&prj, &mut cmd, "TestAsyncVault").await;
 
     cmd.cast_fuse()
         .args(["erc4626", "info", anvil_const::VAULT, "--human", "--rpc-url", &rpc])
@@ -525,11 +397,7 @@ Summary: 14 passed, 5 warnings, 0 failed
 
 #[forgetest_init]
 async fn erc4626_check_fails_for_missing_metadata(prj: _, cmd: _) {
-    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
-    let rpc = handle.http_endpoint();
-
-    prj.add_source("TestVault.sol", include_str!("../fixtures/TestVault.sol"));
-    deploy_test_contract(&mut cmd, &rpc, anvil_const::PK1, "TestMissingMetadataVault");
+    let (rpc, _handle) = setup_test_vault(&prj, &mut cmd, "TestMissingMetadataVault").await;
 
     cmd.cast_fuse()
         .args(["erc4626", "check", anvil_const::VAULT, "--rpc-url", &rpc])
@@ -585,7 +453,6 @@ async fn erc4626_fork_reads_multiple_production_vaults(cmd: _) {
 
     for vault in PRODUCTION_VAULTS {
         assert_read_surface(&mut cmd, vault, &rpc);
-        assert_inspection_surface(&mut cmd, vault, &rpc);
     }
 }
 
@@ -598,5 +465,4 @@ async fn flaky_erc4626_fork_reads_tempo_vault(cmd: _) {
     let rpc = handle.http_endpoint();
 
     assert_read_surface(&mut cmd, &TEMPO_VAULT, &rpc);
-    assert_inspection_surface(&mut cmd, &TEMPO_VAULT, &rpc);
 }
