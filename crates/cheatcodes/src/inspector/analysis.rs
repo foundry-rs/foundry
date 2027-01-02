@@ -1,9 +1,12 @@
 //! Cheatcode information, extracted from the syntactic and semantic analysis of the sources.
 
-use alloy_primitives::map::HashSet;
+use alloy_primitives::{B256, keccak256, map::HashSet};
 use foundry_common::fmt::{StructDefinitions, TypeDefMap};
 use solar::sema::{self, Compiler, Gcx, hir};
-use std::sync::{Arc, OnceLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
 use thiserror::Error;
 
 /// Represents a failure in one of the lazy analysis steps.
@@ -167,6 +170,64 @@ impl<'gcx> StructDefinitionResolver<'gcx> {
     }
 }
 
+/// Returns the field names of all structs in the lowered sources of `compiler`, for a script.
+///
+/// `sources` holds the path and the keccak256 hash of each source that solc compiled for the
+/// script. Returns `None` unless solar read exactly these sources without an error, as its structs
+/// are otherwise not the ones that the script can decode into. Every struct is kept, as the
+/// cheatcodes cannot see which one that is. The types of the fields are left out: a script takes
+/// their order, and arrays stay encoded as before. `is_library` tells whether a file belongs to a
+/// library of the project.
+pub fn script_struct_defs(
+    compiler: &Compiler,
+    sources: &[(PathBuf, B256)],
+    is_library: impl Fn(&Path) -> bool,
+) -> Option<StructDefinitions> {
+    compiler.enter_sequential(|compiler| {
+        compiler.dcx().has_errors().ok()?;
+        let gcx = compiler.gcx();
+        // Pair the files that solar read with `sources` by path. What is left on either side has to
+        // be the same content under other names, as solc names a library file that is imported
+        // through an include path.
+        let files = || gcx.sources.iter().map(|source| &source.file);
+        let read = |path: &PathBuf| files().any(|f| f.name.as_real() == Some(path.as_path()));
+        let other_files = files()
+            .filter(|f| !sources.iter().any(|(path, _)| f.name.as_real() == Some(path.as_path())))
+            .map(|f| keccak256(f.src.as_bytes()));
+        let other_sources = sources.iter().filter(|(path, _)| !read(path)).map(|(_, hash)| *hash);
+        if other_files.collect::<HashSet<_>>() != other_sources.collect() {
+            return None;
+        }
+
+        let resolver = StructDefinitionResolver::new(gcx);
+        let mut defs = TypeDefMap::new();
+        for id in gcx.hir.strukt_ids() {
+            let names = gcx.hir.strukt(id).fields.iter().map(|&f| gcx.hir.variable(f).name);
+            let fields = names.map(|name| Some((name?.to_string(), String::new())));
+            let fields = fields.collect::<Option<Vec<_>>>()?;
+            // The first struct with the keys of an object gives the order of its fields, and the
+            // key decides which one that is. The structs of the project come before those of its
+            // libraries, so that a library struct, such as `VmSafe.Rpc` of forge-std, does not
+            // override a struct with the same keys that the script declares. In both groups, the
+            // structs in alphabetical order come first: a script has always got the fields in that
+            // order, so one that declares its struct that way, as documented, keeps its values.
+            let alphabetical = fields.is_sorted_by_key(|(name, _)| name);
+            let source = &gcx.sources[gcx.hir.strukt(id).source].file;
+            let library = source.name.as_real().is_some_and(&is_library);
+            let name = resolver.get_fully_qualified_name(id);
+            let key = |alphabetical: bool| {
+                format!("{}{}{name}", u8::from(library), u8::from(!alphabetical))
+            };
+            // Structs can share a qualified name, and nothing looks up the key: the first one keeps
+            // the name, and a later one gets its index.
+            let later = defs.contains_key(&key(true)) || defs.contains_key(&key(false));
+            let key = key(alphabetical);
+            defs.insert(if later { format!("{key}#{}", id.index()) } else { key }, fields);
+        }
+        Some(defs.into())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +275,98 @@ mod tests {
 
         // Copies taken before the first resolution share its result.
         assert!(std::ptr::eq(analysis.struct_defs().unwrap(), copy.struct_defs().unwrap()));
+    }
+
+    /// Parses and lowers the given sources, as `forge script` does for a target and its imports.
+    /// Returns the compiler, and for each source the path and the hash that solc would report.
+    fn script_compiler(sources: &[&str]) -> (Compiler, Vec<(PathBuf, B256)>) {
+        let mut compiler =
+            Compiler::new(Session::builder().with_buffer_emitter(Default::default()).build());
+        compiler
+            .enter_mut(|c| -> std::io::Result<()> {
+                let mut pcx = c.parse();
+                pcx.set_resolve_imports(false);
+                for (i, source) in sources.iter().enumerate() {
+                    let name = FileName::Real(format!("{i}.sol").into());
+                    pcx.add_file(c.sess().source_map().new_source_file(name, *source)?);
+                }
+                pcx.parse();
+                let _ = c.lower_asts();
+                Ok(())
+            })
+            .unwrap();
+        let hashes = sources.iter().map(keccak256);
+        let sources = (0..).map(|i| format!("{i}.sol").into()).zip(hashes).collect();
+        (compiler, sources)
+    }
+
+    #[test]
+    fn script_struct_defs_keep_every_struct_and_field_name() {
+        // Nine structs first, so that the second `S` has an index of two digits.
+        let fillers = (0..9).map(|i| format!("struct F{i} {{ bool f; }}")).collect::<String>();
+        let (compiler, sources) = script_compiler(&[
+            fillers.as_str(),
+            "struct S { uint256 y; function() external hook; uint256[2] x; }",
+            "struct S { mapping(uint256 => uint256) y; S[] x; }",
+            // `Y` is before `x` among the keys of a parsed object.
+            "contract Z { struct Sorted { bool Y; bool x; } struct Other { bool x; bool Y; } }",
+        ]);
+        let defs = script_struct_defs(&compiler, &sources, |_| false).unwrap();
+
+        let fields = |fields: &[(String, String)]| {
+            fields.iter().map(|(name, ty)| format!("{ty}{name}")).collect::<Vec<_>>()
+        };
+        // The structs with their fields in alphabetical order are first, whatever their names: the
+        // nine `F`, then `Sorted`. The first `S` stays before the second one.
+        assert_eq!(
+            defs.values().map(fields).skip(9).collect::<Vec<_>>(),
+            [vec!["Y", "x"], vec!["y", "hook", "x"], vec!["y", "x"], vec!["x", "Y"]]
+        );
+    }
+
+    #[test]
+    fn script_struct_defs_put_project_structs_before_library_structs() {
+        let (compiler, sources) = script_compiler(&[
+            "struct S { bool d; bool c; } struct B { bool e; bool f; }",
+            "struct S { bool h; bool g; } struct T { bool i; bool j; }",
+        ]);
+        let is_library = |path: &Path| path == Path::new("0.sol");
+        let defs = script_struct_defs(&compiler, &sources, is_library).unwrap();
+
+        // The structs of the project, `T` and the second `S`, are before those of the library,
+        // also with a qualified name that the library has too. In both groups, the struct with
+        // its fields in alphabetical order is first.
+        let names = |fields: &[(String, String)]| fields.iter().map(|f| f.0.clone()).collect();
+        assert_eq!(
+            defs.values().map(names).collect::<Vec<Vec<_>>>(),
+            [["i", "j"], ["h", "g"], ["e", "f"], ["d", "c"]]
+        );
+    }
+
+    #[test]
+    fn script_struct_defs_need_the_compiled_sources_without_errors() {
+        for source in [
+            // Not parsed.
+            "struct Unparsed { uint256 }",
+            // Parsed, and reported when lowered.
+            "struct Unresolved { Missing[] y; uint256 x; }",
+        ] {
+            let (compiler, sources) = script_compiler(&["struct S { uint256 x; }", source]);
+            assert!(script_struct_defs(&compiler, &sources, |_| false).is_none(), "{source}");
+        }
+
+        let (compiler, sources) =
+            script_compiler(&["struct S { uint256 x; }", "struct T { bool y; }"]);
+        let [first, second] = &sources[..] else { unreachable!() };
+        let other = (PathBuf::from("other.sol"), keccak256("struct S { uint256 y; uint256 x; }"));
+        // A source counts under its path, also with other content, or under its content.
+        let renamed = (PathBuf::from("src/1.sol"), second.1);
+        let defs = |sources: &[(PathBuf, B256)]| script_struct_defs(&compiler, sources, |_| false);
+        assert!(defs(&[(first.0.clone(), other.1), renamed]).is_some());
+        // Solar read a file that was not compiled, missed one, or read another one in its place.
+        assert!(defs(&sources[..1]).is_none());
+        let more = [first.clone(), second.clone(), other.clone()];
+        assert!(defs(&more).is_none());
+        assert!(defs(&[first.clone(), other]).is_none());
     }
 }

@@ -129,6 +129,9 @@ impl<FEN: FoundryEvmNetwork> PreExecutionState<FEN> {
                 restricted,
             )
             .await?;
+        if let Some(cheatcodes) = runner.executor.inspector_mut().cheatcodes.as_mut() {
+            cheatcodes.core.script_struct_defs = self.build_data.build_data.struct_defs.clone();
+        }
         let result = self.execute_with_runner(&mut runner).await?;
 
         // If we have a new sender from execution, we need to use it to deploy libraries and relink
