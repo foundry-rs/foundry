@@ -4,11 +4,12 @@ use crate::{
 };
 use alloy_consensus::{Transaction, transaction::SignerRecoverable};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
-use alloy_network::{Network, TransactionBuilder, TransactionResponse};
-use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
+use alloy_network::{Network, ReceiptResponse, TransactionBuilder, TransactionResponse};
+use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256, map::HashMap};
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use forge_script_sequence::{DRY_RUN_DIR, ScriptSequence, TransactionWithMetadata, now};
 use foundry_common::{FoundryTransactionBuilder, TransactionMaybeSigned};
+use foundry_evm::opts::EvmOpts;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
@@ -16,12 +17,15 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use tempo_primitives::transaction::{TEMPO_EXPIRING_NONCE_KEY, TempoTxEnvelope};
+use tempo_primitives::transaction::{TEMPO_EXPIRING_NONCE_KEY, TEMPO_TX_TYPE_ID, TempoTxEnvelope};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const RECOVERY_VERSION: u32 = 1;
+
+pub(crate) const RESUME_SEQUENCE_HINT: &str =
+    ". Once the earlier transaction is confirmed or dropped, rerun with `--multi --resume`";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(bound(
@@ -68,6 +72,44 @@ struct OperationId {
 pub(crate) struct SignedPayload {
     pub(crate) payload: Bytes,
     pub(crate) hash: B256,
+}
+
+impl SignedPayload {
+    fn is_tempo_aa(&self) -> bool {
+        self.payload.first() == Some(&TEMPO_TX_TYPE_ID)
+    }
+
+    /// A second URL and even a missing receipt can both describe a lagging RPC on the same
+    /// chain. Only allow a confirmed hash on another independently identified instance.
+    pub(crate) async fn ensure_distinct_receipt<N: Network>(
+        &self,
+        sequences: &[ScriptSequence<N>],
+        sequence: usize,
+        opts: &EvmOpts,
+    ) -> Result<()> {
+        if !self.is_tempo_aa() {
+            return Ok(());
+        }
+        let current = &sequences[sequence];
+        let instance = async |deployment: &ScriptSequence<N>| {
+            let mut opts = opts.clone();
+            opts.set_fork_url(deployment.rpc_url().to_owned());
+            opts.fork_endpoint_identity().await.map(|identity| identity.instance_id)
+        };
+        for prior in &sequences[..sequence] {
+            if prior.chain == current.chain && prior.is_completed(self.hash) {
+                let (a, b) = tokio::try_join!(instance(prior), instance(current))?;
+                if a.is_none() || b.is_none() || a == b {
+                    bail!(
+                        "transaction {} already belongs to another operation on chain {}. Check that the RPCs report distinct node instance IDs",
+                        self.hash,
+                        current.chain
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -357,7 +399,11 @@ where
             .iter()
             .enumerate()
             .filter(|(i, other)| {
-                *i == sequence || (replay_hash.is_some() && other.chain == deployment.chain)
+                *i == sequence
+                    || (signed.is_tempo_aa()
+                        && other.chain == deployment.chain
+                        && (replay_hash.is_some()
+                            || !self.plan.has_earlier_receipt(*i, sequence, signed.hash)))
             })
             .flat_map(|(_, other)| &other.attempts)
         {
@@ -370,6 +416,19 @@ where
                     None => payload.hash == signed.hash,
                 }
             {
+                if replay_hash.is_none() {
+                    let hint =
+                        if attempt.members.first().is_some_and(|op| op.sequence < id.sequence) {
+                            RESUME_SEQUENCE_HINT
+                        } else {
+                            ""
+                        };
+                    bail!(
+                        "transaction {} already belongs to another operation on chain {}{hint}",
+                        signed.hash,
+                        deployment.chain
+                    );
+                }
                 bail!(
                     "transaction {index} is identical to an earlier transaction of this script ({}) and would be rejected as a replay; identical Tempo expiring nonce transactions are only distinct from the T12 hardfork (TIP-1106)",
                     signed.hash
@@ -847,11 +906,19 @@ where
         Ok(true)
     }
 
+    // A later receipt cannot release an earlier, dropped operation: resume would count the
+    // later transaction twice. Operations in the same sequence always share one RPC.
+    fn has_earlier_receipt(&self, other: usize, sequence: usize, hash: B256) -> bool {
+        other < sequence
+            && self.data.sequences()[other].receipts.iter().any(|r| r.transaction_hash() == hash)
+    }
+
     fn validate_signed_payloads(&self) -> Result<()>
     where
         N::TxEnvelope: SignerRecoverable,
         N::TransactionRequest: FoundryTransactionBuilder<N>,
     {
+        let mut tempo_hashes = HashMap::<_, _>::default();
         for (sequence, deployment) in self.deployments.iter().enumerate() {
             let data = &self.data.sequences()[sequence];
             if self.batch && deployment.attempts.is_empty() {
@@ -952,6 +1019,19 @@ where
                         };
                         if validated != *payload {
                             bail!("recovery snapshot signed payload does not match its hash");
+                        }
+                        // Resume reconciles by hash before it considers resubmitting an attempt.
+                        if !self.batch
+                            && payload.is_tempo_aa()
+                            && let Some(previous) =
+                                tempo_hashes.insert((deployment.chain, payload.hash), sequence)
+                            && !self.has_earlier_receipt(previous, sequence, payload.hash)
+                        {
+                            bail!(
+                                "multiple operations on chain {} share Tempo transaction {} in the recovery snapshot. Check each RPC for pending and confirmed transactions. Use `--broadcast --start-fresh` only if it is safe to rerun the entire script",
+                                deployment.chain,
+                                payload.hash
+                            );
                         }
                     }
                     AttemptKind::Legacy { .. } if !self.batch => {
@@ -1427,6 +1507,46 @@ mod tests {
                 "transaction 0 is identical to an earlier transaction of this script ({hash}) and would be rejected as a replay; identical Tempo expiring nonce transactions are only distinct from the T12 hardfork (TIP-1106)"
             )
         );
+    }
+
+    #[test]
+    fn tempo_receipt_cannot_complete_independent_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = foundry_wallets::utils::create_local_signer(ROOT_PRIVATE_KEY).unwrap();
+        // Even the default nonce key can produce identical signatures on two forks.
+        let mut request = expiring_request(signer.address(), 4217, 0).with_nonce_key(U256::ZERO);
+        request.valid_before = None;
+        let tx = TransactionMaybeSigned::<TempoNetwork>::new(request.clone());
+        let transactions = [TransactionWithMetadata::from_tx_request(tx)].into();
+        let fork = ScriptSequence { chain: 4217, transactions, ..Default::default() };
+        let multi = MultiChainSequence { deployments: vec![fork; 2], ..Default::default() };
+        let mut data = SequenceData::Multi(multi);
+        let paths = (dir.path().join("broadcast.json"), dir.path().join("cache.json"));
+        data.set_paths(paths.clone());
+        let mut store = RecoveryStore::create(data, false, None).unwrap();
+
+        let payload = sign_tempo_payload(request, &signer);
+        let hash = store.persist_signed_payload(0, 0, payload.clone(), true).unwrap();
+        assert_eq!(store.persist_signed_payload(0, 0, payload.clone(), true).unwrap(), hash);
+        let err = store.persist_signed_payload(1, 0, payload, true).unwrap_err();
+        let msg = format!(
+            "transaction {hash} already belongs to another operation on chain 4217. Once the earlier transaction is confirmed or dropped, rerun with `--multi --resume`"
+        );
+        assert_eq!(err.to_string(), msg);
+        assert!(store.signed_payload(1, 0).is_none());
+
+        // Older snapshots may have saved both signatures before either receipt arrived.
+        let mut duplicate = store.plan.deployments[0].attempts[0].clone();
+        duplicate.id = B256::random();
+        duplicate.members[0] = store.plan.deployments[1].operations[0].id;
+        store.persist_attempt(1, duplicate).unwrap();
+        drop(store);
+        let lock = RecoveryLock::acquire(&paths).unwrap();
+        let err = RecoveryStore::<TempoNetwork>::load(&paths, false, lock).err().unwrap();
+        let msg = format!(
+            "multiple operations on chain 4217 share Tempo transaction {hash} in the recovery snapshot. Check each RPC for pending and confirmed transactions. Use `--broadcast --start-fresh` only if it is safe to rerun the entire script"
+        );
+        assert_eq!(err.to_string(), msg);
     }
 
     fn sign_tempo_sponsor(
