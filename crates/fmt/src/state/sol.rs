@@ -643,7 +643,9 @@ impl<'ast> State<'_, 'ast> {
 
         // Like the head of a statement, the rest of the header is copied if a part is disabled.
         let header_hi = if body.is_some() { body_span.lo() + BytePos(1) } else { body_span.hi() };
-        let rest = Span::new(parameters.span.hi(), header_hi);
+        // The parameters of a modifier without parentheses have no span.
+        let params_hi = name.map_or(BytePos(0), |name| name.span.hi()).max(parameters.span.hi());
+        let rest = Span::new(params_hi, header_hi);
         let spaces = self.snippet(rest).map_or(0, |s| s.len() - s.trim_start().len());
         if self
             .inline_config

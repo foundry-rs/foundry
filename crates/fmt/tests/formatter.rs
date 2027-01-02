@@ -1061,6 +1061,50 @@ fn disabled_constant_and_assembly_braces_are_printed_once() {
 }
 
 #[test]
+fn disabled_line_before_modifier_without_parentheses_keeps_code() {
+    // Such a modifier has no parameter span, so a copy of its header starts after the name.
+    let source = r#"abstract contract C {
+    uint256   a; // forgefmt: disable-line
+
+    modifier m {
+        _;
+    }
+
+    modifier n
+        virtual   override { // forgefmt: disable-line
+        _;
+    }
+
+    modifier o
+        virtual  ; // forgefmt: disable-line
+}
+"#;
+    let expected = r#"abstract contract C {
+    uint256   a; // forgefmt: disable-line
+
+    modifier m() {
+        _;
+    }
+
+    modifier n()
+        virtual   override { // forgefmt: disable-line
+        _;
+    }
+
+    modifier o()
+        virtual  ; // forgefmt: disable-line
+}
+"#;
+    let path = Path::new("test.sol");
+    for newline in ["\n", "\r\n"] {
+        let config = Arc::new(FormatterConfig::default());
+        let formatted = format(&source.replace('\n', newline), path, config.clone());
+        assert_eq!(formatted.replace('\r', ""), expected);
+        assert_eq!(format(&formatted, path, config), formatted);
+    }
+}
+
+#[test]
 fn narrow_multiline_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external {
