@@ -718,7 +718,7 @@ impl<N: Network> ClientFork<N> {
         hash: B256,
         index: usize,
     ) -> Result<Option<N::TransactionResponse>, TransportError> {
-        let block = self.block_by_hash(hash).await?;
+        let block = self.block_by_hash_full(hash).await?;
         self.transaction_at_block_index(block, index).await
     }
 
@@ -784,10 +784,13 @@ impl<N: Network> ClientFork<N> {
         // Release the read guard before `convert_to_full_block` reacquires it. A writer queued
         // between the two acquisitions would otherwise deadlock this thread.
         let block = self.storage.read().blocks.get(&hash).cloned();
-        if let Some(block) = block
-            && let Some(block) = self.convert_to_full_block(block)
-        {
-            return Ok(Some(block));
+        if let Some(block) = block {
+            if matches!(block.transactions(), BlockTransactions::Full(_)) {
+                return Ok(Some(block));
+            }
+            if let Some(block) = self.convert_to_full_block(block) {
+                return Ok(Some(block));
+            }
         }
         self.fetch_full_block(hash).await
     }
@@ -834,8 +837,10 @@ impl<N: Network> ClientFork<N> {
         &self,
         block_id: impl Into<BlockId>,
     ) -> Result<Option<N::BlockResponse>, TransportError> {
-        if let Some(block) = self.provider().get_block(block_id.into()).full().await? {
-            self.cache_block(&block);
+        let block_id = block_id.into();
+        let by_number = matches!(block_id, BlockId::Number(_));
+        if let Some(block) = self.provider().get_block(block_id).full().await? {
+            self.cache_block(&block, by_number);
             return Ok(Some(block));
         }
 
@@ -862,15 +867,16 @@ impl<N: Network> ClientFork<N> {
         Some(block)
     }
 
-    /// Caches a block and its full transactions, if present.
-    fn cache_block(&self, block: &N::BlockResponse) {
+    /// Caches a block, adding number and transaction lookups only for canonical blocks.
+    fn cache_block(&self, block: &N::BlockResponse, by_number: bool) {
         let hash = block.header().hash();
-        let block_number = block.header().number();
         let mut storage = self.storage.write();
-        if let BlockTransactions::Full(txs) = block.transactions() {
-            storage.transactions.extend(txs.iter().map(|tx| (tx.tx_hash(), tx.clone())));
+        if by_number {
+            if let BlockTransactions::Full(txs) = block.transactions() {
+                storage.transactions.extend(txs.iter().map(|tx| (tx.tx_hash(), tx.clone())));
+            }
+            storage.hashes.insert(block.header().number(), hash);
         }
-        storage.hashes.insert(block_number, hash);
         storage.blocks.insert(hash, block.clone());
     }
 
@@ -996,17 +1002,39 @@ impl ClientFork {
 
     pub async fn block_receipts(
         &self,
+        block_id: BlockId,
         number: u64,
     ) -> Result<Option<Vec<FoundryTxReceipt>>, BlockchainError> {
-        if let receipts @ Some(_) = self.storage.read().block_receipts.get(&number).cloned() {
+        let by_number = matches!(block_id, BlockId::Number(_));
+        if by_number
+            && let receipts @ Some(_) = self.storage.read().block_receipts.get(&number).cloned()
+        {
             return Ok(receipts);
         }
 
+        // Resolve number tags to the fork's pinned height, but keep hash requests by hash.
+        // The same height can also have noncanonical blocks with different receipts.
+        let block_id = if by_number { BlockId::number(number) } else { block_id };
         // TODO Needs to be removed.
         // Since alloy doesn't indicate in the result whether the block exists,
         // this is being temporarily implemented in anvil.
         if self.predates_fork_inclusive(number) {
-            let receipts = self.provider().get_block_receipts(BlockId::from(number)).await?;
+            let mut receipts = self.provider().get_block_receipts(block_id).await;
+            // Some upstreams only accept numbers. A number lookup is safe for a hash request
+            // only if it still refers to that block, including after a possible reorg.
+            if let BlockId::Hash(hash) = block_id
+                && !matches!(&receipts, Ok(Some(_)))
+                && let Ok(Some(canonical_block)) =
+                    self.provider().get_block(BlockId::number(number)).await
+                && canonical_block.header().hash() == hash.block_hash
+                && let Ok(Some(by_number)) =
+                    self.provider().get_block_receipts(BlockId::number(number)).await
+                && by_number.len() == canonical_block.transactions().len()
+                && by_number.iter().all(|receipt| receipt.block_hash() == Some(hash.block_hash))
+            {
+                receipts = Ok(Some(by_number));
+            }
+            let receipts = receipts?;
             let receipts = receipts
                 .map(|r| {
                     r.into_iter()
@@ -1018,7 +1046,7 @@ impl ClientFork {
                 })
                 .transpose()?;
 
-            if let Some(receipts) = receipts.clone() {
+            if by_number && let Some(receipts) = receipts.clone() {
                 let mut storage = self.storage.write();
                 storage.block_receipts.insert(number, receipts);
             }
@@ -1104,7 +1132,7 @@ impl ClientFork {
         }
 
         if !was_cached {
-            self.cache_block(&block);
+            self.cache_block(&block, true);
         }
         Ok(Some(header))
     }
