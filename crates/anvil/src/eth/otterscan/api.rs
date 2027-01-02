@@ -329,6 +329,11 @@ impl EthApi<FoundryNetwork> {
     pub async fn ots_get_contract_creator(&self, addr: Address) -> Result<Option<ContractCreator>> {
         rpc_info!("ots_getContractCreator");
 
+        // Spec returns null for an EOA or destroyed contract.
+        if self.get_code(addr, Some(BlockId::latest())).await?.is_empty() {
+            return Ok(None);
+        }
+
         let from = self.first_local_block();
         let to = self.backend.best_number();
 
