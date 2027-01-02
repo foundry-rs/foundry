@@ -16669,6 +16669,29 @@ contract SymbolicLargerPrice {
         assert(size * pick(first, 0, pick(second, 0, fee)) == uint256(size) * fee);
     }
 
+    // Both factors are larger, so the product is too, also for a price of zero.
+    function checkLargerValue(uint128 a, uint128 b, uint128 c, uint96 size, uint96 more, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(c > price && more > size);
+        assert(size * price < uint256(more) * c);
+    }
+
+    // Both prices can be zero, and then both products are.
+    function checkLargerValueFails(uint128 a, uint128 b, uint128 c, uint96 size, uint96 more) public pure {
+        uint256 price = larger(a, b);
+        require(c >= price && more > size);
+        assert(size * price < uint256(more) * c);
+    }
+
+    function checkLargerValueWraps(uint256 a, uint256 b, uint256 c, uint256 size, uint256 more) public pure {
+        uint256 price = larger(a, b);
+        require(c > price && more > size);
+        unchecked {
+            assert(size * price < more * c);
+        }
+    }
+
     // Only the two cases of a zero divisor decide this, not those of the larger price.
     function checkRawQuotient(uint8 a, uint8 b, uint8 size) public pure {
         if (larger(a, b) == 0) return;
@@ -16700,6 +16723,7 @@ contract SymbolicLargerPrice {
             "checkKnownChoice(uint96,uint96,uint256,uint96,uint256)",
             "checkFeeOfZeroPrice(uint96,uint96,uint96,bool,bool,uint96,uint96,uint256)",
             "checkFeeOfSetFlag(uint256,uint256,uint256,uint256,bool,bool,uint96,uint96)",
+            "checkLargerValue(uint128,uint128,uint128,uint96,uint96,uint256)",
             "checkPricesInUpperHalves(uint256,uint256,uint96,uint256)",
             "checkRawQuotient(uint8,uint8,uint8)",
         ] {
@@ -16710,6 +16734,8 @@ contract SymbolicLargerPrice {
             "checkCappedValueFails(uint128,uint128,uint96,uint256)",
             "checkValueAtLeastSizeFails(uint128,uint128,uint96,uint256)",
             "checkFeeOfZeroPriceFails(uint96,uint96,uint96,bool,bool,uint96,uint96,uint256)",
+            "checkLargerValueFails(uint128,uint128,uint128,uint96,uint96)",
+            "checkLargerValueWraps(uint256,uint256,uint256,uint256,uint256)",
         ] {
             assert_confirmed_counterexample(&output, signature, optimized);
         }
