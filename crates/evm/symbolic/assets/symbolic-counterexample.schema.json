@@ -76,6 +76,12 @@
     "invariant_failure": {
       "$ref": "#/$defs/invariant_failure"
     },
+    "inductive_phase": {
+      "$ref": "https://foundry-rs.github.io/schemas/symbolic-result.v1.schema.json#/$defs/inductive_phase"
+    },
+    "inductive_prestate": {
+      "$ref": "#/$defs/inductive_prestate"
+    },
     "calls": {
       "type": "array",
       "minItems": 1,
@@ -108,6 +114,47 @@
         "slot": { "$ref": "#/$defs/quantity" },
         "value": { "$ref": "#/$defs/quantity" }
       }
+    },
+    "inductive_prestate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "balances": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/inductive_balance" }
+        },
+        "nonces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/inductive_nonce" }
+        },
+        "block_timestamp": { "$ref": "#/$defs/quantity" },
+        "block_number": { "$ref": "#/$defs/quantity" },
+        "block_basefee": { "$ref": "#/$defs/quantity" },
+        "block_prevrandao": { "$ref": "#/$defs/quantity" },
+        "block_gaslimit": { "$ref": "#/$defs/quantity" },
+        "block_coinbase": { "$ref": "#/$defs/address" },
+        "block_blob_basefee": { "$ref": "#/$defs/quantity" },
+        "chain_id": { "$ref": "#/$defs/quantity" },
+        "gas_price": { "$ref": "#/$defs/quantity" }
+      }
+    },
+    "inductive_balance": {
+      "type": "array",
+      "prefixItems": [
+        { "$ref": "#/$defs/address" },
+        { "$ref": "#/$defs/quantity" }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "inductive_nonce": {
+      "type": "array",
+      "prefixItems": [
+        { "$ref": "#/$defs/address" },
+        { "type": "integer", "minimum": 0 }
+      ],
+      "minItems": 2,
+      "maxItems": 2
     },
     "invariant_failure": {
       "oneOf": [

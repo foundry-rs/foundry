@@ -50,6 +50,9 @@ impl SymbolicExecutor {
         // The arms may run code that the path never reaches, such as the code behind a loop that it
         // stays in, so its own record of branches does not count them.
         let loops = std::mem::take(&mut state.loops);
+        // Nor do the loop headers that an arm reaches: behind a loop, a second call of the same
+        // helper would replace the snapshot of the loop that the path is still in.
+        let loop_header_snapshots = std::mem::take(&mut state.loop_header_snapshots);
 
         let mut fallthrough_jumpdests = Vec::new();
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
@@ -79,6 +82,7 @@ impl SymbolicExecutor {
         state.reads_origin = reads_origin;
         tried.extend(&std::mem::replace(&mut state.loops, loops).arms);
         state.loops.tried_arms.extend(&tried);
+        state.loop_header_snapshots = loop_header_snapshots;
         state.stack = stack;
         state.pc = fallthrough;
         let Some((mut taken_arm, index)) = join.filter(|_| pure) else { return false };

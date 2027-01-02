@@ -12,12 +12,16 @@ mod constraints;
 mod create;
 mod equivalence;
 mod invariant;
+mod loop_invariant;
 mod loop_merge;
 mod merge;
 mod opcodes;
 mod run;
+mod summary;
 
+pub(crate) use loop_invariant::LoopInvariantState;
 pub(crate) use loop_merge::LoopMerge;
+pub(crate) use summary::{SummaryCache, SummaryExtractionCtx};
 
 const LEGACY_FAILED_UNMODELED: &str =
     "legacy_assertions failed() touches state Forge does not give it";
@@ -539,6 +543,20 @@ impl SymbolicExecutor {
             if budget.used_paths(outcomes.len()) >= path_limit {
                 return Err(SymbolicError::PathLimit(path_limit));
             }
+            if let Some(pending) = state.pending_loop_outcome.take() {
+                budget.record_completion(outcomes.len(), path_limit)?;
+                let status = match pending {
+                    PendingLoopOutcome::Halt => {
+                        self.successful_call_status(executor, sequence, &mut state)?
+                    }
+                    PendingLoopOutcome::Revert => {
+                        state.leave_loops(false);
+                        Self::failed_call_status(sequence, &state, CallStatus::Revert)
+                    }
+                };
+                outcomes.push(CallOutcome { status, state });
+                continue;
+            }
             let completed_paths = budget.used_paths(outcomes.len());
             let _path_span = sequence.then(|| {
                 trace_span!("symbolic_path", completed_paths, worklist_size = worklist.len())
@@ -611,6 +629,7 @@ impl SymbolicExecutor {
                     None if state.mock_reverts => self.classify_revert(executor, &mut state)?,
                     None => StepOutcome::Halt,
                 };
+                self.check_timeout()?;
                 if !self.completed_path_is_feasible(executor, &mut state, outcome)? {
                     break;
                 }
@@ -694,6 +713,17 @@ impl SymbolicExecutor {
             || state.world.in_legacy_failed_call()
         {
             Ok(CallStatus::Success)
+        } else if state.invariant_assume {
+            if Self::has_failed_assertion(state)
+                || !self.assume_global_fail_slot_clear(executor, state)?
+            {
+                Ok(CallStatus::Failure)
+            } else if !state.settle_expectations() {
+                state.returned_unmet = true;
+                Ok(Self::failed_call_status(sequence, state, CallStatus::Revert))
+            } else {
+                Ok(CallStatus::Success)
+            }
         } else if Self::has_failed_assertion(state) || self.global_fail_slot_set(executor, state)? {
             Ok(CallStatus::Failure)
         } else if !state.settle_expectations() {

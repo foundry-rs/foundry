@@ -10,9 +10,17 @@ use foundry_evm::{
     fuzz::GasStarvation,
 };
 use itertools::Itertools;
-use std::time::Instant;
+use std::{cell::Cell, time::Instant};
 
 const MAX_SUBSET_CANDIDATES_PER_PASS: usize = 256;
+
+/// Longest dynamic value whose every prefix, range, slice, and element is tried. Longer values
+/// shrink by bisection first, which takes logarithmically many candidates.
+const MAX_EXHAUSTIVE_SHRINK_LEN: usize = 256;
+
+/// Smallest range that bisection deletes from the middle of a long value, as a fraction of its
+/// length.
+const MIN_BISECTED_DELETION_FRACTION: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ReplayCallKey {
@@ -222,6 +230,7 @@ impl<'a> SequenceMinimizer<'a> {
                 &function,
                 &template,
                 remaining_attempts,
+                self.run.deadline(),
                 |candidate_call| {
                     let mut candidate_calls = self.current_calls.clone();
                     candidate_calls[idx] = candidate_call.clone();
@@ -312,11 +321,13 @@ fn sequence_from_shrink(
 /// Minimizes a stateless symbolic counterexample with ABI-valid candidates only.
 ///
 /// `still_fails` must concretely replay the candidate and return `true` only when it preserves the
-/// already-confirmed failure.
+/// already-confirmed failure. Minimization stops after `max_attempts` replays or at `deadline`,
+/// keeping the smallest counterexample confirmed until then.
 pub(crate) fn minimize_single_call_counterexample(
     function: &Function,
     call: &SymbolicCounterexampleCall,
     max_attempts: usize,
+    deadline: Option<Instant>,
     mut still_fails: impl FnMut(&SymbolicCounterexampleCall) -> bool,
 ) -> Option<MinimizedSingleCall> {
     if call.calldata.get(..4).is_none_or(|selector| selector != function.selector()) {
@@ -326,11 +337,14 @@ pub(crate) fn minimize_single_call_counterexample(
     let original_args = function.abi_decode_input(&call.calldata[4..]).ok()?;
     let mut current_args = original_args;
     let mut current_call = call_with_args(function, call, &current_args)?;
-    let mut run = ShrinkRun::new(max_attempts);
+    let mut run = ShrinkRun::new(max_attempts).with_deadline(deadline);
     let mut tried_calldata = ShrinkCandidateKeys::new(current_call.calldata.clone());
 
+    // Set once no further candidate can run, so the searches below stop building candidates.
+    let stopped = Cell::new(false);
     let mut try_args = |candidate_args: &[DynSolValue]| {
         if !run.can_try() {
+            stopped.set(true);
             return false;
         }
         let Some(candidate_call) = call_with_args(function, call, candidate_args) else {
@@ -344,7 +358,8 @@ pub(crate) fn minimize_single_call_counterexample(
             return false;
         }
 
-        if run.try_candidate(|| still_fails(&candidate_call)) {
+        // A replay after the deadline may have been cancelled, so it never confirms a candidate.
+        if run.try_candidate(|| still_fails(&candidate_call) && !deadline_passed(deadline)) {
             current_call = candidate_call;
             true
         } else {
@@ -354,7 +369,7 @@ pub(crate) fn minimize_single_call_counterexample(
     minimize_values_batch(&mut current_args, &mut try_args);
     minimize_value_subsets(&mut current_args, &mut try_args);
     minimize_value_pairs(&mut current_args, &mut try_args);
-    minimize_values(&mut current_args, &mut try_args);
+    minimize_values(&mut current_args, &stopped, &mut try_args);
 
     current_call = with_formatted_args(current_call, &current_args);
     let stats = run.finish();
@@ -484,7 +499,7 @@ fn try_value_subset(
 }
 
 fn minimally_simple_value(mut value: DynSolValue) -> DynSolValue {
-    minimize_value(&mut value, &mut |_| true);
+    minimize_value(&mut value, &Cell::new(false), &mut |_| true);
     value
 }
 
@@ -526,12 +541,19 @@ fn minimize_u256_pair_candidates(
     changed
 }
 
-fn minimize_values(values: &mut [DynSolValue], try_values: &mut dyn FnMut(&[DynSolValue]) -> bool) {
+fn minimize_values(
+    values: &mut [DynSolValue],
+    stopped: &Cell<bool>,
+    try_values: &mut dyn FnMut(&[DynSolValue]) -> bool,
+) {
     loop {
         let mut changed = false;
         for idx in 0..values.len() {
             let mut value = values[idx].clone();
-            let value_changed = minimize_value(&mut value, &mut |candidate| {
+            let value_changed = minimize_value(&mut value, stopped, &mut |candidate| {
+                if stopped.get() {
+                    return false;
+                }
                 let mut candidate_values = values.to_vec();
                 candidate_values[idx] = candidate.clone();
                 try_values(&candidate_values)
@@ -587,12 +609,13 @@ fn minimize_value_pairs(
 
 fn minimize_value(
     value: &mut DynSolValue,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
     let mut changed = false;
     loop {
-        let pass_changed =
-            minimize_scalar_value(value, try_value) || minimize_compound_value(value, try_value);
+        let pass_changed = minimize_scalar_value(value, stopped, try_value)
+            || minimize_compound_value(value, stopped, try_value);
         if !pass_changed {
             break;
         }
@@ -603,6 +626,7 @@ fn minimize_value(
 
 fn minimize_scalar_value(
     value: &mut DynSolValue,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
     match value.clone() {
@@ -621,8 +645,8 @@ fn minimize_scalar_value(
                 accept_candidate(value, DynSolValue::Function(SolFunction::ZERO), try_value)
             }
         }
-        DynSolValue::Bytes(current) => minimize_bytes(value, current, try_value),
-        DynSolValue::String(current) => minimize_string(value, current, try_value),
+        DynSolValue::Bytes(current) => minimize_bytes(value, current, stopped, try_value),
+        DynSolValue::String(current) => minimize_string(value, current, stopped, try_value),
         DynSolValue::Array(_)
         | DynSolValue::FixedArray(_)
         | DynSolValue::Tuple(_)
@@ -632,16 +656,18 @@ fn minimize_scalar_value(
 
 fn minimize_compound_value(
     value: &mut DynSolValue,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
     match value.clone() {
         DynSolValue::Array(elements) => {
-            try_shorten(&elements, |candidate| {
+            try_shorten(&elements, stopped, |candidate| {
                 accept_candidate(value, DynSolValue::Array(candidate), try_value)
             }) || minimize_container(
                 value,
                 elements,
                 |items| DynSolValue::Array(items.to_vec()),
+                stopped,
                 try_value,
             )
         }
@@ -649,12 +675,14 @@ fn minimize_compound_value(
             value,
             elements,
             |items| DynSolValue::FixedArray(items.to_vec()),
+            stopped,
             try_value,
         ),
         DynSolValue::Tuple(elements) => minimize_container(
             value,
             elements,
             |items| DynSolValue::Tuple(items.to_vec()),
+            stopped,
             try_value,
         ),
         DynSolValue::CustomStruct { name, prop_names, tuple } => minimize_container(
@@ -665,6 +693,7 @@ fn minimize_compound_value(
                 prop_names: prop_names.clone(),
                 tuple: items.to_vec(),
             },
+            stopped,
             try_value,
         ),
         _ => false,
@@ -677,12 +706,23 @@ fn minimize_container(
     value: &mut DynSolValue,
     mut elements: Vec<DynSolValue>,
     rebuild: impl Fn(&[DynSolValue]) -> DynSolValue,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
+    if elements.len() > MAX_EXHAUSTIVE_SHRINK_LEN {
+        let simple_elements =
+            elements.iter().cloned().map(minimally_simple_value).collect::<Vec<_>>();
+        return try_simplify_ranges(&elements, &simple_elements, stopped, |candidate| {
+            accept_candidate(value, rebuild(&candidate), try_value)
+        }) || minimize_elements(&mut elements, &rebuild, stopped, try_value)
+            .map(|candidate| *value = candidate)
+            .is_some();
+    }
+
     let candidate = minimize_elements_batch(&mut elements, &rebuild, try_value)
         .or_else(|| minimize_element_subsets(&mut elements, &rebuild, try_value))
-        .or_else(|| minimize_element_pairs(&mut elements, &rebuild, try_value))
-        .or_else(|| minimize_elements(&mut elements, &rebuild, try_value));
+        .or_else(|| minimize_element_pairs(&mut elements, &rebuild, stopped, try_value))
+        .or_else(|| minimize_elements(&mut elements, &rebuild, stopped, try_value));
     candidate.map(|candidate| *value = candidate).is_some()
 }
 
@@ -834,12 +874,20 @@ fn minimize_fixed_bytes(
 fn minimize_bytes(
     value: &mut DynSolValue,
     current: Vec<u8>,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
-    if try_shorten(&current, |candidate| {
+    if try_shorten(&current, stopped, |candidate| {
         accept_candidate(value, DynSolValue::Bytes(candidate), try_value)
     }) {
         return true;
+    }
+
+    if current.len() > MAX_EXHAUSTIVE_SHRINK_LEN {
+        let simple = vec![0; current.len()];
+        return try_simplify_ranges(&current, &simple, stopped, |candidate| {
+            accept_candidate(value, DynSolValue::Bytes(candidate), try_value)
+        });
     }
 
     for idx in (0..current.len()).rev() {
@@ -858,13 +906,21 @@ fn minimize_bytes(
 fn minimize_string(
     value: &mut DynSolValue,
     current: String,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> bool {
     let chars = current.chars().collect::<Vec<_>>();
-    if try_shorten(&chars, |candidate| {
+    if try_shorten(&chars, stopped, |candidate| {
         accept_candidate(value, DynSolValue::String(candidate.into_iter().collect()), try_value)
     }) {
         return true;
+    }
+
+    if chars.len() > MAX_EXHAUSTIVE_SHRINK_LEN {
+        let simple = vec!['\0'; chars.len()];
+        return try_simplify_ranges(&chars, &simple, stopped, |candidate| {
+            accept_candidate(value, DynSolValue::String(candidate.into_iter().collect()), try_value)
+        });
     }
 
     let current_bytes = current.as_bytes();
@@ -884,19 +940,116 @@ fn minimize_string(
 }
 
 /// Tries the prefixes, then the deleted ranges, then the contiguous slices of `current`, stopping
-/// at the first candidate `try_candidate` accepts.
-fn try_shorten<T: Clone>(current: &[T], mut try_candidate: impl FnMut(Vec<T>) -> bool) -> bool {
-    (0..current.len()).any(|len| try_candidate(current[..len].to_vec()))
-        || try_delete_vec_range(current, &mut try_candidate)
-        || try_slice_vec_range(current, &mut try_candidate)
+/// at the first candidate `try_candidate` accepts. A long `current` is bisected instead.
+fn try_shorten<T: Clone>(
+    current: &[T],
+    stopped: &Cell<bool>,
+    mut try_candidate: impl FnMut(Vec<T>) -> bool,
+) -> bool {
+    if current.len() > MAX_EXHAUSTIVE_SHRINK_LEN {
+        return try_bisect_vec(current, stopped, try_candidate);
+    }
+    (0..current.len())
+        .take_while(|_| !stopped.get())
+        .any(|len| try_candidate(current[..len].to_vec()))
+        || try_delete_vec_range(current, stopped, &mut try_candidate)
+        || try_slice_vec_range(current, stopped, &mut try_candidate)
+}
+
+/// Shortens a long `current` with logarithmically many candidates: bisects its shortest accepted
+/// prefix, then that prefix's shortest accepted suffix, and if neither shortens it, deletes halves
+/// down to a fraction of its length.
+fn try_bisect_vec<T: Clone>(
+    current: &[T],
+    stopped: &Cell<bool>,
+    mut try_candidate: impl FnMut(Vec<T>) -> bool,
+) -> bool {
+    if try_candidate(Vec::new()) {
+        return true;
+    }
+
+    let mut end = current.len();
+    let mut rejected_end = 0;
+    while end - rejected_end > 1 && !stopped.get() {
+        let candidate_end = rejected_end + (end - rejected_end) / 2;
+        if try_candidate(current[..candidate_end].to_vec()) {
+            end = candidate_end;
+        } else {
+            rejected_end = candidate_end;
+        }
+    }
+
+    let mut start = 0;
+    let mut rejected_start = end;
+    while rejected_start - start > 1 && !stopped.get() {
+        let candidate_start = start + (rejected_start - start) / 2;
+        if try_candidate(current[candidate_start..end].to_vec()) {
+            start = candidate_start;
+        } else {
+            rejected_start = candidate_start;
+        }
+    }
+    if start > 0 || end < current.len() {
+        return true;
+    }
+
+    let mut range_len = current.len() / 2;
+    while range_len >= current.len() / MIN_BISECTED_DELETION_FRACTION {
+        for start in (0..=current.len() - range_len).step_by(range_len) {
+            if stopped.get() {
+                return false;
+            }
+            if try_candidate([&current[..start], &current[start + range_len..]].concat()) {
+                return true;
+            }
+        }
+        range_len /= 2;
+    }
+    false
+}
+
+/// Replaces ranges of `current` with the same ranges of `simple`, starting from the whole value
+/// and halving each range that `try_candidate` rejects. Returns whether it accepted a candidate.
+fn try_simplify_ranges<T: Clone + PartialEq>(
+    current: &[T],
+    simple: &[T],
+    stopped: &Cell<bool>,
+    mut try_candidate: impl FnMut(Vec<T>) -> bool,
+) -> bool {
+    let mut accepted = current.to_vec();
+    let mut changed = false;
+    let mut pending = vec![(0, current.len())];
+    while let Some((start, end)) = pending.pop() {
+        if stopped.get() {
+            break;
+        }
+        if accepted[start..end] == simple[start..end] {
+            continue;
+        }
+        let mut candidate = accepted.clone();
+        candidate[start..end].clone_from_slice(&simple[start..end]);
+        if try_candidate(candidate.clone()) {
+            accepted = candidate;
+            changed = true;
+        } else if end - start > 1 {
+            let middle = start + (end - start) / 2;
+            pending.push((middle, end));
+            pending.push((start, middle));
+        }
+    }
+    changed
 }
 
 fn try_delete_vec_range<T: Clone>(
     current: &[T],
+    stopped: &Cell<bool>,
     mut try_candidate: impl FnMut(Vec<T>) -> bool,
 ) -> bool {
     for range_len in deletion_lengths(current.len()) {
         for start in 0..=current.len() - range_len {
+            if stopped.get() {
+                return false;
+            }
             let mut candidate = Vec::with_capacity(current.len() - range_len);
             candidate.extend_from_slice(&current[..start]);
             candidate.extend_from_slice(&current[start + range_len..]);
@@ -910,10 +1063,14 @@ fn try_delete_vec_range<T: Clone>(
 
 fn try_slice_vec_range<T: Clone>(
     current: &[T],
+    stopped: &Cell<bool>,
     mut try_candidate: impl FnMut(Vec<T>) -> bool,
 ) -> bool {
     for len in 1..current.len() {
         for start in 1..=current.len() - len {
+            if stopped.get() {
+                return false;
+            }
             let candidate = current[start..start + len].to_vec();
             if try_candidate(candidate) {
                 return true;
@@ -943,11 +1100,15 @@ fn deletion_lengths(len: usize) -> Vec<usize> {
 fn minimize_elements(
     elements: &mut [DynSolValue],
     rebuild: impl Fn(&[DynSolValue]) -> DynSolValue,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> Option<DynSolValue> {
     for idx in 0..elements.len() {
         let mut element = elements[idx].clone();
-        let changed = minimize_value(&mut element, &mut |candidate| {
+        let changed = minimize_value(&mut element, stopped, &mut |candidate| {
+            if stopped.get() {
+                return false;
+            }
             let mut candidate_elements = elements.to_vec();
             candidate_elements[idx] = candidate.clone();
             try_value(&rebuild(&candidate_elements))
@@ -979,6 +1140,7 @@ fn minimize_elements_batch(
 fn minimize_element_pairs(
     elements: &mut Vec<DynSolValue>,
     rebuild: impl Fn(&[DynSolValue]) -> DynSolValue,
+    stopped: &Cell<bool>,
     try_value: &mut dyn FnMut(&DynSolValue) -> bool,
 ) -> Option<DynSolValue> {
     for left_idx in 0..elements.len() {
@@ -986,6 +1148,9 @@ fn minimize_element_pairs(
             let left = elements[left_idx].clone();
             let right = elements[right_idx].clone();
             if minimize_numeric_value_pair(&left, &right, |left, right| {
+                if stopped.get() {
+                    return false;
+                }
                 let mut candidate_elements = elements.clone();
                 candidate_elements[left_idx] = left;
                 candidate_elements[right_idx] = right;
@@ -1245,7 +1410,7 @@ mod tests {
         let function = Function::parse("check(address)").unwrap();
         let start = call(&function, vec![DynSolValue::Address(initial)]);
         let minimized =
-            minimize_single_call_counterexample(&function, &start, limit, |candidate| {
+            minimize_single_call_counterexample(&function, &start, limit, None, |candidate| {
                 still_fails(decoded(&function, candidate)[0].as_address().unwrap())
             })
             .unwrap();
@@ -1275,7 +1440,7 @@ mod tests {
         );
 
         let minimized =
-            minimize_single_call_counterexample(function, &start, TEST_MAX_MINIMIZATION_ATTEMPTS, |candidate| {
+            minimize_single_call_counterexample(function, &start, TEST_MAX_MINIMIZATION_ATTEMPTS, None, |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::Uint(value, _) if *value & U256::from(0x2a) == U256::from(0x2a))
                     && matches!(&args[1], DynSolValue::Address(address) if address.as_slice()[19] == 0xaa)
@@ -1318,7 +1483,7 @@ mod tests {
             ],
         );
 
-        let minimized = minimize_single_call_counterexample(function, &start, TEST_MAX_MINIMIZATION_ATTEMPTS, |candidate| {
+        let minimized = minimize_single_call_counterexample(function, &start, TEST_MAX_MINIMIZATION_ATTEMPTS, None, |candidate| {
             let args = decoded(function, candidate);
             matches!(&args[0], DynSolValue::Uint(value, _) if *value > U256::from(42))
                 && matches!(&args[1], DynSolValue::Int(value, _) if *value < I256::try_from(-42).unwrap())
@@ -1348,6 +1513,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::Uint(value, 8) if *value > U256::from(42))
@@ -1415,6 +1581,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 assert!(replayed.insert(candidate.calldata.clone()), "duplicate candidate replay");
                 false
@@ -1438,6 +1605,7 @@ mod tests {
             bytes_function,
             &bytes_start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 decoded(bytes_function, candidate) == vec![DynSolValue::Bytes(vec![0x41, 0x42])]
             },
@@ -1455,6 +1623,7 @@ mod tests {
             string_function,
             &string_start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 decoded(string_function, candidate) == vec![DynSolValue::String("OK".to_string())]
             },
@@ -1480,6 +1649,7 @@ mod tests {
             array_function,
             &array_start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(array_function, candidate);
                 matches!(&args[0], DynSolValue::Array(values) if values == &[
@@ -1558,6 +1728,7 @@ mod tests {
             address_function,
             &address_start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(address_function, candidate);
                 matches!(&args[..], [DynSolValue::Address(address)] if *address == deadbeef)
@@ -1576,6 +1747,7 @@ mod tests {
             bool_function,
             &bool_start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| decoded(bool_function, candidate) == vec![DynSolValue::Bool(false)],
         )
         .unwrap();
@@ -1601,6 +1773,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[..], [
@@ -1636,6 +1809,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::Array(values) if values.iter().any(|value| {
@@ -1669,6 +1843,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::Tuple(values)
@@ -1712,6 +1887,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::Tuple(outer)
@@ -1748,6 +1924,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[..], [
@@ -1787,6 +1964,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::Tuple(values)
@@ -1827,6 +2005,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::FixedArray(values)
@@ -1867,7 +2046,7 @@ mod tests {
             ])],
         );
 
-        let minimized = minimize_single_call_counterexample(function, &start, TEST_MAX_MINIMIZATION_ATTEMPTS, |candidate| {
+        let minimized = minimize_single_call_counterexample(function, &start, TEST_MAX_MINIMIZATION_ATTEMPTS, None, |candidate| {
             let args = decoded(function, candidate);
             matches!(&args[0], DynSolValue::Array(values) if values.iter().array_combinations().any(|[left, right]| left == right))
         })
@@ -2028,6 +2207,7 @@ mod tests {
             function,
             &start,
             TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
             |candidate| {
                 let args = decoded(function, candidate);
                 matches!(&args[0], DynSolValue::Int(value, _) if *value == I256::MINUS_ONE)
@@ -2040,5 +2220,64 @@ mod tests {
         assert_eq!(decoded(function, &minimized.minimized_call), decoded(function, &start));
         assert!(!minimized.changed());
         assert_eq!(minimized.accepted, 0);
+    }
+
+    #[test]
+    fn bisects_long_dynamic_values() {
+        let abi =
+            JsonAbi::parse(["function f(bytes data, string text, uint256[] values)"]).unwrap();
+        let function = &abi.functions["f"][0];
+        let element = |value| DynSolValue::Uint(U256::from(value), 256);
+        let start = call(
+            function,
+            vec![
+                DynSolValue::Bytes(vec![0x42; 70_000]),
+                DynSolValue::String("x".repeat(9_000)),
+                DynSolValue::Array((1..=2_000u64).map(element).collect()),
+            ],
+        );
+
+        let minimized = minimize_single_call_counterexample(
+            function,
+            &start,
+            TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
+            |candidate| {
+                let args = decoded(function, candidate);
+                args[0].as_bytes().unwrap().len() == 70_000
+                    && args[0].as_bytes().unwrap()[69_000] == 0x42
+                    && args[1].as_str().unwrap().len() >= 300
+                    && args[2].as_array().unwrap().len() > 1_000
+            },
+        )
+        .expect("minimized long values");
+
+        let args = decoded(function, &minimized.minimized_call);
+        let mut data = vec![0; 70_000];
+        data[69_000] = 0x42;
+        assert_eq!(args[0], DynSolValue::Bytes(data));
+        assert_eq!(args[1], DynSolValue::String("\0".repeat(300)));
+        assert_eq!(args[2], DynSolValue::Array(vec![element(0); 1_001]));
+        assert!(minimized.attempts < 400, "{} attempts", minimized.attempts);
+    }
+
+    #[test]
+    fn stops_searching_long_values_once_attempts_run_out() {
+        let function = Function::parse("f(bytes)").unwrap();
+        let start = call(&function, vec![DynSolValue::Bytes(vec![0x42; 70_000])]);
+        for (max_attempts, deadline, expected_attempts) in
+            [(3, None, 3), (TEST_MAX_MINIMIZATION_ATTEMPTS, Some(Instant::now()), 0)]
+        {
+            let minimized = minimize_single_call_counterexample(
+                &function,
+                &start,
+                max_attempts,
+                deadline,
+                |_| false,
+            )
+            .expect("unchanged counterexample");
+            assert!(!minimized.changed());
+            assert_eq!(minimized.attempts, expected_attempts);
+        }
     }
 }

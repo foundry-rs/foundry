@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::runtime::solver::normalize::SignedInterval;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 /// Returns whether a query has nonlinear arithmetic between symbolic words or divides by a
 /// constant that is no power of two, the shapes that bit-blasting handles poorly and the integer
@@ -49,8 +49,14 @@ pub(in crate::runtime::solver) fn write_int_query(
     out: &mut String,
     vars: &SymbolicVars,
     constraints: &[SymBoolExpr],
+    deadline: Option<Instant>,
 ) -> Result<(), &'static str> {
-    let plan = SmtCsePlan::new(constraints, HashMap::default());
+    let smt_deadline = SmtDeadline::new(deadline, 0);
+    if smt_deadline.check_now().is_err() {
+        return Err("timeout");
+    }
+    let plan = SmtCsePlan::try_new(constraints, HashMap::default(), &smt_deadline)
+        .map_err(|_| "timeout")?;
     let bounds = IntBounds::from_constraints(constraints);
     let writer = IntWriter {
         cx,
@@ -59,9 +65,13 @@ pub(in crate::runtime::solver) fn write_int_query(
         next_let: Cell::new(0),
         depth: Cell::new(0),
         signed_views: RefCell::new(HashMap::default()),
+        deadline: &smt_deadline,
     };
     let mut body = String::new();
     for (idx, binding) in plan.bindings.iter().enumerate() {
+        if smt_deadline.check().is_err() {
+            return Err("timeout");
+        }
         match binding {
             SmtBinding::Expr(expr) => {
                 // A compound view gets its own definition, so later terms refer to it by name
@@ -85,6 +95,9 @@ pub(in crate::runtime::solver) fn write_int_query(
         }
     }
     for constraint in constraints {
+        if smt_deadline.check().is_err() {
+            return Err("timeout");
+        }
         let _ = writeln!(body, "(assert {})", writer.bool(constraint)?);
     }
     for var in vars {
@@ -123,6 +136,7 @@ struct IntWriter<'a> {
     next_let: Cell<usize>,
     depth: Cell<usize>,
     signed_views: RefCell<HashMap<SymExpr, Option<SignedView>>>,
+    deadline: &'a SmtDeadline,
 }
 
 /// Height-inductive unsigned range and order facts extracted from direct query assertions.
@@ -504,6 +518,9 @@ struct SignedView {
 
 impl IntWriter<'_> {
     fn enter_depth(&self) -> Result<DepthGuard<'_>, &'static str> {
+        if self.deadline.check().is_err() {
+            return Err("timeout");
+        }
         let depth = self.depth.get();
         if depth >= MAX_INT_EXPR_DEPTH {
             return Err("expression depth exceeds integer encoding limit");
@@ -539,6 +556,7 @@ impl IntWriter<'_> {
             | SymExprKind::Keccak { name: symbol, .. }
             | SymExprKind::Hash { name: symbol, .. } => self.cx.symbol_name(*symbol).to_string(),
             SymExprKind::GasLeft(_) => return Err("gasleft"),
+            SymExprKind::ArraySelect { .. } => return Err("array select"),
             SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
             SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
             SymExprKind::TernOp(op, left, right, modulus) => {

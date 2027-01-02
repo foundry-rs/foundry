@@ -83,6 +83,8 @@ pub(crate) const SYMBOLIC_KEYS: &[&str] = &[
     "max_depth",
     "max_paths",
     "invariant_depth",
+    "inductive",
+    "inductive_k",
     "exploration_order",
     "max_solver_queries",
     "default_dynamic_length",
@@ -91,10 +93,13 @@ pub(crate) const SYMBOLIC_KEYS: &[&str] = &[
     "dynamic_lengths",
     "default_array_lengths",
     "default_bytes_lengths",
+    "unbounded_dynamic_lengths",
     "max_calldata_bytes",
     "symbolic_call_targets",
     "dump_smt",
     "storage_layout",
+    "unbounded",
+    "cse",
 ];
 
 /// Allowed keys for TracingConfig.

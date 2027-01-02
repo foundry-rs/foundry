@@ -47,7 +47,7 @@ impl fmt::Debug for SymBoolExpr {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(in crate::runtime) enum SymBoolExprKind {
+pub(crate) enum SymBoolExprKind {
     Const(bool),
     Not(SymBoolExpr),
     And(Arc<[SymBoolExpr]>),
@@ -60,7 +60,7 @@ impl SymBoolExpr {
         self.kind.stable_hash_cmp(&other.kind)
     }
 
-    pub(in crate::runtime) fn kind(&self) -> &SymBoolExprKind {
+    pub(crate) fn kind(&self) -> &SymBoolExprKind {
         self.kind.value()
     }
 
@@ -666,7 +666,7 @@ impl SymBoolExpr {
         self.facts().contains_udiv()
     }
 
-    /// Returns whether evaluating this condition depends on any symbolic variable.
+    /// Returns whether evaluating this condition depends on any symbolic variable or array.
     pub(crate) fn has_eval_vars(&self) -> bool {
         self.facts().has_eval_vars()
     }
@@ -892,7 +892,11 @@ impl SymBoolExpr {
         if let Some(value) = self.as_const() {
             return Ok(Some(value));
         }
-        if self.eval_vars().iter().all(|&var| model.contains_name(var)) {
+        let mut arrays = HashMap::default();
+        self.collect_arrays(&mut arrays);
+        if self.eval_vars().iter().all(|&var| model.contains_name(var))
+            && arrays.keys().copied().all(|array| model.contains_array(array))
+        {
             self.eval_model(model).map(Some)
         } else {
             Ok(None)
@@ -1050,6 +1054,22 @@ impl SymBoolExpr {
             vars.into_iter().collect()
         })
     }
+
+    pub(crate) fn contains_array_select(&self) -> bool {
+        self.facts().contains_array_select()
+    }
+
+    pub(crate) fn collect_arrays(&self, arrays: &mut HashMap<Symbol, bool>) {
+        if !self.contains_array_select() {
+            return;
+        }
+        let _ = self.visit_exprs::<()>(&mut |expr| {
+            if let SymExprKind::ArraySelect { array, is_byte, .. } = expr.kind() {
+                arrays.entry(*array).or_insert(*is_byte);
+            }
+            ControlFlow::Continue(())
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1201,6 +1221,7 @@ fn visit_unique_nodes<'a, B>(
                     SymExprKind::Hash { bytes, .. } => {
                         pending.extend(bytes.iter().rev().map(Node::Word));
                     }
+                    SymExprKind::ArraySelect { index, .. } => pending.push(Node::Word(index)),
                     SymExprKind::Not(value) => pending.push(Node::Word(value)),
                     SymExprKind::BinOp(_, left, right) => {
                         pending.push(Node::Word(right));

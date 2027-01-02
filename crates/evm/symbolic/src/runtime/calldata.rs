@@ -18,6 +18,15 @@ impl SymCalldata {
         Self { size: bytes.len(), size_word, bytes }
     }
 
+    /// Unbounded symbolic-length calldata backed by symbolic arrays.
+    pub(crate) fn with_symbolic_bytes(bytes: SymBytes, size_word: SymExpr) -> Self {
+        Self { size: bytes.concrete_len().unwrap_or(0), size_word, bytes }
+    }
+
+    pub(crate) fn has_symbolic_len(&self) -> bool {
+        self.bytes.has_symbolic_len()
+    }
+
     pub(crate) const fn max_len(&self) -> usize {
         self.size
     }
@@ -27,6 +36,9 @@ impl SymCalldata {
     }
 
     pub(crate) fn load_word(&self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
+        if self.has_symbolic_len() {
+            return self.bytes.word_at_expr(cx, &offset);
+        }
         if let Some(offset) = offset.as_const() {
             return match usize::try_from(offset) {
                 Ok(offset) => self.bytes.word_at(cx, offset),
@@ -73,6 +85,16 @@ impl SymCalldata {
         let bytes = self.bytes.prefix_condition(cx, data)?;
         Some(SymBoolExpr::and(cx, vec![size, bytes]))
     }
+
+    /// Reads a symbolic-length slice of calldata without materializing concrete bytes.
+    pub(crate) fn read_bytes_symbolic_len(
+        &self,
+        cx: &mut SymCx,
+        offset: SymExpr,
+        size: SymExpr,
+    ) -> SymBytes {
+        SymBytes::symbolic_slice(cx, self.bytes.clone(), offset, size)
+    }
 }
 
 impl BoundedCopySize {
@@ -93,6 +115,9 @@ impl BoundedCopySize {
             Self::Symbolic { size, max_size } => {
                 state.memory.read_bytes_symbolic_size(cx, offset, size.clone(), *max_size)
             }
+            Self::UnboundedSymbolic(size) => {
+                state.memory.read_bytes_symbolic_len(cx, offset.word, size.clone())
+            }
         }
     }
 
@@ -100,6 +125,7 @@ impl BoundedCopySize {
         match self {
             Self::Concrete(size) => (SymExpr::constant(cx, U256::from(*size)), *size, false),
             Self::Symbolic { size, max_size } => (size.clone(), *max_size, true),
+            Self::UnboundedSymbolic(size) => (size.clone(), 0, true),
         }
     }
 
@@ -111,6 +137,7 @@ impl BoundedCopySize {
         match self {
             Self::Concrete(_) => SymCalldata::from_bytes(cx, input),
             Self::Symbolic { size, .. } => SymCalldata::with_size_word(input, size.clone()),
+            Self::UnboundedSymbolic(size) => SymCalldata::with_symbolic_bytes(input, size.clone()),
         }
     }
 }

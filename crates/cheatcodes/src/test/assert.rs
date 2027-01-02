@@ -329,6 +329,20 @@ impl_assertions! {
     (assertTrue_0Call, assertTrue_1Call),
 }
 
+impl crate::Cheatcode for loopInvariantCall {
+    fn apply_full<FEN: FoundryEvmNetwork>(
+        &self,
+        ccx: &mut CheatsCtxt<'_, '_, FEN>,
+        executor: &mut dyn CheatcodesExecutor<FEN>,
+    ) -> Result {
+        let Self { condition } = self;
+        match assert_true(*condition) {
+            Ok(()) => Ok(Default::default()),
+            Err(err) => handle_assertion_result(ccx, executor, Self::SELECTOR, err, None, None),
+        }
+    }
+}
+
 impl_assertions! {
     |condition| assert_false(*condition),
     false,

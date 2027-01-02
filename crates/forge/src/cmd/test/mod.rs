@@ -984,6 +984,14 @@ pub struct TestArgs {
     #[arg(long, env = "FOUNDRY_SYMBOLIC_INVARIANT_DEPTH", value_name = "N")]
     pub symbolic_invariant_depth: Option<u32>,
 
+    /// Prove stateful invariants unboundedly by k-induction.
+    #[arg(long, env = "FOUNDRY_SYMBOLIC_INDUCTIVE")]
+    pub symbolic_inductive: bool,
+
+    /// Induction depth `k` for `--symbolic-inductive` (default: 1).
+    #[arg(long, env = "FOUNDRY_SYMBOLIC_INDUCTIVE_K", value_name = "K")]
+    pub symbolic_inductive_k: Option<u32>,
+
     /// Maximum number of solver queries per symbolic test.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_MAX_SOLVER_QUERIES", value_name = "N")]
     pub symbolic_max_solver_queries: Option<u32>,
@@ -1005,6 +1013,10 @@ pub struct TestArgs {
     )]
     pub symbolic_array_lengths: Option<Vec<u32>>,
 
+    /// Use symbolic lengths for dynamic ABI inputs instead of fixed-length expansion.
+    #[arg(long = "symbolic-unbounded-abi", env = "FOUNDRY_SYMBOLIC_UNBOUNDED_ABI")]
+    pub symbolic_unbounded_abi: bool,
+
     /// Maximum symbolic calldata size in bytes.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_MAX_CALLDATA_BYTES", value_name = "N")]
     pub symbolic_max_calldata_bytes: Option<u32>,
@@ -1025,6 +1037,17 @@ pub struct TestArgs {
         value_parser = ["solidity", "generic", "zero_init"]
     )]
     pub symbolic_storage_layout: Option<String>,
+
+    /// Enforce strict unbounded proof mode for symbolic tests.
+    ///
+    /// Reports incomplete instead of passing whenever loop bounds, dynamic ABI lengths, invariant
+    /// sequence depth, or unsound fallbacks restrict the explored space.
+    #[arg(long, env = "FOUNDRY_SYMBOLIC_UNBOUNDED")]
+    pub symbolic_unbounded: bool,
+
+    /// Summarize callees once and reuse symbolic summaries at call sites.
+    #[arg(long, env = "FOUNDRY_SYMBOLIC_CSE")]
+    pub symbolic_cse: bool,
 
     /// Show test execution progress.
     #[arg(long, conflicts_with_all = ["quiet", "json"], help_heading = "Display options")]
@@ -3373,14 +3396,19 @@ impl Provider for TestArgs {
             "max_depth" => self.symbolic_max_depth,
             "max_paths" => self.symbolic_max_paths,
             "invariant_depth" => self.symbolic_invariant_depth,
+            "inductive" => self.symbolic_inductive.then_some(true),
+            "inductive_k" => self.symbolic_inductive_k,
             "max_solver_queries" => self.symbolic_max_solver_queries,
             "default_dynamic_length" => self.symbolic_default_dynamic_length,
             "max_dynamic_length" => self.symbolic_max_dynamic_length,
             "array_lengths" => self.symbolic_array_lengths.clone(),
+            "unbounded_dynamic_lengths" => self.symbolic_unbounded_abi.then_some(true),
             "max_calldata_bytes" => self.symbolic_max_calldata_bytes,
             "symbolic_call_targets" => self.symbolic_call_targets.then_some(true),
             "dump_smt" => self.symbolic_dump_smt.then_some(true),
             "storage_layout" => self.symbolic_storage_layout.clone(),
+            "unbounded" => self.symbolic_unbounded.then_some(true),
+            "cse" => self.symbolic_cse.then_some(true),
         };
         let mutation = dict! {
             "timeout" => self.mutation_timeout,
@@ -3457,6 +3485,7 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
 fn may_run_symbolically(config: &Config) -> bool {
     let symbolic = &config.symbolic;
     symbolic.enabled
+        || symbolic.inductive
         || symbolic.seed_corpus
         || symbolic.use_fuzz_corpus
         || symbolic.use_fuzz_frontiers

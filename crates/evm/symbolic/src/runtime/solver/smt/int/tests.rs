@@ -266,7 +266,7 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
             c.collect_vars(&mut vars);
         }
         let mut out = String::new();
-        write_int_query(cx, &mut out, &vars, constraints).expect("encodable");
+        write_int_query(cx, &mut out, &vars, constraints, None).expect("encodable");
         out
     };
 
@@ -435,7 +435,7 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
     medium_eq.collect_vars(&mut medium_vars);
     let mut medium_out = String::new();
     assert!(
-        write_int_query(&cx, &mut medium_out, &medium_vars, &[medium_eq]).is_ok(),
+        write_int_query(&cx, &mut medium_out, &medium_vars, &[medium_eq], None).is_ok(),
         "500-step chain (~1500 levels) should fit within MAX_INT_EXPR_DEPTH"
     );
 
@@ -457,7 +457,7 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
     deep_eq.collect_vars(&mut deep_vars);
     let mut deep_out = String::new();
     assert!(
-        write_int_query(&cx, &mut deep_out, &deep_vars, &[deep_eq]).is_err(),
+        write_int_query(&cx, &mut deep_out, &deep_vars, &[deep_eq], None).is_err(),
         "deep unshared chain should fall back to bit-vector encoding instead of overflowing stack"
     );
 }
@@ -484,7 +484,7 @@ fn assert_same_values(cx: &mut SymCx, cases: &[Case], label: &str) {
             vars.insert(*symbol);
         }
         let mut int_query = String::new();
-        if write_int_query(cx, &mut int_query, &vars, &constraints).is_err() {
+        if write_int_query(cx, &mut int_query, &vars, &constraints, None).is_err() {
             continue;
         }
         let mut bv = bv_query(cx, &vars, &constraints);

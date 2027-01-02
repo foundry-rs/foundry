@@ -37,6 +37,14 @@ impl SymbolTable {
         }
     }
 
+    fn max_symbol_id(&self) -> u32 {
+        match self {
+            Self::Local(interner) => interner.len() as u32,
+            Self::SharedProducer { count, .. } => *count,
+            Self::SharedWorker { id_base, local_count, .. } => id_base.saturating_add(*local_count),
+        }
+    }
+
     fn intern(&mut self, name: &str) -> Symbol {
         match self {
             Self::Local(interner) => interner.intern_mut(name),
@@ -218,6 +226,13 @@ pub(crate) struct SymCx {
     used_length_keys: HashSet<String>,
     /// The constraints whose facts a path query built last, with those facts.
     pub(in crate::runtime) constraint_facts: Option<(Box<[SymBoolExpr]>, Arc<ConstraintFacts>)>,
+    /// Set once `deadline` is observed expired during a memory-folding pass.
+    timed_out: bool,
+    /// Sample counter so `Instant::now()` is polled periodically inside tight byte-folding loops.
+    deadline_checks: u32,
+    /// Memoized `SymBytes::byte_at_expr` results for symbolic-length byte trees (`MemorySlice`,
+    /// `SymbolicSlice`, `SymbolicConcat`, `Zeroed`), avoiding repeated exponential traversals.
+    bytes_at_expr_cache: HashMap<(SymBytes, SymExpr), SymExpr>,
 }
 
 /// The input of a recorded concrete Keccak hash.
@@ -330,6 +345,9 @@ impl SymCx {
             pending_address_alias_split: None,
             used_length_keys: HashSet::default(),
             constraint_facts: None,
+            timed_out: false,
+            deadline_checks: 0,
+            bytes_at_expr_cache: HashMap::default(),
         }
     }
 
@@ -396,6 +414,9 @@ impl SymCx {
             pending_address_alias_split: None,
             used_length_keys: self.used_length_keys.clone(),
             constraint_facts: None,
+            timed_out: false,
+            deadline_checks: 0,
+            bytes_at_expr_cache: HashMap::default(),
         }
     }
 
@@ -505,6 +526,11 @@ impl SymCx {
 
     pub(crate) fn symbol_name(&self, symbol: Symbol) -> &str {
         self.symbols.resolve(symbol)
+    }
+
+    /// Returns the highest symbol ID interned so far in this context.
+    pub(crate) fn max_symbol_id(&self) -> u32 {
+        self.symbols.max_symbol_id()
     }
 
     pub(crate) fn mark_replayable_input(&mut self, symbol: Symbol) {
@@ -941,8 +967,10 @@ impl SymCx {
     }
 
     /// Sets when the current run times out, or `None` for no wall-clock limit.
-    pub(crate) const fn set_deadline(&mut self, deadline: Option<Instant>) {
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
+        self.timed_out = self.timed_out();
+        self.deadline_checks = 0;
     }
 
     /// Returns when the current run times out, or `None` for no wall-clock limit.
@@ -953,6 +981,46 @@ impl SymCx {
     /// Returns whether the current run has timed out.
     pub(in crate::runtime) fn timed_out(&self) -> bool {
         self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Returns whether a memory-folding pass observed the deadline and gave up, which leaves its
+    /// result incomplete.
+    pub(crate) const fn is_timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    /// Periodically checks whether the deadline has expired during tight memory-folding loops.
+    pub(crate) fn poll_timed_out(&mut self) -> bool {
+        if self.timed_out {
+            return true;
+        }
+        if self.deadline.is_none() {
+            return false;
+        }
+        self.deadline_checks = self.deadline_checks.wrapping_add(1);
+        if (self.deadline_checks & 63) == 0 && self.timed_out() {
+            self.timed_out = true;
+        }
+        self.timed_out
+    }
+
+    pub(in crate::runtime) fn cached_byte_at_expr(
+        &self,
+        bytes: &SymBytes,
+        offset: &SymExpr,
+    ) -> Option<SymExpr> {
+        self.bytes_at_expr_cache.get(&(bytes.clone(), offset.clone())).cloned()
+    }
+
+    pub(in crate::runtime) fn cache_byte_at_expr(
+        &mut self,
+        bytes: SymBytes,
+        offset: SymExpr,
+        value: SymExpr,
+    ) {
+        if !self.timed_out {
+            self.bytes_at_expr_cache.insert((bytes, offset), value);
+        }
     }
 
     /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`

@@ -7721,6 +7721,26 @@
     },
     {
       "func": {
+        "id": "loopInvariant",
+        "description": "Declares an inductive loop invariant for symbolic execution.\nIn concrete execution, asserts that `condition` holds.",
+        "declaration": "function loopInvariant(bool condition) external pure;",
+        "visibility": "external",
+        "mutability": "pure",
+        "signature": "loopInvariant(bool)",
+        "selector": "0x3c705eb9",
+        "selectorBytes": [
+          60,
+          112,
+          94,
+          185
+        ]
+      },
+      "group": "testing",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
         "id": "makePersistent_0",
         "description": "Marks that the account(s) should use persistent storage across fork swaps in a multifork setup\nMeaning, changes made to the state of this account will be kept when switching forks.",
         "declaration": "function makePersistent(address account) external;",

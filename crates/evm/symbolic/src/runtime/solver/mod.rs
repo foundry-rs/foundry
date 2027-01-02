@@ -14,12 +14,15 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+mod chc;
 mod congruence;
 mod fallback;
 mod normalize;
 mod reasoning;
 mod smt;
 mod storage;
+
+pub(crate) use chc::{ChcBadQuery, ChcProblem, ChcResult, ChcTransition};
 
 use congruence::{BrokenHashPairs, CongruencePlan};
 use fallback::{checked_mul_guard_branch_model, hard_arith_fallback_first_vars};
@@ -310,6 +313,8 @@ impl SmtLibSubprocessSolver {
             int_encoding_races: self.int_encoding_races,
             int_encoding_unsat: self.int_encoding_unsat,
             used_default_length: false,
+            summaries_built: 0,
+            summary_hits: 0,
         }
     }
 
@@ -517,10 +522,10 @@ impl SmtLibSubprocessSolver {
             for group in &groups {
                 if let Some(zeros) = zero_model(group) {
                     // Name each variable, as a solver model does, so replay sets it.
-                    model.extend(zeros);
+                    model.merge_model(zeros);
                 } else {
                     match self.model_with_real_hashes(cx, group, group, None) {
-                        Ok(assignments) => model.extend(assignments),
+                        Ok(assignments) => model.merge_model(assignments),
                         // A group can miss a concrete witness (e.g. for an opaque Keccak) that
                         // the bounded search over the original constraints would find.
                         Err(
@@ -582,7 +587,7 @@ impl SmtLibSubprocessSolver {
         while !hashes.is_empty() {
             let Some(mut model) = self.refuted_model.take() else { break };
             // Normalization can leave a pinned input out of the next model.
-            model.extend(&inputs);
+            model.merge_model(inputs.clone());
             for (hash, symbols) in &hashes {
                 let depends_on_hash = visit_unique([hash], std::iter::empty(), |expr| {
                     if expr != hash && hashes.iter().any(|(other, _)| other == expr) {
@@ -669,7 +674,7 @@ impl SmtLibSubprocessSolver {
             {
                 model.extend(group_vars.iter().filter_map(|var| Some((*var, *witness.get(var)?))));
             } else if let Ok(values) = self.model(cx, group) {
-                model.extend(values);
+                model.merge_model(values);
             }
         }
 
@@ -707,7 +712,7 @@ impl SmtLibSubprocessSolver {
                         models.push(model);
                     }
                 }
-                all_arms.extend(values);
+                all_arms.merge_model(values);
                 unmet_arms.extend(group);
             }
         }
@@ -715,7 +720,7 @@ impl SmtLibSubprocessSolver {
         if !eval_model_constraints(&unmet_arms, &all_arms)
             && let Ok(values) = self.model(cx, &unmet_arms)
         {
-            all_arms.extend(values);
+            all_arms.merge_model(values);
         }
         if !models.contains(&all_arms) {
             models.push(all_arms);
@@ -987,7 +992,7 @@ impl SmtLibSubprocessSolver {
             self.sat_cache_hits += 1;
             trace!(result, "is_sat: normalized cache hit");
             if let Some(model) = self.model_cache.get(&cache_key) {
-                self.witness.extend(model);
+                self.witness.extend_from_model(model);
             }
             return Ok(if *result { BranchFeasibility::Sat } else { BranchFeasibility::Unsat });
         }
@@ -1134,7 +1139,7 @@ impl SmtLibSubprocessSolver {
                             continue;
                         }
                         if let Some(group_model) = self.model_cache.get(group) {
-                            combined.extend(group_model.iter().map(|(&k, &v)| (k, v)));
+                            combined.extend_from_model(group_model);
                         } else {
                             have_all_witnesses = false;
                             break;
@@ -1209,7 +1214,9 @@ impl SmtLibSubprocessSolver {
         }
         if zero_witness {
             self.cache_sat_result(cache_key, true);
-            self.witness.extend(zero_model(constraints).into_iter().flatten());
+            if let Some(model) = zero_model(constraints) {
+                self.witness.merge_model(model);
+            }
             return Ok(BranchFeasibility::Sat);
         }
         if let Some(model) = local_fallback_model(&working_smt, constraints, &plan) {
@@ -1440,7 +1447,7 @@ impl SmtLibSubprocessSolver {
     }
 
     fn cache_model_result(&mut self, key: Vec<SymBoolExpr>, model: SymbolicModel) {
-        self.witness.extend(&model);
+        self.witness.extend_from_model(&model);
         cache_result(&mut self.model_cache, key, model, SYMBOLIC_SOLVER_MODEL_CACHE_MAX_ENTRIES);
     }
 
@@ -1592,7 +1599,8 @@ impl SmtLibSubprocessSolver {
             return false;
         }
         let vars = collect_constraint_vars(smt_constraints);
-        let found = parse_model_for_vars(cx, output, vars).is_ok_and(|model| {
+        let arrays = collect_constraint_arrays(smt_constraints);
+        let found = parse_model_for_vars(cx, output, vars, arrays).is_ok_and(|model| {
             !eval_model_constraints(smt_constraints, &model)
                 && congruence.add_broken_pairs(cx, &model, &mut self.broken_hash_pairs)
         });
@@ -1630,7 +1638,11 @@ impl SmtLibSubprocessSolver {
     ) -> Result<String, SymbolicError> {
         self.smt_queries += 1;
         let build_started = Instant::now();
+        self.query_timeout(cx)?;
         let vars = collect_constraint_vars(smt_constraints);
+        let mut arrays = collect_constraint_arrays(smt_constraints).into_iter().collect::<Vec<_>>();
+        arrays.sort_unstable_by_key(|(symbol, _)| symbol.id());
+        self.query_timeout(cx)?;
 
         let configured_commands = self.commands()?.to_vec();
         let ordered_commands = self.portfolio_scheduler.ordered_commands(&configured_commands);
@@ -1638,13 +1650,26 @@ impl SmtLibSubprocessSolver {
             ordered_commands.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>();
 
         let mut body = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
-        write_smt_assertions(cx, &mut body, &vars, smt_constraints)?;
+        for &(array, is_byte) in &arrays {
+            let name = cx.symbol_name(array);
+            let elem_sort = if is_byte { "(_ BitVec 8)" } else { "(_ BitVec 256)" };
+            let _ = writeln!(body, "(declare-fun {name} () (Array (_ BitVec 256) {elem_sort}))");
+        }
+        write_smt_assertions(
+            cx,
+            &mut body,
+            &vars,
+            smt_constraints,
+            cx.deadline(),
+            self.timeout.unwrap_or_default(),
+        )?;
         body.push_str("(check-sat)\n");
         if model {
             body.push_str("(get-model)\n");
         }
+        let logic = if arrays.is_empty() { "QF_BV" } else { "QF_ABV" };
         let mut smt = String::with_capacity(32 + body.len());
-        smt.push_str("(set-logic QF_BV)\n");
+        let _ = writeln!(smt, "(set-logic {logic})");
         smt.push_str(&body);
         let z3_session = matches!(
             commands.as_slice(),
@@ -1654,7 +1679,10 @@ impl SmtLibSubprocessSolver {
         let int_smt = if self.race_int_encoding
             && let Some(racer) = int_racer()
         {
-            self.int_query(cx, &vars, smt_constraints, model).map(|int_smt| (racer, int_smt))
+            let int_smt =
+                self.int_query(cx, &vars, smt_constraints, model).map(|int_smt| (racer, int_smt));
+            self.query_timeout(cx)?;
+            int_smt
         } else {
             None
         };
@@ -1782,7 +1810,7 @@ impl SmtLibSubprocessSolver {
     ) -> Option<String> {
         let mut smt = String::with_capacity(512 + smt_constraints.len().saturating_mul(256));
         smt.push_str("(set-logic QF_NIA)\n");
-        if let Err(reason) = write_int_query(cx, &mut smt, vars, smt_constraints) {
+        if let Err(reason) = write_int_query(cx, &mut smt, vars, smt_constraints, cx.deadline()) {
             trace!(reason, "integer encoding unsupported");
             return None;
         }
@@ -1960,11 +1988,18 @@ fn build_constraint_groups(
 
     let mut parent = (0..constraints.len()).collect::<Vec<_>>();
     let mut first_with_var = HashMap::<Symbol, usize>::default();
+    let mut first_with_array = HashMap::<Symbol, usize>::default();
     for (index, constraint) in constraints.iter().enumerate() {
         let mut vars = SymbolicVars::default();
         constraint.collect_vars(&mut vars);
         for var in vars {
             let first = *first_with_var.entry(var).or_insert(index);
+            union_roots(&mut parent, first, index);
+        }
+        let mut arrays = HashMap::<Symbol, bool>::default();
+        constraint.collect_arrays(&mut arrays);
+        for array in arrays.into_keys() {
+            let first = *first_with_array.entry(array).or_insert(index);
             union_roots(&mut parent, first, index);
         }
     }
@@ -2026,6 +2061,9 @@ fn remove_witnessed_isolated_hash_constraints(
     let hash_candidates = constraints
         .iter()
         .map(|constraint| {
+            if constraint.contains_array_select() {
+                return None;
+            }
             let mut symbols = SymbolicVars::default();
             let contains_hash = collect_solver_vars(constraint, &mut symbols);
             for symbol in &symbols {
@@ -2091,6 +2129,17 @@ fn collect_constraint_vars<'a>(
         constraint.collect_vars(&mut vars);
     }
     vars
+}
+
+/// Returns the array symbols that `constraints` read, each with whether it holds bytes.
+fn collect_constraint_arrays<'a>(
+    constraints: impl IntoIterator<Item = &'a SymBoolExpr>,
+) -> HashMap<Symbol, bool> {
+    let mut arrays = HashMap::default();
+    for constraint in constraints {
+        constraint.collect_arrays(&mut arrays);
+    }
+    arrays
 }
 
 /// Returns the variables that [`SymBoolExpr::collect_eval_vars`] on each of `constraints` in turn
@@ -3408,7 +3457,8 @@ fn parse_and_validate_model(
     constraints: &[SymBoolExpr],
 ) -> Result<(), SymbolicError> {
     let vars = collect_constraint_vars(constraints);
-    validate_parsed_model(constraints, &parse_model_for_vars(cx, output, vars)?)
+    let arrays = collect_constraint_arrays(constraints);
+    validate_parsed_model(constraints, &parse_model_for_vars(cx, output, vars, arrays)?)
 }
 
 fn parse_model_for_plan(
@@ -3419,24 +3469,26 @@ fn parse_model_for_plan(
     plan: &StorageConsistencyPlan,
 ) -> Result<SymbolicModel, SymbolicError> {
     let mut vars = collect_constraint_vars(constraints.iter().chain(working_smt));
+    let arrays = collect_constraint_arrays(constraints.iter().chain(working_smt));
     plan.collect_key_vars(&mut vars);
-    parse_model_for_vars(cx, output, vars)
+    parse_model_for_vars(cx, output, vars, arrays)
 }
 
-/// Parses the values that a solver model assigns to `vars`.
+/// Parses the values that a solver model assigns to `vars` and `arrays`.
 fn parse_model_for_vars(
     cx: &SymCx,
     output: &str,
     vars: SymbolicVars,
+    arrays: HashMap<Symbol, bool>,
 ) -> Result<SymbolicModel, SymbolicError> {
     let symbols =
         vars.into_iter().map(|symbol| (cx.symbol_name(symbol), symbol)).collect::<HashMap<_, _>>();
+    let array_symbols = arrays
+        .into_keys()
+        .map(|symbol| (cx.symbol_name(symbol), symbol))
+        .collect::<HashMap<_, _>>();
     let mut values = SymbolicModel::default();
-    parse_model_values(output, |name, value| {
-        if let Some(&symbol) = symbols.get(name) {
-            values.insert(symbol, value);
-        }
-    })?;
+    parse_model_values(output, &symbols, &array_symbols, &mut values)?;
     Ok(values)
 }
 
@@ -3474,7 +3526,9 @@ fn validate_parsed_model(
 
 fn parse_model_values(
     output: &str,
-    mut insert_value: impl FnMut(&str, U256),
+    symbols: &HashMap<&str, Symbol>,
+    array_symbols: &HashMap<&str, Symbol>,
+    values: &mut SymbolicModel,
 ) -> Result<(), SymbolicError> {
     let mut tokens = Vec::new();
     let mut atom_start = None;
@@ -3494,8 +3548,16 @@ fn parse_model_values(
         tokens.push(&output[start..]);
     }
     let mut tokens = tokens.into_iter();
+    let mut sexps = Vec::new();
     while let Some(sexp) = ModelSexp::parse(&mut tokens) {
-        sexp.visit_definitions(&mut insert_value)?;
+        sexps.push(sexp);
+    }
+    let mut unary_fns = HashMap::<&str, (&str, &ModelSexp<'_>)>::default();
+    for sexp in &sexps {
+        sexp.collect_unary_fns(&mut unary_fns);
+    }
+    for sexp in &sexps {
+        sexp.visit_definitions(&unary_fns, symbols, array_symbols, values)?;
     }
     Ok(())
 }
@@ -3523,43 +3585,234 @@ impl<'a> ModelSexp<'a> {
         }
     }
 
-    /// Inserts the value of each constant definition whose term evaluates to a literal.
+    /// Collects unary helper definitions `(define-fun <name> ((<param> <sort>)) <ret> <body>)`
+    /// that `(_ as-array <name>)` may reference.
+    fn collect_unary_fns<'s>(&'s self, out: &mut HashMap<&'a str, (&'a str, &'s Self)>) {
+        let Self::List(items) = self else { return };
+        if let [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), _, body] =
+            items.as_slice()
+            && let [Self::List(arg)] = args.as_slice()
+            && let [Self::Atom(param), _] = arg.as_slice()
+        {
+            out.insert(name, (param, body));
+            return;
+        }
+        for item in items {
+            item.collect_unary_fns(out);
+        }
+    }
+
+    /// Inserts the value of each constant or array definition.
     ///
     /// Solvers echo the query's helper definitions, whose terms are not literals, and share
     /// subterms through `let`; neither may take the value of the next definition.
     fn visit_definitions(
         &self,
-        insert_value: &mut impl FnMut(&str, U256),
+        unary_fns: &HashMap<&'a str, (&'a str, &Self)>,
+        symbols: &HashMap<&str, Symbol>,
+        array_symbols: &HashMap<&str, Symbol>,
+        values: &mut SymbolicModel,
     ) -> Result<(), SymbolicError> {
         let Self::List(items) = self else { return Ok(()) };
         match items.as_slice() {
             [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), sort, term]
                 if args.is_empty() =>
             {
-                // The integer encoding bounds every word to `[0, 2^256)`, so word values are
-                // nonnegative decimals; other integers belong to helper definitions.
-                if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
-                    if let Ok(value) = U256::from_str_radix(value, 10) {
-                        insert_value(name, value);
+                if sort.is_array_sort() {
+                    if let Some(&symbol) = array_symbols.get(name)
+                        && let Some(array) = term.array_value(
+                            unary_fns,
+                            &mut HashMap::default(),
+                            &mut HashMap::default(),
+                        )?
+                    {
+                        values.insert_array(symbol, array);
                     }
-                } else if let Some(value) = term.value(&mut HashMap::default())? {
-                    insert_value(name, value);
+                } else if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
+                    // The integer encoding bounds every word to `[0, 2^256)`, so word values are
+                    // nonnegative decimals; other integers belong to helper definitions.
+                    if let Some(&symbol) = symbols.get(name)
+                        && let Ok(value) = U256::from_str_radix(value, 10)
+                    {
+                        values.insert(symbol, value);
+                    }
+                } else if let Some(&symbol) = symbols.get(name)
+                    && let Some(value) = term.value(&mut HashMap::default())?
+                {
+                    values.insert(symbol, value);
                 }
             }
             // The body of a helper with arguments compares terms, not a name with its value.
             [Self::Atom("define-fun"), ..] => {}
             [Self::Atom("="), Self::Atom(name), term] => {
-                if let Some(value) = term.value(&mut HashMap::default())? {
-                    insert_value(name, value);
+                if let Some(&symbol) = symbols.get(name)
+                    && let Some(value) = term.value(&mut HashMap::default())?
+                {
+                    values.insert(symbol, value);
                 }
             }
             _ => {
                 for item in items {
-                    item.visit_definitions(insert_value)?;
+                    item.visit_definitions(unary_fns, symbols, array_symbols, values)?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn is_array_sort(&self) -> bool {
+        matches!(self, Self::List(items) if matches!(items.first(), Some(Self::Atom("Array"))))
+    }
+
+    /// Evaluates an SMT-LIB array term (`(as const ...)`, `store`, `let`, `lambda`, or
+    /// `(_ as-array fn)`).
+    fn array_value(
+        &self,
+        unary_fns: &HashMap<&'a str, (&'a str, &Self)>,
+        bv_bindings: &mut HashMap<&'a str, U256>,
+        array_bindings: &mut HashMap<&'a str, SymbolicArrayModel>,
+    ) -> Result<Option<SymbolicArrayModel>, SymbolicError> {
+        match self {
+            Self::Atom(atom) => Ok(array_bindings.get(atom).cloned()),
+            Self::List(items) => match items.as_slice() {
+                // `((as const (Array ...)) default)`
+                [Self::List(as_const), default]
+                    if matches!(
+                        as_const.as_slice(),
+                        [Self::Atom("as"), Self::Atom("const"), _]
+                    ) =>
+                {
+                    let Some(default) = default.value(bv_bindings)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(SymbolicArrayModel { default, entries: HashMap::default() }))
+                }
+                // `(store base index value)`
+                [Self::Atom("store"), base, index, value] => {
+                    let Some(mut array) =
+                        base.array_value(unary_fns, bv_bindings, array_bindings)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(index) = index.value(bv_bindings)? else {
+                        return Ok(None);
+                    };
+                    let Some(value) = value.value(bv_bindings)? else {
+                        return Ok(None);
+                    };
+                    array.entries.insert(index, value);
+                    Ok(Some(array))
+                }
+                // `(_ as-array fn_name)`
+                [Self::Atom("_"), Self::Atom("as-array"), Self::Atom(fn_name)] => {
+                    let Some(&(param, body)) = unary_fns.get(fn_name) else {
+                        return Ok(None);
+                    };
+                    body.eval_ite_array_body(param, bv_bindings)
+                }
+                // `(lambda ((x (_ BitVec 256))) body)`
+                [Self::Atom("lambda"), Self::List(args), body]
+                    if let [Self::List(arg)] = args.as_slice()
+                        && let [Self::Atom(param), _] = arg.as_slice() =>
+                {
+                    body.eval_ite_array_body(param, bv_bindings)
+                }
+                // `(let ((name term) ...) body)`
+                [Self::Atom("let"), Self::List(pairs), body] => {
+                    let mut local_bvs = bv_bindings.clone();
+                    let mut local_arrays = array_bindings.clone();
+                    for pair in pairs {
+                        if let Self::List(pair) = pair
+                            && let [Self::Atom(name), term] = pair.as_slice()
+                        {
+                            if let Some(array) =
+                                term.array_value(unary_fns, &mut local_bvs, &mut local_arrays)?
+                            {
+                                local_arrays.insert(name, array);
+                            } else if let Some(val) = term.value(&mut local_bvs)? {
+                                local_bvs.insert(name, val);
+                            }
+                        }
+                    }
+                    body.array_value(unary_fns, &mut local_bvs, &mut local_arrays)
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+
+    /// Evaluates a lambda / `as-array` helper body of nested `(ite (= param idx) val else)`.
+    fn eval_ite_array_body(
+        &self,
+        param: &'a str,
+        bv_bindings: &mut HashMap<&'a str, U256>,
+    ) -> Result<Option<SymbolicArrayModel>, SymbolicError> {
+        if let Some(default) = self.value(bv_bindings)? {
+            return Ok(Some(SymbolicArrayModel { default, entries: HashMap::default() }));
+        }
+        let Self::List(items) = self else { return Ok(None) };
+        match items.as_slice() {
+            [Self::Atom("ite"), cond, then_term, else_term] => {
+                let Some(mut array) = else_term.eval_ite_array_body(param, bv_bindings)? else {
+                    return Ok(None);
+                };
+                let Some(value) = then_term.value(bv_bindings)? else {
+                    return Ok(None);
+                };
+                let mut indices = Vec::new();
+                if cond.collect_param_eq_indices(param, bv_bindings, &mut indices)? {
+                    for index in indices {
+                        array.entries.insert(index, value);
+                    }
+                    Ok(Some(array))
+                } else {
+                    Ok(None)
+                }
+            }
+            [Self::Atom("let"), Self::List(pairs), body] => {
+                let mut local_bvs = bv_bindings.clone();
+                for pair in pairs {
+                    if let Self::List(pair) = pair
+                        && let [Self::Atom(name), term] = pair.as_slice()
+                        && let Some(val) = term.value(&mut local_bvs)?
+                    {
+                        local_bvs.insert(name, val);
+                    }
+                }
+                body.eval_ite_array_body(param, &mut local_bvs)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn collect_param_eq_indices(
+        &self,
+        param: &'a str,
+        bv_bindings: &mut HashMap<&'a str, U256>,
+        out: &mut Vec<U256>,
+    ) -> Result<bool, SymbolicError> {
+        let Self::List(items) = self else { return Ok(false) };
+        match items.as_slice() {
+            [Self::Atom("="), Self::Atom(lhs), rhs] if *lhs == param => {
+                let Some(idx) = rhs.value(bv_bindings)? else { return Ok(false) };
+                out.push(idx);
+                Ok(true)
+            }
+            [Self::Atom("="), lhs, Self::Atom(rhs)] if *rhs == param => {
+                let Some(idx) = lhs.value(bv_bindings)? else { return Ok(false) };
+                out.push(idx);
+                Ok(true)
+            }
+            [Self::Atom("or"), disjuncts @ ..] if !disjuncts.is_empty() => {
+                for disjunct in disjuncts {
+                    if !disjunct.collect_param_eq_indices(param, bv_bindings, out)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Evaluates a literal, a `let`-bound name, or a `let` over such terms.

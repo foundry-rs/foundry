@@ -55,6 +55,7 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | randomBytes4Call::SELECTOR
         | randomBytes8Call::SELECTOR => Some(abi_static_input_size(0)),
         assumeCall::SELECTOR
+        | loopInvariantCall::SELECTOR
         | skip_0Call::SELECTOR
         | skip_1Call::SELECTOR
         | assumeNoRevert_1Call::SELECTOR

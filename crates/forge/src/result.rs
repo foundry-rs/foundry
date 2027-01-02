@@ -33,7 +33,9 @@ use foundry_evm::{
     },
     traces::{CallTraceArena, CallTraceDecoder, TraceKind, Traces},
 };
-use foundry_evm_symbolic::{SymbolicStats, SymbolicStopReason, SymbolicStorageAssignment};
+use foundry_evm_symbolic::{
+    SymbolicInductivePrestate, SymbolicStats, SymbolicStopReason, SymbolicStorageAssignment,
+};
 use serde::{Deserialize, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap as Map},
@@ -547,6 +549,9 @@ pub struct SymbolicResult {
     pub schema_version: u32,
     /// Normalized symbolic outcome.
     pub status: SymbolicResultStatus,
+    /// Whether strict unbounded proof mode was enabled for this run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbounded: bool,
     /// Incomplete reason when [`Self::status`] is [`SymbolicResultStatus::Incomplete`].
     pub incomplete: Option<SymbolicIncomplete>,
     /// Effective bounds used by this symbolic run.
@@ -570,6 +575,10 @@ pub struct SymbolicResult {
     /// Deterministic concrete minimization details, when a replayed counterexample was minimized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimization: Option<SymbolicCounterexampleMinimization>,
+    /// Phase of an inductive invariant proof that produced this counterexample, when running in
+    /// inductive mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inductive_phase: Option<SymbolicInductivePhase>,
 }
 
 impl SymbolicResult {
@@ -630,6 +639,7 @@ impl SymbolicResult {
         Self {
             schema_version: SYMBOLIC_RESULT_SCHEMA_VERSION,
             status: SymbolicResultStatus::Pass,
+            unbounded: config.unbounded,
             incomplete: None,
             bounds: SymbolicBounds::from_config(config),
             solver: SymbolicSolverMetadata {
@@ -639,13 +649,14 @@ impl SymbolicResult {
                 integer_encoding: config.integer_encoding,
                 stats,
             },
-            assumptions: SymbolicAssumption::default_assumptions(),
+            assumptions: SymbolicAssumption::for_config(config),
             call_trace: SymbolicCallTrace::none(),
             replay: SymbolicReplayMetadata::not_required(),
             counterexample: None,
             corpus_seeds: None,
             artifact: None,
             minimization: None,
+            inductive_phase: None,
         }
     }
 
@@ -666,6 +677,22 @@ impl SymbolicResult {
         self.minimization = Some(minimization);
         self
     }
+
+    /// Attaches the inductive proof phase that produced a counterexample.
+    pub const fn with_inductive_phase(mut self, phase: SymbolicInductivePhase) -> Self {
+        self.inductive_phase = Some(phase);
+        self
+    }
+}
+
+/// Phase of an inductive invariant proof that produced a counterexample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolicInductivePhase {
+    /// Violated on a reachable state from concrete `setUp()` (`0..k - 1`).
+    BaseCase,
+    /// Violated by a `k`-step transition from an arbitrary invariant-satisfying pre-state.
+    InductiveStep,
 }
 
 /// Fuzz corpus import metadata for a symbolic run.
@@ -821,6 +848,12 @@ pub struct SymbolicBounds {
     pub max_paths: u32,
     /// Maximum calls in a bounded symbolic invariant sequence.
     pub invariant_depth: u32,
+    /// Whether unbounded `k`-induction was enabled for stateful invariants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inductive: bool,
+    /// Induction depth `k`, recorded when [`Self::inductive`] is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inductive_k: Option<u32>,
     /// Pending path exploration order.
     pub exploration_order: SymbolicExplorationOrder,
     /// Maximum normalized solver queries.
@@ -837,12 +870,18 @@ pub struct SymbolicBounds {
     pub default_array_lengths: Vec<u32>,
     /// Default bytes/string lengths when no explicit dynamic length exists.
     pub default_bytes_lengths: Vec<u32>,
+    /// Whether dynamic ABI inputs use symbolic lengths instead of fixed-length expansion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbounded_dynamic_lengths: bool,
     /// Maximum generated symbolic calldata size in bytes.
     pub max_calldata_bytes: u32,
     /// Whether a symbolic call to an unknown account is always modeled as one to an empty account.
     pub symbolic_call_targets: bool,
     /// Storage modelling mode.
     pub storage_layout: SymbolicStorageLayout,
+    /// Whether strict unbounded proof mode is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbounded: bool,
 }
 
 impl SymbolicBounds {
@@ -853,6 +892,8 @@ impl SymbolicBounds {
             max_depth: config.execution_depth(),
             max_paths: config.path_width(),
             invariant_depth: config.invariant_depth,
+            inductive: config.inductive,
+            inductive_k: config.inductive.then_some(config.inductive_k),
             exploration_order: config.exploration_order,
             max_solver_queries: config.max_solver_queries,
             default_dynamic_length: config.default_dynamic_length,
@@ -861,9 +902,11 @@ impl SymbolicBounds {
             dynamic_lengths: config.dynamic_lengths.clone(),
             default_array_lengths: config.default_array_lengths.clone(),
             default_bytes_lengths: config.default_bytes_lengths.clone(),
+            unbounded_dynamic_lengths: config.unbounded_dynamic_lengths,
             max_calldata_bytes: config.max_calldata_bytes,
             symbolic_call_targets: config.symbolic_call_targets,
             storage_layout: config.storage_layout,
+            unbounded: config.unbounded,
         }
     }
 }
@@ -888,27 +931,99 @@ fn is_integer_encoding_auto(encoding: &SymbolicIntegerEncoding) -> bool {
     *encoding == SymbolicIntegerEncoding::Auto
 }
 
+/// Category of an explicit assumption attached to a symbolic result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolicAssumptionCategory {
+    /// Semantic axiom of the symbolic EVM or cryptographic model.
+    SemanticAssumption,
+    /// Configured bound or under-approximate fallback that limits what a passing result proves.
+    SoundnessGap,
+}
+
 /// Explicit symbolic assumption attached to a result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SymbolicAssumption {
     /// Stable assumption kind.
     pub kind: String,
+    /// Whether this entry is a semantic axiom or a soundness gap from configured bounds or
+    /// fallbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<SymbolicAssumptionCategory>,
     /// Human-readable detail.
     pub description: String,
 }
 
 impl SymbolicAssumption {
-    fn default_assumptions() -> Vec<Self> {
-        vec![
-            Self {
+    fn for_config(config: &SymbolicConfig) -> Vec<Self> {
+        let category = |category| (config.unbounded || config.inductive).then_some(category);
+        let mut assumptions = Vec::new();
+        if !config.unbounded {
+            let bounded_description = if config.inductive {
+                format!(
+                    "Inductive proof (k={}) is unbounded over transaction count, scoped to the configured path, depth, solver-query, loop, calldata, and dynamic-length bounds.",
+                    config.inductive_k
+                )
+            } else {
+                "Result is scoped to the configured path, depth, solver-query, loop, calldata, and dynamic-length bounds.".to_string()
+            };
+            assumptions.push(Self {
                 kind: "bounded_exploration".to_string(),
-                description: "Result is scoped to the configured path, depth, solver-query, loop, calldata, and dynamic-length bounds.".to_string(),
-            },
-            Self {
-                kind: "hash_model".to_string(),
-                description: "Symbolic Keccak and hash-like precompile reasoning assumes collision and preimage resistance for modeled cases.".to_string(),
-            },
-        ]
+                category: category(SymbolicAssumptionCategory::SoundnessGap),
+                description: bounded_description,
+            });
+        }
+        assumptions.push(Self {
+            kind: "hash_model".to_string(),
+            category: category(SymbolicAssumptionCategory::SemanticAssumption),
+            description: "Symbolic Keccak and hash-like precompile reasoning assumes collision and preimage resistance for modeled cases.".to_string(),
+        });
+        assumptions.push(Self {
+            kind: "keccak_storage_non_aliasing".to_string(),
+            category: category(SymbolicAssumptionCategory::SemanticAssumption),
+            description: "Storage keys of the form keccak(...) + offset with offset < 2^64 are assumed not to alias fixed slots or distinct hash bases.".to_string(),
+        });
+        assumptions.push(Self {
+            kind: "gas_unmodeled".to_string(),
+            category: category(SymbolicAssumptionCategory::SemanticAssumption),
+            description: "EVM gas accounting and out-of-gas reverts are unmodeled except for configured memory limits and precompile gas upper bounds.".to_string(),
+        });
+        if config.unbounded && config.unbounded_dynamic_lengths {
+            assumptions.push(Self {
+                kind: "memory_limit".to_string(),
+                category: category(SymbolicAssumptionCategory::SemanticAssumption),
+                description: "Memory-limit halts are fully checked whenever all unbounded dynamic ABI inputs stay within memory_limit / 16 bytes (word arrays: (memory_limit / 16) / 32 elements); only memory-limit halts requiring an unbounded dynamic input longer than memory_limit / 16 bytes are excluded as out-of-scope.".to_string(),
+            });
+        }
+        if config.inductive && config.inductive_k >= 2 {
+            assumptions.push(Self {
+                kind: "fixed_block_env".to_string(),
+                category: category(SymbolicAssumptionCategory::SemanticAssumption),
+                description: format!(
+                    "Block environment fields (such as timestamp and number) are symbolic in the inductive pre-state and stay fixed across the {} inductive steps unless a call changes them with a cheatcode, matching concrete invariant campaigns without max_time_delay or max_block_delay.",
+                    config.inductive_k
+                ),
+            });
+        }
+        if !config.unbounded && config.symbolic_call_targets {
+            assumptions.push(Self {
+                kind: "symbolic_call_targets_empty_account".to_string(),
+                category: category(SymbolicAssumptionCategory::SoundnessGap),
+                description: "Unknown symbolic external call targets outside known contracts and active precompiles are modeled as successful calls to empty accounts with no code.".to_string(),
+            });
+        }
+        if config.storage_layout == SymbolicStorageLayout::ZeroInit {
+            assumptions.push(Self {
+                kind: "storage_layout_zero_init".to_string(),
+                category: category(if config.unbounded {
+                    SymbolicAssumptionCategory::SemanticAssumption
+                } else {
+                    SymbolicAssumptionCategory::SoundnessGap
+                }),
+                description: "Unwritten symbolic storage slots are modeled as zero; valid only when all nonzero storage is already loaded in concrete pre-state.".to_string(),
+            });
+        }
+        assumptions
     }
 }
 
@@ -1056,6 +1171,14 @@ pub struct SymbolicCounterexampleArtifact {
     /// Stateful invariant failure origin, when this sequence came from symbolic invariants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invariant_failure: Option<SymbolicInvariantArtifactFailure>,
+    /// Phase of an inductive invariant proof that produced this counterexample, when running in
+    /// inductive mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inductive_phase: Option<SymbolicInductivePhase>,
+    /// Concrete balance and block environment pre-state overrides required for inductive-step
+    /// replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inductive_prestate: Option<SymbolicInductivePrestate>,
     /// Concrete replay calls.
     pub calls: Vec<SymbolicCounterexampleCall>,
 }
@@ -1082,6 +1205,8 @@ impl SymbolicCounterexampleArtifact {
             call_trace: symbolic.call_trace.clone(),
             storage: Vec::new(),
             invariant_failure: None,
+            inductive_phase: None,
+            inductive_prestate: None,
             calls,
         }
     }
@@ -1098,6 +1223,20 @@ impl SymbolicCounterexampleArtifact {
         invariant_failure: SymbolicInvariantArtifactFailure,
     ) -> Self {
         self.invariant_failure = Some(invariant_failure);
+        self
+    }
+
+    /// Attaches the inductive proof phase that produced this counterexample artifact.
+    pub const fn with_inductive_phase(mut self, phase: SymbolicInductivePhase) -> Self {
+        self.inductive_phase = Some(phase);
+        self
+    }
+
+    /// Attaches balance and block pre-state overrides required for inductive-step replay.
+    pub fn with_inductive_prestate(mut self, prestate: SymbolicInductivePrestate) -> Self {
+        if !prestate.is_empty() {
+            self.inductive_prestate = Some(prestate);
+        }
         self
     }
 }
@@ -2446,7 +2585,14 @@ mod tests {
         }
 
         // The solver stats schema must list exactly the serialized `SymbolicStats` fields.
-        let stats = serde_json::to_value(SymbolicStats::default()).unwrap();
+        let stats = serde_json::to_value(SymbolicStats {
+            int_encoding_races: 1,
+            int_encoding_unsat: 1,
+            summaries_built: 1,
+            summary_hits: 1,
+            ..Default::default()
+        })
+        .unwrap();
         let mut expected = stats.as_object().unwrap().keys().collect::<Vec<_>>();
         let mut actual = result_defs["solver_stats"]["properties"]
             .as_object()
@@ -2456,6 +2602,31 @@ mod tests {
         expected.sort();
         actual.sort();
         assert_eq!(actual, expected);
+
+        // Default bounded results stay backwards-compatible with v1 schema consumers: optional
+        // unbounded/inductive fields are omitted when disabled, and v1 JSON without them still
+        // satisfies all required schema fields and deserializes cleanly.
+        let bounded_pass = serde_json::to_value(SymbolicResult::pass(
+            &SymbolicConfig::default(),
+            SymbolicStats::default(),
+        ))
+        .unwrap();
+        let bounded_obj = bounded_pass.as_object().unwrap();
+        assert!(!bounded_obj.contains_key("unbounded"));
+        assert!(!bounded_obj["bounds"].as_object().unwrap().contains_key("unbounded"));
+        for assumption in bounded_obj["assumptions"].as_array().unwrap() {
+            assert!(!assumption.as_object().unwrap().contains_key("category"));
+        }
+        for req in result_schema["required"].as_array().unwrap() {
+            let key = req.as_str().unwrap();
+            assert!(
+                bounded_obj.contains_key(key),
+                "required result field `{key}` missing from default bounded output"
+            );
+        }
+        let roundtrip_bounded: SymbolicResult = serde_json::from_value(bounded_pass).unwrap();
+        assert!(!roundtrip_bounded.unbounded);
+        assert!(!roundtrip_bounded.bounds.unbounded);
 
         // The call schema must list exactly the serialized `SymbolicCounterexampleCall` fields.
         let call = serde_json::to_value(SymbolicCounterexampleCall {
@@ -2503,6 +2674,97 @@ mod tests {
             .find(|branch| branch["if"]["properties"]["status"]["const"] == sequence["status"])
             .unwrap();
         assert!(failure["then"]["properties"].get("counterexample").is_none());
+
+        // Counterexample artifacts with a populated `inductive_prestate` must match both the
+        // top-level counterexample schema properties and the `inductive_prestate` sub-schema.
+        let prestate = SymbolicInductivePrestate {
+            balances: vec![(Address::repeat_byte(0x11), U256::from(1_000_000u64))],
+            nonces: vec![(Address::repeat_byte(0x22), 7)],
+            block_timestamp: Some(U256::from(1_700_000_000u64)),
+            block_number: Some(U256::from(42u64)),
+            block_basefee: Some(U256::from(10u64)),
+            block_prevrandao: Some(U256::from(99u64)),
+            block_gaslimit: Some(U256::from(30_000_000u64)),
+            block_coinbase: Some(Address::repeat_byte(0x33)),
+            block_blob_basefee: Some(U256::from(1u64)),
+            chain_id: Some(U256::from(31_337u64)),
+            gas_price: Some(U256::from(20u64)),
+        };
+        let symbolic = SymbolicResult::pass(&SymbolicConfig::default(), SymbolicStats::default());
+        let artifact = SymbolicCounterexampleArtifact::new(
+            SymbolicCounterexampleArtifactKind::Sequence,
+            SymbolicCounterexampleTestIdentity {
+                contract: "CounterInvariant".to_string(),
+                test: "invariant_check()".to_string(),
+            },
+            &symbolic,
+            SymbolicCounterexampleReplaySemantics { fail_on_revert: false },
+            vec![SymbolicCounterexampleCall {
+                warp: None,
+                roll: None,
+                gas_price: None,
+                gas_starvation: None,
+                sender: Address::repeat_byte(0xaa),
+                target: Address::repeat_byte(0xbb),
+                calldata: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
+                value: None,
+                contract_name: Some("Counter".to_string()),
+                function_name: Some("inc".to_string()),
+                signature: Some("inc()".to_string()),
+                args: Some("()".to_string()),
+                raw_args: Some("()".to_string()),
+                svm_returns: Vec::new(),
+                random_returns: Vec::new(),
+            }],
+        )
+        .with_inductive_phase(SymbolicInductivePhase::InductiveStep)
+        .with_inductive_prestate(prestate.clone());
+
+        let artifact_json = serde_json::to_value(&artifact).unwrap();
+        let artifact_obj = artifact_json.as_object().unwrap();
+        let schema_props = counterexample_schema["properties"].as_object().unwrap();
+        for key in artifact_obj.keys() {
+            assert!(
+                schema_props.contains_key(key),
+                "counterexample artifact field `{key}` missing from symbolic-counterexample.schema.json"
+            );
+        }
+        for req in counterexample_schema["required"].as_array().unwrap() {
+            let key = req.as_str().unwrap();
+            assert!(
+                artifact_obj.contains_key(key),
+                "required counterexample field `{key}` missing"
+            );
+        }
+
+        let prestate_json = artifact_obj["inductive_prestate"].as_object().unwrap();
+        let mut expected_prestate = prestate_json.keys().collect::<Vec<_>>();
+        let mut actual_prestate = counterexample_defs["inductive_prestate"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        expected_prestate.sort();
+        actual_prestate.sort();
+        assert_eq!(actual_prestate, expected_prestate);
+
+        let balances = prestate_json["balances"].as_array().unwrap();
+        assert_eq!(balances.len(), 1);
+        let balance_pair = balances[0].as_array().unwrap();
+        assert_eq!(balance_pair.len(), 2);
+        assert!(balance_pair[0].as_str().unwrap().starts_with("0x"));
+        assert!(balance_pair[1].as_str().unwrap().starts_with("0x"));
+
+        let nonces = prestate_json["nonces"].as_array().unwrap();
+        assert_eq!(nonces.len(), 1);
+        let nonce_pair = nonces[0].as_array().unwrap();
+        assert_eq!(nonce_pair.len(), 2);
+        assert!(nonce_pair[0].as_str().unwrap().starts_with("0x"));
+        assert_eq!(nonce_pair[1].as_u64(), Some(7));
+
+        let roundtrip: SymbolicCounterexampleArtifact =
+            serde_json::from_value(artifact_json).unwrap();
+        assert_eq!(roundtrip.inductive_prestate, Some(prestate));
     }
 
     fn outcome_with_results(test_results: Vec<TestResult>) -> TestOutcome {

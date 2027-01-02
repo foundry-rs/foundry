@@ -722,6 +722,7 @@ impl SymExprMemo {
             }
             SymExprKind::Keccak { len, bytes, .. } => ExprFacts::of_words(bytes).union(len.facts()),
             SymExprKind::Hash { bytes, .. } => ExprFacts::of_words(bytes),
+            SymExprKind::ArraySelect { index, .. } => index.facts(),
             SymExprKind::Not(value) => value.facts(),
             SymExprKind::BinOp(_, left, right) => left.facts().union(right.facts()),
             SymExprKind::TernOp(_, left, right, modulus) => {
@@ -738,6 +739,9 @@ impl SymExprMemo {
             SymExprKind::Hash { .. } => {
                 ExprFacts::SYMBOLIC_HASH.union(ExprFacts::VAR).union(ExprFacts::EVAL_VAR)
             }
+            SymExprKind::ArraySelect { .. } => {
+                ExprFacts::ARRAY_SELECT.union(ExprFacts::VAR).union(ExprFacts::EVAL_VAR)
+            }
             SymExprKind::Ite(..) => ExprFacts::ITE,
             SymExprKind::BinOp(SymBinOp::UDiv, _, _) => ExprFacts::UDIV,
             _ => ExprFacts::NONE,
@@ -753,7 +757,7 @@ impl SymExprMemo {
 /// `Ite` conditions and arms. Only [`Self::ITE`] does not reach through conditions, because
 /// [`SymExpr::contains_ite`] stops at the `Ite` node.
 #[derive(Clone, Copy, Default)]
-pub(in crate::runtime) struct ExprFacts(u8);
+pub(in crate::runtime) struct ExprFacts(u16);
 
 impl ExprFacts {
     pub(in crate::runtime::expr) const NONE: Self = Self(0);
@@ -761,14 +765,17 @@ impl ExprFacts {
     const KECCAK: Self = Self(1 << 1);
     const GASLEFT: Self = Self(1 << 2);
     const ITE: Self = Self(1 << 3);
-    /// A variable that evaluation reads: [`SymExprKind::get_eval_var`].
+    /// A variable or array that evaluation reads: [`SymExprKind::get_eval_var`] or an
+    /// `ArraySelect`.
     const EVAL_VAR: Self = Self(1 << 4);
-    /// A free variable, `Keccak`, or `Hash`.
+    /// A free variable, `Keccak`, `Hash`, or `ArraySelect`.
     const VAR: Self = Self(1 << 5);
     /// A node that is [`SymExprKind::is_hard_arith`].
     const HARD_ARITH: Self = Self(1 << 6);
     /// A non-Keccak `Hash`.
     const SYMBOLIC_HASH: Self = Self(1 << 7);
+    /// A read from an SMT array.
+    const ARRAY_SELECT: Self = Self(1 << 8);
 
     pub(in crate::runtime::expr) const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -814,19 +821,37 @@ impl ExprFacts {
     pub(in crate::runtime::expr) const fn contains_symbolic_hash(self) -> bool {
         self.contains(Self::SYMBOLIC_HASH)
     }
+
+    pub(in crate::runtime::expr) const fn contains_array_select(self) -> bool {
+        self.contains(Self::ARRAY_SELECT)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(in crate::runtime) enum SymExprKind {
+pub(crate) enum SymExprKind {
     Const(U256),
     Var(Symbol),
     GasLeft(Symbol),
-    Keccak { name: Symbol, len: SymExpr, bytes: Arc<[SymExpr]> },
-    Hash { name: Symbol, algorithm: &'static str, bytes: Arc<[SymExpr]> },
+    Keccak {
+        name: Symbol,
+        len: SymExpr,
+        bytes: Arc<[SymExpr]>,
+    },
+    Hash {
+        name: Symbol,
+        algorithm: &'static str,
+        bytes: Arc<[SymExpr]>,
+    },
     Not(SymExpr),
     BinOp(SymBinOp, SymExpr, SymExpr),
     TernOp(SymTernOp, SymExpr, SymExpr, SymExpr),
     Ite(SymBoolExpr, SymExpr, SymExpr),
+    /// Reading an element from an SMT array `(Array (_ BitVec 256) (_ BitVec 8|256))`.
+    ArraySelect {
+        array: Symbol,
+        index: SymExpr,
+        is_byte: bool,
+    },
 }
 
 /// Formats an expression as a tree.
@@ -850,6 +875,12 @@ impl fmt::Debug for SymExprKind {
                 .field("name", name)
                 .field("algorithm", algorithm)
                 .finish_non_exhaustive(),
+            Self::ArraySelect { array, index, is_byte } => f
+                .debug_struct("ArraySelect")
+                .field("array", array)
+                .field("index", index)
+                .field("is_byte", is_byte)
+                .finish(),
             Self::Not(expr) => f.debug_tuple("Not").field(expr).finish(),
             Self::BinOp(op, left, right) => {
                 f.debug_tuple("BinOp").field(op).field(left).field(right).finish()
@@ -865,7 +896,7 @@ impl fmt::Debug for SymExprKind {
 }
 
 impl SymExprKind {
-    pub(in crate::runtime) const fn get_var(&self) -> Option<Symbol> {
+    pub(crate) const fn get_var(&self) -> Option<Symbol> {
         match self {
             Self::Var(symbol)
             | Self::GasLeft(symbol)
@@ -905,7 +936,7 @@ impl SymExprKind {
 }
 
 impl SymExpr {
-    pub(in crate::runtime) fn kind(&self) -> &SymExprKind {
+    pub(crate) fn kind(&self) -> &SymExprKind {
         self.kind.value()
     }
 
@@ -948,9 +979,28 @@ impl SymExpr {
         Self::get_var(cx, symbol)
     }
 
+    pub(crate) fn as_var(&self) -> Option<Symbol> {
+        match self.kind() {
+            SymExprKind::Var(symbol) => Some(*symbol),
+            _ => None,
+        }
+    }
+
     pub(crate) fn gas_left(cx: &mut SymCx, id: usize) -> Self {
         let symbol = cx.intern(&format!("gasleft_{id}"));
         Self::from_kind(cx, SymExprKind::GasLeft(symbol))
+    }
+
+    /// Reads one byte from a symbolic SMT byte array `(Array (_ BitVec 256) (_ BitVec 8))`,
+    /// zero-extended to a 256-bit word.
+    pub(crate) fn array_select_byte(cx: &mut SymCx, array: Symbol, index: Self) -> Self {
+        Self::from_kind(cx, SymExprKind::ArraySelect { array, index, is_byte: true })
+    }
+
+    /// Reads one 256-bit word from a symbolic SMT word array
+    /// `(Array (_ BitVec 256) (_ BitVec 256))`.
+    pub(crate) fn array_select_word(cx: &mut SymCx, array: Symbol, index: Self) -> Self {
+        Self::from_kind(cx, SymExprKind::ArraySelect { array, index, is_byte: false })
     }
 
     pub(crate) fn not(cx: &mut SymCx, value: Self) -> Self {
@@ -1816,10 +1866,12 @@ impl SymExpr {
                 continue;
             }
             let (term_source, bits) = term.word_slice()?;
-            match &source {
-                Some(source) if source != &term_source => return None,
-                Some(_) => {}
-                None => source = Some(term_source),
+            if let Some(current) = &source {
+                if *current != term_source {
+                    return None;
+                }
+            } else {
+                source = Some(term_source);
             }
             covered |= bits;
         }
@@ -2117,12 +2169,28 @@ impl SymExpr {
         self.facts().contains_udiv()
     }
 
+    pub(crate) fn contains_array_select(&self) -> bool {
+        self.facts().contains_array_select()
+    }
+
+    pub(crate) fn collect_arrays(&self, arrays: &mut HashMap<Symbol, bool>) {
+        if !self.contains_array_select() {
+            return;
+        }
+        let _ = self.visit::<()>(&mut |expr| {
+            if let SymExprKind::ArraySelect { array, is_byte, .. } = expr.kind() {
+                arrays.entry(*array).or_insert(*is_byte);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
     /// Returns whether an `Ite` node is reachable without entering a condition.
     pub(crate) fn contains_ite(&self) -> bool {
         self.facts().contains(ExprFacts::ITE)
     }
 
-    /// Returns whether a node is a free variable, `Keccak`, or `Hash`.
+    /// Returns whether a node is a free variable, `Keccak`, `Hash`, or `ArraySelect`.
     pub(in crate::runtime::expr) fn contains_var(&self) -> bool {
         self.facts().contains_var()
     }
@@ -2150,7 +2218,7 @@ impl SymExpr {
         })
     }
 
-    /// Returns whether evaluating this expression depends on any symbolic variable.
+    /// Returns whether evaluating this expression depends on any symbolic variable or array.
     pub(crate) fn has_eval_vars(&self) -> bool {
         self.facts().has_eval_vars()
     }
@@ -2223,6 +2291,12 @@ impl SymExpr {
             | SymExprKind::GasLeft(_)
             | SymExprKind::Keccak { .. }
             | SymExprKind::Hash { .. } => [None; 32],
+            SymExprKind::ArraySelect { is_byte: true, .. } => {
+                let mut known = [Some(0); 32];
+                known[31] = None;
+                known
+            }
+            SymExprKind::ArraySelect { is_byte: false, .. } => [None; 32],
             SymExprKind::Not(value) => value.known_bytes().map(|byte| byte.map(|b| !b)),
             SymExprKind::Ite(_, then_expr, else_expr) => {
                 let then_bytes = then_expr.known_bytes();
@@ -2397,6 +2471,7 @@ impl SymExpr {
 
             let bits = match expr.kind() {
                 SymExprKind::Const(value) => value.bit_len().max(1),
+                SymExprKind::ArraySelect { is_byte: true, .. } => 8,
                 SymExprKind::BinOp(SymBinOp::And, left, right)
                     if let Some(mask) = right.as_const() =>
                 {
@@ -2669,7 +2744,13 @@ impl SymExpr {
                 SymExprKind::Var(_)
                 | SymExprKind::GasLeft(_)
                 | SymExprKind::Keccak { .. }
-                | SymExprKind::Hash { .. } => return Some(self.extracted_byte(cx, index)),
+                | SymExprKind::Hash { .. }
+                | SymExprKind::ArraySelect { is_byte: false, .. } => {
+                    return Some(self.extracted_byte(cx, index));
+                }
+                SymExprKind::ArraySelect { is_byte: true, .. } => {
+                    return Some(if index == 31 { self.clone() } else { Self::zero(cx) });
+                }
                 _ if let Some(term) = byte_terms.get(&(self.clone(), index)) => {
                     return Some(term.clone());
                 }
@@ -2939,6 +3020,13 @@ impl SymExpr {
                 let bytes = bytes.iter().map(|byte| byte.fold_cached(cx, folder, folded)).collect();
                 Self::hash_symbol(cx, *name, algorithm, bytes)
             }
+            SymExprKind::ArraySelect { array, index, is_byte } => {
+                let index = index.fold_cached(cx, folder, folded);
+                Self::from_kind(
+                    cx,
+                    SymExprKind::ArraySelect { array: *array, index, is_byte: *is_byte },
+                )
+            }
             SymExprKind::Not(value) => {
                 let value = value.fold_cached(cx, folder, folded);
                 Self::not(cx, value)
@@ -3004,6 +3092,7 @@ impl UnfoldedNodeCounter {
                 self.add_expr_nodes(1, std::iter::once(len).chain(bytes.iter()))
             }
             SymExprKind::Hash { bytes, .. } => self.add_expr_nodes(1, bytes.iter()),
+            SymExprKind::ArraySelect { index, .. } => self.add_expr_nodes(1, [index]),
             SymExprKind::Not(value) => self.add_expr_nodes(1, [value]),
             SymExprKind::BinOp(_, left, right) => self.add_expr_nodes(1, [left, right]),
             SymExprKind::TernOp(_, left, right, modulus) => {

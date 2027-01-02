@@ -29,6 +29,17 @@ pub(crate) const CONCRETE_BASE_SYMBOLIC_EXPONENT_LIMIT: u64 = 256;
 
 // ABI encoding lengths
 pub(crate) const ERROR_DATA_MIN_LEN: usize = 68; // selector (4) + offset (32) + length (32)
+/// Maximum byte length materialized for an unbounded symbolic ABI input during concrete replay.
+pub(crate) const MAX_UNBOUNDED_REPLAY_BYTES: usize = 1024 * 1024;
+/// Divisor tying the per-input dynamic length bound `L = memory_limit / 16` to the configured EVM
+/// `memory_limit` in strict `--symbolic-unbounded --symbolic-unbounded-abi` mode.
+pub(crate) const UNBOUNDED_ABI_MEMORY_LIMIT_DIVISOR: u64 = 16;
+/// Preferred witness byte length for unbounded symbolic `bytes`/`string` inputs.
+pub(crate) const UNBOUNDED_BYTES_WITNESS_PREF_LEN: usize = 64;
+/// Preferred witness element length for unbounded symbolic dynamic arrays.
+pub(crate) const UNBOUNDED_ARRAY_WITNESS_PREF_LEN: usize = 16;
+/// Maximum statically-bounded length allowed for symbolic-length `KECCAK256` on unbounded buffers.
+pub(crate) const MAX_SYMBOLIC_KECCAK_BOUND: usize = 256;
 
 // `svm.createCalldata` fallback calldata: a selector and the 1024 arbitrary bytes Halmos uses.
 pub(crate) const CREATE_CALLDATA_FALLBACK_LEN: usize = 4 + 1024;

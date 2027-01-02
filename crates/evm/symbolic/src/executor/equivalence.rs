@@ -155,13 +155,13 @@ impl SymbolicExecutor {
     ) -> SymbolicEquivalenceResult {
         self.reset_run_state(true);
         if input.code_a == input.code_b {
-            return SymbolicEquivalenceResult::Equivalent { stats: SymbolicStats::default() };
+            return SymbolicEquivalenceResult::Equivalent { stats: self.stats_with_paths(0) };
         }
         if let Err(err) = self.solver.check_available() {
             return SymbolicEquivalenceResult::Incomplete {
                 kind: err.stop_reason(),
                 reason: err.to_string(),
-                stats: SymbolicStats::default(),
+                stats: self.stats_with_paths(0),
             };
         }
 
@@ -329,8 +329,14 @@ impl SymbolicExecutor {
                 .collect(),
         };
 
+        if self.config.unbounded && input.function.is_none() {
+            self.defer_incomplete("bounded raw calldata length in unbounded proof mode");
+        }
         for calldata in calldatas {
             self.check_timeout()?;
+            if self.config.unbounded && calldata.has_bounded_dynamic_length() {
+                self.defer_incomplete("bounded dynamic ABI input length in unbounded proof mode");
+            }
             let root_a = self.equivalence_root(input, &env, calldata.clone(), &code_a)?;
             let mut side_a = SequenceCall {
                 code: code_a.clone(),
@@ -586,6 +592,7 @@ impl SymbolicExecutor {
         // accounts and must not block alias settlement.
         root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
+        root.world.set_unbounded(self.config.unbounded);
         root.world.clear_transaction_scoped_state(cx, &input.executor);
         if self.equivalence.is_some_and(|mode| mode.unknown_transaction) {
             root.world.enable_unknown_transient_storage();

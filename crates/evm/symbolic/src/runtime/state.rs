@@ -532,6 +532,14 @@ fn simplify_expr_cached(
                 .collect();
             SymExpr::hash_symbol(cx, *name, algorithm, bytes)
         }
+        SymExprKind::ArraySelect { array, index, is_byte } => {
+            let index = simplify_expr_cached(cx, index, model, facts, cache);
+            if *is_byte {
+                SymExpr::array_select_byte(cx, *array, index)
+            } else {
+                SymExpr::array_select_word(cx, *array, index)
+            }
+        }
         SymExprKind::Not(value) => {
             let value = simplify_expr_cached(cx, value, model, facts, cache);
             SymExpr::not(cx, value)
@@ -792,6 +800,28 @@ fn branches_resolve_to_concrete(
     })
 }
 
+/// Deferred terminal outcome for a state produced by inductive `vm.loopInvariant` verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingLoopOutcome {
+    Halt,
+    Revert,
+}
+
+/// Symbolic pre-state block and transaction environment variables installed for an inductive
+/// invariant step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InductiveBlockSymbols {
+    pub(crate) timestamp: Symbol,
+    pub(crate) number: Symbol,
+    pub(crate) basefee: Symbol,
+    pub(crate) prevrandao: Symbol,
+    pub(crate) gaslimit: Symbol,
+    pub(crate) coinbase: Symbol,
+    pub(crate) blob_basefee: Symbol,
+    pub(crate) chain_id: Symbol,
+    pub(crate) gas_price: Symbol,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PathState {
     pub(crate) depth: usize,
@@ -830,8 +860,14 @@ pub(crate) struct PathState {
     pub(crate) recorded_logs_generation: u64,
     pub(crate) access_record: Option<AccessRecord>,
     pub(crate) root_calldata: Option<SymbolicCalldata>,
+    /// Root/handler unbounded dynamic ABI input lengths `(len_expr, elem_bytes)` (`1` for
+    /// `bytes`/`string`, `32` for word-indexed dynamic arrays).
+    pub(crate) unbounded_input_lengths: Vec<(SymExpr, usize)>,
     /// Predicate context follows child calls but is not committed back to handler state.
     pub(crate) invariant_predicate: bool,
+    /// Whether this path is executing an invariant predicate in inductive assumption mode (where
+    /// failing assertions prune the path rather than producing counterexamples).
+    pub(crate) invariant_assume: bool,
     corpus_seed_models: Vec<Arc<SymbolicModel>>,
     branch_target: Option<SymbolicBranchTarget>,
     branch_target_reached: bool,
@@ -890,6 +926,10 @@ pub(crate) struct PathState {
     /// Whether the storage hook callback of the opcode at `pc` failed, which reverts this frame
     /// with the callback's data in `return_data`.
     pub(crate) pending_storage_hook_revert: bool,
+    /// Deferred terminal outcome when resuming a state produced by `vm.loopInvariant` havoc.
+    pub(crate) pending_loop_outcome: Option<PendingLoopOutcome>,
+    /// Whether this path executed through a havoc'd `vm.loopInvariant` body.
+    pub(crate) from_loop_invariant_havoc: bool,
     /// Cheatcode writes that survive a revert of the frame that made them, as in Forge.
     pub(crate) persistent_writes: Vec<PersistentWrite>,
     /// Calls to unknown code made on this path, in order, for equivalence checking.
@@ -897,6 +937,52 @@ pub(crate) struct PathState {
     /// Whether this path executed `ORIGIN`, which concrete equivalence replay equates to the
     /// sender.
     pub(crate) reads_origin: bool,
+    /// Per-path trace populated only while extracting a compositional function summary.
+    pub(crate) summary_trace: Option<SummaryPathTrace>,
+}
+
+/// One pre-state storage or transient-storage read recorded during summary extraction.
+#[derive(Clone, Debug)]
+pub(crate) enum SummaryPreReadRaw {
+    Storage { symbol: Symbol, account: Address, key: SymExpr },
+    Transient { symbol: Symbol, account: Address, key: SymExpr },
+}
+
+impl SummaryPreReadRaw {
+    const fn symbol(&self) -> Symbol {
+        match self {
+            Self::Storage { symbol, .. } | Self::Transient { symbol, .. } => *symbol,
+        }
+    }
+}
+
+/// Per-path summary extraction trace carried across symbolic branches.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SummaryPathTrace {
+    pub(crate) pre_reads: Vec<SummaryPreReadRaw>,
+    pub(crate) logs: Vec<SymbolicLog>,
+}
+
+impl SummaryPathTrace {
+    pub(crate) fn record_storage_read(&mut self, symbol: Symbol, account: Address, key: SymExpr) {
+        if !self.pre_reads.iter().any(|read| read.symbol() == symbol) {
+            self.pre_reads.push(SummaryPreReadRaw::Storage { symbol, account, key });
+        }
+    }
+
+    pub(crate) fn record_transient_read(&mut self, symbol: Symbol, account: Address, key: SymExpr) {
+        if !self.pre_reads.iter().any(|read| read.symbol() == symbol) {
+            self.pre_reads.push(SummaryPreReadRaw::Transient { symbol, account, key });
+        }
+    }
+
+    pub(crate) fn merge_pre_reads_from(&mut self, other: &Self) {
+        for read in &other.pre_reads {
+            if !self.pre_reads.iter().any(|existing| existing.symbol() == read.symbol()) {
+                self.pre_reads.push(read.clone());
+            }
+        }
+    }
 }
 
 impl PathState {
@@ -913,6 +999,8 @@ impl PathState {
         let call_data = calldata.call_data(cx);
         state.frame = CallFrame::new(cx, address, address, caller, callvalue, false, call_data);
         state.constraints = calldata.constraints().to_vec();
+        state.witness_preferences = calldata.witness_preferences().to_vec();
+        state.unbounded_input_lengths = calldata.unbounded_input_lengths();
         state.root_calldata = Some(calldata);
         state
     }
@@ -953,7 +1041,9 @@ impl PathState {
             recorded_logs_generation: 0,
             access_record: None,
             root_calldata: None,
+            unbounded_input_lengths: Vec::new(),
             invariant_predicate: false,
+            invariant_assume: false,
             corpus_seed_models: Vec::new(),
             branch_target: None,
             branch_target_reached: false,
@@ -987,9 +1077,12 @@ impl PathState {
             mapping_hook_keccak_preimages: HashMap::default(),
             storage_hook_active: false,
             pending_storage_hook_revert: false,
+            pending_loop_outcome: None,
+            from_loop_invariant_havoc: false,
             persistent_writes: Vec::new(),
             unknown_calls: Vec::new(),
             reads_origin: false,
+            summary_trace: None,
         }
     }
 
@@ -1308,6 +1401,7 @@ impl PathState {
         child.call_mocks.clear();
         child.function_mocks.clear();
         child.set_branch_target(None);
+        child.summary_trace = None;
         child
     }
 
@@ -1335,6 +1429,12 @@ impl PathState {
     pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
         let minimum_offset = self.lower_bound_usize(&offset);
         let maximum_offset = self.upper_bound_usize(cx, &offset);
+        if self.frame.memory.has_symbolic_len_writes()
+            && let Some(word) =
+                self.frame.memory.try_load_aligned_word(cx, &offset, minimum_offset, maximum_offset)
+        {
+            return self.peel_word_ite(cx, word);
+        }
         let selected = offset.as_const().is_none();
         let bytes =
             self.frame.memory.load_word_bytes_offset(cx, offset, minimum_offset, maximum_offset);
@@ -1358,6 +1458,28 @@ impl PathState {
             }
         }
         if let [word] = &parts[..] { word.clone() } else { SymExpr::from_bytes(cx, parts) }
+    }
+
+    /// Loads a 32-byte word from calldata, peeling top-level `Ite` guards decided by path
+    /// constraints when calldata has a symbolic length.
+    pub(crate) fn load_calldata_word(&self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
+        let word = self.frame.calldata.load_word(cx, offset);
+        if self.frame.calldata.has_symbolic_len() { self.peel_word_ite(cx, word) } else { word }
+    }
+
+    fn peel_word_ite(&self, cx: &mut SymCx, mut word: SymExpr) -> SymExpr {
+        if self.constraints.is_empty() || !matches!(word.kind(), SymExprKind::Ite(..)) {
+            return word;
+        }
+        let facts = ConstraintFacts::cached(cx, &self.constraints);
+        while let SymExprKind::Ite(cond, then_expr, else_expr) = word.kind() {
+            match facts.eval_known_bool(cond) {
+                Some(true) => word = then_expr.clone(),
+                Some(false) => word = else_expr.clone(),
+                None => break,
+            }
+        }
+        word
     }
 
     pub(crate) fn copy_call_output_offset(
@@ -1465,7 +1587,7 @@ impl PathState {
         let var_count = vars.len();
         let mut facts = None;
         let model = collect_forced_vars(cx, &self.constraints, &vars, &mut facts);
-        if model.len() == var_count {
+        if model.len() == var_count && !expr.contains_array_select() {
             return expr.eval_model_recording_keccak_preimages(cx, &model).ok();
         }
         if model.is_empty() && !expr.contains_ite() && expr.kind().get_var().is_some() {
@@ -1604,6 +1726,7 @@ impl PathState {
         self.next_symbol = self.next_symbol.max(check.next_symbol);
         self.svm_returns = std::mem::take(&mut check.svm_returns);
         self.random_returns = std::mem::take(&mut check.random_returns);
+        self.from_loop_invariant_havoc |= check.from_loop_invariant_havoc;
         self.world.merge_check_metadata_from(&check.world);
     }
 
@@ -1633,6 +1756,7 @@ impl PathState {
         self.assertion_failed |= child.assertion_failed;
         self.expected_revert_failed |= child.expected_revert_failed;
         self.state_snapshot_failure |= child.state_snapshot_failure;
+        self.from_loop_invariant_havoc |= child.from_loop_invariant_havoc;
         self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
@@ -1702,6 +1826,74 @@ impl PathState {
         if let Some(assumption) = &mut self.assume_no_revert_next_call {
             assumption.reverted_by.get_or_insert(word);
         }
+    }
+
+    /// Returns a reason string if any un-symbolized or unmodeled state changed between `pre` and
+    /// `self` during an inductive Phase 2 transition, so the caller can fail closed as
+    /// `Incomplete`.
+    pub(crate) fn unmodeled_inductive_state_change(
+        &self,
+        pre: &Self,
+        executor: &ExecutorView<'_>,
+    ) -> Option<&'static str> {
+        if let Some(reason) = self.world.unmodeled_inductive_state_change(&pre.world, executor) {
+            return Some(reason);
+        }
+        if self.block.blob_hashes != pre.block.blob_hashes {
+            return Some("inductive phase 2 handler modified unmodeled block.blobhashes");
+        }
+        if self.block.block_hashes != pre.block.block_hashes {
+            return Some("inductive phase 2 handler modified unmodeled block hashes");
+        }
+        if self.block.slot_num != pre.block.slot_num {
+            return Some("inductive phase 2 handler modified unmodeled block.slotnum");
+        }
+        if self.call_mocks != pre.call_mocks {
+            return Some("inductive phase 2 handler modified vm.mockCall state");
+        }
+        if self.function_mocks != pre.function_mocks {
+            return Some("inductive phase 2 handler modified vm.mockFunction state");
+        }
+        if self.pranks != pre.pranks {
+            return Some("inductive phase 2 handler modified vm.prank state");
+        }
+        if self.persistent_accounts != pre.persistent_accounts {
+            return Some("inductive phase 2 handler modified vm.makePersistent state");
+        }
+        if self.storage_load_hooks != pre.storage_load_hooks
+            || self.storage_store_hooks != pre.storage_store_hooks
+            || self.mapping_storage_store_hooks != pre.mapping_storage_store_hooks
+        {
+            return Some("inductive phase 2 handler modified storage hooks");
+        }
+        if self.labels != pre.labels || self.symbolic_labels != pre.symbolic_labels {
+            return Some("inductive phase 2 handler modified vm.label state");
+        }
+        if self.wallets != pre.wallets {
+            return Some("inductive phase 2 handler modified vm wallet state");
+        }
+        if self.recorded_logs != pre.recorded_logs
+            || self.recorded_logs_generation != pre.recorded_logs_generation
+        {
+            return Some("inductive phase 2 handler modified vm.recordLogs state");
+        }
+        if self.access_record != pre.access_record {
+            return Some("inductive phase 2 handler modified vm.record access recording state");
+        }
+        if self.expected_calls != pre.expected_calls
+            || self.expected_creates != pre.expected_creates
+            || self.expected_emits != pre.expected_emits
+            || self.expected_revert != pre.expected_revert
+        {
+            return Some("inductive phase 2 handler modified cheatcode expectations");
+        }
+        if self.svm_returns.len() != pre.svm_returns.len() {
+            return Some("inductive phase 2 handler called svm helper");
+        }
+        if self.random_returns.len() != pre.random_returns.len() {
+            return Some("inductive phase 2 handler called vm.random helper");
+        }
+        None
     }
 
     pub(crate) fn take_reverted_top_level_effects(&mut self, mut reverted: Self) {
@@ -1796,6 +1988,12 @@ impl PathState {
             mapping_hook_keccak_preimages: _,
             // A later call that lacks this access reports incomplete.
             cheatcode_access: _,
+            invariant_assume: _,
+            pending_loop_outcome: _,
+            from_loop_invariant_havoc: _,
+            summary_trace: _,
+            // A mode that a run keeps.
+            unbounded_input_lengths: _,
             // Only fuzz tests and equivalence checks use these.
             reverter: _,
             unknown_calls: _,
@@ -1950,7 +2148,9 @@ impl PathState {
                     | SymBinOp::Sar
                     | SymBinOp::MulHigh => U256::MAX,
                 },
-                SymExprKind::Const(_)
+                SymExprKind::ArraySelect { is_byte: true, .. } => U256::from(0xffu8),
+                SymExprKind::ArraySelect { is_byte: false, .. }
+                | SymExprKind::Const(_)
                 | SymExprKind::Var(_)
                 | SymExprKind::GasLeft(_)
                 | SymExprKind::Keccak { .. }
@@ -2086,6 +2286,7 @@ impl PathState {
             | SymExprKind::GasLeft(_)
             | SymExprKind::Keccak { .. }
             | SymExprKind::Hash { .. }
+            | SymExprKind::ArraySelect { .. }
             | SymExprKind::Not(_)
             | SymExprKind::TernOp(..) => U256::ZERO,
         };
@@ -2629,7 +2830,8 @@ impl PathState {
             let guarded = self.world.is_guarded_at_all(&word, account);
             for (index, write) in self.persistent_writes.iter_mut().enumerate() {
                 if let PersistentWrite::Balance { address, .. }
-                | PersistentWrite::Nonce { address, .. } = write
+                | PersistentWrite::Nonce { address, .. }
+                | PersistentWrite::SymbolicNonce { address, .. } = write
                     && *address == representative
                 {
                     let restored = last_restore.is_some_and(|restore| index < restore);
@@ -2679,7 +2881,8 @@ impl PathState {
             return Ok(true);
         }
         // The writes know neither those on the account itself nor its balance before the run.
-        Ok(!writes.iter().any(|write| write.sets_balance(account))
+        Ok(!self.world.inductive_balances
+            && !writes.iter().any(|write| write.sets_balance(account))
             && executor.backend.basic(account)?.is_none_or(|info| info.balance.is_zero()))
     }
 
@@ -3639,6 +3842,15 @@ impl PathState {
         self.expected_emits.is_empty() && self.expected_creates.is_empty()
     }
 
+    /// Clears pending cheatcode expectations after an abstract proof (such as CHC loop
+    /// verification) has already confirmed that every halting post-loop exit satisfies them.
+    pub(crate) fn clear_expectations(&mut self) {
+        self.expected_revert = None;
+        self.expected_calls.clear();
+        self.expected_emits.clear();
+        self.expected_creates.clear();
+    }
+
     /// Returns the condition for an expected call or a mock to apply to a call to `target` with
     /// `calldata`, whatever value and gas the call passes.
     pub(crate) fn call_hook_condition(
@@ -3736,6 +3948,28 @@ impl PathState {
         Ok(())
     }
 
+    /// Sets a potentially symbolic nonce as the nonce cheatcodes do, recording the write so it
+    /// survives reverts.
+    pub(crate) fn set_persistent_symbolic_nonce(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        nonce: SymExpr,
+    ) -> Result<(), SymbolicError> {
+        let previous = self.world.nonce_word_for_address(cx, executor, address)?;
+        self.link_account_constraints();
+        self.world.set_symbolic_nonce(address, nonce.clone());
+        self.persistent_writes.push(PersistentWrite::SymbolicNonce {
+            address,
+            nonce,
+            previous,
+            created: self.world.was_created_in_current_transaction(address),
+            absolute: false,
+        });
+        Ok(())
+    }
+
     /// Reapplies the persistent writes recorded since `start` after a failed frame restored the
     /// world.
     ///
@@ -3757,6 +3991,7 @@ impl PathState {
         let mut balance_writes = Vec::<(Address, SymExpr, Vec<_>)>::new();
         // The value of the last absolute write, if any, and the delta since.
         let mut nonce_writes = HashMap::<Address, (Option<u64>, i128)>::default();
+        let mut symbolic_nonce_writes = Vec::<(Address, Vec<(SymExpr, SymExpr, bool)>)>::new();
         let mut restored = false;
         let writes = self.persistent_writes.split_off(start);
         // The failed frame may have fixed a symbolic address to an account and then changed the
@@ -3768,6 +4003,21 @@ impl PathState {
             written.contains(&account) && !written.contains(&representative)
         })?;
         self.ensure_replayable_deals(cx, &writes)?;
+        // All nonce writes of an account with a symbolic one are replayed together, in order.
+        let symbolic_nonce_accounts = writes
+            .iter()
+            .filter_map(|write| match write {
+                PersistentWrite::SymbolicNonce { address, .. } => Some(*address),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let mut record_symbolic_nonce = |address, nonce, previous, absolute| {
+            let write = (nonce, previous, absolute);
+            match symbolic_nonce_writes.iter_mut().find(|(account, _)| *account == address) {
+                Some((_, writes)) => writes.push(write),
+                None => symbolic_nonce_writes.push((address, vec![write])),
+            }
+        };
         for write in writes {
             match write {
                 PersistentWrite::Balance { address, balance, previous, written, absolute } => {
@@ -3788,12 +4038,24 @@ impl PathState {
                     if created && !self.world.was_created_in_current_transaction(address) {
                         continue;
                     }
+                    if symbolic_nonce_accounts.contains(&address) {
+                        let nonce = SymExpr::constant(cx, U256::from(nonce));
+                        let previous = SymExpr::constant(cx, U256::from(previous));
+                        record_symbolic_nonce(address, nonce, previous, restored || absolute);
+                        continue;
+                    }
                     let (set, delta) = nonce_writes.entry(address).or_default();
                     if restored || absolute {
                         (*set, *delta) = (Some(nonce), 0);
                     } else {
                         *delta += i128::from(nonce) - i128::from(previous);
                     }
+                }
+                PersistentWrite::SymbolicNonce { address, nonce, previous, created, absolute } => {
+                    if created && !self.world.was_created_in_current_transaction(address) {
+                        continue;
+                    }
+                    record_symbolic_nonce(address, nonce, previous, restored || absolute);
                 }
                 PersistentWrite::Restore { .. } => restored = true,
                 PersistentWrite::Dropped => {}
@@ -3869,6 +4131,41 @@ impl PathState {
                 previous,
                 created: self.world.was_created_in_current_transaction(address),
                 absolute: set.is_some(),
+            });
+        }
+        for (address, writes) in symbolic_nonce_writes {
+            let previous = self.world.nonce_word_for_address(cx, executor, address)?;
+            self.link_account_constraints();
+            // Every nonce operand is in `[0, u64::MAX]`, so positive and negative sums fit
+            // cleanly in 256 bits without wrapping.
+            let mut sum_pos = previous.clone();
+            let mut sum_neg = SymExpr::zero(cx);
+            let mut set = false;
+            for (written, replaced, absolute) in writes {
+                if absolute {
+                    (sum_pos, sum_neg, set) = (written, SymExpr::zero(cx), true);
+                } else {
+                    sum_pos = SymExpr::binop(cx, SymBinOp::Add, sum_pos, written);
+                    sum_neg = SymExpr::binop(cx, SymBinOp::Add, sum_neg, replaced);
+                }
+            }
+            let underflow = SymBoolExpr::cmp(cx, SymCmpOp::Ult, sum_pos.clone(), sum_neg.clone());
+            let diff = SymExpr::binop(cx, SymBinOp::Sub, sum_pos, sum_neg);
+            let max = SymExpr::constant(cx, U256::from(u64::MAX));
+            let overflow = SymBoolExpr::cmp(cx, SymCmpOp::Ugt, diff.clone(), max.clone());
+            let clamped = SymExpr::ite(cx, overflow, max, diff);
+            let zero = SymExpr::zero(cx);
+            let nonce = SymExpr::ite(cx, underflow, zero, clamped);
+            if nonce == previous && !set && !restored_before {
+                continue;
+            }
+            self.world.set_symbolic_nonce(address, nonce.clone());
+            self.persistent_writes.push(PersistentWrite::SymbolicNonce {
+                address,
+                nonce,
+                previous,
+                created: self.world.was_created_in_current_transaction(address),
+                absolute: set,
             });
         }
         Ok(())
@@ -4332,6 +4629,10 @@ impl ExpectedCall {
         }
     }
 
+    pub(crate) const fn callee_expr(&self) -> &SymExpr {
+        &self.callee
+    }
+
     pub(crate) const fn value(&self) -> Option<U256> {
         self.value
     }
@@ -4481,6 +4782,10 @@ pub(crate) struct FunctionMock {
 impl FunctionMock {
     pub(crate) const fn new(callee: SymExpr, target: Address, data: SymBytes) -> Self {
         Self { callee, target, data }
+    }
+
+    pub(crate) const fn callee_expr(&self) -> &SymExpr {
+        &self.callee
     }
 
     pub(crate) fn matches_definition(
@@ -4776,6 +5081,10 @@ pub(crate) struct CallFrame {
     /// Whether this root frame returned with an expectation unmet, for which Forge reverts the
     /// call but keeps its writes.
     pub(crate) returned_unmet: bool,
+    /// Chronological `(pc, snapshot)` entries recorded at `JUMPDEST`s while scanning for enclosing
+    /// loops (for `loopInvariant` or CHC loop proving). Empty on normal paths without loop
+    /// annotations.
+    pub(crate) loop_header_snapshots: Vec<(usize, Arc<PathState>)>,
     /// Whether the next contract that this call to the CREATE2 deployer creates gets cheatcode
     /// access.
     pub(crate) shares_access: bool,
@@ -4810,6 +5119,7 @@ impl CallFrame {
             mocked_code: None,
             mock_reverts: false,
             returned_unmet: false,
+            loop_header_snapshots: Vec::new(),
             shares_access: false,
         }
     }
@@ -5136,6 +5446,11 @@ impl SymbolicPranks {
     fn set_origin(&mut self, transaction_origin: &SymExpr, origin: SymExpr) {
         self.origin_override = (origin != *transaction_origin).then_some(origin);
     }
+
+    /// Returns whether any caller/origin prank is currently queued at any call depth.
+    pub(crate) fn has_active_pranks(&self) -> bool {
+        !self.by_depth.is_empty()
+    }
 }
 
 /// Forge's `Prank`, with the words of its accounts.
@@ -5177,6 +5492,22 @@ impl StorageWrite {
         Self { address, key, value, guard: None, transaction }
     }
 
+    pub(crate) const fn address(&self) -> Address {
+        self.address
+    }
+
+    pub(crate) const fn key(&self) -> &SymExpr {
+        &self.key
+    }
+
+    pub(crate) const fn value(&self) -> &SymExpr {
+        &self.value
+    }
+
+    pub(crate) const fn guard(&self) -> Option<&SymBoolExpr> {
+        self.guard.as_ref()
+    }
+
     pub(crate) fn select_from(
         cx: &mut SymCx,
         writes: &[Self],
@@ -5210,6 +5541,8 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts whose code was written during the run; `code_cache` also holds backend reads.
     written_code: HashSet<Address>,
     nonces: HashMap<Address, u64>,
+    /// Symbolic account nonces written during an inductive invariant step.
+    symbolic_nonces: HashMap<Address, SymExpr>,
     /// Accounts whose balance, nonce, storage, or persistence the run read, recorded where the
     /// world answers each query, so every opcode and cheatcode observation is covered. State
     /// written later through an alias of the account would change these answers.
@@ -5230,7 +5563,32 @@ pub(crate) struct SymbolicWorldState {
     arbitrary_storage_test_accounts: HashSet<Address>,
     arbitrary_storage_copies: HashMap<Address, Address>,
     arbitrary_storage_all: bool,
+    /// Accounts whose pre-state storage is symbolic for an inductive invariant step, mapped to
+    /// per-slot `(preserved_bitmask, concrete_masked_value)` entries (1-bits keep their `setUp()`
+    /// value, 0-bits are symbolic; `U256::MAX` preserves the entire 32-byte slot).
+    inductive_storage_accounts: HashMap<Address, HashMap<U256, (U256, U256)>>,
+    /// Whether non-system account ETH balances are symbolic in an inductive pre-state.
+    inductive_balances: bool,
+    /// Accounts whose pre-state ETH balance was read symbolically under `inductive_balances`.
+    inductive_balance_accounts: HashSet<Address>,
+    /// Symbolic pre-state ETH balances keyed by symbol for concrete inductive-step replay.
+    replay_inductive_balances: HashMap<Symbol, Address>,
+    /// Symbolic pre-state ETH balances read through non-concrete address expressions.
+    replay_symbolic_inductive_balances: HashMap<Symbol, Vec<SymExpr>>,
+    /// Whether non-system account nonces are symbolic in an inductive pre-state.
+    inductive_nonces: bool,
+    /// Accounts whose pre-state nonce was read symbolically under `inductive_nonces`.
+    inductive_nonce_accounts: HashSet<Address>,
+    /// Symbolic pre-state nonces keyed by symbol for concrete inductive-step replay.
+    replay_inductive_nonces: HashMap<Symbol, Address>,
+    /// Symbolic pre-state nonces read through non-concrete address expressions.
+    replay_symbolic_inductive_nonces: HashMap<Symbol, Vec<SymExpr>>,
+    /// Symbolic pre-state block and transaction environment variables installed for an inductive
+    /// invariant step.
+    inductive_block_symbols: Option<InductiveBlockSymbols>,
     zero_init_symbolic_storage: bool,
+    /// Whether strict unbounded proof mode is active.
+    unbounded: bool,
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
@@ -5279,6 +5637,10 @@ pub(crate) struct SymbolicWorldState {
     /// Symbolic caller or origin words a prank applied without creating an account alias, so a
     /// call to one still models the outside-candidate branch as an empty account.
     pranked_symbolic_addresses: HashSet<SymExpr>,
+    /// `(address_word, extcodesize_word)` pairs observed via `EXTCODESIZE` on this path in
+    /// non-unbounded mode, so a call to a dealt placeholder whose observed `EXTCODESIZE` is
+    /// constrained to zero still resolves as a codeless call.
+    observed_extcodesizes: Vec<(SymExpr, SymExpr)>,
     /// Aliased words that a guarded cheatcode write went through, with the concrete accounts
     /// each may still denote and whether it received every write through the word. Such a word
     /// does not resolve to its representative account, which only stands for it where it names
@@ -5321,6 +5683,9 @@ pub(crate) struct SymbolicWorldState {
     /// Set once the run cooled storage slots, also in code that reverted. Forge draws for a cold
     /// slot even where a write left it at zero.
     cooled_slots: bool,
+    /// Accounts whose entire storage overlay was havoc'd by inductive loop verification, mapped to
+    /// the monotonic havoc epoch that separates reads across distinct havocs.
+    havoc_storage_epochs: HashMap<Address, u64>,
 }
 
 /// Storage slots that a condition on their reads covers.
@@ -5430,6 +5795,7 @@ impl SymbolicWorldState {
     fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx, executor: &ExecutorView<'_>) {
         for address in std::mem::take(&mut self.pending_selfdestructs) {
             self.nonces.insert(address, 0);
+            self.symbolic_nonces.remove(&address);
             self.code_cache.insert(address, SymCode::empty(cx));
             self.written_code.insert(address);
             self.storage.retain(|write| write.address != address);
@@ -5462,6 +5828,10 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.arbitrary_storage_all = matches!(layout, SymbolicStorageLayout::Generic);
         state.zero_init_symbolic_storage = matches!(layout, SymbolicStorageLayout::ZeroInit);
+    }
+
+    pub(crate) fn set_unbounded(&mut self, unbounded: bool) {
+        Arc::make_mut(&mut self.state).unbounded = unbounded;
     }
 
     pub(crate) fn sload(
@@ -5507,7 +5877,9 @@ impl SymbolicWorld {
             };
             self.legacy_failed_unmodeled |= self.arbitrary_storage_all
                 || self.arbitrary_storage_accounts.contains_key(&address)
-                || self.arbitrary_storage_copies.contains_key(&address);
+                || self.arbitrary_storage_copies.contains_key(&address)
+                || self.inductive_storage_accounts.contains_key(&address)
+                || self.havoc_storage_epochs.contains_key(&address);
             // Forge copies only changed slots. Even a slot written then restored reads as zero.
             let key = SymExpr::constant(cx, slot);
             let base = self.storage_base(cx, executor, address, &key, Some(slot))?;
@@ -5519,6 +5891,10 @@ impl SymbolicWorld {
         self.record_state_read(address);
         let read_key = concrete_key.map_or_else(|| key.clone(), |key| SymExpr::constant(cx, key));
         self.record_loaded_slot(address, &read_key);
+        if let Some(&epoch) = self.havoc_storage_epochs.get(&address) {
+            let base = havoc_storage_read_symbol(cx, address, epoch, &read_key);
+            return Ok(StorageWrite::select_from(cx, &self.storage, address, read_key, base));
+        }
         if let Some(value) =
             self.arbitrary_storage_read(cx, executor, address, &key, concrete_key, cheatcode)?
         {
@@ -5526,6 +5902,15 @@ impl SymbolicWorld {
         }
         let base = self.storage_base(cx, executor, address, &key, concrete_key)?;
         Ok(StorageWrite::select_from(cx, &self.storage, address, read_key, base))
+    }
+
+    /// Conservatively havocs the entire storage overlay of `address` for inductive loop
+    /// verification, discarding pre-loop writes and replacing every subsequent base read with a
+    /// functionally-consistent symbolic value scoped to `epoch`.
+    pub(crate) fn havoc_account_storage(&mut self, address: Address, epoch: u64) {
+        let state = Arc::make_mut(&mut self.state);
+        state.storage.retain(|write| write.address != address);
+        state.havoc_storage_epochs.insert(address, epoch);
     }
 
     pub(crate) fn sstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
@@ -5684,6 +6069,94 @@ impl SymbolicWorld {
         Arc::make_mut(&mut self.state).transient_storage.push(write);
     }
 
+    /// Reads storage during compositional summary extraction, returning the overlaid value and the
+    /// formal pre-state storage symbol if the read depends on pre-state storage.
+    pub(crate) fn summary_sload(
+        &mut self,
+        cx: &mut SymCx,
+        address: Address,
+        key: SymExpr,
+    ) -> (SymExpr, Option<Symbol>) {
+        let symbol = symbolic_storage_symbol(cx, address, &key);
+        let base = SymExpr::get_var(cx, symbol);
+        let value = StorageWrite::select_from(cx, &self.storage, address, key, base);
+        let used = value.visit_bool(|node| node.kind().get_var() == Some(symbol));
+        (value, used.then_some(symbol))
+    }
+
+    /// Reads transient storage during compositional summary extraction, returning the overlaid
+    /// value and the formal pre-state transient symbol if the read depends on pre-state transient
+    /// storage.
+    pub(crate) fn summary_tload(
+        &mut self,
+        cx: &mut SymCx,
+        storage_address: Address,
+        transient_account: Address,
+        key: SymExpr,
+    ) -> (SymExpr, Option<Symbol>) {
+        // Scope pre-state transient symbols by both the extraction's transient namespace and the
+        // concrete storage account so nested multi-contract summaries never conflate distinct
+        // contracts' transient slots while preserving per-account storage consistency axioms.
+        let mut preimage = Vec::with_capacity(22 + 20 + 20);
+        preimage.extend_from_slice(b"foundry:cse_transient:");
+        preimage.extend_from_slice(transient_account.as_slice());
+        preimage.extend_from_slice(storage_address.as_slice());
+        let owner = Address::from_word(keccak256(&preimage));
+        let symbol = symbolic_storage_symbol(cx, owner, &key);
+        let base = SymExpr::get_var(cx, symbol);
+        let value =
+            StorageWrite::select_from(cx, &self.transient_storage, storage_address, key, base);
+        let used = value.visit_bool(|node| node.kind().get_var() == Some(symbol));
+        (value, used.then_some(symbol))
+    }
+
+    /// Returns all storage writes recorded in this world in execution order.
+    pub(crate) fn storage_writes(&self) -> &[StorageWrite] {
+        &self.storage
+    }
+
+    /// Returns all transient storage writes recorded in this world in execution order.
+    pub(crate) fn transient_writes(&self) -> &[StorageWrite] {
+        &self.transient_storage
+    }
+
+    /// Caches runtime code for `address` without marking it as newly written code.
+    pub(crate) fn insert_code(&mut self, address: Address, code: SymCode) {
+        Arc::make_mut(&mut self.state).code_cache.insert(address, code);
+    }
+
+    /// Copies cached runtime code entries into `dst`, excluding `exclude`, without marking any
+    /// account as having newly written code.
+    pub(crate) fn copy_code_cache_into(&self, dst: &mut Self, exclude: Address) {
+        let dst_state = Arc::make_mut(&mut dst.state);
+        for (&address, code) in &self.code_cache {
+            if address != exclude {
+                dst_state.code_cache.entry(address).or_insert_with(|| code.clone());
+            }
+        }
+    }
+
+    /// Returns the accounts whose entire storage overlay was havoc'd by inductive loop
+    /// verification.
+    pub(crate) fn havoced_storage_accounts(&self) -> impl Iterator<Item = Address> + '_ {
+        self.havoc_storage_epochs.keys().copied()
+    }
+
+    /// Returns whether this world contains state mutations outside a cleanly summarizable
+    /// storage/transient-storage footprint.
+    pub(crate) fn has_summary_disallowed_mutations(&self) -> bool {
+        !self.nonces.is_empty()
+            || !self.symbolic_nonces.is_empty()
+            || !self.balances.is_empty()
+            || !self.created_accounts.is_empty()
+            || !self.destroyed_accounts.is_empty()
+            || !self.pending_selfdestructs.is_empty()
+            || !self.written_code.is_empty()
+            || !self.symbolic_address_aliases.is_empty()
+            || !self.guarded_symbolic_addresses.is_empty()
+            || self.eip2935_history_unknown
+    }
+
     /// Clears transaction-scoped state at a top-level call boundary.
     pub(crate) fn clear_transaction_scoped_state(
         &mut self,
@@ -5786,6 +6259,207 @@ impl SymbolicWorld {
         Arc::make_mut(&mut self.state).arbitrary_storage_accounts.insert(address, overwrite);
     }
 
+    /// Marks `address` as having an arbitrary symbolic pre-state for inductive invariant proving,
+    /// while preserving the masked concrete `setUp()` bits in `preserved_slots` (`slot -> (mask,
+    /// concrete & mask)`).
+    pub(crate) fn enable_inductive_storage(
+        &mut self,
+        address: Address,
+        preserved_slots: HashMap<U256, (U256, U256)>,
+    ) {
+        Arc::make_mut(&mut self.state).inductive_storage_accounts.insert(address, preserved_slots);
+    }
+
+    /// Enables arbitrary symbolic pre-state ETH balances for non-system accounts during an
+    /// inductive invariant step.
+    pub(crate) fn enable_inductive_balances(&mut self) {
+        Arc::make_mut(&mut self.state).inductive_balances = true;
+    }
+
+    /// Enables arbitrary symbolic pre-state nonces for non-system accounts during an inductive
+    /// invariant step.
+    pub(crate) fn enable_inductive_nonces(&mut self) {
+        Arc::make_mut(&mut self.state).inductive_nonces = true;
+    }
+
+    /// Returns whether arbitrary symbolic pre-state nonces are active.
+    pub(crate) fn inductive_nonces(&self) -> bool {
+        self.inductive_nonces
+    }
+
+    /// Returns whether `address` currently holds a symbolic nonce override.
+    pub(crate) fn has_symbolic_nonce(&self, address: Address) -> bool {
+        self.symbolic_nonces.contains_key(&address)
+    }
+
+    /// Returns a reason string if any un-symbolized or unmodeled world state changed between
+    /// `pre` and `self` during an inductive Phase 2 transition.
+    pub(crate) fn unmodeled_inductive_state_change(
+        &self,
+        pre: &Self,
+        executor: &ExecutorView<'_>,
+    ) -> Option<&'static str> {
+        if self.written_code != pre.written_code
+            || self.created_accounts != pre.created_accounts
+            || self.code_write_history != pre.code_write_history
+        {
+            return Some("inductive phase 2 handler modified contract code or deployed a contract");
+        }
+        if self.destroyed_accounts != pre.destroyed_accounts
+            || !self.pending_selfdestructs.is_empty()
+        {
+            return Some("inductive phase 2 handler destroyed an account");
+        }
+        let pre_writes = pre.storage.len().min(self.storage.len());
+        for write in &self.storage[pre_writes..] {
+            if !self.inductive_storage_accounts.contains_key(&write.address)
+                && !(write.address == CHEATCODE_ADDRESS
+                    && write.key.as_const() == Some(GLOBAL_FAIL_SLOT))
+            {
+                return Some("inductive phase 2 handler wrote storage of an unmodeled account");
+            }
+        }
+        for address in self.havoc_storage_epochs.keys() {
+            if !self.inductive_storage_accounts.contains_key(address) {
+                return Some("inductive phase 2 handler havoced storage of an unmodeled account");
+            }
+        }
+        if self.arbitrary_storage_accounts != pre.arbitrary_storage_accounts
+            || self.arbitrary_storage_test_accounts != pre.arbitrary_storage_test_accounts
+            || self.arbitrary_storage_copies != pre.arbitrary_storage_copies
+            || self.arbitrary_storage_all != pre.arbitrary_storage_all
+        {
+            return Some("inductive phase 2 handler modified arbitrary storage configuration");
+        }
+        for (address, balance) in &self.balances {
+            if is_inductive_system_account(*address, executor)
+                && pre.balances.get(address) != Some(balance)
+            {
+                return Some("inductive phase 2 handler modified a system account balance");
+            }
+        }
+        for (address, nonce) in &self.nonces {
+            if (!self.inductive_nonces || is_inductive_system_account(*address, executor))
+                && pre.nonces.get(address) != Some(nonce)
+            {
+                return Some("inductive phase 2 handler modified an unmodeled account nonce");
+            }
+        }
+        for (address, nonce) in &self.symbolic_nonces {
+            if (!self.inductive_nonces || is_inductive_system_account(*address, executor))
+                && pre.symbolic_nonces.get(address) != Some(nonce)
+            {
+                return Some("inductive phase 2 handler modified an unmodeled account nonce");
+            }
+        }
+        if self.next_snapshot_id != pre.next_snapshot_id
+            || self.snapshots.len() != pre.snapshots.len()
+        {
+            return Some("inductive phase 2 handler modified vm.snapshotState state");
+        }
+        None
+    }
+
+    /// Records the symbolic pre-state block and transaction environment variables installed for an
+    /// inductive invariant step so counterexample materialization can replay them concretely.
+    pub(crate) fn set_inductive_block_symbols(&mut self, symbols: InductiveBlockSymbols) {
+        Arc::make_mut(&mut self.state).inductive_block_symbols = Some(symbols);
+    }
+
+    /// Extracts concrete pre-state ETH balance, nonce, and block/transaction environment overrides
+    /// for inductive-step replay from `model` and `constraints`.
+    pub(crate) fn replay_inductive_prestate(
+        &self,
+        cx: &SymCx,
+        model: &SymbolicModel,
+        constraints: &[SymBoolExpr],
+    ) -> Result<Option<SymbolicInductivePrestate>, SymbolicError> {
+        let mut used_vars = SymbolicVars::default();
+        for constraint in constraints {
+            constraint.collect_vars(&mut used_vars);
+        }
+
+        let mut balances_map = BTreeMap::<Address, U256>::new();
+        for (&symbol, &address) in &self.replay_inductive_balances {
+            if let Some(&value) = model.get(&symbol) {
+                balances_map.insert(address, value);
+            } else if used_vars.contains(&symbol) {
+                balances_map.insert(address, U256::ZERO);
+            }
+        }
+        for (&symbol, exprs) in &self.replay_symbolic_inductive_balances {
+            let value = match model.get(&symbol).copied() {
+                Some(v) => v,
+                None if used_vars.contains(&symbol) => U256::ZERO,
+                None => continue,
+            };
+            for expr in exprs {
+                let mut vars = SymbolicVars::default();
+                expr.collect_eval_vars(&mut vars);
+                if vars.iter().any(|var| !model.contains_key(var) && !cx.is_replayable_input(*var))
+                {
+                    continue;
+                }
+                let addr = word_to_address(expr.eval_model(model)?);
+                balances_map.entry(addr).or_insert(value);
+            }
+        }
+
+        let mut nonces_map = BTreeMap::<Address, u64>::new();
+        for (&symbol, &address) in &self.replay_inductive_nonces {
+            let raw = match model.get(&symbol).copied() {
+                Some(v) => v,
+                None if used_vars.contains(&symbol) => U256::ZERO,
+                None => continue,
+            };
+            let nonce = u64::try_from(raw)
+                .map_err(|_| SymbolicError::Unsupported("inductive prestate nonce exceeds u64"))?;
+            nonces_map.insert(address, nonce);
+        }
+        for (&symbol, exprs) in &self.replay_symbolic_inductive_nonces {
+            let raw = match model.get(&symbol).copied() {
+                Some(v) => v,
+                None if used_vars.contains(&symbol) => U256::ZERO,
+                None => continue,
+            };
+            let nonce = u64::try_from(raw)
+                .map_err(|_| SymbolicError::Unsupported("inductive prestate nonce exceeds u64"))?;
+            for expr in exprs {
+                let mut vars = SymbolicVars::default();
+                expr.collect_eval_vars(&mut vars);
+                if vars.iter().any(|var| !model.contains_key(var) && !cx.is_replayable_input(*var))
+                {
+                    continue;
+                }
+                let addr = word_to_address(expr.eval_model(model)?);
+                nonces_map.entry(addr).or_insert(nonce);
+            }
+        }
+
+        let mut prestate = SymbolicInductivePrestate {
+            balances: balances_map.into_iter().collect(),
+            nonces: nonces_map.into_iter().collect(),
+            ..SymbolicInductivePrestate::default()
+        };
+
+        if let Some(block) = self.inductive_block_symbols {
+            let extract_word = |sym: Symbol| -> Option<U256> {
+                model.get(&sym).copied().or_else(|| used_vars.contains(&sym).then_some(U256::ZERO))
+            };
+            prestate.block_timestamp = extract_word(block.timestamp);
+            prestate.block_number = extract_word(block.number);
+            prestate.block_basefee = extract_word(block.basefee);
+            prestate.block_prevrandao = extract_word(block.prevrandao);
+            prestate.block_gaslimit = extract_word(block.gaslimit);
+            prestate.block_coinbase = extract_word(block.coinbase).map(word_to_address);
+            prestate.block_blob_basefee = extract_word(block.blob_basefee);
+            prestate.chain_id = extract_word(block.chain_id);
+            prestate.gas_price = extract_word(block.gas_price);
+        }
+
+        Ok((!prestate.is_empty()).then_some(prestate))
+    }
+
     pub(crate) fn replay_storage_symbols(&self) -> SymbolicVars {
         self.replay_storage_slots
             .keys()
@@ -5805,8 +6479,24 @@ impl SymbolicWorld {
     ) -> Result<Vec<SymbolicStorageAssignment>, SymbolicError> {
         let mut assignments = BTreeMap::<(Address, U256), U256>::new();
         for (symbol, slots) in &self.replay_storage_slots {
-            let Some(value) = model.get(symbol).copied() else { continue };
+            let model_value = model.get(symbol).copied();
             for slot in slots {
+                let Some(raw_value) = model_value.or_else(|| {
+                    self.inductive_storage_accounts
+                        .contains_key(&slot.address)
+                        .then_some(U256::ZERO)
+                }) else {
+                    continue;
+                };
+                let value = if let Some(&(mask, concrete_masked)) = self
+                    .inductive_storage_accounts
+                    .get(&slot.address)
+                    .and_then(|preserved| preserved.get(&slot.slot))
+                {
+                    (raw_value & !mask) | concrete_masked
+                } else {
+                    raw_value
+                };
                 if *assignments.entry((slot.address, slot.slot)).or_insert(value) != value {
                     return Err(SymbolicError::Solver(
                         "conflicting symbolic storage replay assignments".to_string(),
@@ -5817,8 +6507,13 @@ impl SymbolicWorld {
         // Each key expression reads its own symbol, so keys that resolve to one slot can disagree.
         let mut symbolic = BTreeMap::<(Address, U256), Option<U256>>::new();
         for (symbol, reads) in &self.replay_symbolic_storage_keys {
-            let Some(value) = model.get(symbol).copied() else { continue };
+            let model_value = model.get(symbol).copied();
             for (address, key) in reads {
+                let Some(raw_value) = model_value.or_else(|| {
+                    self.inductive_storage_accounts.contains_key(address).then_some(U256::ZERO)
+                }) else {
+                    continue;
+                };
                 // Calldata materialization sets unassigned input words to zero. Use the same
                 // defaults here, while keeping reads that depend on unknown internal values out.
                 let mut vars = SymbolicVars::default();
@@ -5828,6 +6523,15 @@ impl SymbolicWorld {
                     continue;
                 }
                 let slot = key.eval_model(model)?;
+                let value = if let Some(&(mask, concrete_masked)) = self
+                    .inductive_storage_accounts
+                    .get(address)
+                    .and_then(|preserved| preserved.get(&slot))
+                {
+                    (raw_value & !mask) | concrete_masked
+                } else {
+                    raw_value
+                };
                 let entry = symbolic.entry((*address, slot)).or_insert(Some(value));
                 if reject_aliases && *entry != Some(value) {
                     *entry = None;
@@ -6037,6 +6741,28 @@ impl SymbolicWorld {
                 .any(|pranked| expr.symbolic_address_equivalent(pranked))
     }
 
+    /// Records an `(address_word, extcodesize_word)` observation on this path.
+    pub(crate) fn record_observed_extcodesize(&mut self, addr: SymExpr, size: SymExpr) {
+        if addr.as_const().is_none() {
+            let entries = &mut Arc::make_mut(&mut self.state).observed_extcodesizes;
+            if let Some(entry) =
+                entries.iter_mut().find(|(existing, _)| existing.symbolic_address_equivalent(&addr))
+            {
+                entry.1 = size;
+            } else {
+                entries.push((addr, size));
+            }
+        }
+    }
+
+    /// Returns the most recent `EXTCODESIZE` expression observed for `expr` on this path, if any.
+    pub(crate) fn observed_extcodesize(&self, expr: &SymExpr) -> Option<SymExpr> {
+        self.observed_extcodesizes
+            .iter()
+            .find(|(existing, _)| existing == expr || expr.symbolic_address_equivalent(existing))
+            .map(|(_, size)| size.clone())
+    }
+
     pub(crate) fn has_pranked_addresses(&self) -> bool {
         !self.pranked_symbolic_addresses.is_empty()
     }
@@ -6084,9 +6810,11 @@ impl SymbolicWorld {
     pub(crate) fn representative_holds_state(&self, representative: Address) -> bool {
         self.balances.contains_key(&representative)
             || self.nonces.contains_key(&representative)
+            || self.symbolic_nonces.contains_key(&representative)
             || self.written_code.contains(&representative)
             || self.storage.iter().any(|write| write.address == representative)
             || self.arbitrary_storage_accounts.contains_key(&representative)
+            || self.inductive_storage_accounts.contains_key(&representative)
     }
 
     pub(crate) fn record_state_read(&mut self, address: Address) {
@@ -6104,15 +6832,21 @@ impl SymbolicWorld {
     /// do not make, such as a nonce or code.
     pub(crate) fn holds_unguarded_state(&self, address: Address) -> bool {
         self.nonces.contains_key(&address)
+            || self.symbolic_nonces.contains_key(&address)
             || self.written_code.contains(&address)
             || self.arbitrary_storage_accounts.contains_key(&address)
+            || self.inductive_storage_accounts.contains_key(&address)
     }
 
     /// Returns whether the only state that `address` holds is a balance, a nonce, or both.
     pub(crate) fn holds_only_balance_or_nonce(&self, address: Address) -> bool {
+        // An inductive pre-state holds any nonce, which a written one does not add to.
         (self.has_balance(address) || self.has_nonce(address))
+            && !(self.inductive_nonces && self.has_nonce(address))
+            && !self.has_symbolic_nonce(address)
             && !self.written_code.contains(&address)
             && !self.arbitrary_storage_accounts.contains_key(&address)
+            && !self.inductive_storage_accounts.contains_key(&address)
             && !self.storage.iter().any(|write| write.address == address)
     }
 
@@ -6138,7 +6872,9 @@ impl SymbolicWorld {
     ) -> bool {
         match part {
             AccountPart::Code => self.has_written_code(representative),
-            AccountPart::Nonce => self.has_nonce(representative),
+            AccountPart::Nonce => {
+                self.has_nonce(representative) || self.has_symbolic_nonce(representative)
+            }
             AccountPart::Storage => {
                 // Each `vm.store` through the address also writes the accounts known then, where
                 // the address names them.
@@ -6149,6 +6885,8 @@ impl SymbolicWorld {
                         .count()
                 };
                 self.arbitrary_storage_accounts.contains_key(&representative)
+                    || self.inductive_storage_accounts.contains_key(&representative)
+                    || self.havoc_storage_epochs.contains_key(&representative)
                     || writes(representative, None) != writes(account, Some(named))
             }
         }
@@ -6401,11 +7139,14 @@ impl SymbolicWorld {
         move_account_entry(&mut state.balances, representative, to);
         move_account_entry(&mut state.code_cache, representative, to);
         move_account_entry(&mut state.nonces, representative, to);
+        move_account_entry(&mut state.symbolic_nonces, representative, to);
         move_account_entry(&mut state.arbitrary_storage_accounts, representative, to);
         move_account_member(&mut state.arbitrary_storage_test_accounts, representative, to);
         move_account_member(&mut state.symbolic_base_read_accounts, representative, to);
         move_account_member(&mut state.reverted_arbitrary_storage, representative, to);
         move_account_entry(&mut state.arbitrary_storage_copies, representative, to);
+        move_account_entry(&mut state.inductive_storage_accounts, representative, to);
+        move_account_entry(&mut state.havoc_storage_epochs, representative, to);
         for source in state.arbitrary_storage_copies.values_mut() {
             if *source == representative
                 && let Some(to) = to
@@ -6421,6 +7162,8 @@ impl SymbolicWorld {
             &mut state.existing_accounts,
             &mut state.destroyed_accounts,
             &mut state.pending_selfdestructs,
+            &mut state.inductive_balance_accounts,
+            &mut state.inductive_nonce_accounts,
         ] {
             move_account_member(set, representative, to);
         }
@@ -6542,6 +7285,16 @@ impl SymbolicWorld {
             (*slot == address && word.representative_symbolic_address() == address)
                 .then(|| word.clone())
         })
+    }
+
+    /// Returns whether `address` is a symbolic-address placeholder account whose code is not
+    /// known (neither created via `CREATE`/`CREATE2`/`vm.deployCode`, explicitly given code via
+    /// `vm.etch` or delegation, nor destroyed in this run).
+    pub(crate) fn is_unknown_code_placeholder(&self, address: Address) -> bool {
+        self.placeholder_word(address).is_some()
+            && !self.written_code.contains(&address)
+            && !self.created_accounts.contains(&address)
+            && !self.destroyed_accounts.contains(&address)
     }
 
     /// Returns every address word aliased to the account at `address`.
@@ -6758,6 +7511,7 @@ impl SymbolicWorld {
             code_cache,
             written_code,
             nonces,
+            symbolic_nonces,
             existing_accounts,
             destroyed_accounts,
             pending_selfdestructs,
@@ -6771,6 +7525,8 @@ impl SymbolicWorld {
             cached_slots,
             eip2935_history_unknown,
             cooled_slots,
+            havoc_storage_epochs,
+            inductive_storage_accounts,
             // The next call starts without them.
             loaded_slots: _,
             // Only equivalence checks use these.
@@ -6780,6 +7536,9 @@ impl SymbolicWorld {
             // Modes that a run keeps.
             zero_init_symbolic_storage: _,
             symbolic_accounts: _,
+            unbounded: _,
+            inductive_balances: _,
+            inductive_nonces: _,
             // What the run read and learned, which does not change the state.
             state_reads: _,
             hashed_placeholders: _,
@@ -6801,6 +7560,14 @@ impl SymbolicWorld {
             replay_symbolic_storage_keys: _,
             concrete_slot_symbols: _,
             journal_generation: _,
+            observed_extcodesizes: _,
+            inductive_block_symbols: _,
+            inductive_balance_accounts: _,
+            replay_inductive_balances: _,
+            replay_symbolic_inductive_balances: _,
+            inductive_nonce_accounts: _,
+            replay_inductive_nonces: _,
+            replay_symbolic_inductive_nonces: _,
         } = &**state;
         *next_snapshot_id != before.next_snapshot_id
             || snapshots.len() != before.snapshots.len()
@@ -6815,6 +7582,7 @@ impl SymbolicWorld {
             || *written_code != before.written_code
             || written_code.iter().any(|a| code_cache.get(a) != before.code_cache.get(a))
             || *nonces != before.nonces
+            || *symbolic_nonces != before.symbolic_nonces
             || *existing_accounts != before.existing_accounts
             || *destroyed_accounts != before.destroyed_accounts
             || *pending_selfdestructs != before.pending_selfdestructs
@@ -6828,6 +7596,8 @@ impl SymbolicWorld {
             || *cached_slots != before.cached_slots
             || *eip2935_history_unknown != before.eip2935_history_unknown
             || *cooled_slots != before.cooled_slots
+            || *havoc_storage_epochs != before.havoc_storage_epochs
+            || *inductive_storage_accounts != before.inductive_storage_accounts
     }
 
     /// Returns whether `id` is a snapshot the backend held when the run started.
@@ -6873,6 +7643,11 @@ impl SymbolicWorld {
         }
         // Unwritten slots are zero under zero-init and abstract otherwise, but the backend's
         // cached slots, such as the slots `setUp` wrote, are known concrete state.
+        if self.unbounded && self.zero_init_symbolic_storage && executor.active_fork_id.is_some() {
+            return Err(SymbolicError::Unsupported(
+                "zero_init storage layout on forked state in unbounded proof mode",
+            ));
+        }
         let value = if self.zero_init_symbolic_storage {
             SymExpr::zero(cx)
         } else {
@@ -6954,6 +7729,11 @@ impl SymbolicWorld {
         concrete_key: Option<U256>,
         cheatcode: bool,
     ) -> Result<Option<SymExpr>, SymbolicError> {
+        if let Some(value) =
+            self.inductive_storage_read(cx, executor, address, key, concrete_key)?
+        {
+            return Ok(Some(value));
+        }
         let account_overwrite = self.arbitrary_storage_accounts.get(&address).copied();
         let copied_source = account_overwrite
             .is_none()
@@ -7207,6 +7987,66 @@ impl SymbolicWorld {
         value
     }
 
+    /// Reads `key` of `address` from its inductive symbolic pre-state, returning `None` when
+    /// `address` is not an inductive pre-state account or `key` resolves to a fully preserved
+    /// concrete setup slot.
+    fn inductive_storage_read(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        key: &SymExpr,
+        concrete_key: Option<U256>,
+    ) -> Result<Option<SymExpr>, SymbolicError> {
+        if self.created_accounts.contains(&address) {
+            return Ok(None);
+        }
+        let Some(preserved) = self.inductive_storage_accounts.get(&address).cloned() else {
+            return Ok(None);
+        };
+        let slot = concrete_key.or_else(|| key.as_const());
+        let read_key = slot.map_or_else(|| key.clone(), |slot| SymExpr::constant(cx, slot));
+        // The pre-state covers every value that Forge may draw, but not a draw over a write.
+        if self.redraw_condition(cx, executor, address, &read_key)?.as_const() != Some(false) {
+            return Err(SymbolicError::Unsupported(
+                "inductive read of arbitrary storage that a write may have left at zero",
+            ));
+        }
+        if let Some(slot) = slot
+            && let Some(&(mask, concrete_masked)) = preserved.get(&slot)
+        {
+            if mask == U256::MAX {
+                return Ok(None);
+            }
+            let drawn = self.drawn_storage_word(cx, address, address, key, Some(slot));
+            let sym_mask = SymExpr::constant(cx, !mask);
+            let kept = SymExpr::constant(cx, concrete_masked);
+            let sym_part = SymExpr::binop(cx, SymBinOp::And, drawn, sym_mask);
+            let base = SymExpr::binop(cx, SymBinOp::Or, sym_part, kept);
+            return Ok(Some(StorageWrite::select_from(cx, &self.storage, address, read_key, base)));
+        }
+        let drawn = self.drawn_storage_word(cx, address, address, key, slot);
+        let mut base = drawn.clone();
+        if slot.is_none() && !preserved.is_empty() {
+            let mut preserved_slots = preserved.into_iter().collect::<Vec<_>>();
+            preserved_slots.sort_unstable_by_key(|(s, _)| *s);
+            for (p_slot, (mask, concrete_masked)) in preserved_slots {
+                let slot_val = if mask == U256::MAX {
+                    SymExpr::constant(cx, concrete_masked)
+                } else {
+                    let sym_mask = SymExpr::constant(cx, !mask);
+                    let kept = SymExpr::constant(cx, concrete_masked);
+                    let sym_part = SymExpr::binop(cx, SymBinOp::And, drawn.clone(), sym_mask);
+                    SymExpr::binop(cx, SymBinOp::Or, sym_part, kept)
+                };
+                let slot_expr = SymExpr::constant(cx, p_slot);
+                let is_slot = SymBoolExpr::eq(cx, read_key.clone(), slot_expr);
+                base = SymExpr::ite(cx, is_slot, slot_val, base);
+            }
+        }
+        Ok(Some(StorageWrite::select_from(cx, &self.storage, address, read_key, base)))
+    }
+
     /// Returns the value arbitrary storage draws at `key` of `address`, whose cache `owner`
     /// holds, and records the read for the solver and replay.
     fn drawn_storage_word(
@@ -7219,7 +8059,8 @@ impl SymbolicWorld {
     ) -> SymExpr {
         let symbol = symbolic_storage_symbol(cx, owner, key);
         let drawn = SymExpr::get_var(cx, symbol);
-        let has_arbitrary_storage = self.arbitrary_storage_accounts.contains_key(&address);
+        let has_arbitrary_storage = self.arbitrary_storage_accounts.contains_key(&address)
+            || self.inductive_storage_accounts.contains_key(&address);
         let copied = owner != address;
         if let Some(slot) = slot {
             // Other reads of this key term, such as one made before the path fixed it, drew
@@ -7390,6 +8231,11 @@ impl SymbolicWorld {
         // Like other storage, slots the backend has not loaded read zero under zero-init and an
         // abstract value otherwise. Without a fork, the backend holds all storage, so arbitrary
         // storage and its copies hold zero there, where Forge draws.
+        if self.unbounded && self.zero_init_symbolic_storage && executor.active_fork_id.is_some() {
+            return Err(SymbolicError::Unsupported(
+                "zero_init storage layout on forked state in unbounded proof mode",
+            ));
+        }
         let arbitrary = self.arbitrary_storage_accounts.contains_key(&address)
             || self.arbitrary_storage_copies.contains_key(&address);
         let value = if self.zero_init_symbolic_storage
@@ -7826,6 +8672,30 @@ impl SymbolicWorld {
         state.state_reads.extend(&other.state_reads);
         state.hashed_placeholders.extend(other.hashed_placeholders.iter().cloned());
         state.code_write_history.extend(&other.code_write_history);
+        state.inductive_balance_accounts.extend(&other.inductive_balance_accounts);
+        for (&symbol, &address) in &other.replay_inductive_balances {
+            state.replay_inductive_balances.entry(symbol).or_insert(address);
+        }
+        for (&symbol, exprs) in &other.replay_symbolic_inductive_balances {
+            let entry = state.replay_symbolic_inductive_balances.entry(symbol).or_default();
+            for expr in exprs {
+                if !entry.contains(expr) {
+                    entry.push(expr.clone());
+                }
+            }
+        }
+        state.inductive_nonce_accounts.extend(&other.inductive_nonce_accounts);
+        for (&symbol, &address) in &other.replay_inductive_nonces {
+            state.replay_inductive_nonces.entry(symbol).or_insert(address);
+        }
+        for (&symbol, exprs) in &other.replay_symbolic_inductive_nonces {
+            let entry = state.replay_symbolic_inductive_nonces.entry(symbol).or_default();
+            for expr in exprs {
+                if !entry.contains(expr) {
+                    entry.push(expr.clone());
+                }
+            }
+        }
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);
         }
@@ -7901,7 +8771,8 @@ impl SymbolicWorld {
         address: Address,
     ) -> Result<SymExpr, SymbolicError> {
         let written = self.balances[&representative].clone();
-        if self.dealt_accounts.contains(&representative) {
+        // An inductive pre-state balance already includes what the account held.
+        if self.dealt_accounts.contains(&representative) || self.inductive_balances {
             return Ok(written);
         }
         let held = executor.backend.basic(address)?.map_or(U256::ZERO, |account| account.balance);
@@ -7933,9 +8804,86 @@ impl SymbolicWorld {
         if let Some(balance) = self.balances.get(&address) {
             return Ok(balance.clone());
         }
+        if self.inductive_balances
+            && !self.created_accounts.contains(&address)
+            && !is_inductive_system_account(address, executor)
+        {
+            return Ok(self.inductive_balance(cx, address));
+        }
         let balance =
             executor.backend.basic(address)?.map_or(U256::ZERO, |account| account.balance);
         Ok(SymExpr::constant(cx, balance))
+    }
+
+    /// Returns the inductive pre-state balance of the account at `address`, which may stand for an
+    /// address word.
+    fn inductive_balance(&mut self, cx: &mut SymCx, address: Address) -> SymExpr {
+        let symbol = cx.intern(&format!("inductive_balance_{address:?}"));
+        let word = self.symbolic_word_for_address(address).or_else(|| {
+            self.replay_symbolic_inductive_balances
+                .get(&symbol)
+                .and_then(|words| words.first().cloned())
+        });
+        if let Some(word) = word {
+            return self.inductive_symbolic_balance(cx, address, word);
+        }
+        if !self.replay_inductive_balances.contains_key(&symbol) {
+            let word = SymExpr::constant(cx, address_word(address));
+            self.link_inductive_balance(cx, symbol, &word);
+            let state = Arc::make_mut(&mut self.state);
+            state.inductive_balance_accounts.insert(address);
+            state.replay_inductive_balances.insert(symbol, address);
+        }
+        SymExpr::get_var(cx, symbol)
+    }
+
+    /// Returns the inductive pre-state balance of the account at `word`, which `representative`
+    /// stands for.
+    fn inductive_symbolic_balance(
+        &mut self,
+        cx: &mut SymCx,
+        representative: Address,
+        word: SymExpr,
+    ) -> SymExpr {
+        let symbol = cx.intern(&format!("inductive_balance_{representative:?}"));
+        if !self.replay_symbolic_inductive_balances.contains_key(&symbol) {
+            self.link_inductive_balance(cx, symbol, &word);
+        }
+        let state = Arc::make_mut(&mut self.state);
+        let words = state.replay_symbolic_inductive_balances.entry(symbol).or_default();
+        if !words.contains(&word) {
+            words.push(word);
+        }
+        SymExpr::get_var(cx, symbol)
+    }
+
+    /// Gives the new inductive pre-state balance `symbol` of the account at `word` the value of
+    /// each earlier one whose address word names the same account.
+    fn link_inductive_balance(&mut self, cx: &mut SymCx, symbol: Symbol, word: &SymExpr) {
+        let mut earlier = self
+            .replay_inductive_balances
+            .iter()
+            .map(|(&symbol, &address)| (symbol, SymExpr::constant(cx, address_word(address))))
+            .collect::<Vec<_>>();
+        earlier.extend(
+            self.replay_symbolic_inductive_balances
+                .iter()
+                .filter_map(|(&symbol, words)| Some((symbol, words.first()?.clone()))),
+        );
+        earlier.sort_unstable_by_key(|(symbol, _)| symbol.id());
+        let balance = SymExpr::get_var(cx, symbol);
+        let word = word.clone().address_operand(cx);
+        for (other, other_word) in earlier {
+            let other_word = other_word.address_operand(cx);
+            let same = SymBoolExpr::eq(cx, word.clone(), other_word);
+            if same.as_const() == Some(false) {
+                continue;
+            }
+            let other = SymExpr::get_var(cx, other);
+            let equal = SymBoolExpr::eq(cx, balance.clone(), other);
+            let distinct = same.not(cx);
+            self.account_constraints.push(SymBoolExpr::or(cx, vec![distinct, equal]));
+        }
     }
 
     pub(crate) fn balance_word(
@@ -7971,6 +8919,9 @@ impl SymbolicWorld {
         }
         // The address of a representative account is made up, so no other word names it.
         let representative = word.representative_symbolic_address();
+        if self.inductive_balances && self.resolve_address(&word).is_none() {
+            self.inductive_symbolic_balance(cx, representative, word.clone());
+        }
         self.select_symbolic_account(
             cx,
             executor,
@@ -8179,13 +9130,139 @@ impl SymbolicWorld {
         address: Address,
     ) -> Result<u64, SymbolicError> {
         self.record_state_read(address);
+        if let Some(word) = self.symbolic_nonces.get(&address) {
+            return word.as_const().and_then(|v| u64::try_from(v).ok()).ok_or(
+                SymbolicError::Unsupported(
+                    "concrete nonce required under symbolic inductive pre-state",
+                ),
+            );
+        }
         if let Some(nonce) = self.nonces.get(&address) {
             return Ok(*nonce);
         }
         if self.destroyed_accounts.contains(&address) {
             return Ok(0);
         }
+        if self.inductive_nonces
+            && !self.created_accounts.contains(&address)
+            && !is_inductive_system_account(address, executor)
+        {
+            return Err(SymbolicError::Unsupported(
+                "concrete nonce required under symbolic inductive pre-state",
+            ));
+        }
         executor.backend.basic(address).map(|account| account.map_or(0, |account| account.nonce))
+    }
+
+    pub(crate) fn nonce_word_for_address(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> Result<SymExpr, SymbolicError> {
+        self.record_state_read(address);
+        if self.destroyed_accounts.contains(&address) {
+            return Ok(SymExpr::zero(cx));
+        }
+        if let Some(word) = self.symbolic_nonces.get(&address) {
+            return Ok(word.clone());
+        }
+        if let Some(&nonce) = self.nonces.get(&address) {
+            return Ok(SymExpr::constant(cx, U256::from(nonce)));
+        }
+        if self.inductive_nonces
+            && !self.created_accounts.contains(&address)
+            && !is_inductive_system_account(address, executor)
+        {
+            return Ok(self.inductive_nonce(cx, address));
+        }
+        let nonce = executor.backend.basic(address)?.map_or(0, |account| account.nonce);
+        Ok(SymExpr::constant(cx, U256::from(nonce)))
+    }
+
+    /// Returns the inductive pre-state nonce of the account at `address`, which may stand for an
+    /// address word.
+    fn inductive_nonce(&mut self, cx: &mut SymCx, address: Address) -> SymExpr {
+        let symbol = cx.intern(&format!("inductive_nonce_{address:?}"));
+        let word = self.symbolic_word_for_address(address).or_else(|| {
+            self.replay_symbolic_inductive_nonces
+                .get(&symbol)
+                .and_then(|words| words.first().cloned())
+        });
+        if let Some(word) = word {
+            return self.inductive_symbolic_nonce(cx, address, word);
+        }
+        if !self.replay_inductive_nonces.contains_key(&symbol) {
+            let expr = SymExpr::get_var(cx, symbol);
+            self.account_constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ule,
+                &expr,
+                U256::from(u64::MAX),
+            ));
+            let word = SymExpr::constant(cx, address_word(address));
+            self.link_inductive_nonce(cx, symbol, &word);
+            let state = Arc::make_mut(&mut self.state);
+            state.inductive_nonce_accounts.insert(address);
+            state.replay_inductive_nonces.insert(symbol, address);
+        }
+        SymExpr::get_var(cx, symbol)
+    }
+
+    /// Returns the inductive pre-state nonce of the account at `word`, which `representative`
+    /// stands for.
+    fn inductive_symbolic_nonce(
+        &mut self,
+        cx: &mut SymCx,
+        representative: Address,
+        word: SymExpr,
+    ) -> SymExpr {
+        let symbol = cx.intern(&format!("inductive_nonce_{representative:?}"));
+        if !self.replay_symbolic_inductive_nonces.contains_key(&symbol) {
+            let expr = SymExpr::get_var(cx, symbol);
+            self.account_constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ule,
+                &expr,
+                U256::from(u64::MAX),
+            ));
+            self.link_inductive_nonce(cx, symbol, &word);
+        }
+        let state = Arc::make_mut(&mut self.state);
+        let words = state.replay_symbolic_inductive_nonces.entry(symbol).or_default();
+        if !words.contains(&word) {
+            words.push(word);
+        }
+        SymExpr::get_var(cx, symbol)
+    }
+
+    /// Gives the new inductive pre-state nonce `symbol` of the account at `word` the value of
+    /// each earlier one whose address word names the same account.
+    fn link_inductive_nonce(&mut self, cx: &mut SymCx, symbol: Symbol, word: &SymExpr) {
+        let mut earlier = self
+            .replay_inductive_nonces
+            .iter()
+            .map(|(&symbol, &address)| (symbol, SymExpr::constant(cx, address_word(address))))
+            .collect::<Vec<_>>();
+        earlier.extend(
+            self.replay_symbolic_inductive_nonces
+                .iter()
+                .filter_map(|(&symbol, words)| Some((symbol, words.first()?.clone()))),
+        );
+        earlier.sort_unstable_by_key(|(symbol, _)| symbol.id());
+        let nonce = SymExpr::get_var(cx, symbol);
+        let word = word.clone().address_operand(cx);
+        for (other, other_word) in earlier {
+            let other_word = other_word.address_operand(cx);
+            let same = SymBoolExpr::eq(cx, word.clone(), other_word);
+            if same.as_const() == Some(false) {
+                continue;
+            }
+            let other = SymExpr::get_var(cx, other);
+            let equal = SymBoolExpr::eq(cx, nonce.clone(), other);
+            let distinct = same.not(cx);
+            self.account_constraints.push(SymBoolExpr::or(cx, vec![distinct, equal]));
+        }
     }
 
     pub(crate) fn nonce_word(
@@ -8194,20 +9271,27 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
+        let address_expr = self.canonical_alias_word(&address_expr).address_operand(cx);
+        if self.inductive_nonces && self.resolve_address(&address_expr).is_none() {
+            let representative = address_expr.representative_symbolic_address();
+            self.inductive_symbolic_nonce(cx, representative, address_expr.clone());
+        }
         self.select_symbolic_account(
             cx,
             executor,
             address_expr,
-            |world, address| world.nonces.contains_key(&address),
-            |world, cx, address| {
-                let nonce = world.nonce(executor, address)?;
-                Ok(SymExpr::constant(cx, U256::from(nonce)))
+            |world, address| {
+                world.nonces.contains_key(&address)
+                    || world.symbolic_nonces.contains_key(&address)
+                    || world.inductive_nonce_accounts.contains(&address)
             },
+            |world, cx, address| world.nonce_word_for_address(cx, executor, address),
         )
     }
 
     pub(crate) fn set_nonce(&mut self, address: Address, nonce: u64) {
         let state = Arc::make_mut(&mut self.state);
+        state.symbolic_nonces.remove(&address);
         state.nonces.insert(address, nonce);
         if nonce != 0 {
             state.existing_accounts.insert(address);
@@ -8215,11 +9299,34 @@ impl SymbolicWorld {
         }
     }
 
+    pub(crate) fn set_symbolic_nonce(&mut self, address: Address, value: SymExpr) {
+        if let Some(nonce) = value.as_const().and_then(|v| u64::try_from(v).ok()) {
+            self.set_nonce(address, nonce);
+            return;
+        }
+        let state = Arc::make_mut(&mut self.state);
+        state.nonces.remove(&address);
+        state.symbolic_nonces.insert(address, value);
+        state.existing_accounts.insert(address);
+        state.destroyed_accounts.remove(&address);
+    }
+
     pub(crate) fn increment_nonce(
         &mut self,
+        cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<(), SymbolicError> {
+        if self.inductive_nonces || self.symbolic_nonces.contains_key(&address) {
+            let current = self.nonce_word_for_address(cx, executor, address)?;
+            let max = SymExpr::constant(cx, U256::from(u64::MAX));
+            let at_max = SymBoolExpr::eq(cx, current.clone(), max.clone());
+            let one = SymExpr::one(cx);
+            let next = SymExpr::binop(cx, SymBinOp::Add, current, one);
+            let saturated = SymExpr::ite(cx, at_max, max, next);
+            self.set_symbolic_nonce(address, saturated);
+            return Ok(());
+        }
         let nonce = self.nonce(executor, address)?;
         self.set_nonce(address, nonce.saturating_add(1));
         Ok(())
@@ -8829,7 +9936,11 @@ impl SymbolicWorld {
                 cx,
                 executor,
                 address_expr,
-                |world, address| world.written_code.contains(&address) || world.has_nonce(address),
+                |world, address| {
+                    world.written_code.contains(&address)
+                        || world.has_nonce(address)
+                        || world.has_symbolic_nonce(address)
+                },
                 |world, cx, address| known_for(world, cx, executor, address),
             );
         }
@@ -8903,7 +10014,19 @@ impl SymbolicWorld {
         let code = self.extcode(cx, executor, address)?;
         let bytes = code.read_byte_exprs(cx, 0, code.len());
         let hash = keccak_word(cx, bytes);
-        if !code.is_empty() || self.nonce(executor, address)? != 0 {
+        if !code.is_empty() {
+            return Ok(hash);
+        }
+        if self.inductive_nonces || self.symbolic_nonces.contains_key(&address) {
+            let nonce = self.nonce_word_for_address(cx, executor, address)?;
+            let balance = self.balance_word(cx, executor, word)?;
+            let zero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
+            let zero_balance = SymBoolExpr::eq_word_const(cx, &balance, U256::ZERO);
+            let empty = SymBoolExpr::and(cx, vec![zero_nonce, zero_balance]);
+            let zero = SymExpr::zero(cx);
+            return Ok(SymExpr::ite(cx, empty, zero, hash));
+        }
+        if self.nonce(executor, address)? != 0 {
             return Ok(hash);
         }
         // EIP-161: without code or a nonce, the account exists only while it has a balance.
@@ -8957,9 +10080,16 @@ impl SymbolicWorld {
     ) -> Result<SymExpr, SymbolicError> {
         let queried = address_expr.clone().address_operand(cx);
         let canonical = self.canonical_alias_word(&queried).address_operand(cx);
-        let own_account = self
-            .resolve_address(&canonical)
-            .unwrap_or_else(|| canonical.representative_symbolic_address());
+        let own_account = match self.resolve_address(&canonical) {
+            Some(account) => account,
+            None => {
+                let representative = canonical.representative_symbolic_address();
+                if self.inductive_nonces {
+                    self.inductive_symbolic_nonce(cx, representative, canonical.clone());
+                }
+                representative
+            }
+        };
         let mut current_balance: Option<SymExpr> = None;
         self.select_symbolic_code_account(
             cx,
@@ -9081,6 +10211,11 @@ impl SymbolicWorld {
         if let Some(address) = self.resolve_address(&address_expr) {
             return value_for(self, cx, address);
         }
+        if self.unbounded && executor.active_fork_id.is_some() {
+            return Err(SymbolicError::Unsupported(
+                "symbolic account query on forked state in unbounded proof mode",
+            ));
+        }
 
         let representative = address_expr.representative_symbolic_address();
         let mut result =
@@ -9143,6 +10278,17 @@ impl SymbolicWorld {
         addresses
     }
 
+    /// Returns the concrete accounts whose code is known for a symbolic code query
+    /// (`EXTCODESIZE`, `EXTCODEHASH`, `EXTCODECOPY`), including active precompiles.
+    pub(crate) fn code_query_candidates(&self, executor: &ExecutorView<'_>) -> Vec<Address> {
+        let mut addresses = self
+            .candidate_addresses(executor, |world, address| world.written_code.contains(&address));
+        addresses.extend(&executor.precompile_addresses);
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
+    }
+
     /// Returns the accounts the run touched: those whose code, balance, nonce, or storage it read
     /// or wrote, and those it created.
     pub(crate) fn reached_accounts(&self) -> HashSet<Address> {
@@ -9152,6 +10298,7 @@ impl SymbolicWorld {
         accounts.extend(state.written_code.iter().copied());
         accounts.extend(state.balances.keys().copied());
         accounts.extend(state.nonces.keys().copied());
+        accounts.extend(state.symbolic_nonces.keys().copied());
         accounts.extend(state.state_reads.iter().copied());
         accounts.extend(state.storage.iter().map(|write| write.address));
         accounts
@@ -9245,6 +10392,29 @@ impl SymbolicWorld {
     }
 }
 
+/// Names the value at `key` of `address` after inductive loop havoc `epoch`, using a synthetic
+/// per-epoch account identity so `StorageConsistencyPlan` enforces functional consistency within
+/// the havoc'd overlay without equating it to pre-loop reads.
+fn havoc_storage_read_symbol(
+    cx: &mut SymCx,
+    address: Address,
+    epoch: u64,
+    key: &SymExpr,
+) -> SymExpr {
+    let mut hasher = Keccak256::new();
+    hasher.update(b"foundry:loop_havoc_storage:");
+    hasher.update(address.as_slice());
+    hasher.update(epoch.to_be_bytes());
+    let havoc_address = Address::from_word(hasher.finalize());
+    let symbol = stable_symbol(
+        cx,
+        "loop_havoc_storage",
+        format!("{address:?}:{epoch}:{:?}", ExpressionDigests::identity([key])).as_bytes(),
+    );
+    cx.record_storage_read(symbol, havoc_address, key.clone());
+    SymExpr::get_var(cx, symbol)
+}
+
 /// Names the arbitrary value at `key` of `address`. Forge draws one value per slot, so the
 /// solver relates reads of these symbols whose keys name the same slot.
 fn symbolic_storage_symbol(cx: &mut SymCx, address: Address, key: &SymExpr) -> Symbol {
@@ -9302,6 +10472,18 @@ fn move_account_member(set: &mut HashSet<Address>, from: Address, to: Option<Add
     {
         set.insert(to);
     }
+}
+
+/// Returns whether `address` is a Forge/EVM system account whose storage and ETH balance must
+/// stay concrete during an inductive pre-state.
+pub(crate) fn is_inductive_system_account(address: Address, executor: &ExecutorView<'_>) -> bool {
+    address == CHEATCODE_ADDRESS
+        || address == HARDHAT_CONSOLE_ADDRESS
+        || address == DEFAULT_CREATE2_DEPLOYER
+        || address == SYMBOLIC_VM_COMPAT_ADDRESS
+        || address == HISTORY_STORAGE_ADDRESS
+        || executor.is_listed_precompile(address)
+        || executor.network_precompiles.contains(&address)
 }
 
 /// Returns whether the forked chain has an account at `address`. A failure to read it shows again
@@ -9537,6 +10719,16 @@ pub(crate) enum PersistentWrite {
         /// Whether a replay sets `nonce` instead of adding the change.
         absolute: bool,
     },
+    /// Changes an account's symbolic nonce from `previous` to `nonce`.
+    SymbolicNonce {
+        address: Address,
+        nonce: SymExpr,
+        previous: SymExpr,
+        /// Whether the running transaction had created the account.
+        created: bool,
+        /// Whether a replay sets `nonce` instead of adding the change.
+        absolute: bool,
+    },
     /// Marks a snapshot restore.
     Restore {
         /// Representative accounts of the address words that the snapshot does not know.
@@ -9557,7 +10749,9 @@ impl PersistentWrite {
     /// Returns the account whose balance or nonce this changes.
     const fn address(&self) -> Option<Address> {
         match self {
-            Self::Balance { address, .. } | Self::Nonce { address, .. } => Some(*address),
+            Self::Balance { address, .. }
+            | Self::Nonce { address, .. }
+            | Self::SymbolicNonce { address, .. } => Some(*address),
             Self::Restore { .. } | Self::Dropped => None,
         }
     }

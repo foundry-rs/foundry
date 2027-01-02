@@ -88,6 +88,10 @@ impl<'a> ExpressionDigests<'a> {
                             hasher.update(algorithm.as_bytes());
                             hasher.update(name.id().get().to_be_bytes());
                         }
+                        SymExprKind::ArraySelect { array, is_byte, .. } => {
+                            hasher.update([13, u8::from(*is_byte)]);
+                            hasher.update(array.id().get().to_be_bytes());
+                        }
                         SymExprKind::Not(_) => hasher.update([5]),
                         SymExprKind::BinOp(op, _, _) => hasher.update([6, *op as u8]),
                         SymExprKind::TernOp(op, _, _, _) => hasher.update([7, *op as u8]),
@@ -138,6 +142,7 @@ impl<'a> DigestNode<'a> {
                 | SymExprKind::GasLeft(_)
                 | SymExprKind::Keccak { .. }
                 | SymExprKind::Hash { .. } => vec![],
+                SymExprKind::ArraySelect { index, .. } => vec![Self::Word(index)],
                 SymExprKind::Not(value) => vec![Self::Word(value)],
                 SymExprKind::BinOp(_, left, right) => vec![Self::Word(left), Self::Word(right)],
                 SymExprKind::TernOp(_, first, second, third) => {
@@ -238,6 +243,11 @@ impl<'e> ModelEvaluator<'e> {
                 keccak256(input).into()
             }
             SymExprKind::Not(value) => !self.eval_word(model, value)?,
+            SymExprKind::ArraySelect { array, index, is_byte } => {
+                let index = self.eval_word(model, index)?;
+                let raw = model.array_value(*array, index).unwrap_or(U256::ZERO);
+                if *is_byte { raw & U256::from(0xff) } else { raw }
+            }
             SymExprKind::BinOp(op, left, right) => {
                 op.eval(self.eval_word(model, left)?, self.eval_word(model, right)?)
             }
@@ -299,7 +309,7 @@ impl<'e> ModelEvaluator<'e> {
         })
     }
 
-    /// Evaluates `expr` when `model` assigns every variable that its evaluation can read.
+    /// Evaluates `expr` when `model` assigns every variable and array that its evaluation can read.
     pub(crate) fn eval_word_if_complete<M: SymbolicModelLookup + ?Sized>(
         &mut self,
         model: &M,
@@ -308,7 +318,14 @@ impl<'e> ModelEvaluator<'e> {
         if let Some(value) = expr.as_const() {
             return Ok(Some(value));
         }
-        if expr.eval_vars().iter().all(|&var| model.contains_name(var)) {
+        let arrays_complete = if expr.contains_array_select() {
+            let mut arrays = HashMap::default();
+            expr.collect_arrays(&mut arrays);
+            arrays.keys().copied().all(|array| model.contains_array(array))
+        } else {
+            true
+        };
+        if arrays_complete && expr.eval_vars().iter().all(|&var| model.contains_name(var)) {
             self.eval_word(model, expr).map(Some)
         } else {
             Ok(None)
