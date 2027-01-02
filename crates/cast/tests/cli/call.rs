@@ -618,6 +618,48 @@ async fn cast_call_delegate_fetches_code_from_node(cmd: _) {
         .stderr_eq(str![""]);
 }
 
+// A local trace must read the destination code at the configured fork block when no CLI block
+// was given. This contract does not exist until the following block.
+#[casttest]
+async fn cast_call_delegate_trace_uses_config_fork_block(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+
+    let provider = handle.http_provider();
+    let fork_block = provider.get_block_number().await.unwrap().to_string();
+    let sender = handle.dev_wallets().next().unwrap().address();
+    // initcode deploys runtime: PUSH1 1 PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN
+    let receipt = provider
+        .send_transaction(
+            TransactionRequest::default()
+                .from(sender)
+                .with_deploy_code(bytes!("0x600a600c600039600a6000f3600160005260206000f3"))
+                .into(),
+        )
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+    let to = receipt.contract_address().unwrap().to_string();
+    let from = "0x00000000000000000000000000000000000000d0";
+    let rpc = handle.http_endpoint();
+    let args =
+        ["call", &to, "--data", "0x", "--trace", "--delegate", "--from", from, "--rpc-url", &rpc];
+    let error = format!("Error: `--delegate` destination {to} has no code to delegate to\n");
+
+    // An explicit historical block provides the control for the configured block.
+    cmd.cast_fuse()
+        .args(args)
+        .args(["--block", &fork_block])
+        .assert_failure()
+        .stderr_eq(error.clone());
+
+    cmd.cast_fuse().env("FOUNDRY_FORK_BLOCK_NUMBER", &fork_block);
+    cmd.args(args).assert_failure().stderr_eq(error);
+}
+
 // Documents the identity semantics: the delegated code observes the sender itself as
 // `msg.sender`, not the delegating contract's caller as an on-chain `delegatecall` would.
 #[casttest]
