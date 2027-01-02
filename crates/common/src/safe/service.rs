@@ -314,6 +314,10 @@ impl SafeTransaction {
 }
 
 impl SafeServiceOpts {
+    pub const fn new(service_url: Option<Url>, api_key: Option<String>) -> Self {
+        Self { service_url, api_key }
+    }
+
     pub fn endpoint(&self, chain_id: u64, path: &str) -> Result<Url> {
         let mut url = match &self.service_url {
             Some(url) => url.clone(),
@@ -434,8 +438,9 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-fn default_service_url(chain_id: u64) -> Result<Url> {
-    let short_name = match chain_id {
+/// Returns the EIP-3770 short name used by the Safe Transaction Service and Safe UI.
+pub const fn chain_short_name(chain_id: u64) -> Option<&'static str> {
+    Some(match chain_id {
         1 => "eth",
         10 => "oeth",
         56 => "bnb",
@@ -465,10 +470,23 @@ fn default_service_url(chain_id: u64) -> Result<Url> {
         534352 => "scr",
         11155111 => "sep",
         1313161554 => "aurora",
-        _ => eyre::bail!(
-            "no known Safe Transaction Service for chain ID {chain_id}; pass --service-url"
-        ),
-    };
+        _ => return None,
+    })
+}
+
+/// Returns the Safe web UI link for a proposed transaction when the chain has a known short name.
+pub fn safe_app_url(chain_id: u64, safe: Address, safe_tx_hash: B256) -> Option<String> {
+    let short_name = chain_short_name(chain_id)?;
+    let checksum = safe.to_checksum(None);
+    Some(format!(
+        "https://app.safe.global/transactions/tx?safe={short_name}:{checksum}&id=multisig_{checksum}_{safe_tx_hash}"
+    ))
+}
+
+fn default_service_url(chain_id: u64) -> Result<Url> {
+    let short_name = chain_short_name(chain_id).ok_or_else(|| {
+        eyre::eyre!("no known Safe Transaction Service for chain ID {chain_id}; pass --service-url")
+    })?;
     format!("https://api.safe.global/tx-service/{short_name}")
         .parse()
         .wrap_err("invalid built-in Safe Transaction Service URL")
@@ -536,6 +554,19 @@ mod tests {
                 "https://api.safe.global/tx-service/tempo-moderato/api/v2/delegates/"
             );
         }
+    }
+
+    #[test]
+    fn builds_safe_app_urls_for_known_chains() {
+        let safe = Address::repeat_byte(0x11);
+        let hash = B256::repeat_byte(0xab);
+        assert_eq!(
+            safe_app_url(1, safe, hash).as_deref(),
+            Some(
+                "https://app.safe.global/transactions/tx?safe=eth:0x1111111111111111111111111111111111111111&id=multisig_0x1111111111111111111111111111111111111111_0xabababababababababababababababababababababababababababababababab"
+            )
+        );
+        assert_eq!(safe_app_url(31337, safe, hash), None);
     }
 
     #[test]

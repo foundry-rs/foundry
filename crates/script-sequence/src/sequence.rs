@@ -66,6 +66,23 @@ pub struct ScriptSequence<N: Network> {
     /// sends them once the approvals reach the account's threshold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting_owners: Vec<AwaitingOwners>,
+    /// Safe Transaction Service proposal submitted by `forge script --safe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_proposal: Option<SafeProposal>,
+}
+
+/// Metadata for a Safe transaction proposed via `forge script --safe`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeProposal {
+    pub safe: Address,
+    pub proposer: Address,
+    pub safe_tx_hash: B256,
+    pub nonce: String,
+    pub to: Address,
+    pub operation: u8,
+    pub value: String,
+    pub data: Bytes,
 }
 
 /// A Tempo configurable account transaction whose nonce, fees and gas limit are fixed, waiting for
@@ -105,6 +122,7 @@ impl<N: Network> Default for ScriptSequence<N> {
             recovery_generation: Default::default(),
             reverted: Default::default(),
             awaiting_owners: Default::default(),
+            safe_proposal: Default::default(),
         }
     }
 }

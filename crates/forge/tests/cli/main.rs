@@ -33,6 +33,7 @@ mod multi_script;
 mod precompiles;
 mod properties;
 mod script;
+mod script_safe;
 mod selectors;
 mod soldeer;
 mod storage_layout;
