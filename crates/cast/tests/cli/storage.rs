@@ -1367,6 +1367,25 @@ Warning: Storage layout inferred from bytecode; variable names are unavailable.
 
 "#]])
         .stdout_eq(VAULT_TABLE);
+
+    // With `--proxy`, the implementation slot is still read from the clone's storage.
+    cast_cmd(&mut cmd)
+        .args([
+            "storage",
+            &clone.to_string(),
+            "--proxy",
+            &proxy.to_string(),
+            "--infer-layout",
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Following an EIP-1967 proxy at 0x1111111111111111111111111111111111111111 to its implementation 0x2222222222222222222222222222222222222222
+Warning: Storage layout inferred from bytecode; variable names are unavailable.
+
+"#]])
+        .stdout_eq(VAULT_TABLE);
 }
 
 #[casttest]

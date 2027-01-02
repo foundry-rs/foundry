@@ -219,7 +219,7 @@ impl StorageArgs {
         }
 
         let layout_code =
-            resolve_layout_source(&provider, source_address, source_code, block).await?;
+            resolve_layout_source(&provider, address, source_address, source_code, block).await?;
         sh_warn!("Storage layout inferred from bytecode; variable names are unavailable.")?;
         fetch_and_print_inferred_storage(provider, address, block, &layout_code).await
     }
@@ -950,18 +950,17 @@ async fn resolve_proxy_target<P: Provider<AnyNetwork>>(
     }
 }
 
-/// Follows proxies starting at `address` and returns the code to infer the layout from.
+/// Follows proxies starting at `code_address` and returns the code to infer the layout from.
 async fn resolve_layout_source<P: Provider<AnyNetwork>>(
     provider: &P,
-    address: Address,
+    storage_address: Address,
+    mut code_address: Address,
     mut code: Bytes,
     block: Option<BlockId>,
 ) -> Result<Bytes> {
     // Delegatecalls keep the storage of the account whose code started the chain, so
-    // every hop reads implementation and beacon slots from the original address while
+    // every hop reads implementation and beacon slots from `storage_address` while
     // the code is fetched from each target in turn.
-    let storage_address = address;
-    let mut code_address = address;
     for hop in 0..=MAX_PROXY_HOPS {
         let Some((kind, source)) = detect_proxy(&code) else {
             return Ok(code);
@@ -1600,9 +1599,10 @@ contract Pinned {
         let code = ambiguous_proxy_code(
             "732222222222222222222222222222222222222222365f5f375f5f365f845af400",
         );
-        let err = resolve_layout_source(&provider, Address::ZERO, Bytes::from(code), None)
-            .await
-            .unwrap_err();
+        let err =
+            resolve_layout_source(&provider, Address::ZERO, Address::ZERO, Bytes::from(code), None)
+                .await
+                .unwrap_err();
         assert!(err.to_string().contains("no single implementation to follow"), "{err}");
         assert!(asserter.requests().is_empty());
     }
@@ -1631,7 +1631,9 @@ contract Pinned {
         let provider =
             ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter.clone());
         let resolved =
-            resolve_layout_source(&provider, clone, Bytes::from(clone_code), None).await.unwrap();
+            resolve_layout_source(&provider, clone, clone, Bytes::from(clone_code), None)
+                .await
+                .unwrap();
         assert_eq!(resolved, Bytes::from(implementation_code));
 
         let requests = asserter.take_requests();
@@ -1659,7 +1661,7 @@ contract Pinned {
 
         let provider =
             ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter.clone());
-        let err = resolve_layout_source(&provider, proxy, Bytes::from(proxy_code), None)
+        let err = resolve_layout_source(&provider, proxy, proxy, Bytes::from(proxy_code), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("has no deployed code"), "{err}");
