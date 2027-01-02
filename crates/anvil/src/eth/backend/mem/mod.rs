@@ -1801,7 +1801,7 @@ impl<N: Network> Backend<N> {
             _ => return None,
         };
         let chain_id = self.protocol_chain_id_at(evm_env);
-        let deposit_contract_address = match self.ethereum_deposit_contract_address() {
+        let deposit_contract_address = match self.ethereum_deposit_contract_address(chain_id) {
             // Tempo's chainspecs name the mainnet deposit contract on Moderato and zero elsewhere.
             MAINNET_DEPOSIT_CONTRACT_ADDRESS if tempo && chain_id != MODERATO_CHAIN_ID => {
                 Address::ZERO
@@ -1834,7 +1834,7 @@ impl<N: Network> Backend<N> {
     }
 
     /// Returns the configured deposit contract, then the canonical address for known chains.
-    fn ethereum_deposit_contract_address(&self) -> Address {
+    fn ethereum_deposit_contract_address(&self, chain_id: u64) -> Address {
         if let Some(address) = self
             .genesis
             .genesis_init
@@ -1844,7 +1844,7 @@ impl<N: Network> Backend<N> {
             return address;
         }
 
-        match NamedChain::try_from(self.evm_env.read().cfg_env.chain_id) {
+        match NamedChain::try_from(chain_id) {
             Ok(NamedChain::Sepolia) => SEPOLIA_DEPOSIT_CONTRACT_ADDRESS,
             Ok(NamedChain::Holesky) => HOLESKY_DEPOSIT_CONTRACT_ADDRESS,
             // Hoodi shares the mainnet address; other chains use Alloy's mainnet fallback.
@@ -2867,16 +2867,19 @@ impl<N: Network> Backend<N> {
             parent_beacon_block_root,
             execution_kind,
         );
-        if self.is_fork()
+        let ahead = if self.is_fork()
             && let Some(transitions) = &transitions
         {
-            let (accounts, slots) = system_call_prefetch_keys(
+            let (accounts, slots, ahead) = system_call_prefetch_keys(
                 transitions,
                 evm_env.block_env.number.saturating_to(),
                 evm_env.block_env.timestamp.saturating_to(),
             );
             db.prefetch(&accounts, &slots);
-        }
+            ahead
+        } else {
+            Vec::new()
+        };
         let opts = self.evm_options_at(evm_env, hardfork);
         if self.is_fork() {
             prefetch_transactions(
@@ -2938,6 +2941,8 @@ impl<N: Network> Backend<N> {
             );
             let output = executor.inspector.take_deferred_output();
             let (result, state, bal) = executor.finish()?;
+            // After the block's reads, so that these requests never compete with them.
+            db.prefetch_ahead(&ahead);
             Ok(ExecutedBlock { pool, result, state, bal, output })
         })
     }

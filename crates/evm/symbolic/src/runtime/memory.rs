@@ -343,8 +343,18 @@ impl SymMemory {
             // No byte wraps, and all select from the same region, so read that once.
             let end = self.materialized_size.min(maximum_offset.saturating_add(1));
             let region_size = (end + size).saturating_sub(minimum_offset);
-            let region = self.read_byte_exprs(cx, minimum_offset, region_size);
+            let region = self.read_bytes(cx, minimum_offset, region_size);
             let offsets = offset.possible_values(minimum_offset..end);
+            // An element of an array is selected as a whole word, as the integer encoding gives up
+            // on a word of 32 selected bytes if these are symbolic.
+            let mut starts = offsets.clone();
+            if size == 32 && starts.next().zip(starts.next()).is_none_or(|(a, b)| b - a >= 32) {
+                let word = offset.select_value(cx, offsets, |cx, offset| {
+                    region.word_at(cx, offset - minimum_offset)
+                });
+                return SymBytes::word(cx, word);
+            }
+            let region = region.materialize(cx);
             let bytes = (0..size)
                 .map(|idx| {
                     offset.select_value(cx, offsets.clone(), |_, offset| {
@@ -1052,6 +1062,14 @@ impl SymCode {
         &self.bytes
     }
 
+    /// Returns whether this is the same code as `other`, if it does not depend on symbolic bytes.
+    pub(crate) fn is_same(&self, other: &Self) -> Option<bool> {
+        if self.bytes == other.bytes && self.size_word == other.size_word {
+            return Some(true);
+        }
+        Some(self.bytes.as_concrete_slice()? == other.bytes.as_concrete_slice()?)
+    }
+
     /// Returns whether `dest` is a valid jump destination.
     ///
     /// Fails when a symbolic code byte at or before `dest` can change the jump table.
@@ -1142,6 +1160,28 @@ impl SymCode {
                     stack.truncate(stack.len().saturating_sub(op.inputs() as usize));
                     stack.resize(stack.len() + op.outputs() as usize, None);
                 }
+            }
+        }
+        false
+    }
+
+    /// Returns whether this code may do anything else than halt when it gets less gas than it
+    /// needs: it reads the gas that is left, or goes on after a call or creation ran out of gas.
+    pub(crate) fn observes_gas(&self) -> bool {
+        let Some(bytes) = self.bytes.as_concrete_slice() else { return true };
+        let mut pc = 0;
+        while let Some(&op) = bytes.get(pc) {
+            pc += 1;
+            match op {
+                opcode::GAS
+                | opcode::CREATE
+                | opcode::CREATE2
+                | opcode::CALL
+                | opcode::CALLCODE
+                | opcode::DELEGATECALL
+                | opcode::STATICCALL => return true,
+                opcode::PUSH1..=opcode::PUSH32 => pc += usize::from(op - opcode::PUSH0),
+                _ => {}
             }
         }
         false

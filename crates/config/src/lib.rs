@@ -1854,7 +1854,7 @@ pub struct Config {
     /// - `paths` (required): a glob matched against source paths, absolute or relative to the
     ///   project root, such as `src/Counter.sol`, `src/{Counter,Factory}.sol` or `src/v1/**`.
     /// - `version`: a solc version requirement with an explicit operator, such as `=0.8.11`,
-    ///   `>=0.8.11` or `>=0.8.11 <0.9.0`; bare versions such as `0.8.11` are rejected.
+    ///   `>=0.8.11` or `>=0.8.11, <0.9.0`; bare versions such as `0.8.11` are rejected.
     /// - `compiler`: the compiler that builds the matched paths instead of the one set by `solc`
     ///   or `--use`: `solc` for a solc release selected by version, or any value `solc` takes,
     ///   such as `solar`, `solar:<version>` or a path. Unlike the other keys, it doesn't extend to
@@ -2056,8 +2056,10 @@ impl Config {
     ];
 
     /// Keys that `FOUNDRY_` prefixed environment variables don't set directly.
+    ///
+    /// `FOUNDRY_SYMBOLIC` sets the `--symbolic` flag of `forge test`, not the section of that name.
     pub(crate) const FOUNDRY_ENV_IGNORED: &'static [&'static str] =
-        &["PROFILE", "REMAPPINGS", "LIBRARIES", "FFI", "FS_PERMISSIONS", "ENV_FILE"];
+        &["PROFILE", "REMAPPINGS", "LIBRARIES", "FFI", "FS_PERMISSIONS", "ENV_FILE", "SYMBOLIC"];
 
     /// Keys that `DAPP_` prefixed environment variables don't set directly.
     pub(crate) const DAPP_ENV_IGNORED: &'static [&'static str] =

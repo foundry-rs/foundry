@@ -80,13 +80,18 @@ use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
 use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
+use rayon::prelude::*;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fmt::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Once, mpsc::channel},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc::channel,
+    },
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -1308,8 +1313,8 @@ impl TestArgs {
         }
         // The debugger labels slots from the layout, and symbolic execution learns the mapping
         // roots behind constant-folded slots from it.
-        if (self.debug || config.symbolic.enabled)
-            && !config.extra_output.contains(&ContractOutputSelection::StorageLayout)
+        if !config.extra_output.contains(&ContractOutputSelection::StorageLayout)
+            && (self.debug || may_run_symbolically(config))
         {
             config.extra_output.push(ContractOutputSelection::StorageLayout);
         }
@@ -2191,7 +2196,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome);
+                persist_run_failures(&config_for_mutation, &outcome, self.rerun);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -2828,6 +2833,20 @@ impl TestArgs {
             // Process individual test results, printing logs and traces when necessary.
             for (name, result) in tests {
                 let test_failed = result.status.is_failure();
+                // A run without a network selection has no Tempo precompiles, so explain a failure
+                // that called one, once per run.
+                static TEMPO_HINTED: AtomicBool = AtomicBool::new(false);
+                if !silent
+                    && test_failed
+                    && !networks.has_network_selection()
+                    && let Some(address) = result.missing_tempo_precompile
+                    && !TEMPO_HINTED.swap(true, Ordering::Relaxed)
+                {
+                    let selected = networks.execution_family_name();
+                    sh_warn!(
+                        "a failed test called Tempo precompile {address}, but the selected network is `{selected}`, so it is unavailable. Set `network = \"tempo\"` in foundry.toml or pass `--network tempo`"
+                    )?;
+                }
                 let show_traces = !self.suppress_successful_traces || test_failed;
                 // Trace verbosity.
                 // - 0..3: nothing.
@@ -2853,13 +2872,8 @@ impl TestArgs {
                     for artifact in &result.counterexample_artifacts {
                         sh_warn!("Counterexample artifact: {}", artifact.path.display())?;
                     }
-                    // The fuzz campaign decides the status of an invariant whose symbolic run is
-                    // incomplete, so its pass would look like a proof.
-                    if result.status.is_success()
-                        && let Some(symbolic) = &result.symbolic
-                        && let Some(incomplete) = &symbolic.incomplete
-                    {
-                        sh_warn!("{name} is not proven: {}", incomplete.reason)?;
+                    if let Some(warning) = result.unproven_warning(name) {
+                        sh_warn!("{warning}")?;
                     }
 
                     if let TestKind::Invariant { metrics, .. } = &result.kind
@@ -3438,6 +3452,29 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
     }
 }
 
+/// Returns whether tests may run symbolically under `config` or an inline config. Inline configs
+/// are only parsed from the compiled project, so this looks for their text in the sources.
+fn may_run_symbolically(config: &Config) -> bool {
+    let symbolic = &config.symbolic;
+    symbolic.enabled
+        || symbolic.seed_corpus
+        || symbolic.use_fuzz_corpus
+        || symbolic.use_fuzz_frontiers
+        || symbolic.check_invariant_frontiers
+        || symbolic.live
+        || [&config.src, &config.test, &config.script]
+            .into_iter()
+            .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
+            .par_bridge()
+            .any(|file| {
+                fs::read_to_string(file).is_ok_and(|source| {
+                    source.split("forge-config:").skip(1).any(|entry| {
+                        entry.lines().next().is_some_and(|entry| entry.contains("symbolic"))
+                    })
+                })
+            })
+}
+
 /// Returns whether an ABI-discovered contract could be included in the test runner.
 fn is_runnable_test_contract(
     output: &ProjectCompileOutput,
@@ -3637,8 +3674,12 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-/// Replace the last run failures, clearing the record when the run succeeds.
-fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
+/// Replace the last run failures, clearing the record when the run succeeds. A filter that matches
+/// no test keeps it, unless it came from the record itself.
+fn persist_run_failures(config: &Config, outcome: &TestOutcome, rerun: bool) {
+    if !rerun && outcome.tests().next().is_none() {
+        return;
+    }
     if outcome.failed() == 0 {
         let _ = fs::remove_file(&config.test_failures_file);
     } else if fs::create_file(&config.test_failures_file).is_ok() {
@@ -3693,7 +3734,11 @@ fn junit_xml_report(results: &BTreeMap<String, SuiteResult>, verbosity: u8) -> R
         let mut test_suite = TestSuite::new(suite_name);
         total_duration += suite_result.duration;
         test_suite.set_time(suite_result.duration);
-        test_suite.set_system_out(suite_result.summary());
+        let mut suite_out = suite_result.summary();
+        for warning in &suite_result.warnings {
+            write!(suite_out, "\nWarning: {warning}").unwrap();
+        }
+        test_suite.set_system_out(suite_out);
         for (test_name, test_result) in &suite_result.test_results {
             add_junit_test_cases(&mut test_suite, test_name, test_result, verbosity);
         }
@@ -3820,6 +3865,9 @@ impl JunitOutput {
     /// Renders the suite-level `system-out` payload.
     fn system_out(&self, test_result: &TestResult, test_name: &str) -> String {
         let mut sys_out = format!("{test_result} {test_name} {}", self.result_report);
+        if let Some(warning) = test_result.unproven_warning(test_name) {
+            write!(sys_out, "\nWarning: {warning}").unwrap();
+        }
         self.append_logs(&mut sys_out);
         sys_out
     }

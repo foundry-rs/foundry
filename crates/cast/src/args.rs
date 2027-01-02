@@ -18,8 +18,8 @@ use alloy_ens::{NameOrAddress, ProviderEnsExt, namehash};
 use alloy_json_rpc::Response;
 use alloy_network::{BlockResponse, Ethereum, Network, eip2718::Decodable2718};
 use alloy_primitives::{
-    Address, B256, Bytes, I256, Keccak256, LogData, Selector, TxHash, U64, U256,
-    eip191_hash_message, hex, keccak256,
+    Address, B256, Bytes, I256, Keccak256, Selector, TxHash, U64, U256, eip191_hash_message, hex,
+    keccak256,
     utils::{ParseUnits, Unit, UnitsError, format_ether},
 };
 use alloy_provider::{PendingTransactionError, Provider};
@@ -190,7 +190,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
 
             let number = NumberWithBase::parse_int(&value, None)?;
-            let sign = if number.is_nonnegative() { "" } else { "-" };
+            let sign = if number.is_nonnegative() || number.number().is_zero() { "" } else { "-" };
             let mut value = number.to_string().trim_start_matches('-').to_string();
             let value_len = value.len();
             let decimals_num = NumberWithBase::parse_uint(&decimals, None)?.number();
@@ -450,7 +450,6 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             }
 
             let data = DynSolValue::Tuple(data_tokens).abi_encode_params();
-            let log_data = LogData::new_unchecked(topics, data.into());
             if shell::is_json() {
                 #[derive(serde::Serialize)]
                 struct EncodedEvent {
@@ -458,15 +457,15 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                     data: String,
                 }
                 print_json_object(EncodedEvent {
-                    topics: log_data.topics().iter().map(|t| t.to_string()).collect(),
-                    data: hex::encode_prefixed(&log_data.data),
+                    topics: topics.iter().map(|t| t.to_string()).collect(),
+                    data: hex::encode_prefixed(&data),
                 })?;
             } else {
-                for (i, topic) in log_data.topics().iter().enumerate() {
+                for (i, topic) in topics.iter().enumerate() {
                     sh_println!("[topic{i}]: {topic}")?;
                 }
-                if !log_data.data.is_empty() {
-                    sh_println!("[data]: {}", hex::encode_prefixed(log_data.data))?;
+                if !data.is_empty() {
+                    sh_println!("[data]: {}", hex::encode_prefixed(data))?;
                 }
             }
         }
@@ -1112,7 +1111,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             sh_println!(
                 "{}",
                 CastTxSender::new(rpc_provider(&rpc)?)
-                    .receipt(tx_hash, field, confirmations, None, cast_async)
+                    .receipt(
+                        TxHash::from_str(&tx_hash).wrap_err("invalid tx hash")?,
+                        field,
+                        confirmations,
+                        None,
+                        cast_async
+                    )
                     .await?
             )?
         }

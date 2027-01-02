@@ -107,15 +107,10 @@ impl<Handler: PubSubRpcHandler> Default for PubSubContext<Handler> {
 }
 
 /// A compatibility helper type to use common `RpcHandler` functions
+#[derive(Clone)]
 struct ContextAwareHandler<Handler: PubSubRpcHandler> {
     handler: Handler,
     context: PubSubContext<Handler>,
-}
-
-impl<Handler: PubSubRpcHandler> Clone for ContextAwareHandler<Handler> {
-    fn clone(&self) -> Self {
-        Self { handler: self.handler.clone(), context: self.context.clone() }
-    }
 }
 
 impl<Handler: PubSubRpcHandler> RpcHandler for ContextAwareHandler<Handler> {

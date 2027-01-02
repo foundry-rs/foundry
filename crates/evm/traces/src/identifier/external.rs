@@ -229,7 +229,7 @@ impl ExternalIdentifier {
         // construct the map
         for ((addr, metadata), res) in contracts_info.iter().zip(outputs) {
             let name = &metadata.contract_name;
-            let (project, mut output, _) =
+            let (project, mut output, _root) =
                 res.wrap_err_with(|| format!("Failed to compile contract {name} at {addr}"))?;
             lower_sources(&mut output);
             sources

@@ -200,6 +200,19 @@
           "type": ["string", "null"],
           "pattern": "^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$"
         },
+        "gas_price": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gas_starvation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["call", "gas"],
+          "properties": {
+            "call": { "type": "integer", "minimum": 0 },
+            "gas": { "type": "integer", "minimum": 0 }
+          }
+        },
         "contract_name": {
           "type": ["string", "null"]
         },

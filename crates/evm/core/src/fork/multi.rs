@@ -137,12 +137,8 @@ impl MultiFork {
 
     /// Starts an independent registry sharing the existing remote caches.
     pub(crate) fn scoped(&self) -> eyre::Result<Self> {
-        let (sender, rx) = oneshot_channel();
-        self.handler
-            .clone()
-            .try_send(Request::CloneForks(sender))
-            .map_err(|e| eyre::eyre!("{e:?}"))?;
-        Ok(Self::spawn_with_forks(rx.recv()?, Some(self._shutdown.clone())))
+        let forks = self.request(Request::CloneForks)?;
+        Ok(Self::spawn_with_forks(forks, Some(self._shutdown.clone())))
     }
 
     fn spawn_with_forks(
@@ -201,10 +197,7 @@ impl MultiFork {
     /// If no matching fork backend exists it will be created.
     pub fn create_fork(&self, fork: CreateFork) -> eyre::Result<ForkResult> {
         trace!("Creating new fork, url={}, block={:?}", fork.url, fork.evm_opts.fork_block_number);
-        let (sender, rx) = oneshot_channel();
-        let req = Request::CreateFork(Box::new(fork), sender);
-        self.handler.clone().try_send(req).map_err(|e| eyre::eyre!("{:?}", e))?;
-        rx.recv()?
+        self.request(|sender| Request::CreateFork(Box::new(fork), sender))?
     }
 
     /// Rolls the block of the fork.
@@ -212,10 +205,7 @@ impl MultiFork {
     /// If no matching fork backend exists it will be created.
     pub fn roll_fork(&self, fork: ForkId, block: u64) -> eyre::Result<ForkResult> {
         trace!(?fork, ?block, "rolling fork");
-        let (sender, rx) = oneshot_channel();
-        let req = Request::RollFork(fork, block, sender);
-        self.handler.clone().try_send(req).map_err(|e| eyre::eyre!("{:?}", e))?;
-        rx.recv()?
+        self.request(|sender| Request::RollFork(fork, block, sender))?
     }
 
     /// Rolls to an exact parent block, optionally warming its cache before transaction replay.
@@ -226,10 +216,7 @@ impl MultiFork {
         prewarm_bal: bool,
     ) -> eyre::Result<ForkResult> {
         trace!(?fork, ?block, "rolling fork to exact block");
-        let (sender, rx) = oneshot_channel();
-        let req = Request::RollForkExact(fork, block, prewarm_bal, sender);
-        self.handler.clone().try_send(req).map_err(|e| eyre::eyre!("{:?}", e))?;
-        rx.recv()?
+        self.request(|sender| Request::RollForkExact(fork, block, prewarm_bal, sender))?
     }
 
     /// Returns the corresponding fork if it exists.
@@ -241,19 +228,20 @@ impl MultiFork {
     ) -> eyre::Result<Option<SharedBackend<AnyNetwork, BlockEnv>>> {
         let id = id.into();
         trace!(?id, "get fork backend");
-        let (sender, rx) = oneshot_channel();
-        let req = Request::GetFork(id, sender);
-        self.handler.clone().try_send(req).map_err(|e| eyre::eyre!("{:?}", e))?;
-        Ok(rx.recv()?)
+        self.request(|sender| Request::GetFork(id, sender))
     }
 
     /// Returns the options used to create the corresponding fork if it exists.
     ///
     /// Returns `None` if no matching fork is available.
     pub fn get_fork_options(&self, id: impl Into<ForkId>) -> eyre::Result<Option<CreateFork>> {
+        self.request(|sender| Request::GetForkOptions(id.into(), sender))
+    }
+
+    fn request<T>(&self, build: impl FnOnce(OneshotSender<T>) -> Request) -> eyre::Result<T> {
         let (sender, rx) = oneshot_channel();
-        let req = Request::GetForkOptions(id.into(), sender);
-        self.handler.clone().try_send(req).map_err(|e| eyre::eyre!("{:?}", e))?;
+        let req = build(sender);
+        self.handler.clone().try_send(req).map_err(|e| eyre::eyre!("{e:?}"))?;
         Ok(rx.recv()?)
     }
 }
@@ -1154,52 +1142,33 @@ mod tests {
             url: url.to_string(),
             evm_opts: Default::default(),
         };
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            false,
-            Some((resolved.clone(), resolved.block())),
-            sender,
-        );
+        let mut pending_after = |fork, prewarm| {
+            let (sender, _) = oneshot_channel();
+            handler.create_fork_with_identity(
+                fork,
+                None,
+                prewarm,
+                Some((resolved.clone(), resolved.block())),
+                sender,
+            );
+            handler.pending_tasks.len()
+        };
+
+        pending_after(fork.clone(), false);
         fork.evm_opts.no_fork_bal = true;
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            false,
-            Some((resolved.clone(), resolved.block())),
-            sender,
+        assert_eq!(
+            pending_after(fork.clone(), false),
+            2,
+            "each fork must retain its opt-out policy"
         );
-        assert_eq!(handler.pending_tasks.len(), 2, "each fork must retain its opt-out policy");
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            false,
-            Some((resolved.clone(), resolved.block())),
-            sender,
-        );
-        assert_eq!(handler.pending_tasks.len(), 2, "identical policies can share creation");
+        assert_eq!(pending_after(fork.clone(), false), 2, "identical policies can share creation");
         fork.evm_opts.no_fork_bal = false;
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork.clone(),
-            None,
-            true,
-            Some((resolved.clone(), resolved.block())),
-            sender,
+        assert_eq!(
+            pending_after(fork.clone(), true),
+            3,
+            "prewarming must not join ordinary creation"
         );
-        assert_eq!(handler.pending_tasks.len(), 3, "prewarming must not join ordinary creation");
-        let (sender, _) = oneshot_channel();
-        handler.create_fork_with_identity(
-            fork,
-            None,
-            true,
-            Some((resolved.clone(), resolved.block())),
-            sender,
-        );
-        assert_eq!(handler.pending_tasks.len(), 3, "matching prewarm requests can share creation");
+        assert_eq!(pending_after(fork, true), 3, "matching prewarm requests can share creation");
     }
 
     #[test]

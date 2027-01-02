@@ -22,6 +22,8 @@ struct ArmJumpdest {
     stack: SymStack,
     steps: usize,
     reads_origin: bool,
+    /// The arms of the `JUMPI`s it ran to get there.
+    branch_arms: BranchArms,
 }
 
 impl SymbolicExecutor {
@@ -45,6 +47,9 @@ impl SymbolicExecutor {
         let return_data = state.return_data.clone();
         let constraints = state.constraints.len();
         let reads_origin = state.reads_origin;
+        // The arms may run code that the path never reaches, such as the code behind a loop that it
+        // stays in, so its own record of branches does not count them.
+        let loops = std::mem::take(&mut state.loops);
 
         let mut fallthrough_jumpdests = Vec::new();
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
@@ -54,6 +59,7 @@ impl SymbolicExecutor {
         state.stack = stack.clone();
         state.pc = dest;
         state.reads_origin = reads_origin;
+        let mut tried = std::mem::take(&mut state.loops).arms;
         let mut join = None;
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
             join = fallthrough_jumpdests
@@ -71,10 +77,12 @@ impl SymbolicExecutor {
         state.constraints.truncate(constraints);
         state.return_data = return_data;
         state.reads_origin = reads_origin;
+        tried.extend(&std::mem::replace(&mut state.loops, loops).arms);
+        state.loops.tried_arms.extend(&tried);
         state.stack = stack;
         state.pc = fallthrough;
-        let Some((taken_arm, index)) = join.filter(|_| pure) else { return false };
-        let fallthrough_arm = &fallthrough_jumpdests[index];
+        let Some((mut taken_arm, index)) = join.filter(|_| pure) else { return false };
+        let mut fallthrough_arm = fallthrough_jumpdests.swap_remove(index);
         let Some((merged, merged_words)) =
             self.merge_arm_stacks(state, taken, &taken_arm.stack, &fallthrough_arm.stack)
         else {
@@ -82,6 +90,17 @@ impl SymbolicExecutor {
         };
 
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
+        let not_taken = taken.clone().not(&mut self.cx);
+        state.merged_conditions.extend([taken.clone(), not_taken.clone()]);
+        if self.config.loop_bound.is_some() {
+            for (jumped, condition, arm) in
+                [(true, taken.clone(), &mut taken_arm), (false, not_taken, &mut fallthrough_arm)]
+            {
+                let mut arms = std::mem::take(&mut arm.branch_arms);
+                arms.take(state.depth, state.branch_arm(code, jumped), dest);
+                state.loops.merged_arms.push(Arc::new(MergedArm { condition, arms }));
+            }
+        }
         state.stack = merged;
         state.pc = taken_arm.pc;
         state.reads_origin = fallthrough_arm.reads_origin || taken_arm.reads_origin;
@@ -113,6 +132,7 @@ impl SymbolicExecutor {
                     stack: state.stack.clone(),
                     steps,
                     reads_origin: state.reads_origin,
+                    branch_arms: state.loops.arms.clone(),
                 })
             {
                 return;
@@ -196,12 +216,18 @@ impl SymbolicExecutor {
                 let condition = self.merge_bools(taken, taken_value, fallthrough_value);
                 SymExpr::bool_word(&mut self.cx, condition)
             } else {
-                SymExpr::ite(
-                    &mut self.cx,
-                    taken.clone(),
-                    taken_word.clone(),
-                    fallthrough_word.clone(),
-                )
+                let not_taken = taken.clone().not(&mut self.cx);
+                // As in `merge_bools`, an arm may still hold the branch condition.
+                let mut fix = |word: &SymExpr, holds: &SymBoolExpr, fails: &SymBoolExpr| match word
+                    .bool_word_condition()
+                {
+                    Some(value) if value == *holds => SymExpr::one(&mut self.cx),
+                    Some(value) if value == *fails => SymExpr::zero(&mut self.cx),
+                    _ => word.clone(),
+                };
+                let taken_word = fix(taken_word, taken, &not_taken);
+                let fallthrough_word = fix(fallthrough_word, &not_taken, taken);
+                SymExpr::ite(&mut self.cx, taken.clone(), taken_word, fallthrough_word)
             };
             // A merged word refers to both arms, so merging in a loop can double its size as a
             // tree on every iteration, which the passes that walk it occurrence by occurrence pay.
@@ -258,7 +284,8 @@ impl SymbolicExecutor {
     /// Forks the current opcode step on an `Ite` condition when a concrete-requiring operand
     /// (such as a `BLOBHASH` index, jump destination, storage key, or memory offset/size) reduces
     /// to constant arms under the current path constraints, or on whether a CALL or CREATE sends
-    /// ether, see [`Self::transfer_log_split`].
+    /// ether, see [`Self::transfer_log_split`], or a LOG is recorded, see
+    /// [`Self::recorded_log_split`].
     ///
     /// Both branches rewind `pc` and `depth` by one to re-run `op` under the added condition.
     pub(super) fn split_concrete_ite_operands(
@@ -291,9 +318,9 @@ impl SymbolicExecutor {
             opcode::KECCAK256 | opcode::RETURN | opcode::REVERT => {
                 self.stack_range_ite_split(state, 1, &[0])
             }
-            opcode::LOG0..=opcode::LOG4 if !state.is_static => {
-                self.stack_range_ite_split(state, 1, &[0])
-            }
+            opcode::LOG0..=opcode::LOG4 if !state.is_static => self
+                .stack_range_ite_split(state, 1, &[0])
+                .or_else(|| self.recorded_log_split(state, op)),
             opcode::MCOPY | opcode::CALLDATACOPY | opcode::CODECOPY | opcode::RETURNDATACOPY => {
                 self.stack_range_ite_split(state, 2, &[0, 1])
             }
@@ -306,19 +333,9 @@ impl SymbolicExecutor {
             opcode::CALL | opcode::CALLCODE => self
                 .stack_concrete_ite_split(state, 1, true)
                 .or_else(|| {
-                    let is_cheatcode = self.equivalence.is_none()
-                        && state
-                            .stack
-                            .peek(1)
-                            .ok()
-                            .and_then(|word| {
-                                let target = word.clone().address_operand(&mut self.cx);
-                                state.constrained_word(&mut self.cx, &target).map(word_to_address)
-                            })
-                            .is_some_and(|to| {
-                                to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
-                            });
-                    is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
+                    self.targets_cheatcode(state)
+                        .then(|| self.stack_concrete_ite_split(state, 2, false))
+                        .flatten()
                 })
                 .or_else(|| self.stack_range_ite_split(state, 4, &[3]))
                 .or_else(|| self.stack_range_ite_split(state, 6, &[5]))
@@ -372,6 +389,14 @@ impl SymbolicExecutor {
         }
         let no_ether = SymBoolExpr::eq_word_const(&mut self.cx, value, U256::ZERO);
         state.constrained_bool(&mut self.cx, &no_ether).is_none().then_some(no_ether)
+    }
+
+    /// Splits on whether `vm.recordLogs` records the log that the `LOG` opcode `op` emits.
+    fn recorded_log_split(&mut self, state: &PathState, op: u8) -> Option<SymBoolExpr> {
+        let topic = if op == opcode::LOG0 { None } else { Some(state.stack.peek(2).ok()?) };
+        let emitter = state.address_word.clone().address_operand(&mut self.cx);
+        let recorded = state.records_log_condition(&mut self.cx, &emitter, topic);
+        state.constrained_bool(&mut self.cx, &recorded).is_none().then_some(recorded)
     }
 
     fn stack_concrete_ite_split(
@@ -474,7 +499,7 @@ impl SymbolicExecutor {
     }
 
     /// Forks the current opcode step in one multi-way fan-out across every undecided existing
-    /// non-created symbolic address alias (`addr == existing_i` for each `i`, plus one
+    /// symbolic address alias (`addr == existing_i` for each `i`, plus one
     /// all-distinct leaf `addr != existing_0 && ... && addr != existing_{m-1}`).
     pub(super) fn fork_current_step_on_address_aliases(
         &mut self,

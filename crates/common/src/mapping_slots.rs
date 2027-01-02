@@ -88,7 +88,7 @@ impl MappingSlots {
     }
 }
 
-/// A pending 32- or 64-byte Keccak operation captured before execution.
+/// A pending Keccak operation captured before execution.
 #[derive(Clone, Copy, Debug)]
 pub struct PendingMappingHash {
     /// The effective storage address of the executing frame.
@@ -99,16 +99,17 @@ pub struct PendingMappingHash {
     pub size: usize,
 }
 
-/// Captures a 32- or 64-byte Keccak operation before execution.
+/// Captures a Keccak operation over 1 to `max_size` bytes before execution.
 pub fn capture_hash<T: EvmTypesHost>(
     interp: &Interpreter<'_, '_, T>,
+    max_size: usize,
 ) -> Option<PendingMappingHash> {
     let stack = interp.stack();
     if interp.opcode() != op::KECCAK256 {
         return None;
     }
     let size = stack.peek(1)?;
-    if size != U256::from(0x20) && size != U256::from(0x40) {
+    if size.is_zero() || size > U256::from(max_size) {
         return None;
     }
     Some(PendingMappingHash {
@@ -118,13 +119,14 @@ pub fn capture_hash<T: EvmTypesHost>(
     })
 }
 
-/// Records a successfully executed 32- or 64-byte Keccak operation after memory expansion.
+/// Records a successfully executed 32- or 64-byte Keccak operation after memory expansion. A hash
+/// over another size is no slot.
 pub fn record_hash<T: EvmTypesHost>(
     mapping_slots: &mut AddressHashMap<MappingSlots>,
     interp: &Interpreter<'_, '_, T>,
     pending: PendingMappingHash,
 ) {
-    if interp.result().is_err() {
+    if interp.result().is_err() || !matches!(pending.size, 0x20 | 0x40) {
         return;
     }
     let Some(result) = interp.stack().peek(0) else { return };

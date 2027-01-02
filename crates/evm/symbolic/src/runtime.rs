@@ -23,11 +23,13 @@ pub(crate) use control::*;
 pub(crate) use evm::*;
 pub use executor_view::ExecutorView;
 pub(crate) use expr::*;
-pub(crate) use folded_slots::*;
+pub use folded_slots::SourceConstants;
+pub(crate) use folded_slots::{AccountStorage, FoldedSlots, is_fixed_slot, is_folded_slot};
 pub(crate) use memory::*;
 pub(crate) use precompiles::*;
 pub(crate) use solver::{
-    BranchFeasibility, SmtLibSubprocessSolver, SolverCacheSnapshot, SolverSession,
+    BranchFeasibility, SmtLibSubprocessSolver, SolverCacheSnapshot, SolverSession, StorageRead,
+    collect_storage_reads,
 };
 pub(crate) use state::*;
 pub(crate) use symbols::*;

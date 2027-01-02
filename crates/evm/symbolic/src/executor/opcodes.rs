@@ -8,64 +8,124 @@ enum MappingStorageProvenance {
     Fork { equality: Vec<SymBoolExpr>, inequality: Vec<SymBoolExpr> },
 }
 
+/// Whether two storage slots are the same on a path.
+enum SlotMatch {
+    Never,
+    Always,
+    Fork { equality: Vec<SymBoolExpr>, inequality: Vec<SymBoolExpr> },
+}
+
 impl SymbolicExecutor {
-    fn classify_mapping_match(
+    fn classify_slot_match(
         &mut self,
         state: &PathState,
         matches: SymBoolExpr,
-        provenance: SymbolicMappingProvenance,
-    ) -> Result<Option<MappingStorageProvenance>, SymbolicError> {
+    ) -> Result<SlotMatch, SymbolicError> {
+        match matches.as_const() {
+            Some(true) => return Ok(SlotMatch::Always),
+            Some(false) => return Ok(SlotMatch::Never),
+            None => {}
+        }
         let does_not_match = matches.clone().not(&mut self.cx);
         let (inequality, inequality_is_sat) =
             self.constraints_with_condition(state, does_not_match)?;
         if !inequality_is_sat {
-            return Ok(Some(MappingStorageProvenance::Exact(provenance)));
+            return Ok(SlotMatch::Always);
         }
         let (equality, equality_is_sat) = self.constraints_with_condition(state, matches)?;
-        Ok(equality_is_sat.then_some(MappingStorageProvenance::Fork { equality, inequality }))
+        Ok(if equality_is_sat {
+            SlotMatch::Fork { equality, inequality }
+        } else {
+            SlotMatch::Never
+        })
     }
 
-    fn observed_mapping_chain(
+    /// Compares `slot` with a hash that the account computed, as storage does. A constant that is
+    /// no known hash is a fixed slot unless the path says otherwise.
+    fn observed_slot_eq(
+        &mut self,
+        state: &PathState,
+        slot: &SymExpr,
+        hash: &SymExpr,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        let matches = slot.storage_key_eq(&mut self.cx, hash);
+        if matches.as_const() != Some(false) || slot.as_const().is_none() {
+            return Ok(matches);
+        }
+        let differs = SymBoolExpr::eq(&mut self.cx, slot.clone(), hash.clone()).not(&mut self.cx);
+        let (_, may_differ) = self.constraints_with_condition(state, differs)?;
+        Ok(SymBoolExpr::constant(&mut self.cx, !may_differ))
+    }
+
+    /// Returns whether `slot`, if it is the slot `hash` that the account computed, may be an entry
+    /// of a mapping at one of `roots`. `hashes` are all the hashes that the account computed.
+    fn may_be_hooked_entry(
+        &mut self,
+        state: &PathState,
+        slot: &SymExpr,
+        hash: &SymExpr,
+        hashes: &[SymExpr],
+        roots: &[U256],
+    ) -> Result<bool, SymbolicError> {
+        let mut current = hash.clone();
+        // The preimage of a hash contains its parent slot, so the chain ends.
+        while let Some((_, parent)) = self.observed_mapping_entry(state, &current) {
+            current = parent;
+        }
+        // No entry is its own parent.
+        if current == *slot {
+            return Ok(false);
+        }
+        for hash in hashes {
+            if self.observed_slot_eq(state, &current, hash)?.as_const() != Some(false) {
+                return Ok(true);
+            }
+        }
+        Ok(self.may_be_mapping_root(&current, roots))
+    }
+
+    /// Returns whether `slot` may be one of `roots`.
+    fn may_be_mapping_root(&mut self, slot: &SymExpr, roots: &[U256]) -> bool {
+        roots.iter().any(|&root| {
+            let root = SymExpr::constant(&mut self.cx, root);
+            slot.storage_key_eq(&mut self.cx, &root).as_const() != Some(false)
+        })
+    }
+
+    /// Returns the key and the parent slot of a mapping entry whose slot `hash` the account
+    /// computed.
+    fn observed_mapping_entry(
         &mut self,
         state: &PathState,
         hash: &SymExpr,
-    ) -> Option<(SymExpr, Vec<SymExpr>)> {
-        let account = state.storage_address;
-        let mut current = hash.clone();
-        let mut keys = Vec::new();
-        let mut visited = Vec::new();
-        loop {
-            if visited.contains(&current) {
-                return None;
-            }
-            visited.push(current.clone());
-            let Some(bytes) =
-                state.mapping_hook_keccak_preimages.get(&(account, current.clone())).cloned()
-            else {
-                keys.reverse();
-                return Some((current, keys));
-            };
-            if bytes.len() != 64 {
-                return None;
-            }
-            keys.push(SymExpr::from_bytes(&mut self.cx, bytes[..32].iter().cloned()));
-            current = SymExpr::from_bytes(&mut self.cx, bytes[32..64].iter().cloned());
-        }
+    ) -> Option<(SymExpr, SymExpr)> {
+        let bytes =
+            state.mapping_hook_keccak_preimages.get(&(state.storage_address, hash.clone()))?;
+        let (key, parent) = bytes.split_at_checked(32)?;
+        Some((
+            SymExpr::from_bytes(&mut self.cx, key.iter().cloned()),
+            SymExpr::from_bytes(&mut self.cx, parent.iter().cloned()),
+        ))
     }
 
+    /// Returns the entry of a hooked mapping that a write to `key` changes.
+    ///
+    /// Like Forge, this follows the slot through the hashes that the account computed, from an
+    /// entry to its parent slot, up to a word that is none of them, which is the mapping's root.
     fn mapping_storage_provenance(
         &mut self,
         state: &PathState,
         key: &SymExpr,
     ) -> Result<MappingStorageProvenance, SymbolicError> {
         let account = state.storage_address;
-        let observed = |hash: &SymExpr| {
-            state.mapping_hook_keccak_preimages.get(&(account, hash.clone())).cloned()
-        };
-        if let Some(provenance) =
-            key.storage_mapping_provenance_observed_with(&mut self.cx, observed)
-        {
-            return Ok(MappingStorageProvenance::Exact(provenance));
+        let roots = state
+            .mapping_storage_store_hooks
+            .keys()
+            .filter(|(address, _)| *address == account)
+            .map(|(_, root)| *root)
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            return Ok(MappingStorageProvenance::None);
         }
         let mut hashes = state
             .mapping_hook_keccak_preimages
@@ -73,78 +133,54 @@ impl SymbolicExecutor {
             .filter(|(address, _)| *address == account)
             .map(|(_, hash)| hash.clone())
             .collect::<Vec<_>>();
-        let contains_observed_hash =
-            hashes.iter().any(|hash| key.visit_bool(|candidate| candidate == hash));
-        let key_is_const = key.as_const().is_some();
-        let key_contains_keccak = key.contains_keccak();
-        let key_is_storage_mapping_key = key.storage_mapping_key(&mut self.cx).is_some();
-        let roots = state
-            .mapping_storage_store_hooks
-            .keys()
-            .filter(|(address, _)| *address == account)
-            .map(|(_, root)| *root)
-            .collect::<Vec<_>>();
-        hashes.sort_by_key(|hash| hash != key);
-        for hash in hashes {
-            if contains_observed_hash && !key.visit_bool(|candidate| candidate == &hash) {
-                continue;
-            }
-            let use_legacy_match = contains_observed_hash || !key_contains_keccak;
-            if use_legacy_match
-                && let Some(provenance) =
-                    hash.storage_mapping_provenance_observed_with(&mut self.cx, observed)
-            {
-                if !state.mapping_storage_store_hooks.contains_key(&(account, provenance.root_slot))
+        let mut current = key.clone();
+        let mut keys = Vec::new();
+        'chain: while keys.len() <= hashes.len() {
+            hashes.sort_by_key(|hash| *hash != current);
+            // A hash of the account that is a hooked root has a root of its own.
+            let hooked = !keys.is_empty() && self.may_be_mapping_root(&current, &roots);
+            for hash in &hashes {
+                let matches = self.observed_slot_eq(state, &current, hash)?;
+                if matches.as_const().is_none()
+                    && !hooked
+                    && !self.may_be_hooked_entry(state, &current, hash, &hashes, &roots)?
                 {
                     continue;
                 }
-                let equality = SymBoolExpr::eq(&mut self.cx, key.clone(), hash.clone());
-                if key_is_const {
-                    let inequality = equality.not(&mut self.cx);
-                    let (_, inequality_is_sat) =
-                        self.constraints_with_condition(state, inequality)?;
-                    if !inequality_is_sat {
+                match self.classify_slot_match(state, matches)? {
+                    SlotMatch::Never => {}
+                    SlotMatch::Always => {
+                        let Some((key, parent)) = self.observed_mapping_entry(state, hash) else {
+                            return Ok(MappingStorageProvenance::None);
+                        };
+                        keys.push(key);
+                        current = parent;
+                        continue 'chain;
+                    }
+                    SlotMatch::Fork { equality, inequality } => {
+                        return Ok(MappingStorageProvenance::Fork { equality, inequality });
+                    }
+                }
+            }
+            if keys.is_empty() {
+                break;
+            }
+            keys.reverse();
+            for root_slot in roots {
+                let root = SymExpr::constant(&mut self.cx, root_slot);
+                let matches = current.storage_key_eq(&mut self.cx, &root);
+                match self.classify_slot_match(state, matches)? {
+                    SlotMatch::Never => {}
+                    SlotMatch::Always => {
+                        let provenance = SymbolicMappingProvenance { root_slot, keys };
                         return Ok(MappingStorageProvenance::Exact(provenance));
                     }
-                    continue;
-                }
-                if let Some(provenance) =
-                    self.classify_mapping_match(state, equality, provenance)?
-                {
-                    return Ok(provenance);
-                }
-                continue;
-            }
-            if (key_is_const || key_contains_keccak) && !key_is_storage_mapping_key {
-                continue;
-            }
-            let Some((root, keys)) = self.observed_mapping_chain(state, &hash) else {
-                continue;
-            };
-            for &root_slot in &roots {
-                let slot_matches = if key_is_const || key.visit_bool(|candidate| candidate == &hash)
-                {
-                    SymBoolExpr::eq(&mut self.cx, key.clone(), hash.clone())
-                } else {
-                    key.storage_key_eq(&mut self.cx, &hash)
-                };
-                let matches = if let Some(constrained_root) =
-                    state.constrained_word(&mut self.cx, &root)
-                {
-                    if constrained_root != root_slot {
-                        continue;
+                    SlotMatch::Fork { equality, inequality } => {
+                        return Ok(MappingStorageProvenance::Fork { equality, inequality });
                     }
-                    slot_matches
-                } else {
-                    let root_slot_expr = SymExpr::constant(&mut self.cx, root_slot);
-                    let root_matches = SymBoolExpr::eq(&mut self.cx, root.clone(), root_slot_expr);
-                    SymBoolExpr::and(&mut self.cx, vec![slot_matches, root_matches])
-                };
-                let provenance = SymbolicMappingProvenance { root_slot, keys: keys.clone() };
-                if let Some(provenance) = self.classify_mapping_match(state, matches, provenance)? {
-                    return Ok(provenance);
                 }
             }
+            break;
         }
         Ok(MappingStorageProvenance::None)
     }
@@ -244,6 +280,7 @@ impl SymbolicExecutor {
         for mut outcome in outcomes {
             let mut parent = state.clone();
             parent.take_call_outcome_state(&mut outcome.state);
+            parent.settle_block_hashes(state, outcome.status == CallStatus::Success, false);
             parent.restore_storage_hook_state(state);
 
             if outcome.status == CallStatus::Success {
@@ -710,7 +747,7 @@ impl SymbolicExecutor {
                         .any(|(address, _)| *address == state.storage_address);
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
-                        let offset = state.memory_offset(&mut self.cx, offset);
+                        let offset = state.memory_offset(offset);
                         let bytes = state.memory.read_byte_exprs_offset(&mut self.cx, offset, size);
                         let hash = keccak_word(&mut self.cx, bytes.clone());
                         if tracks_mapping_preimages && size == 64 {
@@ -755,7 +792,7 @@ impl SymbolicExecutor {
                                 }
                                 Err(err) => return Err(err),
                             };
-                        let offset = state.memory_offset(&mut self.cx, offset);
+                        let offset = state.memory_offset(offset);
                         let bytes = state.memory.read_byte_exprs_symbolic_size(
                             &mut self.cx,
                             offset,
@@ -831,7 +868,7 @@ impl SymbolicExecutor {
                             offset,
                             size,
                         )?;
-                        let dest = state.memory_offset(&mut self.cx, dest);
+                        let dest = state.memory_offset(dest);
                         state.memory.store_bytes_offset(&mut self.cx, dest, bytes);
                     }
                     Some(Err(_)) => return Ok(StepOutcome::Revert),
@@ -846,7 +883,7 @@ impl SymbolicExecutor {
                                 offset,
                                 max_size,
                             )?;
-                            let dest = state.memory_offset(&mut self.cx, dest);
+                            let dest = state.memory_offset(dest);
                             state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     }
@@ -854,7 +891,11 @@ impl SymbolicExecutor {
             }
             opcode::CALLDATALOAD => {
                 let offset = state.stack.pop()?;
-                let value = state.calldata.load_word(&mut self.cx, offset);
+                let covered = self.covered_calldata_offset(state, &offset);
+                let value = match covered {
+                    Some(offset) => state.calldata.load_covered_word(&mut self.cx, offset),
+                    None => state.calldata.load_word(&mut self.cx, offset),
+                };
                 state.stack.push(value)?;
             }
             opcode::CALLDATASIZE => {
@@ -887,7 +928,7 @@ impl SymbolicExecutor {
                         Self::zero_memory_range(&mut self.cx, state, dest, size);
                     }
                     Some(Ok(size)) => {
-                        let dest = state.memory_offset(&mut self.cx, dest);
+                        let dest = state.memory_offset(dest);
                         let CallFrame { memory, calldata, .. } = &mut state.frame;
                         memory.copy_calldata_to_offset(&mut self.cx, dest, offset, size, calldata);
                     }
@@ -903,7 +944,7 @@ impl SymbolicExecutor {
                         None => Self::zero_memory_range(&mut self.cx, state, dest, size),
                         Some(0) => {}
                         Some(max_size) => {
-                            let dest = state.memory_offset(&mut self.cx, dest);
+                            let dest = state.memory_offset(dest);
                             let CallFrame { memory, calldata, .. } = &mut state.frame;
                             memory.copy_calldata_symbolic_size(
                                 &mut self.cx,
@@ -948,7 +989,7 @@ impl SymbolicExecutor {
                     }
                     Some(Ok(size)) => {
                         let bytes = code.read_bytes_offset(&mut self.cx, offset, size);
-                        let dest = state.memory_offset(&mut self.cx, dest);
+                        let dest = state.memory_offset(dest);
                         state.memory.store_bytes_offset(&mut self.cx, dest, bytes);
                     }
                     Some(Err(_)) => return Ok(StepOutcome::Revert),
@@ -964,7 +1005,7 @@ impl SymbolicExecutor {
                         Some(0) => {}
                         Some(max_size) => {
                             let bytes = code.read_bytes_offset(&mut self.cx, offset, max_size);
-                            let dest = state.memory_offset(&mut self.cx, dest);
+                            let dest = state.memory_offset(dest);
                             state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     },
@@ -990,7 +1031,7 @@ impl SymbolicExecutor {
                 let size = state.stack.pop()?;
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
-                        let dest = state.memory_offset(&mut self.cx, dest);
+                        let dest = state.memory_offset(dest);
                         let CallFrame { memory, return_data, .. } = &mut state.frame;
                         memory.copy_return_data_to_offset(
                             &mut self.cx,
@@ -1013,7 +1054,7 @@ impl SymbolicExecutor {
                             max_limit,
                             "symbolic RETURNDATACOPY size",
                         )?;
-                        let dest = state.memory_offset(&mut self.cx, dest);
+                        let dest = state.memory_offset(dest);
                         let CallFrame { memory, return_data, .. } = &mut state.frame;
                         memory.copy_return_data_symbolic_size(
                             &mut self.cx,
@@ -1059,7 +1100,7 @@ impl SymbolicExecutor {
                 self.reject_hooked_placeholder(state, state.storage_load_hooks.keys())?;
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
-                self.resolve_folded_slot(state, Some(state.storage_address), &key);
+                self.resolve_folded_slot(executor, state, code, Some(state.storage_address), &key);
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
                 let value = state.world.sload(
                     &mut self.cx,
@@ -1099,7 +1140,7 @@ impl SymbolicExecutor {
                 self.reject_hooked_placeholder(state, hooked)?;
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
-                self.resolve_folded_slot(state, Some(state.storage_address), &key);
+                self.resolve_folded_slot(executor, state, code, Some(state.storage_address), &key);
                 let hook = (!state.storage_hook_active)
                     .then(|| state.storage_store_hooks.get(&state.storage_address).copied())
                     .flatten();
@@ -1177,6 +1218,9 @@ impl SymbolicExecutor {
                     mode.uses_transient_storage = true;
                 }
                 let key = state.stack.pop()?;
+                let storage = AccountStorage::Transient(state.storage_address);
+                self.record_folded_access(executor, state, code, Some(storage), &key);
+                self.defer_missed_alias();
                 let value = state.world.tload(&mut self.cx, state.storage_address, key);
                 state.stack.push(value)?;
             }
@@ -1189,6 +1233,9 @@ impl SymbolicExecutor {
                 }
                 let key = state.stack.pop()?;
                 let value = state.stack.pop()?;
+                let storage = AccountStorage::Transient(state.storage_address);
+                self.record_folded_access(executor, state, code, Some(storage), &key);
+                self.defer_missed_alias();
                 state.world.tstore(state.storage_address, key, value);
             }
             opcode::JUMP => {
@@ -1223,7 +1270,8 @@ impl SymbolicExecutor {
                     && let Some(jumped) = decided
                     && let Some(dest) = dest.as_const().and_then(|dest| usize::try_from(dest).ok())
                 {
-                    state.loops.take_arm(state.depth, op_pc, dest, jumped);
+                    let arm = state.branch_arm(code, jumped);
+                    state.loops.arms.take(state.depth, arm, dest);
                 }
                 match decided {
                     Some(true) => {
@@ -1299,10 +1347,6 @@ impl SymbolicExecutor {
                                 executor, code, state, used_paths, &true_cond, dest,
                             )
                         {
-                            if self.config.loop_bound.is_some() {
-                                state.loops.take_arm(state.depth, op_pc, dest, true);
-                                state.loops.take_arm(state.depth, op_pc, dest, false);
-                            }
                             return Ok(StepOutcome::Continue);
                         }
                         let false_cond = true_cond.clone().not(&mut self.cx);
@@ -1316,8 +1360,12 @@ impl SymbolicExecutor {
                         false_state.constraints.push(false_cond);
                         false_state.set_corpus_seed_models(false_seed_models);
                         if self.config.loop_bound.is_some() {
-                            true_state.loops.take_arm(state.depth, op_pc, dest, true);
-                            false_state.loops.take_arm(state.depth, op_pc, dest, false);
+                            for (arm_state, jumped) in
+                                [(&mut true_state, true), (&mut false_state, false)]
+                            {
+                                let arm = state.branch_arm(code, jumped);
+                                arm_state.loops.arms.take(state.depth, arm, dest);
+                            }
                         }
 
                         true_state.defer_feasibility_check();
@@ -1372,8 +1420,8 @@ impl SymbolicExecutor {
                 let dest = state.stack.pop()?;
                 let src = state.stack.pop()?;
                 let size = state.stack.pop()?;
-                let dest = state.memory_offset(&mut self.cx, dest);
-                let src = state.memory_offset(&mut self.cx, src);
+                let dest = state.memory_offset(dest);
+                let src = state.memory_offset(src);
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
                         state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size);
@@ -1422,6 +1470,10 @@ impl SymbolicExecutor {
                     return Ok(self.exceptional_halt(state));
                 }
                 let beneficiary_peek = state.stack.peek(0)?.clone();
+                if self.fork_on_late_state(executor, state, worklist, &beneficiary_peek, &[]) {
+                    return Ok(StepOutcome::Forked);
+                }
+                self.ensure_word_names_no_representative(state, beneficiary_peek.clone())?;
                 let mut free_targets = self.known_guarded_words(
                     executor,
                     state,
@@ -1470,7 +1522,7 @@ impl SymbolicExecutor {
                         let moved = SymExpr::ite(cx, to_itself, zero, balance);
                         let mut log = SymbolicLog::transfer(cx, from, beneficiary.clone(), moved);
                         log.unknown_world = Some(state.world.unknown_world(cx));
-                        state.record_log(log);
+                        state.record_log(cx, log)?;
                     }
                     state.world.equivalence_selfdestruct(
                         &mut self.cx,
@@ -1487,10 +1539,10 @@ impl SymbolicExecutor {
                 // credit would ignore the balance the beneficiary already holds.
                 let beneficiary_pre_state = state.clone();
                 let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
-                let beneficiary = if let Some(word) =
-                    state.constrained_word(&mut self.cx, &beneficiary)
+                let beneficiary = if let Some(address) =
+                    state.decided_address(&mut self.cx, &beneficiary)
                 {
-                    word_to_address(word)
+                    address
                 } else if state.world.is_pranked_address(&beneficiary) {
                     // A pranked beneficiary already forked over every known concrete account
                     // above; also record and fork any alias or ITE split against existing
@@ -1521,6 +1573,7 @@ impl SymbolicExecutor {
                 let address = state.address;
                 if beneficiary != address && state.observes_transfer_logs(executor) {
                     let balance = state.balance(&mut self.cx, executor, address)?;
+                    let balance = state.moved_value(&mut self.cx, address, beneficiary, balance);
                     if let Some(cond) = self.transfer_log_split(executor, state, &balance) {
                         self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
                         return Ok(StepOutcome::Forked);
@@ -1636,7 +1689,7 @@ impl SymbolicExecutor {
                 self.ensure_gas_modeled(&offset)?;
                 let size = state.stack.pop()?;
                 self.ensure_gas_modeled(&size)?;
-                let offset = state.memory_offset(&mut self.cx, offset);
+                let offset = state.memory_offset(offset);
                 let (data_len, data) = match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => (
                         SymExpr::constant(&mut self.cx, U256::from(size)),
@@ -1866,7 +1919,7 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         let offset = state.stack.pop()?;
         let size = state.stack.pop()?;
-        let offset = state.memory_offset(&mut self.cx, offset);
+        let offset = state.memory_offset(offset);
         match state.constrained_usize_checked(&mut self.cx, &size) {
             Some(Ok(size)) => {
                 state.return_data = state.memory.return_data(&mut self.cx, offset, size);
@@ -2001,25 +2054,67 @@ impl SymbolicExecutor {
         Ok(StepOutcome::Revert)
     }
 
-    /// Registers the folded nested mapping preimages needed to compare `key` with the storage
-    /// written in `state`, only with writes to `address` when given: those of the constant slots
-    /// that `key` or a later key may name, and that of a constant chain root two mapping levels
-    /// shallower than a chain it is compared with, such as the folded `C = values[7][9]` of
-    /// `values[7][9][id] = keccak(id . C)` against a write to `values[k1][k2][id]`.
+    /// Registers the folded mapping preimages needed to compare `key`, which a frame with `code`
+    /// accesses, with the storage written in `state`, only with writes to the storage of `account`
+    /// when it is given: those of the constant slots that `key` or a later key may name, and that
+    /// of a constant chain root two mapping levels shallower than a chain it is compared with, such
+    /// as the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)` against a write to
+    /// `values[k1][k2][id]`.
     pub(super) fn resolve_folded_slot(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &PathState,
-        address: Option<Address>,
+        code: &SymCode,
+        account: Option<Address>,
         key: &SymExpr,
     ) {
+        for key in self.selected_storage_keys(key) {
+            self.resolve_selected_slot(executor, state, code, account, &key);
+        }
+    }
+
+    /// Returns the keys that conditions select in `key`, as each may be a folded slot, such as
+    /// that of `roles[ADMIN]` in `(flip ? roles[ADMIN] : roles[id]).member`.
+    fn selected_storage_keys(&mut self, key: &SymExpr) -> Vec<SymExpr> {
+        key.selected_storage_keys(&mut self.cx).unwrap_or_else(|| {
+            self.defer_incomplete("folded mapping slot search incomplete");
+            vec![key.clone()]
+        })
+    }
+
+    fn resolve_selected_slot(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        code: &SymCode,
+        account: Option<Address>,
+        key: &SymExpr,
+    ) {
+        let storage = account.map(AccountStorage::Persistent);
+        self.record_folded_access(executor, state, code, storage, key);
+        if key.as_const().is_none() {
+            let accounts = account.as_slice();
+            let accounts = if accounts.is_empty() { &executor.account_addresses } else { accounts };
+            for &account in accounts {
+                self.folded_slots.record_stored_entries(
+                    &mut self.cx,
+                    executor,
+                    code,
+                    account,
+                    self.deadline,
+                );
+            }
+        }
         // The storage cached from `setUp` treats a constant without a preimage as a possible alias
         // of every symbolic key, and a hook needs the mapping of the constant slot itself.
         let eager = self.config.storage_layout == SymbolicStorageLayout::ZeroInit
-            || !state.mapping_storage_store_hooks.is_empty();
+            || !state.mapping_storage_store_hooks.is_empty()
+            || self.folded_slots.may_miss_alias(&self.cx);
         if !self.folded_slots.resolve_accessed(&mut self.cx, key, eager, self.deadline) {
             self.defer_incomplete("folded mapping slot search incomplete");
             return;
         }
+        self.defer_missed_alias();
         if !self.folded_slots.has_three_level_mapping() {
             return;
         }
@@ -2027,7 +2122,7 @@ impl SymbolicExecutor {
         // The search only finds roots folded from two mapping levels, as level-one roots are
         // registered up front, so only chains two levels apart can alias through one.
         let mut roots = Vec::new();
-        for write in state.world.written_storage_keys(address) {
+        for write in state.world.written_storage_keys(account) {
             if let Some((write_root, write_depth)) = write.storage_mapping_root(&mut self.cx)
                 && write_root != root
                 && write_depth.abs_diff(depth) == 2
@@ -2043,6 +2138,38 @@ impl SymbolicExecutor {
                 self.defer_incomplete("folded mapping slot search incomplete");
                 return;
             }
+        }
+    }
+
+    /// Registers the preimages of the constant slots that the access of `code` to `key` in
+    /// `storage` explains, see [`FoldedSlots::record_access`].
+    fn record_folded_access(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        code: &SymCode,
+        storage: Option<AccountStorage>,
+        key: &SymExpr,
+    ) {
+        // The storage of a symbolic address may turn out to be that of another account.
+        let storage = storage.filter(|_| state.world.has_own_storage(state.storage_address));
+        for key in self.selected_storage_keys(key) {
+            self.folded_slots.record_access(
+                &mut self.cx,
+                executor,
+                code,
+                &state.memory,
+                storage,
+                &key,
+                self.deadline,
+            );
+        }
+    }
+
+    /// Defers an incomplete result when a symbolic key may name a folded slot with an unknown key.
+    fn defer_missed_alias(&mut self) {
+        if self.folded_slots.misses_alias(&mut self.cx, self.deadline) {
+            self.defer_incomplete("folded mapping slot with an unknown key");
         }
     }
 
@@ -2063,6 +2190,18 @@ impl SymbolicExecutor {
         let len = len(cx);
         let past_end = SymBoolExpr::cmp(cx, SymCmpOp::Uge, offset.clone(), len);
         state.constrained_bool(cx, &past_end) == Some(true)
+    }
+
+    /// Returns the constant `offset` of a word that calldata of a symbolic size covers on this
+    /// path, as solc checks before it loads an argument.
+    fn covered_calldata_offset(&mut self, state: &PathState, offset: &SymExpr) -> Option<usize> {
+        let size = state.calldata.size_word();
+        if size.as_const().is_some() {
+            return None;
+        }
+        let offset = usize::try_from(offset.as_const()?).ok()?;
+        let end = offset.checked_add(32).filter(|end| *end <= state.calldata.max_len())?;
+        self.proves_expr_at_least(state, &size, end).unwrap_or(false).then_some(offset)
     }
 
     /// Bounds the symbolic `size` of a copy from `offset` of a source of at most `max_len` bytes

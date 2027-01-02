@@ -113,7 +113,7 @@ pub(super) async fn update(
         RoleUpdate::Revoke => IRolesAuth::revokeRoleCall { role: role.0, account }.abi_encode(),
     };
     SendTxArgs::contract_call(NameOrAddress::Address(token), data, send_tx, tx)
-        .run_generic::<TempoNetwork>(signer, access_key)
+        .run_generic::<TempoNetwork>(None, signer, access_key)
         .await
 }
 

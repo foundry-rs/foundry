@@ -60,7 +60,6 @@ pub fn is_missing_state_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
         "missing trie node",
-        "required historical state",
         "historical state",
         "header not found",
         "missing state",

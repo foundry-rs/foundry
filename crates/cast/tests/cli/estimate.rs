@@ -415,3 +415,25 @@ Warning: no GasPriceOracle at 0x420000000000000000000000000000000000000F, so the
 
 "#]]);
 }
+
+// `cast estimate`, `cast access-list` and `cast mktx` ask the node for its chain ID once, as
+// `cast send` does.
+#[casttest]
+async fn tx_commands_read_chain_id_once(cmd: _) {
+    let (_api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let (rpc, chain_ids) =
+        spawn_rpc_proxy_recording_method(handle.http_endpoint(), "eth_chainId").await;
+    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let from = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+    let key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+    for args in [
+        ["estimate", to, "--from", from],
+        ["access-list", to, "--from", from],
+        ["mktx", to, "--private-key", key],
+    ] {
+        chain_ids.lock().unwrap().clear();
+        cmd.cast_fuse().args(args).args(["--rpc-url", &rpc]).assert_success();
+        assert_eq!(chain_ids.lock().unwrap().len(), 1, "{args:?}");
+    }
+}

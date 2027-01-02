@@ -6,6 +6,8 @@ import "utils/Test.sol";
 contract Emitter {
     event LogAnonymous(bytes data) anonymous;
 
+    event LogAnonymousTopic(bytes32 indexed topic, bytes data) anonymous;
+
     event LogTopic0(bytes data);
 
     event LogTopic1(uint256 indexed topic1, bytes data);
@@ -16,6 +18,10 @@ contract Emitter {
 
     function emitAnonymousEvent(bytes memory data) public {
         emit LogAnonymous(data);
+    }
+
+    function emitAnonymousEvent(bytes32 topic, bytes memory data) public {
+        emit LogAnonymousTopic(topic, data);
     }
 
     function emitEvent(bytes memory data) public {
@@ -384,5 +390,227 @@ contract RecordLogsTest is Test {
         Vm.Log[] memory entries = vm.getRecordedLogs();
         assertEq(entries.length, 1);
         assertEq(abi.decode(entries[0].data, (uint256)), 1);
+    }
+
+    bytes32 constant TOPIC0 = keccak256("LogTopic0(bytes)");
+    bytes32 constant TOPIC1 = keccak256("LogTopic1(uint256,bytes)");
+    bytes32 constant TOPIC12 = keccak256("LogTopic12(uint256,uint256,bytes)");
+
+    function anyEmitter() internal pure returns (address[] memory) {
+        return new address[](0);
+    }
+
+    function anySelector() internal pure returns (bytes32[] memory) {
+        return new bytes32[](0);
+    }
+
+    function only(address a) internal pure returns (address[] memory emitters) {
+        emitters = new address[](1);
+        emitters[0] = a;
+    }
+
+    function only(bytes32 a) internal pure returns (bytes32[] memory selectors) {
+        selectors = new bytes32[](1);
+        selectors[0] = a;
+    }
+
+    function either(address a, address b) internal pure returns (address[] memory emitters) {
+        emitters = new address[](2);
+        (emitters[0], emitters[1]) = (a, b);
+    }
+
+    function either(bytes32 a, bytes32 b) internal pure returns (bytes32[] memory selectors) {
+        selectors = new bytes32[](2);
+        (selectors[0], selectors[1]) = (a, b);
+    }
+
+    /// Emits `LogTopic0`, `LogTopic1` and `LogTopic12` from `target`.
+    function emitAll(Emitter target) internal {
+        target.emitEvent("");
+        target.emitEvent(1, "");
+        target.emitEvent(1, 2, "");
+    }
+
+    function assertLog(Vm.Log memory log, Emitter target, bytes32 selector) internal {
+        assertEq(log.emitter, address(target));
+        assertEq(log.topics[0], selector);
+    }
+
+    function testRecordLogsFilterEmitters() public {
+        Emitter other = new Emitter();
+        Emitter ignored = new Emitter();
+
+        vm.recordLogs(only(address(other)), anySelector());
+        emitter.emitEvent("");
+        other.emitEvent(1, "");
+        Vm.Log[] memory entries = vm.getRecordedLogs();
+        assertEq(entries.length, 1);
+        assertLog(entries[0], other, TOPIC1);
+
+        vm.recordLogs(either(address(emitter), address(other)), anySelector());
+        emitter.emitEvent("");
+        ignored.emitEvent("");
+        other.emitEvent(1, "");
+        entries = vm.getRecordedLogs();
+        assertEq(entries.length, 2);
+        assertLog(entries[0], emitter, TOPIC0);
+        assertLog(entries[1], other, TOPIC1);
+    }
+
+    function testRecordLogsFilterSelectors() public {
+        Emitter other = new Emitter();
+
+        vm.recordLogs(anyEmitter(), only(TOPIC1));
+        emitAll(emitter);
+        emitAll(other);
+        Vm.Log[] memory entries = vm.getRecordedLogs();
+        assertEq(entries.length, 2);
+        assertLog(entries[0], emitter, TOPIC1);
+        assertLog(entries[1], other, TOPIC1);
+
+        vm.recordLogs(anyEmitter(), either(TOPIC12, TOPIC0));
+        emitAll(emitter);
+        entries = vm.getRecordedLogs();
+        assertEq(entries.length, 2);
+        assertLog(entries[0], emitter, TOPIC0);
+        assertLog(entries[1], emitter, TOPIC12);
+    }
+
+    // Only the first topic is compared with the selectors.
+    function testRecordLogsFilterIgnoresOtherTopics() public {
+        vm.recordLogs(anyEmitter(), only(bytes32(uint256(1))));
+        emitAll(emitter);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    // A log has to match both arrays.
+    function testRecordLogsFilterEmittersAndSelectors() public {
+        Emitter other = new Emitter();
+
+        vm.recordLogs(only(address(other)), only(TOPIC12));
+        emitAll(emitter);
+        emitAll(other);
+        Vm.Log[] memory entries = vm.getRecordedLogs();
+        assertEq(entries.length, 1);
+        assertLog(entries[0], other, TOPIC12);
+    }
+
+    function testRecordLogsFilterEmptyRecordsAll() public {
+        vm.recordLogs(anyEmitter(), anySelector());
+        emitAll(emitter);
+        emitter.emitAnonymousEvent("");
+        assertEq(vm.getRecordedLogs().length, 4);
+    }
+
+    function testRecordLogsFilterJson() public {
+        vm.recordLogs(anyEmitter(), only(TOPIC1));
+        emitAll(emitter);
+        string memory logsJson = vm.getRecordedLogsJson();
+        assertEq(vm.parseBytes32(vm.parseJsonStringArray(logsJson, "[0].topics")[0]), TOPIC1);
+        assertTrue(!vm.keyExistsJson(logsJson, "[1]"));
+    }
+
+    function testRecordLogsFilterStaysAfterRead() public {
+        vm.recordLogs(anyEmitter(), only(TOPIC1));
+        emitAll(emitter);
+        assertEq(vm.getRecordedLogs().length, 1);
+        emitAll(emitter);
+        vm.getRecordedLogsJson();
+        emitAll(emitter);
+        assertEq(vm.getRecordedLogs().length, 1);
+    }
+
+    function testRecordLogsReplacesFilter() public {
+        vm.recordLogs(only(address(emitter)), only(TOPIC1));
+        emitAll(emitter);
+
+        // Drops the log recorded above and the emitter filter.
+        Emitter other = new Emitter();
+        vm.recordLogs(anyEmitter(), only(TOPIC0));
+        emitAll(other);
+        Vm.Log[] memory entries = vm.getRecordedLogs();
+        assertEq(entries.length, 1);
+        assertLog(entries[0], other, TOPIC0);
+
+        vm.recordLogs();
+        emitAll(emitter);
+        assertEq(vm.getRecordedLogs().length, 3);
+    }
+
+    // The first topic of an anonymous event is its first indexed argument, so an event that is not
+    // `LogTopic1` is recorded as one here. The two cannot be told apart from the log.
+    function testRecordLogsFilterAnonymousEvent() public {
+        vm.recordLogs(anyEmitter(), only(TOPIC1));
+        emitter.emitAnonymousEvent(TOPIC1, "matches");
+        emitter.emitAnonymousEvent(TOPIC0, "other argument");
+        emitter.emitAnonymousEvent("no topics");
+
+        Vm.Log[] memory entries = vm.getRecordedLogs();
+        assertEq(entries.length, 1);
+        assertEq(entries[0].topics.length, 1);
+        assertLog(entries[0], emitter, TOPIC1);
+        assertEq(abi.decode(entries[0].data, (string)), "matches");
+    }
+
+    function testRecordLogsFilterDiscardsRevertedCallLogs() public {
+        RevertingEmitter reverting = new RevertingEmitter();
+        vm.recordLogs(only(address(reverting)), only(keccak256("Emitted(uint256)")));
+
+        reverting.emitValue(1);
+        emitAll(emitter);
+        reverting.emitAroundCaughtRevert(2);
+        try reverting.emitAndRevert(5) {} catch {}
+        emitAll(emitter);
+
+        Vm.Log[] memory entries = vm.getRecordedLogs();
+        assertEq(entries.length, 3);
+        assertEq(abi.decode(entries[0].data, (uint256)), 1);
+        assertEq(abi.decode(entries[1].data, (uint256)), 2);
+        assertEq(abi.decode(entries[2].data, (uint256)), 4);
+    }
+
+    // The callback's unfiltered `recordLogs` leaves the filter of the interrupted frame alone.
+    function testRecordLogsFilterStaysAfterStorageHook() public {
+        RevertingEmitter reverting = new RevertingEmitter();
+        vm.registerSstoreHook(address(reverting), this.onStoreRecordLogs.selector);
+        vm.recordLogs(only(address(emitter)), anySelector());
+
+        try reverting.storeEmitAndRevert(1) {} catch {}
+        reverting.emitValue(2);
+        emitter.emitEvent("");
+
+        Vm.Log[] memory entries = vm.getRecordedLogs();
+        assertEq(entries.length, 1);
+        assertLog(entries[0], emitter, TOPIC0);
+    }
+
+    // Never calls `recordLogs`, so a filter of the interrupted frame would show here.
+    function onStoreReadLogs(address, bytes32, bytes32, bytes32) external {
+        require(msg.sender == address(vm), "only storage hook");
+        vm.getRecordedLogs();
+        emitter.emitEvent("");
+        hookLogs = vm.getRecordedLogs().length;
+    }
+
+    uint256 hookLogs;
+    uint256 hookedSlot;
+
+    function testRecordLogsFilterSkipsStorageHook() public {
+        vm.registerSstoreHook(address(this), this.onStoreReadLogs.selector);
+        vm.recordLogs(only(address(this)), anySelector());
+
+        hookedSlot = 1;
+        assertEq(hookLogs, 1);
+    }
+
+    event LogTopic1(uint256 indexed topic1, bytes data);
+
+    // `expectEmit` also sees the logs that the filter leaves out.
+    function testRecordLogsFilterKeepsExpectEmit() public {
+        vm.recordLogs(anyEmitter(), only(TOPIC0));
+        vm.expectEmit(address(emitter));
+        emit LogTopic1(1, "");
+        emitter.emitEvent(1, "");
+        assertEq(vm.getRecordedLogs().length, 0);
     }
 }

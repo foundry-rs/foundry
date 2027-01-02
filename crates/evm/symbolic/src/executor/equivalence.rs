@@ -229,13 +229,14 @@ impl SymbolicExecutor {
     }
 
     /// Compares the programs on all of their paths, once more with merged loop exits when the paths
-    /// exceed the limit.
+    /// exceed the limit, and again while a pass finds out too late at which constant addresses the
+    /// programs may have created contracts.
     fn run_equivalence_pass(
         &mut self,
         input: &SymbolicEquivalenceInput<'_>,
         completed_paths: &mut usize,
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
-        match self.run_equivalence_inner(input, completed_paths) {
+        let result = match self.run_equivalence_inner(input, completed_paths) {
             Err(err)
                 if err.is_path_limit()
                     && self.loop_merge.candidate_seen()
@@ -245,7 +246,21 @@ impl SymbolicExecutor {
                 self.retry_equivalence_with_merged_loop_exits(input, err, completed_paths)
             }
             result => result,
+        };
+        if !self.cx.repeat_pass() {
+            return result;
         }
+        self.deferred_incomplete = None;
+        self.cut_loops.clear();
+        *completed_paths = 0;
+        if let Some(mode) = &mut self.equivalence {
+            mode.reset_reads();
+        }
+        let next = self.run_equivalence_pass(input, completed_paths);
+        let undecided =
+            next.is_err() || (matches!(next, Ok(None)) && self.deferred_incomplete.is_some());
+        // Replay decides whether the counterexample of a pass that started over is real.
+        if undecided && matches!(result, Ok(Some(_))) { result } else { next }
     }
 
     /// Reruns an equivalence check that exceeded the path limit with pure loop-exit merging
@@ -285,7 +300,14 @@ impl SymbolicExecutor {
     ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
         let code_a = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_a.clone()));
         let code_b = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_b.clone()));
+        // The key of a mapping entry whose slot the optimizer folded may be in neither code.
+        self.folded_slots = FoldedSlots::for_equivalence(&mut self.cx, [&code_a, &code_b]);
+        self.cx.unknown_slots_may_alias = true;
         let env = EquivalenceEnv::new(&mut self.cx, input);
+        // No account could pay such a value, which would leave no call to compare.
+        if below_ether_supply(&mut self.cx, &env.value).as_const() == Some(false) {
+            return Err(SymbolicError::Unsupported("call value of 2^128 wei or more"));
+        }
 
         let max = self.config.max_calldata_bytes as usize;
         let calldatas = match input.function {
@@ -403,8 +425,9 @@ impl SymbolicExecutor {
         Ok(None)
     }
 
-    /// Aligns symbolic `CREATE2` placeholder accounts created on side B with matching side-A
-    /// accounts when the path constraints prove their address words are equal.
+    /// Aligns contracts created on side B with matching side-A accounts when the path constraints
+    /// prove their address words are equal. A contract with a symbolic `CREATE2` address is at a
+    /// placeholder account, unless the path fixed the address before the creation.
     fn align_symbolic_created_accounts(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -420,7 +443,7 @@ impl SymbolicExecutor {
             .iter()
             .copied()
             .filter(|addr| !created_b.contains(addr))
-            .filter_map(|addr| state_a.world.placeholder_word(addr).map(|word| (addr, word)))
+            .map(|addr| (addr, state_a.world.word_for_address(&mut self.cx, addr)))
             .collect::<Vec<_>>();
         if unmatched_a.is_empty() {
             return Ok(());
@@ -429,7 +452,7 @@ impl SymbolicExecutor {
             .iter()
             .copied()
             .filter(|addr| !created_a.contains(addr))
-            .filter_map(|addr| state_b.world.placeholder_word(addr).map(|word| (addr, word)))
+            .map(|addr| (addr, state_b.world.word_for_address(&mut self.cx, addr)))
             .collect::<Vec<_>>();
         if unmatched_b.is_empty() {
             return Ok(());
@@ -453,10 +476,12 @@ impl SymbolicExecutor {
                     continue;
                 }
                 let word_a_addr = word_a.clone().address_operand(&mut self.cx);
-                let neq = SymBoolExpr::eq(&mut self.cx, word_a_addr, word_b_addr.clone())
-                    .not(&mut self.cx);
+                let same = SymBoolExpr::eq(&mut self.cx, word_a_addr, word_b_addr.clone());
+                if same.as_const() == Some(false) {
+                    continue;
+                }
                 let mut check = base_constraints.clone();
-                check.push(neq);
+                check.push(same.not(&mut self.cx));
                 if matches!(self.is_sat_with_state(state_b, &check), Ok(false)) {
                     matched = Some(idx);
                     break;
@@ -768,6 +793,7 @@ impl SymbolicExecutor {
         caller: Address,
         target: SymExpr,
         value: SymExpr,
+        gas: SymExpr,
         input: SymBytes,
         input_len: SymExpr,
         out_offset: SymExpr,
@@ -794,6 +820,7 @@ impl SymbolicExecutor {
         let max = mode.max_returndata;
         let world = state.world.unknown_world(&mut self.cx);
         let caller_world = state.world.clone();
+        let gas_limit = self.has_explicit_gas_limit(&gas).then_some(gas);
 
         let pending_inputs = UnknownCallInputs {
             opcode,
@@ -801,6 +828,7 @@ impl SymbolicExecutor {
             world: &world,
             target: &target,
             value: &value,
+            gas_limit: gas_limit.as_ref(),
             input_len: &input_len,
             input: &input,
             caller_world: &caller_world,
@@ -863,7 +891,7 @@ impl SymbolicExecutor {
                 let mut log =
                     SymbolicLog::transfer(cx, caller_word.clone(), target.clone(), moved.clone());
                 log.unknown_world = Some(world.clone());
-                state.record_log(log);
+                state.record_log(cx, log)?;
             }
             state.world.change_balance(cx, &caller_word, SymBinOp::Sub, moved.clone());
             state.world.change_balance(cx, &target, SymBinOp::Add, moved);
@@ -879,6 +907,7 @@ impl SymbolicExecutor {
             world,
             target,
             value,
+            gas_limit,
             input_len,
             input,
             caller_world,
@@ -893,6 +922,20 @@ impl SymbolicExecutor {
         state.copy_call_output_offset(cx, out_offset, out_size)?;
         state.stack.push(success)?;
         Ok(StepOutcome::Continue)
+    }
+
+    /// Returns whether the check compares the gas limit of a call, which it does for explicit ones
+    /// unless it compares the programs modulo gas. The cost of a program is not modeled, so a limit
+    /// that depends on `GAS` stands for all of the gas left, as does one that no program can reach.
+    pub(super) fn has_explicit_gas_limit(&self, gas: &SymExpr) -> bool {
+        if self.equivalence.is_none_or(|mode| mode.ignore_out_of_gas)
+            || gas.as_const().is_some_and(|gas| gas > U256::from(u64::MAX))
+        {
+            return false;
+        }
+        let mut vars = SymbolicVars::default();
+        gas.collect_eval_vars(&mut vars);
+        !vars.iter().any(|&symbol| self.cx.symbol_name(symbol).starts_with("gas_"))
     }
 
     /// Finds a call on side A's current path whose inputs and ordinal are guaranteed equal to the
@@ -1173,7 +1216,10 @@ impl SymbolicExecutor {
         a: &UnknownCallInputs<'_>,
         b: &UnknownCallInputs<'_>,
     ) -> Result<SymBoolExpr, SymbolicError> {
-        if a.opcode != b.opcode || a.caller != b.caller {
+        if a.opcode != b.opcode
+            || a.caller != b.caller
+            || a.gas_limit.is_some() != b.gas_limit.is_some()
+        {
             return Ok(SymBoolExpr::constant(&mut self.cx, false));
         }
         let mut same = Vec::new();
@@ -1182,7 +1228,10 @@ impl SymbolicExecutor {
             (a.target, b.target),
             (a.value, b.value),
             (a.input_len, b.input_len),
-        ] {
+        ]
+        .into_iter()
+        .chain(a.gas_limit.zip(b.gas_limit))
+        {
             let eq = SymBoolExpr::eq(&mut self.cx, left.clone(), right.clone());
             if eq.as_const() == Some(false) {
                 return Ok(eq);
@@ -1356,6 +1405,7 @@ struct UnknownCallInputs<'a> {
     world: &'a SymExpr,
     target: &'a SymExpr,
     value: &'a SymExpr,
+    gas_limit: Option<&'a SymExpr>,
     input_len: &'a SymExpr,
     input: &'a SymBytes,
     caller_world: &'a SymbolicWorld,
@@ -1369,6 +1419,7 @@ impl<'a> UnknownCallInputs<'a> {
             world: &call.world,
             target: &call.target,
             value: &call.value,
+            gas_limit: call.gas_limit.as_ref(),
             input_len: &call.input_len,
             input: &call.input,
             caller_world: &call.caller_world,

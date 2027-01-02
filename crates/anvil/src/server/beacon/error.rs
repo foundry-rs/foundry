@@ -5,18 +5,14 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     fmt::{self, Display},
 };
 
 /// Represents a Beacon API error response
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeaconError {
-    /// HTTP status code
-    #[serde(skip)]
-    pub status_code: u16,
     /// Error code
     pub code: BeaconErrorCode,
     /// Error message
@@ -26,8 +22,7 @@ pub struct BeaconError {
 impl BeaconError {
     /// Creates a new beacon error with the given code
     pub fn new(code: BeaconErrorCode, message: impl Into<Cow<'static, str>>) -> Self {
-        let status_code = code.status_code();
-        Self { status_code, code, message: message.into() }
+        Self { code, message: message.into() }
     }
 
     /// Helper function to create a 400 Bad Request error for invalid block ID
@@ -49,21 +44,6 @@ impl BeaconError {
     pub fn deprecated_endpoint_with_hint(hint: impl Display) -> Self {
         Self::new(BeaconErrorCode::Gone, format!("This endpoint is deprecated. {hint}"))
     }
-
-    /// Converts to an Axum response
-    pub fn into_response(self) -> Response {
-        let status =
-            StatusCode::from_u16(self.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-        (
-            status,
-            Json(serde_json::json!({
-                "code": self.code as u16,
-                "message": self.message,
-            })),
-        )
-            .into_response()
-    }
 }
 
 impl fmt::Display for BeaconError {
@@ -76,12 +56,22 @@ impl std::error::Error for BeaconError {}
 
 impl IntoResponse for BeaconError {
     fn into_response(self) -> Response {
-        Self::into_response(self)
+        let status = StatusCode::from_u16(self.code.status_code())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+
+        (
+            status,
+            Json(serde_json::json!({
+                "code": self.code as u16,
+                "message": self.message,
+            })),
+        )
+            .into_response()
     }
 }
 
 /// Beacon API error codes following the beacon chain specification
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum BeaconErrorCode {
     BadRequest = 400,
@@ -104,12 +94,6 @@ impl BeaconErrorCode {
             Self::Gone => "Gone",
             Self::InternalError => "Internal Server Error",
         }
-    }
-}
-
-impl fmt::Display for BeaconErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.as_str())
     }
 }
 

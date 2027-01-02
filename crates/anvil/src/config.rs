@@ -157,10 +157,6 @@ struct AnvilNodeInfoProbe {
 }
 
 impl AnvilNodeInfoProbe {
-    const fn new(identified: bool, skip: bool) -> Self {
-        Self { identified, skip, inconclusive: false }
-    }
-
     async fn request(
         &mut self,
         provider: &RetryProvider,
@@ -1277,7 +1273,7 @@ impl NodeConfig {
     }
 
     const fn node_info_probe(&self, identified: bool) -> AnvilNodeInfoProbe {
-        AnvilNodeInfoProbe::new(identified, self.no_fork_node_info)
+        AnvilNodeInfoProbe { identified, skip: self.no_fork_node_info, inconclusive: false }
     }
 
     /// Sets the `fork_headers` to use with fork RPC endpoints
@@ -3138,11 +3134,7 @@ mod tests {
             source_chain_id: 1,
             network: Some(NetworkVariant::Ethereum),
             network_profile: Some(NetworkConfigs::default()),
-            hardfork: None,
-            blob_params: None,
-            instance_id: None,
-            source_fork_block_number: None,
-            source_fork_block_hash: None,
+            ..Default::default()
         };
         let mut config =
             NodeConfig::test().with_eth_rpc_url(Some("http://localhost:8545".to_string()));
@@ -3184,10 +3176,8 @@ mod tests {
             network: Some(NetworkVariant::Ethereum),
             network_profile: Some(NetworkConfigs::default()),
             hardfork: Some(EthereumHardfork::Prague.into()),
-            blob_params: None,
             instance_id: Some(B256::with_last_byte(1)),
-            source_fork_block_number: None,
-            source_fork_block_hash: None,
+            ..Default::default()
         };
 
         let error = NodeConfig::test()

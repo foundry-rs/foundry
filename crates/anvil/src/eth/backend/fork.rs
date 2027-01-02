@@ -65,6 +65,7 @@ use tempo_primitives::transaction::ConfigurableAccountConfig;
 use tokio::sync::RwLock as AsyncRwLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ForkEndpointIdentity {
     pub(crate) execution_chain_id: u64,
     pub(crate) source_chain_id: u64,
@@ -86,14 +87,7 @@ impl ForkEndpointIdentity {
 
     /// Returns whether two endpoints expose the same fork execution context.
     pub(crate) fn context_eq(self, other: Self) -> bool {
-        self.execution_chain_id == other.execution_chain_id
-            && self.source_chain_id == other.source_chain_id
-            && self.network == other.network
-            && self.network_profile == other.network_profile
-            && self.hardfork == other.hardfork
-            && self.blob_params == other.blob_params
-            && self.source_fork_block_number == other.source_fork_block_number
-            && self.source_fork_block_hash == other.source_fork_block_hash
+        Self { instance_id: None, ..self } == Self { instance_id: None, ..other }
     }
 }
 
@@ -577,8 +571,7 @@ impl<N: Network> ClientFork<N> {
             return Ok(traces);
         }
 
-        let traces =
-            self.provider().trace_block(number.into()).await?.into_iter().collect::<Vec<_>>();
+        let traces = self.provider().trace_block(number.into()).await?;
 
         let mut storage = self.storage.write();
         storage.block_traces.insert(number, traces.clone());
