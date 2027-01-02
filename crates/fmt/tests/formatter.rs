@@ -6741,3 +6741,76 @@ fn comments_moved_into_blocks_do_not_swallow_disabled_code() {
         }
     }
 }
+
+#[test]
+fn disable_line_directives_behind_comments_stay_on_their_line() {
+    let source = r"contract C {
+    function f() external {
+        a();
+        /* a */ /* b */ // forgefmt: disable-line
+        b( 1 );
+        if (a)
+        /* a */ // forgefmt: disable-line
+        { b( 1 ); }
+        while (a)
+        /* a */ // forgefmt: disable-line
+        { b( 1 ); }
+        do
+        /* a */ // forgefmt: disable-line
+        { b( 1 ); } while (a);
+        for (uint256 i = 0; i < n; ++i)
+        /* a */ /* forgefmt: disable-line */
+        { b( 1 ); }
+        for (uint256 i = 0; i < n; ++i)
+        /* a */ // Other comments move up.
+        { b( 1 ); }
+    }
+
+    function g() external
+        /* a */ // forgefmt: disable-line
+        { b( 1 ); }
+}
+";
+    let expected = r"contract C {
+    function f() external {
+        a();
+        /* a */ /* b */ // forgefmt: disable-line
+        b( 1 );
+        if (a) /* a */
+        // forgefmt: disable-line
+        { b( 1 ); }
+        while (a) /* a */
+        // forgefmt: disable-line
+        { b( 1 ); }
+        do /* a */
+        // forgefmt: disable-line
+        { b( 1 ); } while (a);
+        for (uint256 i = 0; i < n; ++i) /* a */
+        /* forgefmt: disable-line */
+        { b( 1 ); }
+        for (uint256 i = 0; i < n; ++i) /* a */ // Other comments move up.
+        {
+            b(1);
+        }
+    }
+
+    function g()
+        external /* a */
+        // forgefmt: disable-line
+    {
+        b( 1 );
+    }
+}
+";
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for wrap_comments in [false, true] {
+            let config = FormatterConfig { line_length, wrap_comments, ..Default::default() };
+            // This also checks the next run.
+            let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+            assert_eof(&formatted);
+        }
+    }
+}

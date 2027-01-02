@@ -5,7 +5,10 @@ use crate::{
     state::sol::BinOpGroup,
 };
 use foundry_common::{
-    comments::{Comment, CommentStyle, Comments, estimate_line_width, line_with_tabs},
+    comments::{
+        Comment, CommentStyle, Comments, estimate_line_width, inline_config::InlineConfigItem,
+        line_with_tabs,
+    },
     iter::IterDelimited,
 };
 use foundry_config::fmt::{DocCommentStyle, IndentStyle, IntTypes};
@@ -1341,6 +1344,7 @@ impl<'sess> State<'sess, '_> {
         let mut buffered_blank = None;
         let mut previous_mixed_at_bol = false;
         let mut previous_hi = None;
+        let mut starts_line = false;
         while self.peek_comment().is_some_and(|c| c.pos() < pos) {
             let mut cmnt = self.next_comment().unwrap();
             let style_cache = cmnt.style;
@@ -1429,10 +1433,14 @@ impl<'sess> State<'sess, '_> {
             // A comment that follows another one on its source line is not on a line of its own,
             // even without code before it, so it trails the previous comment. Splitting them would
             // take a run per comment, as it changes the style of the one before.
-            if cmnt.style.is_isolated()
+            // A `disable-line` directive would disable other code if it followed code on its line.
+            let continues_line = previous_hi
+                .is_some_and(|hi| self.source_line(hi) == self.source_line(cmnt.span.lo()));
+            if !continues_line {
+                starts_line = cmnt.style.is_isolated() || self.is_bol_or_only_ind();
+            } else if cmnt.style.is_isolated()
                 && !self.is_bol_or_only_ind()
-                && previous_hi
-                    .is_some_and(|hi| self.source_line(hi) == self.source_line(cmnt.span.lo()))
+                && (starts_line || !is_disable_line(&cmnt))
             {
                 cmnt.style = CommentStyle::Trailing;
             }
@@ -2453,4 +2461,9 @@ fn is_directive(cmnt: &Comment) -> bool {
                 .iter()
                 .any(|tool| text.starts_with(tool))
         })
+}
+
+/// Returns whether a comment has a `disable-line` directive.
+fn is_disable_line(cmnt: &Comment) -> bool {
+    cmnt.format_directives().any(|item| matches!(item, Ok(InlineConfigItem::DisableLine(()))))
 }
