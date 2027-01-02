@@ -1670,7 +1670,7 @@ impl<'sess> State<'sess, '_> {
         self.cursor.advance_to(cmnt.span.hi(), true);
 
         let preserve = self.preserve_doc_comment(&cmnt);
-        let mut wrap_comments = self.config.wrap_comments && !preserve;
+        let mut wrap_comments = self.config.wrap_comments && !preserve && !is_directive(&cmnt);
         // With `docs_style = "line"`, a block doc comment after code may stay a block, since
         // `///` would swallow the code after it. It is glued to the code on both sides and kept on
         // one line, so that the next run classifies it the same way.
@@ -2433,4 +2433,15 @@ fn has_space_beside_comment(before: &str, after: &str) -> bool {
         && !after.is_empty()
         && !before.ends_with(['(', '[', '{'])
         && !after.starts_with([')', ']', '}', ',', ';'])
+}
+
+/// Returns `true` if a tool reads the comment as an instruction, which a line break would cut.
+fn is_directive(cmnt: &Comment) -> bool {
+    cmnt.format_directives().next().is_some()
+        || cmnt.lines.first().is_some_and(|line| {
+            let text = line.trim_start_matches(['/', '*']).trim_start();
+            ["aderyn-", "forge-lint:", "slither-disable-", "solhint-disable", "solhint-enable"]
+                .iter()
+                .any(|tool| text.starts_with(tool))
+        })
 }

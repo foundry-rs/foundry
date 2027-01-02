@@ -6668,3 +6668,32 @@ fn call_args_behind_disabled_callees_keep_their_indentation() {
         assert_eq!(format(source, Path::new("test.sol"), Arc::new(config)), source);
     }
 }
+
+#[test]
+fn directives_are_not_wrapped() {
+    let source = r#"contract C {
+    function f() external {
+        a(); // forge-lint: disable-line(erc20-unchecked-transfer)
+        a(); // slither-disable-line arbitrary-send-erc20,reentrancy-eth
+        a(); // solhint-disable-line avoid-low-level-calls, reason-string
+        a(); // aderyn-ignore-line(reentrancy-state-change, unused-import)
+        b(); // forgefmt: disable-next-item
+        c(  );
+        // forge-lint: disable-next-line(erc20-unchecked-transfer, unsafe-typecast)
+        a();
+        /* slither-disable-next-line arbitrary-send-erc20,reentrancy-eth */
+        a();
+        /// forge-lint: disable-next-line(erc20-unchecked-transfer, unsafe-typecast)
+        a();
+        a(); // Other comments are still wrapped.
+    }
+}
+"#;
+    let expected = source.replace("still wrapped.", "still\n        // wrapped.");
+
+    for line_length in 40..=120 {
+        let config = FormatterConfig { line_length, wrap_comments: true, ..Default::default() };
+        let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+        assert_eq!(formatted, if line_length < 49 { expected.as_str() } else { source });
+    }
+}
