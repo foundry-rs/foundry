@@ -183,19 +183,24 @@ pub(crate) struct SymCx {
     /// all storage, so their concrete value is zero.
     unloaded_storage_symbols: SymbolicVars,
     cache: SymCxCache,
-    /// Solver normalization results for `ite`-containing words, keyed by the input word.
+    /// Whether the solver normalization splits the zero check of an `ite` into one part for each
+    /// arm. Conditions have another normal form then, so this only changes for a whole group of
+    /// them that shares no symbol with the others.
+    pub(in crate::runtime) split_zero_checks: bool,
+    /// Solver normalization results for `ite`-containing words, keyed by the input word, for both
+    /// values of `split_zero_checks`.
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
-    solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    solver_normalized_words: [HashMap<SymExpr, SymExpr>; 2],
     /// Solver normalization results of conditions, keyed by the input condition.
     ///
     /// Bounded like `solver_normalized_words`.
-    solver_normalized_bools: HashMap<SymBoolExpr, SymBoolExpr>,
+    solver_normalized_bools: [HashMap<SymBoolExpr, SymBoolExpr>; 2],
     /// Zero checks of `ite` words that the solver normalization distributed over the arms, or
-    /// `None` where it cannot.
+    /// `None` where they stay whole.
     ///
     /// Bounded like `solver_normalized_words`.
-    solver_zero_checks: HashMap<SymExpr, Option<SymBoolExpr>>,
+    solver_zero_checks: [HashMap<SymExpr, Option<SymBoolExpr>>; 2],
     /// Results of [`SymExpr::bitwise_bool_word_condition`], keyed by the word.
     ///
     /// Bounded like `solver_normalized_words`.
@@ -315,9 +320,10 @@ impl SymCx {
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
-            solver_normalized_words: HashMap::default(),
-            solver_normalized_bools: HashMap::default(),
-            solver_zero_checks: HashMap::default(),
+            split_zero_checks: false,
+            solver_normalized_words: Default::default(),
+            solver_normalized_bools: Default::default(),
+            solver_zero_checks: Default::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
             pending_concrete_ite_split: None,
@@ -380,9 +386,10 @@ impl SymCx {
             storage_read_keys: self.storage_read_keys.clone(),
             unloaded_storage_symbols: self.unloaded_storage_symbols.clone(),
             cache: self.cache.clone(),
-            solver_normalized_words: HashMap::default(),
-            solver_normalized_bools: HashMap::default(),
-            solver_zero_checks: HashMap::default(),
+            split_zero_checks: false,
+            solver_normalized_words: Default::default(),
+            solver_normalized_bools: Default::default(),
+            solver_zero_checks: Default::default(),
             bitwise_bool_word_conditions: HashMap::default(),
             deadline: None,
             pending_concrete_ite_split: None,
@@ -839,7 +846,7 @@ impl SymCx {
 
     /// Returns the memoized solver normalization of `expr`.
     pub(in crate::runtime) fn solver_normalized_word(&self, expr: &SymExpr) -> Option<SymExpr> {
-        self.solver_normalized_words.get(expr).cloned()
+        self.solver_normalized_words[self.split_zero_checks as usize].get(expr).cloned()
     }
 
     /// Memoizes the solver normalization of `expr`.
@@ -855,10 +862,11 @@ impl SymCx {
         if self.timed_out() {
             return;
         }
-        if self.solver_normalized_words.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
-            self.solver_normalized_words.clear();
+        let results = &mut self.solver_normalized_words[self.split_zero_checks as usize];
+        if results.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            results.clear();
         }
-        self.solver_normalized_words.insert(expr, normalized);
+        results.insert(expr, normalized);
     }
 
     /// Returns the memoized solver normalization of the condition `expr`.
@@ -866,7 +874,7 @@ impl SymCx {
         &self,
         expr: &SymBoolExpr,
     ) -> Option<SymBoolExpr> {
-        self.solver_normalized_bools.get(expr).cloned()
+        self.solver_normalized_bools[self.split_zero_checks as usize].get(expr).cloned()
     }
 
     /// Memoizes the solver normalization of the condition `expr`, like
@@ -879,10 +887,11 @@ impl SymCx {
         if self.timed_out() {
             return;
         }
-        if self.solver_normalized_bools.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
-            self.solver_normalized_bools.clear();
+        let results = &mut self.solver_normalized_bools[self.split_zero_checks as usize];
+        if results.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            results.clear();
         }
-        self.solver_normalized_bools.insert(expr, normalized);
+        results.insert(expr, normalized);
     }
 
     /// Returns the memoized distribution of a zero check over the arms of `expr`.
@@ -890,7 +899,7 @@ impl SymCx {
         &self,
         expr: &SymExpr,
     ) -> Option<Option<SymBoolExpr>> {
-        self.solver_zero_checks.get(expr).cloned()
+        self.solver_zero_checks[self.split_zero_checks as usize].get(expr).cloned()
     }
 
     /// Memoizes the distribution of a zero check over the arms of `expr`, like
@@ -903,10 +912,11 @@ impl SymCx {
         if self.timed_out() {
             return;
         }
-        if self.solver_zero_checks.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
-            self.solver_zero_checks.clear();
+        let results = &mut self.solver_zero_checks[self.split_zero_checks as usize];
+        if results.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            results.clear();
         }
-        self.solver_zero_checks.insert(expr, check);
+        results.insert(expr, check);
     }
 
     /// Returns the memoized boolean condition of the bitwise word `expr`.

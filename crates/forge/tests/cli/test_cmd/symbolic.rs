@@ -16506,7 +16506,7 @@ contract SymbolicCoupledGroups {
 }
 
 // A path that requires the larger of two prices to be nonzero decides the checks of a division by
-// it. The solver did not decide these divisions in time.
+// it or of a product with it. The solver did not decide these checks in time.
 #[forgetest_init]
 fn symbolic_divides_by_larger_price_without_smt(prj: _, cmd: _) {
     prj.add_test(
@@ -16515,6 +16515,14 @@ fn symbolic_divides_by_larger_price_without_smt(prj: _, cmd: _) {
 contract SymbolicLargerPrice {
     function larger(uint256 a, uint256 b) internal pure returns (uint256) {
         return a > b ? a : b;
+    }
+
+    function largerUint128(uint128 a, uint128 b) internal pure returns (uint128) {
+        return a > b ? a : b;
+    }
+
+    function pick(bool first, uint256 a, uint256 b) internal pure returns (uint256) {
+        return first ? a : b;
     }
 
     function checkValue(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
@@ -16568,6 +16576,99 @@ contract SymbolicLargerPrice {
         assert(size / price <= size);
     }
 
+    function checkCappedValueFails(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a < 1e20 ? a : 1e20, b);
+        require(price != 0);
+        assert(size / price * price == size);
+    }
+
+    function checkUint128Value(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = largerUint128(a, b);
+        require(price != 0);
+        assert(size / price * price <= size);
+    }
+
+    // The order of two products or quotients requires a nonzero price as well.
+    function checkValueAtLeastSize(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        assert(size <= size * price);
+    }
+
+    function checkValueAtLeastSizeFails(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        assert(size <= size * price);
+    }
+
+    function checkSharesAtCap(uint128 a, uint128 b, uint128 cap, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0 && price <= cap);
+        assert(size / cap <= size / price);
+    }
+
+    function checkRoundedUp(uint128 a, uint128 b, uint96 size, uint96 lot, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        require(price != 0);
+        uint256 value = uint256(size) * lot;
+        assert(value / price <= (value + price - 1) / price);
+    }
+
+    function checkNonzeroValue(uint96 a, uint96 b, uint96 c, uint96 d, uint256 flags) public pure {
+        if (flags & a == 0) return;
+        uint256 price = larger(a, b);
+        uint256 size = larger(c, d);
+        require(price != 0 && size != 0);
+        assert(size * price != 0);
+    }
+
+    // The path requires a nonzero price only after it compares the value.
+    function checkEarlierValue(uint128 a, uint128 b, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = larger(a, b);
+        bool atLeastSize = size * price >= size;
+        require(price != 0);
+        assert(atLeastSize);
+    }
+
+    // The path requires a nonzero price before it decides which price that is.
+    function checkKnownChoice(uint96 a, uint96 b, uint256 kind, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = b;
+        if (kind != 0) price = a;
+        require(price != 0);
+        require(kind != 0);
+        assert(size <= size * price);
+    }
+
+    // Only the third price can be zero, which decides the fee as well.
+    function checkFeeOfZeroPrice(uint96 a, uint96 b, uint96 c, bool first, bool second, uint96 fee, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = pick(first, a, pick(second, b, c));
+        require(a != 0 && b != 0 && price == 0);
+        assert(size * pick(first, 0, pick(second, 0, fee)) == uint256(size) * fee);
+    }
+
+    // The second price can be zero as well.
+    function checkFeeOfZeroPriceFails(uint96 a, uint96 b, uint96 c, bool first, bool second, uint96 fee, uint96 size, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        uint256 price = pick(first, a, pick(second, b, c));
+        require(a != 0 && price == 0);
+        assert(size * pick(first, 0, pick(second, 0, fee)) == uint256(size) * fee);
+    }
+
+    // Only the third flag can be set, which decides the fee as well.
+    function checkFeeOfSetFlag(uint256 a, uint256 b, uint256 c, uint256 mask, bool first, bool second, uint96 fee, uint96 size) public pure {
+        uint256 flag = pick(first, a & mask, pick(second, b & mask, c & mask));
+        require(a & mask == 0 && b & mask == 0 && flag != 0);
+        assert(size * pick(first, 0, pick(second, 0, fee)) == uint256(size) * fee);
+    }
+
     // Only the two cases of a zero divisor decide this, not those of the larger price.
     function checkRawQuotient(uint8 a, uint8 b, uint8 size) public pure {
         if (larger(a, b) == 0) return;
@@ -16590,13 +16691,28 @@ contract SymbolicLargerPrice {
             "checkCappedPrice(uint128,uint128,uint96,uint256)",
             "checkCappedValue(uint128,uint128,uint96,uint256)",
             "checkPositiveCappedValue(uint128,uint128,uint96,uint256)",
+            "checkUint128Value(uint128,uint128,uint96,uint256)",
+            "checkValueAtLeastSize(uint128,uint128,uint96,uint256)",
+            "checkSharesAtCap(uint128,uint128,uint128,uint96,uint256)",
+            "checkRoundedUp(uint128,uint128,uint96,uint96,uint256)",
+            "checkNonzeroValue(uint96,uint96,uint96,uint96,uint256)",
+            "checkEarlierValue(uint128,uint128,uint96,uint256)",
+            "checkKnownChoice(uint96,uint96,uint256,uint96,uint256)",
+            "checkFeeOfZeroPrice(uint96,uint96,uint96,bool,bool,uint96,uint96,uint256)",
+            "checkFeeOfSetFlag(uint256,uint256,uint256,uint256,bool,bool,uint96,uint96)",
             "checkPricesInUpperHalves(uint256,uint256,uint96,uint256)",
             "checkRawQuotient(uint8,uint8,uint8)",
         ] {
             assert_pass_without_smt(&output, signature, optimized);
         }
-        let signature = "checkValueFails(uint128,uint128,uint96,uint256)";
-        assert_confirmed_counterexample(&output, signature, optimized);
+        for signature in [
+            "checkValueFails(uint128,uint128,uint96,uint256)",
+            "checkCappedValueFails(uint128,uint128,uint96,uint256)",
+            "checkValueAtLeastSizeFails(uint128,uint128,uint96,uint256)",
+            "checkFeeOfZeroPriceFails(uint96,uint96,uint96,bool,bool,uint96,uint96,uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
     }
 }
 
