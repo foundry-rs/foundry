@@ -128,6 +128,33 @@ library JsonBindings {
     cmd.forge_fuse().args(["test", "--deny", "warnings"]).assert_success();
 }
 
+// Both the default array helper name and its first numbered alternative are taken by structs.
+#[forgetest]
+fn test_bind_json_array_name_conflicts(prj: _, cmd: _) {
+    prj.add_source(
+        "Orders",
+        r#"
+import {JsonBindings} from "utils/JsonBindings.sol";
+
+struct Order { uint256 id; }
+struct OrderArray { uint256 count; }
+struct OrderArray_0 { uint256 value; }
+
+contract Orders {
+    function decode(string memory json) public pure returns (Order[] memory, OrderArray memory) {
+        return (
+            JsonBindings.deserializeOrderArray_1(json, ".orders"),
+            JsonBindings.deserializeOrderArray(json, ".summary")
+        );
+    }
+}
+"#,
+    );
+
+    cmd.arg("bind-json").assert_success();
+    cmd.forge_fuse().arg("build").assert_success();
+}
+
 // solc 0.9 rejects `pragma experimental ABIEncoderV2`, so bindings generated for it must compile
 // without that pragma.
 #[forgetest]
