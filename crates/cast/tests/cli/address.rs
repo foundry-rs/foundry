@@ -92,6 +92,33 @@ fn create2_fixed_salt_output_channels(cmd: _) {
 "#]]);
 }
 
+// tests that `--json` wraps both the fixed-salt and the mined record in the JSON envelope
+#[casttest]
+fn create2_json_output(cmd: _) {
+    let hash = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    cmd.args([
+        "create2",
+        "--salt",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--init-code-hash",
+        hash,
+        "--json",
+    ])
+    .assert_success()
+    .stdout_eq(str![[r#"
+{"schema_version":1,"success":true,"data":{"address":"0xdf2BDB707f6397595aaBF31c7BfC178C52547542","salt":"0x0000000000000000000000000000000000000000000000000000000000000001"},"errors":[],"warnings":[]}
+
+"#]]);
+
+    cmd.cast_fuse()
+        .args(["create2", "--starts-with", "cc", "--init-code-hash", hash, "--json"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+{"schema_version":1,"success":true,"data":{"address":"0x[..]","salt":"0x[..]"},"errors":[],"warnings":[]}
+
+"#]]);
+}
+
 #[casttest]
 fn create2_init_code_hash(prj: _, cmd: _) {
     prj.add_source(
