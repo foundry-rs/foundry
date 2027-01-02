@@ -190,8 +190,7 @@ impl TransferArgs {
             if let Some(gas_price) = gas_price {
                 approval = approval.max_fee_per_gas(gas_price).max_priority_fee_per_gas(0);
             }
-            let receipt = submitted_receipt("token approval", approval.send().await?).await?;
-            ensure!(receipt.status(), "token approval reverted: {}", receipt.transaction_hash());
+            submitted_receipt("token approval", approval.send().await?).await?;
         }
         Ok(())
     }
@@ -269,7 +268,6 @@ impl DepositArgs {
             .await?;
         let pending = provider.send_transaction(signer.prepare(deposit)).await?;
         let receipt = submitted_receipt("deposit", pending).await?;
-        ensure!(receipt.status(), "deposit reverted: {}", receipt.transaction_hash());
         let _ = sh_status!("Deposit submitted on L1; zone processing is asynchronous.");
         print_receipt(&receipt)
     }
@@ -396,7 +394,6 @@ impl WithdrawArgs {
             .send()
             .await?;
         let receipt = submitted_receipt("withdrawal", pending).await?;
-        ensure!(receipt.status(), "withdrawal reverted: {}", receipt.transaction_hash());
         let hash = receipt.transaction_hash();
         if let Some((l1_provider, from_block)) = wait {
             let _ = sh_status!("Withdrawal requested: {hash}; waiting for L1 delivery.");
@@ -424,20 +421,23 @@ impl WithdrawArgs {
     }
 }
 
+/// Waits for the receipt of a submitted `action` and fails if it reverted.
 async fn submitted_receipt(
     action: &str,
     pending: PendingTransactionBuilder<TempoNetwork>,
 ) -> Result<TempoTransactionReceipt> {
     let hash = *pending.tx_hash();
     let receipt = pending.with_timeout(Some(Duration::from_secs(120))).get_receipt();
-    tokio::time::timeout(Duration::from_secs(120), receipt)
+    let receipt = tokio::time::timeout(Duration::from_secs(120), receipt)
         .await
         .wrap_err_with(|| {
             format!("{action} {hash} was submitted; receipt polling timed out; do not resubmit")
         })?
         .wrap_err_with(|| {
             format!("{action} {hash} was submitted; receipt polling failed; do not resubmit")
-        })
+        })?;
+    ensure!(receipt.status(), "{action} reverted: {}", receipt.transaction_hash());
+    Ok(receipt)
 }
 
 fn validate_callback(data: &Bytes, gas_limit: u64) -> Result<()> {

@@ -630,15 +630,11 @@ async fn revoke(
         }
     };
 
-    if outcome == KeychainTxOutcome::Aborted {
-        // Automatic cleanup uses `Fail` and must report an aborted on-chain revoke.
-        if unprovisioned_policy == UnprovisionedKeyPolicy::Fail {
-            eyre::bail!("EIP-7702 authorization disclosure was declined");
-        }
-        return Ok(());
+    // Automatic cleanup uses `Fail` and must report an aborted on-chain revoke.
+    if outcome == KeychainTxOutcome::Aborted && unprovisioned_policy == UnprovisionedKeyPolicy::Fail
+    {
+        eyre::bail!("EIP-7702 authorization disclosure was declined");
     }
-
-    retire_session_entry(session_id)?;
     Ok(())
 }
 
