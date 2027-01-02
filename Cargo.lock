@@ -11148,7 +11148,7 @@ dependencies = [
 [[package]]
 name = "reth-chainspec"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -11253,7 +11253,7 @@ dependencies = [
 [[package]]
 name = "reth-concurrency"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -11270,7 +11270,7 @@ dependencies = [
 [[package]]
 name = "reth-concurrency-macros"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11280,7 +11280,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11294,7 +11294,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus-common"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11307,7 +11307,7 @@ dependencies = [
 [[package]]
 name = "reth-db-models"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -11320,7 +11320,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-consensus"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11336,7 +11336,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-forks"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-eip2124",
  "alloy-hardforks",
@@ -11349,7 +11349,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-primitives"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11362,7 +11362,7 @@ dependencies = [
 [[package]]
 name = "reth-evm"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11386,7 +11386,7 @@ dependencies = [
 [[package]]
 name = "reth-evm-ethereum"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11407,7 +11407,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-errors"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11420,7 +11420,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11439,7 +11439,7 @@ dependencies = [
 [[package]]
 name = "reth-network-peers"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11525,7 +11525,7 @@ dependencies = [
 [[package]]
 name = "reth-prune-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-primitives",
  "derive_more",
@@ -11554,7 +11554,7 @@ dependencies = [
 [[package]]
 name = "reth-stages-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-primitives",
  "bytes",
@@ -11567,7 +11567,7 @@ dependencies = [
 [[package]]
 name = "reth-static-file-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-primitives",
  "derive_more",
@@ -11581,7 +11581,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11604,7 +11604,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-errors"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -11620,7 +11620,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-common"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=9932dde7fa99edac61055d81ce446c76cb5ef99a#9932dde7fa99edac61055d81ce446c76cb5ef99a"
+source = "git+https://github.com/paradigmxyz/reth?rev=83faa4ab007174438fc6acfb4d14f05af2bcc043#83faa4ab007174438fc6acfb4d14f05af2bcc043"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -13891,7 +13891,7 @@ dependencies = [
 [[package]]
 name = "tempo-alloy"
 version = "1.18.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -13948,7 +13948,7 @@ dependencies = [
 [[package]]
 name = "tempo-chainspec"
 version = "1.18.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -13990,7 +13990,7 @@ dependencies = [
 [[package]]
 name = "tempo-contracts"
 version = "1.18.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -14007,7 +14007,7 @@ dependencies = [
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -14018,7 +14018,7 @@ dependencies = [
 [[package]]
 name = "tempo-evm"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14069,7 +14069,7 @@ dependencies = [
 [[package]]
 name = "tempo-hardfork"
 version = "1.18.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -14082,7 +14082,7 @@ dependencies = [
 [[package]]
 name = "tempo-nitro-attestation"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -14097,7 +14097,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -14122,7 +14122,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles-macros"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -14161,7 +14161,7 @@ dependencies = [
 [[package]]
 name = "tempo-primitives"
 version = "1.18.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=7544ace81b3f12fe9dc65dcf2e81bce28049cdb9#7544ace81b3f12fe9dc65dcf2e81bce28049cdb9"
+source = "git+https://github.com/tempoxyz/tempo?rev=0bfe7ff56c0e60c4d6135237977b290487d13b2e#0bfe7ff56c0e60c4d6135237977b290487d13b2e"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
