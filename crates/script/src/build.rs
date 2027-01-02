@@ -361,7 +361,8 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
         let sources = sources.map(|(name, source)| {
             (project.root().join(name), source.keccak256.parse().unwrap_or_default())
         });
-        let struct_defs = script_struct_defs(&analysis, &sources.collect::<Vec<_>>());
+        let is_library = |path: &Path| project.paths.has_library_ancestor(path);
+        let struct_defs = script_struct_defs(&analysis, &sources.collect::<Vec<_>>(), is_library);
         trace!(errors = analysis.dcx().err_count(), found = struct_defs.is_some(), "struct defs");
 
         let collect_sources = args.debug || script_config.config.tracing.decode_internal;

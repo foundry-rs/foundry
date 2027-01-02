@@ -4,7 +4,7 @@ use alloy_primitives::{B256, keccak256, map::HashSet};
 use foundry_common::fmt::{StructDefinitions, TypeDefMap};
 use solar::sema::{self, Compiler, Gcx, hir};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 use thiserror::Error;
@@ -182,10 +182,12 @@ impl<'gcx> StructDefinitionResolver<'gcx> {
 /// script. Returns `None` unless solar read exactly these sources without an error, as its structs
 /// are otherwise not the ones that the script can decode into. Every struct is kept, as the
 /// cheatcodes cannot see which one that is. The types of the fields are left out: a script takes
-/// their order, and arrays stay encoded as before.
+/// their order, and arrays stay encoded as before. `is_library` tells whether a file belongs to a
+/// library of the project.
 pub fn script_struct_defs(
     compiler: &Compiler,
     sources: &[(PathBuf, B256)],
+    is_library: impl Fn(&Path) -> bool,
 ) -> Option<StructDefinitions> {
     compiler.enter_sequential(|compiler| {
         compiler.dcx().has_errors().ok()?;
@@ -209,12 +211,19 @@ pub fn script_struct_defs(
             let names = gcx.hir.strukt(id).fields.iter().map(|&f| gcx.hir.variable(f).name);
             let fields = names.map(|name| Some((name?.to_string(), String::new())));
             let fields = fields.collect::<Option<Vec<_>>>()?;
-            // The first struct with the keys of an object gives the order of its fields. A script
-            // has always got them in alphabetical order, so one that declares its struct that way,
-            // as documented, has to keep its values: the key puts such structs first.
+            // The first struct with the keys of an object gives the order of its fields, and the
+            // key decides which one that is. The structs of the project come before those of its
+            // libraries, so that a library struct, such as `VmSafe.Rpc` of forge-std, does not
+            // override a struct with the same keys that the script declares. In both groups, the
+            // structs in alphabetical order come first: a script has always got the fields in that
+            // order, so one that declares its struct that way, as documented, keeps its values.
             let alphabetical = fields.is_sorted_by_key(|(name, _)| name);
+            let source = &gcx.sources[gcx.hir.strukt(id).source].file;
+            let library = source.name.as_real().is_some_and(&is_library);
             let name = resolver.get_fully_qualified_name(id);
-            let key = |alphabetical: bool| format!("{}{name}", u8::from(!alphabetical));
+            let key = |alphabetical: bool| {
+                format!("{}{}{name}", u8::from(library), u8::from(!alphabetical))
+            };
             // Structs can share a qualified name, and nothing looks up the key: the first one keeps
             // the name, and a later one gets its index.
             let later = defs.contains_key(&key(true)) || defs.contains_key(&key(false));
@@ -308,7 +317,7 @@ mod tests {
             // `Y` is before `x` among the keys of a parsed object.
             "contract Z { struct Sorted { bool Y; bool x; } struct Other { bool x; bool Y; } }",
         ]);
-        let defs = script_struct_defs(&compiler, &sources).unwrap();
+        let defs = script_struct_defs(&compiler, &sources, |_| false).unwrap();
 
         let fields = |fields: &[(String, String)]| {
             fields.iter().map(|(name, ty)| format!("{ty}{name}")).collect::<Vec<_>>()
@@ -322,6 +331,25 @@ mod tests {
     }
 
     #[test]
+    fn script_struct_defs_put_project_structs_before_library_structs() {
+        let (compiler, sources) = script_compiler(&[
+            "struct S { bool d; bool c; } struct B { bool e; bool f; }",
+            "struct S { bool h; bool g; } struct T { bool i; bool j; }",
+        ]);
+        let is_library = |path: &Path| path == Path::new("0.sol");
+        let defs = script_struct_defs(&compiler, &sources, is_library).unwrap();
+
+        // The structs of the project, `T` and the second `S`, are before those of the library,
+        // also with a qualified name that the library has too. In both groups, the struct with
+        // its fields in alphabetical order is first.
+        let names = |fields: &[(String, String)]| fields.iter().map(|f| f.0.clone()).collect();
+        assert_eq!(
+            defs.values().map(names).collect::<Vec<Vec<_>>>(),
+            [["i", "j"], ["h", "g"], ["e", "f"], ["d", "c"]]
+        );
+    }
+
+    #[test]
     fn script_struct_defs_need_the_compiled_sources_without_errors() {
         for source in [
             // Not parsed.
@@ -330,7 +358,7 @@ mod tests {
             "struct Unresolved { Missing[] y; uint256 x; }",
         ] {
             let (compiler, sources) = script_compiler(&["struct S { uint256 x; }", source]);
-            assert!(script_struct_defs(&compiler, &sources).is_none(), "{source}");
+            assert!(script_struct_defs(&compiler, &sources, |_| false).is_none(), "{source}");
         }
 
         let (compiler, sources) =
@@ -339,11 +367,12 @@ mod tests {
         let other = (PathBuf::from("other.sol"), keccak256("struct S { uint256 y; uint256 x; }"));
         // A source counts under its path, also with other content, or under its content.
         let renamed = (PathBuf::from("src/1.sol"), second.1);
-        assert!(script_struct_defs(&compiler, &[(first.0.clone(), other.1), renamed]).is_some());
+        let defs = |sources: &[(PathBuf, B256)]| script_struct_defs(&compiler, sources, |_| false);
+        assert!(defs(&[(first.0.clone(), other.1), renamed]).is_some());
         // Solar read a file that was not compiled, missed one, or read another one in its place.
-        assert!(script_struct_defs(&compiler, &sources[..1]).is_none());
+        assert!(defs(&sources[..1]).is_none());
         let more = [first.clone(), second.clone(), other.clone()];
-        assert!(script_struct_defs(&compiler, &more).is_none());
-        assert!(script_struct_defs(&compiler, &[first.clone(), other]).is_none());
+        assert!(defs(&more).is_none());
+        assert!(defs(&[first.clone(), other]).is_none());
     }
 }

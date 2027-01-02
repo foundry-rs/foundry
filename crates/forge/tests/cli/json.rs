@@ -433,3 +433,52 @@ Script ran successfully.
 
 "#]]);
 }
+
+// A script mostly decodes into a struct of its own, so the structs of the project are tried before
+// those of its libraries, whatever the order of their fields. Here the library has `Rpc` with the
+// keys of `Endpoint` in alphabetical order, as forge-std has `VmSafe.Rpc`. A struct that only the
+// library has still gives the order of its fields.
+#[forgetest]
+fn parse_json_prefers_project_struct_in_script(prj: _, cmd: _) {
+    prj.add_lib(
+        "vm/Vm.sol",
+        r#"
+interface Vm {
+    struct Rpc { string key; string url; }
+    struct Limits { uint256 perTx; uint256 perDay; }
+
+    function parseJson(string calldata json) external pure returns (bytes memory);
+}
+"#,
+    );
+    prj.add_script(
+        "Endpoint.s.sol",
+        r#"
+import {Vm} from "../lib/vm/Vm.sol";
+
+contract EndpointScript {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    struct Endpoint { string url; string key; }
+
+    function run() public pure returns (Endpoint memory endpoint, Vm.Limits memory limits) {
+        endpoint = abi.decode(vm.parseJson('{"url": "U", "key": "K"}'), (Endpoint));
+        limits = abi.decode(vm.parseJson('{"perDay": 100, "perTx": 7}'), (Vm.Limits));
+    }
+}
+"#,
+    );
+
+    cmd.args(["script", "EndpointScript"]).assert_success().stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+[GAS]
+
+== Return ==
+endpoint: struct EndpointScript.Endpoint Endpoint({ url: "U", key: "K" })
+limits: struct Vm.Limits Limits({ perTx: 7, perDay: 100 })
+
+"#]]);
+}
