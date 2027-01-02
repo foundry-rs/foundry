@@ -11,7 +11,7 @@ use foundry_common::{
 use foundry_config::fmt::{DocCommentStyle, IndentStyle, IntTypes};
 use solar::parse::{
     ast::{self, Span, Visit},
-    interface::{BytePos, data_structures::Never, source_map::SourceFile},
+    interface::{BytePos, SpannedOption, data_structures::Never, source_map::SourceFile},
     token,
 };
 use std::{
@@ -120,9 +120,9 @@ pub(super) struct State<'sess, 'ast> {
     directive_doc_groups: Vec<Span>,
     /// Source range copied verbatim by the latest run of contiguous `print_span` calls.
     copied: Option<Span>,
-    /// Start of each type in an expression, with the width that the printed spelling of its
-    /// integer types adds, in source order.
-    expr_int_types: Vec<(BytePos, isize)>,
+    /// Positions in expressions where the printed width differs from the source, with the width
+    /// that printing adds, in source order. See [`ExprWidthDeltas`].
+    expr_width_deltas: Vec<(BytePos, isize)>,
 
     // FORMATTING CONTEXT:
     // Whether the source file uses CRLF (`\r\n`) line endings.
@@ -218,24 +218,247 @@ impl Separator {
     }
 }
 
-/// Collects the types in expressions whose integer types the printer respells.
-struct ExprIntTypes<'a, 'sess, 'ast> {
+/// Collects the integer types in expressions that the printer respells, and the spaces between
+/// tokens that it adds or removes.
+struct ExprWidthDeltas<'a, 'sess, 'ast> {
     state: &'a State<'sess, 'ast>,
-    types: Vec<(BytePos, isize)>,
+    deltas: Vec<(BytePos, isize)>,
 }
 
-impl<'ast> Visit<'ast> for ExprIntTypes<'_, '_, '_> {
+impl ExprWidthDeltas<'_, '_, '_> {
+    /// Records the difference between the spaces from `lo` to `hi` and the printed ones.
+    ///
+    /// `printed` tells whether the printer puts a space there, and `at_break` whether the estimate
+    /// counts one if the source has a line break there. It counts a run of spaces as one.
+    ///
+    /// The difference is recorded at `pos`. That is a position before `lo` if the next expression
+    /// can start at `lo`, whose own width must not include it.
+    fn spaces(&mut self, pos: BytePos, lo: BytePos, hi: BytePos, printed: bool, at_break: bool) {
+        if lo > hi {
+            return;
+        }
+        let span = Span::new(lo, hi);
+        let Some(snip) = self.state.snippet(span) else { return };
+        // Comments have their own spacing, and disabled code is printed as written.
+        if !snip.trim().is_empty() || self.state.inline_config.is_disabled(span) {
+            return;
+        }
+        let measured = if snip.contains('\n') { at_break } else { !snip.is_empty() };
+        if printed != measured {
+            self.deltas.push((pos, isize::from(printed) - isize::from(measured)));
+        }
+    }
+
+    /// Records the spaces around the token from `lo` to `hi`, if there is one. `printed` tells
+    /// whether the printer puts a space before and after it.
+    fn around_token(&mut self, lo: BytePos, hi: BytePos, printed: (bool, bool)) {
+        if lo > hi {
+            return;
+        }
+        let Some(snip) = self.state.snippet(Span::new(lo, hi)) else { return };
+        if snip.contains("/*") || snip.contains("//") {
+            return;
+        }
+        let token = snip.trim();
+        if token.is_empty() {
+            return self.spaces(lo, lo, hi, printed.0 || printed.1, false);
+        }
+        // The estimate counts a space for a line break next to an operator, or after a comma.
+        let is_operator = |c: char| "&|=><+-*/%^?:".contains(c);
+        let before_at_break = token.starts_with(is_operator);
+        let after_at_break = token.ends_with(is_operator) || token.ends_with(',');
+        let token_lo = lo + (snip.len() - snip.trim_start().len()) as u32;
+        self.spaces(lo, lo, token_lo, printed.0, before_at_break);
+        self.spaces(lo, token_lo + token.len() as u32, hi, printed.1, after_at_break);
+    }
+
+    /// Records the spaces around the operator between two operands.
+    fn operator(&mut self, lhs: Span, rhs: Span) {
+        self.around_token(lhs.hi(), rhs.lo(), (true, true));
+    }
+
+    /// Records the spaces around the separator between two elements.
+    fn separator(&mut self, prev: Span, next: Span) {
+        self.around_token(prev.hi(), next.lo(), (false, true));
+    }
+
+    /// Records the spaces around a token, or between two, where the printer puts none.
+    fn no_spaces(&mut self, lo: BytePos, hi: BytePos) {
+        self.around_token(lo, hi, (false, false));
+    }
+
+    /// Records the spaces between the elements of a delimited list. Omitted tuple elements are not
+    /// in `elements`, and only an element after a comma has a space before it.
+    fn list(&mut self, list: Span, elements: impl Iterator<Item = Span>) {
+        let mut pos = list.lo() + 1;
+        for element in elements.map(Some).chain([None]) {
+            let next = element.map_or(list.hi() - 1, |element| element.lo());
+            let mut last_comma = None;
+            while pos < next
+                && let Some(comma) = self.state.find_uncommented_char(Span::new(pos, next), ',')
+            {
+                self.spaces(last_comma.unwrap_or(pos), pos, comma, false, last_comma.is_some());
+                pos = comma + 1;
+                last_comma = Some(comma);
+            }
+            let after_comma = last_comma.is_some();
+            let printed = after_comma && element.is_some();
+            self.spaces(last_comma.unwrap_or(pos), pos, next, printed, after_comma);
+            pos = element.map_or(next, |element| element.hi());
+        }
+    }
+
+    /// Records the spaces between `base` and the `open` delimiter after it, and returns the
+    /// position of that delimiter.
+    fn suffix(&mut self, base: Span, end: BytePos, open: char) -> Option<BytePos> {
+        let open = self.state.find_uncommented_char(Span::new(base.hi(), end), open)?;
+        self.no_spaces(base.hi(), open);
+        Some(open)
+    }
+
+    fn int_type(&mut self, ty: &ast::Type<'_>) {
+        let delta = self.state.int_type_delta(ty);
+        if delta != 0 {
+            self.deltas.push((ty.span.lo(), delta));
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ExprWidthDeltas<'_, '_, '_> {
     type BreakValue = Never;
 
+    fn visit_stmt(&mut self, stmt: &'ast ast::Stmt<'ast>) -> ControlFlow<Self::BreakValue> {
+        if let ast::StmtKind::Emit(path, args) | ast::StmtKind::Revert(path, args) = &stmt.kind {
+            self.no_spaces(path.span().hi(), args.span.lo());
+        }
+        self.walk_stmt(stmt)
+    }
+
     fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
-        if let ast::ExprKind::New(ty) | ast::ExprKind::Type(ty) | ast::ExprKind::TypeCall(ty) =
-            &expr.kind
-            && let delta = self.state.int_type_delta(ty)
-            && delta != 0
-        {
-            self.types.push((ty.span.lo(), delta));
+        let span = expr.span;
+        match &expr.kind {
+            ast::ExprKind::New(ty) => {
+                self.int_type(ty);
+                self.spaces(span.lo(), span.lo() + "new".len() as u32, ty.span.lo(), true, false);
+            }
+            ast::ExprKind::Delete(expr) => {
+                let lo = span.lo() + "delete".len() as u32;
+                self.spaces(span.lo(), lo, expr.span.lo(), true, false);
+            }
+            ast::ExprKind::Type(ty) => self.int_type(ty),
+            ast::ExprKind::TypeCall(ty) => {
+                self.int_type(ty);
+                self.no_spaces(span.lo() + "type".len() as u32, ty.span.lo());
+                self.no_spaces(ty.span.hi(), span.hi());
+            }
+            ast::ExprKind::Binary(lhs, op, rhs)
+                if self.state.config.pow_no_space && matches!(op.kind, ast::BinOpKind::Pow) =>
+            {
+                self.no_spaces(lhs.span.hi(), rhs.span.lo());
+            }
+            ast::ExprKind::Binary(lhs, _, rhs) | ast::ExprKind::Assign(lhs, _, rhs) => {
+                self.operator(lhs.span, rhs.span);
+            }
+            ast::ExprKind::Ternary(cond, then, els) => {
+                self.operator(cond.span, then.span);
+                self.operator(then.span, els.span);
+            }
+            ast::ExprKind::Unary(op, operand) => {
+                if op.kind.is_prefix() {
+                    self.no_spaces(op.span.lo(), operand.span.lo());
+                } else {
+                    self.no_spaces(operand.span.hi(), op.span.hi());
+                }
+            }
+            ast::ExprKind::Member(base, member) => {
+                self.no_spaces(base.span.hi(), member.span.lo());
+            }
+            ast::ExprKind::Call(callee, args) => {
+                self.no_spaces(callee.span.hi(), args.span.lo());
+            }
+            ast::ExprKind::CallOptions(callee, _) => {
+                self.suffix(callee.span, span.hi(), '{');
+            }
+            ast::ExprKind::Payable(args) => {
+                self.no_spaces(span.lo() + "payable".len() as u32, args.span.lo());
+            }
+            ast::ExprKind::Index(base, kind) => {
+                if let Some(open) = self.suffix(base.span, span.hi(), '[') {
+                    let index = Span::new(open, span.hi());
+                    match kind {
+                        ast::IndexKind::Index(expr) => {
+                            self.list(index, expr.iter().map(|expr| expr.span));
+                        }
+                        ast::IndexKind::Range(start, end) => {
+                            let start = start.as_ref().map(|expr| expr.span);
+                            let end = end.as_ref().map(|expr| expr.span);
+                            let (lo, hi) = (index.lo() + 1, index.hi() - 1);
+                            if let Some(start) = start {
+                                self.no_spaces(lo, start.lo());
+                            }
+                            // The colon.
+                            self.no_spaces(
+                                start.map_or(lo, |start| start.hi()),
+                                end.map_or(hi, |end| end.lo()),
+                            );
+                            if let Some(end) = end {
+                                self.no_spaces(end.hi(), hi);
+                            }
+                        }
+                    }
+                }
+            }
+            ast::ExprKind::Array(exprs) => self.list(span, exprs.iter().map(|expr| expr.span)),
+            ast::ExprKind::Tuple(exprs) => {
+                self.list(
+                    span,
+                    exprs.iter().filter_map(|expr| match expr {
+                        SpannedOption::Some(expr) => Some(expr.span),
+                        SpannedOption::None(_) => None,
+                    }),
+                );
+            }
+            _ => {}
         }
         self.walk_expr(expr)
+    }
+
+    fn visit_call_args(
+        &mut self,
+        args: &'ast ast::CallArgs<'ast>,
+    ) -> ControlFlow<Self::BreakValue> {
+        let span = args.span;
+        match &args.kind {
+            // The span is empty if there is no list, as in a modifier without arguments.
+            _ if span.lo() == span.hi() => {}
+            ast::CallArgsKind::Unnamed(exprs) => {
+                self.list(span, exprs.iter().map(|expr| expr.span));
+            }
+            ast::CallArgsKind::Named(args) => {
+                // Between the parentheses and the braces.
+                let after = args.last().map_or(span.lo(), |arg| arg.value.span.hi());
+                let open = self.state.find_uncommented_char(span, '{');
+                let close = self.state.find_uncommented_char(Span::new(after, span.hi()), '}');
+                if let (Some(open), Some(close)) = (open, close) {
+                    self.no_spaces(span.lo() + 1, open);
+                    self.no_spaces(close + 1, span.hi() - 1);
+                }
+            }
+        }
+        self.walk_call_args(args)
+    }
+
+    fn visit_named_args(
+        &mut self,
+        args: &'ast ast::NamedArgList<'ast>,
+    ) -> ControlFlow<Self::BreakValue> {
+        for arg in args.iter() {
+            self.separator(arg.name.span, arg.value.span);
+        }
+        for pair in args.windows(2) {
+            self.separator(pair[0].value.span, pair[1].name.span);
+        }
+        self.walk_named_args(args)
     }
 }
 
@@ -261,7 +484,7 @@ impl<'sess> State<'sess, '_> {
             cursor: SourcePos { pos: file.start_pos, enabled: true },
             directive_doc_groups,
             copied: None,
-            expr_int_types: Vec::new(),
+            expr_width_deltas: Vec::new(),
             has_crlf: false,
             contract: None,
             single_line_stmt: None,
@@ -605,10 +828,15 @@ impl<'sess> State<'sess, '_> {
         self.print_word(")");
     }
 
-    /// Account for brace spacing, ignoring literal and comment text.
-    fn brace_spacing_delta(
+    /// Account for brace spacing and repeated whitespace, ignoring literal and comment text.
+    ///
+    /// The printer puts at most one space between tokens, so a run of spaces or tabs in the
+    /// source, such as alignment padding, is measured as one column. Disabled code is copied as
+    /// written, so its runs keep their width. `pos` is the position of `line` in the source.
+    fn spacing_delta(
         &self,
         line: &str,
+        pos: BytePos,
         in_block_comment: &mut bool,
         quote: &mut Option<u8>,
     ) -> isize {
@@ -645,6 +873,22 @@ impl<'sess> State<'sess, '_> {
                 delimiter @ (b'\'' | b'"') => {
                     *quote = Some(delimiter);
                     i += 1;
+                }
+                b' ' | b'\t' => {
+                    let end = bytes[i..]
+                        .iter()
+                        .position(|b| !matches!(b, b' ' | b'\t'))
+                        .map_or(bytes.len(), |n| i + n);
+                    let run = Span::new(pos + BytePos(i as u32), pos + BytePos(end as u32));
+                    // The caller already trims the spaces next to a block comment.
+                    if end - i > 1
+                        && !bytes[..i].ends_with(b"*/")
+                        && !bytes[end..].starts_with(b"/*")
+                        && !self.inline_config.is_disabled(run)
+                    {
+                        delta -= (end - i - 1) as isize;
+                    }
+                    i = end;
                 }
                 b'{' | b'}' => {
                     let inner = if bytes[i] == b'{' {
@@ -701,14 +945,14 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
-    /// Records the types in expressions that the printer respells. `estimate_size` gets a span
-    /// and no parsed type, so it measures these types by their position.
-    fn record_expr_int_types<'ast>(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
-        let mut visitor = ExprIntTypes { state: self, types: Vec::new() };
+    /// Records where the printed width of expressions differs from the source. `estimate_size` gets
+    /// a span and no parsed expression, so it measures these differences by their position.
+    fn record_expr_width_deltas<'ast>(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
+        let mut visitor = ExprWidthDeltas { state: self, deltas: Vec::new() };
         let _ = visitor.visit_source_unit(source_unit);
-        let mut types = visitor.types;
-        types.sort_unstable_by_key(|&(pos, _)| pos);
-        self.expr_int_types = types;
+        let mut deltas = visitor.deltas;
+        deltas.sort_unstable_by_key(|&(pos, _)| pos);
+        self.expr_width_deltas = deltas;
     }
 
     fn estimate_type_size(&self, ty: &ast::Type<'_>) -> usize {
@@ -784,8 +1028,11 @@ impl<'sess> State<'sess, '_> {
                         break;
                     }
                 }
-                let brace_delta = self.brace_spacing_delta(line, &mut in_block_comment, &mut quote);
-                size = size.saturating_add_signed(brace_delta);
+                let offset = line.as_ptr() as usize - snip.as_ptr() as usize;
+                let pos = span.lo() + BytePos(offset as u32);
+                let spacing_delta =
+                    self.spacing_delta(line, pos, &mut in_block_comment, &mut quote);
+                size = size.saturating_add_signed(spacing_delta);
 
                 // Next line requires a line break if this one:
                 // - ends with a bracket and fmt config forces bracket spacing.
@@ -804,13 +1051,13 @@ impl<'sess> State<'sess, '_> {
                     _ => false,
                 };
             }
-            let first = self.expr_int_types.partition_point(|&(pos, _)| pos < span.lo());
-            let int_types = self.expr_int_types[first..]
+            let first = self.expr_width_deltas.partition_point(|&(pos, _)| pos < span.lo());
+            let expr_delta = self.expr_width_deltas[first..]
                 .iter()
                 .take_while(|&&(pos, _)| pos < span.hi())
                 .map(|&(_, delta)| delta)
                 .sum();
-            return size.saturating_add_signed(int_types);
+            return size.saturating_add_signed(expr_delta);
         }
 
         span.to_range().len()

@@ -2042,3 +2042,152 @@ fn variable_layout_measures_printed_int_types() {
     assert_eq!(format(source, path, config.clone()), expected);
     assert_eq!(format(expected, path, config), expected);
 }
+
+#[test]
+fn layout_measures_repeated_whitespace_as_one_space() {
+    // The padding after `gasInstructionCount` is printed as one space. Measured as written, the
+    // expression looks too wide for a line of its own, so the first pass split it and the second
+    // pass, reading the single space, moved it to its own line.
+    let source = r#"contract C {
+    function f() internal pure returns (uint256) {
+        unchecked {
+            return gasInstructionCount        * GAS_INSTRUCTION_SIZE
+                + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() internal pure returns (uint256) {
+        unchecked {
+            return
+                gasInstructionCount * GAS_INSTRUCTION_SIZE + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn layout_measures_moved_and_removed_spaces_as_printed() {
+    // The spaces before a separator, inside delimiters and around a member access are not printed.
+    // The space missing after `=` or `,` is not part of the expression that follows.
+    let source = r#"contract C {
+    function f() external {
+        (a ,b) = g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp ,y);
+        (a,b) = g( ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp,y );
+        ( a, b ) = g (ppppppppppppppppppppppppppppppppppppppppppppppppppp [ 0 ] . member, y);
+        (a, b) =g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) = g(pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp,h(y));
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppp[0].member, y);
+        (a, b) =
+            g(ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, y);
+        (a, b) =
+            g(pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp, h(y));
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn layout_measures_omitted_tuple_elements_as_printed() {
+    // No space is printed before an omitted element or the closing parenthesis.
+    let source = r#"contract C {
+    function f() external {
+        (
+            ,
+            offerFulfillments,
+            considerationFulfillments,
+            fulfillments,
+            remainingOfferComponents,
+        ) =
+            orderDetails.getFulfillments(
+                context.advancedOrdersSpace.strategy,
+                context.executionState.caller,
+                context.executionState.recipient,
+                context.fuzzParams.seed
+            );
+        (
+            vars.totalCollateralInBaseCurrency,
+            vars.totalDebtInBaseCurrency,
+            ,
+            ,
+            vars.healthFactor,
+
+        ) = GenericLogic.calculateUserAccountData(
+            reservesData, reservesList, eModeCategories, params.userEModeCategory, params.borrower
+        );
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        (, offerFulfillments, considerationFulfillments, fulfillments, remainingOfferComponents,) =
+            orderDetails.getFulfillments(
+                context.advancedOrdersSpace.strategy,
+                context.executionState.caller,
+                context.executionState.recipient,
+                context.fuzzParams.seed
+            );
+        (vars.totalCollateralInBaseCurrency, vars.totalDebtInBaseCurrency,,, vars.healthFactor,) =
+            GenericLogic.calculateUserAccountData(
+                reservesData,
+                reservesList,
+                eModeCategories,
+                params.userEModeCategory,
+                params.borrower
+            );
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 100, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn layout_measures_missing_spaces_as_printed() {
+    // Both statements print 121 columns wide on one line. The first condition has as many extra
+    // spaces as missing ones, and the second has more missing ones.
+    let source = r#"contract C {
+    function f() external {
+        if (_allocation.vestingRate >   1000*1e18 || _allocation.unlockRate > 1000 * 1e18) revert MetaVesT_RateTooHigh();
+        if (_allocation.vestingRate >  1000*1e18 || _allocation.unlockRate > 1000*1e18) revert MetaVesT_RateTooHigh();
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        if (_allocation.vestingRate > 1000 * 1e18 || _allocation.unlockRate > 1000 * 1e18) {
+            revert MetaVesT_RateTooHigh();
+        }
+        if (_allocation.vestingRate > 1000 * 1e18 || _allocation.unlockRate > 1000 * 1e18) {
+            revert MetaVesT_RateTooHigh();
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
