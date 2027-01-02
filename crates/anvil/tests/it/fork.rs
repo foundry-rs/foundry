@@ -74,7 +74,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -5593,6 +5593,164 @@ async fn test_fork_dump_keeps_fetched_state_after_rollback_and_revert() {
             U256::from(7),
             "revert: {revert}"
         );
+    }
+}
+
+// A canonical hash still works when the upstream raw methods accept only block numbers.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_debug_raw_header_and_block_by_hash_on_number_only_upstream() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    origin_api.mine_one().await.unwrap();
+    origin_api.mine_one().await.unwrap();
+    let origin = origin_handle.http_provider();
+    let block_hash = origin.get_block(BlockId::number(1)).await.unwrap().unwrap().header.hash;
+    let hash_id = BlockId::hash(block_hash);
+    let hash_id_json = json!(hash_id);
+    let endpoint = origin_handle.http_endpoint();
+    let client = reqwest::Client::new();
+    let router = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let endpoint = endpoint.clone();
+            let client = client.clone();
+            let hash_id_json = hash_id_json.clone();
+            async move {
+                if matches!(
+                    request.get("method").and_then(Value::as_str),
+                    Some("debug_getRawHeader" | "debug_getRawBlock")
+                ) && request.get("params").and_then(Value::as_array).and_then(|p| p.first())
+                    == Some(&hash_id_json)
+                {
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": -32602, "message": "block number required" },
+                    }));
+                }
+                Json(forward_rpc(&client, endpoint, &request).await)
+            }
+        }),
+    );
+    let fork_url = serve_router(router).await.0;
+    let (_fork_api, fork_handle) =
+        spawn(fork_of(fork_url).with_fork_block_number(Some(2u64))).await;
+    let fork = fork_handle.http_provider();
+    for method in ["debug_getRawHeader", "debug_getRawBlock"] {
+        let expected: Bytes = origin.client().request(method, (BlockId::number(1),)).await.unwrap();
+        let actual: Bytes = fork.client().request(method, (hash_id,)).await.unwrap();
+        assert_eq!(actual, expected, "{method}");
+    }
+}
+
+// A pre-fork hash must not return the canonical block at the same height after a reorg.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_debug_raw_header_and_block_by_noncanonical_hash() {
+    let config = NodeConfig::test().with_genesis_timestamp(Some(1_710_374_401u64));
+    let (canonical_api, canonical_handle) = spawn(config.clone()).await;
+    let (side_api, side_handle) = spawn(config).await;
+    canonical_api.evm_set_next_block_timestamp(1_710_374_402).unwrap();
+    side_api.evm_set_next_block_timestamp(1_710_374_403).unwrap();
+    canonical_api.mine_one().await.unwrap();
+    side_api.mine_one().await.unwrap();
+    canonical_api.mine_one().await.unwrap();
+
+    let canonical = canonical_handle.http_provider();
+    let side = side_handle.http_provider();
+    let canonical_block = canonical.get_block(BlockId::number(1)).await.unwrap().unwrap();
+    let side_block = side.get_block(BlockId::number(1)).await.unwrap().unwrap();
+    let side_hash = side_block.header.hash;
+    assert_ne!(side_hash, canonical_block.header.hash);
+    assert_eq!(side_block.header.parent_hash, canonical_block.header.parent_hash);
+    let side_block_full = side.get_block(BlockId::number(1)).full().await.unwrap().unwrap();
+    let side_block_json = serde_json::to_value(side_block).unwrap();
+    let side_block_full_json = serde_json::to_value(side_block_full).unwrap();
+    let side_id = BlockId::hash(side_hash);
+    let side_id_json = json!(side_id);
+    let side_hash_json = json!(side_hash);
+    let expected_header: Bytes =
+        side.client().request("debug_getRawHeader", (side_id,)).await.unwrap();
+    let expected_block: Bytes =
+        side.client().request("debug_getRawBlock", (side_id,)).await.unwrap();
+    let header_json = json!(expected_header);
+    let block_json = json!(expected_block);
+    let endpoint = canonical_handle.http_endpoint();
+    let client = reqwest::Client::new();
+    let reject_raw_hash = Arc::new(AtomicBool::new(false));
+    let proxy_reject_raw_hash = reject_raw_hash.clone();
+    let router = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let endpoint = endpoint.clone();
+            let client = client.clone();
+            let side_block_json = side_block_json.clone();
+            let side_block_full_json = side_block_full_json.clone();
+            let side_id_json = side_id_json.clone();
+            let side_hash_json = side_hash_json.clone();
+            let header_json = header_json.clone();
+            let block_json = block_json.clone();
+            let reject_raw_hash = proxy_reject_raw_hash.clone();
+            async move {
+                let params = request.get("params").and_then(Value::as_array);
+                if reject_raw_hash.load(Ordering::SeqCst)
+                    && matches!(
+                        request.get("method").and_then(Value::as_str),
+                        Some("debug_getRawHeader" | "debug_getRawBlock")
+                    )
+                    && params.and_then(|p| p.first()) == Some(&side_id_json)
+                {
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": -32602, "message": "block number required" },
+                    }));
+                }
+                let selected = match request.get("method").and_then(Value::as_str) {
+                    Some("eth_getBlockByHash")
+                        if params.and_then(|p| p.first()) == Some(&side_hash_json) =>
+                    {
+                        if params.and_then(|p| p.get(1)) == Some(&Value::Bool(true)) {
+                            Some(side_block_full_json)
+                        } else {
+                            Some(side_block_json)
+                        }
+                    }
+                    Some("debug_getRawHeader")
+                        if params.and_then(|p| p.first()) == Some(&side_id_json) =>
+                    {
+                        Some(header_json)
+                    }
+                    Some("debug_getRawBlock")
+                        if params.and_then(|p| p.first()) == Some(&side_id_json) =>
+                    {
+                        Some(block_json)
+                    }
+                    _ => None,
+                };
+                if let Some(result) = selected {
+                    return Json(
+                        json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
+                    );
+                }
+                Json(forward_rpc(&client, endpoint, &request).await)
+            }
+        }),
+    );
+    let fork_url = serve_router(router).await.0;
+
+    let (_fork_api, fork_handle) =
+        spawn(fork_of(fork_url).with_fork_block_number(Some(2u64))).await;
+    let fork = fork_handle.http_provider();
+    let actual_header: Bytes =
+        fork.client().request("debug_getRawHeader", (side_id,)).await.unwrap();
+    let actual_block: Bytes = fork.client().request("debug_getRawBlock", (side_id,)).await.unwrap();
+    assert_eq!(actual_header, expected_header);
+    assert_eq!(actual_block, expected_block);
+
+    // If hash-based raw calls fail, the canonical bytes at this height are not a safe fallback.
+    reject_raw_hash.store(true, Ordering::SeqCst);
+    for method in ["debug_getRawHeader", "debug_getRawBlock"] {
+        let error = fork.client().request::<_, Bytes>(method, (side_id,)).await.unwrap_err();
+        assert_eq!(error.as_error_resp().unwrap().code, -32602, "{method}");
     }
 }
 
