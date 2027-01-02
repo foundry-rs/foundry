@@ -1,15 +1,7 @@
 use super::symbolic_helpers::{
-    assert_symbolic_witness, json_test_result, symbolic_test, symbolic_test_json,
+    assert_suites, assert_symbolic_witness, json_test_result, symbolic_test, symbolic_test_json,
 };
-use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
-
-/// Asserts that the output contains each suite block, in any order of the suites.
-fn assert_suites(mut output: OutputAssert, suites: &[&str]) -> OutputAssert {
-    for suite in suites {
-        output = output.stdout_eq(format!("...\n{suite}...\n"));
-    }
-    output
-}
+use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
 // Precompiles run on concrete inputs and accept symbolic inputs, sizes, and payloads, and the
 // ecrecover checks agree with a fuzz run over the same properties. Witnesses that a precompile

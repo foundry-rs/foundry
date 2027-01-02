@@ -7,12 +7,14 @@ use super::{
     symbolic_helpers::{assert_symbolic_witness, json_test_result, symbolic_contract},
     symbolic_live::TWO_STEP,
 };
-use alloy_primitives::{hex, keccak256};
+use alloy_primitives::{Address, address, hex, keccak256};
 use foundry_test_utils::{forgetest_init, util::OutputExt};
+use serde_json::{Value, json};
 
 #[cfg(unix)]
 use std::{
     os::unix::fs::PermissionsExt,
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
@@ -95,21 +97,12 @@ exec sleep 10
 #[forgetest_init]
 fn symbolic_invariant_checks_easy_path_before_deferred_sibling(prj: _, cmd: _) {
     let solver = prj.root().join("slow-solver");
-    std::fs::write(
+    write_solver(
         &solver,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf 'mock solver\n'
-    exit 0
-fi
-cat >"$0.query"
-printf 'unknown\n'
-"#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&solver).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&solver, permissions).unwrap();
+        "mock solver",
+        r#"cat >"$0.query"
+printf 'unknown\n'"#,
+    );
 
     prj.update_config(|config| {
         config.invariant.runs = 0;
@@ -383,67 +376,12 @@ contract SymbolicSingleCallArtifactEnv is Test {
 
     let artifact_path = prj.root().join("single-call-env-artifact.json");
     let selector = keccak256(b"checkEnv()");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "single_call",
-        "test": {
-            "contract": "test/SymbolicSingleCallArtifactEnv.t.sol:SymbolicSingleCallArtifactEnv",
-            "test": "checkEnv()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 0,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
+    let artifact = replay_artifact(
+        "single_call",
+        "test/SymbolicSingleCallArtifactEnv.t.sol:SymbolicSingleCallArtifactEnv",
+        "checkEnv()",
+        0,
+        &[json!({
             "warp": "0x7",
             "roll": "0xb",
             "sender": "0x0000000000000000000000000000000000000b0b",
@@ -455,8 +393,8 @@ contract SymbolicSingleCallArtifactEnv is Test {
             "signature": "checkEnv()",
             "args": "",
             "raw_args": ""
-        }]
-    });
+        })],
+    );
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
 
     let stdout = cmd
@@ -582,150 +520,50 @@ contract SymbolicArtifactFailOnRevert is Test {
     );
 
     let artifact_path = prj.root().join("fail-on-revert-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactFailOnRevert.t.sol:SymbolicArtifactFailOnRevert",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": "boom"
-        },
-        "replay_semantics": {
-            "fail_on_revert": true
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-                "calldata": "0x1d2aa5b3",
-                "value": null,
-                "contract_name": "SymbolicArtifactFailOnRevert",
-                "function_name": "skip",
-                "signature": "skip()",
-                "args": "",
-                "raw_args": ""
-            },
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "SymbolicArtifactFailOnRevert",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            }
-        ]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+    let step = step_call("SymbolicArtifactFailOnRevert");
+    let mut skip = step.clone();
+    skip["calldata"] = json!("0x1d2aa5b3");
+    skip["function_name"] = json!("skip");
+    skip["signature"] = json!("skip()");
+    let mut artifact = replay_artifact(
+        "sequence",
+        "test/SymbolicArtifactFailOnRevert.t.sol:SymbolicArtifactFailOnRevert",
+        "invariant_noop()",
+        1,
+        &[skip, step],
+    );
+    artifact["replay"]["reason"] = json!("boom");
+    artifact["replay_semantics"]["fail_on_revert"] = json!(true);
 
     let mut bare_contract_artifact = artifact.clone();
-    bare_contract_artifact["test"]["contract"] = serde_json::json!("SymbolicArtifactFailOnRevert");
+    bare_contract_artifact["test"]["contract"] = json!("SymbolicArtifactFailOnRevert");
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&bare_contract_artifact).unwrap())
         .unwrap();
-    let stderr = cmd
-        .forge_fuse()
+    cmd.forge_fuse()
         .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
         .assert_failure()
-        .get_output()
-        .stderr_lossy();
-    assert!(stderr.contains("test.contract must be `path:Contract`"), "{stderr}");
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+        .stderr_eq(str![[r#"
+Error: symbolic counterexample artifact [..]fail-on-revert-artifact.json test.contract must be `path:Contract`, got `SymbolicArtifactFailOnRevert`
 
-    let output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_noop()");
-    assert_eq!(result["status"], "Failure");
-    assert!(result["kind"].get("Invariant").is_some(), "{result}");
-    assert_eq!(result["kind"]["Invariant"]["runs"], 1);
-    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
-    assert_eq!(result["kind"]["Invariant"]["reverts"], 1);
-    assert!(result["kind"].get("Unit").is_none(), "{result}");
+"#]]);
 
-    let fixed_artifact_path = prj.root().join("fixed-artifact.json");
-    let mut fixed_artifact = artifact;
-    fixed_artifact["replay_semantics"]["fail_on_revert"] = serde_json::json!(false);
-    std::fs::write(&fixed_artifact_path, serde_json::to_vec_pretty(&fixed_artifact).unwrap())
-        .unwrap();
-
-    let output = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--json",
-            "--replay-symbolic-artifact",
-            fixed_artifact_path.to_str().unwrap(),
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_noop()");
-    assert_eq!(result["status"], "Success");
-    assert!(result["kind"].get("Invariant").is_some(), "{result}");
-    assert_eq!(result["kind"]["Invariant"]["runs"], 1);
-    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
-    assert_eq!(result["kind"]["Invariant"]["reverts"], 1);
-    assert!(result["kind"].get("Unit").is_none(), "{result}");
+    for (path, fail_on_revert, status) in [
+        (artifact_path, true, "Failure"),
+        (prj.root().join("fixed-artifact.json"), false, "Success"),
+    ] {
+        artifact["replay_semantics"]["fail_on_revert"] = json!(fail_on_revert);
+        std::fs::write(&path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+        let replay =
+            cmd.forge_fuse().args(["test", "--json", "--replay-symbolic-artifact"]).arg(path);
+        let output = if fail_on_revert { replay.assert_failure() } else { replay.assert_success() };
+        let result = json_test_result(&output.get_output().stdout, "invariant_noop()");
+        assert_eq!(result["status"], status);
+        assert!(result["kind"].get("Invariant").is_some(), "{result}");
+        assert_eq!(result["kind"]["Invariant"]["runs"], 1);
+        assert_eq!(result["kind"]["Invariant"]["calls"], 2);
+        assert_eq!(result["kind"]["Invariant"]["reverts"], 1);
+        assert!(result["kind"].get("Unit").is_none(), "{result}");
+    }
 }
 
 #[forgetest_init]
@@ -750,82 +588,15 @@ contract SymbolicArtifactBracketPath is Test {
     );
 
     let artifact_path = prj.root().join("bracketed-path-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifact[Replay].t.sol:SymbolicArtifactBracketPath",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": "boom"
-        },
-        "replay_semantics": {
-            "fail_on_revert": true
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "SymbolicArtifactBracketPath",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            }
-        ]
-    });
+    let mut artifact = replay_artifact(
+        "sequence",
+        "test/SymbolicArtifact[Replay].t.sol:SymbolicArtifactBracketPath",
+        "invariant_noop()",
+        1,
+        &[step_call("SymbolicArtifactBracketPath")],
+    );
+    artifact["replay"]["reason"] = json!("boom");
+    artifact["replay_semantics"]["fail_on_revert"] = json!(true);
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
 
     let stdout = cmd
@@ -857,107 +628,41 @@ contract SymbolicArtifactStaleTarget is Test {
 "#,
     );
 
-    let artifact_path = prj.root().join("stale-sequence-selector-artifact.json");
-    let mut artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactStaleTarget.t.sol:SymbolicArtifactStaleTarget",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
-            "warp": null,
-            "roll": null,
-            "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-            "calldata": "0xffffffff",
-            "value": null,
-            "contract_name": "SymbolicArtifactStaleTarget",
-            "function_name": "step",
-            "signature": "step()",
-            "args": "",
-            "raw_args": ""
-        }]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+    for (file, selector, target) in [
+        (
+            "stale-sequence-selector-artifact.json",
+            "0xffffffff",
+            "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+        ),
+        (
+            "stale-sequence-target-artifact.json",
+            "0xe25fe175",
+            "0x0000000000000000000000000000000000000000",
+        ),
+    ] {
+        let artifact_path = prj.root().join(file);
+        let mut step = step_call("SymbolicArtifactStaleTarget");
+        step["calldata"] = json!(selector);
+        step["target"] = json!(target);
+        let artifact = replay_artifact(
+            "sequence",
+            "test/SymbolicArtifactStaleTarget.t.sol:SymbolicArtifactStaleTarget",
+            "invariant_noop()",
+            1,
+            &[step],
+        );
+        std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
 
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("targets unknown function"), "{stdout}");
-
-    let stale_target_artifact_path = prj.root().join("stale-sequence-target-artifact.json");
-    artifact["calls"][0]["target"] =
-        serde_json::json!("0x0000000000000000000000000000000000000000");
-    artifact["calls"][0]["calldata"] = serde_json::json!("0xe25fe175");
-    std::fs::write(&stale_target_artifact_path, serde_json::to_vec_pretty(&artifact).unwrap())
-        .unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", stale_target_artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("targets unknown function"), "{stdout}");
+        cmd.forge_fuse()
+            .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+            .assert_failure()
+            .stdout_eq(format!(r#"...
+Ran 1 test for test/SymbolicArtifactStaleTarget.t.sol:SymbolicArtifactStaleTarget
+[FAIL: sequence symbolic artifact call 1 targets unknown function {selector} on {target}] invariant_noop() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#));
+    }
 }
 
 #[forgetest_init]
@@ -989,110 +694,35 @@ contract SymbolicArtifactForbiddenSender is Test {
 "#,
     );
 
-    let artifact_path = prj.root().join("forbidden-sequence-sender-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactForbiddenSender.t.sol:SymbolicArtifactForbiddenSender",
-            "test": "invariant_notDrained()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
-            "warp": null,
-            "roll": null,
-            "sender": "0x0000000000000000000000000000000000000b0b",
-            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-            "calldata": "0xe25fe175",
-            "value": null,
-            "contract_name": "SymbolicArtifactForbiddenSender",
-            "function_name": "step",
-            "signature": "step()",
-            "args": "",
-            "raw_args": ""
-        }]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+    for (file, sender) in [
+        (
+            "forbidden-sequence-sender-artifact.json",
+            address!("0000000000000000000000000000000000000b0b"),
+        ),
+        ("zero-sequence-sender-artifact.json", Address::ZERO),
+    ] {
+        let artifact_path = prj.root().join(file);
+        let mut step = step_call("SymbolicArtifactForbiddenSender");
+        step["sender"] = json!(sender);
+        let artifact = replay_artifact(
+            "sequence",
+            "test/SymbolicArtifactForbiddenSender.t.sol:SymbolicArtifactForbiddenSender",
+            "invariant_notDrained()",
+            1,
+            &[step],
+        );
+        std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
 
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("uses forbidden sender"), "{stdout}");
-
-    let zero_sender_artifact_path = prj.root().join("zero-sequence-sender-artifact.json");
-    let mut zero_sender_artifact = artifact;
-    zero_sender_artifact["calls"][0]["sender"] =
-        serde_json::json!("0x0000000000000000000000000000000000000000");
-    std::fs::write(
-        &zero_sender_artifact_path,
-        serde_json::to_vec_pretty(&zero_sender_artifact).unwrap(),
-    )
-    .unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", zero_sender_artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("uses forbidden sender"), "{stdout}");
+        cmd.forge_fuse()
+            .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+            .assert_failure()
+            .stdout_eq(format!(r#"...
+Ran 1 test for test/SymbolicArtifactForbiddenSender.t.sol:SymbolicArtifactForbiddenSender
+[FAIL: sequence symbolic artifact call 1 uses forbidden sender {sender}] invariant_notDrained() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#));
+    }
 }
 
 #[forgetest_init]
@@ -1145,95 +775,19 @@ contract SymbolicArtifactCreatedTarget is Test {
     );
 
     let artifact_path = prj.root().join("created-sequence-target-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactCreatedTarget.t.sol:SymbolicArtifactCreatedTarget",
-            "test": "invariant_notTripped()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 2,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x0000000000000000000000000000000000000b0b",
-                "target": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "Spawner",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            },
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x0000000000000000000000000000000000000b0b",
-                "target": "0x104fBc016F4bb334D775a19E8A6510109AC63E00",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "CreatedTarget",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            }
-        ]
-    });
+    let mut spawn = step_call("Spawner");
+    spawn["sender"] = json!("0x0000000000000000000000000000000000000b0b");
+    spawn["target"] = json!("0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f");
+    let mut step = step_call("CreatedTarget");
+    step["sender"] = spawn["sender"].clone();
+    step["target"] = json!("0x104fBc016F4bb334D775a19E8A6510109AC63E00");
+    let artifact = replay_artifact(
+        "sequence",
+        "test/SymbolicArtifactCreatedTarget.t.sol:SymbolicArtifactCreatedTarget",
+        "invariant_notTripped()",
+        2,
+        &[spawn, step],
+    );
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
 
     let stdout = cmd
@@ -1270,80 +824,13 @@ contract SymbolicArtifactNetworkReplay is Test {
     );
 
     let artifact_path = prj.root().join("network-replay-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactNetworkReplay.t.sol:SymbolicArtifactNetworkReplay",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
-            "warp": null,
-            "roll": null,
-            "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-            "calldata": "0xe25fe175",
-            "value": null,
-            "contract_name": "SymbolicArtifactNetworkReplay",
-            "function_name": "step",
-            "signature": "step()",
-            "args": "",
-            "raw_args": ""
-        }]
-    });
+    let artifact = replay_artifact(
+        "sequence",
+        "test/SymbolicArtifactNetworkReplay.t.sol:SymbolicArtifactNetworkReplay",
+        "invariant_noop()",
+        1,
+        &[step_call("SymbolicArtifactNetworkReplay")],
+    );
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
 
     let stdout = cmd
@@ -1367,19 +854,7 @@ contract SymbolicArtifactNetworkReplay is Test {
 #[forgetest_init]
 fn symbolic_bounds_hard_arith_witness_search(prj: _, cmd: _) {
     let solver = prj.root().join("unknown-solver");
-    std::fs::write(
-        &solver,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf 'mock solver\n'
-    exit 0
-fi
-cat >/dev/null
-printf 'unknown\n'
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_solver(&solver, "mock solver", "cat >/dev/null\nprintf 'unknown\\n'");
     prj.update_config(|config| {
         config.symbolic.solver_command = Some(solver.display().to_string());
     });
@@ -1489,20 +964,7 @@ contract SymbolicFallbackLargeMiss {
 #[forgetest_init]
 fn symbolic_bounds_search_after_solver_unknown(prj: _, cmd: _) {
     let solver = prj.root().join("slow-unknown-solver");
-    std::fs::write(
-        &solver,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf 'mock solver\n'
-    exit 0
-fi
-cat >/dev/null
-sleep 1
-printf 'unknown\n'
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_solver(&solver, "mock solver", "cat >/dev/null\nsleep 1\nprintf 'unknown\\n'");
     prj.update_config(|config| {
         config.symbolic.solver_command = Some(solver.display().to_string());
         config.symbolic.timeout = Some(2);
@@ -1556,18 +1018,7 @@ fn symbolic_bounds_write_to_unresponsive_solver(prj: _, cmd: _) {
     let bin = prj.root().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let solver = bin.join("z3");
-    std::fs::write(
-        &solver,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf 'mock solver\n'
-    exit 0
-fi
-exec sleep 30
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_solver(&solver, "mock solver", "exec sleep 30");
     prj.update_config(|config| {
         config.symbolic.timeout = Some(2);
         config.symbolic.max_depth = 2_000_000;
@@ -1613,19 +1064,7 @@ contract SymbolicLargeQuery {
 #[forgetest_init]
 fn symbolic_reports_undecided_path_before_revert_all(prj: _, cmd: _) {
     let solver = prj.root().join("unknown-solver");
-    std::fs::write(
-        &solver,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf 'mock solver\n'
-    exit 0
-fi
-cat >/dev/null
-printf 'unknown\n'
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_solver(&solver, "mock solver", "cat >/dev/null\nprintf 'unknown\\n'");
     prj.update_config(|config| {
         config.symbolic.solver_command = Some(solver.display().to_string());
     });
@@ -1725,229 +1164,119 @@ contract SymbolicPersistentSession {
 
     let base_path = std::env::var("PATH").unwrap();
 
-    // 1. Bitwuzla >= 0.10.0 reuses one persistent process across `(reset)` with quoted echo output.
-    let bin_v10 = prj.root().join("bin-v10");
-    std::fs::create_dir(&bin_v10).unwrap();
-    let v10_pids = prj.root().join("bitwuzla-v10.pids");
-    let bitwuzla_v10 = bin_v10.join("bitwuzla");
-    std::fs::write(
-        &bitwuzla_v10,
+    let mut run = |bin: &Path, solver: [&str; 2]| {
+        cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin.display()));
+        let output = cmd
+            .args(["test", "--symbolic", "--json"])
+            .args(solver)
+            .args(["--match-contract", "SymbolicPersistentSession"])
+            .assert_success();
+        let result =
+            json_test_result(&output.get_output().stdout, "checkMultiQuery(uint256,uint256,uint8)");
+        assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+        result
+    };
+    let queries = |result: Value| {
+        let count = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+        assert!(count >= 2, "expected multiple SMT queries, got {result}");
+        count
+    };
+    let persistent = |pids: &Path, echo: &str| {
         format!(
-            r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf '0.10.0\n'
-    exit 0
-fi
-printf '%s\n' "$$" >> '{}'
+            r#"printf '%s\n' "$$" >> '{}'
 while IFS= read -r line; do
     case "$line" in
         "(check-sat)") printf 'unsat\n' ;;
-        "(echo \"foundry-query-complete\")") printf '"foundry-query-complete"\n' ;;
+        "(echo \"foundry-query-complete\")") printf '{echo}\n' ;;
     esac
-done
-"#,
-            v10_pids.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&bitwuzla_v10, std::fs::Permissions::from_mode(0o755)).unwrap();
+done"#,
+            pids.display()
+        )
+    };
+    let bitwuzla = ["--symbolic-solver", "bitwuzla"];
+    let quoted = "\"foundry-query-complete\"";
 
-    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_v10.display()));
-    let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--symbolic-solver",
-            "bitwuzla",
-            "--match-contract",
-            "SymbolicPersistentSession",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
-    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
-    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
-    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
-    let pids = std::fs::read_to_string(&v10_pids).unwrap();
+    // Bitwuzla >= 0.10.0 reuses one persistent process across `(reset)` with quoted echo output.
+    let bin = prj.root().join("bin-v10");
+    std::fs::create_dir(&bin).unwrap();
+    let pids = prj.root().join("bitwuzla-v10.pids");
+    write_solver(&bin.join("bitwuzla"), "0.10.0", &persistent(&pids, quoted));
+    let smt_queries = queries(run(&bin, bitwuzla));
+    let pids = std::fs::read_to_string(pids).unwrap();
     assert_eq!(
         pids.lines().count(),
         1,
-        "expected bitwuzla >= 0.10.0 to reuse one persistent session across {smt_queries} queries, got:\n{pids}"
+        "expected one persistent session across {smt_queries} queries, got:\n{pids}"
     );
 
-    // 2. Bitwuzla < 0.10.0 stays one-shot per query to avoid the upstream `(reset)` UAF.
-    let bin_v09 = prj.root().join("bin-v09");
-    std::fs::create_dir(&bin_v09).unwrap();
-    let v09_pids = prj.root().join("bitwuzla-v09.pids");
-    let bitwuzla_v09 = bin_v09.join("bitwuzla");
-    std::fs::write(
-        &bitwuzla_v09,
-        format!(
-            r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf '0.9.1\n'
-    exit 0
-fi
-printf '%s\n' "$$" >> '{}'
+    // Bitwuzla < 0.10.0 stays one-shot per query to avoid the upstream `(reset)` UAF.
+    let bin = prj.root().join("bin-v09");
+    std::fs::create_dir(&bin).unwrap();
+    let pids = prj.root().join("bitwuzla-v09.pids");
+    write_solver(
+        &bin.join("bitwuzla"),
+        "0.9.1",
+        &format!(
+            r#"printf '%s\n' "$$" >> '{}'
 cat >/dev/null
-printf 'unsat\n'
-"#,
-            v09_pids.display()
+printf 'unsat\n'"#,
+            pids.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&bitwuzla_v09, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_v09.display()));
-    let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--symbolic-solver",
-            "bitwuzla",
-            "--match-contract",
-            "SymbolicPersistentSession",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
-    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
-    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
-    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
-    let pids = std::fs::read_to_string(&v09_pids).unwrap();
+    );
+    let smt_queries = queries(run(&bin, bitwuzla));
+    let pids = std::fs::read_to_string(pids).unwrap();
     assert_eq!(
         pids.lines().count() as u64,
         smt_queries,
-        "expected bitwuzla 0.9.1 to spawn one process per query, got:\n{pids}"
+        "expected one process per query, got:\n{pids}"
     );
 
-    // 3. Portfolio mode reuses persistent sessions for both z3 and bitwuzla >= 0.10.0.
-    let bin_port = prj.root().join("bin-port");
-    std::fs::create_dir(&bin_port).unwrap();
-    let port_z3_pids = prj.root().join("port-z3.pids");
-    let port_bz_pids = prj.root().join("port-bz.pids");
-    let mock_z3 = bin_port.join("z3");
-    std::fs::write(
-        &mock_z3,
-        format!(
-            r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf 'Z3 version 4.13.0\n'
-    exit 0
-fi
-printf '%s\n' "$$" >> '{}'
-while IFS= read -r line; do
-    case "$line" in
-        "(check-sat)") printf 'unsat\n' ;;
-        "(echo \"foundry-query-complete\")") printf 'foundry-query-complete\n' ;;
-    esac
-done
-"#,
-            port_z3_pids.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_z3, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mock_bz = bin_port.join("bitwuzla");
-    std::fs::write(
-        &mock_bz,
-        format!(
-            r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf '0.11.0\n'
-    exit 0
-fi
-printf '%s\n' "$$" >> '{}'
-while IFS= read -r line; do
-    case "$line" in
-        "(check-sat)") printf 'unsat\n' ;;
-        "(echo \"foundry-query-complete\")") printf '"foundry-query-complete"\n' ;;
-    esac
-done
-"#,
-            port_bz_pids.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_bz, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Portfolio mode reuses persistent sessions for both z3 and bitwuzla >= 0.10.0.
+    let bin = prj.root().join("bin-port");
+    std::fs::create_dir(&bin).unwrap();
+    let z3 = prj.root().join("port-z3.pids");
+    let bz = prj.root().join("port-bz.pids");
+    write_solver(&bin.join("z3"), "Z3 version 4.13.0", &persistent(&z3, "foundry-query-complete"));
+    write_solver(&bin.join("bitwuzla"), "0.11.0", &persistent(&bz, quoted));
+    let smt_queries = queries(run(&bin, ["--symbolic-solver-portfolio", "z3,bitwuzla"]));
+    for (solver, path) in [("z3", z3), ("bitwuzla", bz)] {
+        let pids = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            pids.lines().count(),
+            1,
+            "expected {solver} portfolio session reuse across {smt_queries} queries, got:\n{pids}"
+        );
+    }
 
-    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_port.display()));
-    let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--symbolic-solver-portfolio",
-            "z3,bitwuzla",
-            "--match-contract",
-            "SymbolicPersistentSession",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
-    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
-    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
-    assert!(smt_queries >= 2, "expected multiple SMT queries, got {result}");
-    let z3_pids = std::fs::read_to_string(&port_z3_pids).unwrap();
-    let bz_pids = std::fs::read_to_string(&port_bz_pids).unwrap();
-    assert_eq!(
-        z3_pids.lines().count(),
-        1,
-        "expected z3 portfolio session reuse across {smt_queries} queries, got:\n{z3_pids}"
-    );
-    assert_eq!(
-        bz_pids.lines().count(),
-        1,
-        "expected bitwuzla portfolio session reuse across {smt_queries} queries, got:\n{bz_pids}"
-    );
-
-    // 4. A crashed persistent session falls back to a one-shot process cleanly.
-    let bin_crash = prj.root().join("bin-crash");
-    std::fs::create_dir(&bin_crash).unwrap();
-    let mock_crash = bin_crash.join("bitwuzla");
-    std::fs::write(
-        &mock_crash,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-    printf '0.10.0\n'
-    exit 0
-fi
-IFS= read -r first_line || exit 1
+    // A crashed persistent session falls back to a one-shot process cleanly.
+    let bin = prj.root().join("bin-crash");
+    std::fs::create_dir(&bin).unwrap();
+    write_solver(
+        &bin.join("bitwuzla"),
+        "0.10.0",
+        r#"IFS= read -r first_line || exit 1
 if [ "$first_line" = "(reset)" ]; then
     exit 1
 fi
 cat >/dev/null
-printf 'unsat\n'
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_crash, std::fs::Permissions::from_mode(0o755)).unwrap();
+printf 'unsat\n'"#,
+    );
+    run(&bin, bitwuzla);
+}
 
-    cmd.forge_fuse().env("PATH", format!("{}:{base_path}", bin_crash.display()));
-    let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--symbolic-solver",
-            "bitwuzla",
-            "--match-contract",
-            "SymbolicPersistentSession",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "checkMultiQuery(uint256,uint256,uint8)");
-    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+#[cfg(unix)]
+fn write_solver(path: &Path, version: &str, body: &str) {
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf '{version}\n'
+    exit 0
+fi
+{body}
+"#
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[cfg(unix)]
@@ -2222,6 +1551,94 @@ printf 'unsat\n'
         launches, 2,
         "expected leader to be demoted after 1 overtake despite faster query-1 win, launched {launches} times across {smt_queries} queries"
     );
+}
+
+/// Keep the v1 wire format independent of the current artifact serializer.
+fn replay_artifact(
+    kind: &str,
+    contract: &str,
+    test: &str,
+    invariant_depth: usize,
+    calls: &[Value],
+) -> Value {
+    json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": kind,
+        "test": {
+            "contract": contract,
+            "test": test
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": null
+        },
+        "replay_semantics": {
+            "fail_on_revert": false
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": invariant_depth,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": calls
+    })
+}
+
+fn step_call(contract: &str) -> Value {
+    json!({
+        "warp": null,
+        "roll": null,
+        "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
+        "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+        "calldata": "0xe25fe175",
+        "value": null,
+        "contract_name": contract,
+        "function_name": "step",
+        "signature": "step()",
+        "args": "",
+        "raw_args": ""
+    })
 }
 
 // Yices before 2.7 prints a model as `(= <name> <value>)` instead of `define-fun`.
