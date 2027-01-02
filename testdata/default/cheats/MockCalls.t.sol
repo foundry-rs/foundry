@@ -77,3 +77,40 @@ contract MockCallsTest is Test {
         assertEq(abi.decode(ret3, (uint256)), 6.423 ether);
     }
 }
+
+// Each test consumes the returns that `setUp` mocked from the start.
+contract MockCallsInSetUpTest is Test {
+    address constant MOCK = address(0x1234);
+
+    function setUp() public {
+        bytes[] memory mocks = new bytes[](3);
+        for (uint256 i = 0; i < mocks.length; i++) {
+            mocks[i] = abi.encode(i);
+        }
+        vm.mockCalls(MOCK, hex"12345678", mocks);
+    }
+
+    function testConsumeAll() public {
+        for (uint256 i = 0; i < 5; i++) {
+            assertEq(callMock(), i < 3 ? i : 2);
+        }
+    }
+
+    function testConsumeOne() public {
+        assertEq(callMock(), 0);
+    }
+
+    function testFuzzConsume(uint8 calls) public {
+        for (uint256 i = 0; i < calls % 4; i++) {
+            assertEq(callMock(), i < 3 ? i : 2);
+        }
+        vm.clearMockedCalls();
+        assertEq(MOCK.code.length, 1);
+    }
+
+    function callMock() internal returns (uint256) {
+        (bool success, bytes memory ret) = MOCK.call(hex"12345678");
+        require(success);
+        return abi.decode(ret, (uint256));
+    }
+}

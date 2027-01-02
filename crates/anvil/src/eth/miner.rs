@@ -8,7 +8,7 @@ use futures::{
     stream::{Fuse, StreamExt},
     task::AtomicWaker,
 };
-use parking_lot::{RawRwLock, RwLock, lock_api::RwLockWriteGuard};
+use parking_lot::RwLock;
 use std::{
     collections::HashSet,
     fmt,
@@ -80,11 +80,6 @@ impl<T> Miner<T> {
         }
     }
 
-    /// Returns the write lock of the mining mode
-    pub fn mode_write(&self) -> RwLockWriteGuard<'_, RawRwLock, MiningMode> {
-        self.mode.write()
-    }
-
     /// Returns `true` if auto mining is enabled
     pub fn is_auto_mine(&self) -> bool {
         let mode = self.mode.read();
@@ -113,7 +108,7 @@ impl<T> Miner<T> {
     ///
     /// `f` runs under the mode's write lock, so it must not access the miner.
     pub fn update_mining_mode(&self, f: impl FnOnce(MiningMode) -> MiningMode) {
-        let mut current = self.mode_write();
+        let mut current = self.mode.write();
         let mode = std::mem::replace(&mut *current, MiningMode::None);
         let old_mode = format!("{mode:?}");
         *current = f(mode);

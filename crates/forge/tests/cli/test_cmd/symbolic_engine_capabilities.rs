@@ -1475,3 +1475,52 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// The checks of the words do not depend on the branches before them, so later paths reuse their
+// results, also once the results for whole paths have filled the solver's cache.
+#[forgetest_init]
+fn symbolic_reuses_independent_checks_on_many_paths(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicManyPaths.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicManyPaths is Test {
+    function countActive(bool[9] calldata active, uint256[8] calldata words)
+        internal
+        pure
+        returns (uint256 count)
+    {
+        for (uint256 i; i < 9; ++i) {
+            if (active[i]) ++count;
+        }
+        for (uint256 i; i < 8; ++i) {
+            uint256 word = words[i];
+            vm.assume(((word ^ (word >> 8)) & 0xff) == 0xa5 && (word & 0xff) > 100 + i);
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 500
+    function checkAtMostNine(bool[9] calldata active, uint256[8] calldata words) external pure {
+        assert(countActive(active, words) <= 9);
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 500
+    function checkNeverNine(bool[9] calldata active, uint256[8] calldata words) external pure {
+        assert(countActive(active, words) != 9);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicManyPaths"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 2 tests for test/SymbolicManyPaths.t.sol:SymbolicManyPaths
+[PASS] checkAtMostNine(bool[9],uint256[8]) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNeverNine(bool[9],uint256[8]) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}

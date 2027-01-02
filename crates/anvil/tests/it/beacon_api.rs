@@ -1,4 +1,3 @@
-use crate::utils::http_provider;
 use alloy_consensus::{Blob, BlobTransactionSidecar, SidecarBuilder, SimpleCoder, Transaction};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
 use alloy_primitives::{B256, FixedBytes, U256, b256};
@@ -41,7 +40,7 @@ async fn test_beacon_api_get_blobs() {
     let from = wallets[0].address();
     let to = wallets[1].address();
 
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
 
     let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
     let gas_price = provider.get_gas_price().await.unwrap();
@@ -293,7 +292,7 @@ async fn test_beacon_api_get_blobs_by_slot() {
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let from = wallets[0].address();
     let to = wallets[1].address();
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
     let gas_price = provider.get_gas_price().await.unwrap();
 

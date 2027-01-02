@@ -5333,21 +5333,36 @@ async fn fork_setup_error_containing_skipped_fails(prj: _, cmd: _) {
             let upstream = upstream.clone();
             let client = client.clone();
             async move {
-                let error = match request["method"].as_str() {
-                    // Force the separate account requests even when Anvil supports account info.
-                    Some("eth_getAccountInfo") => Some((-32601, "method not found")),
-                    Some("eth_getBalance") => Some((-32603, "account lookup skipped by provider")),
-                    _ => None,
+                let answer = async |request: serde_json::Value| {
+                    let error = match request["method"].as_str() {
+                        // Force the separate account requests even when Anvil supports account
+                        // info.
+                        Some("eth_getAccountInfo") => Some((-32601, "method not found")),
+                        Some("eth_getBalance") => {
+                            Some((-32603, "account lookup skipped by provider"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((code, message)) = error {
+                        return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": code, "message": message },
+                        });
+                    }
+                    let response = client.post(&upstream).json(&request).send().await.unwrap();
+                    response.json::<serde_json::Value>().await.unwrap()
                 };
-                if let Some((code, message)) = error {
-                    return axum::Json(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": request["id"],
-                        "error": { "code": code, "message": message },
-                    }));
-                }
-                let response = client.post(upstream).json(&request).send().await.unwrap();
-                axum::Json(response.json::<serde_json::Value>().await.unwrap())
+                axum::Json(match request {
+                    serde_json::Value::Array(calls) => {
+                        let mut responses = Vec::with_capacity(calls.len());
+                        for call in calls {
+                            responses.push(answer(call).await);
+                        }
+                        serde_json::Value::Array(responses)
+                    }
+                    request => answer(request).await,
+                })
             }
         }),
     );
@@ -10045,4 +10060,62 @@ contract EthForkTest {{
 Warning: fork of chain [..] belongs to `tempo`, but the selected network is `ethereum`, so some `tempo` precompiles are unavailable. Set `network = "tempo"` in foundry.toml or pass `--network tempo`
 
 "#]]);
+}
+
+// A local test that fails after calling a Tempo precompile without Tempo mode names the setting
+// once per run; passing tests and an explicit network get no hint.
+#[forgetest]
+fn tempo_precompile_call_without_tempo_mode_warns(prj: _, cmd: _) {
+    prj.add_test(
+        "TempoPrecompile.t.sol",
+        r#"
+interface IERC20 {
+    function balanceOf(address) external view returns (uint256);
+}
+
+contract TempoPrecompileTest {
+    IERC20 constant PATH_USD = IERC20(0x20C0000000000000000000000000000000000000);
+
+    function test_pathUsd() public view {
+        PATH_USD.balanceOf(address(this));
+    }
+
+    function test_feeManager() public {
+        (bool ok, bytes memory output) = address(0xfeEC000000000000000000000000000000000000).call(
+            abi.encodeWithSignature("userTokens(address)", address(0))
+        );
+        require(ok && output.length == 32, "fee manager");
+    }
+
+    function test_plainFailure() public pure {
+        revert("plain");
+    }
+
+    function test_passesAfterCall() public {
+        address(PATH_USD).call(abi.encodeCall(IERC20.balanceOf, (address(this))));
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--mc", "TempoPrecompileTest"]).assert_failure().stderr_eq(str![[r#"
+Warning: a failed test called Tempo precompile [..], but the selected network is `ethereum`, so it is unavailable. Set `network = "tempo"` in foundry.toml or pass `--network tempo`
+
+"#]]);
+
+    // A passing test that calls a Tempo precompile, or a failure that never calls one, is silent.
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_passesAfterCall|test_plainFailure"])
+        .assert_failure()
+        .stderr_eq(str![[""]]);
+
+    // In Tempo mode the precompiles exist and the token call passes without a hint.
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_pathUsd", "--network", "tempo"])
+        .assert_success()
+        .stderr_eq(str![[""]]);
+
+    // An explicit Ethereum network is the user's choice, so it gets no hint.
+    prj.update_config(|config| config.networks = NetworkConfigs::with_ethereum());
+    cmd.forge_fuse().args(["test", "--mt", "test_pathUsd"]).assert_failure().stderr_eq(str![[""]]);
 }

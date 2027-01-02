@@ -1,8 +1,7 @@
 //! Cheatcode state shared by both execution engines.
 
 use crate::{
-    CheatcodeAnalysis, CheatsConfig, ExpectedCallTracker, Result, Wallets,
-    evm::mock::{MockCallDataContext, MockCallReturnData},
+    CheatcodeAnalysis, CheatsConfig, ExpectedCallTracker, Result, Wallets, evm::mock::MockedCalls,
     inspector::ArbitraryStorage,
 };
 use alloy_primitives::{
@@ -51,11 +50,11 @@ pub struct CheatcodesCore {
     /// execution also reads the signers cached by setUp for the public keys their addresses hash.
     /// Shared, so cloning the state per call is cheap.
     pub private_key_signers: Arc<HashMap<U256, PrivateKeySigner>>,
-    /// Mocked calls
-    // **Note**: inner must a BTreeMap because of special `Ord` impl for `MockCallDataContext`
-    pub mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
+    /// Mocked calls. Shared, so cloning the state per call is cheap.
+    pub mocked_calls: Arc<MockedCalls>,
     /// Mocked functions. Maps target address to be mocked to pair of (calldata, mock address).
-    pub mocked_functions: HashMap<Address, HashMap<Bytes, Address>>,
+    /// Shared, so cloning the state per call is cheap.
+    pub mocked_functions: Arc<HashMap<Address, HashMap<Bytes, Address>>>,
     /// The address of the symbolic `svm.*` helpers, their selectors, and the data a `CALL` or
     /// `STATICCALL` with one of these selectors reverts with while the address has no code,
     /// unless a mock answers it.
@@ -67,10 +66,12 @@ pub struct CheatcodesCore {
     /// Recorded CREATE2 deployments, which symbolic tests compare later CREATE2 addresses with.
     /// Shared, so cloning the state per call is cheap.
     pub create2_deployments: Arc<Create2Deployments>,
-    /// Inputs of the 32- and 64-byte `KECCAK256` operations recorded with `record_symbolic_setup`,
-    /// by their hash, such as the slots of the mapping entries and arrays a test contract's setup
-    /// wrote. Shared, so cloning the state per call is cheap.
+    /// Inputs of the hashes recorded with `record_symbolic_setup`, by hash: those of `KECCAK256`,
+    /// such as the slots of the mapping entries and arrays a test contract's setup wrote, and of
+    /// the address cheatcodes. Shared, so cloning the state per call is cheap.
     pub setup_keccak_preimages: Arc<B256HashMap<Bytes>>,
+    /// The total size of the inputs in `setup_keccak_preimages`.
+    pub setup_keccak_bytes: usize,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
@@ -117,6 +118,7 @@ impl CheatcodesCore {
             record_symbolic_setup: Default::default(),
             create2_deployments: Default::default(),
             setup_keccak_preimages: Default::default(),
+            setup_keccak_bytes: Default::default(),
             expected_calls: Default::default(),
             mapping_slots: Default::default(),
             recorded_logs: Default::default(),
@@ -134,6 +136,20 @@ impl CheatcodesCore {
         self.analysis = Some(analysis);
     }
 
+    /// Records `input` as the one that the setup of a test contract hashed to `hash`, if symbolic
+    /// tests may need it. A hash left out only leaves its input unknown, so the recording is
+    /// bounded.
+    pub(crate) fn record_setup_keccak(&mut self, hash: B256, input: &[u8]) {
+        if self.record_symbolic_setup
+            && self.setup_keccak_bytes + input.len() <= MAX_SETUP_KECCAK_BYTES
+            && !self.setup_keccak_preimages.contains_key(&hash)
+        {
+            self.setup_keccak_bytes += input.len();
+            Arc::make_mut(&mut self.setup_keccak_preimages)
+                .insert(hash, Bytes::copy_from_slice(input));
+        }
+    }
+
     /// Gives this state its own copies of the maps that its clones share.
     ///
     /// Each EVM call clones the state, so states that run calls on different threads would
@@ -141,6 +157,8 @@ impl CheatcodesCore {
     pub fn unshare(&mut self) {
         Arc::make_mut(&mut self.labels);
         Arc::make_mut(&mut self.private_key_signers);
+        Arc::make_mut(&mut self.mocked_calls);
+        Arc::make_mut(&mut self.mocked_functions);
         Arc::make_mut(&mut self.create2_deployments);
         Arc::make_mut(&mut self.setup_keccak_preimages);
     }
@@ -246,6 +264,7 @@ impl CheatcodesCore {
             record_symbolic_setup: _,
             create2_deployments: _,
             setup_keccak_preimages: _,
+            setup_keccak_bytes: _,
             mapping_slots: _,
             recorded_logs: _,
             recorded_logs_filter: _,
@@ -398,3 +417,6 @@ impl RecordedLogsFilter {
                 || topic.is_some_and(|topic| self.selectors.contains(topic)))
     }
 }
+
+/// Most bytes of Keccak inputs recorded for the setup of one test contract.
+const MAX_SETUP_KECCAK_BYTES: usize = 1 << 22;

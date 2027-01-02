@@ -18,9 +18,10 @@ use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
     opts::{EthereumOpts, TransactionOpts},
-    utils::{LoadConfig, resolve_lane},
+    utils::{LoadConfig, get_chain, resolve_lane},
 };
 use foundry_common::{FoundryTransactionBuilder, provider::ProviderBuilder, shell};
+use foundry_config::{Chain, Config};
 use foundry_wallets::WalletSigner;
 use serde_json::json;
 use std::{path::PathBuf, str::FromStr};
@@ -133,8 +134,14 @@ impl MakeTxArgs {
             "--tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE"
         );
 
-        let (network, _, signer, access_key) =
-            tempo::resolve_transaction_network_and_signer(&self.tx.tempo, &self.eth).await?;
+        let config = self.eth.load_config()?;
+        let (network, chain, signer, access_key) =
+            tempo::resolve_transaction_network_and_signer_with_config(
+                &self.tx.tempo,
+                &self.eth,
+                &config,
+            )
+            .await?;
         eyre::ensure!(
             !self.tempo_digest || network.is_tempo(),
             "--tempo.digest requires a Tempo network"
@@ -146,22 +153,24 @@ impl MakeTxArgs {
             "--tempo.digest does not support sponsored transactions"
         );
         if network.is_tempo() {
-            return self.run_generic::<TempoNetwork>(signer, access_key).await;
+            return self.run_generic::<TempoNetwork>(config, signer, access_key, chain).await;
         }
 
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_generic::<Base>(signer, None).await;
+            return self.run_generic::<Base>(config, signer, None, chain).await;
         }
 
-        self.run_generic::<Ethereum>(signer, None).await
+        self.run_generic::<Ethereum>(config, signer, None, chain).await
     }
 
     async fn run_generic<N: Network>(
         self,
+        config: Config,
         pre_resolved_signer: Option<WalletSigner>,
         pre_resolved_access_key: Option<TempoAccountsWallet>,
+        chain: Option<Chain>,
     ) -> Result<()>
     where
         N::TxEnvelope: From<Signed<N::UnsignedTx>>,
@@ -205,7 +214,6 @@ impl MakeTxArgs {
             None
         };
 
-        let config = eth.load_config()?;
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
         // The provider is not consulted for fee tokens in `--curl` mode.
         let fee_provider = (!config.eth_rpc_curl).then_some(&provider);
@@ -216,7 +224,8 @@ impl MakeTxArgs {
         let lane = resolved_lane.as_ref();
 
         let is_create = code.is_some();
-        let mut tx_builder = CastTxBuilder::new(&provider, tx.clone(), &config)
+        let chain = get_chain(chain.or(config.chain), &provider).await?;
+        let mut tx_builder = CastTxBuilder::for_chain(&provider, tx.clone(), &config, chain)
             .await?
             .with_to(to)
             .await?

@@ -20,7 +20,9 @@ pub struct SystemClock;
 
 impl ClockSource for SystemClock {
     fn duration_since_unix_epoch(&self) -> Duration {
-        duration_since_unix_epoch()
+        let now = SystemTime::now();
+        now.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_else(|err| panic!("Current time {now:?} is invalid: {err:?}"))
     }
 }
 
@@ -433,13 +435,6 @@ pub fn utc_from_secs(secs: u64) -> DateTime<Utc> {
         .ok()
         .and_then(|secs| DateTime::from_timestamp(secs, 0))
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
-}
-
-/// Returns the current duration since unix epoch.
-pub fn duration_since_unix_epoch() -> Duration {
-    let now = SystemTime::now();
-    now.duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_else(|err| panic!("Current time {now:?} is invalid: {err:?}"))
 }
 
 #[cfg(test)]

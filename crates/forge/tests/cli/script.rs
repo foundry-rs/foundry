@@ -2349,8 +2349,8 @@ contract InvisibleSubmission is Script {
     .await;
     prj.update_config(|config| config.transaction_timeout = 1);
 
-    // The second batch fails after the first hash lost visibility, so the guidance must already
-    // be on stderr.
+    // RPC gas estimation forces sequential sends without --slow. The second batch fails after
+    // the first hash lost visibility, so the guidance must already be on stderr.
     cmd.env("FOUNDRY_SCRIPT_RETRY_DELAY_MS", "10");
     cmd.arg("script").arg(&script).args([
         "--tc",
@@ -2360,7 +2360,7 @@ contract InvisibleSubmission is Script {
         "--private-key",
         "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
         "--broadcast",
-        "--slow",
+        "--skip-simulation",
         "--json",
     ]);
     cmd.assert_failure().stderr_eq(str![[r#"
@@ -2368,6 +2368,47 @@ Warning: Some transactions were discarded by the RPC node. Use `--resume` to ret
 Error: After 5 attempts, provider nonce (0) is still behind expected nonce (1).
 
 "#]]);
+}
+
+#[forgetest]
+async fn resume_waits_for_receipt_across_senders(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    prj.update_config(|config| config.transaction_timeout = 1);
+    let (rpc, _) = rpc::spawn_rpc_proxy_canned_method(
+        handle.http_endpoint(),
+        "eth_getTransactionByHash",
+        Value::Null,
+    )
+    .await;
+    let (rpc, submissions) = spawn_rpc_proxy_recording_method(rpc, "eth_sendRawTransaction").await;
+    let mut tester = ScriptTester::new_broadcast(cmd, &rpc, prj.root());
+    tester
+        .load_private_keys(&[0, 1])
+        .await
+        .add_sig("BroadcastTestNoLinking", "deployDoesntPanic()")
+        .simulate(ScriptOutcome::OkSimulation)
+        .arg("--resume");
+
+    // The second sender's nonce is already valid even though the first deployment is unconfirmed.
+    let output = tester.cmd.assert();
+    assert_eq!(submissions.lock().unwrap().len(), 1);
+    output.failure().stderr_eq(str![[r#"
+Warning: Some transactions were discarded by the RPC node. Use `--resume` to retry these transactions.
+Error: ONCHAIN EXECUTION INCOMPLETE: submitted transactions have no receipt:
+chain 31337: 0x[..]
+Add `--resume` to your command to check them again and replay dropped signed transactions.
+On resume, Forge sends the 2 unsent operations once the listed transactions succeed.
+
+"#]]);
+
+    // Resume replays the same signed bytes before sending the second sender's transactions.
+    api.anvil_drop_all_transactions().await.unwrap();
+    api.anvil_set_auto_mine(true).await.unwrap();
+    tester.run(ScriptOutcome::OkBroadcast).assert_nonce_increment(&[(0, 1), (1, 2)]).await;
+    let submissions = submissions.lock().unwrap();
+    assert_eq!(submissions.len(), 4);
+    assert_eq!(submissions[0], submissions[1]);
 }
 
 #[forgetest]

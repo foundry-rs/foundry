@@ -574,6 +574,11 @@ impl<T> ReadyTransactions<T> {
         self.ready_tx.read().get(hash).cloned()
     }
 
+    /// Returns whether any ready transaction matches `f` without copying or ranking the pool.
+    pub(super) fn any(&self, mut f: impl FnMut(&PoolTransaction<T>) -> bool) -> bool {
+        self.ready_tx.read().values().any(|tx| f(&tx.transaction.transaction))
+    }
+
     /// Returns the ready transactions that `f` selects, without ranking them.
     pub fn select(
         &self,
@@ -627,10 +632,10 @@ impl<T> ReadyTransactions<T> {
                     let mut previous_markers = |marker| -> Option<Vec<TxMarker>> {
                         let prev_hash = self.provided_markers.get(marker)?;
                         let tx2 = ready.get_mut(prev_hash)?;
-                        // remove hash
-                        if let Some(idx) = tx2.unlocks.iter().position(|i| i == &hash) {
-                            tx2.unlocks.swap_remove(idx);
-                        }
+                        // The marker of a promoted transaction can later be provided by a
+                        // transaction that never unlocked it, which has to stay in the pool.
+                        let idx = tx2.unlocks.iter().position(|i| i == &hash)?;
+                        tx2.unlocks.swap_remove(idx);
                         tx2.unlocks.is_empty().then(|| tx2.transaction.transaction.provides.clone())
                     };
 
@@ -832,9 +837,7 @@ impl<T: Transaction> ReadyTransactions<T> {
                 // (addr + nonce) then we check for gas price
                 if to_remove.provides() == tx.provides {
                     // check if underpriced
-                    if tx.pending_transaction.transaction.max_fee_per_gas()
-                        <= to_remove.max_fee_per_gas()
-                    {
+                    if tx.max_fee_per_gas() <= to_remove.max_fee_per_gas() {
                         warn!(target: "txpool", "ready replacement transaction underpriced [{:?}]", tx.hash());
                         return Err(PoolError::ReplacementUnderpriced(tx.hash()));
                     }

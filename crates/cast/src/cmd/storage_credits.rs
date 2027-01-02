@@ -1,6 +1,6 @@
 use crate::{
-    cmd::tip20::send_tip20_transaction,
-    tempo::{ensure_tempo_precompile_active, print_payload, tempo_provider},
+    cmd::{print_json_success_or, tip20::send_tip20_transaction},
+    tempo::{ensure_tempo_precompile_active, tempo_provider},
     tx::{SendTxOpts, TxParams},
 };
 use alloy_ens::NameOrAddress;
@@ -159,12 +159,11 @@ where
     let provider = ensure_t7(&rpc, &format!("cast storage-credits {key}")).await?;
     let account = account.resolve(&provider).await?;
     let value = query(IStorageCredits::new(STORAGE_CREDITS_ADDRESS, provider), account).await?;
-    let payload = json!({ "account": format!("{account}"), key: value });
-    print_payload(payload, |payload| {
-        let value = &payload[key];
-        let value = value.as_str().map_or_else(|| value.to_string(), str::to_string);
-        sh_println!("Account: {}\n{label} {value}", payload["account"].as_str().unwrap_or_default())
-    })
+    let plain = format!(
+        "Account: {account}\n{label} {}",
+        value.as_str().map_or_else(|| value.to_string(), str::to_string)
+    );
+    print_json_success_or(json!({ "account": format!("{account}"), key: value }), plain)
 }
 
 /// The StorageCredits precompile only exists on T7+; fail early with a clear message instead of

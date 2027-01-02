@@ -1,7 +1,9 @@
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, json_test_result,
-    symbolic_contract, symbolic_test, symbolic_test_json,
+    symbolic_contract, symbolic_contract_json, symbolic_test, symbolic_test_json,
 };
+use alloy_primitives::{U256, address, bytes};
+use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 #[forgetest_init]
@@ -1565,43 +1567,120 @@ contract BeforeTestSetupDeploy {
 ...
 Ran 37 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkBalanceReadBeforeCollision(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkBalanceReadBeforeCollision(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
 [PASS] checkConcreteThenSymbolic(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteThenSymbolicCollides(uint256) ([METRICS])
 [PASS] checkCreateThenSymbolicSize(uint256) ([METRICS])
 [PASS] checkDistinctArgs(uint256,uint256) ([METRICS])
 [PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkEtchedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEtchedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEtchedTarget(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFactoryChild(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFailedDeployHasCode(bytes32,bytes32) ([METRICS])
 [PASS] checkFailedDeployKeepsCode(bytes32,bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkFundedTarget(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFundedTarget(uint256) ([METRICS])
 [PASS] checkMadeAddrCreator(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNestedHashes(bytes32,bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkNoncedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoncedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoncedTarget(uint256) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkPrankedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrankedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
 [PASS] checkPredicted(bytes32,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkReadInRevertedCallBeforeCollision(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkRestoredFailedDeployHasCode(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadInRevertedCallBeforeCollision(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRestoredFailedDeployHasCode(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
 [PASS] checkSameArgsCollide(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkStoredTarget(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkStoredTarget(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSize(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSizeThenCollides(uint256) ([METRICS])
 [PASS] checkSymbolicSizeThenCreate(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSizesDiffer(uint256,uint256) ([METRICS])
 [PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkUnderfundedKeepsCode(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkWideHashes(bytes32,bytes32) ([METRICS])
 Suite result: FAILED. 11 passed; 26 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Forge installs a few accounts itself, such as the one of its cheatcodes. A CREATE2 address with a
+// symbolic salt compares with theirs by preimage too, so its account is new. The sources must not
+// name the preimages, since the run also knows the hashes of literals.
+#[forgetest_init]
+fn symbolic_create2_address_is_no_account_of_forge(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicForgeAccounts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Account {
+    address public immutable owner;
+
+    constructor(address owner_) {
+        owner = owner_;
+    }
+}
+
+contract AccountFactory {
+    function createAccount(address owner, uint256 salt) external returns (Account) {
+        address account = getAddress(owner, salt);
+        if (account.code.length > 0) return Account(account);
+        return new Account{salt: bytes32(salt)}(owner);
+    }
+
+    function getAddress(address owner, uint256 salt) public view returns (address) {
+        bytes32 codeHash = keccak256(abi.encodePacked(type(Account).creationCode, abi.encode(owner)));
+        return address(
+            uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, codeHash))))
+        );
+    }
+}
+
+contract SymbolicForgeAccounts is Test {
+    AccountFactory factory;
+
+    function setUp() public {
+        factory = new AccountFactory();
+    }
+
+    function checkOwner(address owner, uint256 salt) public {
+        assert(factory.createAccount(owner, salt).owner() == owner);
+    }
+
+    function checkOwnerIsNotZero(address owner, uint256 salt) public {
+        assert(factory.createAccount(owner, salt).owner() != address(0));
+    }
+
+    function checkIsNew(address owner, uint256 salt) public view {
+        address account = factory.getAddress(owner, salt);
+        assert(account.code.length == 0 && account.balance == 0 && vm.getNonce(account) == 0);
+    }
+
+    // Two of these accounts have an address of CREATE.
+    function checkCreated(address creator) public view {
+        vm.assume(creator != 0x3462413Af4609098e1E27A490f554f260213D685);
+        vm.assume(creator != 0x3fAB184622Dc19b6109349B94811493BF2a45362);
+        assert(vm.computeCreateAddress(creator, 0).code.length == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicForgeAccounts")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicForgeAccounts.t.sol:SymbolicForgeAccounts
+[PASS] checkCreated(address) ([METRICS])
+[PASS] checkIsNew(address,uint256) ([METRICS])
+[PASS] checkOwner(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOwnerIsNotZero(address,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -1808,10 +1887,1069 @@ contract MaskTest {
     );
 
     // When the addresses match, the mask is all ones and the deployment collides with setup.
-    // Without a replayable witness the result must stay incomplete.
-    assert_symbolic(cmd.args(symbolic_test("checkMask"))).failure().stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMask"))).failure().stdout_eq(str![[r#"
 ...
-[FAIL: incomplete symbolic execution [..]] checkMask(uint256,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMask(uint256,address) ([METRICS])
+...
+"#]]);
+}
+
+// A contract created with a symbolic salt keeps its account once the path fixes the salt, so
+// cheatcodes and pranks that take its address still reach it. So do those that take another address
+// that may name it.
+#[forgetest_init]
+fn symbolic_contract_with_symbolic_salt_keeps_its_account(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSaltedWallet.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Wallet {
+    uint256 public limit = 7;
+
+    constructor() payable {}
+
+    receive() external payable {}
+}
+
+contract Bank {
+    mapping(address => uint256) public balanceOf;
+
+    function deposit() external payable {
+        balanceOf[msg.sender] += msg.value;
+    }
+
+    function close(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+contract SymbolicSaltedWallet is Test {
+    Bank bank;
+
+    function setUp() public {
+        bank = new Bank();
+    }
+
+    function deploy(uint256 salt) internal returns (address) {
+        return address(new Wallet{salt: bytes32(salt), value: 5}());
+    }
+
+    function predict(uint256 salt) internal view returns (address) {
+        return vm.computeCreate2Address(
+            bytes32(salt), keccak256(type(Wallet).creationCode), address(this)
+        );
+    }
+
+    // Each of these fails for the salt 1, which the path fixes after the creation.
+    function checkDeal(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        vm.deal(wallet, 9);
+        assert(wallet.balance == 5);
+    }
+
+    function checkDealTwice(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(wallet, 8);
+        vm.assume(salt == 1);
+        vm.deal(wallet, 9);
+        assert(wallet.balance == 8);
+    }
+
+    function checkEtch(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        vm.etch(wallet, hex"00");
+        assert(wallet.code.length != 1);
+    }
+
+    function checkLoad(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        assert(vm.load(wallet, 0) == 0);
+    }
+
+    function checkNonce(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        assert(vm.getNonce(wallet) == 0);
+    }
+
+    function checkPrankedCreate(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        vm.prank(wallet);
+        new Bank();
+        assert(vm.getNonce(wallet) == 1);
+    }
+
+    function checkPrankedPayment(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        vm.prank(wallet);
+        bank.deposit{value: 2}();
+        assert(wallet.balance == 5);
+    }
+
+    function checkSelfdestruct(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        bank.deposit{value: 2}();
+        bank.close(payable(wallet));
+        assert(wallet.balance == 5);
+    }
+
+    function checkStore(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        vm.store(wallet, 0, bytes32(uint256(9)));
+        assert(Wallet(payable(wallet)).limit() == 7);
+    }
+
+    function checkDealReadsBack(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(salt == 1);
+        vm.deal(wallet, 9);
+        assert(wallet.balance == 9);
+    }
+
+    // Each of these fails if both salts are the same.
+    function checkDealToPredicted(uint256 salt, uint256 other) public {
+        address wallet = deploy(salt);
+        vm.deal(predict(other), 9);
+        assert(wallet.balance == 5);
+    }
+
+    function checkPrankOfPredicted(uint256 salt, uint256 other) public {
+        address wallet = deploy(salt);
+        vm.prank(predict(other));
+        (bool success,) = address(bank).call{value: 1}(abi.encodeCall(Bank.deposit, ()));
+        assert(!success || wallet.balance == 5);
+    }
+
+    function checkStoreToPredicted(uint256 salt, uint256 other) public {
+        address wallet = deploy(salt);
+        vm.store(predict(other), 0, bytes32(uint256(9)));
+        assert(Wallet(payable(wallet)).limit() == 7);
+    }
+
+    function checkDealReachesOnlyPredicted(uint256 salt, uint256 other) public {
+        address wallet = deploy(salt);
+        vm.deal(predict(other), 9);
+        assert(wallet.balance == (salt == other ? 9 : 5));
+    }
+
+    // Must not pass: the user may be the wallet.
+    function checkDealToUser(address user, uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(user, 9);
+        assert(wallet.balance == 5);
+    }
+
+    function checkDealToOtherUser(address user, uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(user != wallet);
+        vm.deal(user, 9);
+        assert(wallet.balance == 5);
+    }
+
+    // Each of these fails for every salt.
+    function checkEtchFree(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.etch(wallet, hex"00");
+        assert(wallet.code.length != 1);
+    }
+
+    function checkPrankedCreateFree(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.prank(wallet);
+        address created = address(new Bank());
+        assert(created != vm.computeCreateAddress(wallet, 1));
+    }
+
+    function checkPrankedPaymentFree(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.prank(wallet);
+        bank.deposit{value: 2}();
+        assert(wallet.balance == 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSaltedWallet"))).failure().stdout_eq(str![
+        [r#"
+...
+Ran 19 tests for test/SymbolicSaltedWallet.t.sol:SymbolicSaltedWallet
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkDeal(uint256) ([METRICS])
+[PASS] checkDealReachesOnlyPredicted(uint256,uint256) ([METRICS])
+[PASS] checkDealReadsBack(uint256) ([METRICS])
+[PASS] checkDealToOtherUser(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealToPredicted(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealToUser(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkDealTwice(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkEtch(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkEtchFree(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkLoad(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkNonce(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankOfPredicted(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkPrankedCreate(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedCreateFree(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkPrankedPayment(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedPaymentFree(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkSelfdestruct(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkStoreToPredicted(uint256,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 16 failed; 0 skipped; [ELAPSED]
+...
+"#]
+    ]);
+}
+
+// A contract created with a symbolic salt is also the account at the address that `setUp` predicted
+// for one of the salts. Reads, calls, pranks, and cheatcodes that take this constant address reach
+// the contract, and only for that salt.
+#[forgetest_init]
+fn symbolic_contract_with_symbolic_salt_is_at_predicted_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPredictedWallet.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Wallet {
+    uint256 public limit = 7;
+
+    constructor() payable {}
+
+    receive() external payable {}
+}
+
+contract Bank {
+    constructor() payable {}
+
+    function deposit() external payable {}
+
+    function close(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+contract SymbolicPredictedWallet is Test {
+    Bank bank;
+    address predicted;
+
+    function setUp() public {
+        bank = new Bank{value: 3}();
+        predicted = predict(2);
+    }
+
+    function deploy(uint256 salt) internal returns (address) {
+        return address(new Wallet{salt: bytes32(salt), value: 5}());
+    }
+
+    function predict(uint256 salt) internal view returns (address) {
+        return vm.computeCreate2Address(
+            bytes32(salt), keccak256(type(Wallet).creationCode), address(this)
+        );
+    }
+
+    // Each of these fails for the salt 2.
+    function checkBalance(uint256 salt) public {
+        deploy(salt);
+        assert(predicted.balance == 0);
+    }
+
+    function checkCall(uint256 salt) public {
+        deploy(salt);
+        (, bytes memory data) = predicted.staticcall(abi.encodeWithSignature("limit()"));
+        assert(data.length == 0);
+    }
+
+    function checkCode(uint256 salt) public {
+        deploy(salt);
+        assert(predicted.code.length == 0);
+    }
+
+    function checkDeal(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(predicted, 9);
+        assert(wallet.balance == 5);
+    }
+
+    function checkEtch(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.etch(predicted, hex"00");
+        assert(wallet.code.length != 1);
+    }
+
+    function checkLoad(uint256 salt) public {
+        deploy(salt);
+        assert(vm.load(predicted, 0) == 0);
+    }
+
+    function checkNonce(uint256 salt) public {
+        deploy(salt);
+        assert(vm.getNonce(predicted) == 0);
+    }
+
+    function checkPayment(uint256 salt) public {
+        address wallet = deploy(salt);
+        (bool success,) = predicted.call{value: 1}("");
+        assert(!success || wallet.balance == 5);
+    }
+
+    function checkPrankedCreate(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.prank(predicted);
+        new Bank();
+        assert(vm.getNonce(wallet) == 1);
+    }
+
+    function checkPrankedPayment(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.prank(predicted);
+        (bool success,) = address(bank).call{value: 2}(abi.encodeCall(Bank.deposit, ()));
+        assert(!success || wallet.balance == 5);
+    }
+
+    function checkSelfdestruct(uint256 salt) public {
+        address wallet = deploy(salt);
+        bank.close(payable(predicted));
+        assert(wallet.balance == 5);
+    }
+
+    function checkStore(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.store(predicted, 0, bytes32(uint256(9)));
+        assert(Wallet(payable(wallet)).limit() == 7);
+    }
+
+    function checkSaltFixedAfterDeal(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(wallet, 9);
+        vm.assume(salt == 2);
+        assert(predicted.balance != 9);
+    }
+
+    function checkSaltFixedBeforeCreate(uint256 salt) public {
+        vm.assume(salt == 2);
+        address wallet = deploy(salt);
+        vm.deal(wallet, 9);
+        assert(predicted.balance != 9);
+    }
+
+    // These hold for every salt.
+    function checkSameAccount(uint256 salt) public {
+        address wallet = deploy(salt);
+        bool same = wallet == predicted;
+        assert(predicted.balance == (same ? 5 : 0));
+        assert((predicted.code.length != 0) == same);
+        assert(vm.getNonce(predicted) == (same ? 1 : 0));
+        assert(uint256(vm.load(predicted, 0)) == (same ? 7 : 0));
+        vm.deal(predicted, 9);
+        assert(wallet.balance == (same ? 9 : 5));
+    }
+
+    function checkOtherSalt(uint256 salt) public {
+        vm.assume(salt != 2);
+        address wallet = deploy(salt);
+        assert(predicted.balance == 0 && predicted.code.length == 0);
+        vm.deal(predicted, 9);
+        assert(wallet.balance == 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicPredictedWallet"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 16 tests for test/SymbolicPredictedWallet.t.sol:SymbolicPredictedWallet
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkBalance(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkCall(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkCode(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkDeal(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkEtch(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkLoad(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkNonce(uint256) ([METRICS])
+[PASS] checkOtherSalt(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkPayment(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkPrankedCreate(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkPrankedPayment(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkSaltFixedAfterDeal(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkSaltFixedBeforeCreate(uint256) ([METRICS])
+[PASS] checkSameAccount(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkSelfdestruct(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkStore(uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 14 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+}
+
+// The account that a creation with a symbolic salt takes over may already be in use: a symbolic
+// user, or an address that `setUp` predicted and gave a balance or code. The new contract keeps the
+// balance of that account, and code there makes the creation fail.
+#[forgetest_init]
+fn symbolic_salt_can_deploy_to_used_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicWalletAtUsedAddress.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Wallet {
+    constructor() payable {}
+}
+
+contract Bank {
+    function look() external view {}
+}
+
+contract SymbolicWalletAtUsedAddress is Test {
+    Bank bank;
+    address predicted;
+
+    function setUp() public {
+        bank = new Bank();
+        predicted = predict(2);
+        vm.deal(predict(3), 8);
+        vm.etch(predict(4), hex"00");
+    }
+
+    function deploy(uint256 salt) public returns (address) {
+        return address(new Wallet{salt: bytes32(salt), value: 5}());
+    }
+
+    function deployAndRevert(uint256 salt) external {
+        deploy(salt);
+        revert();
+    }
+
+    function predict(uint256 salt) internal view returns (address) {
+        return vm.computeCreate2Address(
+            bytes32(salt), keccak256(type(Wallet).creationCode), address(this)
+        );
+    }
+
+    // Each of these fails for the user at the address of the new contract.
+    function checkPrankedUser(address user, uint256 salt) public {
+        vm.prank(user);
+        bank.look();
+        deploy(salt);
+        uint256 balance = user.balance;
+        vm.assume(user == predicted && salt == 2);
+        assert(balance == 0);
+    }
+
+    function checkFundedUser(address user, uint256 salt) public {
+        vm.deal(user, 9);
+        deploy(salt);
+        uint256 balance = user.balance;
+        vm.assume(user == predicted && salt == 2);
+        assert(balance == 9);
+    }
+
+    function checkDealToPrankedUser(address user, uint256 salt) public {
+        vm.prank(user);
+        bank.look();
+        address wallet = deploy(salt);
+        vm.deal(user, 9);
+        uint256 balance = wallet.balance;
+        vm.assume(user == predicted && salt == 2);
+        assert(balance == 5);
+    }
+
+    // Fails for the salt 3.
+    function checkFundedAddress(uint256 salt) public {
+        address wallet = deploy(salt);
+        assert(wallet.balance == 5);
+    }
+
+    // Fails for the salt 4.
+    function checkAddressWithCode(uint256 salt) public {
+        try this.deploy(salt) returns (address) {}
+        catch {
+            assert(false);
+        }
+    }
+
+    // These hold for every salt and user.
+    function checkOtherUser(address user, uint256 salt) public {
+        vm.prank(user);
+        bank.look();
+        address wallet = deploy(salt);
+        vm.deal(user, 9);
+        vm.assume(user != wallet && user != address(this) && salt != 3);
+        assert(wallet.balance == 5);
+        assert(user.balance == 9);
+    }
+
+    function checkRevertedCreation(uint256 salt) public {
+        vm.assume(salt != 4);
+        try this.deployAndRevert(salt) {} catch {}
+        assert(predict(salt).code.length == 0);
+    }
+
+    // Where the salt makes the contract the predicted one, `other` is not its address either.
+    function checkOtherThanPredicted(address other, uint256 salt) public {
+        vm.assume(other != predicted);
+        deploy(salt);
+        vm.deal(predicted, 1);
+        vm.deal(other, 2);
+        assert(predicted.balance == 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicWalletAtUsedAddress")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicWalletAtUsedAddress.t.sol:SymbolicWalletAtUsedAddress
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAddressWithCode(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealToPrankedUser(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFundedAddress(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFundedUser(address,uint256) ([METRICS])
+[PASS] checkOtherThanPredicted(address,uint256) ([METRICS])
+[PASS] checkOtherUser(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankedUser(address,uint256) ([METRICS])
+[PASS] checkRevertedCreation(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A wallet that a symbolic salt deploys may be at a literal address of the test. The run always
+// considers the salt zero. It may learn of another one only after it used that address: from a
+// path, or the arms of merged branches, that fix the salt, or from a hash that the test computes.
+// It then starts again with all of its paths, but keeps a counterexample that it found. An address
+// that no such salt gives stays apart.
+#[forgetest_init]
+fn symbolic_salt_can_deploy_to_literal_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLiteralWallet.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Other {}
+
+contract SymbolicLiteralWallet is Test {
+    // The addresses for the salts 0, 1, 11, and (7 << 128) + 9, and one that no salt is known to
+    // give.
+    address constant FIRST = 0x2757d818b8Ce8d4819C36d3e7AAafBf8BAbd352F;
+    address constant SECOND = 0x6C27Bb8AED0E297382d4968b451275694278982D;
+    address constant TWELFTH = 0x2F1BFd675482504986F7a17dD7D8C20C8b8DDFB8;
+    address constant COMBINED = 0x938CA515b7777292e8A1f0dEFe8e6dAbBe8D7E3a;
+    address constant UNKNOWN = 0x8ba1f109551bD432803012645Ac136ddd64DBA72;
+    address constant SIGNER = 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf;
+    bytes constant CODE = hex"6001600c60003960016000f300";
+
+    uint256 count;
+
+    function deploy(uint256 salt) internal returns (address wallet) {
+        bytes memory code = CODE;
+        assembly {
+            wallet := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function checkAnySalt(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(FIRST, 5);
+        assert(wallet.balance == 0);
+    }
+
+    function checkSameAddress(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(FIRST, 5);
+        if (wallet == FIRST) assert(wallet.balance == 0);
+    }
+
+    function checkFixedSalt(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (salt == 1) assert(wallet.balance == 0);
+    }
+
+    function checkBoundedSalt(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (salt > 0 && salt < 2) assert(wallet.balance == 0);
+    }
+
+    function checkLaterHash(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        vm.computeCreate2Address(bytes32(uint256(1)), keccak256(CODE), address(this));
+        assert(wallet.balance == 0);
+    }
+
+    function checkBalance(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (salt == 1) assert(wallet.balance == 5);
+        if (wallet != SECOND) assert(wallet.balance == 0);
+    }
+
+    function checkSigner(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.deal(SIGNER, 5);
+        assert(vm.addr(1) == SIGNER && wallet.balance == 0);
+    }
+
+    // Only the first contract may be at the address that it is compared with.
+    function checkOtherContract(uint256 salt, bytes32 otherSalt) public {
+        address wallet = deploy(salt);
+        address other = address(new Other{salt: otherSalt}());
+        vm.deal(UNKNOWN, 5);
+        if (wallet == UNKNOWN) count = 1;
+        assert(other.balance == 0);
+    }
+
+    // No path of its own fixes the salt, as both arms of the branch only compute words.
+    function checkMergedBranch(uint256 salt) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt == 1) assert(size == 0);
+    }
+
+    function checkMergedChoice(address owner, uint256 value) public {
+        deploy(uint160(owner));
+        uint256 choice = owner == address(1) ? value : 0;
+        uint256 size = SECOND.code.length;
+        assert(choice != 7 || size == 0);
+    }
+
+    function checkMergedBytes(bytes32 salt) public {
+        deploy(uint256(salt));
+        uint256 size = SECOND.code.length;
+        if (salt == bytes32(uint256(1))) assert(size == 0);
+    }
+
+    function checkMergedBounds(uint256 salt) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt > 0 && salt < 2) assert(size == 0);
+    }
+
+    // Two of the branches fix the salt together, and the third one names another value.
+    function checkMergedArms(uint256 a, uint256 b) public {
+        deploy(a ^ b);
+        uint256 size = SECOND.code.length;
+        uint256 first = a == 3 ? 1 : 0;
+        uint256 second = b == 2 ? 1 : 0;
+        uint256 other = b == 4 ? 1 : 0;
+        assert(size == 0 || first == 0 || second == 0 || other == 1);
+    }
+
+    // Each branch fixes one half of the salt.
+    function checkMergedHalves(uint256 salt, uint256 value) public {
+        vm.assume(value != 0);
+        deploy(salt);
+        uint256 size = COMBINED.code.length;
+        uint256 high = salt >> 128 == 7 ? value : 0;
+        uint256 low = uint128(salt) == 9 ? value : 0;
+        assert(size == 0 || high == 0 || low == 0);
+    }
+
+    function checkSkippedSalt(uint256 salt) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt == 1) {
+            vm.skip(size == 0);
+            assert(false);
+        }
+    }
+
+    /// forge-config: default.symbolic.max_paths = 10
+    function checkManyPaths(uint256 salt, uint256 flags) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        for (uint256 i; i < 2; i++) {
+            if (flags & (1 << i) != 0) count++;
+        }
+        if (salt == 1) assert(wallet.balance == 5);
+    }
+
+    function digits(uint256 value) internal pure returns (uint256 length) {
+        while (value != 0) {
+            value /= 1e10;
+            ++length;
+        }
+    }
+
+    // Only merged exits of the loops keep the limit.
+    /// forge-config: default.symbolic.max_paths = 40
+    function checkManyLoopExits(uint256 salt, uint256 a, uint256 b) public {
+        address wallet = deploy(salt);
+        vm.deal(SECOND, 5);
+        if (digits(a) == 8 && digits(b) == 8 && salt == 1) assert(wallet.balance == 5);
+    }
+
+    // The number of iterations fixes the salt.
+    /// forge-config: default.symbolic.max_paths = 10
+    function checkMergedLoopExits(uint256 salt) public {
+        vm.assume(salt < 20);
+        deploy(salt);
+        uint256 size = TWELFTH.code.length;
+        uint256 last;
+        for (uint256 i; i < salt; i++) {
+            last = i == 10 ? size : 0;
+        }
+        assert(last == 0);
+    }
+
+    // The run does not model the step behind the first branch, which it only reaches in the end.
+    function checkOtherSalt(uint256 salt, uint256 value) public {
+        deploy(salt);
+        uint256 size = SECOND.code.length;
+        if (salt == 1) {
+            if (size != 0) vm.lastCallGas();
+            count = 1;
+        } else {
+            assert(value != 7);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicLiteralWallet"))).failure().stdout_eq(str![
+        [r#"
+...
+Ran 19 tests for test/SymbolicLiteralWallet.t.sol:SymbolicLiteralWallet
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0]] checkAnySalt(uint256) ([METRICS])
+[PASS] checkBalance(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBoundedSalt(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkFixedSalt(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkLaterHash(uint256) ([METRICS])
+[PASS] checkManyLoopExits(uint256,uint256,uint256) ([METRICS])
+[PASS] checkManyPaths(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[3, 2]] checkMergedArms(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkMergedBounds(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkMergedBranch(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000000000000000000000000000001]] checkMergedBytes(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000001, 7]] checkMergedChoice(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2381976568446569244243622252022377480201 [2.381e39], 1]] checkMergedHalves(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[11]] checkMergedLoopExits(uint256) ([METRICS])
+[PASS] checkOtherContract(uint256,bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0, 7]] checkOtherSalt(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0]] checkSameAddress(uint256) ([METRICS])
+[PASS] checkSigner(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkSkippedSalt(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 14 failed; 0 skipped; [ELAPSED]
+...
+"#]
+    ]);
+}
+
+// On a fork, the chain may have an account at the address of a wallet that a symbolic salt deploys.
+// The deployment keeps its balance and fails where it has code. The run finds the account for the
+// salt zero and for each one that the test leads to, maybe only after it used the address of the
+// wallet or on another path. It does not claim that the chain has nothing at other addresses.
+#[forgetest_init]
+async fn symbolic_salt_can_deploy_to_account_of_fork(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    for funded in [
+        address!("0x6C27Bb8AED0E297382d4968b451275694278982D"),
+        address!("0x76360300116fF338eE42b1304Ba2eB368AaEe1fF"),
+        address!("0xa1995e8d24A06aCFB255f6de7ab23547831fdbBA"),
+    ] {
+        api.anvil_set_balance(funded, U256::from(5)).await.unwrap();
+    }
+    for deployed in [
+        address!("0x825fCa7bB99F978eB19548c17170dff18fABFFcD"),
+        address!("0x8ba1f109551bD432803012645Ac136ddd64DBA72"),
+    ] {
+        api.anvil_set_code(deployed, bytes!("6000")).await.unwrap();
+    }
+    prj.add_test(
+        "SymbolicForkWallet.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicForkWallet is Test {
+    // The chain has a balance for the salt 1 and code for the salt 2.
+    bytes constant CODE = hex"6001600c60003960016000f300";
+    // The chain has a balance for the salt 0.
+    bytes constant OTHER_CODE = hex"6001600c60003960016000f35b";
+    address constant TOKEN = 0x8ba1f109551bD432803012645Ac136ddd64DBA72;
+
+    function create(bytes memory code, uint256 salt) internal returns (address wallet) {
+        assembly {
+            wallet := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function deploy(uint256 salt) internal returns (address) {
+        return create(CODE, salt);
+    }
+
+    function predict(uint256 salt) internal view returns (address) {
+        return vm.computeCreate2Address(bytes32(salt), keccak256(CODE), address(this));
+    }
+
+    function checkBalance(uint256 salt) public {
+        predict(1);
+        assert(deploy(salt).balance == 0);
+    }
+
+    function checkBalanceOfAnySalt(uint256 salt) public {
+        assert(create(OTHER_CODE, salt).balance == 0);
+    }
+
+    function checkBalanceOfLaterHash(uint256 salt) public {
+        address wallet = deploy(salt);
+        predict(1);
+        assert(wallet.balance == 0);
+    }
+
+    function checkBalanceOfFixedSalt(uint256 salt) public {
+        address wallet = deploy(salt);
+        if (salt == 1) assert(wallet.balance == 5);
+    }
+
+    function checkBalanceOfMergedBranch(uint256 salt) public {
+        uint256 balance = deploy(salt).balance;
+        if (salt == 1) assert(balance == 0);
+    }
+
+    function checkBalanceOfSkippedSalt(uint256 salt) public {
+        uint256 balance = predict(salt).balance;
+        if (salt == 1) {
+            vm.skip(balance == 0);
+            assert(false);
+        }
+    }
+
+    function checkBalanceBeforeRestore(uint256 salt) public {
+        uint256 state = vm.snapshotState();
+        uint256 balance = deploy(salt).balance;
+        vm.revertToState(state);
+        if (salt == 1) assert(balance == 0);
+    }
+
+    function checkBalanceOfOtherPath(uint256 salt, bool other) public {
+        address wallet = deploy(salt);
+        if (other) {
+            predict(1);
+            return;
+        }
+        assert(wallet.balance == 0);
+    }
+
+    function checkBalanceBeforeHash(uint256 salt) public view {
+        address wallet = predict(salt);
+        uint256 balance = wallet.balance;
+        if (wallet == predict(1)) assert(balance == 0);
+    }
+
+    function checkDeployed(uint256 salt) public {
+        predict(2);
+        assert(deploy(salt) != address(0));
+    }
+
+    function checkOtherDeployed(uint256 salt) public {
+        predict(2);
+        assert(salt == 2 || deploy(salt) != address(0));
+    }
+
+    function checkOtherThanToken(uint256 salt) public {
+        address wallet = deploy(salt);
+        vm.assume(wallet != TOKEN);
+        assert(wallet.code.length == 1 || wallet == address(0));
+    }
+
+    // The code of the account has two bytes, that of a wallet one.
+    function deployOnce(uint256 salt) internal returns (address wallet) {
+        wallet = predict(salt);
+        if (wallet.code.length == 0) wallet = deploy(salt);
+    }
+
+    function checkDeployedOnce(uint256 salt) public {
+        address existing = predict(2);
+        if (deployOnce(salt) == existing) assert(existing.code.length == 1);
+    }
+
+    function checkCodeOfDeployedOnce(uint256 salt) public {
+        assert(deployOnce(salt).code.length == (salt == 2 ? 2 : 1));
+    }
+
+    // Nothing in this test leads to the salt 2, for which it fails.
+    function checkCodeOfAnySalt(uint256 salt) public view {
+        assert(predict(salt).code.length == 0);
+    }
+}
+
+contract Claims is Test {
+    bytes32 constant CODE_HASH = keccak256(hex"6001600c60003960016000f300");
+    bool public claimed;
+
+    function wallet(uint256 salt) public view returns (address) {
+        return vm.computeCreate2Address(bytes32(salt), CODE_HASH, address(this));
+    }
+
+    function claim(uint256 salt) external {
+        require(wallet(salt).balance == 5);
+        claimed = true;
+    }
+}
+
+// The chain also has a balance for the salt 1 of the handler, whose address only the first
+// invariant computes.
+contract SymbolicForkClaims is Test {
+    Claims claims;
+
+    function setUp() public {
+        claims = new Claims();
+        targetContract(address(claims));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_nobodyClaims() public view {
+        claims.wallet(1);
+        assert(!claims.claimed());
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_hasCode() public view {
+        assert(address(claims).code.length != 0);
+    }
+}
+"#,
+    );
+
+    let endpoint = handle.http_endpoint();
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicForkWallet")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 15 tests for test/SymbolicForkWallet.t.sol:SymbolicForkWallet
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBalance(uint256) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBalanceBeforeHash(uint256) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBalanceBeforeRestore(uint256) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0]] checkBalanceOfAnySalt(uint256) (block: 0) ([METRICS])
+[PASS] checkBalanceOfFixedSalt(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBalanceOfLaterHash(uint256) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBalanceOfMergedBranch(uint256) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1, false]] checkBalanceOfOtherPath(uint256,bool) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkBalanceOfSkippedSalt(uint256) (block: 0) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkCodeOfAnySalt(uint256) (block: 0) ([METRICS])
+[PASS] checkCodeOfDeployedOnce(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkDeployed(uint256) (block: 0) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[2]] checkDeployedOnce(uint256) (block: 0) ([METRICS])
+[PASS] checkOtherDeployed(uint256) ([METRICS])
+[PASS] checkOtherThanToken(uint256) ([METRICS])
+Suite result: FAILED. 4 passed; 11 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse().args(symbolic_contract_json("SymbolicForkClaims")).args(args);
+    let output = cmd.assert_failure().get_output().stdout.clone();
+    for (signature, status) in
+        [("invariant_hasCode()", "pass"), ("invariant_nobodyClaims()", "fail_counterexample")]
+    {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], status, "{result}");
+    }
+}
+
+// A factory that deploys a wallet for a symbolic user with a symbolic salt. Only the wallet of the
+// owner whose counterfactual address already has funds holds more than its creation sends.
+#[forgetest_init]
+fn symbolic_factory_deploys_wallets_of_symbolic_users(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicWalletFactory.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Wallet {
+    address public immutable owner;
+
+    constructor(address owner_) payable {
+        owner = owner_;
+    }
+
+    function drain(address payable to) external {
+        require(msg.sender == owner);
+        (bool success,) = to.call{value: address(this).balance}("");
+        require(success);
+    }
+}
+
+contract Factory {
+    function deploy(bytes32 salt) external payable returns (Wallet) {
+        return new Wallet{salt: salt, value: msg.value}(msg.sender);
+    }
+
+    function walletOf(address owner, bytes32 salt) external view returns (address) {
+        bytes memory code = abi.encodePacked(type(Wallet).creationCode, abi.encode(owner));
+        return address(
+            uint160(
+                uint256(
+                    keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, keccak256(code)))
+                )
+            )
+        );
+    }
+}
+
+contract SymbolicWalletFactory is Test {
+    address constant OWNER = address(0xA11CE);
+    Factory factory;
+
+    function setUp() public {
+        factory = new Factory();
+        vm.deal(factory.walletOf(OWNER, 0), 1 ether);
+    }
+
+    // Fails for `OWNER` and the salt 0.
+    function checkBalance(address user, bytes32 salt, uint96 amount) public {
+        vm.deal(user, amount);
+        vm.prank(user);
+        Wallet wallet = factory.deploy{value: amount}(salt);
+        assert(address(wallet).balance == amount);
+    }
+
+    function checkBalanceOfOthers(address user, bytes32 salt, uint96 amount) public {
+        vm.assume(user != OWNER);
+        checkBalance(user, salt, amount);
+    }
+
+    function checkAddress(address user, bytes32 salt) public {
+        vm.prank(user);
+        Wallet wallet = factory.deploy(salt);
+        assert(wallet.owner() == user);
+        assert(address(wallet) == factory.walletOf(user, salt));
+    }
+
+    function checkOnlyOwnerDrains(address user, address other, bytes32 salt) public {
+        vm.assume(user != other);
+        vm.prank(user);
+        Wallet wallet = factory.deploy(salt);
+        vm.prank(other);
+        try wallet.drain(payable(other)) {
+            assert(false);
+        } catch {}
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicWalletFactory")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicWalletFactory.t.sol:SymbolicWalletFactory
+[PASS] checkAddress(address,bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBalance(address,bytes32,uint96) ([METRICS])
+[PASS] checkBalanceOfOthers(address,bytes32,uint96) ([METRICS])
+[PASS] checkOnlyOwnerDrains(address,address,bytes32) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -3002,7 +4140,7 @@ Ran 20 tests for test/SymbolicCreateStorage.t.sol:SymbolicCreateStorage
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkArbitraryStorageAfterLoad() ([METRICS])
 [PASS] checkCreate(uint256) ([METRICS])
 [PASS] checkCreate2(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: creation at an address that may already hold a balance or storage] checkCreate2AfterLoad(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkCreate2AfterLoad(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkCreate2AfterLoadInCall() ([METRICS])
 [PASS] checkCreate2AfterRestoreInCall(uint256) ([METRICS])
 [PASS] checkCreate2AfterRevertedCall() ([METRICS])
@@ -3097,4 +4235,75 @@ contract SymbolicInvariantCreateStorage is Test {
     let output = cmd.args(symbolic_test_json(name)).assert_success().get_output().stdout.clone();
     let result = json_test_result(&output, &format!("{name}()"));
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
+}
+
+// A free user may be at the constant address of a CREATE2. A balance there does not block the
+// creation, which keeps it, while a nonce does.
+#[forgetest_init]
+fn symbolic_create2_at_address_of_free_user(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCreateAtUser.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract UserChild {
+    uint256 public x = 1;
+}
+
+contract UserFactory {
+    function make() external returns (UserChild) {
+        return new UserChild{salt: 0}();
+    }
+}
+
+contract SymbolicCreateAtUser is Test {
+    UserFactory factory;
+
+    function setUp() public {
+        factory = new UserFactory();
+    }
+
+    function checkBalance(address user) public {
+        vm.deal(user, 1 ether);
+        assertEq(address(factory.make()).balance, 0);
+    }
+
+    function checkCreates(address user) public {
+        vm.deal(user, 1 ether);
+        assertEq(factory.make().x(), 1);
+    }
+
+    function checkNonce(address user) public {
+        vm.assume(user.code.length == 0);
+        vm.setNonce(user, 5);
+        try factory.make() returns (UserChild child) {
+            assertEq(child.x(), 1);
+        } catch {
+            assert(false);
+        }
+    }
+
+    function checkOtherUser(address user) public {
+        address child =
+            vm.computeCreate2Address(0, keccak256(type(UserChild).creationCode), address(factory));
+        vm.assume(user != child);
+        vm.deal(user, 1 ether);
+        assertEq(address(factory.make()), child);
+        assertEq(child.balance, 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCreateAtUser")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicCreateAtUser.t.sol:SymbolicCreateAtUser
+[FAIL: assertion failed: 1000000000000000000 != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBalance(address) ([METRICS])
+[PASS] checkCreates(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonce(address) ([METRICS])
+[PASS] checkOtherUser(address) ([METRICS])
+...
+"#]]);
 }

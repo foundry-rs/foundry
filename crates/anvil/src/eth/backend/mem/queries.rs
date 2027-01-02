@@ -809,16 +809,9 @@ where
 
     /// Returns all receipts of the block
     pub fn mined_receipts(&self, hash: B256) -> Option<Vec<N::ReceiptEnvelope>> {
-        let storage = self.blockchain.storage.read();
-        let block = storage.blocks.get(&hash)?;
-        block
-            .body
-            .transactions
-            .iter()
-            .map(|transaction| {
-                storage.transactions.get(&transaction.hash()).map(|tx| tx.receipt.clone())
-            })
-            .collect()
+        self.with_block_and_receipts(hash, |_, receipts| {
+            receipts.iter().map(|receipt| (*receipt).clone()).collect()
+        })
     }
 
     /// Calls `f` with the block with the given hash and its receipts, without cloning them.
@@ -867,7 +860,7 @@ where
         if let Some(fork) = self.get_fork() {
             let receipt = fork.transaction_receipt(hash).await?;
             let number = self.convert_block_number(
-                receipt.clone().and_then(|r| r.block_number()).map(BlockNumber::from),
+                receipt.as_ref().and_then(|r| r.block_number()).map(BlockNumber::from),
             );
 
             if fork.predates_fork_inclusive(number) {

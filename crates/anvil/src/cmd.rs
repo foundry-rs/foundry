@@ -357,6 +357,7 @@ impl NodeArgs {
             .with_fork_chain_id(self.evm.fork_chain_id.map(u64::from).map(U256::from))
             .with_no_fork_node_info(self.evm.no_fork_node_info)
             .with_no_bal(self.evm.no_bal)
+            .with_fork_prefetch(self.evm.fork_prefetch)
             .with_fork_state_by_number(self.evm.fork_state_by_number)
             .fork_request_timeout(self.evm.fork_request_timeout.map(Duration::from_millis))
             .fork_request_retries(self.evm.fork_request_retries)
@@ -639,6 +640,15 @@ pub struct AnvilEvmArgs {
     /// to subsequent resets and does not disable serving BAL RPC methods.
     #[arg(long, help_heading = "Fork config")]
     pub no_bal: bool,
+
+    /// Prefetch the fork state that calls and transactions read.
+    ///
+    /// Fetches the accounts and slots listed by an upstream `eth_createAccessList` in batches.
+    /// Each prefetch is an extra request against the endpoint's rate limit.
+    ///
+    /// See --fork-url.
+    #[arg(long, requires = "fork_url", help_heading = "Fork config")]
+    pub fork_prefetch: bool,
 
     /// Read fork state by block number instead of by block hash.
     ///
@@ -1064,7 +1074,6 @@ impl FromStr for ForkUrl {
 /// Parses a hardfork string against the active network configuration.
 fn parse_hardfork(hf: &str, networks: &NetworkConfigs) -> eyre::Result<FoundryHardfork> {
     if let Ok(hardfork) = FoundryHardfork::from_str(hf) {
-        networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?;
         return Ok(hardfork);
     }
 
@@ -1315,6 +1324,17 @@ mod tests {
         assert!(config.no_bal);
         assert!(!NodeArgs::parse_from(["anvil"]).into_node_config().unwrap().no_bal);
         assert!(NodeArgs::parse_from(["anvil", "--no-bal"]).into_node_config().unwrap().no_bal);
+    }
+
+    #[test]
+    fn fork_prefetch_is_opt_in() {
+        let args = ["anvil", "--fork-url", "http://localhost:8545"];
+        assert!(!NodeArgs::parse_from(args).into_node_config().unwrap().fork_prefetch);
+        let config = NodeArgs::parse_from([&args[..], &["--fork-prefetch"]].concat())
+            .into_node_config()
+            .unwrap();
+        assert!(config.fork_prefetch);
+        assert!(NodeArgs::try_parse_from(["anvil", "--fork-prefetch"]).is_err());
     }
 
     #[test]

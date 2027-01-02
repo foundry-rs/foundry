@@ -41,17 +41,12 @@ pub trait TraceIdentifier {
 }
 
 /// A collection of trace identifiers.
+#[derive(Default)]
 pub struct TraceIdentifiers<'a> {
     /// The local trace identifier.
     pub local: Option<LocalTraceIdentifier<'a>>,
     /// The optional external trace identifier.
     pub external: Option<ExternalIdentifier>,
-}
-
-impl Default for TraceIdentifiers<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl TraceIdentifier for TraceIdentifiers<'_> {

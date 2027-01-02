@@ -135,6 +135,11 @@ where
                     {
                         return Err(error);
                     }
+                    // Failing over could pay twice. An unpaid failure can still be specific
+                    // to one endpoint even if retrying that endpoint would fail again.
+                    Err(error) if mpp::transport::is_payment_outcome_unknown(&error) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         // The error can echo the endpoint's URL, so log only its HTTP status.
                         let status = error
@@ -411,6 +416,11 @@ impl<N: Network> ProviderBuilder<N> {
     /// Returns the normalized endpoint URL, or `None` if the URL is invalid.
     pub fn url(&self) -> Option<&Url> {
         self.url.as_ref().ok()
+    }
+
+    /// Returns whether the provider connects to the endpoint over HTTP.
+    pub fn is_http(&self) -> bool {
+        self.url().is_some_and(|url| matches!(url.scheme(), "http" | "https"))
     }
 
     /// Constructs the `RetryProvider` taking all configs into account.
@@ -740,7 +750,7 @@ fn resolve_path(path: &Path) -> Result<PathBuf, ()> {
 #[cfg(test)]
 mod tests {
     use alloy_json_rpc::{ErrorPayload, Id, Request};
-    use alloy_transport::TransportErrorKind;
+    use alloy_transport::{BoxTransport, TransportErrorKind};
 
     use super::*;
 
@@ -769,6 +779,18 @@ mod tests {
         for url in ["", " "] {
             let builder = ProviderBuilder::<AnyNetwork>::new(url);
             assert_eq!(builder.url.unwrap_err().to_string(), "the RPC URL is empty");
+        }
+    }
+
+    #[test]
+    fn http_providers_are_detected_after_normalization() {
+        let is_http = |url| ProviderBuilder::<AnyNetwork>::new(url).is_http();
+        for url in ["https://example.com", "http://localhost:8545", "localhost:8545", "127.0.0.1:1"]
+        {
+            assert!(is_http(url), "{url}");
+        }
+        for url in ["wss://example.com", "ws://localhost:8546", "file:///tmp/geth.ipc", ""] {
+            assert!(!is_http(url), "{url}");
         }
     }
 
@@ -954,6 +976,16 @@ mod tests {
             assert_eq!(error.error_code(), Some(-403));
         }
         assert_eq!(refused_calls.load(Ordering::Relaxed), 1);
+
+        // A failed WebSocket handshake can be fatal to that endpoint before any payment.
+        let mut service = RoundRobinService::new(vec![
+            BoxTransport::new(tower::service_fn(|_: RequestPacket| {
+                Box::pin(async { Err(TransportErrorKind::non_retryable_str("handshake failed")) })
+                    as TransportFut<'static>
+            })),
+            BoxTransport::new(endpoint(Some(403), Arc::new(AtomicUsize::new(0)))),
+        ]);
+        assert_eq!(service.call(request.clone()).await.unwrap_err().error_code(), Some(-403));
 
         // A server error moves on even with a JSON-RPC error body, and so does a gateway error.
         for status in [500, 401] {

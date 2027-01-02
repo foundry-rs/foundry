@@ -399,8 +399,7 @@ impl Cheatcode for getSelectorsCall {
                     .get_mut("abi")
                     .ok_or_else(|| fmt_err!("no `abi` field in artifact JSON"))?
                     .take();
-                let abi: alloy_json_abi::JsonAbi =
-                    serde_json::from_value(abi).map_err(|e| fmt_err!("{e}"))?;
+                let abi: alloy_json_abi::JsonAbi = serde_json::from_value(abi)?;
                 abi.functions().map(|f| f.selector()).collect()
             }
         };
@@ -1433,6 +1432,15 @@ mod tests {
         )
     }
 
+    fn artifact_code(artifacts: ContractsByArtifact, path: &str) -> Bytes {
+        let config = CheatsConfig {
+            available_artifacts: Some(artifacts),
+            root: PathBuf::from(&env!("CARGO_MANIFEST_DIR")),
+            ..Default::default()
+        };
+        super::get_artifact_code(&CheatcodesCore::new(Arc::new(config)), path, false).unwrap()
+    }
+
     #[test]
     fn test_get_artifact_code_resolves_file_profile_ambiguity() {
         let default_bytecode = Bytes::from_static(&[0x60, 0x01]);
@@ -1442,15 +1450,7 @@ mod tests {
             test_artifact(source, "GetCodeProfile", "default", default_bytecode),
             test_artifact(source, "GetCodeProfile", "paris", paris_bytecode.clone()),
         ]);
-        let config = CheatsConfig {
-            available_artifacts: Some(artifacts),
-            root: PathBuf::from(&env!("CARGO_MANIFEST_DIR")),
-            ..Default::default()
-        };
-        let cheats = CheatcodesCore::new(Arc::new(config));
-
-        let bytecode =
-            super::get_artifact_code(&cheats, "src/GetCodeProfile.t.sol:paris", false).unwrap();
+        let bytecode = artifact_code(artifacts, "src/GetCodeProfile.t.sol:paris");
 
         assert_eq!(bytecode, paris_bytecode);
     }
@@ -1473,14 +1473,9 @@ mod tests {
         versioned.0.version = Version::new(0, 8, 29);
         let artifacts = ContractsByArtifact::new([default, optimized, versioned]);
         for (patch, expected) in [(30, optimized_bytecode), (29, versioned_bytecode)] {
-            let running_artifact = ArtifactId {
-                source: PathBuf::from("test/Runner.t.sol"),
-                name: "Runner".to_owned(),
-                path: PathBuf::from("test/Runner.t.sol/Runner.json"),
-                version: Version::new(0, 8, patch),
-                build_id: String::new(),
-                profile: "optimized".to_owned(),
-            };
+            let mut running_artifact =
+                test_artifact("test/Runner.t.sol", "Runner", "optimized", Bytes::new()).0;
+            running_artifact.version = Version::new(0, 8, patch);
             let config = CheatsConfig {
                 available_artifacts: Some(artifacts.clone()),
                 running_artifact: Some(running_artifact),
@@ -1503,15 +1498,7 @@ mod tests {
             test_artifact(source, "GetCodeProfile", "paris", profile_bytecode),
             test_artifact(source, "paris", "default", contract_bytecode.clone()),
         ]);
-        let config = CheatsConfig {
-            available_artifacts: Some(artifacts),
-            root: PathBuf::from(&env!("CARGO_MANIFEST_DIR")),
-            ..Default::default()
-        };
-        let cheats = CheatcodesCore::new(Arc::new(config));
-
-        let bytecode =
-            super::get_artifact_code(&cheats, "src/GetCodeProfile.t.sol:paris", false).unwrap();
+        let bytecode = artifact_code(artifacts, "src/GetCodeProfile.t.sol:paris");
 
         assert_eq!(bytecode, contract_bytecode);
     }

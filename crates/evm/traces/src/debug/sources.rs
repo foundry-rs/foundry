@@ -179,6 +179,17 @@ impl ArtifactData {
     pub const fn functions(&self, init_code: bool) -> &CodeFunctions {
         if init_code { &self.functions } else { &self.functions_runtime }
     }
+
+    /// The source map of the creation code if `init_code`, otherwise of the runtime code.
+    pub const fn source_map(&self, init_code: bool) -> Option<&SourceMap> {
+        if init_code { self.source_map.as_ref() } else { self.source_map_runtime.as_ref() }
+    }
+
+    /// The map from program counter to instruction counter of the creation code if `init_code`,
+    /// otherwise of the runtime code.
+    pub const fn pc_ic_map(&self, init_code: bool) -> Option<&PcIcMap> {
+        if init_code { self.pc_ic_map.as_ref() } else { self.pc_ic_map_runtime.as_ref() }
+    }
 }
 
 /// Tells a function of the sources apart from the others by its file and offset.
@@ -540,17 +551,6 @@ impl ContractSources {
         candidates.find(|artifact| !artifact.functions(init_code).entries.is_empty()).or(first)
     }
 
-    /// Returns all (name, bytecode, source) sets.
-    pub fn entries(&self) -> impl Iterator<Item = (&str, &ArtifactData, &SourceData)> {
-        self.artifacts_by_name.iter().flat_map(|(name, artifacts)| {
-            artifacts.iter().filter_map(|artifact| {
-                let source =
-                    self.sources_by_id.get(artifact.build_id.as_str())?.get(&artifact.file_id)?;
-                Some((name.as_str(), artifact, source.as_ref()))
-            })
-        })
-    }
-
     /// Returns the source map element at `pc` of the code of `artifact`, with the source that it
     /// points into.
     pub fn source_mapping_in(
@@ -559,49 +559,22 @@ impl ContractSources {
         pc: u32,
         init_code: bool,
     ) -> Option<(SourceElement, &SourceData)> {
-        let source = self.sources_by_id.get(&artifact.build_id)?.get(&artifact.file_id)?;
-        self.source_mapping(artifact, source, pc, init_code)
-    }
-
-    fn source_mapping<'a>(
-        &'a self,
-        artifact: &ArtifactData,
-        source: &'a SourceData,
-        pc: u32,
-        init_code: bool,
-    ) -> Option<(SourceElement, &'a SourceData)> {
-        let source_map = if init_code {
-            artifact.source_map.as_ref()
-        } else {
-            artifact.source_map_runtime.as_ref()
-        }?;
+        let sources = self.sources_by_id.get(&artifact.build_id)?;
+        let source = sources.get(&artifact.file_id)?;
+        let source_map = artifact.source_map(init_code)?;
 
         // Solc indexes source maps by instruction counter, but Vyper indexes by program
         // counter.
         let source_element = if matches!(source.language, MultiCompilerLanguage::Solc(_)) {
-            let pc_ic_map = if init_code {
-                artifact.pc_ic_map.as_ref()
-            } else {
-                artifact.pc_ic_map_runtime.as_ref()
-            }?;
-            let ic = pc_ic_map.get(pc)?;
+            let ic = artifact.pc_ic_map(init_code)?.get(pc)?;
 
             source_map.get(ic as usize)
         } else {
             source_map.get(pc as usize)
         }?;
-        // if the source element has an index, find the sourcemap for that index
-        source_element
-            .index()
-            // if index matches current file_id, return current source code
-            .and_then(|index| (index == artifact.file_id).then(|| (source_element.clone(), source)))
-            .or_else(|| {
-                // otherwise find the source code for the element's index
-                self.sources_by_id
-                    .get(&artifact.build_id)?
-                    .get(&source_element.index()?)
-                    .map(|source| (source_element.clone(), source.as_ref()))
-            })
+        // The source that the element points into, which can be another file of the build.
+        let source = sources.get(&source_element.index()?)?;
+        Some((source_element.clone(), source))
     }
 }
 

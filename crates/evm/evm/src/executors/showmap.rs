@@ -167,42 +167,7 @@ impl PartialOrd for ReplayFailure {
 
 impl Ord for ReplayFailure {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (
-                Self::Fuzz { selector, fingerprint, output },
-                Self::Fuzz {
-                    selector: other_selector,
-                    fingerprint: other_fingerprint,
-                    output: other_output,
-                },
-            ) => (selector, fingerprint, output).cmp(&(
-                other_selector,
-                other_fingerprint,
-                other_output,
-            )),
-            (
-                Self::Handler { target, selector, .. },
-                Self::Handler { target: other_target, selector: other_selector, .. },
-            ) => (target, selector).cmp(&(other_target, other_selector)),
-            (Self::HandlerRevert { name, .. }, Self::HandlerRevert { name: other_name, .. }) => {
-                name.cmp(other_name)
-            }
-            (Self::Invariant { name }, Self::Invariant { name: other_name }) => {
-                name.cmp(other_name)
-            }
-            (Self::AfterInvariant, Self::AfterInvariant) => Ordering::Equal,
-            _ => replay_failure_rank(self).cmp(&replay_failure_rank(other)),
-        }
-    }
-}
-
-const fn replay_failure_rank(failure: &ReplayFailure) -> u8 {
-    match failure {
-        ReplayFailure::Fuzz { .. } => 0,
-        ReplayFailure::Handler { .. } => 1,
-        ReplayFailure::HandlerRevert { .. } => 2,
-        ReplayFailure::Invariant { .. } => 3,
-        ReplayFailure::AfterInvariant => 4,
+        self.key().cmp(&other.key())
     }
 }
 
@@ -227,6 +192,29 @@ impl ReplayFailure {
     const fn is_predicate(&self) -> bool {
         matches!(self, Self::Invariant { .. } | Self::AfterInvariant)
     }
+
+    /// Returns the fields that identify this failure, which also decide how failures sort.
+    fn key(&self) -> ReplayFailureKey<'_> {
+        match self {
+            Self::Fuzz { selector, fingerprint, output } => {
+                ReplayFailureKey::Fuzz(*selector, *fingerprint, *output)
+            }
+            Self::Handler { target, selector, .. } => ReplayFailureKey::Handler(*target, *selector),
+            Self::HandlerRevert { name, .. } => ReplayFailureKey::HandlerRevert(name),
+            Self::Invariant { name } => ReplayFailureKey::Invariant(name),
+            Self::AfterInvariant => ReplayFailureKey::AfterInvariant,
+        }
+    }
+}
+
+/// The identity of a [`ReplayFailure`], with variants in the same order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ReplayFailureKey<'a> {
+    Fuzz(Selector, Option<B256>, B256),
+    Handler(Address, Selector),
+    HandlerRevert(&'a str),
+    Invariant(&'a str),
+    AfterInvariant,
 }
 
 /// Facts observed while replaying one candidate for corpus minimization.
@@ -256,6 +244,24 @@ impl ReplayObservation {
         self.failures.iter().any(|failure| {
             matches!(failure, ReplayFailure::HandlerRevert { .. } | ReplayFailure::Invariant { .. })
         })
+    }
+
+    fn check_invariants<FEN: FoundryEvmNetwork>(
+        &mut self,
+        executor: &Executor<FEN>,
+        address: Address,
+        invariant_fns: &[(&Function, bool)],
+    ) -> Result<()> {
+        let mut failures = Vec::new();
+        for (invariant, _) in invariant_fns {
+            if !has_replay_invariant_failure(&self.failures, &invariant.name)
+                && let Some(failure) = broken_invariant(executor, address, invariant)?
+            {
+                failures.push(failure);
+            }
+        }
+        self.failures.extend(failures);
+        Ok(())
     }
 }
 
@@ -540,16 +546,14 @@ pub fn replay_sequence_for_minimization<FEN: FoundryEvmNetwork>(
             last_accepted_checked_invariant = false;
             last_accepted_handlers_succeeded =
                 invariant_handlers_succeeded(&executor, &target, &call_result);
-            for failure in invariant_replay_failures(
+            observation.failures.extend(invariant_replay_failures(
                 target_addr,
                 selector,
                 did_fail_on_assert(&call_result, &call_result.state_changeset),
                 target.invariant_fns,
                 &call_result,
                 fingerprint,
-            ) {
-                observation.failures.insert(failure);
-            }
+            ));
             executor.commit(&mut call_result);
             if input.stop_at_campaign_end
                 && all_invariants_failed(&observation.failures, target.invariant_fns)
@@ -566,14 +570,7 @@ pub fn replay_sequence_for_minimization<FEN: FoundryEvmNetwork>(
                 if !target.invariant_replay.is_optimization
                     && let Some(address) = target.invariant_address
                 {
-                    for failure in newly_broken_invariants(
-                        &executor,
-                        address,
-                        target.invariant_fns,
-                        &observation.failures,
-                    )? {
-                        observation.failures.insert(failure);
-                    }
+                    observation.check_invariants(&executor, address, target.invariant_fns)?;
                     if input.stop_at_campaign_end
                         && all_invariants_failed(&observation.failures, target.invariant_fns)
                     {
@@ -605,14 +602,7 @@ pub fn replay_sequence_for_minimization<FEN: FoundryEvmNetwork>(
             && last_accepted_handlers_succeeded
             && !last_accepted_checked_invariant
         {
-            for failure in newly_broken_invariants(
-                &executor,
-                address,
-                target.invariant_fns,
-                &observation.failures,
-            )? {
-                observation.failures.insert(failure);
-            }
+            observation.check_invariants(&executor, address, target.invariant_fns)?;
         }
         if target.invariant_replay.call_after_invariant
             && !observation.has_invariant_failure()
@@ -711,27 +701,14 @@ fn fuzz_replay_call_succeeded<FEN: FoundryEvmNetwork>(
     ) || executor.is_raw_call_mut_success(target_addr, call_result)
 }
 
-fn newly_broken_invariants<FEN: FoundryEvmNetwork>(
+fn broken_invariant<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
-    invariant_address: Address,
-    invariant_fns: &[(&Function, bool)],
-    observed: &BTreeSet<ReplayFailure>,
-) -> Result<Vec<ReplayFailure>> {
-    let mut failures = Vec::new();
-    for (invariant, _) in invariant_fns {
-        if has_replay_invariant_failure(observed, &invariant.name) {
-            continue;
-        }
-        let (_, success) = call_invariant_function(
-            executor,
-            invariant_address,
-            invariant.abi_encode_input(&[])?.into(),
-        )?;
-        if !success {
-            failures.push(ReplayFailure::Invariant { name: invariant.name.clone() });
-        }
-    }
-    Ok(failures)
+    address: Address,
+    invariant: &Function,
+) -> Result<Option<ReplayFailure>> {
+    let (_, success) =
+        call_invariant_function(executor, address, invariant.abi_encode_input(&[])?.into())?;
+    Ok((!success).then(|| ReplayFailure::Invariant { name: invariant.name.clone() }))
 }
 
 fn first_broken_invariant<FEN: FoundryEvmNetwork>(
@@ -740,13 +717,8 @@ fn first_broken_invariant<FEN: FoundryEvmNetwork>(
     invariant_fns: &[(&Function, bool)],
 ) -> Result<Option<ReplayFailure>> {
     for (invariant, _) in invariant_fns {
-        let (_, success) = call_invariant_function(
-            executor,
-            invariant_address,
-            invariant.abi_encode_input(&[])?.into(),
-        )?;
-        if !success {
-            return Ok(Some(ReplayFailure::Invariant { name: invariant.name.clone() }));
+        if let Some(failure) = broken_invariant(executor, invariant_address, invariant)? {
+            return Ok(Some(failure));
         }
     }
     Ok(None)

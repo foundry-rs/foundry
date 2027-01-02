@@ -58,15 +58,6 @@ pub async fn connect_pubsub_with_wallet(conn_str: &str, wallet: EthereumWallet) 
     alloy_provider::ProviderBuilder::new().wallet(wallet).connect(conn_str).await.unwrap()
 }
 
-pub async fn ipc_provider_with_wallet(
-    ipc_endpoint: &str,
-    wallet: EthereumWallet,
-) -> RetryProviderWithSigner {
-    ProviderBuilder::new(ipc_endpoint)
-        .build_with_wallet(wallet)
-        .expect("failed to build Alloy IPC provider with signer")
-}
-
 /// Returns a valid sidecar with `count` all-zero blobs.
 ///
 /// The commitment and the proof of such a blob are the point at infinity. Computing them would load

@@ -1,5 +1,6 @@
 //! general eth api tests
 
+use alloy_chains::NamedChain;
 use alloy_consensus::{Header, constants::EMPTY_WITHDRAWALS};
 
 use alloy_eips::{
@@ -1329,13 +1330,42 @@ async fn test_prague_requests_use_genesis_deposit_contract_and_consensus_order_r
     let mut genesis = Genesis::default();
     genesis.config.chain_id = 31_337;
     genesis.config.deposit_contract_address = Some(deposit_contract);
+    assert_prague_requests(NodeConfig::test().with_genesis(Some(genesis)), deposit_contract, None)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prague_requests_use_fork_deposit_contract_rpc() {
+    for (chain, deposit_contract) in [
+        (NamedChain::Sepolia, address!("7f02c3e3c98b133055b8b348b2ac625669ed295d")),
+        (NamedChain::Holesky, Address::repeat_byte(0x42)),
+    ] {
+        let (_, source) =
+            spawn(hardfork_config(EthereumHardfork::Prague).with_chain_id(Some(chain as u64)))
+                .await;
+        let fork = NodeConfig::test()
+            .with_no_storage_caching(true)
+            .with_eth_rpc_url(Some(source.http_endpoint()));
+        assert_prague_requests(fork.clone().with_chain_id(Some(31_337u64)), deposit_contract, None)
+            .await;
+        assert_prague_requests(fork, deposit_contract, Some(31_337)).await;
+    }
+}
+
+async fn assert_prague_requests(
+    config: NodeConfig,
+    deposit_contract: Address,
+    new_chain_id: Option<u64>,
+) {
     let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_genesis(Some(genesis))
+        config
             .with_hardfork(Some(EthereumHardfork::Prague.into()))
             .with_precompile_factory(RequestOutputPrecompileFactory),
     )
     .await;
+    if let Some(chain_id) = new_chain_id {
+        api.anvil_set_chain_id(chain_id).await.unwrap();
+    }
     let pubkey = Bytes::from(vec![0x11; 48]);
     let withdrawal_credentials = Bytes::from(vec![0x22; 32]);
     let amount = Bytes::from(vec![0x33; 8]);

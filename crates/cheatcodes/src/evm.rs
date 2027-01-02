@@ -21,6 +21,7 @@ use evm2::{
     evm::{AccountHandle, DbResult, State, StorageSlotHandle},
     interpreter::Host,
     registry::HandlerError,
+    utils::num_words,
 };
 use foundry_common::{
     EIP1967_IMPLEMENTATION_SLOT, TransactionMaybeSigned,
@@ -1263,7 +1264,7 @@ impl Cheatcode for getStorageSlotsCall {
                 .map_err(|_| fmt_err!("long bytes/string length exceeds host usize"))?;
             let data_start = solidity_dynamic_data_slot(slot);
 
-            slots.extend((0..string_chunks(length)).map(|i| data_start + U256::from(i)));
+            slots.extend((0..num_words(length)).map(|i| data_start + U256::from(i)));
         }
 
         Ok(slots.abi_encode())
@@ -1685,8 +1686,11 @@ fn inner_revert_to_state<FEN: FoundryEvmNetwork>(
     } else {
         RevertStateSnapshotAction::RevertKeep
     };
+    let capture = ccx.state.snapshot_restores.retains_next();
     let (evm, db) = ccx.evm_db_mut();
-    let Some(replaced) = db.revert_state(snapshot_id, evm, action, ExecutionPhase::InFlight) else {
+    let Some(replaced) =
+        db.revert_state(snapshot_id, evm, action, ExecutionPhase::InFlight, capture)
+    else {
         return Ok(false.abi_encode());
     };
     let switched = ccx.active_fork_id() != fork_id;
@@ -2093,8 +2097,8 @@ fn cleanup_long_string_tail(
     let Some(previous_len) = long_string_length(previous) else {
         return Ok(());
     };
-    let previous_chunks = string_chunks(previous_len);
-    let new_chunks = if new_len > 31 { string_chunks(new_len) } else { 0 };
+    let previous_chunks = num_words(previous_len);
+    let new_chunks = if new_len > 31 { num_words(new_len) } else { 0 };
     if previous_chunks <= new_chunks {
         return Ok(());
     }
@@ -2130,10 +2134,6 @@ const fn is_long_string(slot_value: U256) -> bool {
 fn long_string_length(slot_value: U256) -> Option<usize> {
     let length: U256 = (slot_value - U256::ONE) >> 1;
     usize::try_from(length).ok().filter(|length| *length <= TIP20_MAX_LOGO_URI_BYTES)
-}
-
-const fn string_chunks(byte_length: usize) -> usize {
-    byte_length.div_ceil(32)
 }
 
 /// Consumes recorded account accesses and returns them as an abi encoded
@@ -2420,6 +2420,9 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
         ..Default::default()
     };
 
+    // Creating an identifier resolves every type of its layout, so each layout keeps one.
+    let mut identifiers = HashMap::<_, SlotIdentifier>::default();
+
     // Now process the records
     ccx.state.recorded_account_diffs().for_each(|account_access| {
         // Record account balance diffs.
@@ -2462,6 +2465,9 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
             })
             .collect::<BTreeMap<_, _>>();
 
+        // Reuse the same base slot values for all bytes and string data slots in this access.
+        let mut current_values = None;
+
         // Record account state diffs.
         for storage_access in &account_access.storageAccesses {
             if storage_access.isWrite && !storage_access.reverted {
@@ -2491,20 +2497,17 @@ fn get_recorded_state_diffs<FEN: FoundryEvmNetwork>(
                             .and_then(|slots| slots.get(&storage_access.account));
 
                         let slot_info = layout.and_then(|layout| {
-                            let decoder = SlotIdentifier::new(layout.clone());
+                            let decoder = identifiers
+                                .entry(Arc::as_ptr(layout))
+                                .or_insert_with(|| SlotIdentifier::new(layout.clone()));
                             decoder.identify(&storage_access.slot, mapping_slots).or_else(|| {
-                                // Create a map of new values for bytes/string
-                                // identification. These values are used to determine
-                                // the length of the data which helps determine how many
-                                // slots to search
-                                let current_base_slot_values = raw_changes_by_slot
-                                    .iter()
-                                    .map(|(slot, (_, new_val))| (*slot, *new_val))
-                                    .collect::<B256Map<_>>();
-                                decoder.identify_bytes_or_string(
-                                    &storage_access.slot,
-                                    &current_base_slot_values,
-                                )
+                                let values = current_values.get_or_insert_with(|| {
+                                    raw_changes_by_slot
+                                        .iter()
+                                        .map(|(slot, (_, new_val))| (*slot, *new_val))
+                                        .collect::<B256Map<_>>()
+                                });
+                                decoder.identify_bytes_or_string(&storage_access.slot, values)
                             })
                         });
                         // Proxies write the EIP-1967 slots from assembly constants, which no

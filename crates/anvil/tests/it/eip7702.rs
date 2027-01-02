@@ -1,4 +1,3 @@
-use crate::utils::http_provider;
 use alloy_consensus::{SignableTransaction, transaction::TxEip7702};
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_network::{ReceiptResponse, TransactionBuilder, TxSignerSync, eip2718::Encodable2718};
@@ -101,7 +100,7 @@ fn assert_logged_by(logs: &[Log], from: Address) {
 #[tokio::test(flavor = "multi_thread")]
 async fn can_send_eip7702_tx() {
     let (_api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
     let from = wallets[0].address();
@@ -123,7 +122,7 @@ async fn can_send_eip7702_tx() {
 #[tokio::test(flavor = "multi_thread")]
 async fn can_send_eip7702_request() {
     let (api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
     let from = wallets[0].address();
@@ -151,7 +150,7 @@ async fn can_send_eip7702_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn eip7702_authorization_bypass() {
     let (api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
     let from = wallets[0].address();
@@ -176,7 +175,7 @@ async fn eip7702_authorization_bypass() {
 #[tokio::test(flavor = "multi_thread")]
 async fn eip7702_refunds_only_existing_authorities() {
     let (_api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
     // 21000 base, 64 for the four calldata bytes and 25000 for the authorization. An existing
@@ -211,7 +210,7 @@ async fn eip7702_refunds_only_existing_authorities() {
 async fn eip7702_charges_state_gas_for_fresh_authorities() {
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()));
     let (_api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let authorize = |authority: &PrivateKeySigner| {
         WithOtherFields::new(
@@ -264,7 +263,7 @@ async fn eip7702_charges_state_gas_for_fresh_authorities() {
 #[tokio::test(flavor = "multi_thread")]
 async fn eip7702_access_list_excludes_authorities() {
     let (api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let authority = PrivateKeySigner::random();
     // Reads the `BALANCE` of the address in its calldata.
@@ -286,7 +285,7 @@ async fn eip7702_access_list_excludes_authorities() {
 #[tokio::test(flavor = "multi_thread")]
 async fn eip7702_authorizations_promote_queued_transactions() {
     let (api, handle) = spawn(prague().with_no_mining(true)).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let authority = wallets[0].address();
     let recipient = wallets[2].address();
@@ -322,7 +321,7 @@ async fn eip7702_authorizations_promote_queued_transactions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_gas_limit_below_authorization_gas() {
     let (_api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let authorization = sign_authorization(
         &PrivateKeySigner::random(),
         address!("0x000000000000000000000000000000000000e3e3"),
@@ -358,7 +357,7 @@ async fn rejects_gas_limit_below_authorization_gas() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_empty_authorization_list() {
     let (_api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallet = handle.dev_wallets().next().unwrap();
     let fees = provider.estimate_eip1559_fees().await.unwrap();
     let mut tx = TxEip7702 {
@@ -383,7 +382,7 @@ async fn rejects_empty_authorization_list() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_nonce_includes_mined_self_authorization() {
     let (api, handle) = spawn(prague().with_no_mining(true)).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let wallet = handle.dev_wallets().next().unwrap();
     let from = wallet.address();
     let tx = TransactionRequest {

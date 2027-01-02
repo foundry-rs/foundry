@@ -7,7 +7,7 @@ use crate::{
     evm::{
         GasRecord, RecordAccess, append_storage_access, mark_account_accesses_reverted,
         merge_recorded_frame,
-        mock::{self, MockCallDataContext, MockCallReturnData},
+        mock::{self, MockedCalls},
         prank::{Prank, PrankChanges},
         touch_account, warm_account_nonce,
     },
@@ -38,6 +38,7 @@ use evm2::{
         Gas, GasTracker, Host, InstrStop, Interpreter, MessageExt, MessageKind, MessageResultExt,
         derive_create_destination, op,
     },
+    utils::WordExt,
 };
 use foundry_common::{
     FoundryTransactionBuilder, SELECTOR_LEN, TransactionMaybeSigned,
@@ -279,8 +280,8 @@ struct StorageHookInspectorState {
     recorded_logs: Option<Vec<Vm::Log>>,
     recorded_logs_filter: RecordedLogsFilter,
     recorded_logs_generation: u64,
-    mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
-    mocked_functions: HashMap<Address, HashMap<Bytes, Address>>,
+    mocked_calls: Arc<MockedCalls>,
+    mocked_functions: Arc<HashMap<Address, HashMap<Bytes, Address>>>,
     expected_revert: Option<ExpectedRevert>,
     assume_no_revert: Option<AssumeNoRevert>,
     expected_calls: ExpectedCallTracker,
@@ -806,7 +807,7 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     mapping_storage_store_hooks: AddressHashMap<HashMap<B256, StorageHook>>,
     /// Execution-local provenance used only by mapping storage hooks.
     storage_hook_mapping_slots: AddressHashMap<MappingSlots>,
-    /// A 64-byte Keccak operation awaiting successful completion.
+    /// A Keccak operation awaiting successful completion.
     pending_mapping_hash: Option<PendingMappingHash>,
     /// Whether any storage hook map contains a callback.
     storage_hooks_registered: bool,
@@ -1703,14 +1704,16 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.apply_next_call_gas_price(curr_depth);
 
         // Handle mocked calls
-        if let Some(mocks) = self.core.mocked_calls.get_mut(&call.call_target)
-            && let Some(return_data_queue) = mock::find_mock_returns(
+        if let Some(mocks) = self.core.mocked_calls.get(&call.call_target)
+            && let Some((mock, return_data_queue)) = mock::find_mock_returns(
                 mocks,
                 &call.input.to_bytes(interp.memory()),
                 transfer_value(call),
             )
-            && let Some(return_data) = return_data_queue.front().map(|x| x.to_owned())
+            && let Some(return_data) = return_data_queue.front().cloned()
         {
+            // The last return data answers every later call, so only a longer queue changes.
+            let advance = (return_data_queue.len() > 1).then(|| mock.clone());
             if let Some(value) = transfer_value(call) {
                 let checkpoint = interp.host().state().checkpoint();
                 let transferred =
@@ -1731,7 +1734,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 }
             }
 
-            mock::advance_mock_returns(return_data_queue);
+            if let Some(mock) = advance {
+                mock::advance_mock_returns(&mut self.core.mocked_calls, call.call_target, &mock);
+            }
 
             let stop = if return_data.reverts { InstrStop::Revert } else { InstrStop::Return };
             return Some(message_result(call, stop, return_data.data));
@@ -2200,12 +2205,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     pub fn hook_steps(&self) -> OpcodeSet {
         if self.is_storage_hook_active()
             || self.has_storage_hooks()
-            || self.broadcast.is_some()
             || self.gas_metering.paused
             || self.gas_metering.reset
             || self.gas_metering.recording
             || self.core.arbitrary_storage.is_some()
-            || self.deploy_code_depth.is_some()
             || self.failure_trace.as_ref().is_some_and(|trace| !trace.paused)
         {
             return OpcodeSet::ALL;
@@ -2221,7 +2224,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if self.core.mapping_slots.is_some() {
             steps = steps.union(opcodes([op::SSTORE, op::KECCAK256]));
         }
-        // Symbolic setup recording reads the input of each 32- or 64-byte hash.
+        // Symbolic setup recording reads the input of each hash.
         if self.core.record_symbolic_setup {
             steps = steps.union(opcodes([op::KECCAK256]));
         }
@@ -2252,6 +2255,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
         if self.records_failure_sites() {
             steps = steps.union(opcodes([op::REVERT, op::INVALID]));
+        }
+        // A broadcast rejects `msg.sender` in the script and records whether the next call sets a
+        // gas limit, which any other message opcode resets.
+        if self.broadcast.is_some() {
+            steps = steps.union(BROADCAST_OPCODES);
+        }
+        // `deployCode` keeps the output its constructor returns.
+        if self.deploy_code_depth.is_some() {
+            steps = steps.union(opcodes([op::RETURN]));
         }
         steps
     }
@@ -2407,11 +2419,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             if mapping_hook_active {
                 mapping_step(&mut self.storage_hook_mapping_slots, interp);
             }
-            self.pending_mapping_hash = if self.core.mapping_slots.is_some()
-                || mapping_hook_active
-                || self.core.record_symbolic_setup
-            {
-                capture_mapping_hash(interp)
+            self.pending_mapping_hash = if self.core.record_symbolic_setup {
+                capture_mapping_hash(interp, MAX_SETUP_KECCAK_INPUT)
+            } else if self.core.mapping_slots.is_some() || mapping_hook_active {
+                capture_mapping_hash(interp, 0x40)
             } else {
                 None
             };
@@ -2513,15 +2524,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 record_mapping_hash(mapping_slots, interp, pending);
             }
             // Symbolic tests compare hashed storage slots and values with the hashes setup made.
-            // A hash left out only leaves its slot unrecognized, so the recording is bounded.
-            if self.core.record_symbolic_setup
-                && let Some(hash) = interp.stack().peek(0)
-                && self.core.setup_keccak_preimages.len() < MAX_SETUP_KECCAK_PREIMAGES
-                && !self.core.setup_keccak_preimages.contains_key(&B256::from(hash))
-            {
-                let input =
-                    Bytes::copy_from_slice(interp.memory().slice(pending.offset, pending.size));
-                Arc::make_mut(&mut self.core.setup_keccak_preimages).insert(hash.into(), input);
+            if let Some(hash) = interp.stack().peek(0) {
+                let input = interp.memory().slice(pending.offset, pending.size);
+                self.core.record_setup_keccak(hash.into(), input);
             }
             // Storage hooks resolve only mapping entries, whose slots are 64-byte hashes.
             if pending.size == 0x40
@@ -2610,13 +2615,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.persistent_writes.extend(writes.into_iter().map(|write| (depth, 0, write)));
     }
 
-    /// Retains `replaced`, the running state a revert to `snapshot_id` replaced, and drops the
-    /// persistent writes recorded since the snapshot, which the restored state does not hold.
+    /// Retains `replaced`, the running state a revert to `snapshot_id` replaced, captured if
+    /// [`SnapshotRestores::retains_next`], and drops the persistent writes recorded since the
+    /// snapshot, which the restored state does not hold.
     /// `switched` is whether the revert switched to another fork.
     pub(crate) fn restore_persistent_writes(
         &mut self,
         snapshot_id: U256,
-        replaced: CapturedState,
+        replaced: Option<CapturedState>,
         remove: bool,
         switched: bool,
     ) {
@@ -2786,7 +2792,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         &assume_no_revert,
                         outcome.stop,
                         &outcome.output,
-                        &self.core.config.available_artifacts,
                     ) {
                         // if result is Ok, it was an anticipated revert; return an "assume" error
                         // to reject this run
@@ -3757,8 +3762,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 let Some(last) = account_accesses.last_mut() else { return };
 
                 // get previous balance, nonce and initialized status of the target account
-                let target = try_or_return!(interp.stack().peek(0));
-                let target = Address::from_word(B256::from(target));
+                let target = try_or_return!(interp.stack().peek(0)).to_address();
                 let state = interp.host().state_mut();
                 let (initialized, old_balance, old_nonce) = account_state(state, target, true);
 
@@ -3823,8 +3827,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     op::BALANCE => crate::Vm::AccountAccessKind::Balance,
                     _ => unreachable!(),
                 };
-                let address =
-                    Address::from_word(B256::from(try_or_return!(interp.stack().peek(0))));
+                let address = try_or_return!(interp.stack().peek(0)).to_address();
                 let (initialized, balance, nonce) = interp
                     .host()
                     .state_mut()
@@ -3940,9 +3943,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
         // Allow the call to stopExpectSafeMemory itself. CALL has not expanded input memory yet.
         if opcode == op::CALL {
-            let to = Address::from_word(
-                try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>().into(),
-            );
+            let to = try_or_return!(interpreter.stack().peek(1)).to_address();
             if to == CHEATCODE_ADDRESS {
                 let args_offset =
                     try_or_return!(interpreter.stack().peek(3)).saturating_to::<usize>();
@@ -4025,6 +4026,17 @@ const STATE_DIFF_OPCODES: OpcodeSet = opcodes([
     op::BALANCE,
 ]);
 
+/// The instructions that a broadcast steps: `CALLER` and the ones that execute a message.
+const BROADCAST_OPCODES: OpcodeSet = opcodes([
+    op::CALLER,
+    op::CREATE,
+    op::CALL,
+    op::CALLCODE,
+    op::DELEGATECALL,
+    op::CREATE2,
+    op::STATICCALL,
+]);
+
 /// The instructions that read or write memory, which `expectSafeMemory` checks.
 const MEMORY_OPCODES: OpcodeSet = opcodes([
     op::MSTORE,
@@ -4050,8 +4062,9 @@ const MEMORY_OPCODES: OpcodeSet = opcodes([
     op::REVERT,
 ]);
 
-/// Most Keccak preimages recorded while a test contract that may run symbolically is set up.
-const MAX_SETUP_KECCAK_PREIMAGES: usize = 1 << 16;
+/// Longest Keccak input recorded while a test contract that may run symbolically is set up, the
+/// EIP-3860 limit of an init code that a CREATE2 address hashes.
+const MAX_SETUP_KECCAK_INPUT: usize = 0xc000;
 
 /// Returns true if the kind of account access is a call.
 const fn access_is_call(kind: crate::Vm::AccountAccessKind) -> bool {
@@ -4076,9 +4089,34 @@ const fn recorded_call_state_account<E>(call: &MessageExt<E>) -> Address {
     }
 }
 
-/// Returns the [`spec::Cheatcode`] definition for a given [`spec::CheatcodeDef`] implementor.
-const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<'static> {
-    T::CHEATCODE
+/// Only the metadata used during dispatch. Keeping this separate lets the linker discard the
+/// full cheatcode specification, including its NatSpec and Solidity declaration.
+struct DispatchInfo {
+    id: &'static str,
+    signature: &'static str,
+    selector: [u8; 4],
+    mutability: spec::Mutability,
+    group: spec::Group,
+    /// The replacement, if deprecated. Some deprecated cheatcodes have no replacement.
+    deprecated: Option<Option<&'static str>>,
+}
+
+impl DispatchInfo {
+    const fn of<T: spec::CheatcodeDef>(_: &T) -> &'static Self {
+        const {
+            &Self {
+                id: T::CHEATCODE.func.id,
+                signature: T::CHEATCODE.func.signature,
+                selector: T::SELECTOR,
+                mutability: T::CHEATCODE.func.mutability,
+                group: T::CHEATCODE.group,
+                deprecated: match T::CHEATCODE.status {
+                    spec::Status::Deprecated(replacement) => Some(replacement),
+                    _ => None,
+                },
+            }
+        }
+    }
 }
 
 /// Applies `calls` if its result depends on nothing but its arguments, and returns `None` for any
@@ -4091,7 +4129,7 @@ pub fn apply_pure_cheatcode(calls: &Vm::VmCalls) -> Option<Result> {
             match calls {
                 $(Vm::VmCalls::$variant(cheat) => cheat
                     .apply_context_free()
-                    .map_err(|error| error.with_cheatcode_name(cheatcode_of(cheat))),)*
+                    .map_err(|error| error.with_cheatcode_name(DispatchInfo::of(cheat).signature)),)*
                 _ => return None,
             }
         };
@@ -4190,14 +4228,14 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     macro_rules! get_cheatcode {
         ($($variant:ident),*) => {
             match calls {
-                $(Vm::VmCalls::$variant(cheat) => cheatcode_of(cheat),)*
+                $(Vm::VmCalls::$variant(cheat) => DispatchInfo::of(cheat),)*
             }
         };
     }
     let cheat = vm_calls!(get_cheatcode);
 
-    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.func.id).entered();
-    trace!(target: "cheatcodes", cheat = %cheat.func.signature, "applying");
+    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.id).entered();
+    trace!(target: "cheatcodes", cheat = %cheat.signature, "applying");
 
     if std::mem::take(&mut ccx.state.isolation_loaded_in_place) {
         let loaded = running_loaded_slots(ccx.evm.state());
@@ -4205,8 +4243,8 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
         ccx.state.isolation_loaded = loaded.unwrap_or_default();
     }
 
-    if let spec::Status::Deprecated(replacement) = cheat.status {
-        ccx.state.deprecated.insert(cheat.func.signature, replacement);
+    if let Some(replacement) = cheat.deprecated {
+        ccx.state.deprecated.insert(cheat.signature, replacement);
     }
     ccx.state.unrepeatable |= !repeat::is_repeatable(calls, cheat);
 
@@ -4224,7 +4262,7 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
             }
         };
     }
-    let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.func.selector_bytes) {
+    let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.selector) {
         Err(fmt_err!("disabled during restricted execution"))
     } else if let Some(trace) = &mut ccx.state.failure_trace
         && has_host_effects(calls)
@@ -4248,7 +4286,7 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     } else {
         vm_calls!(dispatch)
     }
-    .map_err(|error| error.with_cheatcode_name(cheat));
+    .map_err(|error| error.with_cheatcode_name(cheat.signature));
 
     trace!(
         target: "cheatcodes",
@@ -4307,7 +4345,7 @@ const fn has_host_effects(call: &Vm::VmCalls) -> bool {
 /// Returns whether `call` of `cheatcode` can give a call that runs again from the same state with
 /// the same seed another result: it reads files or environment variables, uses a fork or state that
 /// runs share, or [has effects outside the EVM](has_host_effects).
-fn uses_host(call: &Vm::VmCalls, cheatcode: &spec::Cheatcode<'_>) -> bool {
+fn uses_host(call: &Vm::VmCalls, cheatcode: &DispatchInfo) -> bool {
     match call {
         // Artifacts do not change while tests run, unlike other files.
         Vm::VmCalls::deployCode_0(Vm::deployCode_0Call { artifactPath, .. })
@@ -4562,6 +4600,25 @@ mod tests {
         assert_eq!(cheats.steps(), [op::SSTORE, op::KECCAK256].into_iter().collect());
 
         cheats.core.mapping_slots = None;
+        cheats.broadcast = Some(Default::default());
+        assert_eq!(
+            cheats.steps(),
+            opcodes([
+                op::CALLER,
+                op::CALL,
+                op::CALLCODE,
+                op::STATICCALL,
+                op::DELEGATECALL,
+                op::CREATE,
+                op::CREATE2,
+            ])
+        );
+        cheats.broadcast = None;
+
+        cheats.deploy_code_depth = Some(1);
+        assert_eq!(cheats.steps(), opcodes([op::RETURN]));
+        cheats.deploy_code_depth = None;
+
         cheats.gas_metering.paused = true;
         assert_eq!(cheats.steps(), OpcodeSet::ALL);
         cheats.gas_metering.paused = false;

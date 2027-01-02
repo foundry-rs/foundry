@@ -717,13 +717,7 @@ impl ConstraintContext {
         let sum_max = self
             .interval_cached(a, walk)
             .and_then(|a| a.max.checked_add(self.interval_cached(b, walk)?.max));
-        let complement = |x: &SymExpr, y: &SymExpr| match y.kind() {
-            SymExprKind::Not(inner) => inner == x,
-            SymExprKind::BinOp(SymBinOp::Sub, max, inner) => {
-                max.as_const() == Some(U256::MAX) && inner == x
-            }
-            _ => false,
-        };
+        let complement = |x: &SymExpr, y: &SymExpr| y.complement_operand() == Some(x);
         if sum_max.is_none()
             && !asserted(&|x, y| (x == b && complement(a, y)) || (x == a && complement(b, y)))
         {

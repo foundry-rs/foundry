@@ -152,19 +152,24 @@ impl SnapshotRestores {
         self.frames.push(RestoreFrame { depth, checkpoint, replaced_len: self.replaced.len() });
     }
 
+    /// Returns whether [`Self::capture`] retains the state that a restoration in the innermost
+    /// frame replaces: whether it is the first one since that frame started.
+    pub fn retains_next(&self) -> bool {
+        self.frames.last().is_some_and(|frame| frame.replaced_len == self.replaced.len())
+    }
+
     /// Retains `replaced`, the running state a restoration in the innermost frame replaced, with
-    /// the persistent writes `ledger` recorded over it, if it is the first restoration since that
-    /// frame started. The restoration keeps the first `len` writes of `ledger`.
+    /// the persistent writes `ledger` recorded over it. It is only needed, and only captured, if
+    /// [`Self::retains_next`]. The restoration keeps the first `len` writes of `ledger`.
     pub fn capture(
         &mut self,
-        replaced: CapturedState,
+        replaced: Option<CapturedState>,
         ledger: &[(usize, usize, PersistentWrite)],
         len: usize,
     ) {
         let len = len.min(ledger.len());
-        let first =
-            self.frames.last().is_some_and(|frame| frame.replaced_len == self.replaced.len());
-        let earlier = if first {
+        debug_assert_eq!(replaced.is_some(), self.retains_next());
+        let earlier = if replaced.is_some() {
             let lengths = |later: &LaterWrites| (later.dropped.len(), later.since);
             self.replaced.iter().map(|retained| retained.later.as_ref().map(lengths)).collect()
         } else {
@@ -176,9 +181,9 @@ impl SnapshotRestores {
             later.dropped.extend(ledger.iter().skip(later.since).cloned());
             later.since = len;
         }
-        if first {
+        if let Some(state) = replaced {
             self.replaced.push(ReplacedState {
-                state: replaced,
+                state,
                 ledger: ledger.to_vec(),
                 later: Some(LaterWrites { dropped: Vec::new(), since: len }),
                 earlier,

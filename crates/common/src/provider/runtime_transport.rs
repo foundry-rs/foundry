@@ -381,7 +381,10 @@ impl RuntimeTransport {
                 RuntimeTransportError::TransportError(e, redact_url(self.url.as_str()))
             })?
         } else {
-            let mut ws = WsConnect::new(self.url.to_string());
+            // Longer than the request deadline, so a stalled first connect fails with the timeout
+            // that `is_transient_transport_error` recognizes, while reconnects stay bounded.
+            let mut ws = WsConnect::new(self.url.to_string())
+                .with_connect_timeout(self.timeout.saturating_mul(2));
             if let Some(auth) = auth {
                 ws = ws.with_auth(auth);
             }
@@ -413,7 +416,9 @@ impl RuntimeTransport {
     /// trait for more information.
     pub fn request(&self, req: RequestPacket) -> TransportFut<'static> {
         let this = self.clone();
-        Box::pin(async move {
+        let limit = self.timeout;
+        let pubsub = !matches!(self.url.scheme(), "http" | "https");
+        let request = async move {
             let runtime = Handle::current().id();
             let connected = this.connection.read().await.transport_for(runtime);
             let transport = match connected {
@@ -442,6 +447,16 @@ impl RuntimeTransport {
                 InnerTransport::Ws(mut ws) => ws.call(req).await,
                 InnerTransport::Ipc(mut ipc) => ipc.call(req).await,
             }
+        };
+        if !pubsub {
+            return Box::pin(request);
+        }
+        // Reqwest enforces the timeout on HTTP. A WebSocket or IPC request gets one deadline that
+        // also covers waiting for and opening the connection, since it waits forever without it.
+        Box::pin(async move {
+            tokio::time::timeout(limit, request)
+                .await
+                .unwrap_or_else(|_| Err(TransportErrorKind::timeout(limit)))
         })
     }
 
@@ -525,14 +540,16 @@ struct RedactedHttpError {
 /// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
 /// server error, a timeout or rate limit, also one that rejects a WebSocket handshake, a
 /// connection that failed or closed before the response was read, or a WebSocket or IPC
-/// connection that failed or stopped.
+/// connection that failed, stopped, or timed out.
 ///
 /// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
-/// client rejects, such as a disallowed redirect, are not transient.
+/// client rejects, such as a disallowed redirect, are not transient. Neither is a server error in
+/// answer to a paid request, which would pay again.
 pub fn is_transient_transport_error(error: &TransportError) -> bool {
     let Some(kind) = error.as_transport_err() else { return false };
-    // A WebSocket or IPC service that stopped reconnects on the next request.
-    if kind.is_backend_gone() {
+    // A WebSocket or IPC service that stopped reconnects on the next request, and a WebSocket or
+    // IPC request that timed out may get a response next time.
+    if kind.is_backend_gone() || kind.is_timeout() {
         return true;
     }
     if let Some(http) = kind.as_http_error() {
@@ -583,7 +600,10 @@ pub fn http_error_status(error: &TransportError) -> Option<u16> {
     if let Some(http) = kind.as_http_error() {
         return Some(http.status);
     }
-    let TransportErrorKind::Custom(source) = kind else { return None };
+    let (TransportErrorKind::Custom(source) | TransportErrorKind::NonRetryable(source)) = kind
+    else {
+        return None;
+    };
     source.source()?.downcast_ref::<TransportError>().and_then(http_error_status)
 }
 
@@ -1124,5 +1144,55 @@ mod tests {
         server.abort();
         // The live connection is reused, since reconnecting each request costs a handshake.
         assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pubsub_request_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.ipc");
+        let listener = UnixListener::bind(&path).unwrap();
+        // A node that reads requests and never answers them.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            while let Ok(1..) = stream.read(&mut chunk).await {}
+        });
+        let transport = RuntimeTransportBuilder::new(Url::from_file_path(&path).unwrap())
+            .with_timeout(Duration::from_millis(200))
+            .build();
+
+        let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
+        let response = timeout(Duration::from_secs(10), transport.request(request.into()))
+            .await
+            .expect("request outlived its timeout");
+        server.abort();
+        let error = response.unwrap_err();
+        assert!(matches!(error, TransportError::Transport(TransportErrorKind::Timeout(_))));
+        // Like an HTTP timeout, so an anvil fork defers the transaction instead of skipping it.
+        assert!(is_transient_transport_error(&error));
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        // A node that accepts the connection and never answers the WebSocket upgrade.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0; 4096];
+            while let Ok(1..) = stream.read(&mut chunk).await {}
+        });
+        let transport =
+            RuntimeTransportBuilder::new(url).with_timeout(Duration::from_millis(200)).build();
+
+        let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
+        let response = timeout(Duration::from_secs(5), transport.request(request.into()))
+            .await
+            .expect("request outlived its timeout");
+        server.abort();
+        let error = response.unwrap_err();
+        assert!(matches!(error, TransportError::Transport(TransportErrorKind::Timeout(_))));
+        assert!(is_transient_transport_error(&error));
     }
 }

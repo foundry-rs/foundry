@@ -6,7 +6,10 @@ use foundry_common::ContractsByArtifact;
 use foundry_evm_core::decode::RevertDecoder;
 use spec::Vm;
 
-use super::{assume::AssumeNoRevert, expect::ExpectedRevert};
+use super::{
+    assume::{AcceptableRevertParameters, AssumeNoRevert},
+    expect::ExpectedRevert,
+};
 
 /// For some cheatcodes we may internally change the status of the call, i.e. in `expectRevert`.
 /// Solidity will see a successful call and attempt to decode the return data. Therefore, we need
@@ -26,6 +29,16 @@ struct RevertParameters<'a> {
     partial_match: bool,
 }
 
+/// How a revert differs from the one that [`RevertParameters`] describe.
+enum RevertMismatch {
+    /// Another account reverted.
+    Reverter { actual: Address, expected: Address },
+    /// The call reverted without data.
+    NoData,
+    /// The revert has this other reason.
+    Reason(Vec<u8>),
+}
+
 /// Core logic for handling reverts that may or may not be expected (or assumed).
 fn handle_revert(
     is_cheatcode: bool,
@@ -35,11 +48,56 @@ fn handle_revert(
     known_contracts: &Option<ContractsByArtifact>,
     reverter: Option<&Address>,
 ) -> Result<(), Error> {
+    let actual_reason = match match_revert(is_cheatcode, revert_params, status, retdata, reverter) {
+        Ok(()) => return Ok(()),
+        Err(RevertMismatch::Reverter { actual, expected }) => {
+            bail!("Reverter != expected reverter: {actual} != {expected}")
+        }
+        Err(RevertMismatch::NoData) => bail!("call reverted as expected, but without data"),
+        Err(RevertMismatch::Reason(actual_reason)) => actual_reason,
+    };
+    let expected_reason = revert_params.reason.unwrap_or_default();
+
+    let (actual, expected) = if let Some(contracts) = known_contracts {
+        let decoder = RevertDecoder::new().with_abis(contracts.values().map(|c| &c.abi));
+        (
+            &decoder.decode(actual_reason.as_slice(), Some(status)),
+            &decoder.decode(expected_reason, Some(status)),
+        )
+    } else {
+        (&stringify(&actual_reason), &stringify(expected_reason))
+    };
+
+    // Lossy decoding can render distinct payloads identically; append the raw data to
+    // disambiguate. Note that `retdata` is the original revert data, unlike `actual_reason`,
+    // which may have been synthesized from the status or unwrapped by `decode_revert`.
+    if expected == actual {
+        bail!(
+            "Error != expected error: {actual} (raw {}) != {expected} (raw {})",
+            hex::encode_prefixed(retdata),
+            hex::encode_prefixed(expected_reason)
+        );
+    }
+
+    Err(fmt_err!("Error != expected error: {} != {}", actual, expected))
+}
+
+/// Checks a revert against `revert_params`.
+fn match_revert(
+    is_cheatcode: bool,
+    revert_params: &RevertParameters<'_>,
+    status: InstrStop,
+    retdata: &Bytes,
+    reverter: Option<&Address>,
+) -> Result<(), RevertMismatch> {
     // If expected reverter address is set then check it matches the actual reverter.
     if let (Some(expected_reverter), Some(&actual_reverter)) = (revert_params.reverter, reverter)
         && expected_reverter != actual_reverter
     {
-        bail!("Reverter != expected reverter: {} != {}", actual_reverter, expected_reverter);
+        return Err(RevertMismatch::Reverter {
+            actual: actual_reverter,
+            expected: expected_reverter,
+        });
     }
 
     // If None, accept any revert.
@@ -49,7 +107,7 @@ fn handle_revert(
 
     let actual_revert = if retdata.is_empty() && !expected_reason.is_empty() {
         if status == InstrStop::Revert {
-            bail!("call reverted as expected, but without data");
+            return Err(RevertMismatch::NoData);
         }
         RevertDecoder::new().decode(retdata, Some(status)).into_bytes()
     } else {
@@ -79,60 +137,28 @@ fn handle_revert(
         return Ok(());
     }
 
-    let (actual, expected) = if let Some(contracts) = known_contracts {
-        let decoder = RevertDecoder::new().with_abis(contracts.values().map(|c| &c.abi));
-        (
-            &decoder.decode(actual_reason.as_slice(), Some(status)),
-            &decoder.decode(expected_reason, Some(status)),
-        )
-    } else {
-        (&stringify(&actual_reason), &stringify(expected_reason))
-    };
-
-    // Lossy decoding can render distinct payloads identically; append the raw data to
-    // disambiguate. Note that `retdata` is the original revert data, unlike `actual_reason`,
-    // which may have been synthesized from the status or unwrapped by `decode_revert`.
-    if expected == actual {
-        bail!(
-            "Error != expected error: {actual} (raw {}) != {expected} (raw {})",
-            hex::encode_prefixed(retdata),
-            hex::encode_prefixed(expected_reason)
-        );
-    }
-
-    Err(fmt_err!("Error != expected error: {} != {}", actual, expected))
+    Err(RevertMismatch::Reason(actual_reason))
 }
 
 pub(crate) fn handle_assume_no_revert(
     assume_no_revert: &AssumeNoRevert,
     status: InstrStop,
     retdata: &Bytes,
-    known_contracts: &Option<ContractsByArtifact>,
 ) -> Result<()> {
     // if a generic AssumeNoRevert, return Ok(). Otherwise, iterate over acceptable reasons and try
     // to match against any, otherwise, return an Error with the revert data
-    if assume_no_revert.reasons.is_empty() {
+    let matches = |reason: &AcceptableRevertParameters| {
+        let params = RevertParameters {
+            reverter: reason.reverter,
+            reason: Some(&reason.reason),
+            partial_match: reason.partial_match,
+        };
+        match_revert(false, &params, status, retdata, assume_no_revert.reverted_by.as_ref()).is_ok()
+    };
+    if assume_no_revert.reasons.is_empty() || assume_no_revert.reasons.iter().any(matches) {
         Ok(())
     } else {
-        assume_no_revert
-            .reasons
-            .iter()
-            .find_map(|reason| {
-                handle_revert(
-                    false,
-                    &RevertParameters {
-                        reverter: reason.reverter,
-                        reason: Some(&reason.reason),
-                        partial_match: reason.partial_match,
-                    },
-                    status,
-                    retdata,
-                    known_contracts,
-                    assume_no_revert.reverted_by.as_ref(),
-                )
-                .ok()
-            })
-            .ok_or_else(|| retdata.clone().into())
+        Err(retdata.clone().into())
     }
 }
 

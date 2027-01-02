@@ -157,10 +157,6 @@ struct AnvilNodeInfoProbe {
 }
 
 impl AnvilNodeInfoProbe {
-    const fn new(identified: bool, skip: bool) -> Self {
-        Self { identified, skip, inconclusive: false }
-    }
-
     async fn request(
         &mut self,
         provider: &RetryProvider,
@@ -297,6 +293,8 @@ pub struct NodeConfig {
     pub no_fork_node_info: bool,
     /// Disables opportunistic BAL post-state prefill of the remote fork cache.
     pub no_bal: bool,
+    /// Prefetches the state of calls and transactions with an upstream `eth_createAccessList`.
+    pub fork_prefetch: bool,
     /// Address fork state reads by block number instead of by block hash.
     pub fork_state_by_number: bool,
     /// Chain ID discovered from the active fork source.
@@ -539,7 +537,7 @@ Chain ID
         }
 
         if let Some(generator) = &self.account_generator {
-            let phrase = generator.get_phrase().to_string();
+            let phrase = generator.phrase.clone();
             let derivation_path = generator.get_derivation_path().to_string();
 
             wallet_description.insert("derivation_path".to_string(), derivation_path);
@@ -672,6 +670,7 @@ impl Default for NodeConfig {
             fork_chain_id: None,
             no_fork_node_info: false,
             no_bal: false,
+            fork_prefetch: false,
             fork_state_by_number: false,
             fork_source_chain_id: None,
             fork_execution_chain_id: None,
@@ -1251,6 +1250,14 @@ impl NodeConfig {
         self
     }
 
+    /// Sets whether calls and transactions prefetch their fork state with an upstream
+    /// `eth_createAccessList`.
+    #[must_use]
+    pub const fn with_fork_prefetch(mut self, fork_prefetch: bool) -> Self {
+        self.fork_prefetch = fork_prefetch;
+        self
+    }
+
     /// Sets the `fork_chain_id` to use to fork off local cache from
     #[must_use]
     pub const fn with_fork_chain_id(mut self, fork_chain_id: Option<U256>) -> Self {
@@ -1266,7 +1273,7 @@ impl NodeConfig {
     }
 
     const fn node_info_probe(&self, identified: bool) -> AnvilNodeInfoProbe {
-        AnvilNodeInfoProbe::new(identified, self.no_fork_node_info)
+        AnvilNodeInfoProbe { identified, skip: self.no_fork_node_info, inconclusive: false }
     }
 
     /// Sets the `fork_headers` to use with fork RPC endpoints
@@ -1490,7 +1497,7 @@ impl NodeConfig {
             let mnemonic = self
                 .account_generator
                 .as_ref()
-                .map_or(DEFAULT_MNEMONIC, |generator| generator.get_phrase());
+                .map_or(DEFAULT_MNEMONIC, |generator| generator.phrase.as_str());
             TempoConsensus::default_seed(mnemonic)
         })
     }
@@ -2497,6 +2504,12 @@ latest block number: {latest_block}"
         } else {
             SharedBackend::new_with_anchor(backend_provider, block_chain_db.clone(), anchor)?
         };
+        if std::iter::once(&eth_rpc_url)
+            .chain(&self.fork_urls)
+            .all(|url| ProviderBuilder::<AnyNetwork>::new(url).is_http())
+        {
+            backend.enable_account_batching()?;
+        }
         // The handler gets its own thread and runtime: `SharedBackend` reads block the calling
         // thread via `block_in_place`, so under enough concurrent reads they can occupy every
         // thread of the node's runtime and leave none to poll the handler they wait on.
@@ -2547,7 +2560,8 @@ latest block number: {latest_block}"
             backend,
             block_chain_db,
             self.prune_history.is_state_history_supported(),
-        );
+        )
+        .with_call_prefetch(self.fork_prefetch);
 
         // need to insert the forked block's hash
         db.insert_block_hash(U256::from(config.block_number), config.block_hash);
@@ -2815,10 +2829,6 @@ impl AccountGenerator {
     pub fn phrase(mut self, phrase: impl Into<String>) -> Self {
         self.phrase = phrase.into();
         self
-    }
-
-    fn get_phrase(&self) -> &str {
-        &self.phrase
     }
 
     #[must_use]
@@ -3124,11 +3134,7 @@ mod tests {
             source_chain_id: 1,
             network: Some(NetworkVariant::Ethereum),
             network_profile: Some(NetworkConfigs::default()),
-            hardfork: None,
-            blob_params: None,
-            instance_id: None,
-            source_fork_block_number: None,
-            source_fork_block_hash: None,
+            ..Default::default()
         };
         let mut config =
             NodeConfig::test().with_eth_rpc_url(Some("http://localhost:8545".to_string()));
@@ -3170,10 +3176,8 @@ mod tests {
             network: Some(NetworkVariant::Ethereum),
             network_profile: Some(NetworkConfigs::default()),
             hardfork: Some(EthereumHardfork::Prague.into()),
-            blob_params: None,
             instance_id: Some(B256::with_last_byte(1)),
-            source_fork_block_number: None,
-            source_fork_block_hash: None,
+            ..Default::default()
         };
 
         let error = NodeConfig::test()

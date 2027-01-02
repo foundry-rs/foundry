@@ -1,4 +1,3 @@
-use crate::utils::http_provider;
 use alloy_eips::{
     BlockId, BlockNumberOrTag, eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS,
     eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
@@ -11,7 +10,8 @@ use alloy_rpc_types::{
     TransactionRequest,
     simulate::{SimBlock, SimulatePayload},
     trace::{
-        geth::{GethDebugBuiltInTracerType, GethDebugTracingOptions, TraceResult},
+        common::TraceResult,
+        geth::{GethDebugBuiltInTracerType, GethDebugTracingOptions},
         opcode::{BlockOpcodeGas, TransactionOpcodeGas},
         parity::{Delta, TraceResults, TraceResultsWithTransactionHash, TraceType},
     },
@@ -182,7 +182,7 @@ async fn tempo_gates_ethereum_system_calls_at_t13() {
         let called = U256::from(u64::from(!hardfork.is_t13()));
         let (api, handle) =
             spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
-        let provider = http_provider(&handle.http_endpoint());
+        let provider = handle.http_provider();
         for address in ethereum_only {
             let code = provider.get_code_at(address).await.unwrap();
             assert!(code.is_empty(), "{address} predeployed at {hardfork:?}");
@@ -297,7 +297,7 @@ async fn transaction_prefix_replay_does_not_drain_post_block_queues() {
 #[tokio::test(flavor = "multi_thread")]
 async fn eip2935_genesis_deployment() {
     let (_api, handle) = spawn(prague()).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let code = provider.get_code_at(HISTORY_STORAGE_ADDRESS).await.unwrap();
     assert!(!code.is_empty(), "EIP-2935 history storage contract should be deployed at genesis");
     // No system call runs at genesis, so no parent hash is written into its storage.
@@ -306,7 +306,7 @@ async fn eip2935_genesis_deployment() {
 
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
     let (_api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
     let code = provider.get_code_at(HISTORY_STORAGE_ADDRESS).await.unwrap();
     assert!(code.is_empty(), "EIP-2935 contract should NOT be deployed before Prague");
 }
@@ -315,7 +315,7 @@ async fn eip2935_genesis_deployment() {
 async fn eip2935_stores_parent_block_hash() {
     let node_config = prague();
     let (api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
+    let provider = handle.http_provider();
 
     // Mine a few blocks so there are parent hashes to store
     api.mine_one().await.unwrap();
@@ -432,11 +432,15 @@ async fn eip2935_local_block_replay_applies_pre_execution_changes() {
         .unwrap();
     let second = api.backend.debug_trace_transaction(second_hash, options.clone()).await.unwrap();
     assert_eq!(
-        api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap(),
-        vec![
-            TraceResult::Success { result, tx_hash: Some(receipt.transaction_hash) },
+        serde_json::to_value(
+            api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(vec![
+            TraceResult::<_, String>::Success { result, tx_hash: Some(receipt.transaction_hash) },
             TraceResult::Success { result: second, tx_hash: Some(second_hash) },
-        ],
+        ])
+        .unwrap(),
     );
 
     let opcode_gas: Option<BlockOpcodeGas> = provider
@@ -496,16 +500,15 @@ async fn eip2935_local_block_replay_propagates_pre_execution_errors() {
         .debug_trace_transaction(receipt.transaction_hash, options.clone())
         .await
         .unwrap_err();
-    assert_eq!(
+    assert!(matches!(
         api.backend
             .debug_trace_block_by_number(block_number.into(), options.clone())
             .await
-            .unwrap(),
-        vec![TraceResult::Error {
-            error: error.to_string(),
-            tx_hash: Some(receipt.transaction_hash)
-        }],
-    );
+            .unwrap()
+            .as_slice(),
+        [TraceResult::Error { error: block_error, tx_hash: Some(hash) }]
+            if *block_error == error.to_string() && *hash == receipt.transaction_hash
+    ));
     assert!(
         api.backend
             .debug_trace_block_by_number(empty_block_number.into(), options)
@@ -560,8 +563,11 @@ async fn geth_block_replay_discards_partial_results_on_execution_error() {
     assert!(expected[1].is_error());
     assert!(expected[2].is_error());
     assert_eq!(
-        api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap(),
-        expected,
+        serde_json::to_value(
+            api.backend.debug_trace_block_by_number(block_number.into(), options).await.unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(expected).unwrap(),
     );
     assert_eq!(provider.get_balance(to).await.unwrap(), balance);
     assert_eq!(provider.get_transaction_count(from).await.unwrap(), 3);
@@ -582,7 +588,7 @@ async fn fork_system_calls_store_parent_hash_and_beacon_root() {
             .with_eth_rpc_url(Some(origin_handle.http_endpoint())),
     )
     .await;
-    let provider = http_provider(&fork_handle.http_endpoint());
+    let provider = fork_handle.http_provider();
     let history = |number: u64| {
         TransactionRequest::default()
             .with_to(HISTORY_STORAGE_ADDRESS)

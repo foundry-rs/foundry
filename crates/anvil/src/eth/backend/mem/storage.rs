@@ -638,10 +638,6 @@ impl<N: Network> Blockchain<N> {
     pub fn get_block_by_hash(&self, hash: &B256) -> Option<Block> {
         self.storage.read().blocks.get(hash).cloned()
     }
-
-    pub fn get_transaction_by_hash(&self, hash: &B256) -> Option<MinedTransaction<N>> {
-        self.storage.read().transactions.get(hash).cloned()
-    }
 }
 
 /// Represents the outcome of mining a new block

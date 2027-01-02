@@ -1,16 +1,15 @@
 use super::FunctionInitState;
 use crate::{
     linter::{LateLintPass, LintContext},
-    sol::{Severity, SolLint},
+    sol::{Severity, SolLint, analysis::ExprVisitor},
 };
 use solar::{
     ast::StateMutability,
     sema::{
         Gcx,
-        hir::{ContractId, Expr, FunctionId, Hir, VariableId, Visit},
+        hir::{ContractId, Expr, Visit},
     },
 };
-use std::{convert::Infallible, ops::ControlFlow};
 
 declare_forge_lint!(
     FUNCTION_INIT_STATE,
@@ -34,9 +33,11 @@ impl<'gcx> LateLintPass<'gcx> for FunctionInitState {
                 && !variable.is_constant()
                 && let Some(initializer) = variable.initializer
             {
-                let mut finder = ImpureRefFinder { gcx, found: false };
+                let mut found = false;
+                let mut finder =
+                    ExprVisitor { hir: &gcx.hir, f: |expr| found |= is_impure_ref(gcx, expr) };
                 let _ = finder.visit_expr(initializer);
-                if finder.found {
+                if found {
                     ctx.emit(&FUNCTION_INIT_STATE, variable.span);
                 }
             }
@@ -44,45 +45,21 @@ impl<'gcx> LateLintPass<'gcx> for FunctionInitState {
     }
 }
 
-/// Looks for a reference to a non-constant state variable or to a non-pure function anywhere in
-/// an initializer expression, arguments of nested calls included.
-struct ImpureRefFinder<'gcx> {
-    gcx: Gcx<'gcx>,
-    found: bool,
-}
-
-impl<'gcx> Visit<'gcx> for ImpureRefFinder<'gcx> {
-    type BreakValue = Infallible;
-
-    fn hir(&self) -> &'gcx Hir<'gcx> {
-        &self.gcx.hir
+/// A reference to a non-constant state variable or a non-pure function. Treat a synthesized
+/// getter as a read of its variable so a public constant stays fine.
+fn is_impure_ref(gcx: Gcx<'_>, expr: &Expr<'_>) -> bool {
+    let is_state_read = |id| {
+        let variable = gcx.hir.variable(id);
+        variable.is_state_variable() && !variable.is_constant()
+    };
+    if let Some(id) = gcx.resolved_variable(expr) {
+        return is_state_read(id);
     }
-
-    fn visit_expr(&mut self, expr: &'gcx Expr<'gcx>) -> ControlFlow<Self::BreakValue> {
-        if let Some(variable_id) = self.gcx.resolved_variable(expr) {
-            self.judge_variable(variable_id);
-        } else if let Some(function_id) = self.gcx.resolved_function(expr) {
-            self.judge_function(function_id);
-        }
-        self.walk_expr(expr)
-    }
-}
-
-impl ImpureRefFinder<'_> {
-    /// A read of another state variable: its initializer may not have run yet.
-    fn judge_variable(&mut self, variable_id: VariableId) {
-        let variable = self.gcx.hir.variable(variable_id);
-        self.found |= variable.is_state_variable() && !variable.is_constant();
-    }
-
-    /// A non-pure function observes the same partial state. A variable referenced through its
-    /// synthesized getter is judged as a read of the variable itself, so a public constant
-    /// stays fine.
-    fn judge_function(&mut self, function_id: FunctionId) {
-        let function = self.gcx.hir.function(function_id);
+    gcx.resolved_function(expr).is_some_and(|id| {
+        let function = gcx.hir.function(id);
         match function.gettee {
-            Some(variable_id) => self.judge_variable(variable_id),
-            None => self.found |= function.state_mutability != StateMutability::Pure,
+            Some(id) => is_state_read(id),
+            None => function.state_mutability != StateMutability::Pure,
         }
-    }
+    })
 }

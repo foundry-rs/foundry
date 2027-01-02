@@ -235,15 +235,16 @@ async fn test_pause_automining_with_mode_changes() {
 
 #[test]
 fn test_pause_skips_queued_interval_block() {
-    // With a single blocking thread kept busy, the block due at the 1 second mark is selected but
-    // its mining task stays queued until after mining is paused and resumed.
+    // Printing traces keeps mining on the blocking pool. With its single thread kept busy, the
+    // block due at the 1 second mark is selected but its mining task stays queued until after
+    // mining is paused and resumed.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .max_blocking_threads(1)
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let (api, _handle) = spawn(NodeConfig::test()).await;
+        let (api, _handle) = spawn(NodeConfig::test().with_print_traces(true)).await;
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let blocker = tokio::task::spawn_blocking(move || release_rx.recv());
         api.anvil_set_interval_mining(1).unwrap();

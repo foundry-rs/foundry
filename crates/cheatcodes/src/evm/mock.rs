@@ -6,6 +6,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, VecDeque},
     slice,
+    sync::Arc,
 };
 
 /// Mocked call data.
@@ -25,6 +26,11 @@ pub struct MockCallReturnData {
     /// Return data or error
     pub data: Bytes,
 }
+
+/// The return data queues of mocked calls, by the address they are mocked for.
+// **Note**: inner must a BTreeMap because of special `Ord` impl for `MockCallDataContext`
+pub type MockedCalls =
+    HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>;
 
 impl PartialOrd for MockCallDataContext {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -136,7 +142,10 @@ impl Cheatcode for mockCallRevert_3Call {
 impl Cheatcode for mockFunctionCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { callee, target, data } = self;
-        state.mocked_functions.entry(*callee).or_default().insert(data.clone(), *target);
+        Arc::make_mut(&mut state.mocked_functions)
+            .entry(*callee)
+            .or_default()
+            .insert(data.clone(), *target);
 
         Ok(Default::default())
     }
@@ -158,14 +167,14 @@ fn mock<FEN: FoundryEvmNetwork>(
 }
 
 fn mock_calls(
-    mocks: &mut HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
+    mocks: &mut Arc<MockedCalls>,
     callee: &Address,
     cdata: &Bytes,
     value: Option<&U256>,
     rdata_vec: &[Bytes],
     reverts: bool,
 ) {
-    mocks.entry(*callee).or_default().insert(
+    Arc::make_mut(mocks).entry(*callee).or_default().insert(
         MockCallDataContext { calldata: cdata.clone(), value: value.copied() },
         rdata_vec.iter().map(|rdata| MockCallReturnData { reverts, data: rdata.clone() }).collect(),
     );
@@ -185,29 +194,32 @@ fn make_acc_non_empty<FEN: FoundryEvmNetwork>(
     Ok(())
 }
 
-/// Finds the return data queue of the mock matching a call.
+/// Finds the mock matching a call and its return data queue.
 ///
 /// An exact calldata and value match wins. Otherwise, the first mock in map order whose calldata
 /// prefixes `input` and whose value, if set, equals `value` is used.
 pub(crate) fn find_mock_returns<'a, T>(
-    mocks: &'a mut BTreeMap<MockCallDataContext, VecDeque<T>>,
+    mocks: &'a BTreeMap<MockCallDataContext, VecDeque<T>>,
     input: &Bytes,
     value: Option<U256>,
-) -> Option<&'a mut VecDeque<T>> {
+) -> Option<(&'a MockCallDataContext, &'a VecDeque<T>)> {
     let ctx = MockCallDataContext { calldata: input.clone(), value };
     // Reversed `Ord` puts all matches at or after `ctx`, with the exact key first.
-    mocks
-        .range_mut(ctx..)
-        .find(|(mock, _)| {
-            input.starts_with(&mock.calldata)
-                && mock.value.is_none_or(|mock_value| Some(mock_value) == value)
-        })
-        .map(|(_, v)| v)
+    mocks.range(ctx..).find(|(mock, _)| {
+        input.starts_with(&mock.calldata)
+            && mock.value.is_none_or(|mock_value| Some(mock_value) == value)
+    })
 }
 
-/// Consumes the front return data of a mock, keeping the last one for every later call.
-pub(crate) fn advance_mock_returns<T>(queue: &mut VecDeque<T>) {
-    if queue.len() > 1 {
+/// Consumes the front return data of `callee`'s `mock`, keeping the last one for every later call.
+pub(crate) fn advance_mock_returns(
+    mocks: &mut Arc<MockedCalls>,
+    callee: Address,
+    mock: &MockCallDataContext,
+) {
+    if let Some(queue) = Arc::make_mut(mocks).get_mut(&callee).and_then(|mocks| mocks.get_mut(mock))
+        && queue.len() > 1
+    {
         queue.pop_front();
     }
 }
@@ -232,7 +244,7 @@ mod tests {
 
     #[test]
     fn mock_matching_precedence() {
-        let mut mocks = BTreeMap::from([
+        let mocks = BTreeMap::from([
             mock(b"call", Some(1), 1),
             mock(b"call", Some(4), 9),
             mock(b"call", None, 2),
@@ -251,8 +263,8 @@ mod tests {
             (b"calx", Some(1), 3),
             (b"calx", Some(3), 6),
         ] {
-            let queue =
-                find_mock_returns(&mut mocks, &Bytes::from_static(input), value.map(U256::from))
+            let (_, queue) =
+                find_mock_returns(&mocks, &Bytes::from_static(input), value.map(U256::from))
                     .unwrap();
             assert_eq!(queue.front(), Some(&expected), "input: {input:?}, value: {value:?}");
         }
@@ -262,14 +274,14 @@ mod tests {
     fn absent_transfer_value_does_not_match_zero() {
         let mut mocks = BTreeMap::from([mock(b"call", Some(0), 1)]);
         let input = Bytes::from_static(b"call");
-        assert!(find_mock_returns(&mut mocks, &input, None).is_none());
+        assert!(find_mock_returns(&mocks, &input, None).is_none());
         assert_eq!(
-            find_mock_returns(&mut mocks, &input, Some(U256::ZERO)).unwrap().front(),
+            find_mock_returns(&mocks, &input, Some(U256::ZERO)).unwrap().1.front(),
             Some(&1)
         );
 
         mocks.extend([mock(b"cal", None, 2)]);
-        assert_eq!(find_mock_returns(&mut mocks, &input, None).unwrap().front(), Some(&2));
+        assert_eq!(find_mock_returns(&mocks, &input, None).unwrap().1.front(), Some(&2));
     }
 
     #[test]
@@ -280,23 +292,28 @@ mod tests {
             VecDeque::new(),
         );
 
-        let queue = find_mock_returns(&mut mocks, &Bytes::from_static(b"call"), None).unwrap();
+        let (_, queue) = find_mock_returns(&mocks, &Bytes::from_static(b"call"), None).unwrap();
         assert!(queue.is_empty());
-        assert!(find_mock_returns(&mut mocks, &Bytes::from_static(b"other"), None).is_none());
+        assert!(find_mock_returns(&mocks, &Bytes::from_static(b"other"), None).is_none());
     }
 
     #[test]
     fn advancing_returns_keeps_last_result() {
-        let mut queue = VecDeque::from([1, 2, 3]);
-        advance_mock_returns(&mut queue);
-        assert_eq!(queue, VecDeque::from([2, 3]));
-        advance_mock_returns(&mut queue);
-        assert_eq!(queue, VecDeque::from([3]));
-        advance_mock_returns(&mut queue);
-        assert_eq!(queue, VecDeque::from([3]));
+        let callee = Address::with_last_byte(1);
+        let mock = MockCallDataContext { calldata: Bytes::from_static(b"call"), value: None };
+        let returns = [1, 2, 3].map(|byte| Bytes::copy_from_slice(&[byte]));
+        let mut mocks = Arc::<MockedCalls>::default();
+        mock_calls(&mut mocks, &callee, &mock.calldata, None, &returns, false);
+        for remaining in [&returns[1..], &returns[2..], &returns[2..]] {
+            advance_mock_returns(&mut mocks, callee, &mock);
+            assert!(mocks[&callee][&mock].iter().map(|returned| &returned.data).eq(remaining));
+        }
 
-        queue.clear();
-        advance_mock_returns(&mut queue);
-        assert!(queue.is_empty());
+        // Mocks without return data and unknown callees are left alone.
+        mock_calls(&mut mocks, &callee, &mock.calldata, None, &[], false);
+        advance_mock_returns(&mut mocks, callee, &mock);
+        assert!(mocks[&callee][&mock].is_empty());
+        advance_mock_returns(&mut mocks, Address::ZERO, &mock);
+        assert_eq!(mocks.len(), 1);
     }
 }

@@ -2,9 +2,11 @@
 
 use crate::eth::backend::db::{AccountInfo, AccountState, DbAccount};
 use alloy_primitives::{
-    B256, Bytes, U256, keccak256,
+    Address, B256, Bytes, U256, keccak256,
     map::{AddressMap, B256Map, HashSet, U256Map},
 };
+use alloy_rlp::EMPTY_STRING_CODE;
+use alloy_rpc_types::EIP1186AccountProofResponse;
 use alloy_trie::{
     EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieAccount, TrieMask,
     nodes::{BranchNodeRef, ExtensionNodeRef, LeafNodeRef, RlpNode},
@@ -27,7 +29,7 @@ pub struct StateRootCache {
 }
 
 /// An account or storage slots changed since a cached state was last brought up to date.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DirtyAccount {
     pub(crate) storage: HashSet<U256>,
     pub(crate) reset_storage: bool,
@@ -56,13 +58,13 @@ pub(crate) fn record_dirty_diff(
     accounts: &AddressMap<DbAccount>,
     previous: &AddressMap<DbAccount>,
 ) {
-    // Removed accounts can return before the caches are used again, without their old storage.
-    for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
-        dirty.entry(*address).or_default().reset_storage = true;
-    }
+    // Counting matches lets the reverse walks below skip when nothing was removed.
+    let mut found_accounts = 0;
     for (address, account) in accounts {
+        let previous_account = previous.get(address);
+        found_accounts += previous_account.is_some() as usize;
         // New and recreated accounts have no storage left to update.
-        let Some(previous) = previous.get(address).filter(|previous| {
+        let Some(previous) = previous_account.filter(|previous| {
             previous.account_state != AccountState::NotExisting
                 || account.account_state == AccountState::NotExisting
         }) else {
@@ -72,16 +74,40 @@ pub(crate) fn record_dirty_diff(
         if previous.account_state != account.account_state || previous.info != account.info {
             dirty.entry(*address).or_default();
         }
+        let mut found_slots = 0;
         for (slot, value) in &account.storage {
-            if previous.storage.get(slot) != Some(value) {
+            let previous_value = previous.storage.get(slot);
+            found_slots += previous_value.is_some() as usize;
+            if previous_value != Some(value) {
                 dirty.entry(*address).or_default().storage.insert(*slot);
             }
         }
-        for slot in previous.storage.keys() {
-            if !account.storage.contains_key(slot) {
-                dirty.entry(*address).or_default().storage.insert(*slot);
+        if found_slots < previous.storage.len() {
+            for slot in previous.storage.keys() {
+                if !account.storage.contains_key(slot) {
+                    dirty.entry(*address).or_default().storage.insert(*slot);
+                }
             }
         }
+    }
+    // Removed accounts can return before the caches are used again, without their old storage.
+    if found_accounts < previous.len() {
+        for address in previous.keys().filter(|address| !accounts.contains_key(*address)) {
+            dirty.entry(*address).or_default().reset_storage = true;
+        }
+    }
+}
+
+/// Adds the accounts and storage slots marked in `other` to `dirty`.
+pub(crate) fn merge_dirty(dirty: &mut AddressMap<DirtyAccount>, other: AddressMap<DirtyAccount>) {
+    if dirty.is_empty() {
+        *dirty = other;
+        return;
+    }
+    for (address, other) in other {
+        let account = dirty.entry(address).or_default();
+        account.reset_storage |= other.reset_storage;
+        account.storage.extend(other.storage);
     }
 }
 
@@ -151,6 +177,11 @@ impl StateRootCache {
         record_dirty_diff(&mut self.dirty, accounts, previous);
     }
 
+    /// Records the accounts and storage slots marked in `dirty`, such as by [`record_dirty_diff`].
+    pub(crate) fn record_dirty(&mut self, dirty: AddressMap<DirtyAccount>) {
+        merge_dirty(&mut self.dirty, dirty);
+    }
+
     /// Invalidates the trie after wholesale database replacement or clearing.
     pub fn invalidate(&mut self) {
         self.trie = None;
@@ -206,6 +237,35 @@ impl StateRootCache {
         }
 
         trie.root(rlp_buf)
+    }
+
+    /// Proves `address` and its storage `keys` in `accounts`, the full state passed to `root`.
+    ///
+    /// Returns `None` if the trie holds no storage trie for an existing account.
+    pub fn prove(
+        &mut self,
+        accounts: &AddressMap<DbAccount>,
+        address: Address,
+        keys: &[B256],
+    ) -> Option<EIP1186AccountProofResponse> {
+        self.root(accounts);
+        let Self { trie, rlp_buf, .. } = self;
+        let trie = trie.as_mut()?;
+        let hashed_address = keccak256(address);
+        let exists = accounts
+            .get(&address)
+            .is_some_and(|account| account.account_state != AccountState::NotExisting);
+        let storage = if exists { Some(trie.storage.get_mut(&hashed_address)?) } else { None };
+        let proof = trie.accounts.root.proof(Nibbles::unpack(hashed_address), rlp_buf);
+        Some(super::account_proof(accounts, address, keys, proof, |_| {
+            let storage = storage.expect("existing accounts have a storage trie");
+            let root = storage.root_with_buf(rlp_buf);
+            let proofs = keys
+                .iter()
+                .map(|key| storage.root.proof(Nibbles::unpack(keccak256(key)), rlp_buf))
+                .collect();
+            (root, proofs)
+        }))
     }
 }
 
@@ -488,6 +548,34 @@ impl TrieNode {
         }
         self.encode(rlp_buf);
         nodes.push(Bytes::copy_from_slice(rlp_buf));
+    }
+
+    /// Returns the RLP encodings of the nodes on the path to `key`, starting with this node, which
+    /// prove the value of `key` or its absence. The nodes below this one must have cached
+    /// references, as after [`Self::rlp`].
+    fn proof(&mut self, mut key: Nibbles, rlp_buf: &mut Vec<u8>) -> Vec<Bytes> {
+        if matches!(self.kind, TrieNodeKind::Empty) {
+            return vec![Bytes::from_static(&[EMPTY_STRING_CODE])];
+        }
+        let mut proof = Vec::new();
+        let mut node = self;
+        loop {
+            node.encode(rlp_buf);
+            proof.push(Bytes::copy_from_slice(rlp_buf));
+            match &mut node.kind {
+                TrieNodeKind::Extension { path, child } if key.starts_with(path) => {
+                    key = key.slice(path.len()..);
+                    node = child;
+                }
+                TrieNodeKind::Branch { children } => {
+                    let Some(child) = &mut children[key.first().unwrap() as usize] else { break };
+                    key = key.slice(1..);
+                    node = child;
+                }
+                _ => break,
+            }
+        }
+        proof
     }
 }
 
@@ -797,6 +885,50 @@ mod tests {
 
         // Accounts missing from the next state lose their leaves.
         accounts.remove(&address);
+        check(&accounts);
+    }
+
+    #[test]
+    fn cached_proofs_match_rebuilt_proofs() {
+        let [large, single, empty, absent, deleted] =
+            [1, 2, 3, 4, 5].map(alloy_primitives::Address::with_last_byte);
+        let slot = |index: u64| B256::from(U256::from(index));
+        let keys = [0, 1, 2, 7, 63, 64, 500].map(slot);
+        let mut accounts = AddressMap::default();
+        let mut cache = StateRootCache::default();
+        let mut previous = AddressMap::default();
+        let mut check = |accounts: &AddressMap<DbAccount>| {
+            cache.record_diff(accounts, &previous);
+            for address in [large, single, empty, absent, deleted] {
+                let expected = super::super::prove_account(accounts, address, &keys);
+                assert_eq!(cache.prove(accounts, address, &keys), Some(expected), "{address}");
+            }
+            previous.clone_from(accounts);
+        };
+        check(&accounts);
+        let account = |slots: &[u64]| DbAccount {
+            info: AccountInfo { balance: U256::from(7), nonce: 3, ..Default::default() },
+            account_state: AccountState::Touched,
+            storage: slots
+                .iter()
+                .map(|&index| (U256::from(index), U256::from(index + 1)))
+                .collect(),
+        };
+        accounts.insert(single, account(&[7]));
+        check(&accounts);
+
+        accounts.insert(large, account(&(0..64).collect::<Vec<_>>()));
+        accounts.insert(empty, account(&[]));
+        accounts.insert(deleted, DbAccount::new_not_existing());
+        check(&accounts);
+
+        let storage = &mut accounts.get_mut(&large).unwrap().storage;
+        storage.insert(U256::from(1), U256::from(99));
+        storage.insert(U256::from(2), U256::ZERO);
+        storage.remove(&U256::from(7));
+        storage.insert(U256::from(500), U256::from(5));
+        accounts.insert(deleted, account(&[0]));
+        accounts.get_mut(&single).unwrap().account_state = AccountState::NotExisting;
         check(&accounts);
     }
 }

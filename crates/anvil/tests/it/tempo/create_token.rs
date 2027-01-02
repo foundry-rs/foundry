@@ -6,7 +6,6 @@ use tempo_precompiles::{
     tip20_factory::ITIP20Factory,
 };
 
-const TEST_USD: Address = address!("0x20c000000000000000000000c0ffeec0ffeec0ff");
 const EURO: Address = address!("0x20c0000000000000000000000000000000001234");
 
 #[tokio::test(flavor = "multi_thread")]

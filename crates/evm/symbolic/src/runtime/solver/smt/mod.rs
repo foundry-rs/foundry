@@ -1,31 +1,45 @@
 //! Query-level SMT-LIB assertion emission with common-subexpression bindings.
 
-use super::{normalize::ConstraintContext, *};
+use super::{
+    normalize::{ConstraintContext, literal_order},
+    *,
+};
 
 mod int;
 
 pub(super) use int::{has_nonlinear_arithmetic, write_int_query};
 
+/// Maximum number of nodes visited to recognize a selected power of two. `2 ** e` for an exponent
+/// of up to 256 has 513.
+const MAX_SELECTED_POWER_VISITS: usize = 1024;
+
 pub(super) fn write_smt_assertions(
     cx: &SymCx,
     out: &mut String,
+    vars: &SymbolicVars,
     constraints: &[SymBoolExpr],
 ) -> Result<(), SymbolicError> {
-    if constraints.is_empty() {
-        return Ok(());
-    }
     if constraints.iter().any(SymBoolExpr::contains_gasleft) {
         return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
     }
 
+    let narrow_symbols = narrow_symbol_widths(constraints);
     let plan = SmtCsePlan::new(constraints, narrow_division_widths(constraints));
-    let writer = SmtCseWriter { cx, plan: &plan };
+    let writer = SmtCseWriter { cx, plan: &plan, narrow_symbols: &narrow_symbols };
+    // declare symbol_0
+    // ...
+    // declare symbol_n
     // define binding_0 = term_0
     // ...
     // define binding_n = term_n
     // assert constraint_0
     // ...
     // assert constraint_n
+    for var in vars {
+        let name = cx.symbol_name(*var);
+        let width = narrow_symbols.get(var).unwrap_or(&256);
+        let _ = writeln!(out, "(declare-fun {name} () (_ BitVec {width}))");
+    }
     for (idx, binding) in plan.bindings.iter().enumerate() {
         out.push_str("(define-fun ");
         binding.write_definition_header(out, idx);
@@ -184,6 +198,7 @@ impl SmtBinding {
 struct SmtCseWriter<'a> {
     cx: &'a SymCx,
     plan: &'a SmtCsePlan,
+    narrow_symbols: &'a HashMap<Symbol, usize>,
 }
 
 impl SmtCseWriter<'_> {
@@ -203,7 +218,14 @@ impl SmtCseWriter<'_> {
             SymExprKind::Var(symbol)
             | SymExprKind::GasLeft(symbol)
             | SymExprKind::Keccak { name: symbol, .. }
-            | SymExprKind::Hash { name: symbol, .. } => out.push_str(self.cx.symbol_name(*symbol)),
+            | SymExprKind::Hash { name: symbol, .. } => {
+                let name = self.cx.symbol_name(*symbol);
+                if let Some(width) = self.narrow_symbols.get(symbol) {
+                    let _ = write!(out, "((_ zero_extend {}) {name})", 256 - width);
+                } else {
+                    out.push_str(name);
+                }
+            }
             SymExprKind::Not(value) => {
                 out.push_str("(bvnot ");
                 self.write_expr(out, value);
@@ -212,6 +234,14 @@ impl SmtCseWriter<'_> {
             SymExprKind::BinOp(op, left, right) => {
                 if let Some(width) = self.plan.narrow_divisions.get(expr) {
                     self.write_narrow_division(out, *op, left, right, *width);
+                    return;
+                }
+                if *op == SymBinOp::UDiv && selects_power_of_two(right) {
+                    out.push_str("(bvlshr ");
+                    self.write_expr(out, left);
+                    out.push(' ');
+                    self.write_selected_exponent(out, right);
+                    out.push(')');
                     return;
                 }
                 if *op == SymBinOp::MulHigh {
@@ -273,6 +303,25 @@ impl SmtCseWriter<'_> {
         out.push_str(")))");
         if op == SymBinOp::UDiv {
             out.push(')');
+        }
+    }
+
+    /// Writes the exponent of the power of two that `expr` selects.
+    fn write_selected_exponent(&self, out: &mut String, expr: &SymExpr) {
+        match expr.kind() {
+            SymExprKind::Ite(cond, left, right) => {
+                out.push_str("(ite ");
+                self.write_bool(out, cond);
+                out.push(' ');
+                ensure_sufficient_stack(|| self.write_selected_exponent(out, left));
+                out.push(' ');
+                ensure_sufficient_stack(|| self.write_selected_exponent(out, right));
+                out.push(')');
+            }
+            _ => {
+                let exponent = expr.as_const().unwrap_or_default().trailing_zeros();
+                let _ = write!(out, "(_ bv{exponent} 256)");
+            }
         }
     }
 
@@ -344,14 +393,56 @@ fn narrow_division_widths(constraints: &[SymBoolExpr]) -> HashMap<SymExpr, usize
     let mut widths = HashMap::default();
     for constraint in constraints {
         let _ = constraint.visit_exprs(&mut |expr| {
-            if let SymExprKind::BinOp(SymBinOp::UDiv | SymBinOp::URem, left, right) = expr.kind() {
+            if let SymExprKind::BinOp(op @ (SymBinOp::UDiv | SymBinOp::URem), left, right) =
+                expr.kind()
+            {
                 let width = context.unsigned_bits(left).max(context.unsigned_bits(right));
-                if width < 256 {
+                let shifts = *op == SymBinOp::UDiv && selects_power_of_two(right);
+                if width < 256 && !shifts {
                     widths.insert(expr.clone(), width);
                 }
             }
             ControlFlow::<()>::Continue(())
         });
+    }
+    widths
+}
+
+/// Returns whether `expr` selects a constant power of two, such as the `256 ** (i % 32)` by which
+/// solc divides to read an element of a packed array.
+fn selects_power_of_two(expr: &SymExpr) -> bool {
+    let mut pending = vec![expr];
+    for _ in 0..MAX_SELECTED_POWER_VISITS {
+        match pending.pop().map(SymExpr::kind) {
+            None => return true,
+            Some(SymExprKind::Ite(_, left, right)) => pending.extend([left, right]),
+            Some(SymExprKind::Const(value)) if value.is_power_of_two() => {}
+            Some(_) => return false,
+        }
+    }
+    false
+}
+
+/// Returns the width of each symbol that `constraints` bound to less than 256 bits, in whole
+/// bytes, as the model parser reads `#x` values as bytes. A product of such symbols is much smaller
+/// once the solver knows from the start which of their bits are zero. Other queries do not need
+/// this, and the extension to 256 bits slows some of them down.
+fn narrow_symbol_widths(constraints: &[SymBoolExpr]) -> HashMap<Symbol, usize> {
+    let mut widths = HashMap::default();
+    if !has_nonlinear_arithmetic(constraints) {
+        return widths;
+    }
+    for constraint in constraints {
+        if let Some((value, bound, strict)) = literal_order(constraint)
+            && let SymExprKind::Var(symbol) = value.kind()
+            && let Some(bound) = bound.as_const()
+            && let max = bound.saturating_sub(U256::from(strict))
+            && let width = max.bit_len().max(1).next_multiple_of(8)
+            && width < 256
+        {
+            let narrowest = widths.entry(*symbol).or_insert(width);
+            *narrowest = width.min(*narrowest);
+        }
     }
     widths
 }

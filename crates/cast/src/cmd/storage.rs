@@ -434,7 +434,7 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
 
     if shell::is_json() {
         let report = StorageReport { layout: layout.clone(), values };
-        sh_println!("{}", serde_json::to_string_pretty(&serde_json::to_value(report)?)?)?;
+        sh_println!("{}", serde_json::to_string_pretty(&report)?)?;
         return Ok(());
     }
 

@@ -196,7 +196,8 @@ forge test --match-test test_hard_branch \
 Forge imports up to `symbolic.frontier_limit` records (default 256), replays the
 recorded one-call seed as a path-priority hint, constrains symbolic execution to
 flip the captured comparison result, and persists only candidates that replay
-with the expected concrete outcome.
+with the expected concrete outcome. The test fails with the first of them that
+fails it.
 For an invariant campaign, point the follow-up run at both the captured
 frontiers and an invariant corpus directory:
 
@@ -302,7 +303,8 @@ semantics, a backend error occurs, or a solver model does not replay concretely.
 Once the solver leaves a branch undecided, the test can only fail or end
 incomplete, so the rest of its search for counterexamples, including other
 queries of that branch check, is bounded by one more `symbolic.timeout`. The
-same holds once a path reaches `symbolic.max_depth`: only that path is dropped.
+same holds once a path reaches `symbolic.max_depth` or needs something that is
+not modeled: only that path is dropped.
 When a solver candidate does not replay, it can still be shown as a diagnostic
 legacy top-level `counterexample`; treat it as confirmed only when
 `symbolic.status` is `fail_counterexample` and `symbolic.replay.status` is
@@ -330,10 +332,13 @@ Current modeling notes:
 - With call isolation (`isolate`, on by default), a `CALL`, `CREATE` (not
   `CREATE2`), or `vm.deployCode` made by the test, a handler, or an invariant
   predicate runs as its own transaction, as in concrete Forge: it starts with
-  empty transient storage, the caller's transient storage is restored after
-  it, and a `CALL` increments the nonce of the caller (the pranked sender under
-  a prank) even when it fails. Cheatcode, console, and `vm.mockCall` calls are
-  not isolated.
+  empty transient storage, the caller's transient storage and block hashes are
+  restored after it (the hashes unless the call restored a snapshot), and a
+  `CALL` increments the nonce of the caller (the
+  pranked sender under a prank) even when it fails. Its base fee is zero unless
+  `vm.fee` set one. Cheatcode, console, and `vm.mockCall` calls are not isolated.
+  A hash that `vm.setBlockhash` sets anywhere else outlives handler calls, and
+  reverts of calls that restored no snapshot.
 - As in concrete Forge, a new contract starts with empty storage, except for
   slots that the transaction creating it wrote before. With isolation, a value
   the test sets with `vm.store` is therefore gone once a `CREATE`,
@@ -570,9 +575,11 @@ enclosing operation reverts. Mapping hooks require complete, exact 64-byte Kecca
 after the latest mapping-hook registration for that target in the current top-level execution.
 Resolution follows the complete chain to its terminal root instead of stopping at a registered
 intermediate hash; offsets, incomplete provenance, hashes computed before registration, and hashes
-from earlier top-level executions do not match. Hashes computed after registration remain usable by
-later calls in the same top-level execution. The contract that calls `registerMappingSstoreHook`
-receives the callback.
+from earlier top-level executions do not match by themselves. A slot of another form, such as a
+constant that the optimizer folded, an unchecked index that starts at another entry, or an entry of a
+parent slot that the caller passes, matches an entry with such a chain where storage treats both as
+the same slot. Hashes computed after registration remain usable by later calls in the same top-level
+execution. The contract that calls `registerMappingSstoreHook` receives the callback.
 
 ```solidity
 contract RiddleTest is Test {
@@ -640,8 +647,9 @@ contract BytesSymbolicTest is Test {
 Dynamic leaves are traversed in deterministic ABI pre-order. Lengths resolve in
 this order:
 
-1. `symbolic.dynamic_lengths`, keyed by ABI argument name, an array element of
-   it such as `values[1]`, or generated symbolic name such as `calldata_0`.
+1. `symbolic.dynamic_lengths`, keyed by ABI argument name, an array element or
+   struct member of it such as `values[1]` or `order.data`, or generated symbolic
+   name such as `calldata_0`.
 2. `symbolic.default_array_lengths` for arrays, or
    `symbolic.default_bytes_lengths` for `bytes` and `string`.
 3. The legacy positional `symbolic.array_lengths`, applied to the next dynamic
@@ -711,12 +719,23 @@ internal function does not, because a loop condition that calls one runs once
 more than the loop body. Paths that would iterate further are dropped. Each of
 them makes the run incomplete unless paths that parted from it after the loop's
 first iteration end their call, at least one of them without reverting, and take
-every branch in the loop that it did not take, except those that only revert. A
-search that returns from a loop over a longer fixed array is therefore
-incomplete, because no path reaches the code behind the loop. A path that goes
-past the bound of the same loop in iterations that do not count is not enough
-either, such as one that found its element and runs through the rest of the
-array.
+both arms of every branch that it ran in the loop, except those that only
+revert. So a branch such as `if (i >= 2)` needs a bound that lets a path leave
+the loop after it took this arm. The same holds for a branch with a constant
+condition, like this one, directly behind a `for` or `while` loop if only stack
+operations come before it; there, a path that skipped the loop counts too. A
+branch of an internal function counts once for each place that calls it, and all
+calls of a recursion that starts in the loop, or that is the loop, count for the
+place that starts it. Of a merged branch, a path counts as having taken the arms
+that the solver finds feasible when its call ends. Branches of contracts that
+the loop calls, and those that no dropped path reaches, are not compared. So a
+`PASS` says nothing about other branches behind the loop that only more
+iterations take, such as one on a value in storage or one in the caller of the
+function with the loop. A search that returns from a loop over a longer fixed
+array is incomplete, because no path reaches the code behind the loop. A path
+that goes past the bound of the same loop in iterations that do not count is not
+enough either, such as one that found its element and runs through the rest of
+the array.
 
 Supported ABI shapes include:
 
@@ -731,6 +750,10 @@ When `--symbolic` is enabled, `invariant*` and `statefulFuzz*` functions first r
 a bounded symbolic call sequence. A replayed counterexample fails the test.
 Otherwise the normal invariant fuzz campaign follows and decides the status, also
 when the symbolic run was incomplete.
+Symbolic handler calls send no value, while the campaign sends some to payable
+functions. A symbolic run with a payable target that finds no failure therefore
+reports the invariant as not proven, unless `invariant.payable_value_weight` is 0 or
+the function is left out with `excludeSelector`.
 Compatible boolean symbolic invariants with matching symbolic configuration
 (without `live`, frontier seeding, corpus/frontier directories, or `beforeTestSetup`)
 share one bounded symbolic handler exploration while checking predicates in parallel
@@ -766,11 +789,26 @@ Forge reuses its invariant target discovery for target contracts, selectors, and
 senders. The symbolic executor chooses a bounded sequence from that discovered
 set, generates symbolic arguments with the same ABI model used for stateless
 tests, preserves symbolic world state between calls, and replays a concrete
-sequence before reporting a counterexample. Without `targetContract`, Forge also
+sequence before reporting a counterexample. Forge does not call an address named
+with `targetContract` whose functions it does not know, such as a proxy that only
+forwards calls, a clone, or code placed with `vm.etch`. The run is then incomplete,
+and `targetInterface` has to name the functions. A proxy that has a state-changing
+function of its own is called only through its own functions, without a notice.
+Without `targetContract`, Forge also
 targets project contracts that a sequence creates or touches, so a sequence that
 reaches a contract with project code that the artifact filters target and
 `setUp` did not deploy makes the run
-incomplete instead of passing.
+incomplete instead of passing if another call can follow. A contract that
+`setUp` placed with `vm.etch` is
+reached too when it sends a handler call, which any account may do without
+`targetSender`, when it is the beneficiary of the block, when a handler pranks
+it, or when a target that holds no ether destroys itself in its favor.
+`excludeContract` keeps Forge from targeting it.
+
+Symbolic sequences do not advance the block time or number between calls. A
+property that fails only later needs a handler that calls `vm.warp` or `vm.roll`.
+With `invariant.max_time_delay` or `invariant.max_block_delay`, a symbolic run
+that finds no failure reports the invariant as not proven.
 
 Without `targetSender`, Forge draws a random sender for each handler call, while
 symbolic sequences use only the default sender. They then prove an invariant only
@@ -813,6 +851,10 @@ reports incomplete instead of restricting the property to the accepted states.
 Assumptions in target handler calls continue to discard inputs normally, while a
 `vm.skip(true)` there reverts the call, as in Forge's invariant campaign.
 
+Forge drops what a check of the invariant changes, so later handler calls and
+`afterInvariant` start from the state that was checked, also where
+`symbolic.loop` dropped paths of the check.
+
 A run is incomplete instead of passing when assumptions or `symbolic.loop` drop
 every path of the first handler call, or every path of a check on a reached
 state. It is also incomplete when they drop every path of all handler calls after
@@ -821,9 +863,11 @@ them: for an `afterInvariant` hook, or because `check_interval` did not check th
 invariant after its last call. Reverted handler calls count as completed.
 
 With a `check_interval` of 1 and no `afterInvariant` hook, a handler call that
-reverts without leaving a cheatcode effect behind, such as a mock, a prank, or a
-new timestamp, ends its sequence: every state that can follow it also follows the
-same sequence without this call.
+reverts or writes nothing, and leaves no cheatcode effect behind, such as a mock,
+a prank, or a new timestamp, ends its sequence: every state that can follow it
+also follows the same sequence without this call. With call isolation, a call of
+a handler to a function of another contract that is not `view` or `pure` raises
+the nonce of the handler, which counts as a write.
 
 A target handler call that fails an assertion breaks the invariant whatever
 `fail_on_revert` says, as in that campaign. This includes a call whose own frame
@@ -932,24 +976,35 @@ forge equivalence --code-a "$(forge inspect A deployedBytecode)" \
 forge equivalence --code-a-file a.hex --code-b-file b.hex --sig "transfer(address,uint256)"
 ```
 
-Code that starts with `0xef01`, the prefix of an EIP-7702 delegation designator,
-is rejected.
+`deployedBytecode` has zero in the place of every immutable, so these commands
+compare the contracts for that one deployment. To compare them with other
+immutables, pass code that has their values, such as `cast code` prints for a
+deployed contract.
+
+Empty code, which `forge inspect` prints for an interface or an abstract contract,
+is rejected, and so is code that starts with `0xef01`, the prefix of an EIP-7702
+delegation designator.
 
 The model matches hevm's:
 
 - Calldata has a symbolic length of at most `--max-calldata` bytes (default
   1024), and reads past its end are zero. `--sig` limits it to ABI-encoded calls
-  of one function, and `--calldata-lengths` to fixed lengths.
+  of one function, and `--calldata-lengths` to fixed lengths. The `symbolic`
+  settings give the lengths of `bytes`, `string` and array arguments of that
+  function, as for a test. `Equivalent` comes with a warning where such an
+  argument only had the default length of 2.
 - Storage starts arbitrary; `--empty-storage` starts it empty, as for a freshly
   deployed contract.
 - The sender, the origin, the call value (unless `--value` fixes it), the
   block number, timestamp, prevrandao, gas limit, base fee, chain ID and
   coinbase, the gas price, the balances of all accounts, and the code sizes and
   code hashes of accounts without known code are symbolic. Every account starts
-  below 2^128 wei, and one that a code creates may already hold ether, since
-  anyone can pay an address in advance. Unknown external account code sizes
-  are bounded by the active fork's contract-size limit from Spurious Dragon
-  onward (unbounded before Spurious Dragon). The sender and origin exclude the
+  below 2^128 wei, so a larger `--value` is rejected, and one that a code creates
+  may already hold ether, since anyone can pay an address in advance. The block
+  number, timestamp, gas limit, base fee and chain ID are below 2^64, and the gas
+  price is below 2^128. Unknown external account code sizes are bounded by the
+  active fork's contract-size limit from Spurious Dragon onward (unbounded before
+  Spurious Dragon). The sender and origin exclude the
   contracts' own account and precompiles: those of the hardfork and the
   configured network, and `0x100`, which is `P256VERIFY` on BSC before Osaka, as
   the chain ID is symbolic. `tx.origin` also excludes accounts with invalid
@@ -959,7 +1014,8 @@ The model matches hevm's:
   unknown accounts rather than intercepted, and top-frame reverts carrying
   Foundry's `assume`/`skip` magic bytes are compared as ordinary reverts. The
   contracts run at one fixed address, so an address read from calldata can be
-  their own, where each sees its own code.
+  their own, where each sees its own code. Their nonce starts at 1, as after a
+  deployment since Spurious Dragon, and at 0 before.
 - The slot number, which `SLOTNUM` reads from Amsterdam on, is symbolic too.
 - Each code reads its own unconstrained `GAS`.
 - `BLOCKHASH` reads an unknown hash for each of the 256 most recent complete
@@ -975,10 +1031,10 @@ The model matches hevm's:
   because the comparison ends the transaction.
 - Calls into unknown code answer with fresh success flags and return data (at
   most `--max-returndata` bytes), as one fixed unknown function of the call's
-  inputs: the n-th call of either code with the same target, value, calldata and
-  state of all accounts gets the same answer. A `STATICCALL` is always
-  abstracted. A state-changing `CALL` may re-enter, so
-  it stops the check unless `--promise-no-reent` promises that it doesn't; the
+  inputs: the n-th call of either code with the same target, value, calldata,
+  explicit gas limit and state of all accounts gets the same answer. A
+  `STATICCALL` is always abstracted. A state-changing `CALL` may re-enter, so it
+  stops the check unless `--promise-no-reent` promises that it doesn't; the
   callee then gets the value if it succeeds and may send ether back. It may also
   deploy code and move ether elsewhere, so `EXTCODESIZE`, `EXTCODEHASH` and
   `BALANCE` of another account may change after the call, except that code
@@ -1006,13 +1062,24 @@ equivalent. Addresses that may be equal, such as two arguments, share one
 balance where they are. Running out of memory gas is modeled, so a code that
 runs out of gas where the other doesn't is not equivalent;
 `--ignore-out-of-gas` leaves those inputs out, which compares the codes modulo
-gas as hevm and the Solidity optimizer do. The check admits more memory than
-the gas of the replay below can pay for, so with the flag a counterexample that
-runs out of gas there reports incomplete.
+gas as hevm and the Solidity optimizer do. It also leaves out inputs on which
+only a call or creation inside a code runs out of memory gas. The check admits
+more memory than the gas of the replay below can pay for, so with the flag a
+counterexample that runs out of gas there reports incomplete.
 
 With that flag, inputs on which an opcode halts for another reason before memory
 expands, such as a `RETURNDATACOPY` beyond the return data or a `CALL` that
 sends value in a static frame, are still compared.
+
+A callee may do less with an explicit gas limit, such as the 2300 gas of
+Solidity's `transfer`, than with all of the gas left. Two calls into unknown code
+that differ in it therefore get unrelated answers, and a call with such a limit
+into known code, which is that of the contracts themselves, of accounts they
+created and of precompiles, reports incomplete, unless the callee halts or
+reverts without data as when it runs out of gas. With `--ignore-out-of-gas`, every
+callee gets the gas it needs instead. A limit that a code computes from `GAS`
+counts as all of the gas left, which reports incomplete before Tangerine Whistle,
+where such a call may halt its caller.
 
 A counterexample is replayed through the concrete executor with the model's
 environment and pre-state—including zero-filled placeholder bytecode (or a
@@ -1045,8 +1112,8 @@ solver = "z3"
 # argv strings, not shell snippets.
 # solver_portfolio = ["yices", "z3"]
 # Per SMT query and, for stateless tests, the deferred hard-arithmetic phase, all
-# checks of whether an iteration counts for `loop`, and the rest of a test after a
-# query the solver left undecided.
+# checks for `loop`, and the rest of a test after a query the solver left
+# undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
 max_depth = 100000
@@ -1076,7 +1143,7 @@ The same values can be set inline with NatSpec:
 
 ```solidity
 /// forge-config: default.symbolic.timeout = 120
-/// forge-config: default.symbolic.array_lengths = [2, 4]
+/// forge-config: default.symbolic.array_lengths = [2]
 /// forge-config: default.symbolic.dynamic_lengths = { data = [3] }
 /// forge-config: default.symbolic.default_bytes_lengths = [8]
 /// forge-config: default.symbolic.exploration_order = "dfs"
@@ -1119,11 +1186,13 @@ preserve the old `symbolic.solver = "/path/to/z3"` behavior. Use
 wrapping operators reduce modulo `2^256`, division and remainder by zero keep
 the bit-vector results, and signed operators reinterpret words. The encoding is
 exact, so both queries have the same answer and models, but it covers bitwise
-operators only against a constant mask or a `0`/`1` word and shifts only by a
-constant; other queries stay bit-vector. Integer solvers decide many products
-and quotients that bit-blasting times out on, and lose on most other queries.
+operators only against a constant mask or a `0`/`1` word or between words that
+share no bit, and shifts only by a constant; other queries stay bit-vector.
+Integer solvers decide many products and quotients that bit-blasting times out
+on, and lose on most other queries.
 So for a query that multiplies, divides, or takes a remainder between symbolic
-words or uses `addmod` or `mulmod`, the integer query starts first and the
+words, divides or takes a remainder by a constant that is no power of two, or
+uses `addmod` or `mulmod`, the integer query starts first and the
 configured solver's bit-vector query shortly after; for any other query, the
 integer query starts only once the bit-vector query has run for a short time
 without an answer, which rescues linear queries that bit-blasting is slow on,
@@ -1165,15 +1234,17 @@ custom or command-like `symbolic.solver_portfolio` entries execute local program
 when symbolic tests run. This also applies when these values come from inline
 `forge-config:` or translated legacy `@custom:halmos` annotations. Review solver
 settings before running symbolic tests from untrusted projects.
-Timeouts and portfolio cancellation terminate only the direct solver child
-process. Wrapper commands should forward termination to any subprocesses they
-spawn so descendant solvers do not outlive the cancelled query.
+Timeouts and portfolio cancellation kill only the direct solver child process,
+with a signal that it cannot catch. A wrapper command should therefore replace
+itself with the solver, as in `exec z3 -in -smt2`, or tie the solver to its own
+life, for example with `setpriv --pdeathsig KILL` on Linux, so that no solver
+outlives the cancelled query.
 
 Halmos-style annotations are accepted as compatibility input and translated into
 the same internal config:
 
 ```solidity
-/// @custom:halmos --array-lengths 2,4 --width 32 --depth 256
+/// @custom:halmos --array-lengths 2,4 --width 32
 function check_legacy(bytes memory a, bytes memory b) external {
     // ...
 }
@@ -1248,7 +1319,8 @@ Only a call that names the helper address concretely reaches these helpers, and
 `EXTCODESIZE` of that address reports one byte so Solidity's code-size check
 passes. Forge itself leaves the address empty, so a symbolic address that may
 denote it sees an ordinary account, and a symbolic call that may reach a helper
-selector there reports incomplete.
+selector there reports incomplete. A call that names the helper address with any
+other selector also reports incomplete, unless the test put code there.
 
 `createCalldata` looks up the ABI of a project contract or interface by name, by
 source file and name, or by the deployed code at a concrete address. Like Halmos,
@@ -1269,6 +1341,11 @@ arbitrary storage was written between two snapshots or was marked with `overwrit
 if the account was created between them, and if a contract at a symbolic address is
 compared after a cheatcode write through another symbolic address.
 
+`snapshotState` returns an id that names the balances, code, and storage of all
+accounts in the same way. If the run cannot tell whether they are the same at two
+calls, for example after a write through a symbolic address, the result is
+incomplete.
+
 Concrete replay answers each helper call with the return data that the solver
 model gives it, in call order. As in the symbolic run, a helper call then counts as
 a cheatcode call, which leaves a pending `vm.prank` or expectation to the next
@@ -1278,16 +1355,21 @@ or its storage does not fit the recorded `snapshotStorage` ids, Forge does not
 confirm the counterexample. Replay answers helper calls by position and does not
 check which helper a call names.
 Symbolic invariant replay does not answer helper calls yet, so an invariant
-counterexample that uses them reports incomplete.
+counterexample that uses them reports incomplete. The invariant campaign, which
+decides the status, does not answer them either: an invariant that calls a helper
+fails there with an explanation. Use the `vm.random*` cheatcodes in invariants.
 
 Forge also treats the `vm.random*` cheatcodes as symbolic value creators when
-running symbolically. Dynamic byte and string creators use the same dynamic ABI
+running symbolically. In `setUp` and constructors, which run concretely, they draw
+one concrete value instead, so a `PASS` covers only that value.
+Dynamic byte and string creators use the same dynamic ABI
 bounds as function arguments. Replay of a single-call counterexample answers these
 calls too, from `random_returns`, and rejects a value that the call could not draw.
 
 `--emit-regression` skips counterexamples with helper or `vm.random*` values and prints
-a warning, since a Solidity test cannot answer these calls without other effects. Their
-artifacts replay with `--replay-symbolic-artifact`.
+a warning, since a Solidity test cannot answer these calls without other effects. It
+also skips tests in a file whose path a Solidity import cannot name, such as one with a
+letter outside ASCII. The artifacts of both replay with `--replay-symbolic-artifact`.
 
 ## How It Works
 
@@ -1410,26 +1492,26 @@ Known incomplete, bounded, or approximate surfaces include:
 | Area | Current behavior |
 |---|---|
 | Call depth limit | Calls and creates beyond the 1024 call depth limit fail, as on a node. As in concrete `forge test`, the depth counts from the first frame of the current transaction: under isolation, a `CALL` or `CREATE` from the test, handler, or invariant frame starts a new one, while any other call or create stays in the current transaction. A `vm.deployCode` constructor always starts a fresh depth budget. Reaching the limit nests 1024 frames, which needs a larger `--symbolic-max-depth` than the default. Concrete replay with the default gas limit runs out of gas first, so a counterexample that depends on reaching the limit can fail replay and report incomplete. |
-| Gas-dependent behavior | The engine does not use gas to prove properties, except precompile costs as described under Precompiles. A raw `GAS` / `gasleft()` value is tolerated only as the direct gas operand to a CALL-family opcode and is not used to model gas availability. Explicit or computed CALL-family gas caps report incomplete, including the caps emitted by Solidity `send` and `transfer`. Branches on observed gas may be explored through local solver witnesses, but they never produce counterexamples: arithmetic, call targets/values, calldata/returndata, memory/log offsets or sizes, `expectCall` gas matching, or counterexample models derived from observed gas report incomplete. Non-observable gas metering helpers are accepted as no-ops; observable gas read/snapshot helpers such as `lastCallGas`, `lastFrameGas`, `snapshotGasLastCall`, `snapshotGasLastFrame`, and `stopSnapshotGas` report incomplete and should not be used as symbolic properties. A counterexample whose concrete replay runs out of gas, including at the `SSTORE` stipend check or while paying for memory, did not replay the modeled failure and reports incomplete, unless a soft assertion failed first or the modeled failure is a memory access beyond `memory_limit` that the replay runs out of gas paying for at the same instruction. |
+| Gas-dependent behavior | The engine does not use gas to prove properties, except precompile costs as described under Precompiles. A raw `GAS` / `gasleft()` value is tolerated only as the direct gas operand to a CALL-family opcode, from Tangerine Whistle on, and is not used to model gas availability. Explicit or computed CALL-family gas caps, including the caps emitted by Solidity `send` and `transfer`, report incomplete if the call runs code or a precompile, or is one to `vm.deployCode`. A mocked call and a call to an account without code use no gas, so a cap does not change them. Every explicit cap still reports incomplete before EIP-150, where a cap above the gas that is left halts the caller, and while a `vm.expectCall` names a gas limit. `forge equivalence` compares caps as described under [Equivalence Checking](#equivalence-checking). Branches on observed gas may be explored through local solver witnesses, but they never produce counterexamples: arithmetic, call targets/values, calldata/returndata, memory/log offsets or sizes, `expectCall` gas matching, or counterexample models derived from observed gas report incomplete. Non-observable gas metering helpers are accepted as no-ops; observable gas read/snapshot helpers such as `lastCallGas`, `lastFrameGas`, `snapshotGasLastCall`, `snapshotGasLastFrame`, and `stopSnapshotGas` report incomplete and should not be used as symbolic properties. A counterexample whose concrete replay runs out of gas, including at the `SSTORE` stipend check or while paying for memory, did not replay the modeled failure and reports incomplete, unless a soft assertion failed first or the modeled failure is a memory access beyond `memory_limit` that the replay runs out of gas paying for at the same instruction. |
 | Ether transfer logs | From Amsterdam onward, where its log is observed, an ether transfer reports incomplete if its pranked sender may be a target that the run has not seen yet, if `vm.deployCode` sends a symbolic value that may be zero, or if `vm.expectEmit` forbids the log or matches it only for some inputs. |
 | EIP-2935 history | On Prague and later, `vm.roll` and `vm.setBlockhash` write the history contract's storage as Forge does, and reverts undo the writes. A local `vm.etch` that replaces the history contract clears its ring as Forge does. Reads of that storage after a `vm.roll` whose old or new block number the path does not fix, or after such a `vm.etch` with symbolic code or over a ring slot written at a symbolic key, report incomplete. |
 | `SELFDESTRUCT` | Pre-Cancun deletion is modeled. Cancun/EIP-6780 is modeled for concrete beneficiaries: contracts created in the current top-level symbolic transaction are deleted, while existing contracts transfer balance and halt without deleting code or storage. Unresolved symbolic Cancun beneficiaries report incomplete, except in `forge equivalence`. |
-| Symbolic account/code queries | `BALANCE`, `EXTCODESIZE`, `EXTCODEHASH`, and `EXTCODECOPY` on symbolic addresses are scoped to the engine's known symbolic/overlay/code-cache candidates plus the documented empty-account fallback. They do not prove quantified properties over every possible fork/backend account. In `forge equivalence`, each state-changing call into unknown code may change an unknown account's code, unless it already has some or is `msg.sender` or `tx.origin`, and its balance. |
-| Cheatcode writes through symbolic addresses | `vm.deal` and `vm.store` through an address that the path does not fix also write each account the run knows, such as the test contract, `setUp` deployments, the cheatcode address, and precompiles something already touched, under the condition that the address names it, so they do not add paths. Later balance, storage, code, and nonce reads through that address see the account it names. A call to the address, or another cheatcode that takes it as an argument, such as `vm.prank`, or as an integer equal to it, first forks once per known account the address may name. `vm.etch`, `vm.setNonce`, and `vm.setNonceUnsafe` need concrete code and nonces, so they fork the same way, up to 32 accounts besides the precompiles, where `vm.etch` reverts, and `vm.store` forks over the precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and `vm.revokePersistent` fork the same way. Under `vm.prank` or `vm.startPrank`, a sender or origin that the path does not fix stays lazy across zero-value non-isolated `CALL`, `STATICCALL`, and `DELEGATECALL` frames (and `origin` also stays lazy across value calls, isolated calls, `CREATE`, and `vm.deployCode`) unless `expectCall` or `mockFunction` hooks are active, settling only prior guarded cheatcode writes on the pranked word; when a call, `CREATE`, or `vm.deployCode` writes the pranked caller's account state (value-bearing or isolated calls, contract creation), active `expectCall`/`mockFunction` hooks require concrete resolution, or a concrete-address consumer (`SELFDESTRUCT`, `vm.coinbase`, `svm.createCalldata`, `svm.enableSymbolicStorage`, `svm.snapshotStorage`) takes the pranked word, it forks over the known accounts other than the precompiles then, so it also covers accounts the run learned after the prank, such as one `vm.etch` gave code, even after another cheatcode took the address. A call to such an address forks over the precompiles, the only place where an untouched precompile differs from an empty account, over Forge's console, and over the accounts the run learned since it last forked the address. Each of these forks reports incomplete when the run knows more than 32 accounts besides the precompiles, and on the remaining path the address is modeled as an empty account. Once the path fixes the address, for example with `vm.assume`, the state written through it, such as a balance, nonce, code, storage, or persistent flag, moves onto the account it names. An account the run came to know only after that state was written, such as a contract deployed after `vm.deal`, shows that state where the address names it. A step that uses its code, nonce, or storage, such as `EXTCODESIZE`, `vm.load`, a call to it, or a contract creation there, first forks on whether the address names it, since only its balance can depend on that without a fork. If the run already gave the account other state of its own, a path that fixes the address to it reports incomplete. So does a path that fixes an address with code written through it inside a call, a failed call that uses `vm.deal` through an address that may name an account which gets a balance of its own later in that call, and, in most cases, a failed call that restores a snapshot from before such an address was first used. A contract created at a symbolic CREATE2 address stays at its symbolic address. Each fork can multiply the path count, so tests that use such an address in several of these ways may need a larger `--symbolic-max-paths`. `vm.isPersistent` only reads a free address, so it compares it with each persistent account and leaves later reads through it seeing the account it names. Accounts the run has not seen yet are not candidates. |
+| Symbolic account/code queries | `BALANCE`, `EXTCODESIZE`, `EXTCODEHASH`, `EXTCODECOPY`, and `vm.getNonce` on symbolic addresses are scoped to the engine's known symbolic/overlay/code-cache candidates plus the documented empty-account fallback. They do not prove quantified properties over every possible fork/backend account. On a fork, an account of the chain is a candidate only once the run used it, so a test that uses it between two reads through a symbolic address may report incomplete. The engine keeps the state of a symbolic address at an address of its own that starts with `0xfe8d3ac5`, so a contract that calls, pays, or queries such an address itself, or passes it to a cheatcode, reports incomplete. In `forge equivalence`, each state-changing call into unknown code may change an unknown account's code, unless it already has some or is `msg.sender` or `tx.origin`, and its balance. |
+| Cheatcode writes through symbolic addresses | `vm.deal` and `vm.store` through an address that the path does not fix also write each account the run knows, such as the test contract, `setUp` deployments, the cheatcode address, and precompiles something already touched, under the condition that the address names it, so they do not add paths. Later balance, storage, code, and nonce reads through that address see the account it names. A call to the address, or another cheatcode that takes it as an argument, such as `vm.prank`, or as an integer equal to it, first forks once per known account the address may name. `vm.etch`, `vm.setNonce`, and `vm.setNonceUnsafe` need concrete code and nonces, so they fork the same way, up to 32 accounts besides the precompiles, where `vm.etch` reverts, and `vm.store` forks over the precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and `vm.revokePersistent` fork the same way. Under `vm.prank` or `vm.startPrank`, a sender or origin that the path does not fix stays lazy across zero-value non-isolated `CALL`, `STATICCALL`, and `DELEGATECALL` frames (and `origin` also stays lazy across value calls, isolated calls, `CREATE`, and `vm.deployCode`) unless `expectCall` or `mockFunction` hooks are active, settling only prior guarded cheatcode writes on the pranked word; when a call, `CREATE`, or `vm.deployCode` writes the pranked caller's account state (value-bearing or isolated calls, contract creation), active `expectCall`/`mockFunction` hooks require concrete resolution, or a concrete-address consumer (`SELFDESTRUCT`, `vm.coinbase`, `svm.createCalldata`, `svm.enableSymbolicStorage`, `svm.snapshotStorage`) takes the pranked word, it forks over the known accounts other than the precompiles then, so it also covers accounts the run learned after the prank, such as one `vm.etch` gave code, even after another cheatcode took the address. A call to such an address forks over the precompiles, the only place where an untouched precompile differs from an empty account, over Forge's console, and over the accounts the run learned since it last forked the address. Each of these forks reports incomplete when the run knows more than 32 accounts besides the precompiles, and on the remaining path the address is modeled as an empty account. Once the path fixes the address, for example with `vm.assume`, the state written through it, such as a balance, nonce, code, storage, or persistent flag, moves onto the account it names. An account the run came to know only after that state was written, such as a contract deployed after `vm.deal`, shows that state where the address names it. A step that uses its code, nonce, or storage, such as `EXTCODESIZE`, `vm.load`, a call to it, or a contract creation there, first forks on whether the address names it, since only its balance can depend on that without a fork. A step that uses them through the address itself or through another free one forks the same way for each such account, and for each known account that has code, a nonce, or storage of its own. A call that runs the code of such an account through an EIP-7702 delegation or `vm.mockFunction` reports incomplete. If the run already gave the account other state of its own, a path that fixes the address to it reports incomplete. So does a path that fixes an address with code written through it inside a call, a failed call that uses `vm.deal` through an address that may name an account which gets a balance of its own later in that call, and, in most cases, a failed call that restores a snapshot from before such an address was first used. A contract created at a symbolic CREATE2 address stays at its symbolic address, where cheatcodes and pranks that take this address reach it, also once the path fixes the address. A write through another free address, or a prank that writes the state of such a sender, first forks on whether it names the contract. Each fork can multiply the path count, so tests that use such an address in several of these ways may need a larger `--symbolic-max-paths`. `vm.isPersistent` only reads a free address, so it compares it with each persistent account and leaves later reads through it seeing the account it names. Accounts the run has not seen yet are not candidates. |
 | Symbolic CALL targets | Concrete targets and symbolic targets constrained to known deployed contracts or precompiles active on the current hardfork are supported (and value-sending `CALL`s or active `expectCall`/`mockFunction` hooks also include known codeless accounts as candidates where the target may name none of the other candidates; above 32 such accounts, only those the target can equal count, beyond which the path must fix the target, so each such call can multiply paths by up to 32, and accounts the run first touches after the call are not candidates). A feasible symbolic target outside the known candidate set is modeled as an empty-account/no-code successful call, and reports incomplete if an active `expectCall`, `mockCall`, or `mockFunction` may match it. By default, it also reports incomplete where a concrete run can differ: with an active fork, on an Arbitrum chain, whose ArbSys the target may name, and when the call sends value. With `symbolic_call_targets = true`, or for an unsplit prank word (such as a callback or refund to `msg.sender` or `tx.origin` after a stateless prank), it is modeled there as well, including value transfer for `CALL`; this does not model arbitrary unknown external code or custom/future precompiles. A symbolic `CALL` or `STATICCALL` target may also name Forge's console, `0x000000000000000000636F6e736F6c652e6c6f67`, which reverts a call it cannot decode as a `console.log`, as in a fuzz run; forge-std's `assumeNotForgeAddress` excludes it, and a target derived from a hash is assumed not to name it. Symbolic cheatcode addresses/selectors still report incomplete. |
-| Symbolic CREATE / CREATE2 inputs | Concrete initcode and common bounded symbolic CREATE2 address expressions are supported. A CREATE2 address over initcode of concrete size, such as initcode with symbolic constructor arguments, hashes its actual preimage, so its address word equals one the test computes with `keccak256`. Such a CREATE2 fails as a collision on the path where its preimage equals that of an account the run created earlier, or a CREATE2 while the test contract was set up, in its constructor, `setUp`, or `beforeTestSetup`. A CREATE2 to a concrete address that collides with a contract created at a symbolic address reports incomplete, and reads of a concrete address do not see a contract created at a symbolic address that may equal it. Other accounts that already hold state when the run starts, such as ones `setUp` created with CREATE or gave code, a nonce, or a balance, are not candidates, so a CREATE2 with a symbolic salt or constructor arguments is assumed not to collide with them. A CREATE2 address that may equal an account the run itself gave state without creating it, as through `vm.etch`, `vm.deal`, a nonce cheatcode, or a pranked sender, reports incomplete unless the run computed that account's address as a hash, as `vm.addr` does, and so does one that may equal an account holding only a balance. Initcode of a symbolic size reads that size as its `CODESIZE`. Symbolic runtime sizes, symbolic initcode sizes that may exceed the EIP-3860 initcode size limit, and unsupported symbolic initcode shapes report incomplete. With `always_use_create_2_factory`, Forge sends a CREATE2 from the test, a handler, or an invariant predicate, or from a frame with an active prank at its own depth, including one that an earlier call at that depth left, to the CREATE2 factory, so such a CREATE2 reports incomplete; a CREATE2 from another contract runs as usual. `vm.deployCode` takes symbolic constructor arguments of concrete length and a symbolic value, which the creator may not be able to pay; on the paths where it cannot, the cheatcode reverts with no data and no nonce bump. A pending `vm.expectRevert` settles against that failure, an address collision, or a `u64::MAX` nonce with Forge's depth error, as for a native CREATE; once a frame below the one that set the expectation ran, or in internal `expectRevert` mode, Forge matches either failure like a revert, which reports incomplete. Its salt overloads report incomplete. |
+| Symbolic CREATE / CREATE2 inputs | Concrete initcode and common bounded symbolic CREATE2 address expressions are supported. A CREATE2 address over initcode of concrete size, such as initcode with symbolic constructor arguments, hashes its actual preimage, so its address word equals one the test computes with `keccak256`. Such a CREATE2 fails as a collision on the path where its preimage equals that of an account the run created earlier, or a CREATE2 while the test contract was set up, in its constructor, `setUp`, or `beforeTestSetup`. A creation at a symbolic address first forks on whether that is the address of an earlier symbolic one the run gave state, or of an account whose address the run or that setup computed as a hash, also with `vm.computeCreateAddress` or `vm.computeCreate2Address`. A step that uses such a hashed address first forks on whether a contract created at a symbolic address is there. Other accounts that already hold state when the run starts, such as ones `setUp` gave code, a nonce, or a balance at a literal address, are not candidates, so a CREATE2 with a symbolic salt or constructor arguments is assumed not to collide with them, and a use of a literal address of more than 64 bits not to reach a contract created at a symbolic one. The run does find a contract there if zeros for the unknown values of its creation give that address and, after it started over, if it computes the hash behind the address or a path fixes the salt that gives it, also through bounds or in the arms of merged branches. It misses any other salt, such as one that the path only compares after a branch that this assumption decided, or one that only some of the merged branches fix together. On a fork, a step that uses a symbolic hashed address also forks on whether it names an account of the chain whose address the run computed as a hash, and the run starts over if it computes that hash only later. Any other hashed address reads as an account without balance, nonce, and code there, even if the chain holds one, and its storage is unknown. A symbolic CREATE2 address that may equal an account the run itself gave state without creating it, as through `vm.etch`, `vm.deal`, a nonce cheatcode, or a pranked sender, reports incomplete unless the run computed that account's address as a hash, as `vm.addr` does. Initcode of a symbolic size reads that size as its `CODESIZE`. Symbolic runtime sizes, symbolic initcode sizes that may exceed the EIP-3860 initcode size limit, and unsupported symbolic initcode shapes report incomplete. With `always_use_create_2_factory`, Forge sends a CREATE2 from the test, a handler, or an invariant predicate, or from a frame with an active prank at its own depth, including one that an earlier call at that depth left, to the CREATE2 factory, so such a CREATE2 reports incomplete; a CREATE2 from another contract runs as usual. `vm.deployCode` takes symbolic constructor arguments of concrete length and a symbolic value, which the creator may not be able to pay; on the paths where it cannot, the cheatcode reverts with no data and no nonce bump. A pending `vm.expectRevert` settles against that failure, an address collision, or a `u64::MAX` nonce with Forge's depth error, as for a native CREATE; once a frame below the one that set the expectation ran, or in internal `expectRevert` mode, Forge matches either failure like a revert, which reports incomplete. Its salt overloads report incomplete. |
 | ABI and calldata shape limits | Primitive ABI types, arrays, tuples, structs, bytes, and strings are supported within configured dynamic length and calldata byte limits. Unsupported ABI types, invalid ABI shapes, or calldata exceeding configured budgets report incomplete or config errors. |
-| Contracts at symbolic addresses | A contract at an address that the path does not fix, such as one that `vm.etch` gave code or that was created with a symbolic salt, emits logs, reverts, and creates contracts as that address. `vm.expectEmit` and `vm.getRecordedLogs` see its logs, `vm.expectRevert` and `vm.assumeNoRevert` its reverts, `vm.expectCreate` and `vm.expectCreate2` its creations, and `vm.accesses` its storage accesses where the two addresses are equal. A contract that it creates with CREATE is at the address that `vm.computeCreateAddress` returns for it and collides with other accounts as one created with a symbolic salt does. The address of a created contract compares by its preimage, for a CREATE by creator and nonce, also with contracts that `setUp` created at one of the first 1,000 nonces of an account. Where it may equal an address whose preimage the run does not know, such as a literal of more than 64 bits or a result of `vm.computeCreate2Address` in `setUp`, the comparison reports incomplete. `vm.getRecordedLogsJson` and a reverter mismatch that a caller can catch, which would print the address, report incomplete, and so do `vm.deployCode`, a CREATE2 from an account that `vm.etch` gave code, and a storage access where its address may be the target of a storage hook. |
+| Contracts at symbolic addresses | A contract at an address that the path does not fix, such as one that `vm.etch` gave code or that was created with a symbolic salt, emits logs, reverts, and creates contracts as that address. `vm.expectEmit` and `vm.getRecordedLogs` see its logs, `vm.expectRevert` and `vm.assumeNoRevert` its reverts, `vm.expectCreate` and `vm.expectCreate2` its creations, and `vm.accesses` its storage accesses where the two addresses are equal. A contract that it creates with CREATE is at the address that `vm.computeCreateAddress` returns for it and collides with other accounts as one created with a symbolic salt does. The address of a created contract compares by its preimage, for a CREATE by creator and nonce, also with contracts that `setUp` created at one of the first 1,000 nonces of an account. Where it may equal an address whose preimage the run does not know, such as a literal of more than 64 bits, the comparison reports incomplete. `vm.getRecordedLogsJson` and a reverter mismatch that a caller can catch, which would print the address, report incomplete, and so do `vm.deployCode`, a CREATE2 from an account that `vm.etch` gave code, and a storage access where its address may be the target of a storage hook. |
 | Dynamic memory and copy bounds | Many symbolic memory, calldata, returndata, and `MCOPY`/`RETURNDATACOPY` sizes are supported when bounded by configuration or solver-proved limits. Accesses beyond the configured `memory_limit`, and `RETURNDATACOPY` ranges beyond the return data, halt exceptionally as in concrete execution. Symbolic sizes that stay within memory but exceed the configured copy bounds report incomplete, except past-end `CALLDATACOPY` and `CODECOPY` (`offset` at or past `CALLDATASIZE`/`CODESIZE`), which zero-fill directly within `memory_limit`. |
 | Opcode activation | Implemented opcodes follow the active EVM version: the configured one, unless the test contract's constructor, `setUp`, or `beforeTestSetup` requests another with `vm.setEvmVersion`. An opcode used before its activation fork causes an exceptional halt, matching concrete execution. |
 | Concrete-required operands and bytecode | Symbolic data can flow through calldata, memory, storage, logs, and returndata, but some control/metadata values must resolve to concrete or solver-constrained values: unconstrained `JUMP`/`JUMPI` destinations (bounded affine `JUMP` tables `base + index * stride` of up to 256 concrete entries fork over their feasible targets), `BLOBHASH` indices outside `forge equivalence`, cheatcode selectors, many cheatcode ABI decodes, fork IDs/block numbers, nonces, and created runtime bytecode opcodes. Symbolic bytecode opcodes, symbolic runtime sizes, or unconstrained control operands report incomplete. |
-| Symbolic hashing and `KECCAK256` | Concrete hashes are computed exactly. Symbolic `KECCAK256` is represented by deterministic opaque terms plus Solidity-storage-layout heuristics for common mapping and dynamic-array keys. For storage keys `keccak(...) + offset`, offsets below `2^64` are assumed not to alias fixed slots or other hash bases; larger offsets are compared exactly, so an index bounded only by an abstract array length may report incomplete. A constant slot only counts as `keccak(...) + offset` when the run, or the test contract's setup (its constructor, `setUp` and `beforeTestSetup`), computed that 32- or 64-byte hash concretely, which covers the entries of mappings with value-type keys and the arrays setup wrote at any nesting, but not slots written with `vm.store`, when it is the hash of a source string or hex literal, or when it is a mapping root from a deployed contract's storage layout hashed with a source literal, a backend account address, or a bytecode constant, which covers slots the optimizer folds for constant keys (one nested level, including the root of a three-level mapping entry such as `values[7][9][id]` when compared with a write two levels deeper); other constants are fixed slots. A symbolic `KECCAK256` or SHA256 hash of constant input length compared with a hash of the same function computed concretely during the run or, for `KECCAK256`, the hash of a source string or hex literal, which solc folds into a constant, or a symbolic `KECCAK256`, SHA256 or RIPEMD160 hash compared with one of the same function over a different constant input length, is decided by comparing inputs, assuming no collisions. So are the low 160 bits of two such Keccak hashes, as in CREATE2 addresses, and those bits are assumed never to form an address below `2^64`. A whole symbolic `KECCAK256` hash is assumed never to be below `2^64` either, so it differs from zero and from small slot numbers. Outside such direct comparisons, the solver relates a symbolic `KECCAK256` hash of symbolic input length to another one, or to one of constant input length, by equal lengths and equal bytes in range. It does so for inputs bounded to 128 bytes and for four pairs per query. When real hashes refute the solver's model of a failing path, the pairs with equal inputs and different hashes in that model are added, up to 16 per test, and a stateless test runs again if the path then has no model. A property that needs more may report incomplete. For SHA256 compared with a hash computed concretely, a path that needs the two to differ is not refuted when their inputs are equal and may report incomplete. Source literals are those in the project's `src` and `test` directories, up to the `max_fuzz_dictionary_literals` cap, so a literal only in `lib/` or `script/`, such as a library's EIP-712 typehash, is not a known hash. Proof obligations that depend on other cryptographic facts, such as non-zero SHA256 hashes or preimage resistance, are not proof-grade and may report incomplete or produce replay-filtered candidates. |
-| Symbolic storage base values | Writes and later reads through symbolic keys are modeled, with Solidity-layout heuristics for common mapping/dynamic-array keys. Reads of previously-unwritten symbolic keys select among the backend's cached slots of the account, such as the slots `setUp` wrote, and read an abstract storage variable elsewhere by default, or zero under the zero-init storage layout. Counterexamples prefer zero for those abstract variables, as replay reads unwritten slots, and only fall back to a nonzero value when no violation exists without one, which replay then reports as not reproduced. A cached mapping entry is only matched when its slot hash is known as described for `KECCAK256`; other cached slots read the fallback value, except under zero-init, where a symbolic key may still name them and counterexamples prefer keys that do not. Constant slots whose top 128 bits are all zeros or all ones, EIP-1967 proxy slots, the slot of OpenZeppelin's `ReentrancyGuard`, and registered ERC-7201 namespace members are never named by a symbolic mapping or array key with an offset below `2^64`. Storage the backend has not loaded reads the fallback value. Proofs involving unknown existing storage are scoped to the selected `symbolic.storage_layout`. |
-| Precompiles | Ethereum's precompiles are recognized where the configured network, hardfork, and chain have them, including the Prague BLS12-381 precompiles `0x0b`-`0x11` and Osaka P256VERIFY `0x100`, which Optimism and Base have from Fjord on and BSC from Haber on; an address that is not a precompile there, such as KZG `0x0a` before Cancun, falls back to normal empty-account behavior. Precompile addresses use normal account emptiness checks for `EXTCODEHASH`. Concrete inputs for every one of them execute the network's implementation with the most gas a `gasleft()` call can forward under the test gas limit, plus the stipend when it may send value. A precompile that costs more fails as out of gas; costs below that bound are assumed to fit the gas the caller has left. Symbolic modexp and BLAKE2f inputs are checked against the same gas, with each symbolic byte of a length header or round count taken over its full range; other symbolic precompile costs are assumed to fit. Symbolic identity is byte-precise; symbolic hash/modexp outputs are deterministic opaque terms or fixed-length symbolic outputs, not full cryptographic/algebraic models; a symbolic SHA256 output compared with one the run computed from concrete input is compared as described for `KECCAK256`. Symbolic ecrecover returns empty data for invalid recovery IDs and models both empty and 32-byte returndata when recovery is uncertain; the recovered address remains an opaque term. Symbolic BN254 and P256VERIFY calls likewise explore valid and invalid input. Which of them an input is, and the BN254 output, are opaque functions of the input, except that a BN254 coordinate outside the base field always fails. A counterexample that needs a valid P256 signature or an exact BN254 output does not replay and reports incomplete. Symbolic modexp and BLAKE2f inputs whose cost may or may not exceed that bound and symbolic BLAKE2f final flags report incomplete because precompile success depends on validity checks the symbolic model does not prove. KZG `0x0a` concrete inputs execute the revm KZG precompile exactly. Symbolic KZG calls model broad exact failures such as invalid input length and version/hash mismatches where known, plus selected replayable success/failure witnesses. Any remaining feasible symbolic KZG space reports incomplete rather than being treated as proved safe. Symbolic inputs to BLS12-381 report incomplete. Other symbolic length headers, symbolic modexp output lengths, and out-of-bounds symbolic inputs are not fully modeled. Other precompiles of the configured network, such as Celo's transfer precompile `0xfd` and the tokens of Tempo and Base, are not modeled: a call that may run one, including through a symbolic address, reports incomplete, and so does a call to `0x100` after `vm.chainId` or `vm.warp` may have changed BSC's rules for it. |
+| Symbolic hashing and `KECCAK256` | Concrete hashes are computed exactly. Symbolic `KECCAK256` is represented by deterministic opaque terms plus Solidity-storage-layout heuristics for common mapping and dynamic-array keys. For storage keys `keccak(...) + offset`, offsets below `2^64` are assumed not to alias other hash bases, fixed slots, or slots at an index below `2^64` from a fixed slot, such as the elements of a fixed-size array; larger offsets and indices are compared exactly, so an index bounded only by an abstract array length may report incomplete. A key that a condition selects follows this for each choice, unless one of them is a constant that may be an entry of the same mapping whose key the run does not know. A constant slot only counts as `keccak(...) + offset` when the run, or the test contract's setup (its constructor, `setUp` and `beforeTestSetup`), computed that hash concretely, which covers the entries of mappings and the arrays setup wrote at any nesting, but not slots written with `vm.store`, when it is the hash of a source string or hex literal, or of a constant slot the run accesses, when the code that accesses it left the hashed key and slot in its scratch space, or when it is the entry, for a source literal, a backend account address, or a bytecode constant as key, of a mapping that a deployed contract's storage layout declares, also in the first 16 elements of a fixed-size array, or that a symbolic key of the run goes through, such as one in diamond or transient storage. This covers slots the optimizer folds for constant keys (one nested level, including the root of a three-level mapping entry such as `values[7][9][id]` when compared with a write two levels deeper). Where none of these explains a constant slot that the bytecode of the project holds, and no storage layout declares it and no source spells it as a number or as a hashed label, the numbers and labels of all sources, including the dependencies, the numbers up to 255, such as the values of enums, and the function and error selectors and interface ids of all contracts are tried as keys of one mapping level, and then the mappings within 32 slots of one that a symbolic key goes through are searched, such as other members of a diamond storage struct. If none of them fits, the slot was folded for a key that the search does not know, such as a computed one, and reports incomplete once a symbolic key of the same storage may name it. So does a slot whose search exceeds its budget, which depends on how many numbers the sources hold. With `zero_init`, such a slot is missed if assembly chooses it with bit operations or a load from memory instead of a branch. With `zero_init`, an entry that setup wrote stays a possible alias of a symbolic key if its mapping is at such a slot. Other constants are fixed slots that no symbolic key names, so a `PASS` does not cover a write through one to an entry whose slot a source spells as a number, or that no bytecode of the project holds. `forge equivalence` knows neither layouts nor source literals, so there numbers up to 255 and the constants of both codes are the candidate keys, and any other constant slot may be an entry of a symbolic key, so a difference that needs it reports incomplete. A symbolic `KECCAK256` or SHA256 hash of constant input length compared with a hash of the same function computed concretely during the run or, for `KECCAK256`, one that setup computed over at most 49152 bytes, for up to 4 MiB of inputs in all, or the hash of a source string or hex literal, which solc folds into a constant, or a symbolic `KECCAK256`, SHA256 or RIPEMD160 hash compared with one of the same function over a different constant input length, is decided by comparing inputs, assuming no collisions. So are the low 160 bits of two such Keccak hashes, as in CREATE2 addresses, and those bits are assumed never to form an address below `2^64`. A whole symbolic `KECCAK256` hash is assumed never to be below `2^64` either, so it differs from zero and from small slot numbers. Outside such direct comparisons, the solver relates a symbolic `KECCAK256` hash of symbolic input length to another one, or to one of constant input length, by equal lengths and equal bytes in range. It does so for inputs bounded to 128 bytes and for four pairs per query. When real hashes refute the solver's model of a failing path, the pairs with equal inputs and different hashes in that model are added, up to 16 per test, and a stateless test runs again if the path then has no model, while an invariant run goes on with other sequences. For other hashes, the solver is asked again with the hash inputs of that model and their real hashes, from the innermost hashes outwards, so a test that takes a Merkle root and its proof as arguments can get a counterexample whose root is the real one. A property that needs more, such as an input for a given hash, may report incomplete. For SHA256 compared with a hash computed concretely, a path that needs the two to differ is not refuted when their inputs are equal and may report incomplete. Source literals are those in the project's `src` and `test` directories, up to the `max_fuzz_dictionary_literals` cap, so a literal only in `lib/` or `script/`, such as a library's EIP-712 typehash, is not a known hash. Proof obligations that depend on other cryptographic facts, such as non-zero SHA256 hashes or preimage resistance, are not proof-grade and may report incomplete or produce replay-filtered candidates. |
+| Symbolic storage base values | Writes and later reads through symbolic keys are modeled, with Solidity-layout heuristics for common mapping/dynamic-array keys. Reads of previously-unwritten symbolic keys select among the backend's cached slots of the account, such as the slots `setUp` wrote, and read an abstract storage variable elsewhere by default, or zero under the zero-init storage layout. Where such a key names a slot that the path also reads at a key it fixes, such as `balanceOf[user]` after a branch on `user == alice`, both reads return the backend's value. They may still differ under zero-init, through an address that the path does not fix, and on a path with more than 1,024 such pairs. Counterexamples prefer zero for those abstract variables, as replay reads unwritten slots, and only fall back to a nonzero value when no violation exists without one, which replay then reports as not reproduced, naming the zero-init layout unless a fork is active. A cached mapping entry is only matched when its slot hash is known as described for `KECCAK256`; other cached slots read the fallback value, except under zero-init, where a symbolic key may still name them and counterexamples prefer keys that do not. Constant slots whose top 128 bits are all zeros or all ones or whose low 128 bits are all zeros, EIP-1967 proxy slots, the slot of OpenZeppelin's `ReentrancyGuard`, and registered ERC-7201 namespace members are never named by a symbolic mapping or array key with an offset below `2^64`. Storage the backend has not loaded reads the fallback value. Proofs involving unknown existing storage are scoped to the selected `symbolic.storage_layout`. |
+| Precompiles | Ethereum's precompiles are recognized where the configured network, hardfork, and chain have them, including the Prague BLS12-381 precompiles `0x0b`-`0x11` and Osaka P256VERIFY `0x100`, which Optimism and Base have from Fjord on and BSC from Haber on; an address that is not a precompile there, such as KZG `0x0a` before Cancun, falls back to normal empty-account behavior. Precompile addresses use normal account emptiness checks for `EXTCODEHASH`. Concrete inputs for every one of them execute the network's implementation with the most gas a `gasleft()` call can forward under the test gas limit, plus the stipend when it may send value. A precompile that costs more fails as out of gas; costs below that bound are assumed to fit the gas the caller has left. Symbolic modexp and BLAKE2f inputs are checked against the same gas, with each symbolic byte of a length header or round count taken over its full range; other symbolic precompile costs are assumed to fit. Symbolic identity is byte-precise; symbolic hash/modexp outputs are deterministic opaque terms or fixed-length symbolic outputs, not full cryptographic/algebraic models; a symbolic SHA256 output compared with one the run computed from concrete input is compared as described for `KECCAK256`. Symbolic ecrecover returns empty data for invalid recovery IDs and models both empty and 32-byte returndata when recovery is uncertain; the recovered address remains an opaque term. Symbolic BN254 and P256VERIFY calls likewise explore valid and invalid input. Which of them an input is, and the BN254 output, are opaque functions of the input, except that a BN254 coordinate outside the base field always fails. A counterexample that needs a valid P256 signature or an exact BN254 output does not replay and reports incomplete. Symbolic modexp and BLAKE2f inputs whose cost may or may not exceed that bound and symbolic BLAKE2f final flags report incomplete because precompile success depends on validity checks the symbolic model does not prove. KZG `0x0a` concrete inputs execute the revm KZG precompile exactly. Symbolic KZG calls model broad exact failures such as invalid input length and version/hash mismatches where known, plus selected replayable success/failure witnesses. Any remaining feasible symbolic KZG space reports incomplete rather than being treated as proved safe. A BLS12-381 call always fails for an input length that the precompile does not accept; symbolic inputs of any other length report incomplete. Other symbolic length headers, symbolic modexp output lengths, and out-of-bounds symbolic inputs are not fully modeled. Other precompiles of the configured network, such as Celo's transfer precompile `0xfd` and the tokens of Tempo and Base, are not modeled: a call that may run one, including through a symbolic address, reports incomplete, and so does a call to `0x100` after `vm.chainId` or `vm.warp` may have changed BSC's rules for it. As in Forge, `arbBlockNumber()` of ArbSys `0x64` returns the block number on Arbitrum chains, or that of the forked block on a fork. On a HyperEVM fork, a call to a read precompile, `0x0800` to `0x08ff`, reports incomplete, since Forge asks the endpoint for its result, unless the test put code there or mocked the call. |
 | Hard arithmetic | Bit-vector arithmetic is modeled through SMT. Forge canonicalizes small polynomial equalities over the exact 256-bit EVM word ring, including identities that wrap, and proves unsigned monotonic product and same-divisor quotient comparisons when path bounds, or a successful overflow check such as solc's checked multiplication or Solmate's `y == 0 || x <= MAX / y`, show that the larger product fits in 256 bits. The same facts refute a failed overflow check of a product whose factors are each at most those of a product that fits. It recognizes the 512-bit `mulDiv` algorithm as described under Full-precision `mulDiv`. It first explores branches decided by those local checks and bounded concrete witnesses, then sends the remaining hard-arithmetic branches to the configured SMT solver. Expansion and fallback time are deliberately bounded; division, `EXP` with a symbolic base and an exponent not bounded by 32, or with a constant base that is not a power of two above 1 and an exponent not bounded by 256, larger polynomials, and other solver-intractable nonlinear expressions can report incomplete or timeout. |
-| Cheatcode surface | The common testing cheatcodes listed below are modeled for safe concrete/symbolic forms. Unsupported Foundry/VM compatibility cheatcodes, calls that send value to the cheatcode address or to an SVM helper on the compatibility address, the `delegateCall` forms of `vm.prank` and `vm.startPrank`, symbolic `expectCall` gas, unsupported symbolic `vm.bound` ranges, unsupported symbolic `assumeNoRevert` decodes/overlaps or ambiguous matches, `expectRevert` mismatches that a caller can catch with ambiguous or symbolic data, and an `expectRevert` a nested frame leaves pending when it halts exceptionally, when its own or its caller's `assumeNoRevert` handles its revert, or when its own revert leaves part of the count report incomplete. |
-| Approximate/no-op cheatcodes | Some recognized Foundry helpers are accepted but not semantically checked under symbolic execution, including non-observable gas metering helpers, access-list/warm/cool helpers, `allowCheatcodes`, `sleep`, and breakpoints. Observable EVM-version helpers, gas snapshot/read helpers, and safe-memory expectation helpers report incomplete instead of fabricating results or silently accepting assertions. |
-| Fork mutation during symbolic execution | Fork-backed setup is allowed before symbolic execution. Creating forks, selecting a different fork, or rolling/mutating fork blocks during symbolic execution is restricted and reports incomplete unless it stays on the already active fork in the supported form. |
+| Cheatcode surface | The common testing cheatcodes listed below are modeled for safe concrete/symbolic forms. Unsupported Foundry/VM compatibility cheatcodes, calls that send value to the cheatcode address or to an SVM helper on the compatibility address, the `delegateCall` forms of `vm.prank` and `vm.startPrank`, symbolic `expectCall` gas, unsupported symbolic `vm.bound` ranges, unsupported symbolic `assumeNoRevert` decodes/overlaps or ambiguous matches, `expectRevert` mismatches that a caller can catch with ambiguous or symbolic data, and an `expectRevert` a nested frame leaves pending when it halts exceptionally, when its own or its caller's `assumeNoRevert` handles its revert, or when its own revert leaves part of the count report incomplete. With an active fork, Forge lets only some accounts call cheatcodes, such as the test contract, the contracts it creates, and those that `vm.allowCheatcodes` names. A cheatcode call from any other account, such as one that the test gave code with `vm.etch`, reports incomplete there. |
+| Approximate/no-op cheatcodes | Some recognized Foundry helpers are accepted but not semantically checked under symbolic execution, including non-observable gas metering helpers, access-list/warm/cool helpers, `sleep`, and breakpoints. Observable EVM-version helpers, gas snapshot/read helpers, and safe-memory expectation helpers report incomplete instead of fabricating results or silently accepting assertions. |
+| Fork mutation during symbolic execution | Fork-backed setup is allowed before symbolic execution. During symbolic execution, `vm.selectFork` of the already active fork is supported. Creating a fork, selecting a different one, and rolling a fork, even to its current block, report incomplete. |
 | Filesystem, JSON/TOML, and prompt-shaped inputs | Environment reads and `ffi` are supported for concrete values and commands, with `ffi` gated by Forge's existing `--ffi` setting. The typed JSON and TOML parsers, such as `vm.parseJsonUint`, and the key cheatcodes, such as `vm.keyExistsJson`, are supported for concrete strings, as are `vm.sort`, `vm.signP256` and `vm.publicKeyP256` for concrete arguments. Missing or unparsable env values, disabled or failing FFI, non-UTF8 stdout, artifact lookup failures, filesystem access, JSON/TOML serialization, `vm.parseJson`, `vm.parseToml` and the parsers that take a type description, and interactive prompt cheatcodes report incomplete. |
 | Resource and scope bounds | `max_paths` / width, execution depth, calldata variant budget, solver query budget, and solver timeout can stop a run as incomplete. Dynamic ABI length settings, `invariant_depth`, and `symbolic.loop` define the explored input/sequence/loop scope; a `PASS` is only within those configured bounds, and skipped larger shapes, deeper sequences, or more loop iterations are not necessarily reported as incomplete. `symbolic.loop` applies to each nested call and to each call of an invariant sequence on its own. |
 
@@ -1458,6 +1540,7 @@ be modeled safely. The supported surface includes:
   handler, or `setUp` leaves active still applies, but a symbolic `tx.origin`
   that outlives a handler call reports incomplete
 - `addr`, `sign`, `signCompact`, `deriveKey`, `rememberKey`, `rememberKeys`, with a concrete key.
+  `sign` and `signCompact` also take it from a `Wallet`.
   The signature of a symbolic digest is opaque: `ecrecover` returns the signer for exactly that
   digest and signature, and any other digest or changed signature may recover to any address
 - `env*`, `envOr*`, `envExists`
