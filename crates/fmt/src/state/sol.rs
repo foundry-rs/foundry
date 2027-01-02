@@ -2602,7 +2602,7 @@ impl<'ast> State<'_, 'ast> {
                 }) {
                     // The brace's line is copied from the brace, so its comments go before it.
                     if !self.print_span_if_disabled(self.cursor.span(brace_pos)) {
-                        self.print_comments(brace_pos, CommentConfig::default());
+                        self.print_comments(brace_pos, CommentConfig::default().mixed_prev_space());
                     }
                 } else {
                     self.nbsp();

@@ -6814,3 +6814,81 @@ fn disable_line_directives_behind_comments_stay_on_their_line() {
         }
     }
 }
+
+#[test]
+fn comments_before_disabled_statements_start_their_line() {
+    let source = r"contract C {
+    function f() external {
+        {
+            /* a */
+            // forgefmt: disable-next-line
+            b( 1 );
+        }
+        {
+            /* a */ // forgefmt: disable-next-line
+            b( 1 );
+        }
+        unchecked {
+            /* a */ /* b */
+            // forgefmt: disable-next-item
+            b( 1 );
+        }
+        {
+            /**
+             * a
+             */
+            b();
+        }
+        { /* a */
+            // forgefmt: disable-next-line
+            b( 1 );
+        }
+        unchecked
+        /* a */ // forgefmt: disable-next-line
+        { b( 1 ); }
+    }
+}
+";
+    let expected = r"contract C {
+    function f() external {
+        {
+            /* a */
+            // forgefmt: disable-next-line
+            b( 1 );
+        }
+        {
+            /* a */
+            // forgefmt: disable-next-line
+            b( 1 );
+        }
+        unchecked {
+            /* a */ /* b */
+            // forgefmt: disable-next-item
+            b( 1 );
+        }
+        {
+            /**
+             * a
+             */
+            b();
+        }
+        { /* a */
+            // forgefmt: disable-next-line
+            b( 1 );
+        }
+        unchecked /* a */
+        // forgefmt: disable-next-line
+        { b( 1 ); }
+    }
+}
+";
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for wrap_comments in [false, true] {
+            let config = FormatterConfig { line_length, wrap_comments, ..Default::default() };
+            assert_eq!(format(source, Path::new("test.sol"), Arc::new(config)), expected);
+        }
+    }
+}

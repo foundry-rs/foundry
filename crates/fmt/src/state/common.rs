@@ -899,26 +899,31 @@ impl<'ast> State<'_, 'ast> {
                     // A mixed comment shares its line with the first statement. When the statement
                     // is disabled and copied verbatim, start that line before the comment instead
                     // of breaking between them.
-                    let mixed_before_disabled =
-                        self.inline_config.is_disabled(get_block_span(&block[0]))
-                            && self
-                                .comments
-                                .iter()
-                                .take_while(|c| c.pos() < block_lo)
-                                .filter(|c| !c.style.is_blank())
-                                .last()
-                                .is_some_and(|c| c.style.is_mixed());
+                    let is_first_disabled =
+                        self.inline_config.is_disabled(get_block_span(&block[0]));
+                    let mixed_before_disabled = is_first_disabled
+                        && self
+                            .comments
+                            .iter()
+                            .take_while(|c| c.pos() < block_lo)
+                            .filter(|c| !c.style.is_blank())
+                            .last()
+                            .is_some_and(|c| c.style.is_mixed());
                     // The rest of a disabled line stays beside the brace.
                     let is_line_disabled = self.peek_comment().is_some_and(|cmnt| {
                         !self.starts_source_line(cmnt.pos()) && self.is_disabled_at(cmnt.pos())
                     });
                     // A doc comment printed as `///` starts its own line, so that it is not
-                    // glued to the brace.
+                    // glued to the brace. So does one that starts a line in the source, and any
+                    // comment that does so before a disabled statement.
+                    let is_docs_line = self.config.docs_style == config::DocCommentStyle::Line;
                     if mixed_before_disabled && !is_line_disabled
-                        || self.config.docs_style == config::DocCommentStyle::Line
-                            && self
-                                .peek_comment_before(block_lo)
-                                .is_some_and(|c| c.style.is_mixed() && c.is_doc)
+                        || self.peek_comment_before(block_lo).is_some_and(|c| {
+                            c.style.is_mixed()
+                                && (c.is_doc && is_docs_line
+                                    || (c.is_doc || is_first_disabled)
+                                        && self.starts_source_line(c.pos()))
+                        })
                     {
                         self.hardbreak_if_nonempty();
                     }
