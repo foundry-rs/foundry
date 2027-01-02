@@ -577,10 +577,10 @@ flate2 = "1.1"
 ethereum_ssz = "0.10"
 
 # Tempo
-alloy-transport-mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "4bc5ecb640cab159943e33b1308ab032634da92b", default-features = false, features = [
+alloy-transport-mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "60e248258138b8df73328e219d129726973b7cc7", default-features = false, features = [
     "aws-lc-rs",
 ] }
-mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "4bc5ecb640cab159943e33b1308ab032634da92b", default-features = false, features = [
+mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "60e248258138b8df73328e219d129726973b7cc7", default-features = false, features = [
     "tempo",
     "client",
     "sqlite",
