@@ -6,7 +6,7 @@ use crate::{
     owner_approvals::{self, OfflineOwners},
     progress::ScriptProgress,
     receipts::{format_fees_paid, is_mined_receipt_for},
-    recovery::{AttemptKind, DelegatedStatus},
+    recovery::{AttemptKind, DelegatedStatus, SignedPayload},
     sequence::{
         DelegatedResolution, ScriptSequenceKind, completed_transaction_prefix, operation_ordinal,
     },
@@ -1179,7 +1179,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
         );
 
         // RPC changes split a chain into sequences, but an unmined lane nonce is still reserved.
-        let mut used_lane_nonces = HashSet::<(u64, Address, U256, u64)>::default();
+        let mut used_lane_nonces = HashMap::<_, _>::default();
         for i in 0..self.sequence.sequences().len() {
             let mut missing_receipt = false;
             // In multichain runs, errors from a sequence are prefixed with its chain.
@@ -1309,7 +1309,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // lane nonce used twice is rejected before anything is sent.
                     let mut lane_nonces = HashMap::<(Address, U256), u64>::default();
                     let mut reserve_lane_nonce = |index, from, key, nonce| -> Result<()> {
-                        if !used_lane_nonces.insert((sequence_chain, from, key, nonce)) {
+                        let lane = (sequence_chain, from, key, nonce);
+                        if used_lane_nonces.insert(lane, (i, index)).is_some() {
                             bail!(
                                 "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
                             );
@@ -1503,10 +1504,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     )
                                     .await?;
                                 if let PreparedTransaction::Raw(payload, hash) = &mut kind {
+                                    let signed =
+                                        SignedPayload { payload: payload.clone(), hash: *hash };
+                                    signed
+                                        .ensure_distinct_receipt(
+                                            self.sequence.sequences(),
+                                            i,
+                                            &self.script_config.evm_opts,
+                                        )
+                                        .await?;
                                     *hash = self.sequence.persist_signed_payload(
                                         i,
                                         *index,
-                                        payload.clone(),
+                                        signed.payload,
                                         tempo_hardfork
                                             .is_none_or(|fork| fork >= TempoHardfork::T1B),
                                     )?;
@@ -1726,6 +1736,11 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             if missing_receipt {
                 break;
             }
+            // Independent nodes can share a chain ID. Only outstanding operations reserve a
+            // nonce across sequences, even if polling returned without a receipt.
+            used_lane_nonces.retain(|_, &mut (s, index)| {
+                s != i || !is_operation_completed(&self.sequence, s, index)
+            });
         }
 
         // A saved attempt may already have been submitted even if it has no recorded hash.

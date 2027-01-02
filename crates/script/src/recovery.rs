@@ -4,11 +4,12 @@ use crate::{
 };
 use alloy_consensus::{Transaction, transaction::SignerRecoverable};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
-use alloy_network::{Network, TransactionBuilder, TransactionResponse};
-use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256, map::HashSet};
+use alloy_network::{Network, ReceiptResponse, TransactionBuilder, TransactionResponse};
+use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256, map::HashMap};
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use forge_script_sequence::{DRY_RUN_DIR, ScriptSequence, TransactionWithMetadata, now};
 use foundry_common::{FoundryTransactionBuilder, TransactionMaybeSigned};
+use foundry_evm::opts::EvmOpts;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
@@ -73,6 +74,38 @@ pub(crate) struct SignedPayload {
 impl SignedPayload {
     fn is_tempo_aa(&self) -> bool {
         self.payload.first() == Some(&TEMPO_TX_TYPE_ID)
+    }
+
+    /// A second URL and even a missing receipt can both describe a lagging RPC on the same
+    /// chain. Only allow a confirmed hash on another independently identified instance.
+    pub(crate) async fn ensure_distinct_receipt<N: Network>(
+        &self,
+        sequences: &[ScriptSequence<N>],
+        sequence: usize,
+        opts: &EvmOpts,
+    ) -> Result<()> {
+        if !self.is_tempo_aa() {
+            return Ok(());
+        }
+        let current = &sequences[sequence];
+        let instance = async |deployment: &ScriptSequence<N>| {
+            let mut opts = opts.clone();
+            opts.set_fork_url(deployment.rpc_url().to_owned());
+            opts.fork_endpoint_identity().await.map(|identity| identity.instance_id)
+        };
+        for prior in &sequences[..sequence] {
+            if prior.chain == current.chain && prior.is_completed(self.hash) {
+                let (a, b) = tokio::try_join!(instance(prior), instance(current))?;
+                if a.is_none() || b.is_none() || a == b {
+                    bail!(
+                        "transaction {} already belongs to another operation on chain {}",
+                        self.hash,
+                        current.chain
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -363,7 +396,11 @@ where
             .iter()
             .enumerate()
             .filter(|(i, other)| {
-                *i == sequence || (signed.is_tempo_aa() && other.chain == deployment.chain)
+                *i == sequence
+                    || (signed.is_tempo_aa()
+                        && other.chain == deployment.chain
+                        && (replay_hash.is_some()
+                            || !self.plan.has_earlier_receipt(*i, sequence, signed.hash)))
             })
             .flat_map(|(_, other)| &other.attempts)
         {
@@ -860,12 +897,19 @@ where
         Ok(true)
     }
 
+    // A later receipt cannot release an earlier, dropped operation: resume would count the
+    // later transaction twice. Operations in the same sequence always share one RPC.
+    fn has_earlier_receipt(&self, other: usize, sequence: usize, hash: B256) -> bool {
+        other < sequence
+            && self.data.sequences()[other].receipts.iter().any(|r| r.transaction_hash() == hash)
+    }
+
     fn validate_signed_payloads(&self) -> Result<()>
     where
         N::TxEnvelope: SignerRecoverable,
         N::TransactionRequest: FoundryTransactionBuilder<N>,
     {
-        let mut tempo_hashes = HashSet::<(u64, B256)>::default();
+        let mut tempo_hashes = HashMap::<_, _>::default();
         for (sequence, deployment) in self.deployments.iter().enumerate() {
             let data = &self.data.sequences()[sequence];
             if self.batch && deployment.attempts.is_empty() {
@@ -970,7 +1014,9 @@ where
                         // Resume reconciles by hash before it considers resubmitting an attempt.
                         if !self.batch
                             && payload.is_tempo_aa()
-                            && !tempo_hashes.insert((deployment.chain, payload.hash))
+                            && let Some(previous) =
+                                tempo_hashes.insert((deployment.chain, payload.hash), sequence)
+                            && !self.has_earlier_receipt(previous, sequence, payload.hash)
                         {
                             bail!(
                                 "multiple operations on chain {} share Tempo transaction {} in the recovery snapshot",

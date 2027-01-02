@@ -458,9 +458,18 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                     // is reconciled before requesting signers when its receipt shows it was mined.
                     for operation in 0..sequence.sequences()[index].transactions.len() {
                         let deployment = &sequence.sequences()[index];
-                        if let Some(hash) =
-                            sequence.signed_payload(index, operation).map(|s| s.hash)
-                            && !deployment.pending.contains(&hash)
+                        let Some(signed) = sequence.signed_payload(index, operation) else {
+                            continue;
+                        };
+                        signed
+                            .ensure_distinct_receipt(
+                                sequence.sequences(),
+                                index,
+                                &self.script_config.evm_opts,
+                            )
+                            .await?;
+                        let hash = signed.hash;
+                        if !deployment.pending.contains(&hash)
                             && !deployment.is_completed(hash)
                             && let Some(receipt) = provider.get_transaction_receipt(hash).await?
                             && is_mined_receipt_for(&receipt, hash)

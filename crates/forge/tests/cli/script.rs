@@ -9163,6 +9163,59 @@ Error: transaction 1 reuses nonce 4 of Tempo nonce key 42 from 0xf39Fd6e51aad88F
     assert_eq!(lane_and_protocol_nonces().await, (4, 0));
 }
 
+// Independent nodes can share both a chain ID and a signed transaction hash.
+#[forgetest_init]
+async fn tempo_script_broadcasts_to_independent_nodes_with_same_chain_id(prj: _, cmd: _) {
+    let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
+    let (_api, first) = spawn(NodeConfig::test_tempo()).await;
+    let (_other_api, second) = spawn(NodeConfig::test_tempo()).await;
+    let (a, sent_a) =
+        spawn_rpc_proxy_recording_method(first.http_endpoint(), "eth_sendRawTransaction").await;
+    let (b, sent_b) =
+        spawn_rpc_proxy_recording_method(second.http_endpoint(), "eth_sendRawTransaction").await;
+    let key = hex::encode_prefixed(first.dev_wallets().next().unwrap().to_bytes());
+    let urls = format!("[{a},{b}]");
+    let args = ["script", script.to_str().unwrap(), "--sig", "runForks(string[2])", &urls];
+    let opts = ["--network", "tempo", "--private-key", &key, "--with-gas-price", "300000000000"];
+
+    for lane in [&["--tempo.nonce-key", "42"][..], &[]] {
+        for mode in [&["--rpc-url", &a, "--broadcast"][..], &["--multi", "--resume"]] {
+            cmd.forge_fuse().args(args).args(opts).args(lane).args(mode);
+            cmd.assert_success()
+                .stdout_eq(str!["...\nONCHAIN EXECUTION COMPLETE & SUCCESSFUL.\n...\n"]);
+            let sent = sent_a.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(*sent, *sent_b.lock().unwrap());
+        }
+        sent_a.lock().unwrap().clear();
+        sent_b.lock().unwrap().clear();
+    }
+}
+
+// A stale nonce from another URL on the same node must not turn one payment into two.
+#[forgetest_init]
+async fn tempo_script_rejects_confirmed_hash_on_same_node(prj: _, cmd: _) {
+    let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
+    let (_api, node) = spawn(NodeConfig::test_tempo()).await;
+    let url = node.http_endpoint();
+    let stale = spawn_rpc_proxy_mapping_method(url.clone(), "eth_getTransactionCount", |_, _| {
+        Value::from("0x0")
+    })
+    .await;
+    let key = hex::encode_prefixed(node.dev_wallets().next().unwrap().to_bytes());
+    let urls = format!("[{url},{stale}]");
+    cmd.arg("script")
+        .arg(script)
+        .args(["--sig", "runForks(string[2])", &urls])
+        .args(["--private-key", &key, "--with-gas-price", "300000000000"])
+        .args(["--network", "tempo", "--rpc-url", &url, "--broadcast"]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: chain 31337 (sequence #2): transaction [..] already belongs to another operation on chain 31337
+
+"#]]);
+}
+
 #[forgetest_init]
 async fn tempo_script_reserves_dropped_lane_nonce_across_forks(prj: _, cmd: _) {
     let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
