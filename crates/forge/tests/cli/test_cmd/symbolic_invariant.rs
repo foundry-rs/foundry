@@ -2416,6 +2416,62 @@ contract SymbolicRevertedHandlerLogs is Test {
     assert_eq!(result["symbolic"]["status"], "pass", "{result}");
 }
 
+// A reverted handler call that only changes the `recordLogs` filter still changes what later calls
+// record, so it is not dropped from the sequence.
+#[forgetest_init]
+fn symbolic_reverted_handler_keeps_record_logs_filter(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 10);
+
+    prj.add_test(
+        "SymbolicRevertedHandlerFilter.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface FilterVm {
+    function recordLogs(address[] calldata emitters, bytes32[] calldata selectors) external;
+}
+
+contract FilterHandler {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    event Marker();
+
+    function clearFilterAndRevert() external {
+        VM.recordLogs();
+        revert("after clear");
+    }
+
+    function emitMarker() external {
+        emit Marker();
+    }
+}
+
+contract SymbolicRevertedHandlerFilter is Test {
+    function setUp() public {
+        FilterHandler handler = new FilterHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+
+        bytes32[] memory selectors = new bytes32[](1);
+        selectors[0] = keccak256("Other()");
+        FilterVm(address(vm)).recordLogs(new address[](0), selectors);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    /// forge-config: default.invariant.fail_on_revert = false
+    function invariant_markerIsFiltered() public {
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_markerIsFiltered", false);
+    assert_eq!(result["status"], "Failure", "{result}");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 #[forgetest_init]
 fn symbolic_invariant_does_not_inherit_prank_into_nested_call(prj: _, cmd: _) {
     prj.add_test(

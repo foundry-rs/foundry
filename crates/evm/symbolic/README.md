@@ -317,10 +317,11 @@ Current modeling notes:
 - Symbolic `KECCAK256` supports common Solidity storage patterns; arbitrary
   symbolic hashing may require heuristics and can make a run incomplete.
 - From Amsterdam onward each ether transfer between two accounts emits a
-  `Transfer` log (EIP-7708), which `vm.recordLogs`, `vm.expectEmit`, and
-  `forge equivalence` observe. A transfer of no ether emits none, so where a
-  test observes the log, a call, create, or self-destruct that may move no ether
-  forks. As in Forge, a mocked call moves ether without a log.
+  `Transfer` log (EIP-7708), which `forge equivalence`, `vm.expectEmit`, and
+  `vm.recordLogs`, unless its filter excludes the log, observe. A transfer of no
+  ether emits none, so where a test observes the log, a call, create, or
+  self-destruct that may move no ether forks. As in Forge, a mocked call moves
+  ether without a log.
 - `SELFDESTRUCT` follows the active fork. Before Cancun it deletes the account;
   from Cancun onward it only deletes contracts created in the same top-level
   symbolic transaction, which from Amsterdam onward keep the ether that they
@@ -1548,7 +1549,9 @@ be modeled safely. The supported surface includes:
   selector or when its input is too short for the function. Symbolic arguments are otherwise
   assumed to be encoded correctly, and a symbolic selector, or a symbolic size that may be too
   short, reports incomplete
-- logs and expectations such as `recordLogs`, `getRecordedLogs`, `expectEmit`
+- logs and expectations such as `recordLogs`, `getRecordedLogs`, `expectEmit`.
+  The arrays that filter `recordLogs` must be concrete, and a log that may or may
+  not match them forks
 - call expectations and mocks for supported concrete and symbolic forms, where a
   symbolic input size is part of the match. They also apply to a symbolic
   address that the test pranks or writes to, but a mocked function whose callee

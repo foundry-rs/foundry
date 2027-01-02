@@ -10,7 +10,7 @@ const SIGNATURE_R: &str = "sign_r";
 
 pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Option<usize> {
     match selector {
-        recordLogsCall::SELECTOR
+        recordLogs_0Call::SELECTOR
         | recordCall::SELECTOR
         | stopRecordCall::SELECTOR
         | assumeNoRevert_0Call::SELECTOR
@@ -226,7 +226,8 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | randomUint_1Call::SELECTOR
         | registerSloadHookCall::SELECTOR
         | registerSstoreHookCall::SELECTOR
-        | setArbitraryStorage_1Call::SELECTOR => Some(abi_static_input_size(2)),
+        | setArbitraryStorage_1Call::SELECTOR
+        | recordLogs_1Call::SELECTOR => Some(abi_static_input_size(2)),
         expectRevert_10Call::SELECTOR
         | deriveKey_1Call::SELECTOR
         | deriveKey_2Call::SELECTOR

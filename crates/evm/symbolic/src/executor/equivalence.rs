@@ -891,7 +891,7 @@ impl SymbolicExecutor {
                 let mut log =
                     SymbolicLog::transfer(cx, caller_word.clone(), target.clone(), moved.clone());
                 log.unknown_world = Some(world.clone());
-                state.record_log(log);
+                state.record_log(cx, log)?;
             }
             state.world.change_balance(cx, &caller_word, SymBinOp::Sub, moved.clone());
             state.world.change_balance(cx, &target, SymBinOp::Add, moved);
