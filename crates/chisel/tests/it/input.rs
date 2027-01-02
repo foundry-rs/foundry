@@ -43,6 +43,35 @@ fn eval_accepts_complete_comments() {
 }
 
 #[test]
+fn prelude_rejects_missing_path() {
+    let root = tempfile::tempdir().unwrap();
+    command(root.path(), "0.8.29")
+        .args(["--prelude", "missing.sol", "eval", ""])
+        .assert()
+        .code(1)
+        .stdout_eq(str![""])
+        .stderr_eq(str![[r#"
+Error: could not access prelude `missing.sol`
+
+Context:
+- [..]
+
+"#]]);
+}
+
+#[test]
+fn prelude_accepts_empty_directory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("prelude")).unwrap();
+    command(root.path(), "0.8.29")
+        .args(["--prelude", "prelude", "eval", ""])
+        .assert()
+        .success()
+        .stdout_eq(str![""])
+        .stderr_eq(str![""]);
+}
+
+#[test]
 fn prelude_rejects_unterminated_block_comments() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("prelude")).unwrap();

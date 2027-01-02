@@ -244,19 +244,21 @@ async fn run_command_with_network<FEN: FoundryEvmNetwork>(
     Ok(())
 }
 
-/// Evaluate multiple Solidity source files contained within a
-/// Chisel prelude directory.
+/// Evaluate a prelude file or the Solidity files in a prelude directory.
 async fn evaluate_prelude<FEN: FoundryEvmNetwork>(
     dispatcher: &mut ChiselDispatcher<FEN>,
     maybe_prelude: Option<PathBuf>,
 ) -> Result<()> {
-    let Some(prelude_dir) = maybe_prelude else { return Ok(()) };
-    if prelude_dir.is_file() {
-        sh_println!("{} {}", "Loading prelude source file:".yellow(), prelude_dir.display())?;
-        try_cf!(load_prelude_file(dispatcher, prelude_dir).await?);
+    let Some(path) = maybe_prelude else { return Ok(()) };
+    let metadata = path
+        .metadata()
+        .wrap_err_with(|| format!("could not access prelude `{}`", path.display()))?;
+    if metadata.is_file() {
+        sh_println!("{} {}", "Loading prelude source file:".yellow(), path.display())?;
+        try_cf!(load_prelude_file(dispatcher, path).await?);
         sh_println!("{}\n", "Prelude source file loaded successfully!".green())?;
-    } else {
-        let prelude_sources = fs::files_with_ext(&prelude_dir, "sol");
+    } else if metadata.is_dir() {
+        let prelude_sources = fs::files_with_ext(&path, "sol");
         let mut print_success_msg = false;
         for source_file in prelude_sources {
             print_success_msg = true;
@@ -267,6 +269,8 @@ async fn evaluate_prelude<FEN: FoundryEvmNetwork>(
         if print_success_msg {
             sh_println!("{}\n", "All prelude source files loaded successfully!".green())?;
         }
+    } else {
+        eyre::bail!("prelude `{}` is not a file or directory", path.display());
     }
     Ok(())
 }
