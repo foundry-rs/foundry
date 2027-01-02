@@ -744,6 +744,7 @@ impl<'ast> State<'_, 'ast> {
                 ret.span,
                 ListFormat::consistent(), // .with_cmnts_break(false),
             );
+            self.rewind_cursor_to_disabled(ret.span.hi());
         }
 
         // Print fn body
@@ -1758,6 +1759,7 @@ impl<'ast> State<'_, 'ast> {
 
         // Handle assignment (`+=`, etc.) vs binary ops (`+`, `*`, etc.).
         let no_trailing_comment = !self.print_trailing_comment(lhs.span.hi(), Some(rhs.span.lo()));
+        let lhs_end = lhs.span.with_lo(lhs.span.hi() - BytePos(1));
         if is_assign {
             if no_trailing_comment && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo()) {
                 self.nbsp();
@@ -1765,6 +1767,12 @@ impl<'ast> State<'_, 'ast> {
             let op = bin_op.kind.to_str();
             self.print_word_at(bin_op.span.lo(), op);
             self.print_word_at(bin_op.span.lo() + BytePos(op.len() as u32), "= ");
+        } else if no_trailing_comment
+            && self.copied.is_some_and(|copied| copied.contains(lhs_end))
+            && self.inline_config.is_disabled(lhs_end.with_hi(rhs.span.lo()))
+        {
+            // The operator continues the disabled line that was copied up to here.
+            self.print_span_cold(self.cursor.span(rhs.span.lo()));
         } else {
             if no_trailing_comment
                 && self
@@ -1775,7 +1783,7 @@ impl<'ast> State<'_, 'ast> {
                     .is_none_or(|cmnt| cmnt.is_mixed())
                 && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo())
             {
-                if self.inline_config.is_disabled(lhs.span.with_lo(lhs.span.hi() - BytePos(1)))
+                if self.inline_config.is_disabled(lhs_end)
                     && !self.inline_config.is_disabled(bin_op.span)
                     && !self.same_source_line(lhs.span.hi(), bin_op.span.lo())
                 {
@@ -2227,7 +2235,14 @@ impl<'ast> State<'_, 'ast> {
             ast::StmtKind::DeclMulti(vars, init_expr) => {
                 self.print_multi_decl_stmt(span, vars, init_expr)
             }
-            ast::StmtKind::Block(stmts) => self.print_block(stmts, span),
+            ast::StmtKind::Block(block) => {
+                let brace = span.with_hi(span.lo() + BytePos(1));
+                if self.inline_config.is_disabled(brace) {
+                    self.copy_head_and_print_block(brace, block, span.hi());
+                } else {
+                    self.print_block(block, span);
+                }
+            }
             ast::StmtKind::Break => self.word("break"),
             ast::StmtKind::Continue => self.word("continue"),
             ast::StmtKind::DoWhile(body, cond) => {

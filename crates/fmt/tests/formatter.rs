@@ -1099,8 +1099,78 @@ fn disabled_line_before_modifier_without_parentheses_keeps_code() {
     for newline in ["\n", "\r\n"] {
         let config = Arc::new(FormatterConfig::default());
         let formatted = format(&source.replace('\n', newline), path, config.clone());
-        assert_eq!(formatted.replace('\r', ""), expected);
-        assert_eq!(format(&formatted, path, config), formatted);
+        assert_eq!(formatted, expected);
+        assert_eq!(format(&formatted, path, config), expected);
+    }
+}
+
+#[test]
+fn disabled_line_inside_list_or_block_stays_as_written() {
+    // Apart from the disabled lines, the source is already formatted.
+    let source = r#"contract C {
+    function f(uint256 a) public returns (uint256) {
+        x(  a); // forgefmt: disable-line
+        b = a == 1
+            // forgefmt: disable-next-line
+            || a == 2   || a == 3 || a == 4
+            || a == 5;
+        x(y(a,
+            1,   2), 3); // forgefmt: disable-line
+        x([a, 1],
+            2,   3); // forgefmt: disable-line
+        if (a == 1) {
+        // forgefmt: disable-start
+        }
+        // forgefmt: disable-end
+        else { a++; } // forgefmt: disable-line
+        do {
+            a++;
+        } while (a   == 2); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        unchecked   {
+            { // forgefmt: disable-line
+                a++;
+            }
+        }
+        if (a == 2) { // forgefmt: disable-line
+            {   a++; // forgefmt: disable-line
+            }
+        }
+    }
+}
+"#;
+    // A directive on a line of its own is copied with the line break after it.
+    let crlf = source
+        .replace("disable-next-line\n", "disable-next-line\r\n")
+        .replace("disable-start\n", "disable-start\r\n");
+    let path = Path::new("test.sol");
+    for line_length in [60, 80, 120] {
+        let config = Arc::new(FormatterConfig { line_length, ..Default::default() });
+        assert_eq!(format(source, path, config.clone()), source);
+        assert_eq!(format(&source.replace('\n', "\r\n"), path, config.clone()), crlf);
+        assert_eq!(format(&crlf, path, config), crlf);
+    }
+}
+
+#[test]
+fn whitespace_before_disabled_line_does_not_change_layout() {
+    let source = |spaces: &str, newline: &str| {
+        format!(
+            "contract C {{
+    address constant WETH_TOKEN_ADDR ={spaces}
+        0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2; // forgefmt: disable-line
+}}
+"
+        )
+        .replace('\n', newline)
+    };
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    let path = Path::new("test.sol");
+    for newline in ["\n", "\r\n"] {
+        for spaces in ["", " ", "\t", "  "] {
+            let formatted = format(&source(spaces, newline), path, config.clone());
+            assert_eq!(formatted, source("", "\n"));
+        }
     }
 }
 

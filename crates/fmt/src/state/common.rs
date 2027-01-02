@@ -511,6 +511,9 @@ impl<'ast> State<'_, 'ast> {
                         CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
                     );
                 }
+                if !get_span(value).is_dummy() {
+                    self.rewind_cursor_to_disabled(get_span(value).hi());
+                }
                 self.print_word(",");
             }
 
