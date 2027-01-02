@@ -1893,7 +1893,7 @@ async fn access_list_converges_when_gas_changes_the_storage_slot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_create_access_list_with_state_override() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
     let sender = Address::random();
@@ -1917,6 +1917,43 @@ async fn can_create_access_list_with_state_override() {
     let item = access_list.access_list.0.first().unwrap();
     assert_eq!(item.address, target);
     assert_eq!(item.storage_keys, vec![FixedBytes::ZERO]);
+
+    // Moving identity onto a slot reader must execute identity, like eth_call.
+    let reader = Address::random();
+    api.anvil_set_code(reader, bytes!("60005460005260206000f3")).await.unwrap();
+    let identity = Address::with_last_byte(4);
+    let call = WithOtherFields::new(
+        TransactionRequest::default().from(sender).to(reader).input(bytes!("1234").into()),
+    );
+    let unmoved: AccessListResult = provider
+        .client()
+        .request("eth_createAccessList", (call.clone(), None::<BlockId>))
+        .await
+        .unwrap();
+    assert_eq!(unmoved.access_list.0[0].address, reader);
+    assert_eq!(unmoved.access_list.0[0].storage_keys, vec![FixedBytes::ZERO]);
+
+    let moved = StateOverridesBuilder::default()
+        .append(
+            identity,
+            AccountOverride { move_precompile_to: Some(reader), ..Default::default() },
+        )
+        .build();
+    let moved_list: AccessListResult = provider
+        .client()
+        .request("eth_createAccessList", (call, None::<BlockId>, moved))
+        .await
+        .unwrap();
+    let identity_call = WithOtherFields::new(
+        TransactionRequest::default().from(sender).to(identity).input(bytes!("1234").into()),
+    );
+    let identity_list: AccessListResult = provider
+        .client()
+        .request("eth_createAccessList", (identity_call, None::<BlockId>))
+        .await
+        .unwrap();
+    assert_eq!(moved_list.access_list, identity_list.access_list);
+    assert_eq!(moved_list.gas_used, identity_list.gas_used);
 }
 
 // ensures that the gas estimate is running on pending block by default

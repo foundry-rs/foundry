@@ -728,6 +728,7 @@ impl<N: Network> Backend<N> {
         block_env: BlockEnv,
         monad_context: Option<MonadReplayContext>,
         deadline: Instant,
+        precompile_overrides: &PrecompileOverrides,
     ) -> Result<(InstrStop, u64, AccessList), BlockchainError>
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
@@ -746,12 +747,14 @@ impl<N: Network> Backend<N> {
         // Warming one slot can change the path and expose another. Keep the collector across
         // replays so slots from earlier paths survive, but start each execution at the same state.
         loop {
-            let executed = self.transact_call_with_inspector_ref(
+            let executed = self.transact_call_with_inspector_ref_at_hardfork(
                 state,
                 &evm_env,
                 &mut inspector,
                 &tx,
                 monad_context.clone().as_mut().map(next_monad_context),
+                self.hardfork(),
+                precompile_overrides,
             )?;
             let access_list = inspector.0.access_list();
             #[cfg(feature = "monad")]
