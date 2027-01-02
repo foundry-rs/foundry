@@ -1093,6 +1093,98 @@ async fn send_uses_access_key_from_accounts_store(cmd: _) {
     assert_eq!(receipt["status"], "0x1", "unexpected receipt: {output}");
 }
 
+// A key from the Tempo Accounts store that may only transfer PathUSD fails a call outside its
+// scope, and fails its spending limit when the fee is paid in another token.
+#[casttest]
+async fn send_explains_access_key_scope_and_limit_errors(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    // Reverts with its calldata, so a call encoded as an error reverts with that error.
+    let reverter = Address::repeat_byte(0xc0).to_string();
+    cmd.cast_fuse()
+        .args(["rpc", "anvil_setCode", &reverter, "0x365f5f37365ffd", "--rpc-url", &rpc])
+        .assert_success();
+
+    cmd.cast_fuse()
+        .args(["keychain", "authorize", accounts::ADDR2, "--enforce-limits"])
+        .args(["--limit", &format!("{path_usd}:1000000")])
+        .args(["--scope", &format!("{path_usd}:transfer"), "--scope", &reverter])
+        .args(["--private-key", accounts::PK1, "--rpc-url", &rpc])
+        .assert_success();
+
+    let tempo_home = tempfile::tempdir().unwrap();
+    write_accounts_store(tempo_home.path(), 31337);
+    cmd.cast_fuse().env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["send", &path_usd, "approve(address,uint256)", accounts::ADDR3, "0"])
+        .args(["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: the call likely falls outside the Tempo access key's scopes; send it with the owner key or a key whose scopes allow it
+
+Context:
+- Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x576b38b4, data: "0x576b38b4"[..]
+
+"#]]);
+
+    cmd.cast_fuse().env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["send", &path_usd, "transfer(address,uint256)", accounts::ADDR3, "2000000"])
+        .args(["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: a call in the transaction likely spends more of a token than the Tempo access key's remaining spending limit allows
+
+Context:
+- Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x8a9e71ea, data: "0x8a9e71ea"[..]
+
+"#]]);
+
+    // The key has no AlphaUSD limit, and AlphaUSD is the default fee token.
+    cmd.cast_fuse().env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["send", &path_usd, "transfer(address,uint256)", accounts::ADDR3, "1"])
+        .args(["--from", accounts::ADDR1, "--tempo.expires", "60", "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Transaction expires at unix timestamp [..]
+Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
+Error: the transaction exceeds the Tempo access key's spending limit. Fees the sender pays count against the limit for the fee token, so pass --tempo.fee-token with a token the key may spend
+
+Context:
+- server returned an error response: error code -32603: tempo transaction error: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)
+
+"#]]);
+
+    // A contract's own errors of the same names are not the key's, even when decoded by name.
+    let home = tempo_home.path().join("home");
+    let cache_dir = home.join(".foundry/cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let errors = json!({
+        "0x4557d165": "SpendingLimitExceeded(uint256,uint256)",
+        "0xd097b523": "CallNotAllowed(address)",
+    });
+    let cache = json!({ "functions": {}, "errors": errors, "events": {} });
+    fs::write(cache_dir.join("signatures"), serde_json::to_vec(&cache).unwrap()).unwrap();
+    cmd.cast_fuse().env("TEMPO_HOME", tempo_home.path());
+    cmd.env("HOME", &home);
+    cmd.args(["send", &reverter, "SpendingLimitExceeded(uint256,uint256)", "5", "10"])
+        .args(["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0x4557d165: [..], data: "0x4557d165[..]": SpendingLimitExceeded(5, 10)
+
+"#]]);
+
+    cmd.cast_fuse().env("TEMPO_HOME", tempo_home.path());
+    cmd.env("HOME", &home);
+    cmd.args(["send", &reverter, "CallNotAllowed(address)", accounts::ADDR3])
+        .args(["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to estimate gas: server returned an error response: error code 3: execution reverted: custom error 0xd097b523: [..], data: "0xd097b523[..]": CallNotAllowed(0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC)
+
+"#]]);
+}
+
 #[casttest]
 async fn send_with_accounts_store_and_remote_sponsor_sync_succeeds(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
