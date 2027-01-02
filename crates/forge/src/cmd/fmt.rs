@@ -3,7 +3,7 @@ use clap::{Parser, ValueHint};
 use eyre::{Result, WrapErr};
 use foundry_cli::utils::{FoundryPathExt, LoadConfig};
 use foundry_common::{errors::convert_solar_errors, fs};
-use foundry_compilers::{compilers::solc::SolcLanguage, solc::SOLC_EXTENSIONS};
+use foundry_compilers::compilers::solc::SolcLanguage;
 use foundry_config::{
     Config,
     filter::{expand_globs, is_ignored_path},
@@ -142,7 +142,7 @@ impl FmtArgs {
                         let dir = fs::canonicalize_path(path)
                             .wrap_err_with(|| format!("could not resolve `{}`", path.display()))?;
                         inputs.extend(
-                            foundry_compilers::utils::source_files_iter(path, SOLC_EXTENSIONS)
+                            foundry_compilers::utils::source_files_iter(path, &["sol"])
                                 .filter(|p| {
                                     !((!self.nearest && is_under_dir(p, &ignored))
                                         || (exclude_libs && is_under_dir(p, &libs)))

@@ -99,9 +99,12 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
         preprocessor_state: &mut PreprocessorState,
         source_units: &[PathBuf],
     ) -> Result<()> {
-        // Skip if we are not preprocessing any tests or scripts. Avoids unnecessary AST parsing.
-        if !input.input.sources.iter().any(|(path, _)| paths.is_test_or_script(path)) {
-            trace!("no tests or scripts to preprocess");
+        // Skip if we are not preprocessing any Solidity tests or scripts. Avoids unnecessary AST
+        // parsing, and Solar cannot parse Yul.
+        if input.input.language != SolcLanguage::Solidity
+            || !input.input.sources.iter().any(|(path, _)| paths.is_test_or_script(path))
+        {
+            trace!("no Solidity tests or scripts to preprocess");
             return Ok(());
         }
 

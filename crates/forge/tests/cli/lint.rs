@@ -1897,6 +1897,37 @@ Context:
     cmd.forge_fuse().arg("build").arg(yul).assert_success().stderr_eq("");
 }
 
+// Solc compiles `.yul` sources, but Solar cannot parse them.
+#[forgetest]
+fn commands_do_not_parse_yul_sources_with_solar(prj: _, cmd: _) {
+    prj.add_source("A", "\ncontract A {}\n");
+    prj.create_file("src/Y.yul", r#"object "Y" { code { sstore(0, 1) } }"#);
+
+    cmd.forge_fuse().args(["build", "--force"]).assert_success().stderr_eq("");
+    cmd.forge_fuse().arg("lint").assert_success().stderr_eq("");
+    cmd.forge_fuse().args(["fmt", "--check"]).assert_success().stderr_eq("");
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(str![[r#"
+Warning: No tests found in project! Forge looks for functions that start with `test`
+
+"#]]);
+    cmd.forge_fuse().arg("coverage").assert_success().stderr_eq(str![[r#"
+Warning: optimizer settings and `viaIR` have been disabled for accurate coverage reports.
+If you encounter "stack too deep" errors, consider using `--ir-minimum` which enables `viaIR` with minimum optimization resolving most of the errors.
+See more: https://book.getfoundry.sh/guides/best-practices/stack-too-deep
+Warning: No tests found in project! Forge looks for functions that start with `test`
+
+"#]]);
+
+    // Dynamic test linking analyzes tests and scripts. Solc accepts only one Yul file per
+    // compilation, so add them one at a time.
+    fs::remove_file(prj.root().join("src/Y.yul")).unwrap();
+    for path in ["test/Y.yul", "script/Y.yul"] {
+        let yul = prj.create_file(path, r#"object "Y" { code { sstore(0, 1) } }"#);
+        cmd.forge_fuse().args(["build", "--force"]).assert_success().stderr_eq("");
+        fs::remove_file(yul).unwrap();
+    }
+}
+
 // <https://github.com/foundry-rs/foundry/issues/11392>
 #[forgetest]
 fn can_lint_param_constants(prj: _, cmd: _) {

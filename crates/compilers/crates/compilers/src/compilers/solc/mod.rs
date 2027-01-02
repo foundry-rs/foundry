@@ -714,11 +714,14 @@ impl SourceParser for SolParser {
             let threads = self.compiler.sess().threads().min(sources.len());
             self.compiler.sess_mut().opts.threads = threads.into();
         }
+        // Solar cannot parse Yul, so these sources are kept out of its session.
+        let is_yul = |path: &Path| path.extension().is_some_and(|ext| ext == "yul");
         self.compiler.enter_mut(|compiler| {
             let mut pcx = compiler.parse();
             pcx.set_resolve_imports(false);
             let files = sources
                 .par_iter()
+                .filter(|(path, _)| !is_yul(path))
                 .map(|(path, source)| {
                     pcx.sess
                         .source_map()
@@ -730,14 +733,14 @@ impl SourceParser for SolParser {
             pcx.parse();
 
             let parsed = sources.par_iter().map(|(path, source)| {
-                let sf = compiler.sess().source_map().get_file(path).unwrap();
-                let (_, s) = compiler.gcx().sources.get_file(&sf).unwrap();
-                let node = Node::new(
-                    path.clone(),
-                    source.clone(),
-                    SolData::parse_from(compiler.gcx().sess, s),
-                );
-                (path.clone(), node)
+                let data = if is_yul(path) {
+                    SolData::parse_without_ast(&source.content, path)
+                } else {
+                    let sf = compiler.sess().source_map().get_file(path).unwrap();
+                    let (_, s) = compiler.gcx().sources.get_file(&sf).unwrap();
+                    SolData::parse_from(compiler.gcx().sess, s)
+                };
+                (path.clone(), Node::new(path.clone(), source.clone(), data))
             });
             let parsed = parsed.collect::<Vec<_>>();
 

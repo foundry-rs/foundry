@@ -217,7 +217,9 @@ impl BuildArgs {
                 config
                     .project_paths::<SolcLanguage>()
                     .input_files_iter()
-                    .filter(|p| skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir))
+                    .filter(|p| {
+                        p.is_sol() && skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir)
+                    })
                     .collect()
             } else {
                 let mut targets = Vec::new();

@@ -134,6 +134,11 @@ impl SolData {
         }
     }
 
+    /// Extracts what can be read without an AST, for sources that Solar does not parse.
+    pub(crate) fn parse_without_ast(content: &str, file: &Path) -> Self {
+        SolDataBuilder::parse(content, file, Err(None))
+    }
+
     pub(crate) fn parse_from(
         sess: &solar::sema::interface::Session,
         s: &solar::sema::Source<'_>,
