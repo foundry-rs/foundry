@@ -192,8 +192,11 @@ impl<'ast> State<'_, 'ast> {
             return;
         }
 
-        if cmnt.is_some_and(|cmnt| cmnt.is_mixed()) && self.cursor.enabled {
-            self.zerobreak();
+        if cmnt.is_some_and(|cmnt| cmnt.is_mixed())
+            && self.cursor.enabled
+            && !self.last_token_is_break()
+        {
+            self.space();
         }
 
         match kind {

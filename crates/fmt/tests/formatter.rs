@@ -4579,7 +4579,6 @@ fn partly_disabled_comments_are_copied() {
     // forgefmt: disable-next-line
   /*  c
  c */
-
     uint256 c;
 
     function f() public {
@@ -7011,4 +7010,31 @@ fn comments_behind_long_conditions_add_no_blank_line() {
 "#;
     let config = FormatterConfig { line_length: 60, ..Default::default() };
     assert_formatted_with(config, source, source);
+}
+
+#[test]
+fn comments_before_declarations_add_no_blank_line() {
+    let source = r#"contract C {
+    /* a */ uint256 a;
+    /* b */ uint256 b;
+    /* c */ /* d */ event E();
+    /* e */ function f() external {}
+}
+
+/* f */ /* g */ contract D {}
+"#;
+    let expected = r#"contract C {
+    /* a */
+    uint256 a;
+    /* b */
+    uint256 b;
+    /* c */ /* d */
+    event E();
+    /* e */
+    function f() external {}
+}
+
+/* f */ /* g */ contract D {}
+"#;
+    assert_formatted(source, expected);
 }
