@@ -1463,20 +1463,20 @@ contract AContractTest is DSTest {
 
 "#]]);
 
-    // Neither arm is taken.
+    // Neither arm is taken: same-line `if` lines stay covered, the jump statements do not.
     cmd.forge_fuse()
         .arg("coverage")
         .args(["--mt", "testFalseCoverage"])
         .assert_success()
         .stdout_eq(str![[r#"
 ...
-╭-------------------+---------------+-----------------+-------------+---------------╮
-| File              | % Lines       | % Statements    | % Branches  | % Funcs       |
-+===================================================================================+
-| src/AContract.sol | 100.00% (7/7) | 100.00% (10/10) | 0.00% (0/2) | 100.00% (1/1) |
-|-------------------+---------------+-----------------+-------------+---------------|
-| Total             | 100.00% (7/7) | 100.00% (10/10) | 0.00% (0/2) | 100.00% (1/1) |
-╰-------------------+---------------+-----------------+-------------+---------------╯
+╭-------------------+---------------+---------------+-------------+---------------╮
+| File              | % Lines       | % Statements  | % Branches  | % Funcs       |
++=================================================================================+
+| src/AContract.sol | 100.00% (7/7) | 80.00% (8/10) | 0.00% (0/2) | 100.00% (1/1) |
+|-------------------+---------------+---------------+-------------+---------------|
+| Total             | 100.00% (7/7) | 80.00% (8/10) | 0.00% (0/2) | 100.00% (1/1) |
+╰-------------------+---------------+---------------+-------------+---------------╯
 
 "#]]);
 
@@ -2505,6 +2505,7 @@ contract AContractTest is DSTest {
     let expected = str![[r#"
 ...
 BRDA:7,0,0,1
+DA:8,1
 ...
 BRDA:16,1,0,1
 ...
@@ -2512,6 +2513,7 @@ BRDA:23,2,0,2
 BRDA:23,2,1,4
 ...
 BRDA:25,3,0,1
+DA:26,1
 ...
 "#]];
     assert_lcov(cmd.arg("coverage").arg("--no-isolate"), expected.clone());
@@ -2523,6 +2525,227 @@ BRDA:25,3,0,1
     assert_lcov(
         cmd.forge_fuse().arg("coverage").arg("--no-isolate").arg("--use").arg(&solar),
         expected,
+    );
+}
+
+// A jump statement whose only code is the destination push counts the taken edge of the jump
+// that consumes that push. The push runs with the jump, so the enclosing arm or condition can
+// run a different number of times. The same holds for `return;` and for a modifier expanded
+// twice.
+#[forgetest]
+fn jump_statements_count_their_own_jump(prj: _, cmd: _) {
+    prj.add_source(
+        "JumpHits.sol",
+        r#"
+contract JumpHits {
+    function step(uint256 n, uint256 k) external pure returns (uint256 sum) {
+        for (uint256 i = 0; i < n; i++) {
+            if (i == k) {
+                continue;
+            }
+            sum += i;
+        }
+    }
+
+    function nested(uint256 n) external pure returns (uint256 sum) {
+        for (uint256 i = 0; i < n; i++) {
+            if (i != 99) {
+                if (i == 1) {
+                    continue;
+                }
+                sum += i;
+            }
+        }
+    }
+
+    function spin(bool x, uint256 n) external pure returns (uint256) {
+        if (x) {
+            while (n-- > 1) {
+                continue;
+            }
+            return n;
+        }
+        return 0;
+    }
+
+    function yul(bool x, uint256 n, uint256 k) external pure returns (uint256 sum) {
+        if (x) {
+            assembly {
+                for { let i := 0 } lt(i, n) { i := add(i, 1) } {
+                    if lt(i, k) {
+                        continue
+                    }
+                    sum := add(sum, i)
+                }
+            }
+        }
+    }
+
+    uint256 public seen;
+
+    function early(uint256 x) external {
+        if (x == 0) {
+            return;
+        }
+        seen = 1;
+    }
+
+    modifier skip(bool c) {
+        if (c) {
+            return;
+        }
+        _;
+    }
+
+    function twice(bool a, bool b) external pure skip(a) skip(b) returns (uint256 y) {
+        y = 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "JumpHits.t.sol",
+        r#"
+import "../src/JumpHits.sol";
+
+contract JumpHitsTest {
+    JumpHits internal hits;
+
+    function setUp() public {
+        hits = new JumpHits();
+    }
+
+    function testZero() public {
+        hits.step(3, 99);
+        hits.spin(true, 1);
+        hits.yul(true, 3, 0);
+        hits.early(1);
+        hits.twice(false, false);
+    }
+
+    function testTaken() public {
+        hits.step(4, 1);
+        hits.nested(4);
+        hits.spin(true, 4);
+        hits.yul(true, 4, 2);
+        hits.early(0);
+    }
+
+    function testTwice() public {
+        hits.twice(false, false);
+        hits.twice(true, false);
+        hits.twice(false, true);
+    }
+}
+"#,
+    );
+
+    let zero = str![[r#"
+...
+DA:7,3
+...
+DA:8,0
+...
+DA:27,1
+DA:28,0
+...
+DA:39,3
+...
+DA:40,0
+...
+DA:51,1
+...
+DA:52,0
+...
+DA:59,0
+...
+"#]];
+    let taken = str![[r#"
+...
+DA:7,4
+...
+DA:8,1
+...
+DA:16,4
+...
+DA:17,4
+...
+DA:18,1
+...
+DA:27,4
+DA:28,3
+...
+DA:39,4
+...
+DA:40,2
+...
+DA:51,1
+...
+DA:52,1
+...
+"#]];
+    // `--ir-minimum` can erase a jump statement whose body is only that jump, so those lines stay
+    // on the default and Solar pipelines.
+    let zero_ir = str![[r#"
+...
+DA:8,0
+...
+DA:52,0
+...
+"#]];
+    let taken_ir = str![[r#"
+...
+DA:8,1
+...
+DA:18,1
+...
+DA:52,1
+...
+"#]];
+    assert_lcov(cmd.arg("coverage").args(["--mt", "testZero", "--no-isolate"]), zero.clone());
+    assert_lcov(
+        cmd.forge_fuse().arg("coverage").args(["--mt", "testZero", "--no-isolate", "--ir-minimum"]),
+        zero_ir,
+    );
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(
+        cmd.forge_fuse()
+            .arg("coverage")
+            .args(["--mt", "testZero", "--no-isolate"])
+            .arg("--use")
+            .arg(&solar),
+        zero,
+    );
+    assert_lcov(
+        cmd.forge_fuse().arg("coverage").args(["--mt", "testTaken", "--no-isolate"]),
+        taken.clone(),
+    );
+    assert_lcov(
+        cmd.forge_fuse().arg("coverage").args([
+            "--mt",
+            "testTaken",
+            "--no-isolate",
+            "--ir-minimum",
+        ]),
+        taken_ir,
+    );
+    assert_lcov(
+        cmd.forge_fuse()
+            .arg("coverage")
+            .args(["--mt", "testTaken", "--no-isolate"])
+            .arg("--use")
+            .arg(&solar),
+        taken,
+    );
+    // Each copy of a modifier expanded twice counts its own return. Solar reports one copy
+    // (DA:59,1) on master too, so only solc is checked.
+    assert_lcov(
+        cmd.forge_fuse().arg("coverage").args(["--mt", "testTwice", "--no-isolate"]),
+        str![[r#"
+...
+DA:59,2
+...
+"#]],
     );
 }
 
