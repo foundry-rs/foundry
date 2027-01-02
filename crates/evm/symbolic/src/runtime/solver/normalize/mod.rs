@@ -1512,9 +1512,6 @@ impl ConstraintContext {
         };
         let negate =
             |cx: &mut SymCx, value: SymBoolExpr| if negated { value.not(cx) } else { value };
-        if negated && let Some(normalized) = self.normalize_signed_add_comparison(cx, inner) {
-            return normalized.not(cx);
-        }
         // A kept original is revisited, so only add its rewrite while the context lacks it.
         if let SymBoolExprKind::Cmp(op, left, right) = inner.kind()
             && let Some((normalized, keep)) = self.normalize_udiv_comparison(cx, *op, left, right)
@@ -1623,14 +1620,19 @@ impl ConstraintContext {
         if let Some(value) = self.exact_values.get(&expr).copied() {
             return SymExpr::constant(cx, value);
         }
-        if let SymExprKind::Ite(condition, then_value, else_value) = expr.kind() {
-            if let Some(condition) = self.reduce_condition(cx, condition) {
-                return match condition.as_const() {
-                    Some(true) => then_value.clone(),
-                    Some(false) => else_value.clone(),
+        let expr = match expr.kind() {
+            SymExprKind::Ite(condition, then_value, else_value)
+                if let Some(condition) = self.reduce_condition(cx, condition) =>
+            {
+                match condition.as_const() {
+                    Some(true) => return then_value.clone(),
+                    Some(false) => return else_value.clone(),
                     None => SymExpr::ite(cx, condition, then_value.clone(), else_value.clone()),
-                };
+                }
             }
+            _ => expr,
+        };
+        if let SymExprKind::Ite(condition, then_value, else_value) = expr.kind() {
             if let Some(condition) = self.normalize_signed_add_comparison(cx, condition) {
                 return SymExpr::ite(cx, condition, then_value.clone(), else_value.clone());
             }
@@ -1896,13 +1898,16 @@ impl ConstraintContext {
         }
     }
 
-    /// Simplifies signed addition and subtraction guards once the operand ranges rule out
-    /// overflow or establish their signs.
+    /// Simplifies signed addition and subtraction guards, also negated ones, once the operand
+    /// ranges rule out overflow or establish their signs.
     fn normalize_signed_add_comparison(
         &self,
         cx: &mut SymCx,
         expr: &SymBoolExpr,
     ) -> Option<SymBoolExpr> {
+        if let SymBoolExprKind::Not(guard) = expr.kind() {
+            return self.normalize_signed_add_comparison(cx, guard).map(|guard| guard.not(cx));
+        }
         let SymBoolExprKind::Cmp(op, left, right) = expr.kind() else { return None };
         let (sum, base) = match op {
             SymCmpOp::Slt => (left, right),

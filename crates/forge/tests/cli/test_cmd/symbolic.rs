@@ -16692,6 +16692,28 @@ contract SymbolicLargerPrice {
         }
     }
 
+    // The path decides the first part of the condition, which leaves a negated comparison.
+    function checkUnchangedPrice(uint96 a, uint96 b, uint96 size, uint128 balance, uint64 fee, uint256 flags) public pure {
+        if (flags & size == 0) return;
+        int256 total = int256(uint256(balance));
+        int256 part = int256(uint256(fee));
+        uint256 price = a;
+        unchecked {
+            if (part >= 0 && total - part > total) price = b;
+        }
+        assert(size * price <= uint256(size) * a);
+    }
+
+    // The difference can wrap.
+    function checkUnchangedPriceWraps(uint96 a, uint96 b, uint96 size, int256 total, uint64 fee) public pure {
+        int256 part = int256(uint256(fee));
+        uint256 price = a;
+        unchecked {
+            if (part >= 0 && total - part > total) price = b;
+        }
+        assert(size * price <= uint256(size) * a);
+    }
+
     // Only the two cases of a zero divisor decide this, not those of the larger price.
     function checkRawQuotient(uint8 a, uint8 b, uint8 size) public pure {
         if (larger(a, b) == 0) return;
@@ -16724,6 +16746,7 @@ contract SymbolicLargerPrice {
             "checkFeeOfZeroPrice(uint96,uint96,uint96,bool,bool,uint96,uint96,uint256)",
             "checkFeeOfSetFlag(uint256,uint256,uint256,uint256,bool,bool,uint96,uint96)",
             "checkLargerValue(uint128,uint128,uint128,uint96,uint96,uint256)",
+            "checkUnchangedPrice(uint96,uint96,uint96,uint128,uint64,uint256)",
             "checkPricesInUpperHalves(uint256,uint256,uint96,uint256)",
             "checkRawQuotient(uint8,uint8,uint8)",
         ] {
@@ -16736,6 +16759,7 @@ contract SymbolicLargerPrice {
             "checkFeeOfZeroPriceFails(uint96,uint96,uint96,bool,bool,uint96,uint96,uint256)",
             "checkLargerValueFails(uint128,uint128,uint128,uint96,uint96)",
             "checkLargerValueWraps(uint256,uint256,uint256,uint256,uint256)",
+            "checkUnchangedPriceWraps(uint96,uint96,uint96,int256,uint64)",
         ] {
             assert_confirmed_counterexample(&output, signature, optimized);
         }
